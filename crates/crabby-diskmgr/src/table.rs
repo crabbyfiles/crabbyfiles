@@ -2,7 +2,12 @@
 //! Pure parsers over bytes/text: reading a device header is opt-in
 //! and read-only; nothing here writes to a disk.
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// GPT attribute bit 2: legacy-BIOS-bootable. This is the GPT
+/// spelling of "bootable"; it is not an MBR boot flag, and a GPT
+/// partition carrying it is a valid boot configuration.
+pub const GPT_ATTR_LEGACY_BOOTABLE: u64 = 0b100;
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct TablePartition {
     pub index: u32,
     pub type_name: String,
@@ -10,14 +15,46 @@ pub struct TablePartition {
     /// byte formatted like `"0x83"`. Empty only for hand-built
     /// fixtures that do not know it.
     pub raw_type: String,
-    /// GPT attribute bits (bit 0 required, 1 hidden, 2
-    /// no-automount); 0 for MBR.
+    /// GPT attribute bits (bit 0 required, 1 no-block-IO, 2
+    /// legacy-BIOS-bootable; bits 48..63 type-specific); 0 for MBR.
     pub attributes: u64,
     pub first_lba: u64,
     pub last_lba: u64,
     pub name: String,
     pub unique_guid: Option<String>,
+    /// Bootable in the table's own terms, exactly one spelling
+    /// per kind: the MBR boot flag (0x80) on an MBR table, or
+    /// GPT attribute bit 2 ([`GPT_ATTR_LEGACY_BOOTABLE`],
+    /// mirrored in `attributes`) on a GPT/hybrid table.
+    /// Consumers must not treat `bootable` on GPT/hybrid as an
+    /// MBR flag leaked onto GPT or as contradictory identity:
+    /// the consistency check for GPT/hybrid is
+    /// `bootable == (attributes & GPT_ATTR_LEGACY_BOOTABLE != 0)`,
+    /// and a mismatch in either direction — not `bootable`
+    /// itself — is the contradiction. The protective MBR entry
+    /// is never a `TablePartition`, so its boot flag never
+    /// appears here.
     pub bootable: bool,
+}
+// Manual Debug impls (here and below): derived Debug would print
+// hand-built names/labels/sources/options verbatim, leaking
+// secret-shaped fields into logs. Field names/order match the
+// derives; only string fields are redacted, nested manual
+// Debugs compose.
+impl std::fmt::Debug for TablePartition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TablePartition")
+            .field("index", &self.index)
+            .field("type_name", &crate::debug_redacted(&self.type_name))
+            .field("raw_type", &crate::debug_redacted(&self.raw_type))
+            .field("attributes", &self.attributes)
+            .field("first_lba", &self.first_lba)
+            .field("last_lba", &self.last_lba)
+            .field("name", &crate::debug_redacted(&self.name))
+            .field("unique_guid", &crate::debug_redacted_opt(&self.unique_guid))
+            .field("bootable", &self.bootable)
+            .finish()
+    }
 }
 impl TablePartition {
     pub fn sectors(&self) -> u64 {
@@ -40,7 +77,7 @@ pub struct GptGeometry {
     pub last_usable_lba: u64,
     pub alternate_lba: u64,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PartitionTable {
     pub kind: &'static str, // "GPT" | "MBR" | "hybrid"
     pub disk_guid: Option<String>,
@@ -53,26 +90,31 @@ pub struct PartitionTable {
     pub entries_crc_ok: Option<bool>,
     pub warnings: Vec<String>,
 }
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
+impl std::fmt::Debug for PartitionTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PartitionTable")
+            .field("kind", &crate::debug_redacted(self.kind))
+            .field("disk_guid", &crate::debug_redacted_opt(&self.disk_guid))
+            .field("gpt_geometry", &self.gpt_geometry)
+            .field("partitions", &self.partitions)
+            .field("header_crc_ok", &self.header_crc_ok)
+            .field("entries_crc_ok", &self.entries_crc_ok)
+            .field("warnings", &crate::debug_redacted_list(&self.warnings))
+            .finish()
     }
-    !crc
+}
+fn crc32(data: &[u8]) -> u32 {
+    foundation::checksum::crc32(data)
 }
 /// Format a 16-byte GPT GUID (mixed-endian) as text.
 pub fn guid_string(b: &[u8]) -> String {
     guid_str(b)
 }
 fn guid_str(b: &[u8]) -> String {
-    if b.len() < 16 {
+    // Exactly one GUID: a longer slice is a caller bug / spliced
+    // record, and silently formatting its first 16 bytes would
+    // mint an identity the input never stated.
+    if b.len() != 16 {
         return String::new();
     }
     let d1 = u32::from_le_bytes(b[0..4].try_into().unwrap());
@@ -89,6 +131,11 @@ fn guid_str(b: &[u8]) -> String {
     )
 }
 pub fn gpt_type_name(guid: &str) -> &'static str {
+    // A GUID is 36 chars; refuse longer input before allocating
+    // an uppercased copy of hostile text.
+    if guid.len() != 36 {
+        return "Unknown type";
+    }
     // Canonicalise case: a lowercase ESP GUID is still ESP.
     let upper = guid.to_ascii_uppercase();
     match upper.as_str() {
@@ -169,6 +216,7 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
     let mut protective = false;
     let mut protective_count = 0usize;
     let mut bootable_count = 0usize;
+    let mut extended_count = 0usize;
     for i in 0..4 {
         let e = &data[446 + i * 16..446 + (i + 1) * 16];
         let ty = e[4];
@@ -201,8 +249,21 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
                 i + 1
             ));
         }
-        if e[0] == 0x80 {
+        // The protective entry is not a partition and its boot
+        // flag (warned about above) must not make a single real
+        // bootable legacy/hybrid entry read as "2 MBR entries
+        // marked bootable".
+        if e[0] == 0x80 && ty != 0xee {
             bootable_count += 1;
+        }
+        if matches!(ty, 0x05 | 0x0f | 0x85) {
+            extended_count += 1;
+            if e[0] == 0x80 {
+                mbr_warnings.push(format!(
+                    "MBR extended entry {} is marked bootable; the container itself is not bootable",
+                    i + 1
+                ));
+            }
         }
         if ty == 0xee && first != 1 {
             mbr_warnings.push(format!(
@@ -225,6 +286,16 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
             if ty == 0xee { /* protective flag already recorded */ }
             continue;
         }
+        if first.saturating_add(count) > (1u64 << 32) {
+            // 32-bit LBA fields can state a range ending past the
+            // addressable space (first near 2^32 plus a count);
+            // the tail names sectors no MBR reader can reach.
+            mbr_warnings.push(format!(
+                "MBR entry {} range {first}..{} exceeds the 2^32-sector MBR addressable space",
+                i + 1,
+                first + count.saturating_sub(1)
+            ));
+        }
         mbr_parts.push(TablePartition {
             index: i as u32 + 1,
             type_name: mbr_type_name(ty).into(),
@@ -245,7 +316,20 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
     if bootable_count > 1 {
         mbr_warnings.push(format!("{bootable_count} MBR entries marked bootable"));
     }
+    if extended_count > 1 {
+        mbr_warnings.push(format!(
+            "{extended_count} MBR extended entries; exactly one logical container is expected"
+        ));
+    }
     let hdr_off = sector_size;
+    if data.len() >= hdr_off + 8
+        && data.len() < hdr_off + 92
+        && &data[hdr_off..hdr_off + 8] == b"EFI PART"
+    {
+        // A GPT signature with a truncated header is not a plain
+        // MBR disk; presenting the MBR side alone would hide it.
+        return None;
+    }
     if data.len() >= hdr_off + 92 && &data[hdr_off..hdr_off + 8] == b"EFI PART" {
         let h = &data[hdr_off..];
         let header_size = u32::from_le_bytes(h[12..16].try_into().unwrap()) as usize;
@@ -273,8 +357,8 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
         if h[56..72].iter().all(|&b| b == 0) {
             warnings.push("GPT disk GUID is all zero".into());
         }
-        let header_crc_ok =
-            if (92..=sector_size).contains(&header_size) && data.len() >= hdr_off + header_size {
+        let header_crc_ok = if (92..=sector_size).contains(&header_size) {
+            if data.len() >= hdr_off + header_size {
                 let mut hdr = h[..header_size].to_vec();
                 hdr[16..20].copy_from_slice(&[0; 4]);
                 let ok = crc32(&hdr) == stored_crc;
@@ -283,11 +367,29 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
                 }
                 Some(ok)
             } else {
-                warnings.push(format!(
-                    "GPT header size {header_size} out of range; CRC not trusted"
-                ));
-                Some(false)
-            };
+                // Truncated supplied bytes: CRC is unknown, not a
+                // proven mismatch.
+                warnings.push("GPT header truncated in supplied bytes; header CRC unknown".into());
+                None
+            }
+        } else {
+            warnings.push(format!(
+                "GPT header size {header_size} out of range; CRC not trusted"
+            ));
+            Some(false)
+        };
+        if (92..=sector_size).contains(&header_size) {
+            let tail_end = (hdr_off + sector_size).min(data.len());
+            if hdr_off + header_size < tail_end
+                && data[hdr_off + header_size..tail_end]
+                    .iter()
+                    .any(|b| *b != 0)
+            {
+                warnings.push(
+                    "GPT header sector has nonzero bytes past the header (reserved tail)".into(),
+                );
+            }
+        }
         let first_usable = u64::from_le_bytes(h[40..48].try_into().unwrap());
         let last_usable = u64::from_le_bytes(h[48..56].try_into().unwrap());
         if first_usable > last_usable {
@@ -302,6 +404,47 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
         // Caps before any allocation/looping on hostile counts.
         let shape_ok =
             num <= 4096 && (128..=4096).contains(&entry_size) && entry_size.is_power_of_two();
+        if num == 0 {
+            // A zero-entry array CRCs trivially over empty bytes
+            // and proves nothing; it is not a clean empty GPT.
+            warnings.push(
+                "GPT entry count is 0; no partition slot exists and the entries CRC is vacuous"
+                    .into(),
+            );
+        }
+        if first_usable < 2 {
+            warnings.push(format!(
+                "GPT first usable LBA {first_usable} overlaps the protective MBR/header"
+            ));
+        }
+        if alternate_lba != 0 && last_usable >= alternate_lba {
+            warnings.push(format!(
+                "GPT last usable LBA {last_usable} reaches the backup header at LBA {alternate_lba}"
+            ));
+        }
+        // The protective entry covers LBA 1 through the backup
+        // header, so its count equals the alternate LBA in the
+        // disk's own sector units. A saturated 0xffffffff count
+        // is also accepted: some writers always saturate, and
+        // it cannot be distinguished from a >2^32-sector disk
+        // at parse time.
+        // A count describing a different disk size is the
+        // signature of a header planted at the other sector
+        // offset: it must warn (parser warnings block planning
+        // downstream) even when it is the only header present.
+        if protective_count == 1 {
+            if let Some(p) = mbr_parts.iter().find(|p| p.type_name == "GPT protective") {
+                let count = p.last_lba.saturating_sub(p.first_lba) + 1;
+                let expected = alternate_lba.min(0xffff_ffff);
+                if count != expected && count != 0xffff_ffff {
+                    warnings.push(format!(
+                        "GPT protective MBR entry count {count} does not cover through \
+                         the alternate LBA {alternate_lba} (expected {expected}); \
+                         protective/alternate geometry is incoherent"
+                    ));
+                }
+            }
+        }
         if !shape_ok {
             warnings.push(format!(
                 "GPT entry shape refused (count={num} entry_size={entry_size})"
@@ -315,21 +458,39 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
             (Some(s), Some(n)) => s.checked_add(n),
             _ => None,
         };
-        if let Some(s) = start {
-            if s < hdr_off + sector_size {
-                warnings.push("GPT entry array overlaps MBR/header sectors".into());
-            }
+        let entries_overlap_header = start.is_some_and(|s| s < hdr_off + sector_size);
+        if entries_overlap_header {
+            warnings.push("GPT entry array overlaps MBR/header sectors".into());
         }
-        if shape_ok && entries_lba <= last_usable {
+        if shape_ok && num > 0 {
             let entry_sectors = (num as u64)
                 .saturating_mul(entry_size as u64)
                 .div_ceil(sector_size as u64);
             let entries_end = entries_lba.saturating_add(entry_sectors).saturating_sub(1);
-            if entries_end >= first_usable {
+            if entries_lba > last_usable {
+                warnings.push(format!(
+                    "GPT entry array at LBA {entries_lba} is past the last usable LBA {last_usable}"
+                ));
+            } else if entries_end >= first_usable {
                 warnings.push("GPT entry array overlaps the usable partition range".into());
+            }
+            if alternate_lba != 0 && entries_end >= alternate_lba {
+                warnings.push(format!(
+                    "GPT entry array reaches the backup header at LBA {alternate_lba}"
+                ));
+            }
+            if alternate_lba > entry_sectors {
+                let backup_entries_lba = alternate_lba - entry_sectors;
+                if last_usable >= backup_entries_lba && last_usable < alternate_lba {
+                    warnings.push(format!(
+                        "GPT last usable LBA {last_usable} reaches the backup entry \
+                         array starting at LBA {backup_entries_lba}"
+                    ));
+                }
             }
         }
         let entries_crc_ok = match (shape_ok, start, end) {
+            (true, _, _) if entries_overlap_header => None,
             (true, Some(s), Some(e)) if data.len() >= e => {
                 let ok = crc32(&data[s..e]) == stored_ecrc;
                 if !ok {
@@ -344,7 +505,10 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
             _ => None,
         };
         let mut parts = Vec::new();
-        if shape_ok {
+        let mut entry_tail_nonzero = 0usize;
+        // An array overlapping the MBR/header would parse header
+        // bytes as partitions; refuse it instead of fabricating.
+        if shape_ok && !entries_overlap_header {
             if let Some(start) = start {
                 for i in 0..num {
                     let Some(off) = i.checked_mul(entry_size).and_then(|o| start.checked_add(o))
@@ -355,6 +519,12 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
                         break;
                     }
                     let e = &data[off..off + 128];
+                    if entry_size > 128 {
+                        let tail_end = off.saturating_add(entry_size).min(data.len());
+                        if data[off + 128..tail_end].iter().any(|b| *b != 0) {
+                            entry_tail_nonzero += 1;
+                        }
+                    }
                     if e[0..16].iter().all(|&b| b == 0) {
                         // Ghost entry (proof143): unused type GUID
                         // with data elsewhere is not a clean slot.
@@ -423,22 +593,85 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
                         attributes: attrs,
                         first_lba,
                         last_lba,
-                        name: crate::sanitize_untrusted(&String::from_utf16_lossy(&name_units), 36),
-                        unique_guid: Some(guid_str(&e[16..32])),
-                        bootable: false,
+                        // Redact over a scan window past the cap
+                        // first, then sanitise/cap: sanitising to
+                        // 36 first leaked a straddling secret's
+                        // prefix, and path-segment redaction does
+                        // not cover free-text secret shapes.
+                        name: crate::sanitize_untrusted(
+                            &crate::redact_display_text(&String::from_utf16_lossy(&name_units), 36),
+                            36,
+                        ),
+                        // All-zero is "no GUID", not an identity.
+                        unique_guid: (!e[16..32].iter().all(|&b| b == 0))
+                            .then(|| guid_str(&e[16..32])),
+                        // Attribute bit 2: legacy-BIOS-bootable,
+                        // the GPT spelling of `bootable` (see
+                        // the field contract). It is valid and
+                        // warns about nothing.
+                        bootable: attrs & GPT_ATTR_LEGACY_BOOTABLE != 0,
                     });
                 }
             }
         }
+        if entry_tail_nonzero > 0 {
+            warnings.push(format!(
+                "GPT entry padding past 128 bytes is nonzero in {entry_tail_nonzero} entr{}",
+                if entry_tail_nonzero == 1 { "y" } else { "ies" }
+            ));
+        }
+        // No warning for legacy-BIOS-bootable GPT partitions,
+        // however many carry the attribute: unlike the MBR boot
+        // flag, it is a per-entry attribute, and a parser
+        // warning here would brick planning on a valid layout.
         warnings.extend(overlap_warnings(&parts, "GPT"));
-        let mut seen_guids: Vec<&str> = Vec::new();
+        // A unique GUID claimed by two entries identifies neither:
+        // poison it on both, like duplicate serials/mounts.
+        let mut guid_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
         for part in &parts {
-            if let Some(g) = part.unique_guid.as_deref() {
-                if seen_guids.contains(&g) {
-                    warnings.push(format!("GPT duplicate unique GUID {g}"));
-                } else {
-                    seen_guids.push(g);
-                }
+            if let Some(g) = &part.unique_guid {
+                *guid_counts.entry(g.clone()).or_default() += 1;
+            }
+        }
+        let mut duplicate_guid_entries = 0usize;
+        for part in &mut parts {
+            if part
+                .unique_guid
+                .as_ref()
+                .is_some_and(|g| guid_counts.get(g).is_some_and(|c| *c > 1))
+            {
+                part.unique_guid = None;
+                duplicate_guid_entries += 1;
+            }
+        }
+        if duplicate_guid_entries > 0 {
+            warnings.push(format!(
+                "GPT duplicate unique GUID on {duplicate_guid_entries} entries; GUID identity not trusted"
+            ));
+        }
+        // Hybrid MBR side: legacy entries must mirror a GPT
+        // partition range (allowing 32-bit saturation at the
+        // top of the MBR-addressable space), and must not
+        // overlap each other. The protective entry overlaps
+        // everything by design and is excluded.
+        let legacy: Vec<TablePartition> = mbr_parts
+            .iter()
+            .filter(|p| p.type_name != "GPT protective")
+            .cloned()
+            .collect();
+        warnings.extend(overlap_warnings(&legacy, "hybrid MBR"));
+        for m in &legacy {
+            let mirrored = parts.iter().any(|p| {
+                m.first_lba == p.first_lba
+                    && (m.last_lba == p.last_lba
+                        || (m.last_lba >= (1u64 << 32) - 2 && p.last_lba > m.last_lba))
+            });
+            if !mirrored {
+                warnings.push(format!(
+                    "hybrid MBR entry #{} range {}..{} does not mirror any GPT partition",
+                    m.index, m.first_lba, m.last_lba
+                ));
             }
         }
         let hybrid = mbr_parts.iter().any(|p| p.type_name != "GPT protective");
@@ -447,7 +680,7 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
         }
         return Some(PartitionTable {
             kind: if hybrid { "hybrid" } else { "GPT" },
-            disk_guid: Some(guid_str(&h[56..72])),
+            disk_guid: (!h[56..72].iter().all(|&b| b == 0)).then(|| guid_str(&h[56..72])),
             gpt_geometry: Some(GptGeometry {
                 entry_count: num as u32,
                 entry_size: entry_size as u32,
@@ -480,6 +713,421 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
         warnings: mbr_warnings,
     })
 }
+
+/// Protective-MBR (0xee) entries as `(first_lba, sector_count)`.
+fn protective_mbr_entries(buf: &[u8]) -> Vec<(u64, u64)> {
+    if buf.len() < 512 || buf[510] != 0x55 || buf[511] != 0xaa {
+        return Vec::new();
+    }
+    (0..4)
+        .filter_map(|i| {
+            let e = &buf[446 + i * 16..446 + (i + 1) * 16];
+            (e[4] == 0xee).then(|| {
+                (
+                    u32::from_le_bytes(e[8..12].try_into().unwrap()) as u64,
+                    u32::from_le_bytes(e[12..16].try_into().unwrap()) as u64,
+                )
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackupCheck {
+    /// Backup header at the claimed alternate LBA: signature,
+    /// my/alternate LBA fields, disk GUID and header CRC all
+    /// agree with the primary candidate.
+    Verified,
+    /// The claimed backup location is inside the image/disk
+    /// but does not carry a matching backup header.
+    Contradicted,
+    /// Backup location is beyond the supplied bytes (truncated
+    /// extract or shrunk disk) or unreadable: no evidence.
+    Unknown,
+}
+
+/// Read `len` bytes at `offset`; `None` on seek/read error.
+/// A short vec means EOF before `len` bytes.
+fn read_at(f: &mut std::fs::File, offset: u64, len: usize) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    let mut out = vec![0u8; len];
+    let mut n = 0;
+    while n < len {
+        match f.read(&mut out[n..]) {
+            Ok(0) => break,
+            Ok(m) => n += m,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    out.truncate(n);
+    Some(out)
+}
+
+/// Read the claimed backup header sector and cross-check it
+/// against the primary candidate. Read-only and bounded: one
+/// header sector plus the backup entry array (shape-capped).
+///
+/// Verified means the whole backup side agrees, not just the
+/// header's identity fields: revision, header size, reserved
+/// bytes and sector tail, my/alternate LBA, usable range,
+/// disk GUID, entry shape and stored entries CRC must match
+/// the primary, the backup entry array must sit immediately
+/// before the backup header, and its CRC must verify. A
+/// spliced backup header (array pointing at the primary side,
+/// zeroed backup array, different usable range) is
+/// Contradicted, not verified on signature/GUID/CRC alone.
+fn probe_backup_header(
+    f: &mut std::fs::File,
+    buf: &[u8],
+    sector: usize,
+    alternate_lba: u64,
+    disk_bytes: Option<u64>,
+) -> BackupCheck {
+    if alternate_lba <= 1 {
+        return BackupCheck::Contradicted;
+    }
+    let Some(offset) = alternate_lba.checked_mul(sector as u64) else {
+        return BackupCheck::Contradicted;
+    };
+    if disk_bytes.is_some_and(|bytes| offset.saturating_add(sector as u64) > bytes) {
+        return BackupCheck::Unknown;
+    }
+    if buf.len() < sector + 92 {
+        // No complete primary header to bind the backup to.
+        return BackupCheck::Unknown;
+    }
+    let p = &buf[sector..sector + 92];
+    if p[56..72].iter().all(|b| *b == 0) {
+        // No primary disk GUID to bind the backup to.
+        return BackupCheck::Unknown;
+    }
+    let p_u64 = |a: usize| u64::from_le_bytes(p[a..a + 8].try_into().unwrap());
+    let p_u32 = |a: usize| u32::from_le_bytes(p[a..a + 4].try_into().unwrap());
+    let (first_usable, last_usable) = (p_u64(40), p_u64(48));
+    let (num, entry_size) = (p_u32(80) as usize, p_u32(84) as usize);
+    let stored_ecrc = p_u32(88);
+    let shape_sane = num > 0
+        && num <= 4096
+        && (128..=4096).contains(&entry_size)
+        && entry_size.is_power_of_two();
+    if !shape_sane {
+        return BackupCheck::Contradicted;
+    }
+    let entry_sectors = (num as u64)
+        .saturating_mul(entry_size as u64)
+        .div_ceil(sector as u64);
+    let Some(backup_entries_lba) = alternate_lba.checked_sub(entry_sectors) else {
+        return BackupCheck::Contradicted;
+    };
+    if backup_entries_lba <= last_usable {
+        // The canonical backup array would overlap the usable
+        // range: the claimed geometry is incoherent.
+        return BackupCheck::Contradicted;
+    }
+    let Some(tail) = read_at(f, offset, sector) else {
+        return BackupCheck::Unknown;
+    };
+    if tail.len() < 8 {
+        return BackupCheck::Unknown;
+    }
+    if &tail[0..8] != b"EFI PART" {
+        return BackupCheck::Contradicted;
+    }
+    if tail.len() < 92 {
+        return BackupCheck::Unknown;
+    }
+    let u64_at = |a: usize| u64::from_le_bytes(tail[a..a + 8].try_into().unwrap());
+    let u32_at = |a: usize| u32::from_le_bytes(tail[a..a + 4].try_into().unwrap());
+    let header_size = u32_at(12) as usize;
+    if !(92..=sector).contains(&header_size) {
+        return BackupCheck::Contradicted;
+    }
+    if tail.len() < header_size {
+        return BackupCheck::Unknown;
+    }
+    let crc_ok = {
+        let mut hdr = tail[..header_size].to_vec();
+        let stored = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
+        hdr[16..20].copy_from_slice(&[0; 4]);
+        crc32(&hdr) == stored
+    };
+    let fields_agree = u32_at(8) == 0x0001_0000
+        && tail[20..24].iter().all(|b| *b == 0)
+        && u64_at(24) == alternate_lba
+        && u64_at(32) == 1
+        && u64_at(40) == first_usable
+        && u64_at(48) == last_usable
+        && tail[56..72] == p[56..72]
+        && u64_at(72) == backup_entries_lba
+        && u32_at(80) as usize == num
+        && u32_at(84) as usize == entry_size
+        && u32_at(88) == stored_ecrc
+        && crc_ok;
+    if !fields_agree {
+        return BackupCheck::Contradicted;
+    }
+    if tail.len() < sector {
+        // Header agrees but the reserved sector tail could not
+        // be read: unverified, not verified.
+        return BackupCheck::Unknown;
+    }
+    if tail[header_size..sector].iter().any(|b| *b != 0) {
+        return BackupCheck::Contradicted;
+    }
+    // The backup entry array itself must CRC to the stored
+    // value both headers claim. Bounded by the shape caps
+    // above (at most 4096 entries of 4096 bytes).
+    let Some(entry_bytes) = num.checked_mul(entry_size) else {
+        return BackupCheck::Contradicted;
+    };
+    let Some(array_offset) = backup_entries_lba.checked_mul(sector as u64) else {
+        return BackupCheck::Contradicted;
+    };
+    if disk_bytes.is_some_and(|bytes| array_offset.saturating_add(entry_bytes as u64) > bytes) {
+        return BackupCheck::Unknown;
+    }
+    let Some(array) = read_at(f, array_offset, entry_bytes) else {
+        return BackupCheck::Unknown;
+    };
+    if array.len() < entry_bytes {
+        return BackupCheck::Unknown;
+    }
+    if crc32(&array) != stored_ecrc {
+        return BackupCheck::Contradicted;
+    }
+    BackupCheck::Verified
+}
+
+/// Sector-size evidence for one GPT candidate: the checks
+/// that tie the header to the disk's actual LBA units,
+/// independent of incidental damage (CRCs, revision, GUID,
+/// backup contents, hybrid mirroring) that a planted header
+/// at the other offset can cause on the real side.
+///
+/// The load-bearing check is protective-count/alternate
+/// coherence: the protective entry covers LBA 1 through the
+/// backup header, so its count equals the alternate LBA in
+/// the disk's own units. A header planted at the other
+/// sector offset claims an alternate roughly 8x or 1/8x the
+/// protective count and fails this even on a truncated
+/// extract where both alternates lie beyond the supplied
+/// bytes. A saturated 0xffffffff count is accepted for
+/// either candidate (some writers always saturate); dual
+/// headers on such a disk are then both core-coherent and
+/// refused as ambiguous rather than guessed. Canonical entry geometry
+/// (array at LBA 2, last usable pinned by the alternate LBA
+/// and entry shape, alternate not inside the supplied disk)
+/// completes the core. `require_protective` distinguishes
+/// the exactly-one-protective requirement from the
+/// protective-absent shape used only to detect a complete
+/// GPT hiding behind an empty MBR candidate.
+fn probe_candidate_core(
+    buf: &[u8],
+    table: &PartitionTable,
+    sector: usize,
+    disk_bytes: Option<u64>,
+    require_protective: bool,
+) -> bool {
+    if table.kind == "MBR" {
+        return false;
+    }
+    let Some(geo) = table.gpt_geometry else {
+        return false;
+    };
+    let protective = protective_mbr_entries(buf);
+    if require_protective {
+        let [(first, count)] = protective.as_slice() else {
+            return false;
+        };
+        if *first != 1 || (*count != geo.alternate_lba.min(0xffff_ffff) && *count != 0xffff_ffff) {
+            return false;
+        }
+    } else if !protective.is_empty() {
+        return false;
+    }
+    // Header claims LBA1 as itself.
+    if buf.len() < sector + 32
+        || u64::from_le_bytes(buf[sector + 24..sector + 32].try_into().unwrap()) != 1
+    {
+        return false;
+    }
+    if geo.entry_count == 0
+        || geo.entry_count > 4096
+        || !(128..=4096).contains(&geo.entry_size)
+        || !geo.entry_size.is_power_of_two()
+        || geo.entries_lba != 2
+    {
+        return false;
+    }
+    let entry_sectors = (geo.entry_count as u64)
+        .saturating_mul(geo.entry_size as u64)
+        .div_ceil(sector as u64);
+    // First usable clears the primary array; last usable is
+    // pinned immediately before the backup array, which sits
+    // immediately before the alternate header.
+    if geo.first_usable_lba < geo.entries_lba.saturating_add(entry_sectors)
+        || geo.first_usable_lba > geo.last_usable_lba
+        || geo
+            .alternate_lba
+            .checked_sub(entry_sectors)
+            .and_then(|v| v.checked_sub(1))
+            != Some(geo.last_usable_lba)
+    {
+        return false;
+    }
+    if let Some(total) = disk_bytes
+        .map(|bytes| bytes / sector as u64)
+        .filter(|t| *t > 0)
+    {
+        let last = total - 1;
+        if geo.alternate_lba < last {
+            // Backup claimed inside the supplied bytes but not
+            // at their end: stale geometry or a grown disk.
+            return false;
+        }
+        if geo.alternate_lba == last && disk_bytes.is_some_and(|bytes| bytes % sector as u64 != 0) {
+            // The claimed final sector is only partially
+            // present; a real disk size is a sector multiple.
+            return false;
+        }
+        // Alternate beyond the supplied bytes is a truncated
+        // extract: the protective count, already required to
+        // equal the alternate LBA, is what discriminates.
+    }
+    true
+}
+
+/// Whether a GPT candidate fully cross-validates: core
+/// sector-size evidence plus the secondary structure a
+/// planted or spliced header typically gets wrong — exactly
+/// one non-bootable protective entry, clean or mirroring
+/// hybrid legacy entries (no ghost slots, no legacy range
+/// mirroring nothing), canonical header identity fields,
+/// partition ranges inside the usable range without overlap
+/// and with unique GUIDs, and a backup side that is not
+/// contradicted (and actually verified when the alternate
+/// LBA is the known final sector). Header/entries CRC
+/// mismatches alone do not defeat plausibility: a damaged
+/// real table must not lose to a CRC-valid stale header.
+fn probe_candidate_plausible(
+    buf: &[u8],
+    table: &PartitionTable,
+    sector: usize,
+    disk_bytes: Option<u64>,
+    backup: BackupCheck,
+) -> bool {
+    probe_candidate_plausible_inner(buf, table, sector, disk_bytes, backup, true)
+}
+
+fn probe_candidate_plausible_inner(
+    buf: &[u8],
+    table: &PartitionTable,
+    sector: usize,
+    disk_bytes: Option<u64>,
+    backup: BackupCheck,
+    require_protective: bool,
+) -> bool {
+    if !probe_candidate_core(buf, table, sector, disk_bytes, require_protective)
+        || backup == BackupCheck::Contradicted
+    {
+        return false;
+    }
+    let Some(geo) = table.gpt_geometry else {
+        return false;
+    };
+    if let Some(total) = disk_bytes
+        .map(|bytes| bytes / sector as u64)
+        .filter(|t| *t > 0)
+    {
+        if geo.alternate_lba == total - 1 && backup != BackupCheck::Verified {
+            // Full-size geometry whose backup side could not
+            // be verified is not plausible, however clean the
+            // primary header looks.
+            return false;
+        }
+    }
+    if buf.len() < 512.max(sector + 92) {
+        return false;
+    }
+    // Raw MBR slots: the protective entry is not bootable,
+    // empty slots are clean, and every hybrid legacy entry
+    // mirrors a GPT partition range in this candidate's
+    // units without overlapping another legacy entry.
+    let mut legacy_ranges: Vec<(u64, u64)> = Vec::new();
+    for i in 0..4 {
+        let e = &buf[446 + i * 16..446 + (i + 1) * 16];
+        let ty = e[4];
+        if ty == 0 {
+            if e.iter().any(|b| *b != 0) {
+                return false;
+            }
+            continue;
+        }
+        if ty == 0xee {
+            if !require_protective || e[0] != 0 {
+                return false;
+            }
+            continue;
+        }
+        if e[0] != 0 && e[0] != 0x80 {
+            return false;
+        }
+        let first = u32::from_le_bytes(e[8..12].try_into().unwrap()) as u64;
+        let count = u32::from_le_bytes(e[12..16].try_into().unwrap()) as u64;
+        if first == 0 || count == 0 {
+            return false;
+        }
+        let last = first + count - 1;
+        if legacy_ranges.iter().any(|&(f, l)| first <= l && f <= last) {
+            return false;
+        }
+        legacy_ranges.push((first, last));
+        let mirrored = table.partitions.iter().any(|p| {
+            first == p.first_lba
+                && (last == p.last_lba || (last >= (1u64 << 32) - 2 && p.last_lba > last))
+        });
+        if !mirrored {
+            return false;
+        }
+    }
+    // Header identity fields and reserved tail.
+    let h = &buf[sector..];
+    let header_size = u32::from_le_bytes(h[12..16].try_into().unwrap()) as usize;
+    if u32::from_le_bytes(h[8..12].try_into().unwrap()) != 0x0001_0000
+        || !(92..=sector).contains(&header_size)
+        || h[20..24].iter().any(|b| *b != 0)
+        || h[56..72].iter().all(|b| *b == 0)
+    {
+        return false;
+    }
+    let tail_end = (sector + sector).min(buf.len());
+    if sector + header_size < tail_end
+        && buf[sector + header_size..tail_end].iter().any(|b| *b != 0)
+    {
+        return false;
+    }
+    // Partition ranges inside the usable range, identified
+    // and non-overlapping.
+    let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(table.partitions.len());
+    for p in &table.partitions {
+        if p.unique_guid.is_none()
+            || p.first_lba < geo.first_usable_lba
+            || p.last_lba > geo.last_usable_lba
+            || p.first_lba > p.last_lba
+        {
+            return false;
+        }
+        ranges.push((p.first_lba, p.last_lba));
+    }
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|w| w[1].0 <= w[0].1) {
+        return false;
+    }
+    true
+}
+
 /// Read-only header probe of a device path (never writes). Errors are
 /// honest strings (permission, not a device, short read).
 pub fn probe_partition_table(path: &str) -> Result<PartitionTable, String> {
@@ -487,10 +1135,33 @@ pub fn probe_partition_table(path: &str) -> Result<PartitionTable, String> {
 }
 /// Probe returning the sector size that actually parsed, so
 /// callers plan in the right LBA units instead of guessing.
+///
+/// Sector size is ambiguous from the head bytes alone: a stale
+/// or crafted GPT header can sit at the other sector offset
+/// (byte 512 inside a 4Kn LBA0, byte 4096 inside a 512-sector
+/// entry array or partition) with CRCs that verify, because
+/// CRC32 is forgeable and stale headers keep valid CRCs.
+/// Candidates are therefore cross-validated in two tiers
+/// (see `probe_candidate_core` / `probe_candidate_plausible`):
+/// core sector-size evidence — exactly one protective entry
+/// whose count equals the alternate LBA in the candidate's
+/// own units, canonical entry geometry, alternate LBA not
+/// inside the supplied disk — decides between two GPT
+/// headers, and full plausibility additionally requires the
+/// hybrid/backup/identity structure to agree. CRC agreement
+/// never decides: exactly one core-coherent candidate wins
+/// despite secondary damage, both or neither core-coherent
+/// is refused as ambiguous rather than guessed, and a GPT
+/// candidate without exactly one protective entry never
+/// outranks a real MBR table.
 pub fn probe_partition_table_with_sector_size(
     path: &str,
 ) -> Result<(PartitionTable, usize), String> {
     use std::io::Read;
+    // Error strings embed the path once, display-safe: a
+    // secret-shaped or control/format-bearing path must not
+    // leak or spoof a log line through a probe error.
+    let shown_path = crate::display_safe(path);
     // Open nonblocking first, then fstat the opened file: a path
     // swapped to a FIFO between stat and open must not block, and
     // only regular files / block devices are probed.
@@ -508,20 +1179,30 @@ pub fn probe_partition_table_with_sector_size(
         let nonblock = 0x0004;
         opts.custom_flags(nonblock);
     }
-    let mut f = opts.open(path).map_err(|e| format!("open {path}: {e}"))?;
+    let mut f = opts
+        .open(path)
+        .map_err(|e| format!("open {shown_path}: {e}"))?;
+    let mut disk_bytes: Option<u64> = None;
     {
-        let md = f.metadata().map_err(|e| format!("stat {path}: {e}"))?;
+        let md = f
+            .metadata()
+            .map_err(|e| format!("stat {shown_path}: {e}"))?;
+        if md.is_file() && md.len() > 0 {
+            disk_bytes = Some(md.len());
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileTypeExt as _;
             let ft = md.file_type();
             if !(ft.is_file() || ft.is_block_device()) {
-                return Err(format!("{path} is not a regular file or block device"));
+                return Err(format!(
+                    "{shown_path} is not a regular file or block device"
+                ));
             }
         }
         #[cfg(not(unix))]
         if !md.is_file() {
-            return Err(format!("{path} is not a regular file"));
+            return Err(format!("{shown_path} is not a regular file"));
         }
     }
     let mut buf = vec![0u8; 1024 * 1024];
@@ -530,30 +1211,163 @@ pub fn probe_partition_table_with_sector_size(
         match f.read(&mut buf[n..]) {
             Ok(0) => break,
             Ok(m) => n += m,
-            Err(e) => return Err(format!("read {path}: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read {shown_path}: {e}")),
         }
     }
     buf.truncate(n);
+    if disk_bytes.is_none() {
+        // Block devices report a zero metadata length; seeking
+        // to the end yields the device size where the platform
+        // supports it. Failure leaves the size unknown and the
+        // geometry checks that need it neutral.
+        use std::io::{Seek, SeekFrom};
+        disk_bytes = f.seek(SeekFrom::End(0)).ok().filter(|bytes| *bytes > 0);
+    }
     // 4Kn disks place the GPT header at LBA1 = byte 4096;
     // trying only 512-byte sectors reports "no signature" for
-    // a valid protective-MBR/GPT disk.
-    // A real 4Kn header at byte 4096 wins over a crafted/leftover
-    // header at byte 512 inside LBA0.
-    let order: [usize; 2] = if buf.len() >= 4104 && &buf[4096..4104] == b"EFI PART" {
-        [4096, 512]
-    } else {
-        [512, 4096]
-    };
-    for sector in order {
+    // a valid protective-MBR/GPT disk. Both offsets are tried
+    // and cross-validated; neither wins by position, CRC, or
+    // an incidental score.
+    struct Candidate {
+        table: PartitionTable,
+        sector: usize,
+        core: bool,
+        plausible: bool,
+        backup: BackupCheck,
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for sector in [512usize, 4096] {
         if let Some(t) = parse_partition_table(&buf, sector) {
-            return Ok((t, sector));
+            let backup = match t.gpt_geometry {
+                Some(geo) if t.kind != "MBR" => {
+                    probe_backup_header(&mut f, &buf, sector, geo.alternate_lba, disk_bytes)
+                }
+                _ => BackupCheck::Unknown,
+            };
+            let core = probe_candidate_core(&buf, &t, sector, disk_bytes, true);
+            let plausible = probe_candidate_plausible(&buf, &t, sector, disk_bytes, backup);
+            candidates.push(Candidate {
+                table: t,
+                sector,
+                core,
+                plausible,
+                backup,
+            });
         }
     }
-    Err(format!("no MBR/GPT signature in first {n} bytes of {path}"))
+    let mut chosen = if candidates.len() == 2 {
+        let b = candidates.pop().unwrap();
+        let a = candidates.pop().unwrap();
+        let a_gpt = a.table.kind != "MBR";
+        let b_gpt = b.table.kind != "MBR";
+        if a_gpt && b_gpt {
+            // Exactly one core-coherent candidate wins, however
+            // much secondary damage it carries: the other
+            // header's alternate LBA disagrees with the
+            // protective count in its own units, so it is the
+            // stale/planted one. Both core-coherent (saturated
+            // protective count on a huge disk, or a fully
+            // crafted second geometry) and neither
+            // core-coherent (duplicate/missing protective
+            // entry, grown disk plus planted header, ...) are
+            // genuinely ambiguous: refuse rather than guess
+            // the LBA units from CRCs or warning counts.
+            match (a.core, b.core) {
+                (true, false) => a,
+                (false, true) => b,
+                (both, _) => {
+                    return Err(format!(
+                        "ambiguous partition table in {shown_path}: GPT headers at both 512- and \
+                         4096-byte sector offsets {} core geometry \
+                         (protective count/alternate LBA coherence); refusing to guess \
+                         the sector size",
+                        if both {
+                            "both cross-validate"
+                        } else {
+                            "neither cross-validates"
+                        }
+                    ));
+                }
+            }
+        } else if a_gpt != b_gpt {
+            let (gpt, mbr) = if a_gpt { (a, b) } else { (b, a) };
+            if gpt.core {
+                gpt
+            } else if mbr.table.partitions.is_empty()
+                && probe_candidate_plausible_inner(
+                    &buf, &gpt.table, gpt.sector, disk_bytes, gpt.backup, false,
+                )
+            {
+                // A GPT that fully cross-validates except for
+                // the missing protective entry (backup verified
+                // at full size; beyond the bytes on a truncated
+                // extract),
+                // against an empty MBR: returning the empty
+                // MBR would hide the GPT, returning the GPT
+                // would trust a spec-invalid layout.
+                return Err(format!(
+                    "ambiguous partition table in {shown_path}: complete GPT at the {}-byte \
+                     sector offset has no protective MBR entry and the MBR candidate \
+                     is empty; refusing to guess the sector size",
+                    gpt.sector
+                ));
+            } else {
+                // A GPT candidate without exactly one protective
+                // entry is spec-invalid and never outranks a
+                // real MBR table, however valid its CRCs are.
+                mbr
+            }
+        } else {
+            // Plain MBR parses at both offsets; MBR LBA units
+            // are 512-byte sectors by definition.
+            if a.sector == 512 {
+                a
+            } else {
+                b
+            }
+        }
+    } else if let Some(c) = candidates.pop() {
+        if c.table.kind != "MBR" {
+            // Exactly one protective entry is a requirement,
+            // not a preference: a sole GPT header with zero or
+            // duplicate protective entries is refused. Other
+            // sole-candidate damage (grown disk, contradicted
+            // backup, incoherent protective/alternate geometry)
+            // is returned for diagnosis with warnings, which
+            // block planning downstream.
+            let protective_count = protective_mbr_entries(&buf).len();
+            if protective_count != 1 {
+                return Err(format!(
+                    "refusing partition table in {shown_path}: GPT header at the {}-byte \
+                     sector offset has {protective_count} protective MBR entries; \
+                     exactly one is required",
+                    c.sector
+                ));
+            }
+        }
+        c
+    } else {
+        return Err(format!(
+            "no MBR/GPT signature in first {n} bytes of {shown_path}"
+        ));
+    };
+    if chosen.table.kind != "MBR" && !chosen.plausible && chosen.table.warnings.is_empty() {
+        // Never hand back a warning-free table that failed
+        // full cross-validation (e.g. a contradicted backup
+        // side the parser cannot see): parser warnings are
+        // the planning blocker downstream.
+        chosen.table.warnings.push(
+            "GPT geometry does not fully cross-validate against the protective MBR, \
+             alternate/backup LBA and hybrid entries; manual review before planning"
+                .into(),
+        );
+    }
+    Ok((chosen.table, chosen.sector))
 }
 
 // ---------- fstab ----------
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FstabEntry {
     pub spec: String,
     pub mount_point: String,
@@ -561,6 +1375,18 @@ pub struct FstabEntry {
     pub options: Vec<String>,
     pub dump: u32,
     pub pass: u32,
+}
+impl std::fmt::Debug for FstabEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FstabEntry")
+            .field("spec", &crate::debug_redacted(&self.spec))
+            .field("mount_point", &crate::debug_redacted(&self.mount_point))
+            .field("fs_type", &crate::debug_redacted(&self.fs_type))
+            .field("options", &crate::debug_redacted_list(&self.options))
+            .field("dump", &self.dump)
+            .field("pass", &self.pass)
+            .finish()
+    }
 }
 impl FstabEntry {
     pub fn is_swap(&self) -> bool {
@@ -710,9 +1536,31 @@ pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
             .filter(|o| !o.is_empty())
             .map(str::to_string)
             .collect();
+        // A spec carrying whitespace (decoded \040, or a
+        // percent-encoded space/tab/newline/CR) is free text,
+        // not a single mount source: decode the percent forms
+        // to spaces and run the display-text redactor, which
+        // tracks secret continuation fragments across the
+        // whitespace. A whitespace-free spec keeps the
+        // mount-source redactor, preserving innocent shapes
+        // like `UUID=<guid>` and `LABEL=MyPassport`.
+        let spec_decoded = spec
+            .replace("%20", " ")
+            .replace("%09", " ")
+            .replace("%0a", " ")
+            .replace("%0A", " ")
+            .replace("%0d", " ")
+            .replace("%0D", " ");
+        let spec = if spec.contains(char::is_whitespace) || spec_decoded != spec {
+            crate::redact_display_text(&spec_decoded, 4096)
+        } else {
+            crate::redact_mount_source(&spec)
+        };
         out.push(FstabEntry {
-            spec: crate::redact_mount_source(&spec),
-            mount_point,
+            spec,
+            // Mount points can carry secret-shaped segments
+            // (`/mnt/password=...`, userinfo); never store raw.
+            mount_point: crate::redact_display_text(&mount_point, 4096),
             fs_type: f[2].into(),
             options,
             dump,
@@ -784,12 +1632,25 @@ pub fn read_fstab() -> Vec<FstabEntry> {
 }
 
 // ---------- prefs + i18n ----------
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DiskPrefs {
     pub theme: String,
     pub locale: String,
     pub selected_disk: Option<String>,
     pub show_pseudo: bool,
+}
+impl std::fmt::Debug for DiskPrefs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskPrefs")
+            .field("theme", &crate::debug_redacted(&self.theme))
+            .field("locale", &crate::debug_redacted(&self.locale))
+            .field(
+                "selected_disk",
+                &crate::debug_redacted_opt(&self.selected_disk),
+            )
+            .field("show_pseudo", &self.show_pseudo)
+            .finish()
+    }
 }
 impl Default for DiskPrefs {
     fn default() -> Self {
@@ -803,19 +1664,24 @@ impl Default for DiskPrefs {
 }
 impl DiskPrefs {
     pub fn serialize(&self) -> String {
-        fn clean(s: &str) -> String {
-            // Never mint a different value by stripping/truncating:
-            // invalid values serialise empty (parse then defaults).
-            if s.chars().count() > 128 || s.chars().any(|c| c.is_control()) {
-                String::new()
-            } else {
-                s.to_string()
-            }
-        }
+        // Same allowlists as `parse`: a hand-built theme/locale
+        // outside them (secret-shaped or otherwise) serialises
+        // empty, never verbatim; parse then defaults. Never
+        // mint a different value by stripping/truncating.
+        let theme = if ["light", "dark", "glass"].contains(&self.theme.as_str()) {
+            self.theme.as_str()
+        } else {
+            ""
+        };
+        let locale = if ["en", "fr", "de", "es"].contains(&self.locale.as_str()) {
+            self.locale.as_str()
+        } else {
+            ""
+        };
         format!(
             "theme={}\nlocale={}\nselected_disk={}\nshow_pseudo={}\n",
-            clean(&self.theme),
-            clean(&self.locale),
+            theme,
+            locale,
             self.selected_disk
                 .as_deref()
                 .filter(|d| crate::clean_device_name(d))
@@ -1944,7 +2810,7 @@ mod audit_geometry_tests {
     #[test]
     fn gpt_geometry_raw_type_and_attributes_preserved() {
         let mut img = super::tests::gpt_image();
-        img[1024 + 48] = 0b111; // required|hidden|no-automount
+        img[1024 + 48] = 0b111; // required|no-block-IO|legacy-bootable
         let t = parse_partition_table(&img, 512).unwrap();
         let g = t.gpt_geometry.expect("geometry");
         assert_eq!((g.entry_count, g.entry_size, g.entries_lba), (128, 128, 2));
@@ -2005,5 +2871,1043 @@ mod audit_geometry_tests {
         let w = overlap_warnings(&parts, "GPT");
         assert_eq!(w.len(), MAX_REPORTED_OVERLAPS + 1);
         assert!(w.last().unwrap().contains("19900"));
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    #[test]
+    fn guid_helpers_refuse_non_guid_lengths() {
+        assert_eq!(guid_string(&[0u8; 17]), "");
+        assert_eq!(guid_string(&[0u8; 15]), "");
+        assert_eq!(gpt_type_name(&"A".repeat(10_000)), "Unknown type");
+        assert_eq!(
+            gpt_type_name("c12a7328-f81f-11d2-ba4b-00a0c93ec93b"),
+            "EFI System"
+        );
+    }
+
+    #[test]
+    fn gpt_zero_entries_and_usable_overlap_warn() {
+        let mut img = super::tests::gpt_image();
+        img[512 + 80..512 + 84].copy_from_slice(&0u32.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(
+            t.warnings.iter().any(|w| w.contains("entry count is 0")),
+            "{:?}",
+            t.warnings
+        );
+
+        let mut img = super::tests::gpt_image();
+        img[512 + 32..512 + 40].copy_from_slice(&100_000u64.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(
+            t.warnings.iter().any(|w| w.contains("backup header")),
+            "{:?}",
+            t.warnings
+        );
+    }
+
+    #[test]
+    fn mbr_range_past_addressable_space_warns() {
+        let mut img = vec![0u8; 512];
+        img[510] = 0x55;
+        img[511] = 0xaa;
+        img[446 + 4] = 0x83;
+        img[446 + 8..446 + 12].copy_from_slice(&0xffff_fff0u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&0x100u32.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(
+            t.warnings.iter().any(|w| w.contains("addressable")),
+            "{:?}",
+            t.warnings
+        );
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    #[test]
+    fn zero_and_duplicate_guids_are_not_identities() {
+        // Fixture disk/unique GUIDs are all zero: no identity.
+        let t = parse_partition_table(&super::tests::gpt_image(), 512).unwrap();
+        assert_eq!(t.disk_guid, None);
+        assert_eq!(t.partitions[0].unique_guid, None);
+        // Same unique GUID on two entries poisons both.
+        let mut img = super::tests::gpt_image();
+        let guid = [7u8; 16];
+        img[1024 + 16..1024 + 32].copy_from_slice(&guid);
+        let e2 = 1024 + 128;
+        let type_guid = img[1024..1024 + 16].to_vec();
+        img[e2..e2 + 16].copy_from_slice(&type_guid);
+        img[e2 + 16..e2 + 32].copy_from_slice(&guid);
+        img[e2 + 32..e2 + 40].copy_from_slice(&8192u64.to_le_bytes());
+        img[e2 + 40..e2 + 48].copy_from_slice(&16383u64.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert_eq!(t.partitions.len(), 2);
+        assert!(t.partitions.iter().all(|p| p.unique_guid.is_none()));
+        assert!(
+            t.warnings
+                .iter()
+                .any(|w| w.contains("duplicate unique GUID")),
+            "{:?}",
+            t.warnings
+        );
+    }
+
+    #[test]
+    fn gpt_legacy_bootable_attribute_bit() {
+        let mut img = super::tests::gpt_image();
+        img[1024 + 48] = 0b100; // legacy BIOS bootable
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(t.partitions[0].bootable);
+        img[1024 + 48] = 0b010; // no-block-IO is not bootable
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(!t.partitions[0].bootable);
+    }
+
+    #[test]
+    fn gpt_entry_array_overlapping_header_refused() {
+        let mut img = super::tests::gpt_image();
+        img[512 + 72..512 + 80].copy_from_slice(&1u64.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        // Header bytes must not be fabricated into partitions.
+        assert!(t.partitions.is_empty(), "{:?}", t.partitions);
+        assert_eq!(t.entries_crc_ok, None);
+        assert!(
+            t.warnings.iter().any(|w| w.contains("overlaps MBR/header")),
+            "{:?}",
+            t.warnings
+        );
+        // Array past the usable range is named as such.
+        let mut img = super::tests::gpt_image();
+        img[512 + 48..512 + 56].copy_from_slice(&100u64.to_le_bytes());
+        img[512 + 32..512 + 40].copy_from_slice(&1000u64.to_le_bytes());
+        img[512 + 72..512 + 80].copy_from_slice(&200u64.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(
+            t.warnings
+                .iter()
+                .any(|w| w.contains("past the last usable")),
+            "{:?}",
+            t.warnings
+        );
+    }
+
+    #[test]
+    fn hybrid_mbr_must_mirror_gpt_and_extended_rules() {
+        // Legacy entry pointing nowhere in the GPT.
+        let mut img = super::tests::gpt_image();
+        img[462 + 4] = 0x83;
+        img[462 + 8..462 + 12].copy_from_slice(&9999u32.to_le_bytes());
+        img[462 + 12..462 + 16].copy_from_slice(&100u32.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert_eq!(t.kind, "hybrid");
+        assert!(
+            t.warnings.iter().any(|w| w.contains("does not mirror")),
+            "{:?}",
+            t.warnings
+        );
+        // Exact mirror of the GPT partition (2048..4095): clean.
+        let mut img = super::tests::gpt_image();
+        img[462 + 4] = 0x83;
+        img[462 + 8..462 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        img[462 + 12..462 + 16].copy_from_slice(&2048u32.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(
+            !t.warnings.iter().any(|w| w.contains("does not mirror")),
+            "{:?}",
+            t.warnings
+        );
+        // Two extended containers, one bootable.
+        let mut img = vec![0u8; 512];
+        img[510] = 0x55;
+        img[511] = 0xaa;
+        img[446] = 0x80;
+        img[446 + 4] = 0x0f;
+        img[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&4096u32.to_le_bytes());
+        img[462 + 4] = 0x05;
+        img[462 + 8..462 + 12].copy_from_slice(&8192u32.to_le_bytes());
+        img[462 + 12..462 + 16].copy_from_slice(&4096u32.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(
+            t.warnings.iter().any(|w| w.contains("extended entries")),
+            "{:?}",
+            t.warnings
+        );
+        assert!(
+            t.warnings
+                .iter()
+                .any(|w| w.contains("extended entry 1 is marked bootable")),
+            "{:?}",
+            t.warnings
+        );
+    }
+
+    #[test]
+    fn truncated_gpt_header_and_crc_unknown() {
+        // Signature present, header truncated: not a plain MBR.
+        let img = super::tests::gpt_image();
+        assert!(parse_partition_table(&img[..512 + 50], 512).is_none());
+        // Header size valid but supplied bytes end inside it:
+        // CRC unknown (None), not a proven mismatch.
+        let mut img = super::tests::gpt_image();
+        img[512 + 12..512 + 16].copy_from_slice(&512u32.to_le_bytes());
+        let t = parse_partition_table(&img[..512 + 200], 512).unwrap();
+        assert_eq!(t.header_crc_ok, None);
+        assert!(
+            t.warnings.iter().any(|w| w.contains("header truncated")),
+            "{:?}",
+            t.warnings
+        );
+    }
+
+    #[test]
+    fn gpt_name_redacted_and_reserved_tails_warn() {
+        let mut img = super::tests::gpt_image();
+        for (i, u) in "password=hunter2".encode_utf16().enumerate() {
+            img[1024 + 56 + i * 2..1024 + 58 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        img[512 + 100] = 1; // nonzero past the 92-byte header
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(
+            !t.partitions[0].name.contains("hunter2"),
+            "{}",
+            t.partitions[0].name
+        );
+        assert!(
+            t.warnings.iter().any(|w| w.contains("reserved tail")),
+            "{:?}",
+            t.warnings
+        );
+        // Entry padding past 128 bytes (entry_size 256).
+        let mut img = super::tests::gpt_image();
+        img[512 + 84..512 + 88].copy_from_slice(&256u32.to_le_bytes());
+        img[1024 + 200] = 9;
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(
+            t.warnings.iter().any(|w| w.contains("entry padding")),
+            "{:?}",
+            t.warnings
+        );
+    }
+
+    #[test]
+    fn probe_prefers_crc_valid_sector_size() {
+        // Real 512-sector GPT with a 2-entry array; a planted
+        // signature at byte 4096 (the 4Kn header offset) must
+        // not win over coherent geometry. The shared fixture's
+        // header is completed to a core-coherent truncated
+        // extract: protective count == alternate LBA, my-LBA
+        // 1, revision 1.0, nonzero GUIDs, last usable pinned
+        // by the alternate LBA (2 entries = 1 entry sector).
+        let mut img = super::tests::gpt_image();
+        img[446 + 12..446 + 16].copy_from_slice(&100000u32.to_le_bytes());
+        img[512 + 8..512 + 12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        img[512 + 24..512 + 32].copy_from_slice(&1u64.to_le_bytes());
+        img[512 + 32..512 + 40].copy_from_slice(&100000u64.to_le_bytes());
+        img[512 + 48..512 + 56].copy_from_slice(&99998u64.to_le_bytes());
+        img[512 + 56..512 + 72].copy_from_slice(&[0x11; 16]);
+        img[1024 + 16..1024 + 32].copy_from_slice(&[0x22; 16]);
+        img[512 + 80..512 + 84].copy_from_slice(&2u32.to_le_bytes());
+        let ecrc = crc32(&img[1024..1024 + 256]);
+        img[512 + 88..512 + 92].copy_from_slice(&ecrc.to_le_bytes());
+        img[512 + 16..512 + 20].copy_from_slice(&[0; 4]);
+        let hcrc = crc32(&img[512..512 + 92]);
+        img[512 + 16..512 + 20].copy_from_slice(&hcrc.to_le_bytes());
+        img[4096..4104].copy_from_slice(b"EFI PART");
+        let dir =
+            std::env::temp_dir().join(format!("crabby-diskmgr-depth2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("img");
+        std::fs::write(&path, &img).unwrap();
+        let (t, sector) = probe_partition_table_with_sector_size(path.to_str().unwrap()).unwrap();
+        assert_eq!(sector, 512);
+        assert_eq!(t.partitions.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod remy_table_tests {
+    use super::*;
+
+    const LINUX_GUID: [u8; 16] = [
+        0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d,
+        0xe4,
+    ];
+    // 8 entries x 128 bytes in every fixture below.
+    const ENTRY_BYTES: usize = 8 * 128;
+
+    fn fix_header_crc(img: &mut [u8], hdr_off: usize) {
+        img[hdr_off + 16..hdr_off + 20].copy_from_slice(&[0; 4]);
+        let crc = crc32(&img[hdr_off..hdr_off + 92]);
+        img[hdr_off + 16..hdr_off + 20].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    fn fix_entries_and_header_crc(img: &mut [u8], hdr_off: usize, entries_off: usize) {
+        let ecrc = crc32(&img[entries_off..entries_off + ENTRY_BYTES]);
+        img[hdr_off + 88..hdr_off + 92].copy_from_slice(&ecrc.to_le_bytes());
+        fix_header_crc(img, hdr_off);
+    }
+
+    /// Write one GPT side (header + entry array with a single
+    /// Linux partition) with valid header/entries CRCs.
+    #[allow(clippy::too_many_arguments)]
+    fn write_gpt_side(
+        img: &mut [u8],
+        hdr_off: usize,
+        entries_off: usize,
+        hdr_lba: u64,
+        alt_lba: u64,
+        entries_lba: u64,
+        first_usable: u64,
+        last_usable: u64,
+        part: (u64, u64),
+        disk_guid_byte: u8,
+    ) {
+        let e = entries_off;
+        img[e..e + 16].copy_from_slice(&LINUX_GUID);
+        img[e + 16..e + 32].copy_from_slice(&[disk_guid_byte.wrapping_add(1); 16]);
+        img[e + 32..e + 40].copy_from_slice(&part.0.to_le_bytes());
+        img[e + 40..e + 48].copy_from_slice(&part.1.to_le_bytes());
+        let h = hdr_off;
+        img[h..h + 8].copy_from_slice(b"EFI PART");
+        img[h + 8..h + 12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        img[h + 12..h + 16].copy_from_slice(&92u32.to_le_bytes());
+        img[h + 24..h + 32].copy_from_slice(&hdr_lba.to_le_bytes());
+        img[h + 32..h + 40].copy_from_slice(&alt_lba.to_le_bytes());
+        img[h + 40..h + 48].copy_from_slice(&first_usable.to_le_bytes());
+        img[h + 48..h + 56].copy_from_slice(&last_usable.to_le_bytes());
+        img[h + 56..h + 72].copy_from_slice(&[disk_guid_byte; 16]);
+        img[h + 72..h + 80].copy_from_slice(&entries_lba.to_le_bytes());
+        img[h + 80..h + 84].copy_from_slice(&8u32.to_le_bytes());
+        img[h + 84..h + 88].copy_from_slice(&128u32.to_le_bytes());
+        fix_entries_and_header_crc(img, hdr_off, entries_off);
+    }
+
+    /// A clean, warning-free GPT image: protective MBR sized to
+    /// the disk, canonical geometry, matching backup side.
+    fn clean_gpt_image(sector: usize, total: usize) -> Vec<u8> {
+        let mut img = vec![0u8; sector * total];
+        img[446 + 4] = 0xee;
+        img[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&((total - 1) as u32).to_le_bytes());
+        img[510] = 0x55;
+        img[511] = 0xaa;
+        let entry_sectors = ENTRY_BYTES.div_ceil(sector);
+        let first_usable = (2 + entry_sectors) as u64;
+        let last_usable = (total - entry_sectors - 2) as u64;
+        let part = (
+            (1024 * 1024 / sector) as u64,
+            (2 * 1024 * 1024 / sector - 1) as u64,
+        );
+        write_gpt_side(
+            &mut img,
+            sector,
+            2 * sector,
+            1,
+            (total - 1) as u64,
+            2,
+            first_usable,
+            last_usable,
+            part,
+            0x11,
+        );
+        let backup_entries_lba = total - 1 - entry_sectors;
+        write_gpt_side(
+            &mut img,
+            (total - 1) * sector,
+            backup_entries_lba * sector,
+            (total - 1) as u64,
+            1,
+            backup_entries_lba as u64,
+            first_usable,
+            last_usable,
+            part,
+            0x11,
+        );
+        img
+    }
+
+    fn probe_image(img: &[u8], slug: &str) -> Result<(PartitionTable, usize), String> {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-diskmgr-remy-{slug}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("img");
+        std::fs::write(&path, img).unwrap();
+        let result = probe_partition_table_with_sector_size(path.to_str().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+
+    #[test]
+    fn legacy_bootable_gpt_is_consistent_and_warning_free() {
+        let mut img = clean_gpt_image(512, 20000);
+        img[1024 + 48] = 0b100; // legacy-BIOS-bootable attribute
+        fix_entries_and_header_crc(&mut img, 512, 1024);
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert_eq!(t.kind, "GPT");
+        assert!(t.partitions[0].bootable);
+        assert_eq!(
+            t.partitions[0].bootable,
+            t.partitions[0].attributes & GPT_ATTR_LEGACY_BOOTABLE != 0
+        );
+        assert!(t.warnings.is_empty(), "{:?}", t.warnings);
+
+        // Legacy-bootable is a per-entry GPT attribute, not
+        // the MBR single-boot-flag rule: a second such
+        // partition is likewise represented, not warned about.
+        let e2 = 1024 + 128;
+        img[e2..e2 + 16].copy_from_slice(&LINUX_GUID);
+        img[e2 + 16..e2 + 32].copy_from_slice(&[0x66; 16]);
+        img[e2 + 32..e2 + 40].copy_from_slice(&8192u64.to_le_bytes());
+        img[e2 + 40..e2 + 48].copy_from_slice(&12287u64.to_le_bytes());
+        img[e2 + 48] = 0b100;
+        fix_entries_and_header_crc(&mut img, 512, 1024);
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert_eq!(t.partitions.len(), 2);
+        assert!(t.partitions.iter().all(|p| p.bootable));
+        assert!(t.warnings.is_empty(), "{:?}", t.warnings);
+
+        // Protective boot flag + one bootable hybrid legacy
+        // entry: the protective entry is not a second bootable
+        // partition.
+        let mut img = clean_gpt_image(512, 20000);
+        img[446] = 0x80; // protective entry boot flag
+        img[462] = 0x80; // hybrid legacy entry, mirrors partition
+        img[462 + 4] = 0x83;
+        img[462 + 8..462 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        img[462 + 12..462 + 16].copy_from_slice(&2048u32.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert_eq!(t.kind, "hybrid");
+        assert!(
+            t.warnings
+                .iter()
+                .any(|w| w.contains("protective MBR entry 1 is marked bootable")),
+            "{:?}",
+            t.warnings
+        );
+        assert!(
+            !t.warnings
+                .iter()
+                .any(|w| w.contains("MBR entries marked bootable")),
+            "{:?}",
+            t.warnings
+        );
+    }
+
+    #[test]
+    fn probe_stale_4096_crc_valid_does_not_win_over_real_512() {
+        let mut img = clean_gpt_image(512, 20000);
+        // Damage the real entries CRC (partition name byte) so
+        // CRC score alone would prefer the stale header.
+        img[1024 + 56] = b'A';
+        // Stale/forged 4Kn header at byte 4096, entries at
+        // 8192, both CRCs valid, geometry for a smaller disk.
+        write_gpt_side(&mut img, 4096, 8192, 1, 999, 2, 3, 997, (100, 200), 0x33);
+        let stale = parse_partition_table(&img, 4096).unwrap();
+        assert_eq!(stale.header_crc_ok, Some(true));
+        assert_eq!(stale.entries_crc_ok, Some(true));
+
+        let (t, sector) = probe_image(&img, "stale4096").unwrap();
+        assert_eq!(sector, 512);
+        assert_eq!(t.partitions[0].first_lba, 2048);
+        assert_eq!(t.entries_crc_ok, Some(false));
+    }
+
+    #[test]
+    fn probe_stale_512_crc_valid_does_not_win_over_real_4096() {
+        let mut img = clean_gpt_image(4096, 2500);
+        img[8192 + 56] = b'A'; // damage real entries CRC
+                               // Stale 512-sector header inside the 4Kn LBA0, alternate
+                               // LBA even matching the byte size in 512 units.
+        write_gpt_side(
+            &mut img,
+            512,
+            1024,
+            1,
+            19999,
+            2,
+            4,
+            19996,
+            (2048, 4095),
+            0x44,
+        );
+        let stale = parse_partition_table(&img, 512).unwrap();
+        assert_eq!(stale.header_crc_ok, Some(true));
+        assert_eq!(stale.entries_crc_ok, Some(true));
+
+        let (t, sector) = probe_image(&img, "stale512").unwrap();
+        assert_eq!(sector, 4096);
+        assert_eq!(t.partitions[0].first_lba, 256);
+        assert_eq!(t.entries_crc_ok, Some(false));
+    }
+
+    #[test]
+    fn probe_forged_gpt_without_protective_does_not_win_over_mbr() {
+        let mut img = vec![0u8; 512 * 20000];
+        img[440..444].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        img[446] = 0x80;
+        img[446 + 4] = 0x83;
+        img[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&4096u32.to_le_bytes());
+        img[510] = 0x55;
+        img[511] = 0xaa;
+        // Complete forged 4Kn GPT (primary + backup, valid
+        // CRCs, geometry matching the file) but no protective
+        // MBR entry.
+        write_gpt_side(&mut img, 4096, 8192, 1, 2499, 2, 3, 2497, (100, 200), 0x55);
+        write_gpt_side(
+            &mut img,
+            2499 * 4096,
+            2498 * 4096,
+            2499,
+            1,
+            2498,
+            3,
+            2497,
+            (100, 200),
+            0x55,
+        );
+        let forged = parse_partition_table(&img, 4096).unwrap();
+        assert_eq!(forged.header_crc_ok, Some(true));
+        assert_eq!(forged.entries_crc_ok, Some(true));
+
+        let (t, sector) = probe_image(&img, "forged-gpt").unwrap();
+        assert_eq!(sector, 512);
+        assert_eq!(t.kind, "MBR");
+        assert_eq!(t.partitions[0].type_name, "Linux");
+    }
+
+    #[test]
+    fn probe_equally_valid_gpt_headers_refused_ambiguous() {
+        // Truncated extract carrying canonical, CRC-valid GPT
+        // headers at both sector offsets, with a saturated
+        // protective count that discriminates neither
+        // alternate LBA: both geometries cross-validate, so
+        // probe refuses instead of guessing.
+        let mut img = vec![0u8; 64 * 1024];
+        img[446 + 4] = 0xee;
+        img[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        img[510] = 0x55;
+        img[511] = 0xaa;
+        write_gpt_side(
+            &mut img,
+            512,
+            1024,
+            1,
+            100000,
+            2,
+            4,
+            99997,
+            (2048, 4095),
+            0x11,
+        );
+        write_gpt_side(
+            &mut img,
+            4096,
+            8192,
+            1,
+            12500,
+            2,
+            3,
+            12498,
+            (256, 511),
+            0x11,
+        );
+        let err = probe_image(&img, "ambiguous").unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+    }
+
+    #[test]
+    fn probe_dual_geometry_ambiguous_despite_score_gap() {
+        // Both geometries cross-validate (saturated
+        // protective count discriminates neither alternate
+        // LBA), but incidental terms differ: one side's
+        // entries CRC is damaged. Guessing by CRC/score would
+        // plan in possibly wrong LBA units, so dual-core
+        // geometry is ambiguous regardless of the CRC gap.
+        let mut img = vec![0u8; 64 * 1024];
+        img[446 + 4] = 0xee;
+        img[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        img[510] = 0x55;
+        img[511] = 0xaa;
+        write_gpt_side(
+            &mut img,
+            512,
+            1024,
+            1,
+            100000,
+            2,
+            4,
+            99997,
+            (2048, 4095),
+            0x11,
+        );
+        write_gpt_side(
+            &mut img,
+            4096,
+            8192,
+            1,
+            12500,
+            2,
+            3,
+            12498,
+            (256, 511),
+            0x11,
+        );
+        // Damage the 512-side entries CRC (partition name
+        // byte): CRC agreement now differs, core geometry
+        // coherence does not.
+        img[1024 + 56] = b'A';
+        assert_eq!(
+            parse_partition_table(&img, 512).unwrap().entries_crc_ok,
+            Some(false)
+        );
+        assert_eq!(
+            parse_partition_table(&img, 4096).unwrap().entries_crc_ok,
+            Some(true)
+        );
+        let err = probe_image(&img, "dual-geometry").unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+    }
+
+    #[test]
+    fn probe_truncated_extract_planted_other_sector_does_not_block_real() {
+        // Truncated head extract of a 4Kn disk: the protective
+        // count (2499) equals the real alternate LBA in 4096
+        // units, but not the planted 512 header's alternate
+        // (19999). Count/alternate coherence in the candidate's
+        // own units discriminates even though both alternates
+        // are beyond the supplied bytes.
+        let mut img = clean_gpt_image(4096, 2500);
+        img.truncate(64 * 1024);
+        write_gpt_side(
+            &mut img,
+            512,
+            1024,
+            1,
+            19999,
+            2,
+            4,
+            19996,
+            (2048, 4095),
+            0x44,
+        );
+        let (t, sector) = probe_image(&img, "trunc-planted512").unwrap();
+        assert_eq!(sector, 4096);
+        assert_eq!(t.partitions[0].first_lba, 256);
+
+        // Vice versa: truncated 512-sector extract, planted
+        // 4096 header whose alternate (2499) does not match
+        // the protective count (19999).
+        let mut img = clean_gpt_image(512, 20000);
+        img.truncate(64 * 1024);
+        write_gpt_side(&mut img, 4096, 8192, 1, 2499, 2, 3, 2497, (256, 511), 0x33);
+        let (t, sector) = probe_image(&img, "trunc-planted4096").unwrap();
+        assert_eq!(sector, 512);
+        assert_eq!(t.partitions[0].first_lba, 2048);
+    }
+
+    #[test]
+    fn probe_grown_disk_planted_other_sector_refused_not_wrong_units() {
+        // Grown 4Kn disk (alternate no longer at the end) plus
+        // a planted 512 header claiming the new end: neither
+        // geometry cross-validates (real alternate is stale,
+        // planted alternate disagrees with the protective
+        // count), so probe must refuse rather than let the
+        // planted header win on score and plan in 512 units.
+        let mut img = clean_gpt_image(4096, 2500);
+        img.resize(3000 * 4096, 0);
+        write_gpt_side(
+            &mut img,
+            512,
+            1024,
+            1,
+            23999,
+            2,
+            4,
+            23996,
+            (2048, 4095),
+            0x44,
+        );
+        write_gpt_side(
+            &mut img,
+            23999 * 512,
+            23997 * 512,
+            23999,
+            1,
+            23997,
+            4,
+            23996,
+            (2048, 4095),
+            0x44,
+        );
+        let err = probe_image(&img, "grown4096-planted512").unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+
+        // Vice versa: grown 512 disk, planted 4096 header.
+        let mut img = clean_gpt_image(512, 20000);
+        img.resize(24000 * 512, 0);
+        write_gpt_side(&mut img, 4096, 8192, 1, 2999, 2, 3, 2997, (256, 511), 0x33);
+        write_gpt_side(
+            &mut img,
+            2999 * 4096,
+            2998 * 4096,
+            2999,
+            1,
+            2998,
+            3,
+            2997,
+            (256, 511),
+            0x33,
+        );
+        let err = probe_image(&img, "grown512-planted4096").unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+    }
+
+    #[test]
+    fn probe_core_real_wins_despite_secondary_damage_over_planted() {
+        // Real 4Kn geometry is size-coherent (protective count
+        // == alternate == last LBA) but carries secondary
+        // damage: zero disk GUID, wrong revision, nonzero
+        // reserved byte, non-canonical header size/first
+        // usable, both CRCs broken. The planted 512 header is
+        // clean and CRC-valid but its alternate disagrees with
+        // the protective count. Score must not let the planted
+        // header win in wrong LBA units.
+        let mut img = clean_gpt_image(4096, 2500);
+        write_gpt_side(
+            &mut img,
+            512,
+            1024,
+            1,
+            19999,
+            2,
+            4,
+            19996,
+            (2048, 4095),
+            0x44,
+        );
+        write_gpt_side(
+            &mut img,
+            19999 * 512,
+            19997 * 512,
+            19999,
+            1,
+            19997,
+            4,
+            19996,
+            (2048, 4095),
+            0x44,
+        );
+        img[8192 + 56] = b'A'; // real entries CRC damage
+        img[4096 + 8] = 0; // revision damage
+        img[4096 + 12..4096 + 16].copy_from_slice(&128u32.to_le_bytes());
+        img[4096 + 20] = 1; // reserved byte
+        img[4096 + 40..4096 + 48].copy_from_slice(&100u64.to_le_bytes());
+        img[4096 + 56..4096 + 72].copy_from_slice(&[0; 16]); // disk GUID
+        let (t, sector) = probe_image(&img, "core-damaged4096").unwrap();
+        assert_eq!(sector, 4096);
+        assert_eq!(t.partitions[0].first_lba, 256);
+        assert!(!t.warnings.is_empty(), "damage must stay visible");
+    }
+
+    #[test]
+    fn probe_duplicate_or_missing_protective_dual_gpt_refused() {
+        // Two protective entries: exactly-one fails for both
+        // candidates, so neither may win on score.
+        let mut img = clean_gpt_image(512, 20000);
+        img[462 + 4] = 0xee;
+        img[462 + 8..462 + 12].copy_from_slice(&1u32.to_le_bytes());
+        img[462 + 12..462 + 16].copy_from_slice(&19999u32.to_le_bytes());
+        write_gpt_side(&mut img, 4096, 8192, 1, 2499, 2, 3, 2497, (256, 511), 0x33);
+        write_gpt_side(
+            &mut img,
+            2499 * 4096,
+            2498 * 4096,
+            2499,
+            1,
+            2498,
+            3,
+            2497,
+            (256, 511),
+            0x33,
+        );
+        img[1024 + 56] = b'A'; // damage the real entries CRC
+        let err = probe_image(&img, "duplicate-ee-dual").unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+
+        // No protective entry, GPT headers at both offsets:
+        // neither is spec-valid, refuse instead of guessing.
+        let mut img = vec![0u8; 512 * 20000];
+        img[510] = 0x55;
+        img[511] = 0xaa;
+        write_gpt_side(
+            &mut img,
+            512,
+            1024,
+            1,
+            19999,
+            2,
+            4,
+            19996,
+            (2048, 4095),
+            0x11,
+        );
+        write_gpt_side(&mut img, 4096, 8192, 1, 2499, 2, 3, 2497, (256, 511), 0x33);
+        write_gpt_side(
+            &mut img,
+            2499 * 4096,
+            2498 * 4096,
+            2499,
+            1,
+            2498,
+            3,
+            2497,
+            (256, 511),
+            0x33,
+        );
+        write_gpt_side(
+            &mut img,
+            19999 * 512,
+            19997 * 512,
+            19999,
+            1,
+            19997,
+            4,
+            19996,
+            (2048, 4095),
+            0x11,
+        );
+        let err = probe_image(&img, "no-ee-dual").unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+    }
+
+    #[test]
+    fn probe_missing_protective_perfect_gpt_vs_empty_mbr_refused() {
+        // A complete, backup-verified 4Kn GPT whose protective
+        // entry was zeroed, against an empty MBR candidate:
+        // returning the empty MBR hides the GPT, returning the
+        // GPT trusts a spec-invalid layout. Refuse.
+        let mut img = clean_gpt_image(4096, 2500);
+        img[446..462].copy_from_slice(&[0; 16]);
+        let err = probe_image(&img, "no-ee-empty-mbr").unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+        assert!(err.contains("protective"), "{err}");
+
+        // Same shape as a truncated head extract, where the
+        // backup side is beyond the supplied bytes and cannot
+        // be verified: still ambiguous, not an empty MBR.
+        let mut img = clean_gpt_image(4096, 2500);
+        img.truncate(64 * 1024);
+        img[446..462].copy_from_slice(&[0; 16]);
+        let err = probe_image(&img, "no-ee-empty-mbr-trunc").unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+        assert!(err.contains("protective"), "{err}");
+    }
+
+    #[test]
+    fn probe_sole_duplicate_protective_refused_and_sole_planted_warns() {
+        // Sole GPT candidate with two protective entries is
+        // not a legit layout; exactly-one is a requirement,
+        // not a score term.
+        let mut img = clean_gpt_image(512, 20000);
+        img[462 + 4] = 0xee;
+        img[462 + 8..462 + 12].copy_from_slice(&1u32.to_le_bytes());
+        img[462 + 12..462 + 16].copy_from_slice(&19999u32.to_le_bytes());
+        let err = probe_image(&img, "duplicate-ee-sole").unwrap_err();
+        assert!(err.contains("exactly one"), "{err}");
+
+        // Sole planted 512 header inside a 4Kn disk whose real
+        // header signature is destroyed: the table may be
+        // returned for diagnosis, but never warning-free —
+        // the protective count (2499) does not cover through
+        // the claimed alternate LBA (19999), and parser
+        // warnings are planning blockers downstream.
+        let mut img = clean_gpt_image(4096, 2500);
+        write_gpt_side(
+            &mut img,
+            512,
+            1024,
+            1,
+            19999,
+            2,
+            4,
+            19996,
+            (2048, 4095),
+            0x44,
+        );
+        img[4096] = 0; // destroy the real header signature
+        let (t, sector) = probe_image(&img, "sole-planted512").unwrap();
+        assert_eq!(sector, 512);
+        assert!(
+            t.warnings
+                .iter()
+                .any(|w| w.contains("protective") && w.contains("alternate")),
+            "{:?}",
+            t.warnings
+        );
+    }
+
+    #[test]
+    fn backup_header_geometry_must_fully_agree() {
+        // A backup header whose LBA/GUID/CRC fields agree but
+        // whose entry array location is spliced (points at the
+        // primary array) is not a verified backup.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-diskmgr-backup-geo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("img");
+
+        let mut img = clean_gpt_image(512, 20000);
+        let bh = 19999 * 512;
+        img[bh + 72..bh + 80].copy_from_slice(&2u64.to_le_bytes());
+        fix_header_crc(&mut img, bh);
+        std::fs::write(&path, &img).unwrap();
+        let mut f = std::fs::File::open(&path).unwrap();
+        assert_eq!(
+            probe_backup_header(&mut f, &img, 512, 19999, Some(img.len() as u64)),
+            BackupCheck::Contradicted
+        );
+
+        // Backup header intact but backup entry array zeroed:
+        // the array CRC must be checked, not just the header.
+        let mut img = clean_gpt_image(512, 20000);
+        let ba = 19997 * 512;
+        img[ba..ba + ENTRY_BYTES].copy_from_slice(&[0; ENTRY_BYTES]);
+        std::fs::write(&path, &img).unwrap();
+        let mut f = std::fs::File::open(&path).unwrap();
+        assert_eq!(
+            probe_backup_header(&mut f, &img, 512, 19999, Some(img.len() as u64)),
+            BackupCheck::Contradicted
+        );
+
+        // The clean image still verifies.
+        let img = clean_gpt_image(512, 20000);
+        std::fs::write(&path, &img).unwrap();
+        let mut f = std::fs::File::open(&path).unwrap();
+        assert_eq!(
+            probe_backup_header(&mut f, &img, 512, 19999, Some(img.len() as u64)),
+            BackupCheck::Verified
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plausible_requires_hybrid_mirror_partition_bounds_and_identity() {
+        let img = clean_gpt_image(512, 20000);
+        let table = parse_partition_table(&img, 512).unwrap();
+        assert!(probe_candidate_plausible(
+            &img,
+            &table,
+            512,
+            Some(img.len() as u64),
+            BackupCheck::Verified
+        ));
+
+        // Hybrid legacy entry mirroring no GPT partition.
+        let mut hybrid = img.clone();
+        hybrid[462 + 4] = 0x83;
+        hybrid[462 + 8..462 + 12].copy_from_slice(&100u32.to_le_bytes());
+        hybrid[462 + 12..462 + 16].copy_from_slice(&100u32.to_le_bytes());
+        let table = parse_partition_table(&hybrid, 512).unwrap();
+        assert_eq!(table.kind, "hybrid");
+        assert!(!probe_candidate_plausible(
+            &hybrid,
+            &table,
+            512,
+            Some(hybrid.len() as u64),
+            BackupCheck::Verified
+        ));
+
+        // Partition range escaping the usable range.
+        let mut table = parse_partition_table(&img, 512).unwrap();
+        table.partitions[0].last_lba = table.gpt_geometry.unwrap().last_usable_lba + 1;
+        assert!(!probe_candidate_plausible(
+            &img,
+            &table,
+            512,
+            Some(img.len() as u64),
+            BackupCheck::Verified
+        ));
+
+        // Full-size geometry with a zero disk GUID and an
+        // unverifiable backup is not plausible.
+        let mut zero_guid = img.clone();
+        zero_guid[512 + 56..512 + 72].copy_from_slice(&[0; 16]);
+        let mut table = parse_partition_table(&zero_guid, 512).unwrap();
+        table.disk_guid = None;
+        assert!(!probe_candidate_plausible(
+            &zero_guid,
+            &table,
+            512,
+            Some(zero_guid.len() as u64),
+            BackupCheck::Unknown
+        ));
+
+        // Non-canonical entry-array / last-usable geometry:
+        // the backup array must sit immediately before the
+        // alternate header, so last usable is pinned by the
+        // alternate LBA and entry shape.
+        let mut table = parse_partition_table(&img, 512).unwrap();
+        table.gpt_geometry.as_mut().unwrap().entries_lba = 10;
+        assert!(!probe_candidate_plausible(
+            &img,
+            &table,
+            512,
+            Some(img.len() as u64),
+            BackupCheck::Verified
+        ));
+        let mut table = parse_partition_table(&img, 512).unwrap();
+        table.gpt_geometry.as_mut().unwrap().last_usable_lba -= 10;
+        assert!(!probe_candidate_plausible(
+            &img,
+            &table,
+            512,
+            Some(img.len() as u64),
+            BackupCheck::Verified
+        ));
+    }
+
+    #[test]
+    fn probe_legit_clean_truncated_and_hybrid_images_still_win() {
+        for (sector, total, first) in [(512usize, 20000usize, 2048u64), (4096, 2500, 256)] {
+            let img = clean_gpt_image(sector, total);
+            let (t, got) = probe_image(&img, &format!("clean{sector}")).unwrap();
+            assert_eq!(got, sector);
+            assert_eq!(t.partitions[0].first_lba, first);
+            assert!(t.warnings.is_empty(), "{:?}", t.warnings);
+
+            // Truncated head extract: alternate/backup beyond
+            // the supplied bytes, protective count coherent
+            // with the alternate LBA.
+            let (t, got) = probe_image(&img[..64 * 1024], &format!("trunc{sector}")).unwrap();
+            assert_eq!(got, sector);
+            assert_eq!(t.partitions[0].first_lba, first);
+        }
+
+        // Hybrid MBR whose legacy entry mirrors the GPT
+        // partition: legit, warning-free, correct units.
+        let mut img = clean_gpt_image(512, 20000);
+        img[462] = 0x80;
+        img[462 + 4] = 0x83;
+        img[462 + 8..462 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        img[462 + 12..462 + 16].copy_from_slice(&2048u32.to_le_bytes());
+        let (t, sector) = probe_image(&img, "hybrid-mirror").unwrap();
+        assert_eq!(sector, 512);
+        assert_eq!(t.kind, "hybrid");
+        assert!(t.warnings.is_empty(), "{:?}", t.warnings);
     }
 }

@@ -510,7 +510,7 @@ struct Structure {
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+    foundation::text::find_bytes(haystack, needle)
 }
 
 /// Parse `N G obj <value> [stream ... endstream]` at `offset`.

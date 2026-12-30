@@ -257,35 +257,43 @@ fn is_indic(c: char) -> bool {
 /// Byte offsets of grapheme-cluster boundaries in `s`, including 0 and
 /// `s.len()`.
 pub fn grapheme_boundaries(s: &str) -> Vec<usize> {
+    // Single streaming pass. The old form collected every
+    // (byte, char) pair into a Vec and, for GB9c/GB11, rescanned
+    // backwards over combining-mark runs at each linker/ZWJ.
+    // The two lookbacks only ever need the nearest relevant
+    // char *before* the previous char, so they are carried as
+    // state updated once per step: O(n) time, no char Vec.
     let mut bounds = vec![0];
-    let chars: Vec<(usize, char)> = s.char_indices().collect();
     let mut ri_run = 0usize; // consecutive regional indicators ending at prev
-    for i in 1..chars.len() {
-        let (byte, c) = chars[i];
-        let prev = chars[i - 1].1;
-        if is_regional_indicator(prev) {
+    let mut prev: Option<char> = None;
+    // Nearest char before `prev` that is not a combining mark
+    // (GB11 lookback) / not combining-or-spacing (GB9c lookback).
+    let mut before_prev_non_mark: Option<char> = None;
+    let mut before_prev_solid: Option<char> = None;
+    for (byte, c) in s.char_indices() {
+        let Some(prev_c) = prev else {
+            prev = Some(c);
+            continue;
+        };
+        if is_regional_indicator(prev_c) {
             ri_run += 1;
         } else {
             ri_run = 0;
         }
-        let break_here = if prev == '\r' && c == '\n' {
+        let break_here = if prev_c == '\r' && c == '\n' {
             false // GB3: CRLF stays together
-        } else if prev == '\r' || prev == '\n' || is_control(prev) {
+        } else if prev_c == '\r' || prev_c == '\n' || is_control(prev_c) {
             true // GB4: break after control/CR/LF
         } else if c == '\r' || c == '\n' || is_control(c) {
             true // GB5: break before control/CR/LF
         } else if is_combining_mark(c) || is_zwj(c) || is_spacing_mark(c) {
             false // GB9/GB9a: never break before extenders/spacing marks/ZWJ
-        } else if is_prepend(prev) {
+        } else if is_prepend(prev_c) {
             false // GB9b
-        } else if is_linker(prev)
-            && chars[..i - 1]
-                .iter()
-                .rev()
-                .find(|&&(_, p)| !is_combining_mark(p) && !is_spacing_mark(p))
-                .map_or(false, |&(_, p)| {
-                    is_indic(p) && matches!(p as u32 & 0x7F, 0x15..=0x39 | 0x58..=0x5F)
-                })
+        } else if is_linker(prev_c)
+            && before_prev_solid.map_or(false, |p| {
+                is_indic(p) && matches!(p as u32 & 0x7F, 0x15..=0x39 | 0x58..=0x5F)
+            })
             && c.is_alphabetic()
             && matches!(c as u32, 0x0900..=0x0D7F | 0x0F00..=0x0FFF
                 | 0x1000..=0x109F | 0x1700..=0x17FF | 0x1A00..=0x1B7F
@@ -293,21 +301,17 @@ pub fn grapheme_boundaries(s: &str) -> Vec<usize> {
         {
             false // GB9c: Indic conjunct (consonant+virama+consonant);
                   // a virama before a space/Latin letter still breaks
-        } else if is_zwj(prev) {
+        } else if is_zwj(prev_c) {
             // GB11: ExtPic Extend* ZWJ x ExtPic only; "a ZWJ b"
             // breaks before b.
             !(is_extended_pictographic(c)
-                && chars[..i - 1]
-                    .iter()
-                    .rev()
-                    .find(|&&(_, p)| !is_combining_mark(p))
-                    .map_or(false, |&(_, p)| is_extended_pictographic(p)))
-        } else if is_regional_indicator(prev) && is_regional_indicator(c) {
+                && before_prev_non_mark.map_or(false, is_extended_pictographic))
+        } else if is_regional_indicator(prev_c) && is_regional_indicator(c) {
             ri_run % 2 == 0 // GB12/13: flags are RI pairs
         } else {
             // GB6–GB8: Hangul Jamo sequences.
             !matches!(
-                (jamo_class(prev), jamo_class(c)),
+                (jamo_class(prev_c), jamo_class(c)),
                 (Jamo::L, Jamo::L | Jamo::V | Jamo::Lv | Jamo::Lvt)
                     | (Jamo::Lv | Jamo::V, Jamo::V | Jamo::T)
                     | (Jamo::Lvt | Jamo::T, Jamo::T)
@@ -316,6 +320,15 @@ pub fn grapheme_boundaries(s: &str) -> Vec<usize> {
         if break_here {
             bounds.push(byte);
         }
+        // Advance: for the next pair, `prev_c` joins the history
+        // the lookbacks search (they exclude the new prev, `c`).
+        if !is_combining_mark(prev_c) {
+            before_prev_non_mark = Some(prev_c);
+            if !is_spacing_mark(prev_c) {
+                before_prev_solid = Some(prev_c);
+            }
+        }
+        prev = Some(c);
     }
     if !s.is_empty() {
         bounds.push(s.len());
@@ -401,10 +414,16 @@ pub fn word_boundaries(s: &str) -> Vec<usize> {
         }
         false
     };
+    // Cache the previous classification: `word_at` re-derives
+    // neighbour context, and calling it for both sides of every
+    // boundary did that work twice per character.
+    let mut prev_word = word_at(0);
     for i in 1..chars.len() {
-        if word_at(i) != word_at(i - 1) {
+        let word = word_at(i);
+        if word != prev_word {
             bounds.push(chars[i].0);
         }
+        prev_word = word;
     }
     bounds.push(s.len());
     bounds

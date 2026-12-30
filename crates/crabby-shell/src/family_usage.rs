@@ -115,7 +115,7 @@ fn validate_child(child: &str) -> io::Result<()> {
 }
 
 fn is_leap_year(year: i64) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    foundation::time::days_in_month(year, 2) == 29
 }
 
 /// Strict `YYYY-MM-DD` to a day count (days since 1970-01-01,

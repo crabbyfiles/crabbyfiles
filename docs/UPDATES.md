@@ -273,7 +273,7 @@ separate so neither can impersonate the other:
    `crabby-*` packages, signed by a dedicated offline key whose
    public half is pinned in the image at build time. No key
    exists yet; creating one, hosting the repo, and any spending
-   are Roshan-gated (signing/release hard gate). Until then the
+   are owner-gated (signing/release hard gate). Until then the
    image must state "no Crabby update channel" honestly instead
    of pointing at an unsigned or placeholder repo.
 
@@ -284,7 +284,7 @@ transaction; kernel/initrd updates keep the previous boot entry
 until the new one boots successfully once; home-only persistence
 is never touched by system updates; live-ISO users update by
 replacing the ISO, keeping the persistence partition. Repo
-hosting is still an open decision for Roshan/Chief, recorded
+hosting is still an open decision for owner/chief, recorded
 here so the gate in DISTRO_INSTALLER.md (item 6) has a concrete
 design to review.
 

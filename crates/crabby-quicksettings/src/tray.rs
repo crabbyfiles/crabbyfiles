@@ -362,19 +362,89 @@ pub const MAX_TRAY_ITEMS: usize = 256;
 
 pub(crate) fn is_format_spoof(c: char) -> bool {
     // Canonical extended format set (parity with other Crabby parsers).
-    c.is_control()
-        || (c as u32 & 0xffff) >= 0xfffe
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
-            | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
-            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-            | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
-            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
-        )
+    c.is_control() || foundation::text::is_format_char(c)
+}
+
+/// How a neighbour counts for the Unicode Final_Sigma rule:
+/// cased, case-ignorable (skipped when looking for the nearest
+/// cased letter), or neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SigmaNeighbor {
+    Cased,
+    CaseIgnorable,
+    Other,
+}
+
+/// Classify `c` exactly as std's whole-string final-sigma rule
+/// treats it. Fast paths cover ASCII, Greek cased letters and
+/// combining diacriticals; anything else is probed once per
+/// distinct char (cached in `cache`) by folding `"{c}Σ1A{c}Σ"`
+/// with `str::to_lowercase` -- the reference semantics
+/// themselves. The first sigma is final exactly when `c` is
+/// cased; the second exactly when `c` is cased or
+/// case-ignorable. A char that is both (modifier letters such
+/// as `ʰ`) probes as case-ignorable, matching the rule's
+/// skip-first scan. Only `Σ`/`σ`/`ς` defeat the probe (their
+/// own fold adds a third sigma variant) and the Greek fast
+/// path already classifies those as cased.
+fn sigma_neighbor(
+    c: char,
+    cache: &mut std::collections::HashMap<char, SigmaNeighbor>,
+) -> SigmaNeighbor {
+    use SigmaNeighbor::*;
+    if c.is_ascii() {
+        return if c.is_ascii_alphabetic() {
+            Cased
+        } else if matches!(c, '\'' | '.' | ':' | '^' | '`') {
+            CaseIgnorable
+        } else {
+            Other
+        };
+    }
+    if matches!(c, '\u{0300}'..='\u{036f}') {
+        return CaseIgnorable;
+    }
+    // U+037A GREEK YPOGEGRAMMENI is `Lm`: case-ignorable for
+    // the Final_Sigma rule (skip-first, like `ʰ`) despite also
+    // having the Lowercase property, so it must not take the
+    // Greek cased fast path below. It is the only char in the
+    // fast-path ranges the probe disagrees with (sweep-pinned
+    // in `chief0741_sigma_neighbor_sweep`).
+    if c == '\u{037a}' {
+        return CaseIgnorable;
+    }
+    if (c.is_lowercase() || c.is_uppercase())
+        && matches!(c, '\u{0370}'..='\u{03ff}' | '\u{1f00}'..='\u{1fff}')
+    {
+        return Cased;
+    }
+    if let Some(&class) = cache.get(&c) {
+        return class;
+    }
+    let mut buf = [0u8; 14];
+    let mut len = 0;
+    for ch in [c, '\u{03a3}', '1', 'A', c, '\u{03a3}'] {
+        len += ch.encode_utf8(&mut buf[len..]).len();
+    }
+    let class = std::str::from_utf8(&buf[..len])
+        .ok()
+        .map(|probe| probe.to_lowercase())
+        .and_then(|folded| {
+            let mut sigmas = folded
+                .chars()
+                .filter(|&x| x == '\u{03c3}' || x == '\u{03c2}');
+            match (sigmas.next(), sigmas.next(), sigmas.next()) {
+                (Some('\u{03c2}'), Some('\u{03c2}'), None) => Some(Cased),
+                (Some('\u{03c3}'), Some('\u{03c2}'), None) => Some(CaseIgnorable),
+                (Some('\u{03c3}'), Some('\u{03c3}'), None) => Some(Other),
+                _ => None,
+            }
+        })
+        // Unreachable for non-sigma chars; sigma itself is
+        // cased via the Greek fast path above.
+        .unwrap_or(Other);
+    cache.insert(c, class);
+    class
 }
 
 /// Strict D-Bus bus-name shape for a tray identity: a unique
@@ -411,13 +481,7 @@ pub(crate) fn valid_tray_bus_name(name: &str) -> bool {
 
 /// Strict D-Bus object-path shape for item/menu paths.
 pub(crate) fn valid_tray_object_path(path: &str) -> bool {
-    path.len() > 1
-        && path.len() <= 255
-        && path.starts_with('/')
-        && !path.ends_with('/')
-        && path[1..]
-            .split('/')
-            .all(|el| !el.is_empty() && el.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+    foundation::text::valid_object_path(path)
 }
 
 /// An SNI `Id`: a stable app identifier, not display text.
@@ -621,8 +685,15 @@ impl TrayItem {
         // junk cannot crowd a real Quit out of the menu.
         // reintroduce them.
         let had_menu_entries = !self.menu_entries.is_empty();
-        let mut kept: Vec<TrayMenuEntry> = Vec::new();
-        let mut poisoned_ids: Vec<i32> = Vec::new();
+        // Indexed dedup with tombstones: the input vec is
+        // unbounded (filter-before-cap), so a position scan
+        // plus remove(i) per entry was quadratic. Slot order
+        // and the poison rule are unchanged; compaction at
+        // the end drops tombstones in original order.
+        let mut kept: Vec<Option<TrayMenuEntry>> = Vec::new();
+        let mut kept_index: std::collections::HashMap<i32, usize> =
+            std::collections::HashMap::new();
+        let mut poisoned_ids: std::collections::HashSet<i32> = std::collections::HashSet::new();
         for e in self.menu_entries.iter() {
             let entry = TrayMenuEntry {
                 id: e.id,
@@ -638,15 +709,20 @@ impl TrayItem {
             if poisoned_ids.contains(&entry.id) {
                 continue;
             }
-            match kept.iter().position(|k| k.id == entry.id) {
-                Some(i) if kept[i] == entry => {}
-                Some(i) => {
-                    kept.remove(i);
-                    poisoned_ids.push(entry.id);
+            match kept_index.get(&entry.id) {
+                Some(&i) if kept[i].as_ref() == Some(&entry) => {}
+                Some(&i) => {
+                    kept[i] = None;
+                    kept_index.remove(&entry.id);
+                    poisoned_ids.insert(entry.id);
                 }
-                None => kept.push(entry),
+                None => {
+                    kept_index.insert(entry.id, kept.len());
+                    kept.push(Some(entry));
+                }
             }
         }
+        let mut kept: Vec<TrayMenuEntry> = kept.into_iter().flatten().collect();
         kept.truncate(MAX_MENU_ITEMS);
         self.menu_entries = kept;
         if had_menu_entries {
@@ -687,13 +763,101 @@ impl TrayItem {
         if q.is_empty() {
             return query.trim().is_empty();
         }
+        // KMP over the folded char stream: collecting and
+        // lowercasing each field allocated two strings per
+        // field per item, and a naive rescan is field x
+        // query on near-match text. The stream must reproduce
+        // whole-string `to_lowercase` exactly, including its
+        // one context-sensitive rule: Greek final sigma
+        // (`Σ` -> `ς` when preceded by a cased letter and not
+        // followed by one, ignoring case-ignorable chars).
+        // Per-char folding alone always yields medial `σ`, so
+        // fields containing `Σ` take the sigma-aware path
+        // below, judged within the same 512-char field cap
+        // the old collect-then-lowercase code truncated to
+        // (a cased char past the cap must not make a sigma
+        // at the boundary medial).
+        let q_chars: Vec<char> = q.chars().collect();
+        let mut fail = vec![0usize; q_chars.len()];
+        {
+            let mut k = 0usize;
+            for i in 1..q_chars.len() {
+                while k > 0 && q_chars[i] != q_chars[k] {
+                    k = fail[k - 1];
+                }
+                if q_chars[i] == q_chars[k] {
+                    k += 1;
+                }
+                fail[i] = k;
+            }
+        }
         let contains = |field: &str| {
-            field
-                .chars()
-                .take(512)
-                .collect::<String>()
-                .to_lowercase()
-                .contains(&q)
+            let mut k = 0usize;
+            let mut feed = |c: char, k: &mut usize| -> bool {
+                while *k > 0 && c != q_chars[*k] {
+                    *k = fail[*k - 1];
+                }
+                if c == q_chars[*k] {
+                    *k += 1;
+                    if *k == q_chars.len() {
+                        return true;
+                    }
+                }
+                false
+            };
+            if !field.chars().take(512).any(|c| c == '\u{03a3}') {
+                for c in field.chars().take(512).flat_map(char::to_lowercase) {
+                    if feed(c, &mut k) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            let chars: Vec<char> = field.chars().take(512).collect();
+            // Nearest non-case-ignorable neighbour on each
+            // side, in two linear passes over the capped
+            // field (never past it).
+            let mut cache: std::collections::HashMap<char, SigmaNeighbor> =
+                std::collections::HashMap::new();
+            let classes: Vec<SigmaNeighbor> = chars
+                .iter()
+                .map(|&c| sigma_neighbor(c, &mut cache))
+                .collect();
+            let mut preceded_cased = vec![false; chars.len()];
+            let mut nearest = SigmaNeighbor::Other;
+            for i in 0..chars.len() {
+                preceded_cased[i] = nearest == SigmaNeighbor::Cased;
+                if classes[i] != SigmaNeighbor::CaseIgnorable {
+                    nearest = classes[i];
+                }
+            }
+            let mut followed_cased = vec![false; chars.len()];
+            nearest = SigmaNeighbor::Other;
+            for i in (0..chars.len()).rev() {
+                followed_cased[i] = nearest == SigmaNeighbor::Cased;
+                if classes[i] != SigmaNeighbor::CaseIgnorable {
+                    nearest = classes[i];
+                }
+            }
+            for (i, &c) in chars.iter().enumerate() {
+                if c == '\u{03a3}' {
+                    let folded = if preceded_cased[i] && !followed_cased[i] {
+                        '\u{03c2}'
+                    } else {
+                        '\u{03c3}'
+                    };
+                    if feed(folded, &mut k) {
+                        return true;
+                    }
+                } else {
+                    for folded in c.to_lowercase() {
+                        if feed(folded, &mut k) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
         };
         contains(&self.title) || contains(&self.app_id) || contains(&self.tooltip)
     }
@@ -820,6 +984,45 @@ impl TrayRegistry {
             }
             None => false,
         }
+    }
+
+    /// (service, path) of every pinned item, in registry
+    /// order. Callers restoring pins after a registry swap
+    /// do not need the display sort `ordered()` performs.
+    pub fn pinned_keys(&self) -> Vec<(String, String)> {
+        self.items
+            .iter()
+            .filter(|i| i.pinned)
+            .map(|i| (i.service.clone(), i.path.clone()))
+            .collect()
+    }
+
+    /// Re-apply saved pins in one pass. Exactly the old
+    /// per-pin `set_pinned` loop: the first item matching
+    /// each (service, path) is pinned, later duplicates and
+    /// pins with no matching item are untouched/ignored.
+    pub fn restore_pins(&mut self, pins: &[(String, String)]) {
+        let wanted: std::collections::HashSet<(&str, &str)> =
+            pins.iter().map(|(s, p)| (s.as_str(), p.as_str())).collect();
+        let mut applied: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+        for item in &mut self.items {
+            let key = (item.service.as_str(), item.path.as_str());
+            if wanted.contains(&key) && applied.insert(key) {
+                item.pinned = true;
+            }
+        }
+    }
+
+    /// True when some item's [`TrayItem::key`] equals `key`,
+    /// compared in place instead of formatting every item's
+    /// key (and sorting via `ordered()`) per check.
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.items.iter().any(|i| {
+            key.len() == i.service.len() + 1 + i.path.len()
+                && key.starts_with(i.service.as_str())
+                && key.as_bytes()[i.service.len()] == 0x1f
+                && &key[i.service.len() + 1..] == i.path.as_str()
+        })
     }
 
     /// Update display fields in place (SNI NewTitle/NewToolTip/
@@ -2020,5 +2223,233 @@ mod proof24_tests {
         reg.try_register(proof24_item(":1.42")).unwrap();
         assert!(reg.try_register(proof24_item(":01.42")).is_err());
         assert_eq!(reg.len(), 1, "alias became a second identity");
+    }
+}
+
+#[cfg(test)]
+mod lane4_tests {
+    use super::*;
+
+    fn item(service: &str, entries: Vec<TrayMenuEntry>) -> TrayItem {
+        TrayItem {
+            service: service.into(),
+            path: "/StatusNotifierItem".into(),
+            app_id: "mail".into(),
+            title: "Mail".into(),
+            category: TrayCategory::Communications,
+            status: TrayStatus::Active,
+            icon_name: "mail".into(),
+            icon: None,
+            attention_icon_name: String::new(),
+            attention_icon: None,
+            overlay_icon_name: String::new(),
+            overlay_icon: None,
+            tooltip: String::new(),
+            menu_path: "/MenuBar".into(),
+            menu_entries: entries,
+            menu_items: vec![],
+            pinned: false,
+            seq: 0,
+        }
+    }
+
+    fn entry(id: i32, label: &str) -> TrayMenuEntry {
+        TrayMenuEntry {
+            id,
+            label: label.into(),
+            enabled: true,
+            visible: true,
+            separator: false,
+            depth: 0,
+        }
+    }
+
+    #[test]
+    fn lane4_menu_poison_order_and_pin_restore_unchanged() {
+        // Identical duplicate collapses, differing duplicate
+        // poisons both, a third same-id entry stays out, and
+        // survivor order is the original order.
+        let mut it = item(
+            ":1.4",
+            vec![
+                entry(1, "Open"),
+                entry(2, "Sync"),
+                entry(1, "Open"),
+                entry(3, "Quit"),
+                entry(2, "Delete"),
+                entry(2, "Sync"),
+            ],
+        );
+        it.validate_and_sanitize().unwrap();
+        let labels: Vec<&str> = it.menu_entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["Open", "Quit"]);
+
+        // restore_pins pins only the first duplicate identity,
+        // exactly like repeated set_pinned calls.
+        let mut reg = TrayRegistry::new();
+        reg.items = vec![
+            item(":1.4", vec![]),
+            item(":1.4", vec![]),
+            item(":1.5", vec![]),
+        ];
+        reg.restore_pins(&[(":1.4".into(), "/StatusNotifierItem".into())]);
+        assert!(reg.items[0].pinned);
+        assert!(!reg.items[1].pinned);
+        assert!(!reg.items[2].pinned);
+        assert!(reg.contains_key(":1.5\u{1f}/StatusNotifierItem"));
+        assert!(!reg.contains_key(":1.5\u{1f}/Other"));
+        assert!(!reg.contains_key(":1.55\u{1f}/StatusNotifierItem"));
+    }
+}
+
+#[cfg(test)]
+mod chief0311_tests {
+    use super::*;
+
+    fn item(title: &str, app_id: &str, tooltip: &str) -> TrayItem {
+        TrayItem {
+            service: ":1.9".into(),
+            path: "/StatusNotifierItem".into(),
+            app_id: app_id.into(),
+            title: title.into(),
+            category: TrayCategory::ApplicationStatus,
+            status: TrayStatus::Active,
+            icon_name: "app".into(),
+            icon: None,
+            attention_icon_name: String::new(),
+            attention_icon: None,
+            overlay_icon_name: String::new(),
+            overlay_icon: None,
+            tooltip: tooltip.into(),
+            menu_path: String::new(),
+            menu_entries: vec![],
+            menu_items: vec![],
+            pinned: false,
+            seq: 0,
+        }
+    }
+
+    #[test]
+    fn chief0311_matches_query_folded_stream() {
+        let it = item("Équipe İSTANBUL", "org.example.App", "aaaaab");
+        assert!(it.matches_query("équipe"));
+        assert!(it.matches_query("EXAMPLE"));
+        // Near-match text: KMP must still find the real hit
+        // and reject the absent one.
+        assert!(it.matches_query("aaab"));
+        assert!(!it.matches_query("aaac"));
+        assert!(!it.matches_query("missing"));
+        assert!(it.matches_query(""));
+        // Field scan bound: match starting past 512 chars is
+        // not seen, exactly as the collect-then-lowercase cap.
+        let far = item(&format!("{}needle", "x".repeat(600)), "app", "");
+        assert!(!far.matches_query("needle"));
+        let near = item(&format!("{}needle", "x".repeat(100)), "app", "");
+        assert!(near.matches_query("NEEDLE"));
+    }
+
+    #[test]
+    fn chief0641_matches_query_final_sigma() {
+        // Remy's post-merge must-fix on PR #2288: the field
+        // stream must reproduce whole-string lowercasing,
+        // final sigma included. A blanket ς->σ fold would
+        // wrongly match the medial cases below.
+        assert!(item("ΑΣ", "app", "").matches_query("ας"));
+        assert!(item("ΟΔΟΣ", "app", "").matches_query("οδος"));
+        assert!(item("ΑΣ Β", "app", "").matches_query("ας"));
+        assert!(!item("ΑΣΑ", "app", "").matches_query("ας"));
+        assert!(item("ΑΣΑ", "app", "").matches_query("ασα"));
+        // No cased letter before the sigma: medial, not final.
+        assert!(!item(" Σ", "app", "").matches_query("ς"));
+        assert!(item(" Σ", "app", "").matches_query("σ"));
+        // Case-ignorable chars are skipped on both sides:
+        // combining acute after the sigma, then a cased
+        // letter makes it medial; without one it stays final.
+        assert!(!item("ΑΣ\u{0301}Α", "app", "").matches_query("ας"));
+        assert!(item("ΑΣ\u{0301}", "app", "").matches_query("ας"));
+        // Modifier letter ʰ is case-ignorable for this rule
+        // even though it is also cased.
+        assert!(item("ΑΣ\u{02b0}", "app", "").matches_query("ας"));
+        assert!(!item("ΑΣ\u{02b0}Α", "app", "").matches_query("ας"));
+        // Sigma as the 512th char: judged within the field
+        // cap, so a cased char past the cap cannot make it
+        // medial.
+        let boundary = format!("{}ΣΑ", "Α".repeat(511));
+        assert!(item(&boundary, "app", "").matches_query("ας"));
+        // Sigma followed only by case-ignorable chars inside
+        // the cap, cased char past it: still final.
+        let boundary_ignorable = format!("{}Σ\u{0301}Α", "Α".repeat(510));
+        assert!(item(&boundary_ignorable, "app", "").matches_query("ας"));
+        // Query side folds as a whole string too.
+        assert!(item("ας", "app", "").matches_query("ΑΣ"));
+        assert!(!item("ασα", "app", "").matches_query("ΑΣ"));
+        // U+037A GREEK YPOGEGRAMMENI is case-ignorable (Lm)
+        // despite its Lowercase property: skipped on both
+        // sides, so the sigma before it is final, a sigma
+        // after only it is medial, and a cased letter past
+        // it still makes the sigma medial.
+        assert!(item("ΑΣ\u{037a}", "app", "").matches_query("ας"));
+        assert!(!item("\u{037a}Σ", "app", "").matches_query("ς"));
+        assert!(item("\u{037a}Σ", "app", "").matches_query("σ"));
+        assert!(item("ΑΣ\u{037a}Α", "app", "").matches_query("ασ"));
+        assert!(!item("ΑΣ\u{037a}Α", "app", "").matches_query("ας"));
+    }
+
+    #[test]
+    fn chief0741_sigma_neighbor_sweep() {
+        // Pin classification-vs-probe equivalence over every
+        // char in/around the fast-path ranges (ASCII,
+        // combining + Greek, Greek Extended neighbours), and
+        // stream-vs-whole-string folding for the non-spoof,
+        // non-whitespace subset (spoof/whitespace neighbours
+        // are classification-only below, since the query side
+        // filters/trims them): the fast paths are exactly
+        // where the std probe's correctness cannot help
+        // (U+037A was the residual).
+        let mut cache = std::collections::HashMap::new();
+        let ranges = [0x00..=0x7fu32, 0x0250..=0x0450, 0x1e00..=0x2100];
+        for range in ranges {
+            for u in range {
+                let Some(c) = char::from_u32(u) else {
+                    continue;
+                };
+                // Reference classification via the probe
+                // string itself.
+                let probe = format!("{c}\u{03a3}1A{c}\u{03a3}").to_lowercase();
+                let sigmas: Vec<char> = probe
+                    .chars()
+                    .filter(|&x| x == '\u{03c3}' || x == '\u{03c2}')
+                    .collect();
+                let expected = match sigmas.as_slice() {
+                    ['\u{03c2}', '\u{03c2}'] => SigmaNeighbor::Cased,
+                    ['\u{03c3}', '\u{03c2}'] => SigmaNeighbor::CaseIgnorable,
+                    ['\u{03c3}', '\u{03c3}'] => SigmaNeighbor::Other,
+                    // Only the sigma variants defeat the probe;
+                    // they are cased.
+                    _ => SigmaNeighbor::Cased,
+                };
+                assert_eq!(
+                    sigma_neighbor(c, &mut cache),
+                    expected,
+                    "U+{u:04X} misclassified"
+                );
+                // Stream check: the whole folded field as
+                // query must match (equal length, so substring
+                // means the stream equals whole-string
+                // folding). Spoof/whitespace neighbours are
+                // filtered/trimmed on the query side, so they
+                // are covered by the classification pin only.
+                if is_format_spoof(c) || c.is_whitespace() {
+                    continue;
+                }
+                for field in [format!("ΑΣ{c}"), format!("{c}Σ"), format!("ΑΣ{c}Α")] {
+                    let folded = field.to_lowercase();
+                    assert!(
+                        item(&field, "", "").matches_query(&folded),
+                        "field {field:?} folded {folded:?} (U+{u:04X})"
+                    );
+                }
+            }
+        }
     }
 }

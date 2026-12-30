@@ -4,6 +4,7 @@
 //! restore-on-launch. No rendering or network here — a tab is
 //! navigation state only until the web engine exists.
 
+use crate::library::{bounded_query_prefix, contains_ascii_ci};
 use crate::url::InternalPage;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -326,7 +327,7 @@ impl Session {
             groups: Vec::new(),
             next_group_id: 1,
         };
-        s.open_start_tab();
+        let _ = s.open_start_tab();
         s
     }
 
@@ -349,14 +350,24 @@ impl Session {
         &mut self.tabs[self.active]
     }
 
-    pub fn open_start_tab(&mut self) -> usize {
+    /// Open a start tab, or `None` at [`MAX_TABS`]: the cap
+    /// binds every live path, not only session restore --
+    /// repeated new-tab/duplicate/restore actions otherwise
+    /// grew the strip without bound.
+    pub fn open_start_tab(&mut self) -> Option<usize> {
+        if self.tabs.len() >= MAX_TABS {
+            return None;
+        }
         let id = self.alloc_id();
         self.tabs.push(Tab::start_page(id));
         self.active = self.tabs.len() - 1;
-        self.active
+        Some(self.active)
     }
 
-    pub fn open_tab(&mut self, entry: NavEntry, activate: bool) -> usize {
+    pub fn open_tab(&mut self, entry: NavEntry, activate: bool) -> Option<usize> {
+        if self.tabs.len() >= MAX_TABS {
+            return None;
+        }
         let id = self.alloc_id();
         // New tabs open right of the active tab, like Edge/Chrome,
         // and join the active tab's group when it has one.
@@ -370,15 +381,15 @@ impl Session {
         } else if at <= self.active {
             self.active += 1;
         }
-        at
+        Some(at)
     }
 
-    pub fn duplicate_active(&mut self) -> usize {
+    pub fn duplicate_active(&mut self) -> Option<usize> {
         let entry = self.active().current.clone();
         let zoom = self.active().zoom;
-        let idx = self.open_tab(entry, true);
+        let idx = self.open_tab(entry, true)?;
         self.tabs[idx].zoom = zoom;
-        idx
+        Some(idx)
     }
 
     /// Close a tab. Closing the last tab leaves a fresh start tab
@@ -408,6 +419,11 @@ impl Session {
     }
 
     pub fn restore_closed(&mut self) -> Option<usize> {
+        if self.tabs.len() >= MAX_TABS {
+            // Refuse before popping: the closed tab stays
+            // restorable once a slot frees up.
+            return None;
+        }
         let mut tab = self.recently_closed.pop()?;
         tab.id = self.alloc_id();
         if tab
@@ -528,7 +544,7 @@ impl Session {
 
     /// Restore the `n`th most recently closed tab (0 = latest).
     pub fn restore_closed_at(&mut self, n: usize) -> Option<usize> {
-        if n >= self.recently_closed.len() {
+        if n >= self.recently_closed.len() || self.tabs.len() >= MAX_TABS {
             return None;
         }
         let idx = self.recently_closed.len() - 1 - n;
@@ -549,14 +565,31 @@ impl Session {
     /// Tab search: indices whose title or URL contains `query`
     /// (case-insensitive). Empty query matches every tab.
     pub fn search_tabs(&self, query: &str) -> Vec<usize> {
-        let q = query.trim().to_lowercase();
+        // Bounded scan like the manager/agent searches:
+        // only the first MAX_QUERY_SCAN_BYTES bytes of the
+        // phrase are looked at (trimmed, then lowercased),
+        // so a hostile phrase is not copied whole and
+        // substring-scanned against every tab. Phrases
+        // inside the bound match exactly as before; ASCII
+        // title/URL pairs also skip the per-tab lowercase
+        // allocations the old spelling paid for all 200
+        // tabs.
+        let q = bounded_query_prefix(query).trim().to_lowercase();
         self.tabs
             .iter()
             .enumerate()
             .filter(|(_, t)| {
-                q.is_empty()
-                    || t.title().to_lowercase().contains(&q)
-                    || t.current.url.to_lowercase().contains(&q)
+                if q.is_empty() {
+                    return true;
+                }
+                let field_matches = |field: &str| {
+                    if field.is_ascii() && q.is_ascii() {
+                        contains_ascii_ci(field, &q)
+                    } else {
+                        field.to_lowercase().contains(&q)
+                    }
+                };
+                field_matches(t.title()) || field_matches(&t.current.url)
             })
             .map(|(i, _)| i)
             .collect()
@@ -1653,10 +1686,10 @@ mod tests {
         assert_eq!(s.group(gid).unwrap().label(), "pink group");
         // New tab from a grouped active tab joins the group.
         s.activate(s.group_members(gid)[0]);
-        let idx = s.open_tab(entry("https://new.example/"), true);
+        let idx = s.open_tab(entry("https://new.example/"), true).unwrap();
         assert_eq!(s.tabs()[idx].group_id, Some(gid));
         // Duplicate inherits too.
-        let dup = s.duplicate_active();
+        let dup = s.duplicate_active().unwrap();
         assert_eq!(s.tabs()[dup].group_id, Some(gid));
         // Pinning leaves the group.
         let before = s.group_members(gid).len();
@@ -1820,5 +1853,42 @@ mod tests {
         );
         assert_eq!(z.get("https://example.com/"), Some(2.0));
         assert_eq!(z.get("http://[::1]/"), Some(2.0));
+    }
+
+    #[test]
+    fn chief1341_search_tabs_bounded_phrase_equivalent() {
+        let mut s = Session::new();
+        s.open_tab(entry("https://rust.example/"), false);
+        s.open_tab(entry("https://news.example/"), false);
+        assert_eq!(s.search_tabs("RUST").len(), 1);
+        assert_eq!(s.search_tabs("  rust.example  ").len(), 1);
+        assert_eq!(s.search_tabs("").len(), s.tabs().len());
+        assert!(s.search_tabs(&"x".repeat(100_000)).is_empty());
+        // Past the scan bound the phrase is its bounded
+        // prefix: leading padding beyond it hides the text.
+        let padded = format!("{}rust", " ".repeat(9_000));
+        assert_eq!(s.search_tabs(&padded).len(), s.tabs().len());
+    }
+
+    #[test]
+    fn chief1011_max_tabs_binds_every_live_path() {
+        let mut s = Session::new();
+        while s.tabs().len() < MAX_TABS {
+            assert!(s.open_start_tab().is_some());
+        }
+        assert_eq!(s.tabs().len(), MAX_TABS);
+        assert!(s.open_start_tab().is_none());
+        assert!(s.open_tab(entry("https://a.example/"), true).is_none());
+        assert!(s.duplicate_active().is_none());
+        assert_eq!(s.tabs().len(), MAX_TABS);
+        // Restore at cap refuses without consuming the
+        // closed tab; freeing a slot makes it restorable.
+        assert!(s.close_tab(0).is_some());
+        assert!(s.open_start_tab().is_some());
+        assert!(s.restore_closed().is_none());
+        assert_eq!(s.recently_closed().len(), 1);
+        assert!(s.close_tab(0).is_some());
+        assert!(s.restore_closed().is_some());
+        assert_eq!(s.tabs().len(), MAX_TABS);
     }
 }

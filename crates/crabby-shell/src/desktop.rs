@@ -175,34 +175,64 @@ impl SortMode {
     }
 }
 
+/// Unified ascending sort key for every mode: folders first,
+/// then the mode primary (type label, or negated date/size
+/// for descending), then the ASCII-folded name. Fields a
+/// mode does not use are constant, so tuple order is exactly
+/// the old comparator's order in each mode.
+fn entry_sort_key(e: &DesktopEntry, mode: SortMode) -> (bool, &'static str, i128, String) {
+    let (label, rev_num) = match mode {
+        SortMode::Name => ("", 0),
+        SortMode::Type => (e.kind.label(), 0),
+        SortMode::Date => ("", -(e.modified as i128)),
+        SortMode::Size => ("", -(e.size as i128)),
+    };
+    (!e.is_dir(), label, rev_num, e.name.to_ascii_lowercase())
+}
+
 pub fn sort_entries(entries: &mut [DesktopEntry], mode: SortMode) {
-    let name_key = |e: &DesktopEntry| e.name.to_ascii_lowercase();
-    entries.sort_by(|a, b| {
-        // Folders first in every mode (familiar OS behaviour).
-        let folder = b.is_dir().cmp(&a.is_dir());
-        if folder != std::cmp::Ordering::Equal {
-            return folder;
-        }
-        let primary = match mode {
-            SortMode::Name => name_key(a).cmp(&name_key(b)),
-            SortMode::Type => a
-                .kind
-                .label()
-                .cmp(b.kind.label())
-                .then_with(|| name_key(a).cmp(&name_key(b))),
-            SortMode::Date => b.modified.cmp(&a.modified),
-            SortMode::Size => b.size.cmp(&a.size),
-        };
-        primary.then_with(|| name_key(a).cmp(&name_key(b)))
-    });
+    // Fold each name once (cached key), not twice per
+    // comparison. Stable, so full ties keep input order.
+    entries.sort_by_cached_key(|e| entry_sort_key(e, mode));
 }
 
 /// Scan a desktop directory. Hidden files (dotfiles) are skipped,
 /// like every established desktop. Missing dir -> empty, not error.
+///
+/// Only 120 entries are ever shown, so entries stream through
+/// a bounded top-120 heap instead of collecting and sorting
+/// the whole directory: a Desktop with 100k files previously
+/// allocated and sorted 100k entries to display 120. The heap
+/// keeps the smallest 120 by (sort key, scan index), which is
+/// exactly stable-sort-then-truncate output. (Metadata is
+/// still read per entry: folder/size/date ordering needs it.)
 pub fn scan_desktop(dir: &Path, mode: SortMode) -> Vec<DesktopEntry> {
-    let mut out = Vec::new();
+    const MAX_DESKTOP_ENTRIES: usize = 120;
+    struct HeapItem {
+        key: (bool, &'static str, i128, String),
+        index: usize,
+        entry: DesktopEntry,
+    }
+    impl PartialEq for HeapItem {
+        fn eq(&self, other: &Self) -> bool {
+            self.key == other.key && self.index == other.index
+        }
+    }
+    impl Eq for HeapItem {}
+    impl PartialOrd for HeapItem {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for HeapItem {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.key.cmp(&other.key).then(self.index.cmp(&other.index))
+        }
+    }
+    let mut heap: std::collections::BinaryHeap<HeapItem> = std::collections::BinaryHeap::new();
+    let mut index = 0usize;
     let Ok(rd) = std::fs::read_dir(dir) else {
-        return out;
+        return Vec::new();
     };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -220,17 +250,29 @@ pub fn scan_desktop(dir: &Path, mode: SortMode) -> Vec<DesktopEntry> {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        out.push(DesktopEntry {
+        let entry = DesktopEntry {
             kind: classify(&name, is_dir, is_link),
             name,
             path: e.path(),
             size,
             modified,
-        });
+        };
+        let item = HeapItem {
+            key: entry_sort_key(&entry, mode),
+            index,
+            entry,
+        };
+        index += 1;
+        if heap.len() < MAX_DESKTOP_ENTRIES {
+            heap.push(item);
+        } else if heap.peek().is_some_and(|worst| item < *worst) {
+            heap.pop();
+            heap.push(item);
+        }
     }
-    sort_entries(&mut out, mode);
-    out.truncate(120);
-    out
+    let mut kept: Vec<HeapItem> = heap.into_vec();
+    kept.sort_by(|a, b| a.cmp(b));
+    kept.into_iter().map(|item| item.entry).collect()
 }
 
 /// Parse `XDG_DESKTOP_DIR` out of `user-dirs.dirs` content,
@@ -640,21 +682,13 @@ pub const MONTH_NAMES: [&str; 12] = [
 pub const WEEKDAY_SHORT: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
 
 pub fn is_leap(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    foundation::time::days_in_month(year, 2) == 29
 }
 
 pub fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 30,
+    match foundation::time::days_in_month(year, month) {
+        0 => 30,
+        n => n,
     }
 }
 
@@ -932,6 +966,39 @@ mod tests {
         );
         assert_eq!(battery_label(None, "Discharging"), None);
         assert_eq!(human_bytes(1536), "1.5 KiB");
+    }
+    #[test]
+    fn chief2341_sort_keys_and_scan_top120() {
+        // Ties in every mode fall back to folded name, then
+        // stable input order.
+        let mut v = vec![
+            entry("b.txt", EntryKind::Text, 10, 100),
+            entry("A.txt", EntryKind::Text, 10, 100),
+            entry("a.txt", EntryKind::Text, 10, 100),
+            entry("Zoo", EntryKind::Folder, 0, 1),
+        ];
+        for mode in SortMode::ALL {
+            let mut sorted = v.clone();
+            sort_entries(&mut sorted, mode);
+            let names: Vec<&str> = sorted.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, ["Zoo", "A.txt", "a.txt", "b.txt"], "{mode:?}");
+        }
+        v.clear();
+        // Scan keeps exactly the first 120 in sorted order.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-desktop-chief2341-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in (0..150).rev() {
+            std::fs::write(dir.join(format!("f{i:03}.txt")), b"x").unwrap();
+        }
+        std::fs::create_dir(dir.join("zzz-folder")).unwrap();
+        let entries = scan_desktop(&dir, SortMode::Name);
+        assert_eq!(entries.len(), 120);
+        assert_eq!(entries[0].name, "zzz-folder");
+        assert_eq!(entries[1].name, "f000.txt");
+        assert_eq!(entries[119].name, "f118.txt");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

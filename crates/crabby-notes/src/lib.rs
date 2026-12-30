@@ -39,6 +39,7 @@ pub mod transport;
 pub use crabby_suite_ui::png;
 pub mod search;
 pub mod sync;
+pub(crate) mod textfold;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
@@ -114,10 +115,7 @@ pub use transport::{
 
 /// Wall-clock Unix seconds for the GUI (core APIs take `now`).
 pub fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    foundation::time::now_unix()
 }
 
 /// Short relative date label for note cards: `Today`, `Yesterday`,
@@ -137,16 +135,7 @@ pub fn relative_date(now: i64, then: i64) -> String {
 /// `YYYY-MM-DD` (UTC) from Unix seconds, via the civil-from-days
 /// algorithm (Howard Hinnant), no date crate needed.
 pub fn civil_date(unix: i64) -> String {
-    let z = unix.div_euclid(86_400) + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
+    let (y, m, d) = foundation::time::civil_from_days(unix.div_euclid(86_400));
     format!("{y:04}-{m:02}-{d:02}")
 }
 

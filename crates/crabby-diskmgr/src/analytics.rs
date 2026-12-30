@@ -20,11 +20,15 @@ impl RingBuffer {
         }
     }
     pub fn push(&mut self, v: f64) {
+        // A non-finite or negative sample is unknown, not an
+        // idle 0.0 point minted into the history.
+        if !v.is_finite() || v < 0.0 {
+            return;
+        }
         if self.buf.len() == self.cap {
             self.buf.pop_front();
         }
-        self.buf
-            .push_back(if v.is_finite() { v.max(0.0) } else { 0.0 });
+        self.buf.push_back(v);
     }
     pub fn len(&self) -> usize {
         self.buf.len()
@@ -39,7 +43,10 @@ impl RingBuffer {
         self.buf.iter().copied().collect()
     }
     pub fn scaled_pct(&self) -> Vec<f32> {
-        let peak = self.peak().max(1.0);
+        // Scale to the real peak; flooring it at 1.0 flattened
+        // every sub-1.0 series toward zero.
+        let peak = self.peak();
+        let peak = if peak > 0.0 { peak } else { 1.0 };
         self.buf.iter().map(|v| (v / peak * 100.0) as f32).collect()
     }
 }
@@ -86,7 +93,7 @@ impl DiskIo {
         // their partitions carry a `p<N>` suffix (nbd0p1, md0p1,
         // pmem0p1). The bare family name with no number is not a
         // device.
-        for family in ["nbd", "sr", "md", "pmem", "zram"] {
+        for family in ["nbd", "sr", "md", "pmem", "zram", "fd", "ubd", "zd"] {
             if let Some(rest) = n.strip_prefix(family) {
                 return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
             }
@@ -99,16 +106,29 @@ impl DiskIo {
         }
         if let Some(rest) = n.strip_prefix("nvme") {
             // nvme0n1 whole, nvme0n1p1 partition, nvme0 is only a
-            // controller, not a namespace disk.
+            // controller, not a namespace disk. Multipath
+            // namespaces insert a controller path: nvme0c0n1 is
+            // whole, nvme0c0n1p1 is its partition, and nvme0c0
+            // alone is still only a controller path.
+            let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
             let Some((ctrl, ns)) = rest.split_once('n') else {
                 return false;
             };
-            return !ctrl.is_empty()
-                && ctrl.bytes().all(|b| b.is_ascii_digit())
-                && !ns.is_empty()
-                && ns.bytes().all(|b| b.is_ascii_digit());
+            let ctrl_ok = match ctrl.split_once('c') {
+                Some((a, b)) => digits(a) && digits(b),
+                None => digits(ctrl),
+            };
+            return ctrl_ok && digits(ns);
         }
-        !n.chars().last().is_some_and(|c| c.is_ascii_digit())
+        // Letter-suffixed families only: sd/vd/hd/xvd/dasd plus
+        // letters (sda, xvdaa). A bare family name (`sd`) or an
+        // arbitrary alphabetic name (`mapper`, `control`) is not
+        // a whole disk and must not enter IO totals.
+        ["xvd", "dasd", "sd", "vd", "hd"].iter().any(|family| {
+            n.strip_prefix(family).is_some_and(|rest| {
+                !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase())
+            })
+        })
     }
 }
 pub fn parse_diskstats(text: &str) -> Vec<DiskIo> {
@@ -163,10 +183,33 @@ pub fn parse_diskstats(text: &str) -> Vec<DiskIo> {
 }
 /// Checked variant: `complete` is false when the line cap or
 /// any dropped record means absence is unknown, not clean.
+/// Completeness for a kernel record file: every line must be a
+/// parsed record, the file must end with a newline (a missing
+/// terminator is a truncated final record), blank interior
+/// lines are corruption, and counting stops just past the cap
+/// instead of scanning unbounded hostile text to the end.
+fn records_complete(text: &str, parsed: usize) -> bool {
+    if text.is_empty() {
+        return parsed == 0;
+    }
+    let Some(body) = text.strip_suffix('\n') else {
+        return false;
+    };
+    let mut count = 0usize;
+    for line in body.split('\n') {
+        if line.is_empty() {
+            return false;
+        }
+        count += 1;
+        if count > 8192 {
+            return false;
+        }
+    }
+    parsed == count
+}
 pub fn parse_diskstats_checked(text: &str) -> (Vec<DiskIo>, bool) {
-    let nonempty = text.split('\n').filter(|l| !l.is_empty()).count();
     let out = parse_diskstats(text);
-    let complete = nonempty <= 8192 && out.len() == nonempty;
+    let complete = records_complete(text, out.len());
     (out, complete)
 }
 pub fn sample_disk_io() -> Vec<DiskIo> {
@@ -241,7 +284,10 @@ impl IoTracker {
         // granularity over such a window mints absurd rates. The
         // baseline still advances, so the next honest interval is
         // measured from the newest counters.
-        let dt_valid = dt_secs.is_finite() && dt_secs >= 0.001;
+        // An interval over a day is a suspended/stale sample,
+        // not a current rate: dividing by it mints an idle
+        // looking 0. Baseline still advances.
+        let dt_valid = dt_secs.is_finite() && (0.001..=86_400.0).contains(&dt_secs);
         let dt = if dt_valid { dt_secs as f64 } else { 0.0 };
         // Duplicate device rows: first wins, never double-counted
         // in rates, totals or the next sample's baseline.
@@ -250,17 +296,21 @@ impl IoTracker {
         // Alias rows (same major:minor under another name),
         // identity-less rows and empty/oversized names mint no
         // rate and never double-count totals. Cap retained rows.
+        // Scan is capped too: filtering an unbounded hostile
+        // slice for 8192 valid rows must not walk all of it.
+        // Names must be clean device names (no control/format
+        // spoofing into rate labels or logs).
         let now: Vec<&DiskIo> = now
             .iter()
+            .take(8192)
             .filter(|d| {
-                !d.name.is_empty()
-                    && d.name.len() <= 128
+                crate::clean_device_name(&d.name)
                     && (d.major, d.minor) != (0, 0)
                     && seen.insert(d.name.as_str())
                     && seen_id.insert((d.major, d.minor))
             })
-            .take(8192)
             .collect();
+        let mut measured_whole = false;
         self.rates = now
             .iter()
             .copied()
@@ -272,13 +322,39 @@ impl IoTracker {
                 let p = self
                     .prev
                     .get(&d.name)
-                    .filter(|p| p.major == d.major && p.minor == d.minor);
+                    .filter(|p| p.major == d.major && p.minor == d.minor)
+                    // Counter reset (device re-registered under
+                    // the same identity, driver reload): if ANY
+                    // monotonic counter went backwards, the whole
+                    // interval is unmeasurable. Zeroing only the
+                    // regressed field would let the surviving
+                    // fields mint rates diffed across the reset
+                    // (e.g. sectors that happen to exceed the old
+                    // baseline after re-registration).
+                    .filter(|p| {
+                        d.reads >= p.reads
+                            && d.sectors_read >= p.sectors_read
+                            && d.writes >= p.writes
+                            && d.sectors_written >= p.sectors_written
+                            && d.io_ms >= p.io_ms
+                            && d.weighted_io_ms >= p.weighted_io_ms
+                    });
+                if p.is_some() && d.is_whole_disk() {
+                    measured_whole = true;
+                }
+                // Sector counters so large the byte conversion
+                // saturates cannot diff honestly; reject the
+                // rate instead of reporting a saturated 0.
+                let read_ok = d.sectors_read <= u64::MAX / 512;
+                let write_ok = d.sectors_written <= u64::MAX / 512;
                 DiskIoRate {
                     name: d.name.clone(),
                     read_bps: p
+                        .filter(|_| read_ok)
                         .map(|p| rate(d.read_bytes(), p.read_bytes(), dt))
                         .unwrap_or(0.0),
                     write_bps: p
+                        .filter(|_| write_ok)
                         .map(|p| rate(d.write_bytes(), p.write_bytes(), dt))
                         .unwrap_or(0.0),
                     // io_ms advances at most 1000 ms per wall
@@ -299,7 +375,10 @@ impl IoTracker {
             .collect();
         // An empty sample is unknown, not idle: never push a
         // minted 0.0 history point for it.
-        if self.primed && dt_valid && !now.is_empty() {
+        // Only a measured whole-disk interval mints a history
+        // point: an empty sample, all-new devices, an identity
+        // change or a counter reset are unknown, not idle.
+        if self.primed && dt_valid && measured_whole {
             self.read_history.push(self.total_read_bps());
             self.write_history.push(self.total_write_bps());
         }
@@ -326,11 +405,11 @@ impl IoTracker {
     }
 }
 pub fn human_rate(bps: f64) -> String {
-    if !bps.is_finite() {
+    if !bps.is_finite() || bps < 0.0 {
         return "unknown".into();
     }
     const UNITS: [&str; 5] = ["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"];
-    let mut v = bps.max(0.0);
+    let mut v = bps;
     let mut i = 0;
     while v >= 1024.0 && i < UNITS.len() - 1 {
         v /= 1024.0;
@@ -340,7 +419,11 @@ pub fn human_rate(bps: f64) -> String {
         v /= 1024.0;
         i += 1;
     }
-    if i == 0 || v >= 100.0 {
+    if v >= 100_000.0 {
+        // Beyond the largest unit, fixed notation would mint a
+        // hundreds-of-digits string from a hostile f64.
+        format!("{v:.3e} {}", UNITS[i])
+    } else if i == 0 || v >= 100.0 {
         format!("{v:.0} {}", UNITS[i])
     } else {
         format!("{v:.1} {}", UNITS[i])
@@ -349,7 +432,7 @@ pub fn human_rate(bps: f64) -> String {
 
 // ---------- /proc/self/mountinfo ----------
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct MountInfo {
     pub mount_id: u32,
     pub parent_id: u32,
@@ -361,6 +444,27 @@ pub struct MountInfo {
     pub source: String,
     pub super_options: String,
 }
+// Manual Debug: derived Debug would print hand-built
+// source/options strings raw (userinfo, secret options).
+impl std::fmt::Debug for MountInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MountInfo")
+            .field("mount_id", &self.mount_id)
+            .field("parent_id", &self.parent_id)
+            .field("major_minor", &crate::debug_redacted(&self.major_minor))
+            .field("root", &crate::debug_redacted(&self.root))
+            .field("mount_point", &crate::debug_redacted(&self.mount_point))
+            .field("options", &crate::debug_redacted_options(&self.options))
+            .field("filesystem", &crate::debug_redacted(&self.filesystem))
+            .field("source", &crate::debug_redacted(&self.source))
+            .field(
+                "super_options",
+                &crate::debug_redacted_options(&self.super_options),
+            )
+            .finish()
+    }
+}
+
 impl MountInfo {
     /// A bind mount exposes a subdirectory of another mount.
     pub fn is_bind(&self) -> bool {
@@ -532,9 +636,8 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
     out
 }
 pub fn parse_mountinfo_checked(text: &str) -> (Vec<MountInfo>, bool) {
-    let nonempty = text.split('\n').filter(|l| !l.is_empty()).count();
     let out = parse_mountinfo(text);
-    let complete = nonempty <= 8192 && out.len() == nonempty;
+    let complete = records_complete(text, out.len());
     (out, complete)
 }
 pub fn sample_mountinfo() -> Vec<MountInfo> {
@@ -593,22 +696,43 @@ impl VolumeSort {
 pub fn sort_volumes(vols: &mut [&Volume], key: VolumeSort, descending: bool) {
     vols.sort_by(|a, b| {
         let ord = match key {
+            // Invalid usage (free/available above total) is
+            // unknown, not a huge free space or a negative pct
+            // that sorts as emptiest.
             VolumeSort::UsedPct => a
                 .usage
+                .and_then(valid_usage)
                 .map(|u| u.used_pct())
                 .unwrap_or(-1.0)
-                .partial_cmp(&b.usage.map(|u| u.used_pct()).unwrap_or(-1.0))
+                .partial_cmp(
+                    &b.usage
+                        .and_then(valid_usage)
+                        .map(|u| u.used_pct())
+                        .unwrap_or(-1.0),
+                )
                 .unwrap_or(std::cmp::Ordering::Equal),
             VolumeSort::Total => a
                 .usage
+                .and_then(valid_usage)
                 .map(|u| u.total_bytes)
                 .unwrap_or(0)
-                .cmp(&b.usage.map(|u| u.total_bytes).unwrap_or(0)),
+                .cmp(
+                    &b.usage
+                        .and_then(valid_usage)
+                        .map(|u| u.total_bytes)
+                        .unwrap_or(0),
+                ),
             VolumeSort::Free => a
                 .usage
+                .and_then(valid_usage)
                 .map(|u| u.available_bytes)
                 .unwrap_or(0)
-                .cmp(&b.usage.map(|u| u.available_bytes).unwrap_or(0)),
+                .cmp(
+                    &b.usage
+                        .and_then(valid_usage)
+                        .map(|u| u.available_bytes)
+                        .unwrap_or(0),
+                ),
             VolumeSort::MountPoint => a.mount_point.cmp(&b.mount_point),
         }
         .then_with(|| a.mount_point.cmp(&b.mount_point));
@@ -620,15 +744,18 @@ pub fn sort_volumes(vols: &mut [&Volume], key: VolumeSort, descending: bool) {
     });
 }
 pub fn filter_volumes<'a>(vols: &[&'a Volume], q: &str) -> Vec<&'a Volume> {
+    // Bounded work: an oversized query matches nothing rather
+    // than allocating a lowercased copy of it (and of every
+    // field) at hostile size. Fields past the cap are not
+    // lowercased; honest mount/source/fs fields are far below.
+    if q.len() > 4096 {
+        return Vec::new();
+    }
     let q = q.trim().to_lowercase();
+    let hit = |field: &str| field.len() <= 16_384 && field.to_lowercase().contains(&q);
     vols.iter()
         .copied()
-        .filter(|v| {
-            q.is_empty()
-                || v.mount_point.to_lowercase().contains(&q)
-                || v.source.to_lowercase().contains(&q)
-                || v.filesystem.to_lowercase().contains(&q)
-        })
+        .filter(|v| q.is_empty() || hit(&v.mount_point) || hit(&v.source) || hit(&v.filesystem))
         .collect()
 }
 
@@ -1097,11 +1224,11 @@ mod audit_disk3_tests {
         );
         assert!(!v[0].super_options.contains("abc"));
         assert!(!v[0].super_options.contains("xyz"));
-        assert!(v[0].super_options.contains("password=***"));
-        assert_eq!(v[0].source, "//***@server/share");
+        assert!(v[0].super_options.contains("password=[redacted]"));
+        assert_eq!(v[0].source, "//[redacted]@server/share");
         let v =
             parse_mountinfo("36 25 0:40 / /mnt rw shared:1 - nfs bob:secretpw@host:/export rw\n");
-        assert_eq!(v[0].source, "***@host:/export");
+        assert_eq!(v[0].source, "[redacted]@host:/export");
         // Contradictory pairs reject within a list; across
         // lists ro-over-rw is a legitimate read-only bind.
         for (opts, sup) in [
@@ -1188,8 +1315,6 @@ mod disk4_analytics_tests {
     use super::*;
     #[test]
     fn mountinfo_redaction_broad_keys_and_query() {
-        let line = "36 25 0:32 / /mnt/share rw,relatime shared:1 - cifs //server/share?api_key=sekrit1,credentials=sekrit2,pwd=sekrit3,password:sekrit4,uid=1000\n";
-        // Kernel shape: super options are the last field; rebuild properly.
         let line = "36 25 0:32 / /mnt/share rw,relatime shared:1 - cifs //server/share?api_key=sekrit1 credentials=sekrit2,pwd=sekrit3,password:sekrit4,uid=1000\n";
         let _ = line;
         let v = parse_mountinfo(line);
@@ -1237,5 +1362,179 @@ mod disk4_analytics_tests {
         let s = capacity_summary(&snap);
         assert_eq!(s.volumes, 2);
         assert_eq!(s.total_bytes, 3000);
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    fn io(name: &str) -> DiskIo {
+        DiskIo {
+            name: name.into(),
+            major: 8,
+            minor: 0,
+            reads: 100,
+            sectors_read: 10_000,
+            writes: 100,
+            sectors_written: 10_000,
+            io_ms: 1_000,
+            weighted_io_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn whole_disk_multipath_and_floppy() {
+        for whole in ["nvme0c0n1", "nvme12c3n2", "fd0", "fd1"] {
+            assert!(io(whole).is_whole_disk(), "{whole}");
+        }
+        for part in ["nvme0c0n1p1", "nvme0c0", "nvme0cn1", "fd0p1"] {
+            assert!(!io(part).is_whole_disk(), "{part}");
+        }
+    }
+
+    #[test]
+    fn counter_reset_zeroes_whole_interval() {
+        let mut t = IoTracker::new();
+        t.update(&[io("sda")], 1.0);
+        // Reads regressed (reset) but sectors already exceed the
+        // old baseline: no field may mint a cross-reset rate.
+        let mut now = io("sda");
+        now.reads = 5;
+        now.sectors_read = 99_000;
+        now.sectors_written = 99_000;
+        now.io_ms = 1_500;
+        t.update(&[now.clone()], 1.0);
+        let r = t.rate_for("sda").unwrap();
+        assert_eq!((r.read_bps, r.write_bps, r.busy_pct), (0.0, 0.0, 0.0));
+        // Next interval diffs against the post-reset baseline.
+        now.sectors_read += 2048;
+        t.update(&[now], 1.0);
+        assert_eq!(t.rate_for("sda").unwrap().read_bps, 1024.0 * 1024.0);
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    fn io(name: &str, minor: u32) -> DiskIo {
+        DiskIo {
+            name: name.into(),
+            major: 8,
+            minor,
+            reads: 100,
+            sectors_read: 10_000,
+            writes: 100,
+            sectors_written: 10_000,
+            io_ms: 1_000,
+            weighted_io_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn whole_disk_bare_and_generic_names_refused() {
+        for whole in ["sda", "sdaa", "vda", "xvda", "hda", "dasda", "ubd0", "zd0"] {
+            assert!(io(whole, 0).is_whole_disk(), "{whole}");
+        }
+        for not in [
+            "sd", "vd", "xvd", "mapper", "control", "tty", "ubd0p1", "zd0p1", "sda1",
+        ] {
+            assert!(!io(not, 0).is_whole_disk(), "{not}");
+        }
+    }
+
+    #[test]
+    fn tracker_history_only_for_measured_intervals() {
+        let mut t = IoTracker::new();
+        t.update(&[io("sda", 0)], 1.0);
+        assert_eq!(t.read_history.len(), 0);
+        let mut now = io("sda", 0);
+        now.sectors_read += 2048;
+        t.update(&[now.clone()], 1.0);
+        assert_eq!(t.read_history.len(), 1);
+        // Empty sample, then reappearance: no idle points minted.
+        t.update(&[], 1.0);
+        t.update(&[now.clone()], 1.0);
+        assert_eq!(t.read_history.len(), 1);
+        // Identity change under the same name: no history point.
+        let mut swapped = now.clone();
+        swapped.minor = 16;
+        swapped.sectors_read += 2048;
+        t.update(&[swapped.clone()], 1.0);
+        assert_eq!(t.read_history.len(), 1);
+        // Counter reset: no history point.
+        let mut reset = swapped.clone();
+        reset.reads = 1;
+        t.update(&[reset], 1.0);
+        assert_eq!(t.read_history.len(), 1);
+        // Absurd interval: rates zero, no history point.
+        let mut t2 = IoTracker::new();
+        t2.update(&[io("sda", 0)], 1.0);
+        let mut now = io("sda", 0);
+        now.sectors_read += 2048;
+        t2.update(&[now], 1e30);
+        assert_eq!(t2.total_read_bps(), 0.0);
+        assert_eq!(t2.read_history.len(), 0);
+        // Spoofed device name mints no rate row.
+        let mut t3 = IoTracker::new();
+        t3.update(&[io("sda\u{202e}", 0)], 1.0);
+        assert!(t3.rates.is_empty());
+        // Saturating sector counters reject the byte rate.
+        let mut t4 = IoTracker::new();
+        let mut big = io("sda", 0);
+        big.sectors_read = u64::MAX / 512 + 1;
+        t4.update(&[big.clone()], 1.0);
+        big.sectors_read += 2048;
+        t4.update(&[big], 1.0);
+        assert_eq!(t4.rate_for("sda").unwrap().read_bps, 0.0);
+    }
+
+    #[test]
+    fn checked_parsers_require_terminated_records() {
+        let good = "8 0 sda 1 0 2 0 3 0 4 0 0 5 6\n";
+        assert!(parse_diskstats_checked(good).1);
+        assert!(!parse_diskstats_checked(good.trim_end()).1); // truncated tail
+        assert!(!parse_diskstats_checked(&format!("{good}\n{good}")).1); // blank line
+        assert!(!parse_diskstats_checked("\n").1);
+        assert!(parse_diskstats_checked("").1);
+        let mi = "36 25 8:1 / / rw shared:1 - ext4 /dev/sda1 rw\n";
+        assert!(parse_mountinfo_checked(mi).1);
+        assert!(!parse_mountinfo_checked(mi.trim_end()).1);
+        assert!(!parse_mountinfo_checked(&format!("{mi}\n")).1);
+    }
+
+    #[test]
+    fn ring_human_rate_and_sort_filter_honesty() {
+        let mut r = RingBuffer::new(4);
+        r.push(f64::NAN);
+        r.push(-5.0);
+        r.push(f64::INFINITY);
+        assert!(r.is_empty());
+        r.push(0.25);
+        r.push(0.5);
+        assert_eq!(r.scaled_pct(), vec![50.0, 100.0]);
+        assert_eq!(human_rate(-1.0), "unknown");
+        assert!(human_rate(1e308).len() < 24, "{}", human_rate(1e308));
+        // Invalid usage sorts as unknown, not as huge free space.
+        let mk = |mp: &str, total: u64, free: u64, avail: u64| Volume {
+            mount_point: mp.into(),
+            source: "/dev/sda1".into(),
+            filesystem: "ext4".into(),
+            usage: Some(Usage {
+                total_bytes: total,
+                free_bytes: free,
+                available_bytes: avail,
+            }),
+            ..Default::default()
+        };
+        let bad = mk("/bad", 1000, 100, 999_999);
+        let good = mk("/good", 1000, 500, 500);
+        let mut v = vec![&bad, &good];
+        sort_volumes(&mut v, VolumeSort::Free, true);
+        assert_eq!(v[0].mount_point, "/good");
+        // Oversized filter query matches nothing, allocates nothing huge.
+        assert!(filter_volumes(&v, &"x".repeat(100_000)).is_empty());
+        assert_eq!(filter_volumes(&v, "good").len(), 1);
     }
 }

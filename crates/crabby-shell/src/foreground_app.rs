@@ -605,6 +605,7 @@ pub fn parse_foreground_app_aliases(text: &str) -> Result<ForegroundAppAliases, 
         ));
     }
     let mut entries: Vec<(String, String)> = Vec::new();
+    let mut seen_producers: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for (index, raw_line) in text.split('\n').enumerate() {
         let line_no = index + 1;
         // Tolerate CRLF: a trailing '\r' can never be part
@@ -618,7 +619,7 @@ pub fn parse_foreground_app_aliases(text: &str) -> Result<ForegroundAppAliases, 
         })?;
         validate_app(producer).map_err(|error| format!("line {line_no}: producer {error}"))?;
         validate_app(allowed).map_err(|error| format!("line {line_no}: allowed-apps {error}"))?;
-        if entries.iter().any(|(key, _)| key == producer) {
+        if seen_producers.contains(producer) {
             return Err(format!(
                 "line {line_no}: duplicate producer identity {producer:?}"
             ));
@@ -628,6 +629,7 @@ pub fn parse_foreground_app_aliases(text: &str) -> Result<ForegroundAppAliases, 
                 "line {line_no}: more than {MAX_FOREGROUND_APP_ALIASES} alias entries; refusing whole"
             ));
         }
+        seen_producers.insert(producer);
         entries.push((producer.to_string(), allowed.to_string()));
     }
     Ok(ForegroundAppAliases { entries })
@@ -705,10 +707,11 @@ pub fn render_foreground_app_aliases(entries: &[(String, String)]) -> Result<Str
         ));
     }
     let mut text = String::from("# producer identity\tallowed-apps identity\n");
+    let mut seen_producers: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for (index, (producer, allowed)) in entries.iter().enumerate() {
         validate_foreground_app_alias(producer, allowed)
             .map_err(|error| format!("entry {}: {error}", index + 1))?;
-        if entries[..index].iter().any(|(key, _)| key == producer) {
+        if !seen_producers.insert(producer.as_str()) {
             return Err(format!("duplicate producer identity {producer:?}"));
         }
         text.push_str(producer);
@@ -2415,5 +2418,29 @@ mod proof25_tests {
         assert!(render_foreground_app(Some("Reader: Kids"), 1, 0).is_ok());
         let seam = "crabby-foreground-app 1\napp\tNone\nwriter-pid\t1\nupdated-epoch-secs\t0\n";
         assert!(parse_foreground_app(seam).is_err());
+    }
+}
+
+#[cfg(test)]
+mod chief0311_tests {
+    use super::*;
+
+    #[test]
+    fn chief0311_alias_duplicate_producer_refused() {
+        let mut text = String::new();
+        for i in 0..200 {
+            text.push_str(&format!("producer-{i}\tapp-{i}\n"));
+        }
+        text.push_str("producer-7\tother\n");
+        let err = parse_foreground_app_aliases(&text).unwrap_err();
+        assert!(err.contains("duplicate producer"), "{err}");
+        let entries: Vec<(String, String)> = (0..200)
+            .map(|i| (format!("producer-{i}"), format!("app-{i}")))
+            .chain([("producer-3".to_string(), "other".to_string())])
+            .collect();
+        let err = render_foreground_app_aliases(&entries).unwrap_err();
+        assert!(err.contains("duplicate producer"), "{err}");
+        // Case-distinct producers are distinct identities.
+        assert!(parse_foreground_app_aliases("App\tone\napp\ttwo\n").is_ok());
     }
 }

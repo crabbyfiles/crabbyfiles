@@ -109,11 +109,7 @@ impl Default for EnforcedLockPolicy {
 /// `-1`/`+0`/`00` are not writer output; clamping `-1` to 0
 /// would turn a corrupt idle row into idle-lock disabled.
 fn parse_canonical_u64(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_u64_option(s)
 }
 
 /// Canonical signed decimal (dynamic-lock RSSI): optional `-`
@@ -146,9 +142,12 @@ fn parse_flag(s: &str) -> Option<bool> {
 /// per base character.
 fn clean_readout(s: &str, cap: usize) -> String {
     let mut out = String::new();
+    let mut out_chars = 0usize;
     let mut combining_run = 0usize;
     for c in s.chars().take(8192) {
-        if out.chars().count() >= cap {
+        // Count as we push: recounting `out` per input char
+        // made the scan quadratic in the cap.
+        if out_chars >= cap {
             break;
         }
         if c.is_control() || crate::is_format_spoof(c) {
@@ -180,6 +179,7 @@ fn clean_readout(s: &str, cap: usize) -> String {
             combining_run = 0;
         }
         out.push(c);
+        out_chars += 1;
     }
     out
 }
@@ -720,6 +720,20 @@ pub fn load_enforced() -> EnforcedLockPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1141_clean_readout_cap_and_combining_boundaries() {
+        assert_eq!(clean_readout("abcdef", 3), "abc");
+        assert_eq!(clean_readout("abcdef", 0), "");
+        assert_eq!(clean_readout("abcdef", 6), "abcdef");
+        // At most two combining marks per base char, and the
+        // cap counts emitted chars only.
+        let zalgo = "a\u{0301}\u{0301}\u{0301}\u{0301}b";
+        assert_eq!(clean_readout(zalgo, 80), "a\u{0301}\u{0301}b");
+        assert_eq!(clean_readout(zalgo, 3), "a\u{0301}\u{0301}");
+        // Filtered chars do not consume the cap.
+        assert_eq!(clean_readout("\u{0007}\u{202e}ab", 2), "ab");
+    }
 
     const SAMPLE: &str = "crabby-lock-policy\t1\nidle\t300\nlock_on_sleep\t1\nrequire\tif-away\ndynamic\t1\t-80\t30\nattempts\t3\t10\nmethods\tpassword,pin\npreview\tsender\nmedia\t0\nwidgets\t1\n";
 

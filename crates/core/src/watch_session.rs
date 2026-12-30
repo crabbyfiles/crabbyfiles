@@ -665,7 +665,14 @@ impl WatchSession {
         sorted.dedup();
         let mut wanted: BTreeSet<PathBuf> = BTreeSet::new();
         for root in sorted {
-            if wanted.iter().any(|kept| root.starts_with(kept)) {
+            // Sorted order: kept roots are pairwise disjoint
+            // and every kept root sorts before `root`, so only
+            // the last kept root can be its ancestor (an
+            // earlier disjoint root's subtree sorts entirely
+            // before the last kept root). Checking all kept
+            // roots per input root was quadratic on a large
+            // root list.
+            if wanted.last().is_some_and(|kept| root.starts_with(kept)) {
                 continue; // covered by an ancestor root
             }
             wanted.insert(root);
@@ -1718,6 +1725,38 @@ mod tests {
         }
         assert!(saw_create, "background poll cycle detects create");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief0641_index_roots_last_kept_ancestor_matches_reference() {
+        // Reference: keep a root iff no earlier kept root is
+        // its ancestor (the old all-kept scan). Tricky sibling
+        // spellings sort around subtrees component-wise.
+        let roots: Vec<PathBuf> = [
+            "/a", "/a/c", "/a-b", "/a-b/d", "/ab", "/b", "/b/a", "/b-a", "/c", "/c",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+        let mut sorted = roots.clone();
+        sorted.sort();
+        sorted.dedup();
+        let mut reference: Vec<PathBuf> = Vec::new();
+        for root in sorted {
+            if !reference.iter().any(|kept| root.starts_with(kept)) {
+                reference.push(root);
+            }
+        }
+        let mut session = polling_session();
+        session.set_index_roots(&roots, 0);
+        assert_eq!(session.index_roots(), reference);
+        assert_eq!(
+            reference,
+            ["/a", "/a-b", "/ab", "/b", "/b-a", "/c"]
+                .iter()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

@@ -573,6 +573,10 @@ fn parse_uidvalidity(token: &str) -> MailResult<u64> {
 /// no mailbox may answer twice.
 pub fn collect_multisearch_results(lines: &[String]) -> MailResult<Vec<MultiSearchMailboxResult>> {
     let mut out: Vec<MultiSearchMailboxResult> = Vec::new();
+    // Folded mailbox names already answered: re-folding every
+    // prior mailbox per reply was quadratic (with an allocation
+    // per comparison) up to the 4,096-reply cap.
+    let mut seen_mailboxes: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut seen_tag: Option<String> = None;
     for line in lines {
         let Some(entry) = parse_multisearch_line(line)? else {
@@ -595,7 +599,7 @@ pub fn collect_multisearch_results(lines: &[String]) -> MailResult<Vec<MultiSear
             }
         }
         let folded = fold_mailbox(&entry.mailbox);
-        if out.iter().any(|e| fold_mailbox(&e.mailbox) == folded) {
+        if !seen_mailboxes.insert(folded) {
             return proto(format!(
                 "MULTISEARCH mailbox {:?} answered twice",
                 entry.mailbox

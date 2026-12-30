@@ -6,6 +6,4204 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Browser: modern-site matrix + subresource time budget
+
+AI-assisted. No new dependencies.
+
+- Live modern-site matrix measured and documented in
+  `docs/BROWSER_MODERN_SITES.md` (example.com, Wikipedia,
+  Hacker News readable; GitHub slow with broken layout;
+  YouTube skeleton only). `live_sites` probes now include
+  example.com.
+- Per-navigation total subresource budget (25 s default,
+  `CRABBY_BROWSER_SUBRESOURCE_BUDGET_MS`, 0 = unlimited):
+  external CSS/@import, webfonts (every source), scripts
+  (classic/module imports/dynamic/Boa), JS fetch/XHR,
+  worker scripts and images fail by name past the budget
+  instead of stalling first paint for minutes on serial
+  fetches; in-flight socket timeouts refresh to the
+  remaining budget before every read/write (plain, TLS,
+  proxy CONNECT), bounding drip-then-stall peers to the
+  deadline. DNS is gated before resolving but the
+  resolver call cannot be capped, and post-load JS
+  fetches (timers/handlers) are outside this load-phase
+  budget. The deadline starts after the main
+  document fetch+parse, and inline scripts past the budget
+  are skipped too (script CPU stalls paint like fetches).
+
+
+### Browser: snapshot form-secret filter and header bounds
+
+AI-assisted. No new dependencies.
+
+- Session-snapshot form filtering now judges the
+  full-length name, label, and autocomplete in normalized
+  form (format/combining characters dropped, separators
+  and camelCase folded, joined forms matched) instead of
+  the capped stored prefix and raw autocomplete, so a
+  secret keyword past or split by the storage cap, or
+  spelled with separators, camelCase, or invisible
+  characters, no longer persists. Stored names/values and
+  display text are unchanged.
+- Header lists are bounded on every building path
+  (Headers construction, Response/Request objects, fetch
+  init, append/set) to 10,000 entries and 4 MiB of
+  name+value bytes -- far above real-world header counts,
+  stricter than the Fetch spec's lack of a count cap.
+  Bulk builders use the indexed append (linear, not
+  quadratic, on hostile response heads), caps are checked
+  before any mutation, and a refused header leaves no
+  stale index entry, so ignore-error network builders can
+  keep appending safely. Response/Request clone state
+  retains only the capped header view.
+- Form-secret judgement also skeleton-folds confusable
+  and compatibility spellings (Cyrillic/Greek lookalikes,
+  accented Latin, modifier-letter splits, circled,
+  math-bold, and small-cap letters) and matches secret
+  hints with confusable wildcards, leetspeak, and digit
+  splits, so a homoglyph "password" label drops while
+  benign non-ASCII labels (including wholly Cyrillic or
+  Greek ones) still persist. Judgement work is bounded
+  fail-closed: components over 4 KiB drop whole instead
+  of being judged by prefix, one judgement operation
+  judges at most 256 KiB of field metadata (copied
+  values charged too, charged before normalization or
+  classification, with a separate bounded allowance so
+  small fields still persist after a long-label flood),
+  and fields that can no longer be kept at the 50-field
+  cap are not judged. The confusable wildcard is
+  category-generative -- any non-ASCII letter can stand
+  in for one or two hint characters or split a hint --
+  so substitutions from any script block and
+  compatibility ligatures drop too, with the
+  at-least-half-exact guard keeping wholly non-Latin
+  labels persisting. Wildcard matching is a single-pass
+  DP per hint with an exact-frequency skip (hints the
+  joined form cannot half-match are never scanned, so
+  candidate floods of non-Latin labels stay cheap) and
+  a fail-closed aggregate DP work bound per judgement
+  operation for exact-rich floods, so fields each under
+  a per-field bound cannot multiply the work by the
+  field count, and one budget threaded through a whole
+  snapshot capture (all tabs), snapshot-file load (all
+  blocks), or restore plan (all tabs) cannot be
+  multiplied by the tab or block count either; later
+  fields needing DP work drop whole once it is
+  exhausted, fields needing none still persist.
+  Stored-field revalidation on load/plan also refuses
+  over-cap names/values before judgement and examines
+  at most the stored-field cap per tab, so thousands
+  of tampered form lines cannot each pay a judgement;
+  restore planning revalidates form state only for tabs
+  it accepts (selection/dedupe/cap skips are never
+  judged), and snapshot blocks past the store cap or
+  with a duplicate id drop without parsing.
+- Headers append/set/get/has/delete/getSetCookie now use
+  a maintained name index and byte total instead of
+  rescanning the entry list per call, so building to the
+  10,000-entry cap by mutation is linear like bulk
+  construction and equivalent to it, including
+  Set-Cookie appends (the sequence index is pushed in
+  place, not rebuilt per append).
+### Fix-forward on #2449 review: early-field identity shields
+
+AI-assisted. Passwd duplicate-uid evidence is judged on the
+name/uid pair before gid canonicalisation and name-validity /
+live-name gating, so a second name for a kept uid poisons it
+even when shielded by a bad or missing gid, a whitespace or
+over-long name, or a name already live under another uid
+(over-long claiming names poison outright, not retained).
+A duplicated admin group shielded by a malformed tail within
+the scan bound (extra or missing fields) likewise poisons
+the group and cannot be resurrected by a later well-formed
+row. Regression pins cover both orders and controls.
+Passwd identity evidence is likewise judged by the uid's
+numeric denotation (strtoul-style: surrounding C whitespace
+including vertical tab, sign, leading zeros, uid_t
+truncation, and saturation to ULONG_MAX on overflow rather
+than wrapping), so a second name cannot hide behind a
+non-canonical uid spelling; canonical spelling is still
+required for a row to be kept.
+
+### Mail/Calendar fix-forward: review residuals
+
+AI-assisted. No new dependencies; CI off.
+
+- Mail: template placeholder scanning is lazy, exact
+  (no examined-token budget that could miss an unknown
+  past it) and distinct-capped, over-cap subject/body
+  are not scanned, and `summary()` scans placeholders
+  once with bounded display fields; OAuth
+  `needs_refresh` saturates at i64 extremes; RTF
+  skipped destinations inside depth-overflow groups restore the parent group's skip
+  state when they close.
+- Calendar: PARTICIPANT write accounting includes the
+  property prefix and escaping expansion so write/parse
+  round-trips at the field cap, and parse checks line
+  length before copying or uppercasing; over-long
+  attendee addresses are refused and over-long delegates
+  dropped instead of truncated into a different identity,
+  on write as well as parse (`Attendee::to_ics_line` is
+  fallible; over-long organizers are omitted; a name-only
+  attendee whose CN identity exceeds the cap is likewise
+  refused whole); PARTICIPANT
+  `extra` lines are validated on write so they cannot
+  inject lines/components or overwrite modelled fields,
+  modelled-field CR is refused rather than dropped into a
+  merged identity, and tab round-trips as parse accepts it;
+  an empty/whitespace attendee CN is treated as absent
+  (falling back to the address) instead of merging into
+  the empty identity, a name-only CN that sanitisation
+  would alter (control/quote/edge-whitespace/`@`) is
+  refused whole, filter-altered addresses are
+  refused/dropped like over-long ones, PARTICIPANT
+  edge-whitespace modelled values are refused rather
+  than trimmed into a merge, and an internal tab in a
+  preserved participant type round-trips;
+  import apply reports truncation and counts excess items
+  as skipped.
+- Regression tests pin each hostile input above.
+
+### Chief 1711 cycle 2026-12-28: suite-ui/widgets hostile-input bounds
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Offline/headless evidence only; no hardware claims.
+Bounded-scan/quadratic audit of `crabby-suite-ui` and
+`crabby-widgets` only. Semantics preserved for legitimate
+inputs; hostile inputs past the new explicit bounds are
+truncated/refused as noted.
+
+- Suite UI text: `Text::fit`/`fit_styled` share one
+  incremental bounded pass (no whole-string pre-measure;
+  16,384-char scan cap matching the draw glyph cap, then
+  ellipsis). `Text::wrap` tracks widths incrementally
+  (hard-break and paragraph trial were quadratic
+  clone-and-remeasure) under a 131,072-char input scan cap
+  with ellipsis marking. `sanitize_at_text` bounds its
+  examined chars; `theme_from_str` compares without
+  allocating a lowercased copy; `Hits` id validation is
+  O(1)-rejected past 2,048 bytes then single-pass.
+- Suite UI a11y: group lookup in `sync_hits` and
+  `semantic_tree` is hash-indexed instead of a linear scan
+  per control (quadratic at the 16,384-hit registry cap
+  with many distinct groups).
+- Widgets text: config title/location/note/to-do cleaning
+  caps in the same bounded pass (was clean-whole-field
+  then cap); weather/card-title/agent-audit sanitizers
+  bound examined chars, weather cap check is O(1) and its
+  caller cap is clamped, card-title fallback is capped.
+- Widgets system: /proc parsers refuse over-4 MiB inputs
+  and over-long/over-field lines before collecting;
+  loadavg/uptime refuse over-long input before splitting;
+  cpu-count and net/dev dedup are indexed instead of
+  quadratic linear scans; `read_snapshot` reads /proc//sys
+  with hard byte caps and bounds the power-supply walk.
+- Widgets shell/time: scroll offset refuses non-finite
+  geometry (NaN panicked in `f32::clamp`); board health /
+  compaction examine bounded widgets on forged over-cap
+  boards; env offset parsing refuses over-long values
+  before scanning.
+
+### Fix-forward on #2412 review: folder-gap, RAR, quadratic, trash, PNG caps
+
+AI-assisted. CAB/7z extraction charges the unreferenced
+solid-folder gap against the extraction budget (and 7z
+evicts folders after last use); RAR unknown-size decoding
+caps output by the remaining extraction budget during
+decode; `RootSet` depth filtering counts only `.` segments
+and tracks depth incrementally, and collection root dedupe
+sorts instead of comparing all pairs; trash emptying gates
+deletion on its snapshot and rechecks pairing before orphan
+sweeps; PNG text reads run under a cumulative decoded-text
+budget with failed fields marked attempted, post-inflate
+Latin-1/lossy expansion counted against the cap, and empty
+values not suppressing a later non-empty value.
+
+### Chief 1541 lane 5: Shell/Settings/Search/notifications/quicksettings
+
+AI-assisted. No new dependencies; CI off.
+Hostile-input bounds and foundation dedup, avoiding
+concurrently edited host_next*/host_exec files entirely.
+Semantics preserved except where a hostile input is now
+refused or truncated by an explicit bound, noted below.
+
+- Dedup to shared foundation helpers where body-identical:
+  family-gate `now_epoch_secs`, Settings `json_str`,
+  settings-env `utf8_len`, search `now_unix` and
+  `canonical_i64`/`canonical_u64`, notifications
+  `is_leap_year` now delegate to `foundation::time` /
+  `foundation::text`.
+- Toast XML escaping (Settings notifications and the
+  notifications platform bridge) is single-pass instead
+  of a five-replace chain, and XML-1.0-invalid control
+  characters become U+FFFD instead of reaching LoadXml
+  raw and rejecting the whole toast; tab/LF/CR stay.
+- Accounts: `parse_passwd` bounds lines scanned (65,536)
+  and row length, pulling fields from the iterator
+  instead of collecting per row (colon-flood rows no
+  longer allocate); `parse_admin_members` likewise, with
+  a 10-digit gid bound and 4,096 members kept per group;
+  `parse_effective_uid` bounds lines/fields/id length.
+  `AccountsSettings::parse` only tracks known keys in
+  its seen-set (unknown/credential-shaped keys are never
+  ingested, and a unique-unknown-key flood no longer
+  grows memory), bounds lines scanned and key length,
+  and caps items scanned in family/email/agent-allowed
+  list values before filtering.
+- Search installed-apps: `parse_desktop_entry` and
+  `parse_info_plist` enforce the 256 KiB entry cap in
+  the parser itself (over-cap text refused whole, not
+  parsed truncated), show-in environment matching
+  streams the caller-supplied env list instead of
+  collecting it into an unbounded set (a match at the
+  end of either list still applies),
+  and `xdg_data_app_dirs` keeps at most 64 roots with
+  bounded segment length.
+- Quicksettings probe: `parse_loadavg` refuses over-long
+  lines before collecting fields, and `canon_u64`
+  refuses digit runs past 20 without scanning them.
+- Regression tests for every fix above
+  (`chief1541_lane5b_tests` in each touched file).
+
+### Chief 1541 lane 3: Mail/Calendar/Notes -- hostile-input bounds and quadratic fixes
+
+AI-assisted. No new dependencies; CI off.
+
+- Mail: extreme-instant arithmetic saturates instead of
+  overflowing (mute/scheduled-send/follow-up deadlines,
+  send-later presets, retention/leap33/leap34 ages,
+  Autocrypt freshness, OAuth token expiry, outbox retry
+  labels, IDLE tick, undo-send, template reminders);
+  conversation-mute and thread-view preference
+  deserializers bound line/root sizes before copying and
+  stop scanning at their caps; duplicate scan no longer
+  reports truncation at exactly the scan cap; focus queue
+  indexes known correspondents once and waiting-on uses a
+  borrowed reply set instead of cloning/scanning all
+  references per sent message; template placeholder tokens
+  are length capped and deduped via hash set, and
+  subject/body are scanned without joining clones;
+  template validation counts chars boundedly; OAuth
+  `expires_in` digit runs are bounded; TNEF rejects
+  impossible dates (Feb 31), RTF group nesting is
+  depth-capped and the final
+  blank-line collapse streams instead of allocating per
+  line; IMAP THREAD `node_count` is iterative.
+- Calendar: month/week/agenda views bucket occurrences
+  by day in one pass (year view counts in one pass
+  without cloning per cell) instead of rescanning per
+  grid cell; agenda horizon caps at `MAX_AGENDA_DAYS`
+  (366); drag snapping/planning saturates at i64
+  extremes; ATTENDEE lines cap at
+  `MAX_ATTENDEE_LINE_BYTES`,
+  attendee/partstat examination caps at `MAX_ATTENDEES`;
+  share-list text caps total/line/field bytes
+  (`MAX_SHARE_TEXT_BYTES`/`MAX_SHARE_LINE_BYTES`/
+  `MAX_SHARE_FIELD_BYTES`) with bounded error snippets,
+  and grants refuse over-long fields; PARTICIPANT parse
+  caps whole lines and write caps fields/extras; import
+  apply enforces `MAX_IMPORT_PREVIEW_ITEMS` like
+  classify does.
+- Notes: editor undo/redo cursor restore clamps to a
+  char boundary through the shared helper, history byte
+  accounting saturates, and prefs selection/scroll
+  resolution scans the sorted list without collecting a
+  second id vector.
+
+### Chief 1011/1111 cycles 2026-12-28 lane 2: Explorer/catalog -- hostile-input residuals
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Offline/headless evidence only; real-hardware proof owed.
+Self-audit fix-forward on #2344 (including Remy's post-merge
+request-changes: PDF shared generation-token memoization,
+7z substream size-sum overflow, PDF /Size truncation past
+u32, single-root trash prune root check) plus archive/
+metadata/search/trash/thumbnail/catalog hostile-input
+audit, resumed and completed in the 1111 cycle. Semantics
+preserved except where a hostile input is now refused by an
+explicit bound, noted below.
+
+- Archives: 7z declared file/substream/digest counts must be
+  backed by remaining header bytes before per-item vectors
+  allocate; folder/substream stream-count and size sums are
+  checked (repeated size sections must partition the folder).
+  TAR sparse stored-size/chunk sums are checked and global
+  pax sparse-map/path/linkpath re-expansion is budget-capped.
+  ISO shared directory extents run under walked-record and
+  entry-path-byte budgets. Encrypted ZIP extraction parses
+  the central directory once instead of per entry. RAR
+  listing is entry-capped and unknown-size extraction charges
+  actual decoded bytes to the budget. CAB extraction decodes
+  folders only to the furthest referencing entry and evicts
+  after last use. XZ output is cumulatively capped across
+  blocks/streams; bzip2/xz/zstd gained capped decoders used
+  by DEB/RPM/single-file/7z-bzip2 paths so member budgets
+  bind during decoding, not after materialization; XZ caps
+  thread into the first filter and LZMA-alone gained a
+  capped decoder for DEB/RPM, closing the unknown-size
+  materialization residual. Extraction progress totals
+  saturate.
+- Metadata/preview: PDF xref subsection and object-number
+  overflow are checked/saturating and `/Prev` cycles visit
+  each offset once. EXIF copied value/blob bytes are budgeted
+  against TIFF size; preview EXIF labels are first-wins with
+  capped ASCII. PNG zTXt/iTXt values inflate under a 4 MiB
+  tag cap and edits match keywords without inflating. Ogg
+  tag reads stop after the comment packet and strict rewrites
+  cap packet count. CFB duplicate streams/FAT sectors are
+  deduped and FAT size is file-bounded. XML tag-name scans,
+  font name decode, MP4 box guards, SVG slice boundaries,
+  torrent totals, and Spotlight date slicing are bounded/
+  saturating instead of quadratic or panicking.
+- Search/index/collections: query term nesting is depth-
+  capped, negated content phrases tokenize once, loaded-index
+  arithmetic saturates, index roots count toward the path
+  budget, collection evaluation dedupes/nests roots under an
+  entry cap, collection roots are deduped/capped on parse,
+  and `RootSet` handles prefix-only/empty roots, shallow-root
+  depth probing, and duplicate roots without huge
+  preallocation. Saved-search counts are exact and root-aware
+  (no 100k-hit undercount), though still computed per visible
+  row on draw.
+- Trash/thumbnails: symlinked `files/`/`info/` parents are
+  refused, prune identity binds type/file/dir counts and
+  fails closed on truncated sizing, single-root apply checks
+  candidate root, duplicate candidates are consumed, orphan
+  purge rechecks pairing, and empty sweeps only its snapshot.
+  Sort/fingerprint allocation is cached/streamed. Oversized
+  thumbnail replacement drops the stale entry.
+- Known residuals: trash pathname check-then-delete is
+  narrowed but not quarantine/inode-bound; alias trash roots
+  are not canonicalized; RAR4 VM-filter and solid-window
+  quadratics and saved-search count caching remain for a
+  later cycle.
+
+### Chief 1411 lane 2: Mail/Calendar/Notes -- hostile-input bounds and quadratic fixes
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Semantics preserved except where a hostile input is now
+refused or truncated by an explicit bound, noted below.
+
+- Calendar: ICS/JSCalendar import warnings are formatted
+  lazily under the existing cap with bounded snippets of
+  attacker text (a ~1-4 MiB TZID/title no longer amplifies
+  into gigabytes of dropped warning text); emitted
+  parameter values are RFC 6868 caret-encoded; import/merge
+  indexes the store once instead of rescanning per event,
+  and attendee partstat lookup is indexed. Recurrence:
+  duplicate BY values are deduped (describe() was cubic),
+  BYDAY/BYMONTHDAY month candidates are computed as
+  intersected day sets instead of rule-clone recursion,
+  extreme years are never substituted and year arithmetic
+  saturates. Scheduling: busy-slot search uses an indexed
+  sweep proven against the scan form, and returned slots
+  are capped. Tasks: dependency-cycle detection is indexed
+  and duplicate back-edges stay linear. Store load now
+  enforces the same per-event caps save does (256
+  categories/reminders, 5,000 attendees/partstats, 10,000
+  exdates/rdates) and refuses over-cap records by name
+  instead of loading lists that can never re-save.
+- Mail: filter-rule validation/evaluation is bounded on
+  crafted oversize rule/condition/action sets with
+  diagnostics; mbox import is capped during splitting
+  (`parse_mbox_capped`, hostile Content-Length cannot
+  over-allocate); POP3 listings cap during collection;
+  snooze queue caps count and id bytes
+  (`MAX_SNOOZED_MESSAGES`, `MAX_SNOOZED_ID_BYTES`); Sieve
+  `:matches` glob matching is DP instead of backtracking
+  (star bombs), `:contains` uses KMP, and captures cap
+  before copying; S/MIME time parsing requires ASCII
+  digits before slicing (multibyte zone panicked);
+  fingerprinting multibyte input no longer panics.
+- Notes: dedup candidate generation runs under a pair-work
+  budget and merge plans enforce note/tag/line/attachment
+  caps; ENEX import warnings are byte-bounded with bounded
+  snippets; wiki-link resolution uses a shared title index
+  (ambiguous ids shared, rename expansion capped at the
+  body limit); markdown link/autolink scanning is indexed
+  instead of rescanning per bracket; date picker crafted
+  extremes saturate instead of overflowing; persist,
+  reminder daemon, search, sync, transport, attachments
+  and model paths cap counts/bytes before materialising
+  and use saturating arithmetic on crafted values.
+
+### Chief 1111 cycle 2026-12-28 lane 5: Shell/Settings/Search/notifications/quicksettings
+
+AI-assisted, Roshan-directed. No new dependencies; CI
+off; proof offline/headless, hardware owed. Closes
+Remy's APPROVE-WITH-NOTES on #2356 (no must-fixes) and
+continues the hostile-input audit. Semantics preserved;
+ordering, first-wins, and error counts pinned with
+`chief1111_*` tests.
+
+- #2356 notes: clippy allowance back on `draw_inbox`;
+  applet text overlay indexes an appended extra-prefix
+  line under its derived (trimmed, pre-`=`) key, matching
+  the old rescan for padded/`=`-carrying keys (registry
+  overlay already rejects such keys, now pinned);
+  accounts `parse_passwd` compacts tombstones so poison
+  cycles cannot grow the slot Vec past ~2x the live cap,
+  and settings `parse_passwd` only claims identities
+  that could ever be accepted (claimed uids bounded by
+  the accepted range); inbox stale-index pin asserts the
+  miss outright; applet replay seen-set is
+  contains-then-insert.
+- Settings quadratics over pub/forged lists: gaming
+  validate compat/game ids, input shortcut-id validate
+  plus chord-grouped `conflicts()` (pair order kept),
+  personalization pins/overrides, privacy app grants,
+  scheduler first-copy-wins scans, explorer folder-view
+  validate, notifications-settings allowed-app dedupe
+  and folded profile-id index in validate.
+- Bounded collection: gaming parse keeps only the first
+  cap-many distinct compat/game profiles (what
+  `normalized()` could ever keep) instead of
+  materialising every list line; bundle `parse_history`
+  rings the newest tail instead of collecting all lines.
+- Apps `install_plan` is iterative: a hostile dependency
+  chain no longer overflows the stack (20k-deep chain
+  pinned; post-order/cycle/missing errors unchanged);
+  plan restart/size use a first-per-id index.
+- Shell surfaces: workspace placement diff indexes,
+  tray-prefs seen/order sets, Start order rebuild
+  pin/folder indexes, launcher/Start/recommended
+  exec/name indexes with dedupe sets (recommended pushes
+  stop at the display limit they truncated to), and the
+  notification panel first-position index.
+- Config-editor import: seen-set duplicate check and a
+  single sort, replicating `set()` checks exactly
+  (corrupt first copy still lets a valid twin in).
+- Notifications: D-Bus session-bus address key dedupe is
+  a hash set; admin-group poison markers are a set.
+- Checked and left (already capped/indexed): applet
+  plans/probes bounded refusals, smart-folder validate,
+  tray D-Bus registry, digest/center models, search
+  index error paths, quicksettings persist/model.
+
+### Chief 1111 cycle 2026-12-28 lane 3: Backup/Office/Store hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Hostile directly constructed / crafted-import inputs now
+refuse, saturate, or read the smaller domain instead of
+panicking, wrapping, or scanning declared ranges; every
+fix pinned by a test.
+
+- Backup: JSON `\uXXXX` decoding is linear (direct slice,
+  not per-escape `skip`); catalog refresh validates before
+  pattern matching; queue/media/restore totals saturate,
+  restore deltas widen-and-clamp, quiet-window arithmetic
+  cannot underflow; directly constructed time-zone offsets
+  clamp to the valid range instead of panicking in
+  `abs()` / overflowing the DST addition.
+- Office sheet: over-cap directly constructed Formula CF
+  rules are refused in `cf_match_count` (closing the
+  #2359 disclosed gap; lint does not call them stale),
+  at-cap counts stay exact with a bounded translated-text
+  memo (volatile `RAND` never memoizes); AutoFilter is
+  bounded to the Excel grid on install, read, export, and
+  own-format save, and shifts with row/column insert and
+  delete; `range_stats` reads the cache for huge
+  rectangles; cumulative formula expansion is capped
+  (SUM/SUMPRODUCT/TEXTJOIN); CF percent/percentile/num
+  thresholds revalidate; `insert_row` at row `u32::MAX`
+  is a no-op instead of wrapping; CSV import streams
+  fields bounded to the grid and 1M non-empty cells.
+- Office regex: group-nesting and matcher-depth caps,
+  iterative single-char repeats and literal runs, so
+  hostile patterns/text error instead of overflowing the
+  stack; zero-width repeats keep general semantics.
+- Office import/own-format: PPTX duplicate slide parts
+  refuse and PPTX/ODP shapes are cumulatively capped;
+  CRABDECK/CRABDOC readers gain 64 MiB input and
+  slide/shape/chart-point/block/run/table-cell count caps;
+  chart specs revalidate forecast/intercept/error bounds;
+  `i64::MIN` thresholds refuse via `unsigned_abs` (CF
+  manager, solver, sparklines); UNIQUE/MODE.MULT use hash
+  indexes preserving first-appearance order.
+- Store: bundle apply-update checks the paid total before
+  mutating (no wrap-to-zero, book unchanged on refusal);
+  gift-code length refuses before scanning; preorder
+  reserve/release revalidate the offer (deposit over
+  price refuses); review summary and update-scheduling
+  findings no longer panic on directly constructed
+  invalid stars/windows; auto-update next-window scan is
+  computed once per plan, not per deferred update.
+### Chief 1241 lane 5: Compat/installer/recovery/redact hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Offline/headless proof only; real-hardware proof still owed.
+Semantics preserved except the hostile-input refusals noted.
+
+- Compat mimeapps: duplicate lookup indexed (was quadratic
+  on crafted files), handler lists capped at 64 (past the
+  cap the entry is poisoned whole), MIME keys over 255
+  bytes refused.
+- Compat gaming import: profile/game caps bind at insertion
+  (totals still named in the cap error), duplicate and
+  reference checks indexed, error collection capped at 128
+  with a dropped-count summary.
+- Installer manifest: rendered-manifest verification
+  refuses text over 1 MiB before hashing.
+- Installer shadow crypt: verification refuses presented
+  `rounds=` above 2,000,000 without hashing (a crafted
+  entry at the libxcrypt maximum was a CPU denial of
+  service); caller-chosen hashing counts unchanged.
+- Recovery prefs: poisoned-key and serialize duplicate
+  tracking indexed (was quadratic on crafted prefs).
+- Redact: consumer extra keys bounded to 256 keys of at
+  most 128 normalised characters, duplicates collapsed,
+  over-bound keys ignored like too-short keys; the
+  normalisation scan itself is bounded.
+
+### Chief 1141 cycle 2026-12-28 lane 1: Agent/auth/security hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Offline/headless proof only; real-hardware proof still owed.
+Semantics preserved except the hostile-input refusals noted.
+
+- Audit sequence exhaustion: the entry that takes seq
+  u64::MAX is recorded once, then recording stops and the
+  sticky audit error gates new work instead of minting
+  duplicate MAX seqs; a persistent log whose head is already
+  MAX fails closed at attach. `set_audit_file` is setup-time
+  only (once, before any entries): re-attaching no longer
+  resets next_seq into duplicate seqs or silently drops the
+  previous sink.
+- Quarantine: `QuarantineStore::default()` now matches
+  `new()` (derived Default minted id 0, the failure sentinel,
+  and serialized a registry its own parser refuses);
+  publicly pushed entries with id 0 or u64::MAX no longer
+  serialize into an unreadable registry.
+- Confirmation tokens: issuing near i64::MAX refuses with
+  InvalidTtl instead of saturating expiry into a record
+  already expired at its own issuance instant.
+- TOTP percent-decoding rejects "%+1"-style escapes
+  (from_str_radix accepted a leading '+' as hex).
+- Quadratic scans removed: grant sanitization dedupes via
+  HashSet (order preserved), lock readout counts emitted
+  chars incrementally, and approval blockers apply the
+  1200-char arguments cap before the duplicate-key JSON
+  scan, so oversized manually built views cannot force
+  quadratic work (still blocked, as too long).
+
+### Chief 1141 lane 3: task-manager / shell-dll / TLS hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Nearby JNI audited clean (no changes). TLS fixes are in the
+quarantined non-default `prototype` feature.
+
+- Task manager: injected/oversized state is capped at every
+  ingestion and export boundary (agent strings, tracker rows,
+  history, report listings, CSV/JSON, tree prefs, affinity
+  presets); quadratic scans removed (passwd duplicates,
+  net/disk dedupe, history prune, XML entity decode, .lnk
+  extra-data signatures, findings formatting); boundary
+  arithmetic saturates (selection/scroll deltas, CPU list,
+  state totals, capped reads); BOM .desktop toggle and
+  entity-spelled plist `Disabled` keys no longer report
+  success without taking effect.
+- Shell DLL: VP8L periodic-transform scan now has a 2 MiB
+  per-file aggregate budget across chunks/frames (was
+  ~625M scan iterations from ~2,000 crafted VP8L chunks
+  in one RIFF); exhaustion refuses rather than skipping.
+- TLS prototype: failed SPKI classification is cached
+  (serial-varied duplicates no longer re-pay point
+  validation); EKU OID count capped at 64 and extension
+  count at 128 with hash-set duplicate checks (was
+  quadratic on a ~60 KiB EKU value); server chain shape
+  caps are checked before parsing chain certs.
+
+### Chief 1141 cycle 2026-12-28 lane 2: launcher/login/lock/wm hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Offline/headless proof only; real-hardware proof still owed.
+Semantics preserved except the hostile-input refusals noted.
+
+- Launcher: search refuses >32 distinct tokens whole instead of
+  silently widening results; category/slug caps bind before and
+  inside expansion; discovered working_dir capped/spoof-checked;
+  name folds capped; Windows-component reasons fully deduped;
+  env-var expansion output capped at the command ceiling;
+  parser size caps precede content scans; launch display bounded
+  by plan ceilings with redaction judged before the cap; preview
+  tokens wrap past u64::MAX skipping zero/live tokens.
+- Login: identity length checked before whole-string scans;
+  remembered lookups reject over-cap values unscanned;
+  lexical_normalize no longer quadratic on deep `..` runs;
+  disambiguated labels stay unique through collision chains at
+  the length cap; identity sort uses a cached key.
+- Lock: batch/agent label disambiguation no longer clones the
+  skeleton set per row (quadratic at the shown cap); forged
+  node-id char counts bounded.
+- WM: persist serialize/deserialize membership checks are hash
+  sets, not quadratic scans at restore caps; EWMH and Wayland
+  sync refuse forged over-cap MRU/z (Wayland: all collections)
+  whole and quarantine refused upserts instead of counting a
+  stale twin as synced/focusable; workspace/monitor resolution
+  refuses over-cap forged collections unscanned; retile_all
+  caps distinct forged workspaces; framebuffer geometry
+  validates scale and clamps dimensions/pixels.
+- 26 new chief1141_* boundary tests pin the fixes.
+
+### Chief 1111 cycle 2026-12-28 lane 1: Browser hostile-input audit
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Offline/headless proof only; real-hardware proof still owed.
+Semantics preserved except the hostile-input refusals noted.
+
+- Counter exhaustion: extension tabs seed/decode/replace at
+  i64::MAX no longer panics or wraps into reused ids
+  (allocation preflighted, no partial mutation); reading
+  list and restore stores renumber crafted u64::MAX ids on
+  load and refuse allocation at the exhausted sentinel
+  instead of reusing MAX as a duplicate; bookmarks/downloads
+  likewise refuse at MAX. Reload count saturates.
+- Web storage load is O(1) accounting per line (was quadratic
+  rescanning the origin per line) and charges duplicate keys
+  by delta only; total entry count capped at 262,144 on load
+  and set so empty entries cannot grow unbounded.
+- Site-isolation key parses the URL: IPv6 origins no longer
+  all key to "https://[", userinfo/case no longer pollute the
+  key, opaque (file/data) origins key per-URL by hash.
+- Public suffix: a single label ("com", "localhost") is a
+  public suffix (cookie Domain= supercookie gate), and empty
+  interior labels ("co..uk") are invalid, not collapsed.
+- URLPattern: concrete host percent-decodes exactly once
+  ("example%252ecom" no longer matches "example.com");
+  over-u32 port digit strings are rejected instead of
+  canonicalizing to port 0.
+- Transport security truncations fail closed: Referrer-Policy
+  scans all tokens (last recognized wins past 16 junk tokens),
+  padded X-Frame-Options DENY is honored, and an over-cap
+  Permissions-Policy denies the sensitive default-self
+  features instead of dropping a late restriction.
+- Header injection: multipart part Content-Type and boundary
+  are validated at the encoder (invalid values fall back,
+  never interpolate CR/LF); WebSocket request head strips
+  control characters from key/origin/cookie.
+- Favicon candidates are byte-capped per URL (data: by the
+  icon cap, others 8 KiB), not count-only. Download
+  unique_path sanitizes its filename itself, so a hostile
+  "../x" cannot escape the target directory via the public
+  API. Autofill profile deserialize bounds scan and value
+  length; IPv6 loopback origins allow autofill again and
+  userinfo cannot spoof localhost. DOM arena shadow/template
+  allocation respects the node cap; picker directory listing
+  caps at 10,000 entries. Follow-up from the same audit:
+  autofill loopback judged on the parsed host (userinfo/
+  backslash spellings cannot spoof it), snapshot form-secret
+  filter judges the cleaned name/label it stores, local-search
+  host rules see through userinfo/port, HTML entity decoding
+  searches only the entity window (was quadratic), empty
+  Service-Worker-Allowed no longer widens scope to root, and
+  service-worker hex decode is byte-wise (non-ASCII crafted
+  state panicked on a UTF-8 boundary).
+  Editor focus cycling saturates on crafted extremes. JS
+  lexer line continuations accept every LineTerminator
+  (CR/CRLF/U+2028/U+2029, not just LF), and header entry
+  lists built from the network/construction cap entry
+  count at `MAX_ARRAY` like the `append()` method.
+
+### Chief 1011 cycle 2026-12-28 lane 4: Backup/Office/Store -- #2340 fix-forward
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Fix-forward for Remy's post-merge REQUEST CHANGES on
+#2340 (comment 8154234011); semantics preserved except
+where a hostile directly constructed input is now
+counted/refused correctly instead of wrapping, noted
+below.
+
+- Office defined names: the overlap audit no longer
+  scans the whole active set per step. It sweeps by
+  column with the active set indexed by row-lo in a
+  segment tree augmented with maximum row-hi, expiring
+  by column-hi from a min-heap -- O((n + reported
+  pairs) log n) on disjoint ranges, where the old
+  peak-axis sweep was quadratic on 2N single cells (N
+  across row 1 plus N down one far column) and
+  N^1.5 on a k-by-k grid. Both shapes pinned, plus
+  real overlaps buried in a grid. The peak-estimate
+  `hi + 1` is gone with the axis choice.
+- Office sheet: `declared_range_cells` widens before
+  subtracting/adding and saturates the product, so a
+  directly constructed full-width rule
+  (`lo=(0,0)`, `hi=(u32::MAX,0)`) no longer wraps to
+  area 0 and skips CF/DV. Same-class u32 span sites
+  widened: CF/DV add paths (quiet variants included),
+  DV list-range shape check, clipboard copy/fill,
+  chart series extraction, agent pivot/chart range
+  bounds, ODS range materialisation bound, and
+  formula ROWS/COLUMNS/INDEX/array/IFS geometry over
+  directly inserted named ranges, and `CellAddr::name`
+  at the coordinate extremes. Full-width spans
+  now refuse at the caps instead of wrapping under
+  them.
+- Office DV: `dv_invalid_cells` counts absent
+  forbids-blanks cells by rectangle-union area
+  (segment-tree sweep) minus present cells, and
+  generates only the first `limit` row-major
+  addresses, so a forbids-blanks rule over a huge
+  declared range no longer scans its whole range.
+  The returned subset is the row-major first `limit`
+  on every scan path (collect, sort, truncate), not a
+  scan-order subset. List-range membership, dropdown
+  choices, and the lint blank-source check read the
+  smaller of declared range and value cache. The
+  displaced `dv_invalid_cells` doc comment is
+  restored. Known remaining gap, unchanged: an
+  over-cap directly constructed Formula CF rule
+  still scans its declared range in `cf_match_count`
+  (add-path rules are capped).
+- Store/backup percents: download-queue `percent` and
+  target-health `used_percent` divide in u128 instead
+  of saturating the u64 product first (a hand-built
+  u64::MAX/u64::MAX entry read 1%, now 100%).
+- Pins strengthened per the review notes: DV
+  outside-exclusion now uses values actually invalid
+  under the rule; pivot row percents are asserted on
+  each row's own line in both renderers (swap-proof);
+  region-pricing variance boundary is pinned above
+  the old u64 overflow point. The chief 0741 lane-4
+  changelog sheet bullet is reworded to disclose its
+  Formula CF and forbids-blanks exceptions, and its
+  truncated region-pricing bullet is completed.
+### Chief 1011 cycle 2026-12-28 lane 1: Browser -- Remy #2338 fix-forward, hostile-input audit
+
+AI-assisted (Muse chief lane), Roshan-directed. No new
+dependencies; CI off. Fix-forward for Remy's post-merge
+REQUEST CHANGES on #2338 (comment 8154295453), plus the
+continued hostile-input audit of `crates/crabby-browser`.
+Semantics preserved except where a hostile input is now
+refused by an explicit bound, noted below.
+
+- Find-in-page: the match cap now binds retained
+  (post-whole-word-filter) matches; whole-word is decided
+  inline, so a run of intra-word matches no longer hides a
+  later standalone match.
+- Declarative net request candidate index: the out-link
+  walk breaks at an already-stamped node (its chain was
+  stamped with it), ending per-position chain walks for
+  nested-suffix literals. Host-suffix probing only
+  lowercases/hashes suffixes short enough to be a bucket
+  key. `apply_substitution` enforces the template cap
+  itself and refuses crafted out-of-range group ranges.
+- Reader extraction rewritten single-pass: no more
+  whole-document lowercasing per dropped element or
+  per-paragraph rescans (both quadratic); nested chrome
+  no longer leaks, unclosed final block keeps its text.
+- Menus: exhausted-sequence state round-trips across
+  extensions (restore no longer trips create's counter
+  guard); auto-id allocation checks a set, not a scan per
+  candidate.
+- Session: `MAX_TABS` binds every live path (new tab,
+  open, duplicate, restore-closed), returning `None` at
+  the cap without consuming a closed tab.
+- Content-script planning: candidate+skipped
+  materialization is bounded before generation
+  (`MAX_PLAN_CANDIDATES`); past it the plan refuses whole.
+- Reporting: total endpoint-group/NEL-policy caps across
+  origins, hand-built groups re-validated at registration,
+  report-id counter reserves `u64::MAX`, persisted stats
+  saturate instead of panicking.
+- Notifications: total stored-byte budget keeps issued
+  state reloadable; generated-id exhaustion refuses
+  instead of looping; permission map capped with a named
+  refusal.
+- Download queue: over-limit candidates are no longer
+  URL-preprocessed or allowed to claim target filenames.
+- Permissions-Policy: a sensitive feature's restriction
+  evicts a junk member instead of being dropped at the
+  feature cap.
+- Pins: install `audit_dropped` saturation and decode
+  wording; bookmarks/downloads crafted `next_id` decode
+  refusal (already sound, now pinned). 15 new
+  `chief1011_*` tests; full crate suite offline:
+  1,182 lib + 21 bin passed, 1 ignored. Headless/offline
+  proof only; hardware proof still owed.
+### Chief 1011 cycle 2026-12-28 lane 5: Shell/Settings/Search/notifications/quicksettings -- review notes closed, parser quadratics
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Closes Remy's post-merge notes on #2337 and continues the
+same hostile-input audit. Semantics preserved throughout;
+ordering, first-wins and dropped/error counts are pinned.
+
+- Pins added: registry `replay_overrides` first-row-wins,
+  sound `device_by_id` duplicate-id first-wins (through a
+  validate path that actually checks devices, both ways),
+  controller exact-name dedupe (case variants kept), and
+  the notifications inbox stale-index revalidation, now a
+  pure `indexed_notification` helper the draw path calls.
+- Empty-stored prunes (launch history, taskbar pins, jump
+  lists) return without walking the installed list; the
+  registry text-overlay, registry replay, applet
+  text-overlay and sound device indexes are only built
+  when something will consult them.
+- CUPS/mimeapps dedupe is contains-then-insert, so a
+  duplicate line allocates nothing. Wording corrected: the
+  tray sigma sweep pins classification against the std
+  probe for every char in its ranges and stream folding
+  for the non-spoof, non-whitespace subset; the
+  search-history cap is now asserted, not just claimed.
+- Same-class quadratics fixed: applet `text_overlay_known`
+  first-line index (appended extra-prefix lines stay
+  findable), applet replay seen-set, accounts passwd
+  indexed live set with tombstones (poison frees the name,
+  not the uid; cap counts live entries), settings passwd
+  bounded collection (512 smallest uids, no
+  cap-after-collect), scheduler indexed id grouping, and
+  seen-sets in the accounts/multitasking/storage/
+  personalization/time-language/system-update/network/
+  privacy/remote/search settings parsers, `parse_ip_brief`,
+  `parse_timedatectl_show`, `parse_os_release`, display
+  validation, and taskbar primary-click window dedupe --
+  all places unknown or forged entries were inserted into
+  a Vec and rescanned per line/row.
+
+### Chief 0741 cycle 2026-12-28 lane 2: Explorer/catalog -- XMP/PDF quadratics, collections, trash prune
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Fix-forward for the post-merge reviews of #2307 and #2314.
+Semantics preserved except where a hostile input is now
+refused by an explicit bound, noted below.
+
+- PDF XMP: unclosed or nested-empty managed elements no
+  longer rescan the remaining packet per repeat. A per-field
+  covered span skips same-field elements nested inside an
+  element whose raw value was empty (attribute forms still
+  run; an entity split across the nested boundary is not
+  covered), and a total element-value work cap backstops
+  shapes the covered span cannot prove empty (repeated
+  invalid trackNumber nesting) -- past the cap element forms
+  are skipped, attribute forms still apply. Entity decoding
+  no longer rescans the tail for every `&` when no `;`
+  exists.
+- PDF object lookup: whitespace/comment skipping in the
+  header probe memoizes skip outcomes and comment/whitespace
+  intervals instead of a one-entry comment cache, so probes
+  embedded in a comment followed by a second long comment
+  (or a long whitespace run) stay linear. Confirming
+  matching-but-malformed candidates (dictionary parses,
+  `endstream` searches, metadata inflation) now runs under
+  a total work budget (a multiple of file size plus slack);
+  exhausting it is an error propagated to the caller --
+  catalog reads report XMP unreadable rather than absent,
+  and fresh-object allocation refuses rather than risk a
+  colliding number. Object-number allocation no longer
+  overflows at the u32 limit.
+- Collections: root membership is hybrid -- few roots keep
+  the exact `starts_with` scan, many roots probe an ancestor
+  hash set with no dotted-root special case (`..` roots are
+  ancestors of paths spelled through them). This avoids
+  both results x roots and the ancestor-hashing depth
+  regression for few-root collections. Shared by core
+  evaluation and the saved-search result count. Known gap:
+  a Windows prefix-only root (`C:`) can miss in the
+  many-roots path.
+- Trash prune: each candidate is revalidated live
+  (single-item `.trashinfo` re-read plus payload re-size)
+  immediately before deletion, in both single- and
+  multi-root apply. An item changed after an earlier
+  candidate in the same plan, or since review, fails as
+  changed instead of deleting against a listing snapshot;
+  no listing error is cached across candidates.
+- Thumbnail cache: `invalidate_path` uses a path-to-variants
+  index, O(variants) instead of O(slots) per call.
+- ZIP/7z notes: the ZipCrypto central-directory reservation
+  is bounded by the file size as well as the declared
+  directory size; 7z pack-size/offset sums saturate instead
+  of overflowing on hostile u64 sizes.
+- Claim corrections: FLAC repeated-key dedup only skips the
+  trim scan/retention (entries are already decoded); Ogg
+  dedup is before lossy decoding but after raw-entry
+  materialisation.
+### Chief 0741 cycle 2026-12-28 lane 4: Backup/Office/Store -- wave-admission fix and quadratic/overflow bundle
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Seeds the Remy post-merge must-fixes on #2321 first;
+semantics preserved except the wave-admission bug below,
+where the old (pre-#2321) refusal/blocked behaviour is
+restored.
+
+- Backup job deps: blocked and dead entries no longer leak
+  into wave placement (a disabled job could be scheduled
+  while a runnable job was silently omitted, and a dead
+  duplicate-folded-name twin could be scheduled instead of
+  refusing); ready admission gates on runnable-and-not-dead
+  with a retain-filter before each batch. Dependency dedup
+  and satisfied-name dedup use order-preserving hash sets
+  instead of quadratic `contains` scans.
+- Backup shared store: the retire chunk index is built
+  only when retirement was requested.
+- Office sheet: conditional-formatting aggregates
+  (`cf_numbers`, duplicate match/frequency, match count)
+  and data-validation invalid-cell scans iterate whichever
+  domain is smaller -- declared range area vs value cache /
+  cell set -- so a tiny rule on a huge sheet no longer
+  scans every cached cell, and a directly constructed
+  whole-grid rule cannot force a grid scan for those
+  aggregates. Two disclosed exceptions at the time: an
+  over-cap directly constructed Formula CF rule still
+  scanned its declared range in `cf_match_count`, and a
+  forbids-blanks DV rule still scanned its whole declared
+  range (bounded only by the add-path cap); both are
+  addressed for DV in the chief 1011 lane-4 entry above,
+  the Formula CF gap remains. Row-major order (float
+  sums) and empty-cell semantics unchanged; inverted
+  ranges count nothing.
+- Office defined names: same-sheet overlap audit sweeps
+  the axis with the smaller peak active set instead of
+  pairwise checks; overlap lines keep global entry order.
+- Office pivot: percent-of-total rendering passes the row
+  index instead of a per-cell pointer scan (quadratic in
+  rows x cells).
+- Store download queue: over-cap eviction drops the oldest
+  terminal records in one retain pass instead of
+  position+remove per eviction (quadratic on a hand-built
+  over-cap queue); the full-queue error and its dropped
+  terminal records are unchanged.
+- Store region pricing: converted estimates saturate
+  instead of wrapping for hand-built huge price/rate, and
+  the variance check compares in u128 (exact +20%
+  boundary preserved at huge magnitudes).
+### Chief 0741 lane 3: Mail/Calendar/Notes -- #2315 residuals + next quadratic bundle
+
+AI-assisted (AI:X chief lane, Muse), Roshan-directed.
+No new dependencies; CI off. Closes Remy's post-merge
+APPROVE-WITH-NOTES residuals on #2315; semantics
+preserved except the explicit ENEX warning bound
+below.
+
+- `crabby-calendar`: dependency-cycle DFS checks the
+  64-cycle cap before any path work and dedupes by
+  hashing the borrowed stack slice, cloning strings
+  only for an accepted cycle (discovery order and cap
+  unchanged). EXDATE/RDATE lines merge into the sorted
+  target by binary search + linear merge instead of
+  rebuilding a hash set and re-sorting per line (task
+  and availability). Monthly BYDAY candidate days are
+  computed arithmetically over unique entries instead
+  of scanning the month per (possibly repeated) entry.
+  Meeting-slot search indexes each attendee's busy
+  periods once (segment tree over maximum end, hard
+  start/end sets for the packing bonus) instead of
+  scanning every period per candidate; overlap sums
+  and scores match the scan.
+- `crabby-mail`: the MODIFIED binary-search partition
+  debug-asserts its sorted-input invariant. Sender
+  allow/block lists stay sorted by insertion point and
+  `verdict()` binary-searches them instead of scanning
+  up to 1024 rules per message (precedence and cap
+  unchanged). Reply-template unknown-placeholder
+  dedupe is a seen-set, first-occurrence order kept.
+- `crabby-notes`: conflict-copy prefix cache is
+  single-entry (no unbounded per-prefix retention) and
+  still cleared by every `record`; `record` probes
+  with borrowed keys instead of cloning the sync id
+  into existing entries; conflict-copy dedupe hashes
+  without cloning the candidate note and skips
+  candidates failing cheap necessary conditions.
+  Batch import (markdown, markdown+attachments, ENEX)
+  shares notebook/first-note-position indexes instead
+  of rescanning the store per imported note, keeping
+  first-match and allocated-id-collision behaviour.
+  Notebook names resolve through a first-wins index in
+  batch export, search-index build, and metadata
+  search. Note-health detail strings format lazily
+  and broken-link title resolution is indexed, both
+  stopping at the existing row cap. ENEX import/export
+  warnings cap at 1000 kept verbatim plus one
+  suppressed-count summary (previously unbounded:
+  title-interpolating warnings were an amplification
+  vector); small inputs keep exact text and order.
+- 12 new `chief0741_*` pinning tests (cycle order/
+  duplicates, duplicate EXDATE lines, BYDAY extremes,
+  busy-index vs scan verdicts/scores, sender-list cap,
+  template placeholder order, ENEX warning budget,
+  health cap/first title, batch-import notebook/
+  collision, search duplicate notebook id, single-
+  entry prefix cache).
+
+### Chief 0841 lane 1: Browser -- #2332 fix-forward + hostile-input audit
+
+AI-assisted (AI:X chief lane, Muse), Roshan-directed.
+No new dependencies; CI off. Fix-forward for Remy's
+post-merge REQUEST CHANGES on #2332 (comment
+8151611575), plus a same-class audit bundle in
+`crates/crabby-browser/**`.
+
+- Extension background: `u64::MAX` generation is reserved,
+  never issued. Wake from `MAX - 1` now refuses
+  (`GenerationExhausted`) instead of issuing a generation
+  `encode_state` wrote but `decode_state` rejected whole,
+  losing every tracked extension on restore. The refused
+  state and the last issuable generation (`MAX - 1`)
+  both round-trip, pinned by test.
+- Counter exhaustion coherence, same class: install-flow
+  audit seq, menu sequence/auto-id, bookmark ids, and
+  extension-download ids reserve their max value.
+  Crafted state at the boundary no longer panics
+  (debug) / wraps to a duplicate (release) / overwrites
+  a live bookmark node; exhaustion refuses fail-closed
+  (install audit entries drop, accounted in
+  `audit_dropped`) and issued state always round-trips.
+- Declarative net: `regexSubstitution` templates cap at
+  2,048 chars at parse, and substituted output caps at
+  16,384 chars with checked precomputation -- repeated
+  whole-URL capture references fail closed (empty
+  target) instead of amplifying to gigabytes or
+  truncating a redirect. Candidate-index hits dedup by
+  generation stamp as they arrive and each automaton
+  node's outputs emit once per request, so 30k rules
+  sharing one literal over an 8k URL no longer build a
+  ~245M-entry raw hit list.
+- Find-in-page: whole-word checks use the match's actual
+  end offset (case folding changes byte length; Kelvin
+  sign queries panicked slicing by query length).
+  Case-insensitive search is KMP-linear instead of
+  quadratic on repetitive text/query pairs, and retained
+  matches cap at 100,000.
+- Webfonts: `font-weight` range parsing examines at most
+  4,096 tokens and stops after two numbers instead of
+  collecting/lowercasing every token in a hostile value.
+
+### Chief 0741 cycle 2026-12-28 lane 5: Shell/Settings/Search -- tray U+037A sigma fold, next quadratic bundle
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Semantics preserved (first/last-wins, order, error wording
+and order exact) except where noted.
+
+- Quick settings tray search (Remy REQUEST CHANGES on
+  #2319): U+037A GREEK YPOGEGRAMMENI is case-ignorable for
+  the Final_Sigma rule despite its Lowercase property, but
+  the Greek fast path classified it as plain cased, so
+  `ΑΣ\u{037a}` missed query `ας` and `\u{037a}Σ` false-matched
+  `ς`. It is now classified case-ignorable explicitly (the
+  only char in the fast-path ranges the std probe disagrees
+  with), all three shapes are pinned, and a sweep pins
+  stream-vs-`str::to_lowercase` equivalence over every char
+  in/around the ASCII, combining+Greek, and Greek Extended
+  fast-path ranges. The sigma probe cache is a hash map
+  instead of a linear-scan Vec.
+- Notifications: batched digest purge now pins the
+  paren-containing app-id case (and a suffix look-alike that
+  must not purge); the inbox draw revalidates the indexed
+  notification id so a stale per-frame index misses instead
+  of drawing the wrong card if the center is ever mutated
+  mid-draw.
+- Shell prunes: pin-store, jump-list, and launch-history
+  prune scan the installed list once against the small
+  stored-id set instead of allocating a cleaned String per
+  installed id and rescanning it per stored entry
+  (padded-entry matching and removed order unchanged;
+  empty installed list still prunes all pins/jump lists and
+  no launch history).
+- Settings registry: text overlay indexes the first line
+  per key once (extended on append) instead of two linear
+  split-scans per uncapped settings-file override, and
+  override replay indexes rows by id; first-line
+  replacement, unknown-key append order, and
+  bool/percent/slug translation unchanged.
+- Settings snapshot parsers: CUPS printers, mimeapps
+  defaults, and game controllers dedupe through a seen-set
+  instead of a per-line scan of the output (file-size caps
+  did not bound unique-entry counts); first occurrence
+  wins, order/case-sensitivity unchanged.
+- Sound/devices settings: duplicate-key detection in the
+  sound state parser and validator (canonicalised indexed
+  keys, per-repeat duplicate errors) and the devices
+  parser (prefixed/bare alias, first value wins) uses
+  seen-sets instead of Vec scans; sound validation indexes
+  devices by id instead of a find per per-app entry.
+- Search: history parse maintains folded forms in a set
+  instead of refolding every entry per candidate line
+  (duplicate-heavy planted file); history/permission
+  retention prune cutoffs saturate instead of overflowing
+  on a backdated clock; desktop-entry OnlyShowIn/NotShowIn
+  checks membership in an environment set instead of a
+  list-by-environment nested scan (matches past any count
+  still apply).
+- Pinning tests: new `chief0741` tests in tray, taskbar
+  pins, core, settings registry, settings snapshot, sound,
+  devices, search overlay, settings search, and installed
+  apps, plus the extended final-sigma and batched-purge
+
+### Chief 0741 lane 1: Browser -- #2317 fix-forward residuals
+
+AI-assisted (AI:X chief lane, Muse), Roshan-directed.
+No new dependencies; CI off. Fix-forward for Remy's
+post-merge REQUEST CHANGES on #2317 (comment 8150169787);
+record correction: #2317's PR body described the
+Backup/Office/Store lane-4 bundle, not the browser
+diff that merged -- this entry and the fix-forward PR
+body carry the actual browser-crate evidence.
+
+- Print: page ranges collect clipped intervals, sort and
+  merge them, and expand only merged coverage. Repeated
+  wide ranges ("1-100000" x 100000) no longer iterate
+  pages x repeats behind a seen-set; expansion is bounded
+  by the page total. Per-part validation order unchanged.
+- Web Animations: sampling before the first keyframe
+  offset (or with unbracketed/non-finite offsets) holds
+  the first point instead of showing the end value. The
+  512 distinct-property cap counts all declarations, not
+  only the first 128 per frame, so one frame carrying
+  >512 distinct properties is refused.
+- Structured clone: `byte_size()` counts Vec/String/byte
+  buffer *capacity* (node table, array/set items,
+  object/map/form tuple slots included), not length, so
+  a huge-capacity graph holding one value no longer
+  passes a cap enforced through it.
+- Pickers: `next_enabled` normalizes `delta` with
+  `rem_euclid` before stepping, so `isize::MAX`/`MIN`
+  cannot overflow. The file-picker `accept` filter now
+  dedupes and caps distinct tokens at 256 (over-long
+  tokens ignored) and indexes extension/MIME/wildcard
+  kinds, so matching a file is set lookups instead of a
+  tokens x files scan; tokens past the cap match nothing.
+- Extension background: generation increment is checked,
+  never saturating -- at `u64::MAX` the wake is refused
+  (`GenerationExhausted`) and state decode rejects
+  `u64::MAX`, so a stale incarnation's completion cannot
+  match a later one reusing the same token.
+- Site data: refusal truncation is reported, not silent.
+  `normalize_entries` returns the omitted-refusal count
+  and `UsageReport`/`CleanupPlan` carry `refused_omitted`,
+  so a truncated refusal list is distinguishable from a
+  complete one. Entries past the cap are still refused.
+- Webfonts: `unicode-range`/`src:`/`font-family` values
+  examine at most 4096 parts (invalid parts past that are
+  ignored fail-closed instead of all being split and
+  allocated), over-long range parts are skipped without
+  copying, family stacks cap at 64, `src:` candidates cap
+  their `(...)` group walk, and a directly constructed
+  `FontFace` scans at most the parse caps (1024 ranges,
+  32 sources) in matching/source preference.
+
+### Chief 0641 cycle 2026-12-28 lane 1: Browser -- hostile-input and quadratic bundle
+
+AI-assisted, Roshan-directed. No new dependencies; CI off.
+Semantics preserved except where a hostile input is now
+refused/coalesced by an explicit bound, noted below.
+
+- Web Animations: zero duration x infinite iterations no
+  longer yields NaN progress that panicked sampling
+  (page-triggerable via `element.animate`); NaN progress
+  samples empty and the segment lookup is fallible.
+  `properties()` uses a membership set, sampling builds
+  per-property points and base values in one pass instead
+  of rescanning every frame per property, effects refuse
+  over 512 distinct animated properties, and the
+  finish/cancel event queue caps at 1024 (a synchronous
+  play/cancel loop previously grew it unboundedly; excess
+  events coalesce).
+- Webfonts: `unicode-range` caps at 1024 ranges and `src:`
+  at 32 candidates per face (matching scanned ranges per
+  codepoint, so 100k ranges made matching quadratic).
+- Structured clone: `byte_size()` counts the full
+  `CloneData` slot plus heap bytes with saturating sums;
+  it previously undercounted resident size several-fold,
+  so caps enforced through it admitted oversized graphs.
+- Site data: the refusal list caps at 4096 records and
+  over-bound inventories stop scanning once it fills;
+  site origin counting is one pass instead of
+  sites x origins.
+- Print: page-range dedupe uses a seen-set (repeated wide
+  ranges were quadratic); PDF rendering pairs pages with
+  their numbers so a selected 0 no longer underflows and
+  out-of-range selections no longer shift footer page
+  numbers; header/footer escaping and title trimming are
+  hoisted out of per-page/per-paragraph loops (replaced
+  counts unchanged).
+- Local search: result extraction bounds examined anchors
+  (1000) and title source bytes (16 KiB); nested-anchor
+  soup whose titles collapse under 3 chars previously
+  re-stripped the shared tail per anchor, quadratic in
+  page size.
+- Pickers: `next_enabled` terminates for delta 0 or a
+  delta sharing a factor with the option count (previously
+  an infinite loop); `dropdown_scroll` saturates on a
+  hostile highlight; the `accept` filter parses once per
+  directory listing instead of per file.
+- i18n: the chrome message catalog builds once
+  (`OnceLock`) instead of 700 hash inserts per label
+  lookup per paint.
+- Web APIs: base64 decode enforces its size cap while
+  collecting instead of copying the whole over-cap input
+  first (whitespace and trailing-`=` rules unchanged;
+  over-cap now reports the cap before a bad remainder);
+  `btoa` enforces the encoded-size cap before allocating.
+- URLPattern: dot-segment removal collects segments once
+  (slash-heavy paths were quadratic); non-ASCII host
+  labels over 64 chars refuse before quadratic punycode
+  (valid IDNA labels encode to at most 63 bytes);
+  duplicate group-name check uses a set (many-group
+  patterns rescanned prior names, before the regex cap
+  could reject them).
+- Gzip: fixed-Huffman tables build once (`OnceLock`)
+  instead of per block (empty fixed blocks forced two
+  allocations each at zero output); `identity`/empty
+  content-encoding now honors `max_output` like every
+  other path.
+- Extension background: `update()` enforces the same
+  granted-permission cap as `register()` (shared
+  validation before clone/sort and before any state
+  mutation; it previously stored an unbounded list that
+  wake scans walked and state encoding emitted past
+  decode's own cap); generation/deadline arithmetic
+  saturates instead of overflowing on crafted state.
+- Permission planner: parent origins cap at the 16
+  nearest and slice the host instead of re-joining
+  labels (1000-label hosts made parents and per-parent
+  lookups quadratic, x512 in a batch; farther ancestors
+  no longer inherit, the deny-by-default direction).
+- Pinning tests: 15 new `chief0641b` tests covering the
+  animation panic/queue/property bounds, font list caps,
+  clone byte size, site-data refusal bound and origin
+  counts, print range/PDF selection, anchor soup, picker
+  termination, catalog stability, base64/btoa caps,
+  URLPattern hostile inputs, gzip identity/empty blocks,
+  extension update caps, and parent-origin capping.
+### Chief 0641 cycle 2026-12-28 lane 4: Backup+Office+Store -- quadratic-scan bundle
+
+AI-assisted, Roshan-directed. Semantics-preserving
+(first-match, discovery order and reason wording exact);
+no new dependencies.
+
+- Backup: job-deps cycle search and graph validation use
+  folded-name indexes instead of rescanning marks/nodes
+  and cloning dependency lists per DFS step; order-plan
+  blocked propagation and wave placement run as
+  earliest-scan events / Kahn indegrees instead of a
+  full rescan pass per chain link. Orchestration
+  deferral propagation (disabled, budget and window
+  sweeps) uses the same earliest-scan event heap instead
+  of repeated passes that cloned the remaining set; the
+  named deferred dependency is still the first one
+  deferred at that job's scan.
+- Office: cross-reference findings/plan use a first-wins
+  folded-id index, referenced set and duplicate-label
+  groups; defined-names audit parses each reference once
+  and groups by folded sheet; mail merge resolves the
+  template, field mapping and columns once instead of
+  per placeholder per record; conditional-formatting
+  aggregate/match counts iterate the value cache instead
+  of the declared range (a directly-constructed
+  whole-grid rule no longer forces a whole-grid scan;
+  Formula rules keep the range scan because they can
+  match empty cells); Markdown export numbers lists in
+  one pass instead of rescanning preceding blocks per
+  numbered paragraph.
+- Store: uninstall orphan rounds and removal ordering
+  use remaining-dependent / unplaced-dependent counts
+  instead of rescanning the removal set per round and
+  per placed app; update-notes diff classifies
+  added/removed/unchanged in one pass instead of
+  rebuilding folded key sets up to seven times per
+  report. Duplicate-note copies are still classified
+  independently.
+- 9 new pinning tests cover blocked/deferred discovery
+  order and reason timing, duplicate folded names/ids
+  first-wins, overlap order across sheets, mail-merge
+  first-match and error precedence, CF counts over a
+  whole-grid declared range, Markdown numbering levels,
+  orphan attribution, cycle stuck list, and duplicate
+  update notes.
+### Chief 0641 cycle 2026-12-28 lane 5: Shell/Settings/Search/Notifications -- final-sigma fix, quadratic bundle
+
+AI-assisted, Roshan-directed. No new dependencies.
+Semantics-preserving except the tray final-sigma
+restoration below (a regression fix) and the inbox
+missing-id card now consuming its measured height.
+
+- `crabby-quicksettings`: tray overflow search fold is
+  sigma-aware again, closing Remy's post-merge must-fix
+  on PR #2288. The folded stream reproduces whole-string
+  `to_lowercase` exactly, including Greek final sigma
+  (`Σ` -> `ς` preceded by a cased letter and not followed
+  by one, ignoring case-ignorable chars, judged within
+  the 512-char field cap); medial sigma stays medial.
+  Neighbour classes are probed from std itself for chars
+  outside the ASCII/Greek/combining fast paths. Tray
+  signal resolution indexes recorded service owners by
+  sender instead of rescanning them per registered item.
+- `crabby-notifications`: bulk clear (all/group/ids)
+  partitions in one pass with one batched digest removal
+  instead of `remove(i)` plus a digest rescan per item;
+  restore purges digest summaries for all history-off
+  apps in one pass instead of rescanning/re-parsing per
+  app; agent issued-snapshot registration and restore
+  provenance claim through a by-id index (same-id
+  variants and first-match order unchanged), with live
+  items indexed once; store merge removes reassigned
+  digest ids in one batch; inbox draw checks card
+  visibility before lookup/clone and indexes live items
+  by id once per frame instead of a linear get plus full
+  clone per shown id.
+- `crabby-shell` settings: bundle tombstone membership
+  (export, parse, replace-page planning) uses sets
+  instead of uncapped Vec rescans; power/gaming/input
+  lenient parsers and sanitizers use hash sets for
+  seen-key/id/chord membership instead of Vec `contains`
+  per line/record (first-wins order unchanged), and
+  power app-policy merging indexes by app id.
+- 9 new `chief0641` pinning tests: tray final sigma
+  (match/medial/word-final/case-ignorable/512-boundary),
+  tray owner resolution, clear partition order/critical,
+  batched digest purge, issued same-id variants, bundle
+  tombstone dedupe/sort, and power/gaming/input
+  many-unknown-key first-wins parsing.
+
+### Chief 0641 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- #2300 must-fix + next quadratic bundle
+
+AI-assisted, Roshan-directed. Semantics-preserving
+(output order, first-match, duplicate handling, and
+error order unchanged); no new dependencies.
+
+- `crabby-notes` (Remy post-merge must-fix on #2300):
+  merge indexes no longer diverge from `known_ids`
+  when an inserted note's allocated id collides with
+  an existing mapping (forged/stale `next_id`, or
+  saturation at `u64::MAX`). `MergeIndexes::record`
+  evicts the overwritten sync mapping (smallest
+  remaining local id kept) and its `ids_by_sync`
+  entry, and pulled/imported notes mutate the first
+  note with the allocated id on collision, exactly as
+  the old id-based calls did -- so the 0311 entry's
+  "duplicate handling unchanged" claim holds again.
+  Conflict-copy prefix lookups are cached between
+  records instead of re-collecting/re-sorting per
+  Conflict action.
+- `crabby-mail`: conditional-STORE FETCH records are
+  partitioned by binary search over the sorted
+  MODIFIED set instead of a linear `contains` per
+  line; deferral-queue conflicts group pending sends
+  by target instead of rescanning/reallocating the
+  pending list per snooze; outbox recipient/entry
+  duplicate checks use membership sets.
+- `crabby-calendar`: task sync planning indexes
+  remote resources by UID (first twin wins) instead
+  of scanning the collection per local task;
+  dependency-cycle DFS uses a stack-position index
+  and a cycle mirror set instead of stack scans and
+  whole-path comparisons per back edge; task and
+  availability EXDATE/RDATE lines are counted before
+  parsing (over-cap hostile lines stay verbatim in
+  `extra` without materialising) and deduped by set.
+- New `chief0641_*` pinning tests per site, including
+  Remy's exact collision repro, `u64::MAX` repeated
+  inserts/imports, and batch duplicate/order cases.
+
+### Chief 0641 cycle 2026-12-28 lane 2: Explorer/catalog -- hostile-amplification bundle
+
+AI-assisted (Muse chief lane), Roshan-directed.
+Semantics-preserving; no new dependencies; CI off.
+
+- TZif parser: negative/oversized header counts are rejected
+  before allocation and block-length arithmetic is checked
+  (a negative count cast to `usize` could overflow the
+  length computation -- panic in debug, wrap in release).
+- Open-with: `.desktop` `Name[locale]=` duplicate detection
+  is a hash set and only the exact-locale/language values
+  are unescaped and kept (tens of thousands of locale lines
+  fit the 1 MiB cap); `mimeapps.list` merge dedups via a
+  membership set instead of rescanning per id; handler
+  sorting uses a cached lowercase key instead of allocating
+  per comparison.
+- Thumbnail cache: intrusive index-linked LRU replaces the
+  VecDeque order (linear position scan + memmove on every
+  get/re-insert/invalidate); touch/evict/remove are O(1),
+  eviction order unchanged.
+- Trash prune: the live listing is hashed once per root
+  instead of rescanned per candidate -- multi-root apply
+  previously re-listed and re-sized a root's whole trash
+  for every candidate. Match keys are consumed only on
+  successful deletion, so duplicate/changed candidates
+  fail exactly as before.
+- Watch session: index-root ancestor dedup checks only the
+  last kept root (sorted disjoint roots: only it can be an
+  ancestor) instead of every kept root per input root.
+- Saved-search XML: entity decoding caches the next
+  semicolon instead of rescanning per `&` (quadratic on
+  `&&&&...;`), byte-identical output including unknown
+  entities; XML escaping is one pass instead of four
+  chained replaces.
+- Clipboard: best file target is chosen in one pass over
+  the offered list instead of one rescan per wanted target.
+- Collections: root membership via an ancestor hash set
+  (O(depth) per result) in core evaluate and the
+  saved-search manager count, instead of results x roots;
+  empty and `..`-component roots keep exact prefix
+  semantics.
+- Tag reading: FLAC/Ogg/PNG first-non-empty dedup is
+  checked before decoding/inflating the value, so repeated
+  keys with huge values are discarded by keyword alone.
+
+
+### Chief 0541 cycle 2026-12-28 lane 5: Backup+Office+Store -- quadratic-scan bundle
+
+AI-assisted, Roshan-directed. Semantics-preserving
+(first-match and ordering exact); no new dependencies.
+
+- Backup: set-import JSON duplicate-key detection uses a
+  membership set instead of rescanning object entries per
+  key (a hostile object can carry tens of thousands of
+  tiny keys inside the byte cap; refusal position and
+  wording unchanged). Shared-store migration retire walks
+  a per-job chunk index built once instead of rescanning
+  the union and donor lists per job (jobs x chunks x
+  donors), with snapshot dirs by first-match map; retire
+  order per job is unchanged.
+- Office: data-connections duplicate-source audit uses
+  source-count/first-index maps instead of three rescans
+  per entry; presenter/transition missing-slide audits
+  probe a present-slide set instead of every entry per
+  slide. Sheet dropdown choices dedup via a folded set
+  and stop scanning the list range once the item cap is
+  full; workbook recalc missing-sheet detection uses
+  folded sets. ODS import groups style:map marks and
+  content-validation refs through hash indexes (marks
+  cap at 1M) keeping first-encounter order and
+  first-ref-wins. XLSX/ODS sheet-name claiming uses a
+  folded used-set plus a per-base suffix hint instead of
+  rescanning used names and restarting suffix search per
+  duplicate; ODP/ODT automatic-style interning reuses the
+  hashed `intern_style` table (ids unchanged).
+- Store: reviews and gift-plan decode duplicate/active
+  (resp. planned) checks use membership sets instead of
+  rescanning entries per record; refusal order and the
+  rejected/cancelled non-blocking semantics are unchanged.
+- Pinning tests: 12 new `chief0541` tests covering
+  duplicate JSON keys after many keys, exact per-job
+  retire counts, duplicate-source lines, first-12 missing
+  slides/transitions, dropdown cap/order, missing-sheet
+  case folding, sheet-name suffix/case claiming, ODP/ODT
+  style ids, ODS CF/DV grouping boxes and first-ref-wins,
+  and rejected/cancelled decode non-blocking.
+
+### Chief 0541 cycle 2026-12-28 lane 4: Explorer/catalog -- hostile-amplification and quadratic bundle
+
+AI-assisted, Roshan-directed. Semantics-preserving except
+where a hostile input is now refused by an explicit bound;
+no new dependencies.
+
+- PDF properties: object lookup uses a cheap `n g obj`
+  header probe (token/comment/number acceptance mirroring
+  the full parser) and parses dictionaries only for matching
+  candidates, newest first, instead of parsing every object
+  dictionary in the file per lookup (comment skipping is
+  end-cached, so comment-embedded digit runs stay linear);
+  fresh-object allocation
+  computes the defined-number set in one scan instead of a
+  full-file scan per candidate. Metadata-stream error
+  strings are unchanged, including the xref-offset case.
+- PDF XMP: namespace declarations are hash-indexed
+  (first declaration wins, as before) instead of rescanning
+  the declaration list per tag/attribute, and matching
+  closing tags are precomputed with one stack pass instead
+  of rescanning the remaining tags per managed element
+  (unclosed-element and unmatched-close behavior unchanged).
+- Treemap: layout and click lookup use prefix sums with a
+  binary-searched split instead of re-summing the slice at
+  every node, which was quadratic per frame on size-skewed
+  folders; tiles are identical. Columns layout scans/clones
+  the selection once per frame instead of twice.
+- 7z: encoded-header decoding and extraction resolve
+  folder packed offsets in one pass instead of rescanning
+  earlier folders per folder (missing-pack-sizes and
+  truncation errors land on the same folder), and folder
+  method labels are cached per folder instead of re-joined
+  per entry.
+- RPM: string-array validation is memoized per offset
+  (resuming where a larger count continues) with a
+  cumulative scanned-bytes budget (16x the store) bounding
+  shifted-offset overlap; plain bad arrays keep their exact
+  errors. `ar` GNU long names are memoized per string-table
+  offset, cleared when a new table replaces the old.
+- Containers: an entry whose extents total more than the
+  image (only possible via overlapping extents repeating
+  the same bytes) is refused with `LimitExceeded` instead
+  of copying without bound on the direct read path.
+- Batch rename planning: nested-source detection uses an
+  ancestor-set lookup instead of the pairwise scan, fixpoint
+  membership is a hash set instead of a per-pass linear
+  `contains`, and parent-folder dedup is set-based
+  (first-seen order preserved).
+- ZIP crypto: the central-directory reservation is bounded
+  by the declared directory size; directory mtime restore
+  sorts by a cached depth key instead of recounting path
+  components per comparison.
+- Pinning tests per site (`chief0541_*`): PDF header-probe
+  acceptance/newest-parseable/allocate-run/stream errors,
+  XMP first-wins namespaces with thousands of prefixes plus
+  nested/unclosed managed elements, treemap tiles and click
+  lookup against the verbatim re-summing reference, 7z
+  one-pass offsets against per-folder ranges, RPM shared
+  arrays plus budget refusal, `ar` repeated/replaced-table
+  long names, and overlapping-extent refusal.
+
+### Chief 0311 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- index next quadratic scans
+
+AI-assisted, Roshan-directed. Semantics-preserving
+(output order, first-match, duplicate handling, and
+error order unchanged); no new dependencies.
+- `crabby-mail`: mailbox import planning dedupes
+  Message-IDs against a set instead of scanning the
+  account per imported message; focus actions resolve
+  ids through a first-position index instead of a
+  linear find per id (plus a second for MarkRead);
+  pending APPEND filing and draft upload resolve
+  entries through first-position indexes, filed
+  APPENDs retire in one retain (duplicate-id
+  behaviour unchanged), and the local Sent copy is
+  labelled through a Message-ID index instead of
+  scanning messages per filing; conditional flag
+  push folds repeated FETCH records for a chunk UID
+  into a bounded two-record summary per UID (first
+  maximum-modseq record plus last unsequenced
+  record, arrival order kept) instead of retaining
+  an unbounded hostile repeat stream, with adoption
+  identical to replaying the full stream under
+  either branch; NOTIFY validation
+  and the uncapped `normalized()` dedupe use set
+  membership instead of Vec rescans.
+- `crabby-calendar`: CalDAV sync relearns ETags
+  through a first-live-entry-per-href index, checks
+  download conflicts against a maintained
+  calendar-UID set instead of two event scans per
+  resource, and groups upload components in one
+  pass (first-listing-ETag index for conflicts);
+  editor conflict assessment indexes stored
+  attendees by event id lazily and folds proposed
+  attendees once; resource-booking and escalation
+  JSON imports dedupe against id/key sets instead
+  of scanning the book per row.
+- `crabby-notes`: merge-plan application resolves
+  sync ids, note positions, conflict copies, and
+  notebook names through indexes built once and
+  maintained as notes insert, instead of scanning
+  `known_ids`/notes/notebooks per action; pulled
+  and imported notes are mutated by position
+  (new `add_tag_at`/`add_attachment_at` position
+  forms in the model) instead of a library scan
+  per tag and attachment.
+- New pinning tests per site: import dedupe within
+  file and across accounts, focus duplicate ids,
+  hostile repeated flag records, NOTIFY normalized
+  first-wins dedupe, APPEND batch
+  duplicate-id retirement, CalDAV batch upload,
+  editor shared attendees, booking/escalation
+  duplicate imports, merge-plan batch first-match
+  and notebook reuse, and large-store import field
+  preservation.
+
+### Chief 0311 cycle 2026-12-28 lane 5: Shell/Settings/Search/Notifications -- index quadratic scans, fold once
+
+AI-assisted, Roshan-directed. Semantics-preserving
+(output order, first-match/first-wins, duplicate
+handling, and error order unchanged); no new
+dependencies.
+- `crabby-shell` settings: env PATH issue/dedupe and
+  env text export/parse dedupe use seen-sets (parse
+  borrows names instead of cloning per membership
+  check); font search dedupes families by reference
+  and clones only matches, font export dedupes with a
+  hash set; explorer folder-view export/parse and
+  color profile/assignment/default export/parse
+  dedupe and installed-profile checks use folded-key
+  sets/indexes instead of per-item Vec rescans over
+  forged-unbounded lists and hostile line counts.
+- `crabby-shell` shell: workspace restore planning
+  indexes live windows by folded app id (order kept),
+  caches folded titles, folds the title needle and
+  installed set once, and resolves monitors through a
+  name index; session capture indexes monitors,
+  workspaces, and MRU positions, session health
+  dedupes crash-loop apps with a set and borrows
+  titles in the duplicate key, restore planning folds
+  running/installed sets once, and policy parsing
+  claims keys in a hash set. Foreground-app alias
+  parse/render duplicate-producer checks use a set.
+- `crabby-notifications`: schedule add/upsert/remove/
+  toggle and the agent weakening checks compare names
+  through a lazy folded-char stream instead of
+  allocating a folded key per existing schedule.
+- `crabby-quicksettings`: tray overflow search runs
+  KMP over the folded char stream instead of
+  collecting and lowercasing every field per item.
+  (Correction: as merged, that stream folded Greek
+  `Σ` medially and final-sigma queries stopped
+  matching; the chief 0641 cycle restored exact
+  whole-string fold semantics, so this bullet was
+  not semantics-preserving until then.)
+- 9 new `chief0311` pinning tests: env PATH/text
+  first-wins, font search/export case folding,
+  folder-view and color first-wins, restore-plan
+  matching order, session health/policy dedup, alias
+  duplicate refusal, schedule key-stream equivalence,
+  and tray folded-stream search bounds.
+
+### Chief 0211 cycle 2026-12-28 lane 1: Browser -- selector/regex/entry-list quadratics and hostile amplification
+
+AI-assisted, Roshan-directed. No new dependencies.
+Semantics-preserving except where a labeled subset cap
+now refuses work that previously allocated without bound
+(and line continuations, which now produce no character
+per spec instead of literal text).
+
+- Selector matching (`engine.rs`): descendant and
+  general-sibling combinators memoize `(part, path)`
+  states, so chains like `span div div div ...` over a
+  deeply nested page are polynomial instead of exponential
+  backtracking; one memo is shared across a `:has()`
+  relative selector's candidates, sibling-path buffers are
+  reused, and structural pseudos read a per-parent sibling
+  list (index + same-tag positions) built once per match
+  instead of allocating/scanning every sibling per state.
+  General-sibling queries additionally use a per-`(part,
+  parent)` prefix-OR DP (each sibling evaluated once per
+  part per match, extension stops at the first match), so
+  a 15-part `~` chain over 20k siblings is linear in width
+  per part for one subject instead of O(parts x N^2) memo
+  probes. (No cross-subject sharing: styling all N siblings
+  with such a chain remains O(parts x N^2) in total.)
+- CSS cascade: custom-property collection, resolution,
+  inherited lookup, and `var()` lookup are indexed instead
+  of rescanning the property/declared/inherited lists per
+  declaration (order, first-match, duplicate, and
+  removal/redeclaration semantics preserved; removal
+  clears the live-position list so alternating
+  remove/redeclare cannot rescan accumulated tombstones);
+  `cascade_ordered_declarations` no longer clones every
+  matched declaration for both importance tiers and sorts
+  once when no layer distinguishes the tiers. `@layer`
+  registration uses a parse-time name set and `@import`
+  layer merging batches through a set + one splice.
+- HTML parsing: duplicate-attribute checks in `parse_tag`
+  switch to a name set past 32 attributes (first
+  occurrence still wins), so a tag with hundreds of
+  thousands of attributes is linear.
+- Own JS engine regex (`js.rs`): global match/replace/
+  split/matchAll slice through a once-built char-offset
+  index instead of rescanning from the start per match;
+  replacement templates are collected once, not per match;
+  split with a small limit stops matching early.
+  `matchAll` refuses when matches x input length exceeds
+  16 MiB (every match object retains a full `input` clone;
+  ~100k matches over a cap-sized string was ~100 GiB), and
+  replace callbacks budget total cloned input bytes at
+  64 MiB per operation -- both catchable `RangeError`s.
+  Replacement-template expansion itself is budgeted
+  against `MAX_STRING` as it grows (each `$'`/`` $` ``/`$&`
+  pushes a whole suffix/prefix/match slice, so a cap-sized
+  template over a cap-sized input otherwise attempted
+  hundreds of gigabytes inside one call).
+- Entry lists (Headers/FormData/URLSearchParams):
+  append/set/get/getAll/getSetCookie/has/delete/size/
+  sort/toString operate on the stored pair array in place
+  instead of cloning every pair and rebuilding the array
+  per call, and FormData/URLSearchParams iterators read
+  only the current pair instead of cloning the whole list
+  per step (spread was quadratic). Headers construction
+  combines through a name index. Entry count is capped at
+  `MAX_ARRAY`; a combined header value is capped at
+  `MAX_STRING` on every path -- `append()`, construction
+  pair/record lists, fetch/response header building, and
+  the `get()` join (Set-Cookie entries stay separate and
+  individually capped; only their joined view is budgeted).
+  `URLSearchParams.toString()` likewise throws a catchable
+  `RangeError` past `MAX_STRING`. Known limit: `append()`
+  of distinct header names linear-scans stored names
+  (quadratic over a distinct-name append loop; construction
+  is indexed).
+- Console retention is bounded (1,000 lines / 1 MiB /
+  8 KiB per line, one truncation notice): a `console.log`
+  loop over a cap-sized string previously retained
+  gigabytes inside the step budget.
+- Lexer: template-literal nesting is capped at 64 levels
+  (each level rescanned/copied the remaining source and
+  recursed; ~85k-deep nesting overflowed the stack), and
+  string line continuations no longer recurse.
+- Covered by `selector_backtracking_is_memoized_not_exponential`,
+  `parse_tag_many_attributes_first_wins`,
+  `layer_registration_repeats_keep_creation_order`,
+  `custom_property_indexing_preserves_order_and_removal`,
+  `lexer_template_depth_and_escape_continuations`,
+  `regex_global_ops_slicer_and_input_clone_caps`,
+  `console_retention_is_capped`,
+  `entry_lists_in_place_semantics_and_scale`,
+  `general_sibling_wide_parent_prefix_dp`,
+  `custom_property_alternating_remove_redeclare`,
+  `headers_combined_value_caps_on_construct_and_get`, and
+  `replacement_template_expansion_is_budgeted`.
+  Targeted `crabby-browser` lib tests (the 4 new pins
+  plus selector/custom-property/entry-list/regex/:has/
+  fetch-headers neighbours): 10 passed, 0 failed,
+  offline (no real-browser or hardware proof claimed).
+
+
+### Chief 0211 cycle 2026-12-28 lane 2: Explorer/catalog -- hostile-amplification and quadratic bundle
+
+AI-assisted, Roshan-directed. Semantics-preserving except
+where a hostile input is now refused by an explicit bound;
+no new dependencies.
+
+- TAR: a global (`g`) pax header is indexed once (last
+  record wins, per-file records override, sparse 0.0 pairs
+  keep order) instead of being cloned and rescanned for
+  every entry; a run of zero blocks no longer rescans the
+  whole tail per block (last-nonzero offset computed once).
+  Sparse 0.0 offset/numbytes records examined across one
+  listing carry a cumulative budget (scaled with archive
+  size, so per-file records are never refused): a hostile
+  global header whose pairs would re-expand into every
+  entry's sparse map is refused with `LimitExceeded`.
+- CAB: total CFDATA blocks across all folders are capped
+  by the cabinet size (each block header is 8 bytes and
+  real folders partition them), so overlapping folder
+  chains cannot amplify a small cabinet into billions of
+  retained block tuples.
+- Binary plist (xattr/Finder tags): parsing carries an
+  expanded-node/payload-byte budget, so shared-reference
+  DAGs (2^depth expansion from a few tiny objects) and
+  repeatedly referenced large data/string objects are
+  refused instead of hanging or copying without bound.
+  Each expanded node is charged its in-memory `Value`
+  size, so a DAG is refused after ~128k expanded nodes
+  against the 4 MiB floor, not ~1.4M allocated values.
+- Copy queue: parent-folder round-robin interleaving
+  cycles only non-empty groups, so skewed trees (many
+  singleton folders plus one huge folder) are linear
+  instead of O(groups x largest group).
+- Network walks: WebDAV recursive listing uses a
+  membership set and a deque BFS queue; FTP download and
+  recursive-delete dedup server listing names with a set
+  instead of a linear scan per entry.
+- Structured preview: JSON/XML indent is capped at 64
+  levels, so deep nesting cannot amplify a few KiB into
+  quadratic indent bytes; ordinary nesting is unchanged.
+- Archive browse: node-budget rollback truncates the
+  parent child list to its recorded length instead of
+  rescanning it per created node and per later
+  budget-tripping entry.
+- Pinning tests: global-pax override/last-wins plus
+  mid-archive zero blocks, global+per-file sparse 0.0
+  order and hostile global-sparse re-expansion refusal,
+  overlapping CAB folder chains,
+  bplist DAG (including the node-weighting pin) and
+  shared-payload expansion, skewed
+  interleave order, preview indent cap, and node-budget
+  rollback with many root children. Network sites are
+  covered by the existing WebDAV/FTP mock walk tests.
+
+### Chief 0211 cycle 2026-12-28 lane 5: Shell/Settings/Search/Notifications -- index quadratic scans, fold once
+
+AI-assisted, Roshan-directed. Semantics-preserving
+(output order, first-match, duplicate handling, and
+error order unchanged); no new dependencies.
+- `crabby-notifications` store merge: cross-kind id
+  collisions resolve through per-id first-occurrence
+  queues built once instead of up to four linear finds
+  over items+history per colliding id.
+- `crabby-shell` core: taskbar overflow displacement
+  pops a displaceable-slot stack and partitions by
+  binary search; desktop layout `place` builds the
+  in-grid occupied set once (full grid refuses up front,
+  out-of-grid saved cells never block), `resolve_cells`
+  uses a taken set with a monotonic cursor instead of
+  rescanning the whole u16 x u16 grid per unplaced icon,
+  and `prune`/`fit_to_grid` membership are sets.
+- `crabby-shell` settings: optional-feature install
+  plans and install marking use a first-feature-per-id
+  index; uninstall dependent closure walks a
+  reverse-dependency index with a membership set.
+  Family/speech profile validation is a single
+  folded-name-set pass, and add/remove/lookup fold the
+  candidate name once instead of per profile. Email
+  account and speech profile serialization dedupe with
+  fold-once hash-set inserts. Notification digest
+  parse/validate duplicate checks fold once
+  (insert-as-test), and notifications config parsing
+  folds each key once instead of once per dynamic
+  prefix plus once on match.
+- `crabby-quicksettings`: tray-pin serialization and
+  registered-items reply dedupe/stale checks use
+  membership sets instead of Vec contains rescans.
+- 10 new `chief0211` pinning tests: many cross-kind
+  merge collisions, taskbar displacement order,
+  out-of-grid/full-grid layout placement, contested
+  cell resolution, install-plan/uninstall-closure
+  order, family/speech folded-name duplicates and
+  twin removal, email dedup, digest duplicate
+  parse/validate, dynamic config-key folding, and
+  tray pin/registered-reply dedup order.
+### Chief 0211 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- index next quadratic scans
+(output order, first-match, and duplicate handling
+unchanged); no new dependencies. No fresh Remy
+must-fix residuals on #2231 (approve) or #2243
+(no comments) needed folding in.
+- `crabby-mail`: CardDAV multiget resolves fetched
+  cards through a first-card-per-href index instead
+  of scanning the listing per fetched card; pending
+  APPEND enqueue dedupes against a Message-ID set
+  (within-batch duplicates included, other accounts
+  unaffected); pending JMAP edit re-apply indexes
+  first message per (account, email id) instead of
+  scanning/re-parsing every message per edit (and
+  no longer clones the whole edit queue);
+  MULTISEARCH reply collection tracks folded mailbox
+  names in a set instead of re-folding every prior
+  mailbox per reply; snooze/follow-up assessment
+  indexes thread roots, subjects, and per-thread
+  reply candidates instead of rescanning messages
+  x thread nodes per follow-up.
+- `crabby-calendar`: reminder escalations resolve
+  state through a first-entry-per-key index instead
+  of scanning the escalation book per reminder.
+- `crabby-notes`: markdown-with-attachments and
+  ENEX imports resolve the imported note (and its
+  attachment records) through first-position
+  indexes extended as imports append, instead of
+  scanning the whole store per attachment/note.
+- New duplicate/edge pinning tests: duplicate
+  CardDAV listing/fetched hrefs (first card only),
+  within-batch vs cross-account APPEND dedupe,
+  duplicate JMAP identity (first message, destroy
+  skipped, queue order), duplicate message-id
+  subject (first wins), duplicate escalation key
+  (first entry wins), and duplicate recorded
+  attachment path (one record, stamped, copied
+  once). MULTISEARCH duplicate-mailbox refusal is
+  covered by the existing collect test.
+
+### Chief 0211 cycle 2026-12-28 lane 4: Backup/Office/Store -- index quadratic scans
+
+AI-assisted, Roshan-directed. Semantics-preserving
+(output order, first-match, duplicate and tie handling
+unchanged); no new dependencies; 9 new pinning tests.
+
+- `crabby-backup` excludes: `diagnose` finds the next
+  identical matcher in one reverse hash pass keyed by
+  the matcher fields instead of O(n^2) segment
+  comparisons at the 1,024-pattern cap, and tracks
+  prior exclusions with a running flag; `check_paths`
+  derives each verdict from the trace's deciding step
+  instead of scanning every pattern twice per path.
+- `crabby-office` DV manager: findings order rules and
+  parse ranges once, with priority count/first indexes,
+  instead of re-sorting per rule/pair/supplied cell and
+  re-parsing ranges per pair and cell (hand-built
+  invalid-range panic reachability unchanged). Master document
+  findings order once with order-count/first-name
+  indexes. Subtotals group rows in one folded-key pass
+  (first spelling wins) shared by the subtotal and
+  visible-row plans. CF manager parses ranges once for
+  the pairwise audit and ranks preview values via a
+  first-rank map (ties share the first rank) with rules
+  ordered once. Figures/index audit uses membership
+  sets for missing caption numbers and see-also terms.
+- `crabby-store` app detail: declaration plan collects
+  the app's media/permissions/privacy in one pass per
+  list instead of seven rescans for counts and lines.
+
+### Chief 0141 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- index/bound quadratic scans
+
+AI-assisted, Roshan-directed. Semantics-preserving
+(output order, first-match, and duplicate handling
+unchanged); no new dependencies.
+
+- `crabby-mail` protocol: mailbox-event flag/vanished
+  handling and pending-flag cleanup use membership sets
+  instead of rescanning id/UID Vecs per message (the
+  VANISHED set alone can hold 100k UIDs). Conditional
+  flag push bounds its MODIFIED/record tracking to the
+  200-UID chunk, so a hostile server returning records
+  for other UIDs cannot grow it without bound (non-chunk
+  records were no-ops).
+- `crabby-mail` JMAP sync: server-mailbox, pruned-folder,
+  protected-edit, settled/conflicted, and remaining-edit
+  membership are sets; initial-sync id dedup keeps
+  first-seen fetch order with a mirror set instead of
+  rescanning every fetched id per page.
+- `crabby-mail`: mbox import dedupes against a
+  Message-ID index built once (per account, imported
+  messages inserted as they land) instead of rescanning
+  the store per message; Sent-recipient and
+  thread-participant dedup keep first-appearance order
+  with mirror sets; vacation-trigger Inbox/existing-id
+  membership are sets (host and agent paths).
+- `crabby-calendar`: CalDAV planner seen-href and
+  component-sync local-key membership are sets; iTIP
+  sibling-override and EXDATE membership are sets;
+  task dependency checks share one first-task-per-uid
+  index across `ready_tasks`; VTIMEZONE definition
+  check/serialization index by TZID (first definition
+  wins, one record per TZID, conflicts still refused).
+- `crabby-notes`: revision-prune and empty-trash
+  revision cleanup use id sets; ENEX media embeds
+  resolve through a first-resource-per-hash index built
+  once per note instead of rescanning resources per
+  embed.
+- New duplicate/edge pinning tests: duplicate message
+  ids/UIDs in mailbox events, duplicate server mailbox
+  id in JMAP pruning, case-variant Sent recipients,
+  within-batch and per-account mbox dedup, thread
+  participant order, duplicate CalDAV hrefs, duplicate
+  task uids (first wins, both orders), duplicate ENEX
+  resource hash (first wins), empty-trash revision
+  cleanup, and exactly one VTIMEZONE record per shared
+  TZID. Remaining sites are covered by the existing
+  conditional-flag-push, JMAP paging/edit-push,
+  vacation-trigger, iTIP, and CalDAV sync tests.
+
+### Chief 0041 cycle 2026-12-28 lane 3: Mail/Calendar/Notes -- #2217 cross-review fix-forward
+
+Fix-forward for the post-merge cross-review of #2217
+(AI-assisted, Roshan-directed); semantics unchanged.
+
+- `crabby-mail` contacts: `duplicate_candidates` candidate
+  generation is keyed by (ASCII-folded label, e-mail domain)
+  and streamed per contact, so intermediate memory is
+  bounded by output size. Previously the label index
+  materialized every same-label pair -- 20,000 contacts
+  sharing one label on distinct domains built ~200M pairs
+  with zero output. Pinned by a 20,000-contact
+  same-label/distinct-domain test, plus case-variant
+  shared-e-mail reporting and non-ASCII labels not folding.
+- Pinning tests added where #2217 had none: CalDAV ETag
+  fallback (first listing entry with no ETag shadows a later
+  duplicate that has one), full-listing component merge
+  dedup by href (first wins), applied-href tracking (one
+  applied resource satisfies duplicate downloads; an omitted
+  listed resource holds the sync token), notes
+  `publish_folder` first-duplicate-notebook-id, and CardDAV
+  `base_by_href` first-duplicate-href resolution.
+- `crabby-calendar` CalDAV sync: the full-listing merge set
+  is built once instead of per component query; known
+  component-href partition and local-UID membership use
+  sets instead of linear scans per listed resource / sync
+  state.
+- Correction: the lane-3 entry below claimed a pinning test
+  per site; the CalDAV and notes sites above had none until
+  this fix-forward, and the birthday site still compares
+  folded titles per contact (allocations removed, not the
+  scan).
+### Chief 0041 cycle 2026-12-28 lane 5: Shell/Search/notifications -- next quadratic and hostile-amplification bundle
+
+Semantics-preserving throughout (AI-assisted,
+Roshan-directed); each site has a pinning test (the two
+hex delegations are pinned by foundation's own
+`hex_encode` tests).
+
+- Session restore: dependency resolution indexes
+  candidates by folded app id (was candidates x deps x
+  candidates), waves bucket by level once (was levels x
+  candidates), and the MRU scan stops once every restoring
+  app is listed instead of sanitizing a forged tail.
+- Settings config editor: `children`/`export` dedupe via
+  hash sets (was entries x children / keys^2, allocating
+  per duplicate); empty-query and zero-limit search no
+  longer fold the query or every entry.
+- Search overlay: federation plan ranks are hash-indexed
+  once instead of allocating an id and linearly scanning
+  the plan inside the sort comparator.
+- Desktop icon layout, Bluetooth pairing list, and
+  workspace layout list sort by cached keys (names folded
+  once, not eagerly per comparison; extreme
+  modified/size values pinned).
+- Workspace layout import: duplicate name/hotkey
+  detection hash-groups instead of a pairwise scan that
+  ran even past the layout cap on hostile files; the
+  error list keeps exact pairwise order and wording.
+- Search (`crabby-search`): `find` computes the first
+  copy's target meta once (was rebuilt and re-sorted per
+  duplicate) and picks the most-live copy by fold instead
+  of sorting; first-copy status ties pinned.
+- Notifications: digest `status` is one pass with a hash
+  set of apps (was a live Vec, Vec-contains dedup, and
+  repeated min/max/critical rescans); persist skips the
+  per-row folded app-id allocation when no app has
+  history off.
+- Dedup delegation to foundation helpers: network audit
+  `to_text` and search file-store `escape` use
+  `escape_field_replace_chain`; both D-Bus AUTH EXTERNAL
+  uid encodings use `hex_encode` (byte-identical).
+### Chief 0041 cycle 2026-12-28 lane 1: Browser -- Map/Set and object-builder quadratics indexed, JSON.parse node cap
+
+- Own JS engine (`crates/crabby-browser/src/js.rs`,
+  AI-assisted, Roshan-directed): `Map`/`Set`
+  get/has/set/add/delete are hash-indexed instead of
+  linear-scanning every slot per call, so building or
+  probing a large collection in a loop is no longer
+  quadratic inside the step budget (which never charged
+  the scans). Slot order, tombstone/iterator behaviour,
+  NaN/-0 key unification, identity keys, and the
+  `MAX_ARRAY` cap (tombstones still count toward it;
+  updating an existing key at the cap still works) are
+  unchanged; set operations and structured-clone
+  Map/Set rebuilds inherit the index. Key hashing is
+  seeded per instance so colliding keys cannot be
+  precomputed offline.
+- Object-building paths that inserted one key at a time
+  with a linear scan per key -- object literal/spread
+  (including array/string spread), `Object.assign`
+  (one index across all sources; a tiny batch onto a
+  huge target stays a scan), `Object.fromEntries`,
+  `Object.groupBy` (`Map.groupBy` via the Map index),
+  and `JSON.parse` objects -- now build through a
+  lazily-built key index with the same first-position /
+  last-value duplicate semantics, and refuse to grow
+  past the `MAX_ARRAY` subset object cap with a
+  catchable `RangeError` (replacing an existing key at
+  the cap still works). Direct `obj[key] = value`
+  assignment on an already-huge object still scans;
+  that needs an object-storage change and is not
+  claimed here.
+- `JSON.parse` charges every parsed value (keys
+  included) against a `MAX_ARRAY` node budget:
+  `response.json()` bodies up to the 4 MiB engine cap
+  could otherwise build multi-million-node values past
+  every collection cap. Duplicate keys now dedupe
+  (last value wins, first position kept, per spec)
+  instead of accumulating shadowed pairs. Covered by
+  `map_and_set_lookups_are_indexed_not_quadratic`,
+  `object_builders_are_indexed_not_quadratic`,
+  `json_parse_node_cap_and_duplicate_keys`, and
+  `map_and_set_cap_counts_tombstones`, and
+  `pair_index_cap_and_assign_targets`.
+### Chief 0041 cycle 2026-12-28 lane 2: Explorer/catalog -- hostile-amplification and quadratic bundle
+
+Semantics-preserving throughout (AI-assisted,
+Roshan-directed); each site has a pinning test. Also closes
+the non-blocking cross-review notes on merged #2216.
+
+- Cross-review residuals (#2216): cleanup category counts
+  are computed lazily on the first visible header and the
+  bucket/count arrays derive their size from
+  `CleanupCategory::ALL`; HTTP-listing and completion dedup
+  clone only on first occurrence; trash/depth/shelf/tag
+  sets pre-size from known lengths; case-variant,
+  empty-input, path-normalization, and trash-key
+  Hash/Eq identity pins added.
+- 7z reader: a declared substream total past the file cap
+  is refused before any allocation proportional to it
+  (CRC digests, default-size fill); a huge count later
+  overwritten by a small one still parses.
+- Debian `md5sums` verification: duplicate-path detection
+  and payload lookup are indexed (first eligible regular
+  file wins, report order unchanged) instead of two
+  quadratic scans at the 100k-line cap.
+- Search: `ext:` lists sort at parse time for binary-search
+  membership per entry (reordered terms collapse as the
+  same constraint); `path:` terms share one normalized
+  path per entry instead of recomputing it per term.
+- Update manifest JSON: duplicate object keys are refused
+  by set instead of a rescan per key (error still fires
+  before the duplicate's value parses).
+- Duplicate view: keep/trash markers probe a removal set
+  cached when the plan is rebuilt (`DuplicatePlan::
+  remove_set`) instead of rescanning the whole plan per
+  visible row per draw.
+- Watch row updates index the folder's wanted rows once
+  (first duplicate entry wins; batch order, re-stat, and
+  reload escalation unchanged) instead of a listing scan
+  per edited path per tab.
+- Type-ahead borrows visible names instead of cloning
+  every name per keystroke; only the match is cloned.
+### Chief 0041 cycle 2026-12-28 lane 4: Backup+Office+Store -- quadratic scans indexed, Remy #2219 pins
+
+Semantics-preserving throughout (AI-assisted,
+Roshan-directed); each site has a pinning test.
+
+- Remy #2219 cross-review pins: XLSX export sweep with
+  side-by-side multi-row merges, a gap column, and covered
+  values asserted absent from the package; duplicate
+  manifest `rel_path` first-wins; a three-deep
+  excluded-ancestor chain kept by a descendant directory;
+  non-ASCII consolidation labels staying separate under
+  ASCII-only folding.
+- `crabby-backup` drill history is indexed by point id in
+  one pass (latest decisive + latest overall, last record
+  winning timestamp ties) instead of rescanning every
+  record twice per snapshot point.
+- `crabby-office` XLSX/ODS style tables (fonts, fills,
+  xfs, dxfs, cell/column/CF styles) intern through hash
+  indexes mirroring first-insertion order instead of a
+  linear `position` scan per formatted cell; GROUPBY
+  `MODE.SNGL` counts in one pass (first-encountered ties,
+  -0.0/0.0 one value, NaN never counts) instead of
+  recounting the column per value.
+- `crabby-store` offline-bundle verification aggregates
+  per-volume counts/checked sums in one pass and reports
+  duplicated planned ids through a set, instead of
+  filtering all items per volume and scanning the
+  duplicates list per repeat; storage-usage recording
+  counts categories once instead of recounting the
+  caller-sized sizes list per entry, with bound-vs-
+  duplicate error precedence preserved.
+
+### Chief 2341 cycle 2026-12-27 lane 5: Shell/Search/notifications -- quadratic and hostile-amplification bundle
+
+Semantics-preserving throughout (AI-assisted,
+Roshan-directed); each site has a pinning test.
+
+- Shell indexer (`host_exec`): the previous index (16 MiB
+  file, uncapped line count) is hash-indexed by rel with
+  first-duplicate hash and duplicate-aware removed count
+  preserved, instead of a linear find per fresh file plus
+  a previous x entries removed scan; query keeps only the
+  count and first 20 matches it ever shows; tokenising
+  checks length before folding and dedupes via a set.
+- Settings search classification (`settings_search`):
+  the normalized path, folded path/basename, and extension
+  are prepared once per classify instead of re-normalizing,
+  re-folding, and re-counting per exclusion (up to 256);
+  glob cap scans stop at cap+1 chars. Forged un-normalized
+  patterns/roots, basename-glob matching past the path cap,
+  and Unicode fold expansion are pinned.
+- Settings registry search: raw-tokenize with bounded
+  per-token folding (an over-1024-char folded token cannot
+  match any field and refuses the AND search whole, as
+  before), category labels and module keywords folded once
+  per search instead of per row per frame.
+- Start menu: all-apps grouping folds labels once
+  (cached key) and dedupes via a hash set; Start search
+  ranking reuses the folded label as its sort key.
+- Desktop scan: entries stream through a bounded top-120
+  heap (exact stable-sort-then-truncate output) instead of
+  collecting and sorting the whole directory; sort keys
+  fold names once.
+- Search (`crabby-search`): manifest term matching and
+  clipboard body matching use a KMP automaton prepared
+  once per query; the naive/anchored scans were quadratic
+  on near-match input (`a^511+b` over `a...` paths/bodies).
+  Empty-needle contracts of both callers are preserved.
+- Notifications: empty-digest prune and no-expiry tick no
+  longer rebuild maps / move the whole inbox every event
+  loop iteration (history-cap truncation preserved);
+  selection pruning skips the app-id set when nothing is
+  collapsed.
+### Chief 2341 cycle 2026-12-27 lane 4: Backup+Office+Store -- quadratic scans indexed
+
+Semantics-preserving throughout (first-match / first-spelling /
+first-wins verdicts unchanged, backup repair intersection and
+verification untouched); each site has a pinning test.
+
+- `crabby-backup` repair execution matches the caller's plan
+  against the fresh plan and the target manifest through
+  indexes built once, instead of rescanning fresh actions,
+  manifest files, empty dirs and symlinks per plan entry
+  (quadratic in manifest size). Source scanning answers
+  "excluded dir kept by a kept descendant" from a maintained
+  kept-ancestor set instead of rescanning kept dirs with a
+  fresh prefix string per excluded directory.
+- `crabby-office` XML import decides duplicate attributes
+  with a name set instead of rescanning prior attributes
+  (a hostile part can declare millions of attributes on one
+  element within the part cap). Consolidation groups values
+  by folded label in one pass and probes a folded
+  (source, label) presence set for coverage, instead of
+  per-label and per-(label, source) row rescans.
+  `sanitize_merges` decides overlap against an
+  active-interval index with expiry instead of rescanning
+  kept ranges per candidate, and XLSX export computes
+  covered-by-merge flags in one sweep instead of rescanning
+  every merge per cell.
+- `crabby-store` remote-catalog merge applies merged
+  release notes as one prepend per app instead of an
+  index-0 insert (whole-list memmove) per merged version;
+  latest-first order over pre-existing notes is unchanged.
+### Chief 2341 cycle 2026-12-27 lane 3: Mail/Calendar/Notes -- quadratic sync/contact scans indexed
+
+Semantics-preserving throughout (same outputs, order, and
+first-match wins). Pinning tests cover contacts, CardDAV,
+and birthdays; CalDAV/notes pins landed in the 2026-12-28
+fix-forward above.
+
+- `crabby-mail` contacts: `duplicate_candidates` no longer
+  scans all ~200M contact pairs at the 20,000-contact cap
+  (re-cloning labels and re-normalizing e-mails per pair,
+  on GUI render paths). Candidate pairs are generated from
+  shared normalized-e-mail / ASCII-folded-label indexes and
+  judged in the original order with the original rules.
+- `crabby-mail` CardDAV planning: base state is indexed by
+  UID and href (first entry wins), deletion markers and
+  state-only UIDs are sets -- planning a 20,000-resource
+  listing no longer rescans state/UID/marker lists per item.
+- `crabby-calendar` CalDAV sync: component-listing merge by
+  href, multiget download membership, listing-ETag fallback,
+  and applied-href tracking use sets/maps instead of linear
+  scans per resource (hostile-server-controlled sizes).
+- `crabby-calendar` contact birthdays: duplicate detection
+  uses a once-built id set + folded-title list (updated as
+  events are created) instead of rescanning and
+  re-lowercasing every event title per contact.
+- `crabby-notes` sync manifest build and folder publish:
+  notebook names are indexed once (first duplicate id wins)
+  instead of rescanning all notebooks per note.
+### Chief 2341 cycle 2026-12-27: Explorer/catalog linear-time bundle
+
+- Quadratic scans removed, semantics preserved: HTTP autoindex
+  listing dedup and remote "New folder" name probing
+  (`crates/app/src/network.rs`), Trash checked-set pruning on
+  refresh (`crates/app/src/trash_ui.rs`), staged organize-move
+  undo-source recovery (`crates/app/src/folder_tools.rs`),
+  address-bar completion-cycle dedup
+  (`crates/core/src/path_input.rs`), keyboard-drag destination
+  exclusion (`crates/app/src/depth_ui.rs`), and cleanup dialog
+  row grouping plus per-category checked counts, which run on
+  every draw/click/keypress (`crates/app/src/cleanup_ui.rs`).
+  First-occurrence/first-move wins and all orderings unchanged;
+  pinning tests added per site. No new dependencies.
+### Chief 2341 cycle 2026-12-27: Browser -- array/encoding amplification caps, merge sort, typed-array length overflow
+
+- Next hostile-page sites in the own JS engine
+  (`crates/crabby-browser/src/js.rs`) after the string
+  caps: `Array.prototype.concat`/`flat`/`splice` now
+  enforce the `MAX_ARRAY` cap like `push`/`unshift`
+  (doubling via `a = a.concat(a)` or shared-inner `flat`
+  previously grew unboundedly in a few steps; refused
+  `splice` leaves the array unchanged), and `splice`
+  inserts in one O(n + args) pass instead of an
+  insert-per-argument O(n * args) shift loop.
+- `Array.prototype.sort(comparator)` is now a stable
+  bottom-up merge sort (O(n log n) comparator calls)
+  instead of insertion sort (O(n^2); ~5e11 calls for a
+  reversed cap-sized array). Stability and
+  throw-leaves-array-untouched behavior are preserved.
+- Typed-array and `DataView` constructor length math is
+  bounds-checked in f64 before casting: `len as usize *
+  step` wrapped for huge lengths (2^61 Float64 elements
+  computed as 0 bytes), bypassing the byte cap and
+  storing a gigantic length over an empty buffer.
+- Expanding string producers now cap results at the
+  1 MiB `MAX_STRING` subset cap with a catchable
+  `RangeError`: `encodeURIComponent` (3x, chainable),
+  `btoa` (4/3x), `CSS.escape` (2x), `toUpperCase`/
+  `toLowerCase` (e.g. ß -> SS), and
+  `String.fromCharCode` (spread of a cap-sized array).
+- `String.prototype.split` with a string separator now
+  honors its `limit` argument (previously ignored,
+  unlike the RegExp path) and caps the part count at
+  `MAX_ARRAY`. Normal sizes are unchanged; covered by
+  `array_and_encoding_amplification_is_capped`.
+
+### Chief 2211 cycle 2026-12-27 lane C: Browser -- JS string amplification capped
+
+- Hostile-page string amplification in the own JS engine
+  (`crates/crabby-browser/src/js.rs`) now hits the existing
+  1 MiB `MAX_STRING` subset cap with a catchable
+  `RangeError` instead of allocating unboundedly:
+  `padStart`/`padEnd` (previously `"x".padStart(1e9)` or
+  `Infinity` allocated gigabytes), `String.prototype.concat`,
+  `replace`/`replaceAll` (checked while growing, both the
+  string-search and RegExp paths), `Array.prototype.join`
+  and typed-array `join`/`toString`, and `JSON.stringify`
+  (rewritten append-into-one-buffer; shared nesting such
+  as `a=[s,s]; a=[a,a]; ...` previously built exponentially
+  many bytes before any length check). `String(value)`
+  conversion (`to_js_string`) truncates at the same cap via
+  a shared byte budget, closing the same shared-nesting
+  blowup there. `Array.prototype.unshift` now enforces the
+  `MAX_ARRAY` cap like `push` and merges in O(n) instead
+  of an insert-per-argument shift loop. Normal sizes are
+  byte-identical; covered by
+  `string_amplification_is_capped_not_allocated`.
+### Chief 1741 cycle 2026-12-27: Agent API perf/hardening bundle -- single-build catalog, amortized audit ring, allocation-free audit search/redaction scans
+
+Semantics-preserving throughout: deny-by-default grants,
+confirmation tokens, audit/undo, and every redaction verdict
+are unchanged; each touched behavior has a pinning test.
+
+- `crabby-agent` bus: `Registry::descriptors()` builds the
+  app catalog once and derives duplicate-id denial from the
+  same snapshot, instead of rebuilding every app's
+  descriptors (schemas included) four times per listing
+  (duplicate scan, listing, one full rescan per `bus.*`
+  grant check). The in-memory audit ring drops its oldest
+  entry by head-offset bump with amortized compaction
+  instead of a `drain(..1)` memmove of the whole 4096-entry
+  ring per record once full; the live slice is entry-for-
+  entry what the old ring held. Residual, by design: the
+  single-call grant path still rescans the catalog for
+  duplicate ids (linear in registered verbs) because
+  descriptors are app-supplied and may change with app
+  state -- caching across calls could grant an id that
+  became ambiguous.
+- `crabby-agent` audit export: query filtering prepares
+  the lowercased needle once per scan (`prepared_query` /
+  `matches_prepared`) and answers the common short-ASCII
+  needle per field with no haystack allocation (space-
+  bearing, non-ASCII, and long needles keep the exact
+  joined-haystack Unicode search). Bulk export checks
+  sensitive-action detail against a prebuilt set instead
+  of scanning hundreds of sensitive verbs per entry
+  (quadratic in entries x verbs). The redaction chain is
+  `Cow`-based with trigger fast paths and first-byte bulk
+  copy, so a clean field allocates once instead of once
+  per pass; `summarize` no longer clones the actor/app key
+  per entry; `timeline` collects points once instead of
+  re-running the caller's filter over the trail; CSV rows
+  and pretty-JSON indent/keys write directly without
+  per-row/per-node intermediate Strings.
+- `crabby-agent` JSON: object serialization/Debug walk
+  the `BTreeMap` reversed directly instead of collecting
+  every pair into a Vec; string escaping bulk-copies clean
+  runs. Frame/depth/node caps unchanged.
+- `crabby-agent-types` redactor: the secret-key verdict is
+  judged once per token (was up to three full scans),
+  secret-key segment matching no longer collects a split
+  Vec per secret key per token, tokens are emitted from
+  the char slice instead of materializing token +
+  token-chars + lowercased-key Strings per word,
+  percent-hex probes and scheme/two-word compares are
+  allocation-free/bounded, and home-path redaction builds
+  each pass linearly instead of `replace_range`-memmoving
+  the tail per occurrence (quadratic on path-dense text
+  at the 64 KiB scan cap; pass order and verdicts pinned
+  by tests, including nested `/Users/home/...`).
+- `crabby-agent-host`: audit rows/summary/timeline prepare
+  the query needle once per frame instead of lowercasing
+  it per entry; display sanitizing skips the exact char
+  count when the text fits the budget by bytes and
+  bulk-copies clean runs between escapes.
+### Chief lane B 2026-12-27: shared UI/text engine -- row-slice atlas, single-pass bidi/segmentation, indexed a11y/focus/layout
+
+- Render scene atlas blits, glyph dedup and the 1px image
+  edge pad now copy/compare whole row slices (`copy_within`
+  for the pad) instead of per-pixel access and a heap
+  allocation per edge pixel. Bidi classifies once and slices
+  per paragraph (no per-paragraph `String`/re-classify);
+  grapheme segmentation is one streaming pass with carried
+  GB9c/GB11 lookback state; word boundaries cache the
+  previous classification; ligature lookup borrows a
+  contiguous glyph-id slice instead of allocating per
+  candidate length.
+- A11y surface sync and AT-SPI diff, focus tab-order/repair
+  and layout measure/arrange replace quadratic rescans with
+  hash indexes / a single retained measured tree; AT-SPI
+  flattening is iterative and depth-capped at 128 instead
+  of recursive. Exactness tests cover atlas rows/pad,
+  multi-paragraph bidi levels/order, deep-tree AT-SPI diff,
+  400-group tab order/repair, and deep/wide layout rects.
+
+### Chief 1611 cycle 2026-12-27 lane 3: Backup+Office -- quadratic duplicate scans indexed, fold-once search
+
+- Every `entries[..i].iter().any(...)` prefix duplicate
+  scan and every `Vec::contains` seen-list in
+  `crates/crabby-backup` and `crates/crabby-office`
+  validation is now a hash-set insert (exact, ASCII-folded,
+  Unicode-folded, or composite keys matching the old
+  comparison exactly): backup sets/templates, job
+  deps/priority/health, hooks, media rotation, encryption
+  audit, notification rules, restore compare/tags/remap,
+  catalog search, drill/transfer/lint policy keys, and the
+  office books (consolidation, defined names, custom
+  shows, data connections, dv/cf managers, bibliography,
+  cross-refs, doc properties, equations, solver, text
+  boxes, array formulas, autocorrect, external links,
+  figures index, footnotes, mail merge, master document,
+  presenter, readability, slide animation/master/
+  transitions, sparklines, subtotals, theme variants,
+  what-if, writer sections, inspector, tracked changes).
+  Per-entry validation still runs before the duplicate
+  check for that entry, so error precedence and messages
+  are unchanged.
+- Order-preserving dedup keeps first occurrence/spelling:
+  editor sources/excludes fields, GFS prune candidates
+  (keep-wins), retention prune ids, manifest singleton
+  records, signing key ids, consolidation sources,
+  tracked-change authors, filter colours/values (cached
+  sort keys), groupby leaf groups, custom-show coverage,
+  master-document order gaps, workbook duplicate sheets.
+- Nested scans indexed: job-deps order plan (blocked/
+  placed/longest were cubic), tracked-changes final
+  blocks, slide-animation duplicate-order findings,
+  restore-remap target collisions (pairs still emit in
+  pairwise order), subtotals outline row groups, timeline
+  restore case-collision check, unique job id suffixes.
+- Fold-once: catalog pattern matching no longer clones
+  the folded pattern per path and borrows already-folded
+  paths; timeline search/picker borrow folded paths;
+  restore-remap validation folds each prefix/path once
+  instead of twice. MODE/MODE.SNGL (sheet and math funcs)
+  counts in one pass, ties to the first-encountered value,
+  -0/0 counted as one value, NaN never the mode.
+- Pinning tests cover dedup order, keep-wins pruning,
+  pattern folding (including expanding Unicode folds),
+  job-deps waves/blocked/critical path, collision pair
+  order, final-block/author order, duplicate-order pair
+  order, and MODE tie/signed-zero behavior.
+
+### Chief 1611 cycle 2026-12-27 lane 5: Core/Explorer -- quadratic scans and repeated folds removed across eight modules
+
+Semantics-preserving performance/hardening bundle in
+`crates/core` only (no new dependencies); behavior is
+pinned by new `chief1611_tests` in each touched module
+plus the existing suite.
+
+- `namecheck`: `audit_names` computes both equivalence
+  keys once per sibling and answers suggestion-collision
+  checks from owner indexes instead of recomputing every
+  sibling's keys for every candidate probed (quadratic to
+  cubic on large directories); `audit_tree`'s non-UTF-8
+  suggestion check uses the same indexed exact/key sets.
+  Reserved-stem test is allocation-free for ASCII and
+  short-circuits long stems; component truncation tracks
+  byte/UTF-16 counts incrementally instead of cloning and
+  recounting per character; long hostile names use a set
+  for first-occurrence invalid-char tracking.
+- `library`: sidecar parse is indexed (collections
+  replace-by-name, favorites/recents de-duplication, and
+  folder-view cap replay over a lazy deque) instead of a
+  linear rescan per section; recents stop being examined
+  once the capacity that truncation would keep is full.
+  `set_tags` and `duplicate_collection` hash folded names
+  once; serializers stream into one buffer (`quote_into`)
+  with no per-field temporaries or lossy-path vectors;
+  organize-rule matching is allocation-free (stored
+  extension comparison and ASCII-insensitive substring
+  unchanged, including hand-built uppercase extensions
+  still never matching) and destination expansion is
+  single-pass with the old chained re-expansion of
+  placeholders inside substituted values preserved.
+  Age-horizon and mtime-difference arithmetic saturate.
+- `cleanup`: classifier and tag parsing compare ASCII
+  case-insensitively in place (no folded name/extension
+  copies); the scan carries in-cache/in-downloads booleans
+  instead of cloning a lowercased component vector per
+  directory; hard-link reclaimable accounting uses the
+  scan-time inode key/link count instead of re-statting
+  every candidate twice; totals/listing are one bucketed
+  pass; protected-path matching allocates no prefix
+  vectors and normalizes the path once.
+- `checksum`: algorithm tag/BSD-tag parsing normalizes
+  into a stack buffer and rejects over-long/non-ASCII
+  tags without allocating; manifest-name and sidecar
+  suffix tests are ASCII-insensitive in place; manifest
+  formatting pre-sizes its buffer and uppercases CRC
+  digests in place; path normalization has an
+  already-normalized fast path; report algorithm listing
+  is a single pass.
+- `file_tools`: manifest/plan duplicate checks and
+  secure-erase work-list de-duplication are set-backed
+  (were quadratic at the 100k caps); system-path
+  judgement is component-wise in place with identical
+  anchoring (including `/c:/windows` not matching);
+  erase canonicalizes HOME once.
+- `dup_plan`: `build_plan` resolves prefix spellings
+  once and computes each copy's identity, preferred/
+  protected verdicts, rank, and mtime exactly once
+  (previously re-stat/re-canonicalize/re-format up to
+  three times per copy); plan text streams into a
+  pre-sized buffer, bytes unchanged.
+- `index`: crawl borrows already-lowercase extensions
+  and names instead of folding per entry, junk-dir test
+  is a length-dispatched match over the same set, and
+  ranked search borrows already-lowercase names.
+- `detail_columns`: column-id parsing is fold-free,
+  canonical order is a match instead of repeated linear
+  position scans, serialization streams, and layout
+  parsing stops once every column is present so a
+  hostile sidecar tail cannot force unbounded scanning.
+
+### Chief 1611 cycle 2026-12-27 lane 1: Browser -- quadratic-scan and fold-allocation removal, bounded length guards
+
+- `public_suffix`: rule matching compares trailing labels in
+  place instead of joining them into a fresh string for each
+  of the ~600 exact/private/exception/wildcard rules on every
+  call; `is_public_suffix`/`registrable_domain`/`site_of_host`
+  share one normalization/parse instead of re-parsing the host.
+- `extension_tabs`: `*`-glob matching is iterative with
+  single-star backtracking instead of recursive split-retry
+  (exponential on multi-star patterns against long titles);
+  title queries fold per character and lower the pattern once
+  instead of allocating a lowercased title per tab/group.
+- Sort comparators that allocated lowercased keys twice per
+  comparison (`extension_registry`, `import_export`, `pickers`)
+  now fold once per item or compare folded bytes in place;
+  ordering and tiebreaks unchanged.
+- Length-cap guards across the extension surface compare
+  `chars().take(cap + 1).count()` instead of counting hostile
+  input whole before rejecting it; `print` wrapping and
+  `import_export` folder-path trimming are linear instead of
+  recounting/re-joining per chunk/pop.
+- Repeated ASCII folds removed where the folded copy was only
+  compared: autofill classification/origin, declarative-net
+  domain matching, CSP source keywords/nonce/hash prefixes,
+  CORS safelist checks, HSTS/referrer/permissions-policy
+  tokens, memory-saver host exceptions, restore form-kind and
+  secret-hint haystacks, omnibox inline completion, engine
+  stylesheet/`@import`/webfont checks (whole-sheet lowercase
+  copies), download disposition/executable-name checks, and
+  content-encoding names. Hand-built uppercase patterns that
+  never matched a lowered host still never match.
+- `gzip` back-references copy in chunks (overlap-safe periodic
+  extension) instead of byte-by-byte; `regex` case-insensitive
+  class ranges fold once per character with an ASCII fast path;
+  `download_queue` de-collision probes reuse one lowercased
+  buffer; `urlpattern` moves component strings instead of
+  cloning them; bookmark/download search folds query tokens
+  once and skips the URL fold when the title already matches.
+- Behavior is pinned by new tests (suffix case/dots/exceptions/
+  long hosts, many-star globs, wrap boundaries, domain-match
+  case, encoding names, class folding incl. Kelvin sign,
+  empty nonce/hash CSP values, de-collision numbering,
+  omnibox completion case). No new dependencies.
+
+### Chief 1611 cycle 2026-12-27 lane 4: Launcher/QuickSettings/Notifications -- quadratic scans, repeated folds, unbounded-input guards
+
+- Launcher: search folds/splits each app once (word lists,
+  acronym, category labels, pinned set hoisted out of the
+  per-token loop; tiers skip when they cannot raise the
+  score; tiebreak folded once, not per comparison);
+  `recent`/`frequent`/`suggested`/`pinned_apps` resolve ids
+  through a first-match index instead of a linear `get` per
+  row; name sorts decorate with the folded key;
+  `categories_present` is a single pass. Discovery dedup
+  (desktop id, Start Menu id, parser key sets, desktop-list
+  tokens) uses sets -- the desktop scan previously rebuilt
+  the candidate id (slugify + format) for every entry
+  already discovered, per file. Prefs apply/serialize/
+  deserialize and agent sanitize maintain membership sets
+  instead of rescanning pins/usage/groups; group-name folds
+  are hoisted; `escape` is one pass; acronym/slugify count
+  incrementally; length guards scan at most cap+1 chars.
+- Launcher launch validation: wrapper scan is memoised by
+  (argv offset, depth) -- a crafted argv of nothing but
+  wrapper names re-scanned every suffix at every depth
+  (exponential in the depth cap); flag/operand/secret/env/
+  shell/interpreter probes compare ASCII case-insensitively
+  in place instead of lowercasing every argument (and
+  formatting `name=` per probe). Refusal decisions are
+  unchanged, including glued/case forms (`fish -C`, `awk -F`).
+- QuickSettings: tray menu and D-Bus property dedup are
+  indexed with tombstones (input is unbounded before the
+  cap; position scan + `remove(i)` per entry was
+  quadratic), poison/identical-duplicate rules and order
+  unchanged; tray sync restores pins in one pass and checks
+  the selected key in place instead of two display sorts
+  plus a formatted key per item; store duplicate-key check
+  is a set and lines stream instead of collecting every
+  slice; rfkill/pactl channel dedup is set-based, hard-line
+  check is one pass, pactl percent padding is verified
+  without formatting.
+- Notifications: digest cap enforcement computes an evict
+  set in linear passes (selection pinned against the old
+  remove-in-loop algorithm by a reference test), digest
+  merge/summarize are id/app indexed; batch expiry
+  partitions items and drops digest ids in one pass;
+  inbox search ASCII path is KMP (window rescan was
+  field x query on near-match text); agent restore caches
+  permission verdicts per app and folds digest needles
+  once; ClearAll/ClearHistory dialog counts use an id set
+  in one pass; assorted dedup sets (D-Bus action keys,
+  persisted actions) and single-fold permission indexing.
+- Semantics preserved throughout; new `lane4_tests` pin
+  search tiers/tiebreaks, wrapper/secret decisions, digest
+  cap selection against a reference implementation, tray
+  poison order/pin restore, and near-match search. No new
+  dependencies.
+
+### Chief 1611 cycle 2026-12-27 lane 2: Calendar+Notes fold/index residuals
+
+- Calendar search no longer allocates a lowercased copy of
+  every haystack field per event/entry: a prepared
+  `LowercaseNeedle` (new `textfold` module) streams ASCII
+  haystacks through a KMP automaton and falls back to the
+  exact allocating expression for non-ASCII haystacks
+  (Unicode lowercasing is context-sensitive: final sigma),
+  so results are bit-identical. Agent event/journal search,
+  journal search (needle folded once, not per entry), the
+  Leap-33 event filter (needles prepared once per search)
+  and the agent filter re-check all use it; agent event
+  search also indexes calendar names by id and computes
+  `next_occurrence` once per hit instead of per sort
+  comparison. Journal/task sorts use cached keys (lowercased
+  summary built once, not twice per comparison), journal
+  category counts hash-index by folded category (first
+  spelling wins), the writing streak binary-searches its
+  sorted days, and journal excerpts stream at most cap+1
+  chars instead of materialising a whole description.
+- Calendar quadratic dedupe/merge paths are indexed: ICS
+  import categories (256 cap), attendees and partstats
+  (5,000 caps), exported VTIMEZONE emission, `attendees_of`
+  partstat lookup + dedupe, iTIP reply distinct/seen sets,
+  scheduling duplicate attendees, CalDAV schedule user
+  addresses, and export filename collision checks.
+  `build_event` indexes props in one pass instead of
+  rescanning per singleton name and per `get`; RRULE UNTIL
+  checks are one alloc-free pass. Graph fetch merge indexes
+  store positions by id and retires tombstones in one
+  retain (duplicate tombstones still count once); graph
+  write-queue enqueue coalescing is one scan per verb with
+  unchanged precedence. Agent task/journal
+  ambiguity+index is one pass. Length caps across agent,
+  presence, scheduling, Leap-31 and transition planner stop
+  at cap+1 chars instead of counting hostile input whole.
+- Notes: tag counts hash-count by borrowed tag; title sort
+  lowercases each title once (index-decorated); agent export
+  counts each body once, bounded by the remaining budget,
+  instead of counting oversized bodies whole twice; audit
+  detail cap is bounded. Dedup tokenising tracks its char
+  count instead of recounting per character, fingerprints
+  stream without a refs Vec, and exact-group splitting
+  verifies equality only within a secondary-hash bucket.
+  ENEX embed renames, import hashes and export media are
+  first-wins hash indexes (no per-span link clone).
+  `notebook:` field filters stream the folded-name
+  comparison and compare ids without allocating, per note.
+  Editor vertical movement walks newline-to-newline instead
+  of collecting every line per arrow press (clamping and
+  column semantics pinned against a reference model);
+  single-char insert checks are bounded. Tag/notebook
+  normalisation, markdown excerpt collapse and slugify no
+  longer collect/recount per character; tag-merge
+  suggestions reuse separator-stripped forms and test the
+  plural rule by suffix. Markdown link-destination cap is
+  bounded.
+- Semantics pinned by new `calendar7_hardening` /
+  `notes7_hardening` integration tests plus unit
+  equivalence tests (final sigma, first-wins dedupe,
+  duplicate tombstones, move-vertical reference model).
+
+### Chief 1441 cycle 2026-12-27: Explorer/core perf bundle -- batch-rename grouping, shared search match cache, allocation-free organize/archive scans
+
+- `rename::plan_batch_rename` is no longer quadratic in the
+  batch and linear-in-folder per row: equivalence keys are
+  computed once per name, rows are grouped by parent with
+  target/source/moving-source key-count maps (duplicate =
+  count >= 2 in the parent group), and each distinct parent
+  directory is scanned once into a key-to-names map instead
+  of once per row. A 10k-row batch in a 100k-file folder
+  previously cost on the order of 10^9 equivalence-key
+  computations. Conflict semantics unchanged: duplicate
+  targets/sources, existing non-moving occupants,
+  chain/swap moving sources, case-only self-renames, and
+  the unreadable-parent existence-probe fallback.
+  `analyze_batch_rename` likewise precomputes keys and
+  counts instead of an O(n^2) pairwise scan recomputing
+  both keys per comparison.
+- `search::Query` matching shares one lazy per-entry cache
+  across all terms (and `!`/`|` recursion): the lowercased
+  name and formatted modified date are computed at most
+  once per entry, and filter-only queries (`ext:`/`size:`/
+  `kind:`) no longer lowercase every name in a 100k-entry
+  index at all. Path terms skip the backslash-replace
+  allocation when no backslash is present.
+- New `entry::lower_cow`: exactly `to_lowercase()`, borrowed
+  when the text is already its own lowercase form.
+  `organize_plan` rule matching uses it for name/needle/
+  prefix/suffix (and skips name lowering entirely when no
+  name condition is set), and compares extensions
+  allocation-free instead of normalizing per candidate;
+  `archive_browse` search uses it for name/full-path.
+- `archive_browse` child sorting lowercases each child name
+  once instead of twice per comparison (a flat 100k-entry
+  archive previously allocated millions of strings to
+  sort); stable order and tie-breaking unchanged.
+- Pinned by new `chief1441*` tests in rename, search,
+  organize_plan, and archive_browse, including a 2000-row
+  batch in a 4000-file folder and non-ASCII extension
+  non-folding. No new dependencies; CI untouched (off).
+
+### Chief 1441 cycle 2026-12-27 lane 2: Search residuals -- bounded length guards, fold-free validators, indexed unit lookup
+
+- Length guards no longer scan hostile input whole
+  before rejecting it: a shared `char_count_exceeds`
+  (scans at most cap+1 chars, byte-length shortcut) and
+  borrowed `bounded_char_prefix` in
+  `crates/crabby-search/src/lib.rs` now back the query,
+  id, expression, conversion, manifest, saved-search,
+  hotkey, exclusion-pattern and smart-folder caps that
+  previously ran `chars().count()` over unbounded text.
+  Query diagnosis borrows its bounded prefix instead of
+  collecting a 16k-char copy per keystroke.
+- `query_recovery`: operator value validators
+  (size/date/kind/ext) compare ASCII case-insensitively
+  in place instead of lowercasing the whole value per
+  call; near-miss edit distance rejects over-long
+  operator names before collecting them (a 16k-char name
+  was collected per known operator); contradiction
+  checks are one term pass instead of four; relaxation
+  planning judges brokenness once per term and splits
+  phrases once. Diagnostic kinds, order, messages and
+  fixes are unchanged.
+- `explain`: facet counts and result grouping are
+  single-pass over fixed category slots (was a rescan
+  per category / linear group search per item), the
+  summary streams into one buffer, token texts move
+  instead of cloning, and typo suggestions keep a
+  bounded top-three by insertion instead of collecting
+  every matching vocabulary word per term. Scores,
+  order and tiebreaks are bit-identical.
+- `calc`: word lookaheads (implicit multiplication,
+  percent, function dispatch) compare parser word
+  slices in place instead of collecting/lowercasing a
+  String per check; number grouping validates on the
+  char slice; `looks_like_math` evaluates first and
+  skips the fifteen function substring scans when an
+  operator already qualifies.
+- `unit_convert`: unit/alias lookup binary-searches
+  compile-time sorted indexes (stable, first-match
+  preserved) instead of linearly scanning both tables
+  per connector candidate; normalization is one pass /
+  one allocation; connector candidates stream in the
+  exact old (position, longer-first) order without
+  lowercasing, collecting or sorting; the number scan
+  in `parse_single` is a single space-run pass instead
+  of a collected index rescanned both ways per space.
+- `overlay_chips`: label cleaning stops once the
+  cleaned stream provably exceeds the bound, labels
+  with prefixes/suffixes clean from parts without
+  formatting the unbounded label first, and only
+  explanation chips that survive bounding are cleaned
+  (overflow count still reflects the full total).
+- `smart_folder`: entry validation checks bounded
+  lengths before basename/control scans, extension
+  classification compares in place, prepared
+  extension/kind membership is binary search / bitmask,
+  kind counts use fixed counters, and match labels
+  build only when a match is retained.
+- `agent`: provider-note clause checks are fold-free
+  and path-component counting splits each word once.
+  New `chief1441*` tests pin every changed path against
+  reference implementations of the old algorithms.
+
+### Chief 1441 cycle 2026-12-27: Mail threading/MIME residuals -- deep-chain depth cap linear, encoded-word and QP scans bounded, base64 streaming
+
+- `threading::plan_threads` depth cap is one index-order
+  pass with maintained depths (re-parenting only shallows
+  the moved subtree, so the caps performed and their order
+  are identical) instead of recomputing all depths after
+  every cap, which was cubic on a deep reply chain;
+  `compute_depths` is memoized with the old bounded walk
+  kept as a cycle fallback. Children sort no longer clones
+  every node id, thread sort lower-cases each subject once
+  instead of per comparison, and a hostile References list
+  over 128 entries dedups through a hash set instead of a
+  quadratic scan (counts unchanged).
+- `normalize_thread_subject` strips stacked `Re:`/`[list]`
+  prefixes by slicing instead of copying the remaining
+  subject per prefix, and checks the trailing `(fwd)`
+  without lower-casing the whole subject;
+  `canonical_message_id` borrows when nothing needs
+  stripping, so an oversized header is refused without
+  first allocating a cleaned copy.
+- `decode_header_value` bounds its encoded-word delimiter
+  searches by the charset/encoding/payload caps it already
+  enforced, so a value full of unterminated `=?a?B?`
+  prefixes no longer rescans the tail per prefix;
+  `decode_quoted_printable` emits a non-padding space run
+  whole instead of rescanning it from every space;
+  `parse_id_list` keeps only the last 64 References ids in
+  a ring of slices instead of allocating every id named;
+  header value/folding caps and the display-text cap now
+  slice/truncate in place instead of collecting copies,
+  and `sanitize_display_text` stops at its cap instead of
+  scanning an invisible-character tail.
+- `base64_decode` decodes streaming in 4-symbol groups
+  with range-matched symbol values: no intermediate symbol
+  vector (up to 96 MiB on a maximal body) and no linear
+  alphabet scan per character, with identical strict
+  padding/trailing-bit refusals; `base64_encode`
+  pre-sizes its output.
+- Duplicate detection hashes bodies without allocating a
+  String per character and builds the formatted near-key
+  once per distinct (subject, sender, body) instead of
+  once per message, merging by that key exactly as before
+  (a `|` in a subject/sender that formats two tuples to
+  one key still merges them, in input order).
+
+### Chief 1441 cycle 2026-12-27: Store sidecar-book hardening -- decode byte caps, linear validate/findings/merge scans
+
+- Every sidecar-book `decode()` now refuses oversized
+  input by name (`"<book> file is too large"`) at the same
+  byte bound its file loader already enforced, before any
+  header/record scanning: addons, bundle-depth, bundles,
+  compat, app-detail, dev-responses,
+  developer-verification, download-history,
+  download-queue, editorial, family-approvals, gift
+  plans, parental, preorder, price-history,
+  ratings-histogram, region-pricing, reviews,
+  sandbox-grants, search-facets, sharing, storage-usage,
+  subscriptions, update-notes-diff, update-scheduling
+  and wishlist. Previously only the loader capped reads,
+  so a direct decode of unbounded text built (and
+  quadratically re-scanned) a huge book only to refuse it
+  in `validate()`. Exactly-at-bound input is unchanged
+  (still refused as malformed content, not by size).
+  Install/uninstall journal decodes likewise refuse over
+  their journal byte bounds by name, version-history
+  decode gains a named 16 KiB bound (`MAX_HISTORY_BYTES`,
+  64 records encode well under it), and addons decode
+  refuses ownership records past the bound during the
+  scan with `validate()`'s existing message.
+- Quadratic duplicate scans in `validate()` are now
+  seen-set lookups with identical error order/messages
+  (entry validation before the duplicate check,
+  first duplicate named with its own spelling):
+  bundle-depth (entries and owned items), dev-responses,
+  developer-verification, download-history,
+  family-approvals, ratings-histogram, region-pricing,
+  subscriptions, update-scheduling, preorder (offers,
+  duplicate-live reservations, reservation offer lookup)
+  and update-notes-diff. Install/uninstall journal
+  repeat-app checks use a folded-id set likewise.
+- Findings/diff/merge rescans are linear: family
+  approvals duplicate-pending facts are indexed once
+  (same line, same output position, first-match id
+  semantics kept), region-pricing findings group by
+  folded app id once (first-seen spelling/order kept),
+  update-notes added/removed/unchanged use folded note
+  key sets, and portability journal/history merge and
+  preview counts use identity key sets (duplicates
+  inside the incoming side still append exactly once).
+- 42 new `chief1441*` tests pin the oversized/at-bound
+  decode refusals, case-fold duplicate semantics,
+  findings grouping/order and merge dedup. No new
+  dependencies; `deps.rs`/`version_range.rs` untouched.
+
+### Chief 1441 cycle 2026-12-27: Browser per-frame/per-keystroke quadratics and unbounded candidate scans
+
+- `anim_clock`: a tick no longer scans retained animations
+  and snapshots linearly per walked element (quadratic at
+  the 20k-snapshot cap). First-match path indexes are built
+  once per tick and extended as entries are pushed; the
+  previous snapshot is borrowed for the transition diff
+  instead of cloned per element; seen-animation membership
+  borrows the path slice instead of cloning it into a tuple
+  key; `adopt_web_animations` dedups by pointer set instead
+  of rescanning adopted animations per offer, every tick.
+- `dom_arena`: descendant walks read child lists in place
+  (no per-node clone, no whole-tree vector for first-match
+  lookups); `get_element_by_id` and `query_selector` stop
+  at the first match in the same order
+  `query_selector_all` produces; selector dedup is hash
+  based with first-occurrence order, so broad selectors
+  are no longer quadratic in their result size.
+- `strip`: tab-payload membership goes through a small
+  `IdSet` (in-place scan up to 16 ids, hash set past that)
+  across drag/drop/keyboard/selection/tear-off paths;
+  group settle computes the remaining-member range in one
+  prefix pass instead of rescanning the strip per member;
+  group join/leave loops use a first-index map instead of
+  a strip scan per payload tab; `begin_multi` dedup and
+  selection prune are hash based; torn-URL validation is
+  one bounded pass with a prefix test instead of
+  count + rescan + whole-URL lowercase.
+- `favicon`: candidate discovery is an iterative preorder
+  walk (hostile DOM depth no longer recurses), keeps only
+  each URL's best score, and prunes past 512 distinct URLs
+  to the best 64 -- provably invisible to the final top-8
+  -- instead of collecting and sorting unbounded icon
+  links; scheme test reads prefix bytes, no whole-URL
+  lowercase.
+- `local_search`: result extraction finds anchors/closes
+  ASCII case-insensitively in place instead of lowercasing
+  the whole page, and caches the next `</a>` so nested or
+  unclosed anchors cannot rescan the tail per anchor;
+  entity decoding skips absent-needle passes (sequential
+  order, so double-decode semantics unchanged); host
+  block/boost tests stop formatting `.{rule}` per
+  comparison; URL normalization builds one buffer; merged
+  results reuse the host computed at insert; percent
+  encoding writes hex digits directly.
+- `css_anim`: keyframe `properties()` dedups by hash set
+  (first-seen order kept); the keyframe `!important` test
+  checks tail bytes case-insensitively instead of
+  lowercasing every declaration value.
+- Semantics preserved throughout, pinned by new
+  `chief1441*` tests in each touched module. Residuals
+  noted for later cycles: transition position lookup in
+  `anim_clock` still scans (removal shifts indices),
+  `strip` select-range position lookups, and the
+  engine/js hot paths were out of this bundle's scope.
+
+### Chief 1341 cycle 2026-12-27: Explorer grouping/filter residuals -- sigma neighbours probed once and cached, grouped-grid hit fast paths
+
+- Residuals from the 1241 pass, all in
+  `crates/core/src/grouping.rs`, semantics preserved exactly:
+- Sigma neighbours outside the static classification table no
+  longer force an allocating whole-name `to_lowercase()`
+  reference fold per candidate. The neighbour is classified
+  once by folding a tiny probe context (`"{c}Σ1A{c}Σ"`) with
+  std's own final-sigma rule -- the reference semantics
+  themselves -- and cached in the per-listing scratch (bounded
+  at 512 distinct neighbours; past the cap it is probed
+  exactly but not cached). Repeated candidates sharing a
+  modifier letter, titlecase digraph, Hebrew/Thai mark, kana,
+  or any other unlisted neighbour now fold in the reused
+  buffer like every other sigma candidate. The allocating
+  reference fold remains only as a fallback for a neighbour
+  even the probe cannot read (in practice only `Σ`/`σ`/`ς`
+  themselves, which the static table already classifies).
+  Pinned against the whole-string reference across the
+  neighbour battery in every sigma position, cache reuse and
+  cap, and 100k candidates carrying an unlisted neighbour.
+- `grouped_grid_hit` without precomputed tops: the general
+  case stays O(groups) -- that is a lower bound, since every
+  earlier segment's remainder modulo `cols` moves the band
+  tops, so repeated hit-testing should use
+  `grouped_grid_hit_with_tops` -- but the cases with a direct
+  formula are now sublinear: single-column grids and
+  nothing-visible grids binary-search direct-formula band
+  tops, and a point past an O(1) upper bound on total height
+  (clicks below the last group) returns `None` without
+  scanning. The remaining linear scan avoids the `div_ceil`
+  division for empty/single-row groups, with its cumulative
+  arithmetic order unchanged. All paths pinned against the
+  linear scan across layouts (collapsed groups, rows before
+  the first band, bands past the visible end, zero/negative
+  band height, NaN/infinite points) and at 100k rows /
+  5k groups.
+
+### Chief 1341 cycle 2026-12-27: Mail search index -- suggest range scan, removal run drain, negated clauses as exclusions
+
+- All in `crates/crabby-mail/src/search_index.rs`, semantics
+  preserved exactly (scores bit-identical, same ordering):
+- `suggest` no longer scans the whole vocabulary per
+  keystroke or builds a doc-id hash set per matching term:
+  postings are key-ordered (`BTreeMap`), so prefix matches
+  are one contiguous range, and a term's distinct-doc count
+  is its number of contiguous same-doc posting runs.
+- `remove_message` drains the doc's one contiguous posting
+  run per term instead of `retain`-scanning (and
+  string-comparing) the entire posting list of every
+  contributed term, tail included.
+- Negated clauses no longer materialize a candidate map of
+  the whole complement (every indexed doc cloned, each with
+  an empty field set) to intersect with the positives:
+  positives intersect first (smaller side iterated) and
+  negated clauses contribute a borrowed exclusion id set.
+  Only-negated groups still yield the zero-score complement,
+  built in one pass. Term-clause scoring also accumulates
+  under borrowed ids, cloning each doc id once instead of
+  once per posting.
+- Pinning tests: suggest range boundaries and distinct-doc
+  counting across fields/replacements/removals, removal of
+  first/middle/last runs with survivors' hits unchanged,
+  negated term/field/filter/phrase equivalence in either
+  clause position plus only-negated and OR-group cases,
+  and exact capped sets over a 20,000-doc corpus.
+
+### Chief 1341 cycle 2026-12-27: Search residuals -- packed PreparedField, clipboard titles folded once per snapshot, federation invalid verdicts decided once
+
+- `PreparedField` is one allocation instead of three:
+  the original-chars Vec (read only for word-boundary
+  checks), folded-chars Vec, and `usize` index map are
+  now a single Vec of 8-byte packed entries (folded
+  char, original char index, boundary flag decided
+  while folding), down from ~16 bytes per char across
+  three allocations per field scored. Scores and
+  highlight indices are unchanged, pinned against a
+  three-Vec reference scorer over expansion (ß,
+  ligatures), contraction (combining marks, İ),
+  camelCase/separator boundaries, sigma, fullwidth,
+  and the query/text caps.
+- Clipboard entry titles fold once per snapshot
+  instead of once per entry per keystroke: the
+  snapshot caches each title's `PreparedField`
+  (titles are at most 91 chars, snapshots at most
+  1,000 entries, and a store refresh rebuilds the
+  snapshot so the cache cannot go stale), and scoring
+  borrows it alongside the already-shared probe
+  subtitle/keywords. Title-only fuzzy hits and
+  repeated-query results are pinned unchanged.
+- Federation planning decides invalid candidates
+  once: `candidate_tier` returns a verdict
+  (match / no-match / invalid / empty-fold) instead of
+  a bare `None` the caller re-derived by re-running
+  `valid_id` and re-sanitising (allocating) the title
+  for every non-matching visible candidate, plus a
+  `valid_id` re-check on the match path that could
+  never fire. `invalid_skipped` / suppression counts
+  are unchanged across visible, private, suppressed,
+  browse, and empty-fold-query cases, pinned by tests.
+
+### Chief 1341 cycle 2026-12-27: Browser manager/agent search bounds -- query token/scan caps, windowed manager rows, early-stopping agent search
+
+- Retry of the blocked 1241 Browser lane, all in
+  `crates/crabby-browser`, semantics preserved inside the
+  new bounds (equivalence pinned by tests):
+- `query_tokens` already capped the token count at 16;
+  now the scanned query prefix is capped at 8,192 bytes
+  (char boundary) and each token at 1,024 chars before
+  lowercasing, so one huge whitespace-free token or
+  megabytes of leading whitespace is no longer copied
+  whole and substring-scanned against every field of
+  every row. The permissions manager, the one search
+  with no token cap at all, gets the same bounds with
+  its ASCII-only folding kept exact, and tab search
+  bounds its phrase the same way.
+- Windowed search for history/bookmarks/downloads,
+  reading list (filtered and sorted), and site
+  permissions: total match count plus only the painted
+  window (12/12/12/9/8 rows), so manager pages no longer
+  collect and string-clone/thumbnail every match on
+  every frame to show a dozen rows. Agent surfaces
+  (`list_bookmarks`, `list_reading_list`,
+  `search_history`, `list_site_permissions`) stop
+  scanning at `MAX_RESULTS` matches instead of
+  collecting all matches to take 200; the history audit
+  log counts query length with a bound.
+- Adjacent quadratic manager scans fixed exactly:
+  reading-list filter+sort composition uses a hash
+  keep-set instead of `Vec::contains` per item,
+  title/host sorts precompute lowercase keys instead of
+  allocating per comparison, and tag/host counting is
+  hash-based instead of a linear find per tag/host.
+  Permissions matching no longer builds a lowercased
+  haystack string per entry.
+
+### Chief 1341 cycle 2026-12-27: Store residuals -- wanted-ranges dedup indexed, droppable-parent substring semantics pinned
+
+- `plan_optional` wanted-ranges dedup is no longer a
+  linear scan: repeat wants for an already-included app
+  probe a per-app, per-kind hash index of raw range
+  texts instead of rescanning every range recorded for
+  that app (quadratic when many of the 4,096 capped
+  relations name one app). Semantics preserved exactly:
+  dedup key is (kind, raw range text), the first want's
+  reason is kept, the pinning want seeds the index, and
+  recorded order (the order soft-range misses are
+  reported in) is unchanged. Pinned at scale: 400 repeat
+  soft wants + 50 repeat required wants report each
+  missed soft range once, and 300 distinct soft ranges
+  are all recorded in order.
+- Droppable-parent attribution in `resolve_install_full`
+  is documented and test-pinned rather than changed:
+  blame for a blocker is substring matching over the
+  blocker text (a dependency id matches inside a longer
+  id, e.g. `li` inside `libx`, and inside
+  range/version/reason text; no token boundary), the
+  conflict site alone is anchored to the exact
+  `"<app> conflicts with "` prefix/suffix, and the
+  batch-resolver site matches the soft app's own id,
+  plain dependency ids, or declared conflict ids as
+  substrings. One drop per round, first match wins in
+  the documented orders, and a consumed blocker
+  surfaces in a later round if its cause survives the
+  drop. Tightening this would change which soft
+  inclusions drop versus which plans block, so the
+  current semantics are now explicit.
+
+### Chief 1241 cycle 2026-12-27: Explorer grouping/filter residuals -- parse dedup, O(log groups) hit-testing, sigma candidates stop allocating
+
+- Residuals from the 1211 filter/grouping pass, all in
+  `crates/core/src/grouping.rs` (plus the
+  `grouped_grid_hit_with_tops` re-export in `lib.rs`),
+  semantics preserved exactly:
+- `parse_filter_query` dedup is no longer linear:
+  `ext:` lists dedup through a hash set past 16 entries
+  (first-occurrence order and ASCII-lowercased storage
+  unchanged; duplicates below the threshold compare in
+  place and allocate nothing) and `kind:` dedups by
+  bitmask. A query naming 50k extensions twice previously
+  cost O(n^2) `contains` scans. Token/key/kind/modified/
+  hidden comparisons, `is_structured_filter_query`,
+  `GroupKey::from_str`, and `parse_size` units now compare
+  ASCII case-insensitively in place instead of allocating
+  a lowercased String per token.
+- `grouped_hit` is O(log groups) instead of a linear scan
+  per hit: band tops use the same direct formula as
+  `grouped_header_top`, so hit-testing inverts paint
+  exactly (collapsed groups sharing `at`, rows before the
+  first band, and zero-height bands pinned against the
+  old linear scan; negative band height keeps it
+  verbatim). New `grouped_grid_hit_with_tops` does the
+  same for grouped grids given `grouped_grid_header_tops`,
+  mirroring `grouped_grid_cell_top_with_tops`.
+- Sigma candidates no longer allocate: when a substring
+  pattern and a name both carry a sigma variant, the name
+  is folded exactly as whole-string lowering would --
+  final sigma `ς` vs `σ` decided from cased /
+  case-ignorable context -- into the reused scratch
+  buffer instead of allocating `name.to_lowercase()` for
+  every relaxed-match candidate. Neighbours the local
+  classifier cannot classify confidently (std exposes no
+  Cased/Case_Ignorable properties) still take the
+  allocating reference fold for that one name, so
+  final-sigma semantics are unchanged in every position.
+- Adjacent same-class surfaces: selection-summary kind
+  counting uses a fixed per-kind counter array instead of
+  a linear label scan per entry; `CollapsedGroups`
+  serialize writes one buffer instead of a String per id,
+  parse skips the unescape allocation for plain ids, and
+  collapse-all/parse/from-ids stop at the 256-group cap
+  instead of scanning huge inputs to no effect.
+
+### Chief 1241 cycle 2026-12-27: Store resolver/catalog residuals -- worklist closure, indexed batch lookups, reverse conflict index
+
+- `deps::resolve_install` closure is one borrowed-key
+  worklist pass (each app expanded once when first
+  reached; a stricter minimum arriving later still
+  raises the recorded minimum) instead of the
+  expand-until-stable loop that cloned every closure
+  key and rescanned every reached app per round.
+  Blocker dedup and duplicate-installed detection are
+  hash sets, and the topological DFS holds borrowed
+  ids with O(1) blocker/cycle dedup. Closure set,
+  strictest minimums, cap refusal, order, and blocker
+  spellings are unchanged.
+- `deps::resolve_install_full` builds first-match
+  relations/installed indexes once, borrows live ranged
+  edges per drop round instead of cloning them, groups
+  required edges by declarer for the seed walk and
+  cycle check, indexes synthetic-edge insertion and
+  forced-app membership, deduplicates declared
+  conflict pairs and appended blockers by hash set,
+  and walks the mixed cycle check over borrowed ids.
+  `version_range::plan_optional` accepts borrowed
+  requested/relation spellings (owned callers
+  unchanged), deduplicates offered/installed records
+  by hash set, answers the symmetric-conflict gate
+  from a reverse conflict index instead of rescanning
+  included/visiting/installed apps per visit, sorts
+  edges by borrowed keys, and drops over-budget apps
+  with a running total and one final retain.
+- `Catalog::get_many` and `Manifest::entries_for`
+  batch lookups (input order, duplicates, first-match
+  and case-variant-ambiguity semantics exactly as the
+  single lookups; small batches keep the scan, larger
+  ones build an index once), now used by the agent
+  batch install/uninstall preflights, update-plan
+  downgrade guard and channel-switch report, and the
+  CLI merged-catalog listing, which previously
+  rescanned the catalog/manifest per app. Single
+  `Catalog::get`, `ManifestEntry::revocation`, and
+  `delta_for` stay linear by design: the lists are
+  public/unsorted and validation caps
+  revoked/deltas at 64 per app, so per-lookup
+  indexing would cost more than the bounded scan;
+  first-match/first-usable-match semantics are pinned
+  by tests.
+- Manifest validation duplicate checks (delta sources,
+  revoked versions, depends/conflicts/range targets)
+  use borrowed/folded-once hash and B-tree sets
+  instead of linear Vec scans with repeated
+  lowercasing and version clones per entry; error
+  order and messages are unchanged.
+
+### Chief 1241 cycle 2026-12-27 lane 2: Search tokenize/clipboard statics fold once, adjacent repeats removed
+
+- `tokenize_query` (`crates/crabby-search/src/model.rs`) no
+  longer collects the bounded query into a `Vec<char>`
+  (~4 KiB per call) just to walk it once: it streams over
+  a borrowed slice cut at the same 1,024-char cap, with
+  phrase/escape/negation/token-cap semantics pinned
+  against the collected-chars reference, including
+  cap-cut tokens, phrases, and escapes.
+- Clipboard probe statics fold once per query, not per
+  entry: the probe subtitle (7 kinds x pinned) and
+  keyword triple are a closed set of statics, now folded
+  lazily into a per-query cache and shared by every
+  entry via borrowed `PreparedFields` statics (only the
+  per-entry title still folds). Scoring, weights, field
+  order, and highlights are unchanged, pinned for every
+  kind/pinned combination.
+- Same-class adjacent repeats in `crabby-search`, all
+  semantics-preserving: clipboard preview building is
+  bounded while copying (a 256 KiB single line is no
+  longer cloned whole, recounted per line, and
+  re-collected at the cap); federation folds each query
+  token once (empty-fold check reuses the matcher folds),
+  folds candidate keywords/subtitle lazily only on a
+  title miss and reuses the subtitle fold for dedup,
+  streams the fuzzy subsequence scan instead of
+  collecting two `Vec<char>`s per token per candidate,
+  and tracks sanitised query length incrementally
+  instead of recounting per char; typo suggestions
+  tokenise the query and derive the scope prefix once
+  per query instead of once per correction.
+
+### Chief 1211 cycle 2026-12-27: Explorer filter/grouping residuals -- sigma allocation, O(1) membership and bucketing
+
+- Residuals from the filter fold-once pass (#2054), all in
+  `crates/core/src/grouping.rs`, semantics preserved exactly:
+  a substring search over names containing capital sigma
+  `Σ` no longer allocates a whole-string lowercase per
+  entry. Per-character folding into the reused scratch
+  differs from whole-string folding only in final-sigma
+  `ς` vs `σ`, which is observable only when the pattern
+  itself contains a sigma variant; that case searches a
+  relaxed (`ς` mapped to `σ` on both sides) form first and
+  falls back to the allocating reference fold only for
+  names that relaxed-match, so final-sigma context
+  (including case-ignorable neighbours) is decided
+  exactly as before.
+- `EntryFilter::apply` membership is O(1) per entry:
+  kinds become a bitmask (one bit per `Kind` variant) and
+  an extension list longer than 16 becomes a borrowed hash
+  set built once per listing (exact, case-sensitive
+  equality; small lists keep the linear scan, as does the
+  single-entry `matches` extension check). Previously both
+  were linear scans per entry, O(entries * list).
+- Group bucketing is O(entries) expected instead of
+  O(entries * groups): bucket identity is a borrowed key
+  (static id, or the entry's own extension) in a hash map,
+  and bucket id/label strings are allocated only when a
+  group is first seen instead of formatted and cloned for
+  every entry. First-seen order, group order (including
+  Folders pinned first in both directions), indices, and
+  totals are unchanged.
+- Selection summary extension counting uses borrowed hash
+  keys instead of cloning every file's extension and
+  linearly scanning the distinct list per file; only
+  distinct extensions are cloned for the result, and the
+  count-desc/extension-asc order (including the `(none)`
+  merge of empty and literal extensions) is unchanged.
+
+### Chief 1211 cycle 2026-12-27: Browser library bulk scans stop allocating per row; active badge and getVisits short-circuit
+
+- `matches_tokens` (history/bookmark/download/reading-list
+  and extension-history search) lowercased and allocated
+  every field of every row up front -- title + URL per
+  row, every snapshot paragraph per reading-list row --
+  even when the first field settled the query. Fields
+  are now visited once with a matched-token mask, the
+  scan stops when every token has matched, ASCII fields
+  are searched case-insensitively in place (linear
+  `contains` for lowercase fields and long tokens, so no
+  quadratic window scan on crafted repeats), and only a
+  reached non-ASCII field pays for exact Unicode
+  lowering (final-sigma, ß, İ, Kelvin-sign cases pinned
+  against the old spelling, plus the >32-token fallback).
+- Bulk helpers in the same module: `clean_display_text`
+  is one pass/one allocation (was collect, trim, collect,
+  copy) on the restore/import per-row path, `folders()`
+  dedupes on borrowed names and clones only unique
+  folders (was a clone per bookmark at the 10,000 cap),
+  and bookmark export writes escaped fields straight
+  into the output (`html_escape` is a single pass; the
+  chained `replace` spelling scanned/allocated five
+  times per field, plus a `format!` temp per row).
+- The toolbar downloads badge asked `active_count() > 0`
+  every frame, scanning all 1,000 rows at the cap; it
+  now uses `Downloads::has_active`, which stops at the
+  first active row (newest-first, so normally the first
+  few). `active_count` itself is unchanged and exact.
+- `history.getVisits` collected and sorted every visit
+  on each call (up to 100,000 on one URL) although
+  visits are appended in recording order: a linear
+  sortedness check now takes the direct path, and only
+  an unsorted stored list (backwards clock, hand-ordered
+  profile) pays for the same stable (time, visit ID)
+  sort as before. Ordering, unvisited-URL, and
+  invalid-URL answers are unchanged, pinned by a
+  10,000-visit monotonic case and an out-of-order case.
+
+### Chief 1211 cycle 2026-12-27: Mail phrase search linear in matching docs
+
+- Mail search-index phrase clauses no longer rescan every
+  phrase term's whole posting list for every field for
+  every candidate doc (`phrase_is_adjacent` /
+  `doc_has_all_terms`): a common phrase over D matching
+  docs cost O(D^2 x terms x fields) posting visits, plus
+  a positions clone and hash sets per doc, so a quoted
+  phrase over a large mailbox (index cap 200,000) hung
+  the search box. Each doc is now judged from the
+  postings already gathered for scoring (borrowed, term
+  index + field + positions; linear scans for small
+  phrases, hash indexes past eight terms), so a phrase
+  query is linear in the phrase terms' postings.
+  Semantics are unchanged, including scattered-term
+  matches at plain score, cross-field terms never
+  counting as adjacent, repeated-term phrases
+  (`"alpha alpha"` needs consecutive repeats for the
+  bonus but one occurrence to match), field-restricted
+  phrases, and the 64-position posting cap; pinned by
+  targeted cases and a 20,000-doc phrase corpus with
+  exact top-1,000 selection.
+- The same surface's per-item allocations are gone:
+  `tokenize` counts a token's length instead of
+  rescanning and reallocating it for every character
+  past the 64-char cap (a separator-free 65k-char body
+  paid an allocation per character; truncation,
+  including a lowercase expansion straddling the cap, is
+  byte-identical), posting lookups borrow the list
+  instead of collecting a `Vec` of references, and
+  `search`/`suggest` select their capped top set before
+  sorting instead of fully sorting every hit/prefix
+  match (total-order comparators, so the selected set
+  and order are exactly the sorted prefix).
+
+### Chief 1211 cycle 2026-12-27: Search tokenises and folds once per query
+
+- Residual from the providers/explain folding audit:
+  `Engine::search` called `score_item` per candidate, so
+  the same query was re-tokenised and every token
+  re-folded (with a fresh KMP table) for each of up to
+  20,000 items per keystroke, and each item's title,
+  subtitle, and keywords were re-folded once per token --
+  twice per token for quoted phrases (containment check,
+  then rescore) and once more per negation. Tokens are
+  now prepared once per query (`PreparedToken`: folded
+  chars + KMP table) and fields folded lazily once per
+  item (`PreparedFields`, shared by positive scoring,
+  negations, and rank-hint highlighting, preserving the
+  old short-circuits); a phrase is decided and scored by
+  one KMP scan. The clipboard provider and the indexed
+  files fuzzy fallback (up to 8 tokens x 60k entries) use
+  the same prepared path, and highlight collection is
+  sort+dedup once instead of a per-index linear scan.
+  Folding stays per-char through the existing table --
+  no whole-string lowercasing -- so ß/İ/final-sigma
+  behaviour, ranking, keyword cap, and over-long-token
+  precedence are unchanged, pinned by exact-score,
+  phrase/negation, engine-vs-`score_item` equivalence,
+  and a 20,000-candidate multi-token test.
+
+### Chief 1211 cycle 2026-12-27: Store catalog/deps/addons/facets scans indexed
+
+- Residuals from the Store update-check indexing:
+  `revoked_installed` still rescanned every
+  manifest entry per installed row, `merge_remote_catalog`
+  counted and then rescanned the whole growing catalog
+  (plus its release-note list) per manifest entry, and
+  `Catalog::search` allocated a formatted, lowercased
+  haystack per app. Revoked-installed now binary-searches
+  the same sorted manifest index as `check_updates`
+  (extracted as a shared helper), the merge folds through
+  a folded-id index that marks case-variant duplicates
+  ambiguous and joins newly pushed apps, with lazily
+  seeded per-app note-version sets, and search reuses one
+  haystack buffer (ASCII folded in place, non-ASCII
+  char-wise into a second reused buffer, `Σ` keeping the
+  whole-string final-sigma path) with duplicate query
+  tokens folded after the 16-token cap. Semantics are
+  unchanged: duplicate installed rows each name their
+  yank, ambiguous manifest/catalog duplicates merge/find
+  nothing, yanked offers are never presented, no
+  downgrade, first note per version kept.
+- Deps: `merge_relations` and `merge_ranged_relations`
+  no longer rescan merged rows/deps/conflicts/relations
+  per input row (exact case-sensitive identity,
+  first-seen order, stricter minimum preserved), and
+  `signed_install_blockers` plus its ranged companion
+  look installed versions up in a shared first-match
+  folded-id index instead of rescanning the installed
+  set per dependency/conflict/range, blocker order and
+  first-record-wins unchanged.
+- Addons/search-facets: book validation uses folded-id
+  sets instead of linear probes and per-record rescans
+  (error precedence pinned), the collection quote and
+  listing use a first-match ownership index and indexed
+  per-currency totals (first-seen currency order and
+  overflow point unchanged), facet counts are one pass
+  over the filtered set instead of a rescan per
+  category/platform/age, and `lines_filtered` filters
+  once instead of up to four times. Pinned by
+  naive-reference equivalence tests for search and
+  revoked-installed, precedence/order tests for the
+  rest, and 5,000-20,000-row scale tests per surface.
+
+### Chief 1141 cycle 2026-12-27: Backup --partials single scan, discard re-verifies identity
+
+- Residual from the bounded partial/catalog scans
+  (#2018/#2032 and the catalog single-scan follow-up):
+  the CLI `--partials` path scanned `snapshots/` twice
+  -- once bounded for the exit code, once inside
+  `partial_report_lines` for the report -- paying the
+  100,000 examined-entries cap twice and letting the
+  report and the exit code disagree under a racing
+  writer. One `scan_partial_snapshots` pass now feeds
+  both (`partial_report_lines_for`, mirroring
+  `catalog_report_lines_for`), with output, cap
+  wording, and exit codes (including truncated-scan
+  exit 1 with nothing found) unchanged; the cap
+  semantics are untouched (every examined entry
+  counts -- dot, junk, unreadable -- and nothing is
+  pulled past the cap). The scan-to-action race in
+  `--discard-partials` is narrowed the same way: each
+  partial's directory identity (file identity where
+  std exposes one, plus mtime, from the scan's single
+  stat) and `snapshots/`' own identity are
+  re-verified immediately before removal, and
+  anything not re-verified as the directory the scan
+  judged is refused, never deleted. The residual
+  window (final stat to recursive removal, in-place
+  edits no directory stat can see) is documented on
+  `discard_partial_snapshots`.
+
+### Chief 1141 cycle 2026-12-27: Browser extension-history dangling referrers fixed, search bounded
+
+- Bug: persisted extension history refuses to load whole
+  if a visit's referring visit ID names a missing visit,
+  but `deleteUrl`, `deleteRange`, and cap enforcement
+  (item eviction and oldest-visit pruning, reachable from
+  recording and library seeding) could each remove a
+  visit another surviving visit referred to -- producing
+  exactly that unloadable state. The store now keeps a
+  reverse referring-visit index (visit ID to referring
+  visits, grouped by item sequence) maintained on record,
+  rebuilt with the other indexes, and cleared on
+  `deleteAll`; every removal path clears the referring
+  ID of survivors that pointed at a removed visit (the
+  visit itself stays) and prunes the removed visits' own
+  edges, and a recorded visit whose referrer cap
+  enforcement removed in the same call reports
+  `referringVisitId: "0"`. `deserialize` stays strict:
+  the invariant is maintained in memory, not relaxed on
+  load. Point deletion touches only items holding a
+  referrer of a removed visit, not every visit.
+- `history.search` no longer scans every visit of every
+  item for the time-window check: the cached last-visit
+  time settles it unless the item straddles the window
+  end (last visit after it), and only then are its
+  visits scanned. Results are selected to the
+  `maxResults` top set before sorting instead of fully
+  sorting every hit. Window inclusivity and ordering
+  (most recent first, ties by higher item ID) are
+  unchanged, pinned by window-edge and top-N tie tests
+  plus delete/cap referrer chains with serialize
+  round-trips.
+
+### Chief 1141 cycle 2026-12-27: Search exclusion labels share ancestors; providers/explain fold once
+- `PreparedExclusionLabel::child` no longer clones the
+  ancestor component `Vec` for every entry: a child is
+  an `Arc` node over its parent's node plus only its
+  own folded components (chains flatten past 16 hops so
+  matching access stays bounded-hop; cloning a label is
+  one `Arc` bump). Equality and matching are by folded
+  components, unchanged including ß->ss and final-sigma
+  folding, pinned by structural sharing assertions,
+  deep-chain flattening equivalence, and a 50,000-entry
+  shared-parent pass against one-shot folds.
+- Providers/explain lowercasing audit: clipboard body
+  search folds a non-ASCII entry prefix once per entry
+  into a reused buffer (was once per token per entry),
+  title-side scoring tokenises the query once and scores
+  borrowed fields with static kind keyword/subtitle
+  tables (was a probe item allocation per entry),
+  `looks_sensitive` searches ASCII needles
+  case-insensitively in place and only copies text when
+  format characters are present (was two whole-text
+  copies per call), and typo suggestions fold each term
+  and vocabulary word once with stack DP rows (was two
+  `Vec<char>` folds plus heap rows per term x word, a
+  collected string per title, and repeated ASCII folds
+  per word/term). Match, ranking, suggestion order, and
+  sensitive-shape semantics are unchanged, pinned by
+  equivalence tests against the previous spellings
+  including sigma/ß/İ cases.
+
+### Chief 1141 cycle 2026-12-27: Explorer filter folds pattern once
+
+- `EntryFilter::apply` lowercased (and allocated) both the
+  name pattern and every entry's name for each entry in a
+  listing, and wildcard patterns rebuilt their folded
+  pattern `Vec` per entry — over 200,000 allocations to
+  filter a 100,000-file folder. The pattern is now folded
+  once per `apply` and names fold into a reused scratch
+  buffer, so filtering allocates nothing per entry after
+  warm-up. Semantics are unchanged, including whole-string
+  substring folding (names containing `Σ` keep the
+  allocating reference path for final-sigma) and
+  per-character wildcard folding, pinned by equivalence
+  tests against the old expressions and a 100,000-entry
+  listing test.
+
+### Chief 1141 cycle 2026-12-27: Store update check linearithmic
+- `check_updates` no longer rescans caller-sized inputs
+  quadratically: the `seen` Vec was linearly probed (with
+  a fresh lowercase allocation) twice per installed row,
+  offers were rescanned per row, and `Manifest::entry`
+  rescanned every manifest entry per row. Borrowed
+  indices sorted by ASCII-folded app id now group
+  installed rows and binary-search the manifest, making
+  the check O((n + m) log (n + m)) with no per-row
+  allocation. Semantics are unchanged: ASCII
+  case-insensitive identity, first-row spelling/version,
+  disagreeing duplicates and case-variant-duplicated
+  manifest entries yield no offer, yanked offers are
+  never offered, and offers stay sorted by app id,
+  pinned by equivalence tests against the naive
+  reference algorithm and a 20,000-row / 5,000-entry
+  scale test.
+
+### Chief 1111 cycle 2026-12-27: Browser history/downloads indexes
+
+- Residual from the bookmark indexing work (#2021/#2033):
+  library history `record`/`remove` scanned every entry
+  comparing URL strings per navigation, downloads
+  `get`/`get_mut` scanned the whole list per progress
+  report, and the extension history store scanned all
+  items per lookup, all visits per referring-visit check,
+  and rescanned every visit per cap prune (quadratic when
+  a bulk seed landed over the 100,000-visit cap). All
+  three stores now carry sequence indexes in the bookmark
+  pattern (positions recovered by rank over a bounded
+  retired-sequence list, amortized compaction), the
+  extension store caches last-visit times and the total
+  visit count, cap enforcement is batched with bounded
+  candidate selection, `top_sites` selects instead of
+  fully sorting, and persisted-state loading attaches
+  visits through an id map. Ordering, duplicates,
+  counts, eviction/prune choices, and persistence format
+  are unchanged, pinned by churn/equivalence tests
+  against a naive model and serialize round-trips.
+
+### Chief 1111 cycle 2026-12-27: Search query path folds without per-entry allocation
+- Manifest query no longer lowercases (and allocates)
+  every entry's relative path: ASCII paths match
+  allocation-free against the original spelling
+  (byte-wise ASCII folding, exactly `to_lowercase()`
+  for ASCII), and non-ASCII paths fold into one reused
+  buffer (whole-string folding only for paths
+  containing `Σ`, whose final-sigma form is
+  context-dependent). Exclusion matching likewise no
+  longer collects a parts `Vec` per entry (or per
+  root-context prefix): it reads folded components in
+  place through a borrowed view, and the anchored
+  match DP runs on stack rows for ordinary depths.
+  Match and ranking semantics are unchanged, pinned by
+  equivalence tests against the whole-path
+  `to_lowercase()` reference and joined-label
+  exclusion matching across the stack/heap boundary.
+
+### Chief 1111 cycle 2026-12-27: Store bundle quote owned-list linearithmic
+- `Bundle::quote` no longer rescans the whole caller-sized
+  `owned` list (agent/CLI csv, previously uncapped) for
+  every entry to detect duplicates, nor linearly probes it
+  per bundle item: one borrowed-key map makes the quote
+  O(n log n) with no clones. Semantics are unchanged,
+  including exact/case-sensitive duplicate matching and
+  error precedence (earliest invalid-or-duplicated index
+  decides, validation winning a tie), pinned by precedence
+  tests and a 50,000-entry owned-list test.
+
+### Chief 1111 cycle 2026-12-27: Backup catalog-consistency scan accounting
+- Residual from the bounded snapshot/partial scans
+  (#2018/#2032): `catalog_consistency` walked
+  `snapshots/` via `entries.flatten()`, so unreadable
+  entries were neither counted toward its 100,000-entry
+  cap nor reported (an all-unreadable catalog was
+  unbounded work and could still be called sound), and
+  it pulled one entry past the cap to prove truncation.
+  The catalog scan now counts every entry the OS yields
+  (snapshots, partials, dot entries, junk, unreadable)
+  toward `MAX_CATALOG_SCAN_ENTRIES`, never pulls past
+  the cap (exactly-at-cap reports truncated/unproven,
+  matching #2018/#2032), counts unreadable entries in
+  the new `CatalogReport::unreadable_entries` (any make
+  the catalog unsound), and names truncation/scan
+  errors in the report lines. `--catalog-check` already
+  exited 1 on unsound/truncated and now prints lines
+  from the same single scan it judged. A partial past
+  the cap behind over-cap junk remains unreachable by
+  discard re-runs alone; the catalog report now says so
+  and names the junk to clear by hand first.
+
+### Chief 1041 cycle 2026-12-27: Search entry labels fold once
+
+- Residual from the fold-once exclusion work: every
+  entry still refolded its whole relative path, so
+  siblings and descendants refolded every shared
+  ancestor per entry. Tree walks (scan, signature
+  polling, watch-dir collection) now carry the
+  parent's folded label on the stack and fold only
+  each entry's own name (`PreparedExclusionLabel::
+  child`, components `Arc`-shared); flat passes
+  (manifest diff, query) cache each distinct parent
+  directory's folded label for the pass
+  (`ExclusionLabelFolder`, bounded cache). Matching
+  semantics are unchanged, pinned by equivalence
+  tests against one-shot folding and `exclusion_for`,
+  including past the cache cap.
+
+### Chief 1041 cycle 2026-12-27: Notes attachment dedupe linear
+
+- ENEX attachment-name dedupe no longer reprobes suffixes
+  from ` (2)` for every same-name resource (quadratic over
+  an import of up to 10,000 notes x 256 resources into one
+  folder, on top of the capped folder scan from #2022).
+  Batch allocation goes through `FileNameDeduper`, whose
+  per-base next-suffix counter makes each allocation
+  amortized O(1); naming semantics are unchanged (gaps
+  fill first, pre-existing suffixed names are skipped,
+  literal suffixed names are taken as-is), pinned by
+  equivalence tests against the one-shot probing path and
+  a 50,000 same-name allocation test.
+
+### Chief 1041 cycle 2026-12-27: Backup partial-snapshot scan bound
+
+- `list_partial_snapshots` (and the partial report/discard
+  passes built on it) now examines at most
+  `MAX_PARTIAL_SCAN_ENTRIES` (100,000, matching
+  `MAX_SNAPSHOT_SCAN_ENTRIES`) entries of `snapshots/`
+  per pass, counting complete snapshots, non-partial dot
+  entries, junk, and unreadable entries. Keeping was
+  already bounded to `MAX_PARTIAL_SNAPSHOTS` partials,
+  but the scan itself walked every entry looking for
+  `.partial-` names, so a hostile/corrupt snapshots
+  folder with millions of entries made every partial
+  listing, report, and discard pay for all of them.
+  Past the cap the scan truncates in OS directory order
+  (documented on `list_partial_snapshots`: a partial
+  past the cap, if any, is not listed, and the report/
+  discard surfaces and `--partials` exit code say so
+  instead of claiming none exist); below both caps
+  behavior is unchanged, pinned by at/over-cap unit
+  tests. New `list_partial_snapshots_bounded` exposes
+  the truncation flag.
+
+### Chief 1041 cycle 2026-12-27: Browser bookmark toggle/remove index-preserving
+
+- `Bookmarks` URL/id indexes now store stable sequence
+  numbers instead of item positions, so `toggle`/`remove`
+  delete only the removed bookmark's own index entries
+  instead of retaining over the whole list and rebuilding
+  both indexes (cloning and rehashing every URL) on each
+  star-button click or delete. Positions are recovered by
+  binary search over the bounded removed-sequence list,
+  with an amortized compaction rebuild once removals
+  outnumber live items; the only remaining linear cost
+  is memmoving the tail structs to keep survivor order
+  in the contiguous item list. Ordering, duplicate
+  handling, cap, refusal, and profile/export persistence
+  semantics are unchanged, pinned by a model-based churn
+  test, at-cap order/export tests, and duplicate-key
+  fallback tests.
+
+### Chief 1011 cycle 2026-12-27: Search exclusion patterns fold once
+
+- Index scan, manifest diff, query, signature polling,
+  watch-dir collection, and watcher-event filtering no
+  longer refold every exclusion pattern (and the entry
+  label, once per pattern and again per root-context
+  prefix) for every entry. Patterns prepare once per
+  pass via `PreparedExclusions`; each entry label and
+  root-context suffix folds once and is reused.
+  Matching semantics are unchanged (Unicode folding,
+  ß/ss, final sigma, component globs, anchoring,
+  over-long-pattern collapse, first-match order),
+  pinned by equivalence tests against the one-shot
+  `exclusion_for` path.
+
+### Chief 1011 cycle 2026-12-27: Browser bookmark lookups indexed
+
+- `Bookmarks` now keeps URL/id hash indexes in sync with its
+  item list, so `add`/`contains`/`get`/`rename`/`set_folder`
+  are O(1) instead of linear scans; bookmark import and
+  apply-import-plan no longer rescan the whole list per row
+  (quadratic at the 10k bookmark cap). Dedup-in-place,
+  ordering, first-match, cap, and refusal semantics are
+  unchanged and pinned by new tests, including at the cap.
+
+### Chief 1011 cycle 2026-12-27: Backup snapshot listing scan bound
+
+- `list_snapshots` now examines at most
+  `MAX_SNAPSHOT_SCAN_ENTRIES` (100,000, matching the
+  crate's other catalog caps) entries of `snapshots/` per
+  listing, counting dot-prefixed partials, junk, and
+  unreadable entries. Retention was already bounded to
+  `MAX_LISTED_SNAPSHOTS` names (#2001), but the scan
+  itself walked every entry, so a hostile/corrupt
+  snapshots folder with millions of entries made every
+  GUI refresh, retention pass, and daemon tick pay for
+  all of them. Past the cap the scan truncates in OS
+  directory order (documented on `list_snapshots`: an
+  over-cap catalog is a bounded view, a snapshot past the
+  cap may be omitted); below both caps listing behavior
+  is unchanged, pinned by at/over-cap unit tests.
+
+### Chief 0941 cycle 2026-12-27: Backup catalog search streams manifests
+
+- Catalog refresh and cross-job search no longer load every
+  snapshot manifest into a `Vec` first (the catalog_search
+  counterpart of the shared-store streaming in #1985).
+  Manifests are visited one at a time in sorted directory
+  order; refresh retains only the latest manifest plus
+  per-query counts, cross-job search only the grouped
+  distinct matches, and the snapshot/entry caps trip
+  mid-scan. Counts, refusals, and newest/latest semantics
+  (by creation time, not directory order) are unchanged,
+  pinned by equivalence tests against the timeline path.
+  `list_snapshots` likewise retains at most
+  `MAX_LISTED_SNAPSHOTS` directory names while scanning
+  instead of collecting every entry before truncating.
+
+### Chief 0941 cycle 2026-12-27: Calendar planner quadratic lookups + mail multibyte truncation
+
+- The availability, conflict-planner, and transition-planner
+  store adapters now index series busy flags in a hash map
+  instead of rescanning every series per occurrence
+  (quadratic on a full 10k-occurrence store; first series
+  still wins on a duplicate id). The same defect class is
+  fixed inside the planners: free-block cutting and
+  day-loads advance over merged busy spans, tentative
+  overlap and resolution candidate/sliver checks
+  binary-search merged spans, and conflict-cluster overlap
+  totals are accumulated in one pass over materialised
+  pairs instead of rescanning all pairs per cluster.
+  Behaviour-preserving; regression tests pin duplicate-id
+  handling, 2,000-series busy flags, and 200-cluster totals.
+- Mail: ARC verification's malformed-header preview and the
+  JMAP vacation summary now truncate on a char boundary, so
+  a multibyte character straddling the byte cut no longer
+  panics on hostile/server-supplied text.
+
+### Chief 0641 cycle 2026-12-27: Backup restore preflight quadratic
+
+- `execute_restore` preflight cross-checks (hard-link
+  primaries, duplicate/conflicting empty dirs, symlinks,
+  and directory metadata) now use path/ancestor set
+  lookups instead of pairwise scans. The pairwise form
+  was O(files x links) with two `format!` allocations per
+  pair: restoring 6,000 files + 6,000 symlinks spent
+  ~41 s in preflight (debug build) before writing
+  anything, and larger legitimate or planted snapshots
+  hung proportionally longer. Same refusals, same order;
+  regression test pins the scale.
+
+### Chief 0541 cycle 2026-12-27: Mail claimed attachment-size cap at ingest
+
+- Attachment sizes claimed by untrusted metadata (JMAP
+  `size`, store-file JSON, TNEF `PR_ATTACH_SIZE`) are now
+  clamped at ingest to `MAX_CLAIMED_ATTACHMENT_BYTES`
+  (256 MiB, the largest message this client imports or
+  sends) instead of being stored verbatim, so display,
+  audit, retention, quota, search, and sieve decisions
+  read a bounded value. The message still loads; sizes
+  measured from bytes in hand are untouched, and
+  downstream totals still saturate as defense in depth.
+  Regression tests pin the bound at the store and JMAP
+  ingest boundaries and that normal sizes pass through.
+
+### Chief 0011 cycle 2026-12-27: Notes extreme-delta clamp hardening
+
+- `EditorBuffer::move_vertical` and the note-list
+  `move_selection` now clamp in i64, so an extreme
+  `i32` delta from any caller lands on the first/last
+  line instead of overflowing. Regression test covers
+  `i32::MAX`/`i32::MIN` from a middle line.
+
+### Chief 0011 cycle 2026-12-27: Mail extreme-date/range overflow hardening
+
+- Duplicate detection's near-duplicate date-span check
+  now uses i128, so messages dated at i64 extremes no
+  longer panic/wrap into a false near-duplicate group.
+  ESEARCH `PartialResult::count`/`all_count` tolerate
+  reversed or huge pub ranges (saturate/refuse), and
+  expansion reserves fallibly. Regression tests cover
+  both.
+
+### Chief 0011 cycle 2026-12-27: Store display-math overflow hardening
+
+- Store ratings histogram (`total`/`avg100`/`line`) and
+  storage-usage totals (`total`/`clearable`/`summary`) no
+  longer panic (debug) or wrap (release) when pub fields
+  hold unvalidated `u64::MAX` values bypassing
+  `validate()`/`record()` bounds: totals saturate and the
+  weighted average is computed in u128 so it stays exact.
+  Regression tests cover both.
+
+### Chief 2111 cycle 2026-12-26: Mail address-list folding and control corpus (#912)
+
+- Mail address lists now unfold proper folding
+  whitespace (CRLF/CR/LF plus space/tab) wherever it
+  appears -- separators, display names, group labels
+  and members, comments, angle-addr CFWS -- instead of
+  dropping every entry after a fold in a value that
+  reached the parser still folded. A bare line break
+  is a header boundary and refuses its entry whole, so
+  `maya@example.com,\r\nBcc: evil@example.com` no
+  longer extracts the injected address as a group
+  member. A raw control other than tab inside a
+  comment, or at a group label's edge, likewise
+  refuses the entry (neighbours survive), and tab is
+  group-label phrase whitespace like display-name
+  whitespace. Corpus: folding/bare-break table,
+  every C0/DEL control in eleven positions, and
+  oversized/deep-nesting bounds (64Ki-char scan,
+  32-label group cap).
+
+### Chief 2111 cycle 2026-12-26: BMP parser truncation/mutation tests
+
+- Standalone BMP/DIB decoding in `crates/core`
+  (`folder_icon`) now has every-prefix truncation tests
+  (each proper prefix of 32/24/8-bpp and BI_BITFIELDS
+  fixtures refused cleanly) and header-byte mutation
+  tests (each header/palette/mask byte flipped to
+  0x00/0xFF, never a panic, caps and pixel-count
+  invariants hold). Found and fixed: a non-contiguous
+  `BI_BITFIELDS` channel mask (e.g. `0x80000001`) was
+  silently wrapped/clamped into a garbage color; it is
+  now refused by name ("DIB bitfield mask is not
+  contiguous"), and the channel scaler uses u64 math so
+  it cannot wrap. (#10, #1039)
+
+### Docs audit 2026-12-26 (chief)
+
+- Refreshed the agent-ready seed pool in
+  `docs/GOOD_FIRST_ISSUES.md` to the live open issues, updated
+  the `docs/TRACKER.md` header/audit entry, and split the README
+  Status measurement dates (catalog 1,295 unchanged; screenshots
+  3,210 recounted 2026-12-26).
+
+### Chief 2041 cycle 2026-12-26: SFTP buffered alignment, Files overflow menu, FTP folder streaming
+
+- Files narrow window (#1333): below 520px the hidden top
+  buttons (Preview, Dual pane, Terminal, Column View,
+  Gallery View) are reachable from a new More overflow
+  menu with checked state, shortcuts, keyboard and
+  accessibility support; list-header hint/labels and the
+  Hidden pill can no longer overlap at narrow widths
+  (LTR and RTL). Geometry/menu tests only; real-Windows
+  resize proof still owed.
+- FTP folder download streams each file to disk in
+  bounded chunks (temp file, published only on
+  completion, cancel leaves no partial under the final
+  name, resume appends exactly the remaining listed
+  bytes, hostile traversal/absurd-size entries refused
+  by name). Mock-server proof only; real-server proof
+  still owed, including servers with stale LIST sizes.
+
+### Chief 2041 cycle 2026-12-26 (lane 1): SFTP buffered-read short-read alignment
+
+- SFTP buffered `read_file` now runs on the same pipelined
+  core as the streaming download: a short DATA reply is no
+  longer taken as EOF (the gap is re-requested until EOF
+  status or an empty DATA reply), so short-reply servers no
+  longer truncate buffered reads. DATA longer than
+  requested and non-empty DATA past an EOF are refused by
+  name, the 1 GiB buffered cap and its error wording are
+  unchanged, and outstanding responses are drained so the
+  session stays reusable. Mock transport/server proof only;
+  real-server proof still owed.
+
+### Chief 2011 cycle 2026-12-26: ZIP64 hardening, app streaming 7z, SFTP pipelining
+
+- ZIP64 reader hardening: hostile entry counts no longer
+  feed a huge allocation (refused by name when the count
+  cannot fit the central directory), local-header offset
+  and compressed-size overflows refuse instead of
+  panicking, ZIP64 record size/position and multi-disk
+  fields are validated, and the central directory is
+  bounded against the ZIP64 record/EOCD. Deflated-entry
+  saturation at the 0xFFFFFFFF boundary proven at exact
+  offsets (metadata level, no >4 GiB allocation).
+- App 7z compression streams from disk
+  (`SevenZipStreamWriter::with_lzma2`, bounded memory,
+  progress/cancel/temp-rename matching ZIP/TAR.GZ);
+  entry names the streaming writer refuses (duplicates,
+  reserved names) fall back to the buffered writer,
+  documented in code. Non-regular sources are refused
+  by name. Verified through core's own reader only.
+- SFTP streaming downloads pipeline reads (16 outstanding
+  x 32 KiB window, in-order delivery, short-read gap
+  fill, hostile responses refused by name, session
+  reusable after success/cancel/cap). Mock transport and
+  in-process mock server proof only; real-server proof
+  still owed.
+
+### Chief 1911 cycle 2026-12-26: FTP/SFTP streaming, 7z LZMA2 streaming, ZIP64 proof
+
+- FTP downloads stream over the data connection
+  (`retr_to_writer`/`retr_from_to_writer`, REST resume,
+  byte cap with exact prefix, progress/cancel, session
+  stays usable after a stopped transfer) and SFTP by
+  sequential read-at-offset (`read_file_to_writer`/
+  `read_file_from_to_writer`, short reads are not EOF,
+  overflow refused). App network downloads now use both,
+  so no download backend buffers a whole file. Honest
+  limits: mock-server proof only, no real-server proof;
+  SFTP streaming is sequential, not pipelined; FTP folder
+  download still runs the core resume/mtime walk.
+- 7z streaming writer gained LZMA2 compression
+  (`SevenZipStreamWriter::with_lzma2`, bounded 1 MiB
+  spans, dictionary reset per span) and archive
+  `write_sevenzip_stream`/`write_sevenzip_file` create 7z
+  from disk without holding a file or the archive in
+  memory. Copy mode remains byte-identical. Verified
+  through core's own reader, not yet 7-Zip/py7zr.
+- ZIP64 >4 GiB streaming proof: a 4 GiB+ stored entry
+  streamed into a counting sink, tail structures asserted
+  at exact offsets (ZIP64 EOCD/locator/extras, saturated
+  classic fields); no writer bug found. Deflated-entry
+  saturation and reader-at->4 GiB remain unproven.
+
+### Chief 1841 cycle 2026-12-26: streaming downloads + 7z writer
+
+- HTTP responses stream: new core
+  `HttpClient::request_streaming` returns status/headers
+  plus a capped `HttpBodyReader` (Content-Length, chunked
+  with validated trailers, and connection-close framing;
+  hostile framing refused by name, cap enforced while
+  reading, request bodies never replayed on redirect).
+  Store artifact and delta downloads now stream through
+  it (`fetch_streaming`, same per-hop secure-URL redirect
+  validation) into the staging/delta temps with per-chunk
+  progress and cancel — no artifact-sized body is buffered
+  on the network path anymore.
+- Network downloads stream to disk: single-file, open,
+  and folder downloads write a temp file in the
+  destination folder and publish without overwriting
+  (cancel/failure/cap leaves no partial). SMB reads in
+  64 KiB offset chunks; WebDAV/HTTP use bounded Range
+  requests with a capped whole-body fallback for servers
+  without range support. Honest limit: FTP/SFTP still
+  buffer one capped file in core (no bounded offset-read
+  primitive yet) and slice-write it; no real-server proof
+  yet, mock servers only.
+- 7z archives stream out: new core `SevenZipStreamWriter`
+  writes entries from readers/paths in 64 KiB chunks
+  (Copy/stored folder, incremental CRCs, unsafe/duplicate
+  names and declared-size mismatches refused by name,
+  mid-entry errors poison the writer), byte-identical to
+  the buffered writer for the same entries. Honest limit:
+  no compression in the streaming path yet (the LZMA
+  encoder is whole-slice), and the sink must be seekable
+  because the 7z signature header is patched at finish.
+
+### Chief 1811 cycle 2026-12-26: streaming network upload + store delta reader
+
+- Network upload streams on every writable protocol: new
+  core `HttpClient::request_reader` (declared length,
+  exact-size reader enforced, body redirects never
+  replayed empty/partial) with WebDAV
+  `put_reader`/`put_conditional_reader`, SFTP
+  `write_file_reader` (pipelined, drained and closed on
+  error) and SMB `write_file_reader` (partial writes
+  retried, always closed), joining FTP `stor_reader`.
+  The app's single-file and recursive folder uploads now
+  hand the protocol layer a file path instead of bytes,
+  so large uploads are never held whole in memory.
+  Honest limit: streamed download still buffers (capped)
+  on DAV/SFTP/SMB/HTTP; no real-server proof yet, mock
+  servers only.
+- Store delta staging takes a reader base: new
+  `download_delta_and_stage_reader` stream-hashes the
+  installed base, streams the delta into a create-new
+  owner-only temp with incremental SHA-256 and exact
+  signed-size enforcement before applying, and removes
+  both temps on every path. The store UI and CLI now
+  open the installed/`--base-file` artifact once
+  (nofollow, stream-hashed) instead of buffering it.
+  Honest limit: an HTTP delta body is still buffered by
+  `fetch_bytes` until the HTTP client grows a streaming
+  response body; local deltas stream end to end.
+
+### Chief 1741 cycle 2026-12-26: streaming ZIP + delta apply
+
+- ZIP compression streams end to end: new core
+  `DeflateStreamWriter` (256 KiB chunks as non-final
+  fixed-Huffman blocks; matches searched within a chunk)
+  and `ZipStreamWriter` (local header first, data
+  descriptor with ZIP64 sizes, central directory from
+  metadata only), and the app's ZIP compress now streams
+  file -> temp sibling -> rename like TAR.GZ, with
+  progress/cancel between files and no partial archive
+  left behind. Honest limit: streaming deflate has no
+  stored fallback, so incompressible files may expand
+  slightly; 7Z remains whole-archive.
+- Store delta apply streams: new `apply_delta_streaming`
+  stream-hashes the base, streams copy/literal ops in
+  64 KiB chunks with incremental target SHA-256, and
+  refuses wrong base, out-of-bounds ops, truncation and
+  trailing bytes exactly like `apply_delta`.
+  `download_delta_and_stage` reconstructs into a
+  create-new temp file and stages via
+  `stage_artifact_reader`, so the reconstructed artifact
+  is never held whole; the installed base bytes and the
+  delta body remain buffered until the HTTP client grows
+  a streaming response body.
+
+### Chief 1711 cycle 2026-12-26: aggregate cache/reading bounds, streaming store stage
+
+- Service-worker Cache Storage gains aggregate bounds
+  across all origins: a 92 MiB serialized-file budget
+  (hex-encoded bodies made even one origin at the 64 MiB
+  per-origin cap exceed the 96 MiB load bound, so save
+  could write a file load refused whole), 16,384 total
+  entries and 512 origins, enforced on `cache_put`,
+  registration and load; `save()` also refuses to replace
+  a loadable file with an oversized one.
+- Reading list `serialize()` now guarantees output within
+  the 8 MiB load bound (per-item snapshot/favicon caps
+  alone allowed >10x that, and an over-bound file loaded
+  as an empty list): oldest snapshots degrade first, then
+  favicons, then oldest items; load applies a 6 MiB
+  aggregate snapshot/favicon budget, dropping payloads
+  rather than items.
+- Store staging streams: new `stage_artifact_reader`
+  copies a reader to the staged artifact in 64 KiB chunks
+  with incremental SHA-256, renaming only on exact
+  size+hash, progress/cancel preserved, prior staged copy
+  intact on any refusal; local-file `download_and_stage`
+  uses it end to end. Network/delta bodies remain buffered
+  until the HTTP client grows a streaming response body.
+
+### Chief 1611 cycle 2026-12-26: streaming TAR.GZ + store install, cache/crash bounds
+
+- TAR.GZ compression streams end to end: new core
+  `TarStreamWriter` (file readers copied in chunks, a file
+  that shrinks mid-read is an honest per-file error) over
+  a new `GzipWriter` that emits each 1 MiB buffer as one
+  gzip member (spec-valid multi-member output, own reader
+  already loops members), so neither the tar, the gzip,
+  nor any source file is held whole and deflate's table
+  is bounded per member. `write_tar_file` /
+  `write_tar_gz_file` keep their signatures over the
+  streaming path; ZIP/7Z compression is unchanged.
+  Cancel/error still leaves no destination and no
+  partial temp.
+- Store `install_staged` stream-copies the staged
+  artifact (64 KiB chunks, incremental SHA-256, exact
+  signed-size sentinel) from a single no-follow open
+  into a same-directory temp, renaming only on exact
+  size+hash match: peak residency drops from the whole
+  512 MiB artifact to one chunk, prior destination and
+  error vocabulary (`HashMismatch` size/hash forms)
+  preserved, temp cleaned on every refusal.
+- Browser HTTP cache gains an 8,192-entry count cap
+  beside the 64 MiB byte cap (same LRU eviction, also
+  run after revalidation/HEAD header merges), and
+  cache open/clear sweep own-namespace orphans:
+  undecodable/hash-mismatched/oversized `.entry` files,
+  `.entry` symlink links (never targets), and stale
+  `.entry.tmp<pid>` leftovers older than a day; foreign
+  files are untouched, so clear-data no longer leaves
+  orphan residue.
+- Explorer crash logs are pruned at startup: newest 20
+  kept, logs older than 30 days removed, the single
+  newest always kept, foreign/symlink names untouched
+  (same strict name validation as the latest-log
+  lookup).
+
+### Chief 1541 cycle 2026-12-26: network body caps + streaming FTP upload
+
+- HTTP response bodies are now capped while reading
+  (`HttpClient::max_body_bytes`, default 1 GiB matching the
+  SFTP whole-file precedent): a declared `Content-Length`
+  over the cap is refused before the body is read,
+  undeclared bodies are cut at cap+1, chunked bodies are
+  judged decoded (`decode_chunked_capped`), a short body
+  against its declared length is refused as truncated, and
+  the status/header head is bounded (64 KiB lines, 256
+  headers, 1 MiB head). Callers tighten the cap: update
+  manifest 1 MiB, signed artifact exactly its signed size,
+  store fetch its existing `max_bytes`, DAV PROPFIND and
+  HTTP autoindex listings 32 MiB, bounded DAV range reads
+  exactly the range length.
+- FTP transfers are capped while reading: listings 32 MiB,
+  files 1 GiB, resume tails exactly the missing bytes; a
+  cap refusal drains the final reply so the session stays
+  usable and folder walks report it per item instead of
+  aborting. Control replies are bounded (64 KiB lines,
+  1 MiB whole reply). FTP folder upload streams each file
+  from disk (`stor_reader`) instead of reading it whole.
+- SMB whole-file reads cap at 1 GiB, refused up front from
+  the declared end-of-file and judged by bytes read.
+- Store batch install drops the artifact bytes before
+  `install_staged` re-reads the staged copy (no two
+  512 MiB copies resident), and the agent batch path no
+  longer clones each artifact to install it.
+
+### Chief 1511 cycle 2026-12-26: bounded-read sweep leg 5
+
+- Archive extract/open now read bounded at the existing
+  512 MiB limit (extract previously had no size check at
+  all) and the magic sniff is a non-blocking regular-only
+  open; saved-search/library files (16 MiB), image
+  thumbnails (existing 64 MiB), and the storage snapshot
+  (64 MiB) adopt `foundation::fs::read_bytes_bounded`.
+  Core preview head, folder-icon, shortcut, content-search,
+  RAR-volume, and index opens move to the non-blocking
+  regular-only open, and Properties tag read/edit enforces
+  its 1 GiB cap from bytes read. Browser cookies (32 MiB)
+  and HSTS (1 MiB) loads are bounded with the existing
+  empty-store fallback; web-storage, service-worker,
+  profile, and restore loads open no-follow non-blocking.
+  Mail capped/import/mailbox, Notes ENEX and reminder lock,
+  Calendar import, Backup chunk-present/donor/drill-policy
+  and envelope/encrypted inspect+verify opens are
+  non-blocking regular-only; envelope credential-mutation
+  reopens are no-follow and the header-rewrite payload copy
+  is bounded to the measured identity length. Notifications
+  `/proc/<pid>/stat` reads bound at 64 KiB. Caps, fallbacks,
+  and error vocabulary preserved; symlinks to regular
+  user/system files still load where they did.
+
+### Chief 1441 cycle 2026-12-26: bounded-read sweep leg 4
+
+- Trash `.trashinfo`, recycle-bin `$I`, and `directorysizes`
+  opens are now single non-blocking regular-only no-follow
+  opens, closing the metadata-check-then-blocking-open swap
+  hole; `trash_service` `/proc/self/status` and mount tables,
+  volumes mountinfo (previously an unbounded
+  `read_to_string`, now 4 MiB like the trash mount reads),
+  address-history sidecar (4 MiB), staged-update manifest
+  (4 MiB) / marker (64 KiB) / binary (signed size), and
+  Properties `/etc/passwd` + `/etc/group` (4 MiB) adopt
+  `foundation::fs::read_bytes_bounded`; the Properties hash
+  open refuses FIFO/device promptly. Caps, fallbacks, and
+  error vocabulary preserved; over-cap staged binary is a
+  hash mismatch and discards the stage.
+
+### Chief 1411 cycle 2026-12-26: bounded-read sweep leg 3
+
+- Browser/Mail/Backup loaders adopt
+  `foundation::fs::read_bytes_bounded`: reading-list import
+  (existing 8 MiB cap) and form-upload file picker (existing
+  16 MiB cap) drop their metadata-then-read race, the
+  tear-off handoff (existing 256 KiB cap) is no longer read
+  whole before its size filter, disk-cache entries are read
+  bounded and no-follow so a planted symlink/FIFO or
+  over-cap entry is skipped without escaping the cache dir,
+  Mail SRV/TXT resolver reads `/etc/resolv.conf` bounded at
+  64 KiB, and Backup lock hostname reads `/etc/hostname`
+  bounded at 4 KiB. Error/status vocabulary preserved;
+  symlinks to regular user-picked/system files still load.
+
+### Chief 1341 cycle 2026-12-26: bounded-read sweep leg 2
+
+- Remaining app/core state/config loads adopt
+  `foundation::fs::read_bytes_bounded` (single non-blocking
+  regular-only open, cap enforced from bytes actually read),
+  so a FIFO/device swapped in after a metadata check can no
+  longer hang a loader and a grown file is never slurped
+  whole before its size check: settings.toml (existing
+  16 MiB sidecar cap), settings-depth sysfs/proc/os-release
+  reads (16 MiB), saved network connections (4 MiB),
+  known_hosts load and rewrite (16 MiB; an over-cap store
+  now refuses the rewrite instead of being replaced),
+  SFTP Ed25519 key (64 KiB), GTK/Dolphin bookmarks
+  (16 MiB), the migration wizard's .reg import (64 MiB),
+  preview image read (existing 64 MiB size gate) and
+  checksum-manifest verify (16 MiB), desktop.ini/.directory
+  read and rewrite (existing 256 KiB cap, still no-follow),
+  nearby identity (4 KiB; over-cap is the corrupt-store
+  error, never a silent rotation) and trust store (existing
+  1 MiB), open-with .desktop scan and mimeapps.list
+  (1 MiB), association store (4 MiB), op journal (existing
+  16 MiB cap), and TZif zone files (1 MiB). The capped
+  open-with head sniff and the core sidecar read/preserve
+  copy also move to the non-blocking open.
+  Fallbacks and error vocabulary are preserved: over-cap
+  takes each loader's existing unreadable/corrupt path, and
+  symlinks to regular files still load everywhere they did.
+
+### Chief 1241 cycle 2026-12-26: shared bounded-read helper adopted
+
+- `foundation::fs` gains the follow-symlinks twin of its
+  no-follow open (`open_regular_nonblocking`) plus
+  `read_bytes_bounded`: one non-blocking open, the
+  regular-file check on the opened handle, and a
+  `take(cap + 1)` bound enforced from bytes actually read.
+  Adopted where a metadata-check-then-blocking-open pair (or
+  an unbounded `fs::read`) could hang on a FIFO/device
+  swapped in after the check or slurp a grown file whole:
+  TLS system PEM bundles (16 MiB cap, bundle symlinks still
+  load), core user-dirs, agent ReadText and checksum
+  manifest, split-join manifest, streaming hash/compare
+  opens (sha256, checksum, duplicates, folder compare),
+  crabby-agent token (now `O_NOFOLLOW | O_NONBLOCK`),
+  settings profiles, and undo snapshot, crabby-wm
+  `/proc/self/status`, and crabby-search sysfs battery
+  status. Caps, fallbacks, and error vocabulary preserved;
+  symlinks to regular files still load everywhere they did.
+
 ### Android Browser 0.2.3: crash fixes (reader slice, gated)
 
 AI-assisted. No new dependencies.
@@ -524,6 +4722,7 @@ AI-assisted. No new dependencies.
   (theme, accent). Bounded `CRABBY_SHELL_RENDER_SIZE` QA.
   Headless screenshot proof only; real Windows/macOS retest
   owed.
+
 ### Settings UI overhaul 2026-12-26: unified Crabby design
 
 - Floating navy command pill (small crab mark, coral theme
@@ -623,6 +4822,7 @@ AI-assisted. No new dependencies.
   cached per theme; active pill is AA for any accent.
   Geometry/hit-testing unchanged. Headless screenshot proof
   only; real Windows/macOS retest owed.
+
 ### Chief cycle 2026-12-26 01:41 EST: recurrence floor, pill/hit-test, Office hardening
 
 - Calendar: occurrences_between now threads a range floor into
@@ -734,6 +4934,7 @@ AI-assisted. No new dependencies.
   and error text for oversized criterion values with a
   streaming fingerprint instead of copying, sorting,
   retaining, and echoing hostile megabyte strings.
+
 ### Browser flagship pass 2026-12-25
 
 - Browser: Boa 0.22.0 pure-Rust ECMAScript engine integrated
@@ -1073,6 +5274,7 @@ AI-assisted. No new dependencies.
   `contents: read`; only the "Attach to release" steps
   escalate to `contents: write` (least-privilege pin in
   test-packaging.py; reason in the workflow header).
+
 ### Chief cycle 2026-12-25 13:41 EST: correctness fixes
 
 - Core: a `..` after a missing path component
@@ -1115,6 +5317,7 @@ AI-assisted. No new dependencies.
   a hand-edited state file holding that contradiction
   are all refused instead of claiming always-on
   protection with nothing to keep up.
+
 ### Chief cycle 2026-12-25 13:11 EST: correctness fixes
 
 - Core: Windows-normalized parent and UNC paths in a
@@ -1250,6 +5453,7 @@ AI-assisted. No new dependencies.
   restores the default sliders, and the row plus the
   Explorer `appearance.density` mirror render the effective
   preset from the sliders.
+
 ### Preview: WAV/RIFF header truncation + mutation tests (#1039)
 
 - Cover the RIFF/WAVE chunk walker in `preview::wav_metadata`: every
@@ -1533,6 +5737,7 @@ AI-assisted. No new dependencies.
   ancestor matching, anchoring, wildcards, character classes,
   dotfiles, Unicode, and malformed patterns
   ([#917](https://github.com/crabbyfiles/crabbyfiles/issues/917)).
+
 ### Paint: flood-fill geometry verification (2026-12-23)
 
 - Add deterministic canvas tests for enclosed regions, boundary-colour
@@ -1563,6 +5768,7 @@ AI-assisted. No new dependencies.
   anonymous/no-expiry warnings; bus catalog wiring owed).
   Honest limits: protocol layer only, no GUI surface, no
   BURL submission use, no real-server proof yet.
+
 ### Office: Math & Trig completion — SUBTOTAL/AGGREGATE/MUNIT + 16 scalar names (2026-12-23)
 
 - AI-assisted, Roshan-directed (chief lane 4). The last
@@ -1583,6 +5789,7 @@ AI-assisted. No new dependencies.
   refs cannot exclude hidden/nested cells (values-only
   snapshots), Excel/LibreOffice recalculation unverified,
   no GUI function-picker entry.
+
 ### Notes: narrow-window responsive editor header (2026-12-23)
 - **Editor toolbar/chips no longer crowd or overlap below
   ~1152px** (AI-assisted, Roshan-directed; chief lane 5).
@@ -1602,6 +5809,7 @@ AI-assisted. No new dependencies.
   720x480/1024x768/1152x800/1280x820 plus headless
   Light/Dark/Glass renders at 1024x768 inspected; real-host
   resize-drag proof still owed (TESTING_BACKLOG).
+
 ### Files: ID3v2.2 + unsynchronisation/extended-header/footer (2026-12-23)
 - **ID3v2.2, unsynchronised, extended-header, and footer
   tags are readable/writable in Properties** (AI-assisted,
@@ -1617,6 +5825,7 @@ AI-assisted. No new dependencies.
   v2.3 equivalent (CRM) refuse rewrites by name; synthetic
   fixtures + seeded mutations only, no real-world corpus
   or Windows/Finder proof yet.
+
 ### Browser: extension notifications backing model (2026-12-23)
 
 - **`chrome.notifications` now has a backing model**
@@ -1634,6 +5843,7 @@ AI-assisted. No new dependencies.
   only; OS notification-center rendering and shell
   click/button/close feeds remain owed, and no extension
   code executes.
+
 ### Mail: Gmail X-GM-EXT-1, WITHIN, and IMAP ID (2026-12-23)
 
 - **Gmail labels/IDs/raw search, RFC 5032 age keys, and
@@ -1649,6 +5859,7 @@ AI-assisted. No new dependencies.
   as folders, no label surface yet, ID not sent
   automatically on connect); mock-server tests only, no
   real-Gmail proof yet.
+
 ### Browser: chrome.webNavigation backing model (2026-12-23)
 
 - **`chrome.webNavigation` now has a backing model**
@@ -1674,6 +5885,7 @@ AI-assisted. No new dependencies.
   generated document IDs are `doc-<n>` not UUIDs,
   credential-bearing and `javascript:`/`data:` navigation
   URLs refuse by name, and no extension code executes.
+
 ### Mail: IMAP MULTISEARCH multimailbox search (2026-12-23)
 - **RFC 7377 `ESEARCH IN (...)` at the protocol layer**
   (AI-assisted, Roshan-directed; chief lane 3): search many
@@ -1692,6 +5904,7 @@ AI-assisted. No new dependencies.
   protocol layer only (sync/GUI still search the selected
   folder; no cross-folder search surface yet) and no
   real-server proof yet; mock-server + unit tests offline.
+
 ### Browser: chrome.downloads extension API (2026-12-23)
 
 - **Full `chrome.downloads` family** (AI-assisted,
@@ -1739,6 +5952,7 @@ AI-assisted. No new dependencies.
   CELL filename/INFO directory empty and origin $A:$A$1
   (no saved-path/startup/scroll state in the model),
   Excel/LibreOffice recalculation unverified.
+
 ### Files: Ogg Vorbis / Opus comment editing (2026-12-23)
 - **Ogg Vorbis and Opus tags are writable in Properties**
   (AI-assisted, Roshan-directed; chief lane 1). Core
@@ -1755,6 +5969,7 @@ AI-assisted. No new dependencies.
   multiplexed/chained/sequence-gap/bad-CRC/truncated streams
   refuse rewrites (reads stay lenient); synthetic fixtures
   only, no encoder corpus or Windows/Finder proof yet.
+
 ### Search: canonical default saved-searches + clipboard stores (2026-12-23)
 
 - **Saved searches and clipboard now work on a plain launch**
@@ -1814,6 +6029,7 @@ AI-assisted. No new dependencies.
   before writing, corrupt EXIF still allows Comment-via-COM;
   synthetic fixtures only, no camera corpus or
   Windows/Finder proof yet.
+
 ### Browser: extension bookmarks backing model (2026-12-22)
 - **`chrome.bookmarks` now has a backing model**
   (AI-assisted, Roshan-directed; chief lane 2), closing
@@ -1838,6 +6054,7 @@ AI-assisted. No new dependencies.
   sync transport, `javascript:` bookmarklets refuse
   (library click-to-run rule), and no extension code
   executes yet.
+
 ### Mail: IMAP PARTIAL paged search/fetch + FUZZY relevancy search (2026-12-22)
 - **RFC 9394 PARTIAL and RFC 6203 FUZZY protocol surface**
   (AI-assisted, Roshan-directed; chief lane 3), closing
@@ -1862,6 +6079,7 @@ AI-assisted. No new dependencies.
   plain `UID SEARCH` + local sort/thread, fuzzy matching
   is server-defined and never approximated locally, no
   real-server proof; mock-server tests only.
+
 ### Office/Sheets: probability-distribution family (2026-12-22)
 - **The entire Excel distribution family is now evaluated**
   (AI-assisted, Roshan-directed; chief lane 4, 23:11 EST
@@ -1889,6 +6107,7 @@ AI-assisted. No new dependencies.
   Honest limits: `HYPGEOM.DIST` cumulative refuses past
   a bounded term count, Excel/LibreOffice recalculation
   unverified, no GUI function-picker entry.
+
 ### Notifications: sound engine plays the recorded decision (2026-12-22)
 - **Notification sound is real** (AI-assisted, Roshan-directed;
   chief lane 5), closing the documented "no sound engine yet"
@@ -1917,6 +6136,7 @@ AI-assisted. No new dependencies.
   to the player undecoded, no volume/device selection yet,
   and real Windows/macOS/PipeWire-desktop playback proof is
   still owed (docs/TESTING_BACKLOG.md).
+
 ### Files: Trash byte-exact non-UTF-8 names + local DeletionDate (2026-12-23)
 - **Trash no longer mangles non-UTF-8 names, and
   `DeletionDate` is local time** (AI-assisted,
@@ -1938,6 +6158,7 @@ AI-assisted. No new dependencies.
   stay lossy and its timezone bias is current-rules only;
   GNOME/KDE and real-zone/DST proof still owed
   (TESTING_BACKLOG); VM tests only.
+
 ### Browser: chrome.history backing model (2026-12-23)
 - **`chrome.history` now has a backing model**
   the documented history-namespace gap in
@@ -1959,6 +6180,7 @@ AI-assisted. No new dependencies.
   navigation recording into the store, shell
   seeding/persistence adoption, executing extension code,
   and real-Windows Browser TLS proof remain owed.
+
 ### Mail: SMTP submission options end to end (2026-12-23)
 - **Compose/outbox half of DSN + REQUIRETLS + FUTURERELEASE
   + DELIVERBY + MT-PRIORITY** (AI-assisted, Roshan-directed;
@@ -1981,6 +6203,7 @@ AI-assisted. No new dependencies.
   chip screenshots (Light/Dark/Glass) owed,
   ENVID/HOLDUNTIL/DELIVERBY-trace have no dedicated GUI
   field (they persist and send when set on the draft).
+
 ### Backup: job hook execution (2026-12-23)
 - **Leap-40 hooks now execute** (AI-assisted,
   Roshan-directed; chief lane 4): recorded pre/post/
@@ -1997,6 +6220,7 @@ AI-assisted. No new dependencies.
   failure). Honest limits: the daemon does not yet run
   hooks automatically around a backup, no GUI run
   surface, Windows/macOS execution proof owed.
+
 ### Search: saved searches end to end (2026-12-23)
 - **Saved searches are reachable from the product**
   (AI-assisted, Roshan-directed; chief lane 5), closing the
@@ -2029,6 +6253,7 @@ AI-assisted. No new dependencies.
   stamp-checking not a watcher, no lock file against
   concurrent writers, suite agent bus does not expose the
   verbs yet, VM/unit + headless-render proof only.
+
 ### Files: folder custom icons decoded and rendered (2026-12-23)
 - **desktop.ini / .directory icons now render** (AI-assisted,
   Roshan-directed; chief lane 1), closing the documented
@@ -2050,6 +6275,7 @@ AI-assisted. No new dependencies.
   extracted/resolved, absolute-path icons deliberately stay
   badge-only, VM tests only, no real-Windows/Dolphin proof
   yet (TESTING_BACKLOG).
+
 ### Office: Bessel + bitwise engineering functions (2026-12-23)
 - **Engineering category completed** (AI-assisted,
   Roshan-directed; chief lane 4): `BESSELI`/`BESSELJ`/
@@ -2069,6 +6295,7 @@ AI-assisted. No new dependencies.
   back on import. Honest limits: Excel/LibreOffice
   recalculation of edge semantics unverified (testing
   backlog); no GUI function-picker entry.
+
 ### Browser: chrome.tabs + chrome.windows + chrome.tabGroups backing model (2026-12-23)
 - **Full tabs/windows extension API family** (AI-assisted,
   Roshan-directed; chief lane 2), previously catalogued
@@ -2094,6 +6321,7 @@ AI-assisted. No new dependencies.
   pixels, `detectLanguage`, MV2 script/CSS injection, and
   executing extension code remain owed; real-Windows
   Browser proof still owed.
+
 ### Mail: IMAP4rev2 session, atomic REPLACE draft save, message limits (2026-12-23)
 - **RFC 9051 IMAP4rev2 + RFC 8508 REPLACE + RFC 9738
   MESSAGELIMIT/SAVELIMIT** (AI-assisted, Roshan-directed;
@@ -2119,10 +6347,12 @@ AI-assisted. No new dependencies.
   verb `mail.plan_imap_session` (stateless, sensitive).
   Honest limits: mock-server tests only, no real-server
   proof yet; real-Windows Mail launch retest still owed.
+
 ### Files: natural file-name sorting verification (#918)
 - Added a deterministic 88-name corpus for path completion that checks
   exact order, comparator laws, and repeatability with digit runs up to
   4,097 digits. Added coverage for the Files listing's raw-name tie-break.
+
 ### Browser: omnibox URL and search classification
 - Add a 97-case offline address-bar corpus for web and file URLs,
   internal pages, data pages, searches, and invalid input (#911).
@@ -2130,6 +6360,7 @@ AI-assisted. No new dependencies.
   embedded URL markers in their surrounding query or phrase, and
   handle malformed authorities, ports, and incomplete schemes
   consistently.
+
 ### Calculator: verify unit conversions (2026-12-23)
 - Added definition and round-trip checks for all 37 conversion categories
   (#920). Corrected the pressure factors for psi and conventional inHg and
@@ -2138,6 +6369,7 @@ AI-assisted. No new dependencies.
   directly, and small Kelvin and Rankine values retain their precision.
   Conversions between fuel-economy units now avoid an intermediate
   reciprocal that could overflow.
+
 ### Docs: offline Markdown link and anchor checker (2026-12-23)
 - Add a standard-library Python checker for broken local documentation links
   and heading anchors (including duplicate slugs), plus deterministic
@@ -2147,6 +6379,7 @@ AI-assisted. No new dependencies.
   continue checking inline links inside footnote text. Regression covers
   plain text, valid and broken inline links, and ordinary references.
   Follow-up to #950 via @mitaliudani; ChatGPT/Codex (AI:R/W/X).
+
 ### Mail: IMAP NOTIFY push notifications (2026-12-22)
 - **RFC 5465 NOTIFY protocol surface** (AI-assisted,
   Roshan-directed; chief lane 3), previously zero code —
@@ -2169,6 +6402,7 @@ AI-assisted. No new dependencies.
   layer only — sync/GUI still IDLE+poll, no
   NOTIFY-driven resync or GUI surface yet, no
   real-server proof; mock-stream tests only.
+
 ### Notifications: per-app sound settings + recorded sound decision (2026-12-22)
 - **Apps can be silenced individually, and every post records
   whether it was allowed to make sound** (AI-assisted,
@@ -2188,6 +6422,7 @@ AI-assisted. No new dependencies.
   merge conflicts resolve to sound off. Honest limit: there
   is still no sound engine, nothing is played, and the D-Bus
   `sound` capability is not advertised.
+
 ### Browser: extension context-menu + command model (2026-12-22)
 - **`chrome.contextMenus` / `chrome.commands` now have a
   backing model** (AI-assisted, Roshan-directed; chief
@@ -2216,6 +6451,7 @@ AI-assisted. No new dependencies.
   model only -- no native menu drawn, no key listener
   installed, no extension code executes; real-Windows
   Browser/TLS proof remains owed.
+
 ### Search: Settings catalog parity — all 59 core pages (2026-12-22)
 - **Crabby Search now finds every Shell Settings page**
   (AI-assisted, Roshan-directed; chief lane 5). The settings
@@ -2237,6 +6473,7 @@ AI-assisted. No new dependencies.
   crate owns it (count/bundle/backend census test-pinned);
   stored/sibling/locked pages are labelled as such, never
   upgraded.
+
 ### Files: checksum create excludes sibling manifests (2026-12-22)
 - **Creating a checksum manifest no longer hashes sibling
   manifests** (AI-assisted, Roshan-directed; chief lane 1):
@@ -2252,6 +6489,7 @@ AI-assisted. No new dependencies.
   Explorer counts them in the existing skipped status; agent
   `files.checksum_create` reports them under
   `skipped_by_tag` as `checksum-manifest`. VM tests only.
+
 ### Browser: extension cookies backing model (2026-12-22)
 - **`chrome.cookies` now dispatches into a real backing
   model** (AI-assisted, Roshan-directed; chief lane 2),
@@ -2279,6 +6517,7 @@ AI-assisted. No new dependencies.
   onChanged firing, executing extension code, and
   real-Windows Browser/TLS proof remain owed and are not
   claimed.
+
 ### Mail: Sieve extensions family (2026-12-22)
 - **Sieve `index`/relational/variables/subaddress/duplicate/
   editheader/ihave/mailbox/special-use/mime/foreverypart/
@@ -2298,6 +6537,7 @@ AI-assisted. No new dependencies.
   never guessed. Honest limits: local preview only, no real
   ManageSieve server proof, server storage/execution and GUI
   surface unchanged.
+
 ### Backup: partial-snapshot + catalog-consistency surfaces (2026-12-22)
 - **Interrupted backups are now visible and discardable from
   real surfaces** (AI-assisted, Roshan-directed; chief lane
@@ -2316,6 +6556,7 @@ AI-assisted. No new dependencies.
   unsound catalog / refused discards. Honest limits: GUI
   dialog and bus registration still owed; no real
   Windows/macOS proof.
+
 ### Task Manager: Windows registry Run/RunOnce + StartupApproved (2026-12-22)
 - **The Startup tab now reads the Windows registry Run and
   RunOnce keys** (AI-assisted, Roshan-directed; chief lane 5),
@@ -2359,6 +6600,7 @@ AI-assisted. No new dependencies.
   list again). Honest limits: VM tests only, no
   real-removable-volume proof; pre-existing `~/.crabby-trash`
   items are not migrated.
+
 ### Files: name audit flags non-UTF-8 names (2026-12-22)
 - **The filename portability audit now flags names that are
   not valid UTF-8** (AI-assisted, Roshan-directed; chief lane
@@ -2380,6 +6622,7 @@ AI-assisted. No new dependencies.
   only, Windows unpaired-surrogate names use a documented
   lossy fallback, folder-compare still skips non-UTF-8 names
   as partial scans.
+
 ### Browser: extension API dispatch core (2026-12-22)
 - **The `chrome.*`/`browser.*` API surface now has a
   dispatch core** (AI-assisted, Roshan-directed; chief
@@ -2424,6 +6667,7 @@ AI-assisted. No new dependencies.
   need backing models, `i18n.getMessage` needs the locale
   catalog loaded, and real-Windows Browser proof (incl.
   TLS ROOT-store retest) remains owed by Roshan.
+
 ### Browser: extension action/popup/options/side-panel UI model (2026-12-22)
 - **Extensions now have a toolbar-UI state model**
   (AI-assisted, Roshan-directed; chief lane 2), closing the
@@ -2454,6 +6698,7 @@ AI-assisted. No new dependencies.
   badge background are labeled subset choices, and manifest
   `default_icon` sizes remain lost in the manifest model.
   Real-Windows Browser/TLS proof remains owed by Roshan.
+
 ### Mail: Sieve date extension (2026-12-22)
 - **RFC 5260 `date`/`currentdate` Sieve tests** (AI-assisted,
   Roshan-directed; chief lane 3), closing the recognised-but-
@@ -2472,6 +6717,7 @@ AI-assisted. No new dependencies.
   no real ManageSieve server proof, no local-timezone
   database, non-`Date` date headers unmodelled in preview,
   Mail real-Windows launch retest still owed.
+
 ### Mail: IMAP shared folders — NAMESPACE, ACL, METADATA (2026-12-22)
 - **Shared-folder protocol surface landed** (AI-assisted,
   Roshan-directed; chief lane 3), closing the zero-code gap
@@ -2495,6 +6741,7 @@ AI-assisted. No new dependencies.
   through the existing LIST path, SETMETADATA values must
   be quoted-string-safe text, and real Cyrus/Dovecot proof
   is owed (see `docs/TESTING_BACKLOG.md`).
+
 ### Office: Sheets odd-coupon bonds + AMORDEGRC (2026-12-22)
 - **ODDFPRICE/ODDFYIELD/ODDLPRICE/ODDLYIELD and AMORDEGRC
   are real evaluated functions** (AI-assisted,
@@ -2517,6 +6764,7 @@ AI-assisted. No new dependencies.
   month-end corners and AMORDEGRC salvage interaction in
   the final periods unverified (testing backlog); no GUI
   function-picker entry.
+
 ### Office: Sheets securities/bond financial family (2026-12-22)
 - **DAYS360/YEARFRAC, COUP*, ACCRINT, PRICE/YIELD/DURATION,
   DISC/TBILL* and AMORLINC are real evaluated functions**
@@ -2535,6 +6783,7 @@ AI-assisted. No new dependencies.
   Honest limits: odd-coupon ODDF*/ODDL* and AMORDEGRC still
   absent; Excel/LibreOffice recalculation of edge semantics
   unverified (testing backlog); no GUI function-picker entry.
+
 ### Notes: reminders fire while closed (2026-12-22)
 - **Headless reminder daemon** (AI-assisted, Roshan-directed;
   chief lane 5), closing the documented "reminders do not
@@ -2559,6 +6808,7 @@ AI-assisted. No new dependencies.
   Crabby Notifications center (not an OS-native toast),
   reminder times remain UTC, no GUI daemon surface, VM tests
   only.
+
 ### Notifications: headless digest daemon (2026-12-22)
 - **Digest summaries now deliver while the GUI is closed**
   (AI-assisted, Roshan-directed; chief lane 5), closing the
@@ -2576,6 +6826,7 @@ AI-assisted. No new dependencies.
   Honest limits: nothing installs/supervises the daemon,
   delivery is into the Crabby store not an OS toast, no
   real-session proof yet.
+
 ### Files: folder compare/sync non-UTF-8 names (2026-12-22)
 - **Compare/sync now handles non-UTF-8 names byte-exactly**
   (AI-assisted, Roshan-directed; chief lane 1), closing the
@@ -2622,6 +6873,7 @@ AI-assisted. No new dependencies.
   Honest limits: flow/decision model only -- no GUI prompt
   or management page is drawn, cleanup steps are named for
   the shell to execute, and no extension code runs.
+
 ### Mail: IMAP ESEARCH/ESORT/SEARCHRES/SORT/THREAD (2026-12-22)
 - **Server-side search aggregates, sorting, threading, and
   saved results** (AI-assisted, Roshan-directed; chief lane 3):
@@ -2640,6 +6892,7 @@ AI-assisted. No new dependencies.
   still use plain `UID SEARCH` and local sort/thread, no
   PARTIAL (RFC 9394) / FUZZY (RFC 6203), no real-server
   proof yet.
+
 ### Backup: recovery-kit split shares (2026-12-22)
 - **Threshold split-share generation is real** (AI-assisted,
   Roshan-directed; chief lane 4), closing the Leap-34
@@ -2676,6 +6929,7 @@ AI-assisted. No new dependencies.
   runs and nothing is silently scheduled. Honest limits:
   GUI/agent-bus surfaces remain open, offline VM tests
   only, no real Windows/macOS proof.
+
 ### Notes: graphical reminder date picker (2026-12-22)
 - **The Remind panel now has a calendar** (AI-assisted,
   Roshan-directed; chief lane 5), closing the documented
@@ -2695,6 +6949,7 @@ AI-assisted. No new dependencies.
   English month/weekday chrome like the existing custom-time
   row, no daemon claim (reminders still do not fire while
   Notes is closed), VM/headless proof only.
+
 ### Browser: Reporting API client model (2026-12-22)
 - **CSP/COOP/COEP/NEL reporting now has a client core**
   (AI-assisted, Roshan-directed; chief lane 2), closing the
@@ -2718,6 +6973,7 @@ AI-assisted. No new dependencies.
   limits: the model decides and plans -- nothing is
   transmitted yet, and enqueueing at engine violation
   sites plus fetch-layer delivery remain owed.
+
 ### Mail: IMAP BINARY/CATENATE/MULTIAPPEND/APPENDLIMIT/UNSELECT/SAVEDATE/PREVIEW/OBJECTID/STATUS=SIZE (2026-12-22)
 - **The IMAP message-access/append extension family landed**
   (AI-assisted, Roshan-directed; chief lane 3) as
@@ -2737,6 +6993,7 @@ AI-assisted. No new dependencies.
   layer only (sync/GUI still use `BODY.PEEK` re-fetch and
   single APPEND), no URLAUTH minting, no real-server proof
   yet.
+
 ### Backup: retention pinning enforced (2026-12-22)
 - **Pinned snapshots are never pruned** (AI-assisted,
   Roshan-directed; chief lane 4 NEXT-2), closing the
@@ -2756,6 +7013,7 @@ AI-assisted. No new dependencies.
   retention policy (no new deletion path), recorded
   points naming no real snapshot pin nothing, no GUI
   pin/unpin surface, offline VM tests only.
+
 ### Task Manager: macOS LaunchDaemons in Startup tab (2026-12-22)
 - **LaunchDaemons are now listed beside LaunchAgents**
   (AI-assisted, Roshan-directed; chief lane 5), closing the
@@ -2770,9 +7028,11 @@ AI-assisted. No new dependencies.
   with the administrator/boot-time reason (files never
   edited). Login Items still honestly not shown; real-Mac
   proof owed in `docs/TESTING_BACKLOG.md`.
+
 ### Files: German translation review
 - Improve German wording, grammar, and terminology across the file manager
   and its dialogs (#856).
+
 ### Files: PDF Album/Track/Composer via XMP Dynamic Media (2026-12-22)
 - **PDF Properties now reads/edits/strips Album, Track, and
   Composer** (AI-assisted, Roshan-directed; chief lane 1),
@@ -2830,6 +7090,7 @@ AI-assisted. No new dependencies.
   `files.compare_folders` count surface it. Honest limits: VM
   tests only, no real APFS/NTFS proof; neither key is the real
   NTFS upcase / APFS fold table.
+
 ### Browser: multi-variant Vary cache + Age synthesis (2026-12-22)
 - **The HTTP cache now stores several variants per URI**
   (AI-assisted, Roshan-directed; chief lane 2), closing the
@@ -2864,6 +7125,7 @@ AI-assisted. No new dependencies.
   still synchronous, and real-Windows proof of the network
   path (incl. the TLS root-store fix) remains owed -- not
   claimed.
+
 ### Mail: POP3 account kind, setup GUI, seen-uidl persistence (2026-12-22)
 - **POP3/SMTP is now a selectable account type** (AI-assisted,
   Roshan-directed; chief lane 3), completing the POP3 client
@@ -2881,6 +7143,7 @@ AI-assisted. No new dependencies.
   drains SMTP (no server Sent/Drafts for POP3; sent mail
   stays local). Honest limits: mock-stream tests offline;
   real-server proof and setup-dialog screenshots owed.
+
 ### Office: GROUPBY / PIVOTBY / PERCENTOF evaluated functions (2026-12-22)
 - **Sheets grouping formulas now evaluate and spill**
   (AI-assisted, Roshan-directed; chief lane 4). `GROUPBY`
@@ -2905,6 +7168,7 @@ AI-assisted. No new dependencies.
   Excel/LibreOffice recalculation of the spellings and
   multi-aggregation header layout is unverified (testing
   backlog); no GUI function-picker entry.
+
 ### Notifications: digest delivery, per-app opt-out, agent/CLI verbs (2026-12-22)
 - **The silenced-notification digest now reaches the user**
   (AI-assisted, Roshan-directed; chief lane 5), closing the
@@ -2937,6 +7201,7 @@ AI-assisted. No new dependencies.
   explicit flush), suite agent-bus wiring of the new facade
   verbs still owed, shell scheduled-digest planner not
   unified, VM/unit proof only.
+
 ### Files: per-volume Trash browser (2026-12-22)
 - **Trash browser now lists every volume's trash, not just
   home** (AI-assisted, Roshan-directed; chief lane 1),
@@ -2958,6 +7223,7 @@ AI-assisted. No new dependencies.
   delete paths still target home/fallback trash, Windows/
   macOS keep the OS bin, no real removable-volume proof yet
   (VM seeded/hostile tests only).
+
 ### Browser: compiled declarativeNetRequest rule index (2026-12-22)
 - **DNR evaluation no longer scans every rule**
   (AI-assisted, Roshan-directed; chief lane 2), closing the
@@ -2987,6 +7253,7 @@ AI-assisted. No new dependencies.
   with no discriminating positive constraint remain
   always-checked by design; VM tests only, real-Windows
   Browser proof still owed (not claimed).
+
 ### Mail+Calendar: SHA-512-256 Digest authentication (2026-12-22)
 - **RFC 7616 `SHA-512-256` and `SHA-512-256-sess` Digest**
   (AI-assisted, Roshan-directed; chief lane 3), closing the
@@ -3009,6 +7276,7 @@ AI-assisted. No new dependencies.
   no real-server Digest proof yet (RFC 7616 section 3.9
   shapes + independently computed vectors + mock-stream
   tests only).
+
 ### Office: Sheets LET/LAMBDA family (2026-12-22)
 - **Sheets gains `LET`/`LAMBDA`/`MAP`/`REDUCE`/`SCAN`/
   `BYROW`/`BYCOL`/`MAKEARRAY`/`ISOMITTED` as real evaluated
@@ -3042,6 +7310,7 @@ AI-assisted. No new dependencies.
   recalculation of the spellings and edge semantics is
   unverified (testing backlog); no GUI function-picker
   entry, no real-hardware proof.
+
 ### Notes: window size + list scroll persistence (2026-12-22)
 - **Notes reopens at the size and list position it closed
   with** (AI-assisted, Roshan-directed; chief lane 5), closing
@@ -3063,6 +7332,7 @@ AI-assisted. No new dependencies.
   explicit/restored size. Honest limit: window *position* is
   still not persisted -- the platform `WindowConfig` has no
   position API (backlogged); demo mode still saves nothing.
+
 ### Browser: per-extension storage isolation (2026-12-22)
 - **Extensions get isolated `chrome.storage` areas**
   (AI-assisted, Roshan-directed; chief lane 2). New
@@ -3094,6 +7364,7 @@ AI-assisted. No new dependencies.
   transport), item size counts UTF-8 bytes where Chrome
   counts UTF-16 code units (conservative for non-ASCII),
   and the sync write-rate budget resets on restart.
+
 ### Backup: encrypted-export (.crabenc) CLI + agent inspect (2026-12-22)
 - **The v2 envelope format is reachable by users**
   (AI-assisted, Roshan-directed; chief lane 4, Leap-49). It was
@@ -3115,6 +7386,7 @@ AI-assisted. No new dependencies.
   bus registration owed, metadata readable without a
   credential (authenticated on open), PBKDF2 not memory-hard,
   no real Windows/macOS proof yet.
+
 ### Search: overlay query-understanding chips (2026-12-22)
 - **The explain/query-recovery layers now render in the
   overlay** (AI-assisted, Roshan-directed; chief lane 5),
@@ -3137,6 +7409,7 @@ AI-assisted. No new dependencies.
   bounds when capped, chip cache refreshes on query/filter/
   count change, and real-host keyboard/mouse proof is owed
   (TESTING_BACKLOG).
+
 ### Browser: extension update-check model (2026-12-22)
 - **Extensions with an `update_url` now have an update-check
   model** (AI-assisted, Roshan-directed; chief lane 2). New
@@ -3172,6 +7445,7 @@ AI-assisted. No new dependencies.
   constants are labeled subset choices, not Chrome-exact.
   Real-Windows Browser proof (including the TLS ROOT-store
   retest) remains owed and is not claimed.
+
 ### Disk Management: GUI chrome localisation en/fr/de/es (2026-12-22)
 - **The persisted `--locale` now drives the GUI** (AI-assisted,
   Roshan-directed; chief lane 5), closing the documented
@@ -3192,6 +7466,7 @@ AI-assisted. No new dependencies.
   locale and destructive actions stay disabled. CLI
   `--once`/`--json`, agent verbs and most library denial
   reasons stay English (documented in the crate README).
+
 ### Files: checksum create algorithm choice (2026-12-22)
 - **Creating a checksum manifest now offers every algorithm,
   not just SHA-256** (AI-assisted, Roshan-directed; chief
@@ -3213,6 +7488,7 @@ AI-assisted. No new dependencies.
   new catalog verb). Honest limits: VM tests only, no
   real-download/`b2sum`-producer corpus or live-UI proof yet,
   and sibling manifests are hashed like any other file.
+
 ### Mail: local Sieve vacation GUI + host trigger (2026-12-22)
 - **Non-JMAP accounts get a real vacation reply** (AI-assisted,
   Roshan-directed; chief lane 3), closing the GUI surface
@@ -3235,6 +7511,7 @@ AI-assisted. No new dependencies.
   failures named. Honest limits: no background daemon (the
   trigger runs when the app syncs), dialog screenshots
   Light/Dark/Glass and real-server vacation proof still owed.
+
 ### Store: live per-app storage measurement + safe clear-cache/logs executor (2026-12-22)
 - **Leap-34 storage is now measured live and clearable**
   (AI-assisted, Roshan-directed; chief lane 4), closing
@@ -3264,6 +7541,7 @@ AI-assisted. No new dependencies.
   Honest limits: only the canonical store-home roots
   are measured/cleared (apps writing elsewhere are not
   seen), and no real Windows/macOS proof yet.
+
 ### Files: folder customization GUI wiring (2026-12-22)
 - **Explorer now shows and edits `desktop.ini` / `.directory`
   folder customization** (AI-assisted, Roshan-directed; chief
@@ -3289,6 +7567,7 @@ AI-assisted. No new dependencies.
   Windows hidden/system attributes and the folder read-only
   bit are still not set on non-Windows hosts; no
   real-Windows/Dolphin proof yet (VM tests only).
+
 ### Browser: content-script injection planner (2026-12-22)
 - **Content scripts now have an injection planner**
   `crates/crabby-browser/src/content_script_injection.rs`
@@ -3312,6 +7591,7 @@ AI-assisted. No new dependencies.
   script executes until an extension runtime hosts it, and
   identical file injections from two entries of one
   extension dedup per document (labelled subset choice).
+
 ### Files: archive-as-folder search (2026-12-22)
 - **Ctrl+F searches the whole archive** while browsing it as a
   virtual folder (AI-assisted, Roshan-directed; chief lane 1),
@@ -3329,6 +7609,7 @@ AI-assisted. No new dependencies.
   headless scene. Honest limits: name/path search only (no
   content search inside entries), VM tests only, no
   Light/Dark/Glass or real-hardware proof yet.
+
 ### Browser: extension background-host lifecycle model (2026-12-22)
 - **Extension background contexts now have a hosting
   lifecycle** (AI-assisted, Roshan-directed; chief lane 2).
@@ -3361,6 +7642,7 @@ AI-assisted. No new dependencies.
   are labelled subset policy, not Chrome guarantees; no
   `chrome.*` API surface, options/popup/action UI, or
   real-Windows proof claimed.
+
 ### Mail: remaining single-byte charsets (2026-12-22)
 - **No registered single-byte MIME charset falls back to
   lossy UTF-8 any more** (AI-assisted, Roshan-directed;
@@ -3375,6 +7657,7 @@ AI-assisted. No new dependencies.
   (they differ at 0x80..=0xA0). Honest limits: decode-only,
   ISO-8859-8 visual order decoded as written, no
   real-provider mailbox proof yet.
+
 ### Shell/Quick Settings: SNI tray IconPixmap decoding (2026-12-22)
 - **Tray icons render their real pixmaps** (AI-assisted,
   "IconPixmap decoding is not done" gap. `IconPixmap`,
@@ -3395,6 +7678,7 @@ AI-assisted. No new dependencies.
   ToolTip pixmap not rendered, straight-alpha assumed,
   XEmbed out of scope, no live-bus/real-app proof yet (VM
   tests + demo renders).
+
 ### Mail: SMTP submission extensions (2026-12-22)
 - **REQUIRETLS, FUTURERELEASE, DELIVERBY and MT-PRIORITY**
   (AI-assisted, Roshan-directed; chief lane 3).
@@ -3409,6 +7693,7 @@ AI-assisted. No new dependencies.
   `SmtpReceipt`, mock-server tested. Honest limits:
   protocol-layer only (no compose UI/outbox persistence, as
   with DSN), no real-provider proof yet.
+
 ### Office: Sheets engineering base-conversion + CONVERT family (2026-12-22)
 - **Sheets gains `BIN2DEC`/`BIN2HEX`/`BIN2OCT`,
   `DEC2BIN`/`DEC2HEX`/`DEC2OCT`, `HEX2BIN`/`HEX2DEC`/
@@ -3497,6 +7782,7 @@ AI-assisted. No new dependencies.
   live fetch path (see `crates/crabby-browser/GAPS.md`). VM
   tests only; the Browser TLS ROOT-store fix still awaits
   Roshan's real-Windows retest.
+
 ### Mail: JIS X 0213 charsets (2026-12-22)
 - **JIS X 0213 mail decodes in all three of its forms**
   (AI-assisted, Roshan-directed; chief lane 3), closing the
@@ -3519,6 +7805,7 @@ AI-assisted. No new dependencies.
   than reinterpreted as JIS X 0212, no real-provider
   Japanese mailbox corpus proof yet, Mail real-Windows
   launch retest still owed.
+
 ### Office: Sheets COMPLEX/IM* complex-number family (2026-12-22)
 - **Excel's complex-number functions are real evaluated
   functions** (AI-assisted, Roshan-directed; chief lane 4),
@@ -3538,6 +7825,7 @@ AI-assisted. No new dependencies.
   at 15 significant digits, Excel/LibreOffice recalculation
   unverified (testing backlog), no GUI function-picker
   entry yet.
+
 ### Office: Sheets REGEXTEST/REGEXEXTRACT/REGEXREPLACE (2026-12-22)
 - **Excel's regex functions are real evaluated functions**
   (AI-assisted, Roshan-directed; chief lane 4), previously
@@ -3563,6 +7851,7 @@ AI-assisted. No new dependencies.
   groups parse as plain groups, possessive quantifiers as
   greedy; Excel/LibreOffice recalculation unverified (testing
   backlog); no GUI function-picker entry yet.
+
 ### Search: clipboard store refresh (2026-12-22)
 - **Clipboard results stay current without restarting the
   overlay** (AI-assisted, Roshan-directed; chief lane 5),
@@ -3597,6 +7886,7 @@ AI-assisted. No new dependencies.
   fixing #821, AI:W disclosed): M3U/PLS/XSPF Unicode round-trip
   corpus, 10,000-entry cap exact count, truncation sweep, and
   hostile/traversal policy tests; tests only, no source change.
+
 ### Files: PDF info-dictionary editing (2026-12-22)
 - **PDF Title/Author/Subject/Keywords/Year are editable in
   Properties** (AI-assisted, Roshan-directed; chief lane 1),
@@ -3652,6 +7942,7 @@ AI-assisted. No new dependencies.
   checks, or `_metadata/` verified-contents checking (see
   `crates/crabby-browser/GAPS.md`). VM tests only; the Browser
   TLS ROOT-store fix still awaits Roshan's real-Windows retest.
+
 ### Mail: ISO-2022-CN(-EXT) charset decoding (2026-12-22)
 - **Chinese ISO-2022 mail no longer renders as replacement
   soup** (AI-assisted, Roshan-directed; chief lane 3).
@@ -3708,6 +7999,7 @@ AI-assisted. No new dependencies.
   `.xlsx` `_xlfn.` and `.ods` `COM.MICROSOFT.*` spellings.
 - Honest limits: Excel/LibreOffice recalculation of the new
   spellings unverified; no GUI function-picker entry added.
+
 ### Notifications: DST-aware timezone clock (2026-12-22)
 - **Quiet hours and focus schedules now follow real DST
   transitions** (AI-assisted, Roshan-directed; chief lane 5).
@@ -3758,6 +8050,7 @@ AI-assisted. No new dependencies.
   page + total counts, clamped never wrapping).
 - Honest limits: window size/position and list scroll are not
   persisted; VM tests only, no real-hardware proof.
+
 ### Backup: cross-job catalog search (2026-12-22)
 - **Catalog search now spans jobs** (AI-assisted, Roshan-directed).
   Leap-47 refresh only counted one job's manifests and its `jobs`
@@ -3776,6 +8069,7 @@ AI-assisted. No new dependencies.
   agent facade verb `catalog_search_all`. Honest limits:
   manifests only (no file bytes read, nothing restored); bus
   registration and a GUI cross-job surface remain open.
+
 ### Mail: multi-byte charset decoding (2026-12-22)
 - **Japanese, Chinese, and Korean mail is readable.**
   `crates/crabby-mail/src/charset_mb.rs` (AI-assisted,
@@ -3793,6 +8087,7 @@ AI-assisted. No new dependencies.
   no ISO-2022-CN or JIS X 0213 ISO-2022 states, CP932
   user-defined gaiji decode to private-use scalars, and no
   real-provider CJK mailbox or real-Windows proof yet.
+
 ### Browser: HTTP cache directives depth (2026-12-22)
 - **RFC 5861 stale windows, request directives and fetch()
   cache modes are real** (AI-assisted, Roshan-directed):
@@ -3815,6 +8110,7 @@ AI-assisted. No new dependencies.
   tail (v1 entries still load). Honest limits: no async
   background revalidation, no multi-variant `Vary`, no `Age`
   synthesis on hits, no real-Windows proof (retest owed).
+
 ### Mail: multi-byte charset decoding (2026-12-22)
 - **Japanese, Chinese, and Korean mail is readable.**
   `crates/crabby-mail/src/charset_mb.rs` (AI-assisted,
@@ -3832,6 +8128,7 @@ AI-assisted. No new dependencies.
   no ISO-2022-CN or JIS X 0213 ISO-2022 states, CP932
   user-defined gaiji decode to private-use scalars, and no
   real-provider CJK mailbox or real-Windows proof yet.
+
 ### Backup: cross-job catalog search (2026-12-22)
 - **Catalog search now spans jobs** (AI-assisted, Roshan-directed).
   Leap-47 refresh only counted one job's manifests and its `jobs`
@@ -3850,6 +8147,7 @@ AI-assisted. No new dependencies.
   agent facade verb `catalog_search_all`. Honest limits:
   manifests only (no file bytes read, nothing restored); bus
   registration and a GUI cross-job surface remain open.
+
 ### Notes: persisted UI preferences + full Organize paging (2026-12-22)
 - **Sort order and panel state are no longer session-only**
   (AI-assisted, Roshan-directed; chief lane 5). Theme, sort,
@@ -3872,6 +8170,7 @@ AI-assisted. No new dependencies.
   page + total counts, clamped never wrapping).
 - Honest limits: window size/position and list scroll are not
   persisted; VM tests only, no real-hardware proof.
+
 ### Calculator: stats-overflow error names fields, bus code invalid_input (2026-12-22)
 - **Integrator verdict on a pre-existing main failure**
   (AI-assisted, Roshan-directed): the calculator facade's
@@ -3950,6 +8249,7 @@ AI-assisted. No new dependencies.
   refresh and partitioned `document.cookie` in cross-site iframes
   remain owed; VM tests only, no real-Windows proof (Browser TLS
   retest still owed from the Dec 21 Windows P0).
+
 ### Mail: quoted-string local parts and domain literals (2026-12-22)
 - **New `crates/crabby-mail/src/mailbox.rs`** (AI-assisted,
   Roshan-directed): one RFC 5321/5322 addr-spec parser and
@@ -3981,6 +8281,7 @@ AI-assisted. No new dependencies.
   to list-safe characters; no real-server or real-Windows
   proof (Mail retest still owed). Offline unit + hostile
   corpus tests only.
+
 ### Backup: transfer-window enforcement (2026-12-22)
 - **The recorded bandwidth/window policy is now enforced,
   not just assessed** (AI-assisted, Roshan-directed; chief
@@ -4007,6 +8308,7 @@ AI-assisted. No new dependencies.
   file ingests to completion before the next wait; OS
   metered/battery detection and real-target timing proof
   remain in TESTING_BACKLOG. VM tests only.
+
 ### Search: explain + query-recovery wired into the agent facade (2026-12-22)
 - **New `search.explain_query` verb** (AI-assisted,
   Roshan-directed; catalog 1292 -> 1293, pins/docs updated,
@@ -4030,6 +8332,7 @@ AI-assisted. No new dependencies.
   still not rendered (no UI surface changed, no screenshot
   claim); suggestions remain edit-distance over visible
   titles, not synonyms. VM tests only.
+
 ### Files: folder customization interop — desktop.ini + .directory (2026-12-22)
 - **CrabbyFiles can finally read folder customization.** Explorer
   `desktop.ini` and KDE `.directory` files were ignored entirely
@@ -4064,6 +8367,7 @@ AI-assisted. No new dependencies.
   wiring (listing display names/icons, Properties > Customize)
   is still owed. VM tests only, no real-Windows proof.
   AI-assisted (Muse) under Roshan's direction.
+
 ### Files: name audit catches normalization collisions (2026-12-22)
 - **NFC/NFD sibling pairs no longer audit clean.** The filename
   portability audit only compared siblings under Windows
@@ -4090,6 +8394,7 @@ AI-assisted. No new dependencies.
   still Windows-only, so a compare/sync pair differing only by
   normalization is not yet flagged there. VM tests only, no
   real APFS/NTFS proof.
+
 ### Browser: cross-origin isolation + embedding policies (2026-12-22)
 - **COOP/COEP/CORP, Permissions-Policy, X-Frame-Options**
   (AI-assisted, Roshan-directed) in
@@ -4120,6 +8425,7 @@ AI-assisted. No new dependencies.
   (none exists), CORP/COEP block use after download
   (synchronous fetch), offline tests only -- no
   real-Windows/TLS hardware proof claimed.
+
 ### Mail: POP3 client (2026-12-22)
 - **New `crates/crabby-mail/src/pop3.rs`** (AI-assisted,
   Roshan-directed): Crabby had no POP3 client (autodiscovery
@@ -4136,6 +8442,7 @@ AI-assisted. No new dependencies.
   wording updated honestly. Limits: mock-stream tests only;
   POP3 account kind, setup GUI wiring, seen-uidl
   persistence, and real-server proof owed.
+
 ### Backup: interrupted-backup resume (2026-12-22)
 - **A crashed/killed backup is continued, not restarted**
   (AI-assisted, Roshan-directed). Every run journals a
@@ -4155,6 +8462,7 @@ AI-assisted. No new dependencies.
   the scan still hashes every source (resume saves the ingest
   re-read); GUI/agent-bus resume surfaces and real
   power-loss/Windows/macOS proof owed.
+
 ### Task Manager: binary LaunchAgents + .lnk startup targets (2026-12-22)
 - **Binary (`bplist00`) LaunchAgents are read and toggled** (AI-assisted,
   Roshan-directed; Chief lane 5). They were counted as skipped, so an
@@ -4206,6 +8514,7 @@ AI-assisted. No new dependencies.
   row's file entry is reachable via extraction selection, not
   separately openable; equivalence is canonical fold, not NTFS
   upcase tables. VM tests only, no real-Windows proof.
+
 ### Browser: declarativeNetRequest static-ruleset model (2026-12-22)
 - **New `crates/crabby-browser/src/declarative_net.rs`** (AI-assisted,
   Roshan-directed), building on the extension manifest model: the
@@ -4235,6 +8544,7 @@ AI-assisted. No new dependencies.
   (no compiled index), labeled caps (30,000 rules, 16 MiB file,
   filter/URL match lengths). Evaluating a ruleset blocks or rewrites
   nothing by itself. See `crates/crabby-browser/GAPS.md`.
+
 ### Mail+Calendar: CardDAV Digest authentication (2026-12-22)
 - **CardDAV can now sign in to Digest-only servers.**
   `crates/crabby-mail/src/dav_digest.rs` adds bounded RFC 7235
@@ -4260,6 +8570,7 @@ AI-assisted. No new dependencies.
   pinned to the configured origin), MD5 only where the server
   mandates it, no OAuth flow, and no real-server proof yet —
   RFC 7616 worked example plus mock-stream tests only.
+
 ### Office: XLSX/ODS formula spellings — AVG alias, MODE.MULT/UNICHAR/UNICODE (2026-12-22, Chief lane 4)
 - **#771 audit note:** Backup restore-fidelity tree-diff
   already landed 2026-12-21 (test
@@ -4289,6 +8600,7 @@ AI-assisted. No new dependencies.
   `COM.MICROSOFT.MODE.MULT` is unverified headless, as with
   the rest of the 2010 family; no real Excel/Word proof.
   AI-assisted (Muse) under Roshan's direction.
+
 ### Notifications: silenced-notification digest queue (2026-12-22)
 - **What DND silenced now gets summarized.** Notifications
   delivered silently (focus / do-not-disturb / quiet hours /
@@ -4362,6 +8674,7 @@ AI-assisted. No new dependencies.
   Non-UTF-8 file names are still lossy in `.trashinfo`
   (percent-encoding is over the lossy string), and
   `DeletionDate` is UTC rather than local time.
+
 ### Browser: extension manifest model (2026-12-22)
 - **Web-extension `manifest.json` parsing/validation landed**
   (`crates/crabby-browser/src/extensions.rs`): strict bounded
@@ -4383,6 +8696,7 @@ AI-assisted. No new dependencies.
   counted, never hidden). Honest limit: parse/validate layer
   only -- no extension runtime, install/unpack, content-script
   injection, or `chrome.*` API yet.
+
 ### Mail: Sieve no-silent-drops depth (#820, 2026-12-22)
 - **Vacation tags retained**: RFC 5230 `:from`/`:handle`/
   `:addresses`/`:mime` were parsed and silently dropped; they
@@ -4430,6 +8744,7 @@ AI-assisted. No new dependencies.
   relations only in the model (recommended/optional covered
   by hand cases), no install/download/signing changes,
   `version_range.rs` semantics unchanged.
+
 ### Search: query diagnostics + zero-result recovery (2026-12-22, Chief lane 5)
 - **Empty results now say why.** New `crabby-search`
   `query_recovery` module validates a query against the
@@ -4483,6 +8798,7 @@ AI-assisted. No new dependencies.
   undo falls back to manual restore from the named stash;
   per-file conflict prompts inside a merge are still not
   offered (top-level prompt only, as Explorer).
+
 ### Backup: retention vs brute-force model, failed/incomplete, zoned buckets (2026-12-22, #851)
 - **Failed/incomplete snapshots no longer displace usable
   ones**: `SnapshotMeta` gains `complete`; a snapshot that did
@@ -4513,6 +8829,7 @@ AI-assisted. No new dependencies.
   retention-integrity discard path, not listed snapshots),
   and no host surface passes a zone yet — zoned planning is
   library-level until a caller wires the user's zone.
+
 ### Browser: WebSocket protocol model (RFC 6455 client)
 - **New `crates/crabby-browser/src/websocket.rs`**: the
   WebSocket surface was entirely absent (no framing,
@@ -4543,6 +8860,7 @@ AI-assisted. No new dependencies.
   boundaries, hostile framing corpus, handshake validation,
   state-machine flows, deterministic roundtrip/mutation
   corpus.
+
 ### Calendar VTIMEZONE/JSCalendar depth: DST series, hostile TZIDs, named conversion losses (#827)
 - Weekly series across spring-forward, UTC-form EXDATE, RDATE,
   gap/overlap event wall times, and floating/all-day EXDATE
@@ -4568,6 +8886,7 @@ AI-assisted. No new dependencies.
   all-day event with a non-one-day duration no longer
   re-imports as exactly one day; showWithoutTime with a
   non-midnight start is kept as written and loss-named.
+
 ### Tasks: startup-entry parsing — hostile entries + dedupe (#853)
 - **Commands are parsed for display, never executed**: new
   pure `parse_xdg_exec_command` (quoted/escaped program and
@@ -4609,12 +8928,14 @@ AI-assisted. No new dependencies.
   spellings, Unicode and length boundaries, empty names and case
   collisions. All 512 seeded inputs now pass audit, including
   long extensions whose fallback stem must fit the component budget.
+
 ### Terminal: document shipped shortcuts (2026-12-20, #776)
 - **Terminal README keybindings audited against code**: document
   the default bindings and override format, including
   fresh-shell reopen/duplicate behavior, active-tab find and
   secondary-pane closing. State the Windows punctuation-event
   limitation and the X11 bookmark-key layout verification gap.
+
 ### Files: folder-compare renames + duplicate byte-confirmation (2026-12-21)
 - Folder compare now reports probable rename/move candidates:
   one-sided files with equal size and SHA-256 pair up
@@ -4657,6 +8978,7 @@ AI-assisted. No new dependencies.
   of punycoding; pathname-only string pattern without a
   base and IPv6 literals in constructor strings are still
   accepted where the spec throws.
+
 ### Mail: sync reconciliation depth (2026-12-21)
 - UIDVALIDITY change now strips stale sync labels from copies
   filed into other local folders too (pending offline moves),
@@ -4682,6 +9004,7 @@ AI-assisted. No new dependencies.
   detected by Message-ID on header-FETCH cycles and the old
   copy replaced. Mock-server tests only; real-server interop
   still owed (see `crates/crabby-mail/GAPS.md`).
+
 ### Office: text/date formula corpus and fixes (2026-12-21)
 - Issue #848 corpus: 120+ pinned cases across
   LEFT/RIGHT/MID/LEN/UPPER/LOWER/PROPER/TRIM/SUBSTITUTE/
@@ -4705,6 +9028,7 @@ AI-assisted. No new dependencies.
   serial 60; TEXT gains weekday/month names, minute-before-
   seconds, A/P, elapsed [h]/[m]/[s], scientific notation,
   trailing-comma scaling, conditional sections and General.
+
 ### Notes: Markdown round-trip + hostile link/escaping (2026-12-21)
 - Canonical `blocks_to_markdown` serializer for the notes
   Markdown subset: parse -> serialize -> parse is stable and
@@ -4727,6 +9051,7 @@ AI-assisted. No new dependencies.
   README/manifest checker to reject duplicate or renamed
   app-table rows with specific errors. Thanks to
   Affan0786isOP (PR #857, LLM-only contribution as disclosed).
+
 ### Explorer search: query language, ranking, index freshness depth (2026-12-21)
 - Negation now applies to every term kind (`!ext:pdf`, `!*.tmp`,
   `!content:x`, `!(a|b)`; `!a|b` negates one alternative), quoted
@@ -4751,6 +9076,7 @@ AI-assisted. No new dependencies.
   renamed-away entries) plus `remove_path`/`remove_subtree`; a
   pruned incremental `FileIndex::update` now honours a changed
   junk-dir exclusion instead of resurrecting skipped subtrees.
+
 ### Browser: CSS selector/cascade depth (2026-12-21)
 - Cascade layers are real: `@layer` named/anonymous/nested/
   dotted layers and order statements order the cascade before
@@ -4786,6 +9112,7 @@ AI-assisted. No new dependencies.
   registry), `revert-layer` still approximates as `inherit`,
   and layers declared inside a false `@supports` do not
   register their order.
+
 ### Mail: local filter/rules engine depth (2026-12-21)
 - Case-insensitive matching is Unicode case folding (`ß`/`ss`,
   final sigma, ligatures) across contains/is/starts/ends/glob
@@ -4850,6 +9177,7 @@ AI-assisted. No new dependencies.
   previous-version usability is marker self-consistency
   (unsigned), the same bar as the library audit.
   AI-assisted (Muse, chief lane 4).
+
 ### Shell: window/taskbar model depth, hostile snapshots (2026-12-21)
 - Window grouping: app ids canonicalize like pin ids across
   taskbar groups, Alt-Tab ByApp tiles and the pinned/running
@@ -4883,6 +9211,7 @@ AI-assisted. No new dependencies.
   bounded scan, first occurrence fixes order, and prune
   canonicalizes installed ids. AI-assisted (Muse, chief
   lane 5). Real compositor/hardware proof still owed.
+
 ### Explorer: session/tab restore + navigation history depth (2026-12-21)
 - One shared history model (core `history_navigate`/
   `history_step`) for live tabs and restore: branch truncation
@@ -4915,6 +9244,7 @@ AI-assisted. No new dependencies.
   multi-window session save is last-writer-wins, and
   real-Windows restore proof is still owed. AI-assisted
   (Muse, chief lane 1).
+
 ### Browser: redirect chains, cookie jar, HTTP cache depth (2026-12-21)
 - Redirects: hop cap 5 -> 20 (fetch spec; SSO chains), method
   rewriting per spec (303 non-HEAD -> GET, 301/302 only POST ->
@@ -4946,6 +9276,7 @@ AI-assisted. No new dependencies.
   revalidate/stale-if-error or fetch() cache modes, no
   schemeful same-site or Lax POST grace, real-Windows network
   proof still owed. AI-assisted (Muse, chief lane 2).
+
 ### Calendar: recurrence/timezone hostile depth (2026-12-21)
 - `RECURRENCE-ID;RANGE=THISANDFUTURE` is implemented end to end
   (previously imported as a single-occurrence override with a
@@ -4981,6 +9312,7 @@ AI-assisted. No new dependencies.
   over DTSTART's month instead of the whole year (ordinal
   `BYDAY=53MO` produced nothing after DTSTART). AI-assisted
   (Muse, chief lane 3).
+
 ### Backup: encrypted snapshot envelopes v2 (2026-12-21)
 - New `.crabenc` v2 envelope format (`crates/crabby-backup/src/envelope.rs`):
   random per-envelope data key wrapped into a password slot
@@ -5033,6 +9365,7 @@ AI-assisted. No new dependencies.
   line-order independent. AI-assisted (Muse, chief lane 5).
   Honest limits: model-level only — real Windows per-monitor-v2
   and Wayland fractional-scale hardware proof still owed.
+
 ### Explorer file operations: conflict/progress semantics depth (2026-12-21)
 - Folder-into-folder copy is a merge under Fail/Skip/Overwrite
   (policy decides conflicting files inside; Rename keeps both
@@ -5054,6 +9387,7 @@ AI-assisted. No new dependencies.
 - Honest limits: conflict prompts are still per top-level item
   (no per-file prompt inside a merge yet); real Windows/macOS
   hardware proof for link/hardlink paths is still owed.
+
 ### Browser: HTML form semantics depth (2026-12-21)
 - Constraint validation aligned to spec: WHATWG email grammar
   (no domain dot required), HTML floating-point grammar for
@@ -5078,6 +9412,7 @@ AI-assisted. No new dependencies.
   inputs not labelable) on every control. `dir=auto` inherits
   direction rather than resolving content bidi (documented).
   AI-assisted (Muse, chief lane 2).
+
 ### Mail: MIME/message-format hostile corpus (2026-12-21)
 - New corpus (`crates/crabby-mail/tests/mime_hostile_corpus.rs`,
   15 tests) over RFC 5322/2045-2049 parsing+generation round
@@ -5112,6 +9447,7 @@ AI-assisted. No new dependencies.
   still fall back to lossy UTF-8; quoted local parts and
   domain-literal addresses are still refused; duplicate
   singleton headers (two `From:`) still read first-wins.
+
 ### Backup retention/scheduling + restore-point integrity (2026-12-21)
 - Retention planners agree on "newest": future-dated snapshots no
   longer displace daily/weekly/monthly tier winners or consume
@@ -5152,6 +9488,7 @@ AI-assisted. No new dependencies.
   agent surfaces for partial/catalog reports are not wired yet,
   and real Windows/macOS restore/retention proof is still owed.
   AI-assisted (Muse).
+
 ### Task Manager: canonical process-tree model (2026-12-21)
 - One model (`proctree`) now decides what a flat snapshot means
   as a tree for every consumer — tree view, subtree/rollup
@@ -5219,6 +9556,7 @@ AI-assisted. No new dependencies.
   has not yet cached in `ROOT` (it downloads some on demand
   during its own chain building) is not enumerated until cached.
   Real-Windows verification still owed.
+
 ### Mail: blank white window on launch fixed (2026-12-21)
 - Crabby Mail's event loop gated painting on background changes
   only (sync/poll results, pending sends). On a fresh launch --
@@ -5233,6 +9571,7 @@ AI-assisted. No new dependencies.
   size. Regression tests pin the fresh-launch paint decision and
   assert the first-frame scene is non-blank in Light/Dark/Glass.
   Real-Windows retest of a rebuilt standalone is still owed.
+
 ### UI library quality pass: neutral OS design system (2026-12-21)
 - **Palette**: suite chrome moves from navy/cream/orange-everywhere
   to neutral WinUI/Explorer layering (Light: #f3f3f3 mica chrome,
@@ -5264,6 +9603,7 @@ AI-assisted. No new dependencies.
   flat control material instead of square fills. Notes' forked
   chrome (hardcoded white-on-navy title/sidebar/status) migrated
   to the shared tokens; nav selection is soft tint + accent bar.
+
 ### Browser: DOM event-dispatch ordering depth
 - WHATWG DOM dispatch vectors (AI-assisted, Muse Spark):
   capture from the global node through ancestors, target
@@ -5318,6 +9658,7 @@ AI-assisted. No new dependencies.
   clones mode/credentials/cache/redirect/referrer/keepalive/
   integrity/signal; URLSearchParams/FormData bodies set their
   Content-Type on Request/Response as fetch already did.
+
 ### Settings schema versioning + Notes causal merge (Chief lane 5)
 - Settings: `meta.schema_version` (current 1) gates
   `settings.toml`. Pre-versioning (v0) files migrate in place:
@@ -5370,6 +9711,7 @@ AI-assisted. No new dependencies.
   naive no-overwrite model, 40 random permutations through
   execute + journal undo + redo with content checks, hostile
   journal truncation/byte-flip decode failing closed.
+
 ### Office + Store: round-trip hostile depth, sealed own formats (chief lane 4)
 - Office own formats are now sealed v2 (`CRABDOC 2`,
   `CRABSHEET 2`, `CRABWORKBOOK 2`, `CRABDECK 2`): an
@@ -5423,6 +9765,7 @@ AI-assisted. No new dependencies.
   reported as skipped, cap counts only new files, partial hash
   refuses changed files, wasted-byte and cleanup reclaim sums
   saturate.
+
 ### Browser: URLPattern spec vectors + semantics fixes (#828)
 - 50+ WHATWG URLPattern spec vectors (string patterns, init
   dictionaries, base-URL inheritance, getters, invalid
@@ -5445,6 +9788,7 @@ AI-assisted. No new dependencies.
 - Known gaps: no IDNA/punycode; pathname-only string
   pattern without a base and IPv6 literals in constructor
   strings are accepted where the spec throws.
+
 ### Calendar VTIMEZONE/JSCalendar corpus + Mail Sieve sweep (#827, #820)
 - Calendar: 18-zone VTIMEZONE round-trip corpus (southern
   hemisphere, half/quarter-hour, seconds-precision LMT,
@@ -5469,6 +9813,7 @@ AI-assisted. No new dependencies.
   AST/action shapes, every-prefix truncation + seeded mutation
   sweep, and nesting/string/script bombs plus unsupported
   extension commands/tests/tags failing explicitly.
+
 ### Store resolver vs brute-force model (#823) + Backup restore-fidelity diff (#771)
 - **Store:** 400 seeded generated catalogs (cycles, diamonds,
   conflicts, prerelease-only satisfiers, revoked offers) now
@@ -5495,6 +9840,7 @@ AI-assisted. No new dependencies.
   mtime, empty dirs, hard-link inode sharing, anchored /
   dir-only / negated excludes) on Linux. No fidelity gap
   found; symlink mtimes remain the documented unrecorded limit.
+
 ### Search quick answers vs reference values (#822) + Task Manager units
 - 65 unit-conversion reference cases (NIST SP 811 exact factors,
   IEC decimal-vs-binary data units, temperature offsets pinned)
@@ -5941,6 +10287,7 @@ AI-assisted. No new dependencies.
   monitor detected is named too. An empty mode list (probe
   learned nothing) keeps the previous validated-attempt
   behavior. No new agent verbs; catalog stays 739.
+
 ### Swoop agent fold-in: catalog recount 739 (2026-12-18)
 - **Thirteen swoop verbs wired into the agent bus**, none
   faked: `notes.set_recurring_reminder` (exact undo incl.
@@ -6744,6 +11091,7 @@ AI-assisted. No new dependencies.
   (+12 Leap-39 verbs, sensitive reads, confirmation-gated
   writes with approver plans naming exact targets).
   Gallery 2283 -> 2298 exact.
+
 ### Backup + Office + Store Leap-38 (2026-12-19)
 - **Office bibliography / citations manager**: recorded
   sources (book/article/web/report/chapter, authors, title,
@@ -7151,6 +11499,7 @@ AI-assisted. No new dependencies.
   A cheap magic sniff keeps the synchronous not-an-archive
   fallback (handler policy) exact. Single-entry / solid-7z
   decode limits are stated in the dialog.
+
 ### Guest serve status freshness stamp (2026-12-18)
 - **Serve status snapshots are stamped, and stale live
   snapshots no longer read as up**: `guest-agent serve
@@ -7175,6 +11524,7 @@ AI-assisted. No new dependencies.
   "not proven gone" (a reused pid reads live), and no
   guest attachment is proven. Fixture/socket CLI evidence
   only; live QEMU guest and shell/UI consumer still owed.
+
 ### Installer recovery hardening follow-ups (2026-12-18)
 - **Journal parent pin + serial-first recovery match**
   (Remy cross-review follow-ups on #655/#657): preparing
@@ -9195,6 +13545,7 @@ AI-assisted. No new dependencies.
   `listening`/`serving` state — anything else exits 1.
   Fixture/socket evidence only; a live QEMU guest and a
   shell/UI consumer are still owed.
+
 ### Canonical install-journal placement (2026-12-18)
 - **The recovery journal has a canonical home**:
   `journal_placement` discovery is explicit flag, then
@@ -9234,6 +13585,7 @@ AI-assisted. No new dependencies.
   silently ignored. Resume execution remains gate-refused;
   fixture evidence only, real-hardware/QEMU recovery proof
   still owed.
+
 ### Backup + Office + Store Leap-26 (2026-12-18)
 - **Office Sheets**: implicit intersection (`@` + legacy
   scalar context), broadcast `#N/A` padding, omitted `,,`
@@ -9283,6 +13635,7 @@ AI-assisted. No new dependencies.
   input dir is a drop-in opt-in). Fixture evidence only;
   live-session proof against real `/dev/input` activity
   still owed.
+
 ### Snapshot subvolume conversion (2026-12-18)
 - **`/.snapshots` is created/converted as a btrfs
   subvolume**: `crabby-snapshot-setup --apply` now creates
@@ -9311,6 +13664,7 @@ AI-assisted. No new dependencies.
   `btrfs` in `validate-distro.sh`); a first real snapper run
   and real snapshot/rollback proof on an installed system
   remain owed.
+
 ### Installer recovery surface (2026-12-18)
 - **Interrupted installs are surfaced in the wizard**: new
   `recovery_surface` module probes an install journal
@@ -9326,6 +13680,7 @@ AI-assisted. No new dependencies.
   gate-refused. Read-only `--recovery-notice PATH` prints
   the same notice (exit 1 only for a corrupt journal).
   Light/Dark/Glass Welcome renders added (gallery 2139).
+
 ### Settings host-executor GUI wiring (2026-12-18)
 - The eight shell-next8 host-executor surfaces (Input,
   Accessibility, Time & Language, Multitasking, Privacy,
@@ -9378,6 +13733,7 @@ AI-assisted. No new dependencies.
   prints the snapshot (last-reported state, not proof of
   life). Fixture/socket evidence only; no live QEMU guest
   or shell consumer verified.
+
 ### Mail/Calendar Leap-22: Graph delta sync, GUI writes, JSCalendar surface (2026-12-18)
 - **Microsoft Graph delta sync**: first round reads
   `calendarView/delta` and persists the `@odata.deltaLink`
@@ -9410,6 +13766,7 @@ AI-assisted. No new dependencies.
   Mock/scripted-transport proof only; live Microsoft
   account and real-desktop proof owed in
   `docs/TESTING_BACKLOG.md`.
+
 ### Explorer archive worker + details columns (2026-12-18)
 - **Archive compress/extract run on a worker thread** behind a
   modal progress dialog (bytes/percent/elapsed/ETA, Esc/Cancel
@@ -9512,6 +13869,7 @@ AI-assisted. No new dependencies.
   previews; real greeter/session-lock enforcement and
   live-session proof owed. Gallery drift repaired in-branch
   (calendar CalDAV-auth trio indexed, 2124 to 2127 exact).
+
 ### Interrupted-install recovery journal (2026-12-18)
 - **Journal + recovery classifier + read-only status CLI**:
   new `install_journal` module records an install run's
@@ -9548,6 +13906,7 @@ AI-assisted. No new dependencies.
   zone is discovered. Synthetic TZif fixture evidence
   (spring-forward flips the family bedtime decision);
   live proof against real system tzdata owed.
+
 ### Hyprland window-control apply (2026-12-18)
 - **Guest focus/close on Hyprland feeds, title-matched**:
   feed ids are folded 64-bit addresses, so new
@@ -9563,6 +13922,7 @@ AI-assisted. No new dependencies.
   title counted unapplied, never guessed). Fixture
   fake-hyprctl/fake-agent evidence; live Hyprland guest
   proof owed.
+
 ### Managed VM guest-agent channel (2026-12-18)
 - **`vm guest` registry bridge**: `crabby-compat vm guest
   <registry.txt> <name> plan|status|serve [--execute]
@@ -9613,6 +13973,7 @@ AI-assisted. No new dependencies.
   carries sanitised codes only. Fixture evidence;
   real-hardware serial proof remains gate 5, destructive
   execution still refused.
+
 ### Session-services packaged unit + activity producer (2026-12-18)
 - **Packaged systemd user unit**
   (`packaging/linux/systemd/crabby-session-services.service`)
@@ -9677,6 +14038,7 @@ AI-assisted. No new dependencies.
   committed and regenerate byte-identically; no manifest
   drift found. Store/website consumption still owed — no
   consumer exists yet, nothing submitted or signed.
+
 ### Leap-14 planners + agent catalog wiring (2026-12-18)
 - **Explorer transfer-queue planner**: dry-run copy plan
   for a folder tree into a destination (batch conflict
@@ -10050,6 +14412,7 @@ AI-assisted. No new dependencies.
   confirmation-gated, queue behind its own opt-in,
   send/permanent-delete/sync unavailable even under `*`
   (`mail_registry` test). Catalog stays 392.
+
 ### Backup Leap-1 finalization (2026-12-17)
 - **Manifest**: hand-written long description, expanded
   keywords/honest limits, generated listing/website JSON
@@ -10109,6 +14472,7 @@ AI-assisted. No new dependencies.
   added; About version line now reads the crate version (was
   stale 0.1.3). Not standalone-released; engine/JS remain an
   own slice, not Chrome/Firefox parity.
+
 ### Tasks / export hardening (2026-12-17)
 - **Startup scans bounded**: XDG/LaunchAgent/Windows folder
   scans cap entries per folder (1024) and items examined,
@@ -10212,6 +14576,7 @@ AI-assisted. No new dependencies.
   depth/overnight4 trios removed, import/library/scale
   trios recaptured. Limits: no network sync protocol, sync
   folder not encrypted by the app, screen-reader proof owed.
+
 ### Media Leap-1 finalization (2026-12-17)
 - **Media**: PCE channel_configuration 0 wired into ADTS +
   MP4/M4A format reporting and mono/stereo synthesis
@@ -10283,6 +14648,7 @@ AI-assisted. No new dependencies.
   model (GUI chrome wiring owed), agent `diskmgr.health`/
   `diskmgr.fstab` read-only verbs (catalog 362 to 364).
   Destructive actions remain disabled and never execute.
+
 ### PDF Leap-1 finalization (2026-12-17)
 - Inline embedded-filespec resolution, cross-run
   glyph-weighted search rectangles, en/fr/de/es chrome
@@ -10297,13 +14663,13 @@ AI-assisted. No new dependencies.
   confirmed, long copy hand-written in the crate README,
   honest Windows/macOS/i18n limits recorded.
 
-
 - Read-only GPT/MBR/hybrid partition-table parser with CRC32
   verification (`--table`), `/etc/fstab` model (`--fstab`),
   persisted theme/locale/selected-disk prefs, En/Fr/De/Es label
   model (GUI chrome wiring owed), agent `diskmgr.health`/
   `diskmgr.fstab` read-only verbs (catalog 362 to 364).
   Destructive actions remain disabled and never execute.
+
 ### Notifications bundle (2026-12-17)
 - **Notifications**: posting API for suite apps (`Poster`,
   `post_to_store`, CLI `--post` with 60s coalescing), GUI /
@@ -10345,6 +14711,7 @@ AI-assisted. No new dependencies.
   synchronous fetch, JS/CSS subsets, no service-worker
   wiring or WOFF2, partial i18n, no screen-reader or
   real-hardware proof yet.
+
 ### Task Manager whole-app run (2026-12-17)
 - **Task Manager**: Windows Startup-folder backend (user
   entries toggle via a `Disabled` subfolder, common entries
@@ -10358,6 +14725,7 @@ AI-assisted. No new dependencies.
   tab/action labels from the POSIX locale. Gallery +9 PNGs
   (details/locale-fr/startup-windows trios), processes-tab
   shots recaptured for the new Details/Export buttons.
+
 ### Store whole-app run (chief, 2026-12-17)
 - **Store**: local catalog completed to all 19 core suite apps
   plus Shell/Widgets (no stale Planned labels), scrolling
@@ -10377,6 +14745,7 @@ AI-assisted. No new dependencies.
   single-operation gate with truthful cancel; CLI expiry/
   channel gates and bounded release tooling. No production
   signing key/server exists yet; nothing here invents one.
+
 ### Backup whole-app run (chief, 2026-12-17)
 - **Crabby Backup**: in-window job editor (create/edit/
   enable-disable, two-step delete removing config only,
@@ -10393,9 +14762,6 @@ AI-assisted. No new dependencies.
   network/signed manifests. End gate: 107 lib + 14 bin tests
   passed, crabby-agent check passed, editor/progress
   Light/Dark/Glass trios added (gallery 1675 to 1687).
-
-
-
 
 ### Calendar whole-app run (chief, 2026-12-17)
 - **Calendar**: RECURRENCE-ID override components now link to
@@ -10421,6 +14787,7 @@ AI-assisted. No new dependencies.
   not edited), real CalDAV/Google/Apple/Outlook interop and
   real Windows/Mac proof still owed (see
   docs/TESTING_BACKLOG.md).
+
 ### Firewall whole-vertical bundle (2026-12-17)
 - **Firewall**: partial en/fr/de/es chrome i18n (`--locale`), theme/profile/
   locale prefs persistence, audit-log text persistence, SHA-256
@@ -10431,6 +14798,7 @@ AI-assisted. No new dependencies.
   `set_rule_enabled` verbs, unavailable/new-rule/delete/locale
   screenshot states. No fake enforcement: mutations remain sealed,
   confirmation-gated plans; real Windows/Mac proof still owed.
+
 ### Security Center bundle (2026-12-17)
 - **Backup signal**: new Backup category aggregated from the
   Crabby Backup jobs file (none = not verified, empty/disabled/
@@ -10474,6 +14842,7 @@ AI-assisted. No new dependencies.
   `services.health`/`services.export` (CSV); preferences
   persistence; en/fr/de/es labels; Tab focus ring over actions;
   dependencies/no-matches/failed/offline screenshot states.
+
 ### Remy whole-app integration landing (2026-12-17)
 - **Terminal** (PR #212): theme persisted in the session file
   with a Settings theme control; Unix spawn rebuilt on
@@ -10541,6 +14910,7 @@ AI-assisted. No new dependencies.
   Mock/local fixtures only; real-server, real-account,
   screen-reader and native-speaker proof still owed
   (docs/TESTING_BACKLOG.md).
+
 ### Office whole-app run (chief, 2026-12-17)
 - **Office completed as one app run**: multi-tab Save now
   writes the whole workbook (`.crabworkbook`, reopenable;
@@ -10553,6 +14923,7 @@ AI-assisted. No new dependencies.
   catalog with English fallback. Honest limits in
   `crates/crabby-office/GAPS.md`; owed real-hardware/screen-
   reader checks in `docs/TESTING_BACKLOG.md`.
+
 ### Image Viewer whole-app run (2026-12-17)
 - **Image Viewer**: QOI + TGA own decoders (QOI lossless export
   joins PNG/JPEG/PPM/BMP; SVG/QOI/TGA join the gallery scan),
@@ -10748,6 +15119,7 @@ AI-assisted. No new dependencies.
   chief-side), index recounted refs == disk. No new
   dependencies, no telemetry, no real-Windows/Mac/
   screen-reader claim.
+
 ### Fixed (PDF hybrid corrupt-pointer honesty, worker)
 - **PDF**: corrupt hybrid `/XRefStm` pointers (negative,
   non-integer, name, indirect reference, fractional,
@@ -11516,6 +15888,7 @@ AI-assisted. No new dependencies.
   added; `packaging/aur/check-aur.py` static drift guard wired
   into packaging tests + Packaging workflow. Honest limit: no
   makepkg/namcap on VM/CI; clean-chroot run on real Arch owed.
+
 ### Added (SILK excitation decoding stage, 2026-12-17)
 - **Media**: `silk` now decodes the first SILK frame's
   excitation (RFC 6716 §4.2.7.8) after the LCG seed:

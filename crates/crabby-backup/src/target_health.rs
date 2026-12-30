@@ -17,6 +17,7 @@
 //! corrupt / oversized files are refused and bounds refuse
 //! rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -165,7 +166,11 @@ impl TargetHealth {
 
     pub fn used_percent(&self) -> Option<u64> {
         match (self.capacity_bytes, self.used_bytes) {
-            (Some(cap), Some(used)) if cap > 0 => Some(used.saturating_mul(100) / cap),
+            // u128: saturating the u64 product first made
+            // a hand-built full u64::MAX target read 1%.
+            (Some(cap), Some(used)) if cap > 0 => {
+                Some(u64::try_from(used as u128 * 100 / cap as u128).unwrap_or(u64::MAX))
+            }
             _ => None,
         }
     }
@@ -270,16 +275,15 @@ impl TargetHealthBook {
                 self.targets.len()
             ));
         }
-        let mut ids: Vec<&str> = Vec::new();
+        let mut ids: HashSet<&str> = HashSet::new();
         for target in &self.targets {
             target.validate()?;
-            if ids.contains(&target.id.as_str()) {
+            if !ids.insert(target.id.as_str()) {
                 return Err(format!(
                     "target health repeats target {:?}; refusing",
                     target.id
                 ));
             }
-            ids.push(target.id.as_str());
         }
         Ok(())
     }
@@ -456,6 +460,14 @@ impl TargetHealthBook {
     }
 
     pub fn decode(text: &str) -> Result<TargetHealthBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_TARGET_HEALTH_BYTES {
+            return Err("target-health file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-backup-target-health v1") {
             return Err("target health file has an unknown header".into());
@@ -691,6 +703,12 @@ pub fn save_target_health(dir: &Path, book: &TargetHealthBook) -> Result<PathBuf
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = TargetHealthBook::decode(&"x".repeat(MAX_TARGET_HEALTH_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]
@@ -806,5 +824,15 @@ mod tests {
             assert!(save_target_health(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1011_used_percent_exact_at_u64_extremes() {
+        let mut target = parse_target_spec("a|A|local|/tmp|1000|800|-|7").unwrap();
+        target.capacity_bytes = Some(u64::MAX);
+        target.used_bytes = Some(u64::MAX);
+        assert_eq!(target.used_percent(), Some(100));
+        target.used_bytes = Some(u64::MAX / 2);
+        assert_eq!(target.used_percent(), Some(49));
     }
 }

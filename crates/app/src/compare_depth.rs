@@ -48,6 +48,21 @@ const MODES: [FolderSyncMode; 5] = [
     FolderSyncMode::TwoWayNewest,
 ];
 
+/// Planned action kind per relative path, first action wins
+/// (the old draw code linear-scanned the plan for every
+/// visible row, every frame). Built once per draw.
+pub(crate) fn action_kinds_by_rel<'a>(
+    plan: Option<&'a FolderSyncPlan>,
+) -> HashMap<&'a str, FolderSyncActionKind> {
+    let mut kinds = HashMap::new();
+    if let Some(plan) = plan {
+        for action in &plan.actions {
+            kinds.entry(action.rel.as_str()).or_insert(action.kind);
+        }
+    }
+    kinds
+}
+
 enum CmpMsg {
     Compared(Result<FolderCompareReport, String>),
     Applied(Result<FolderSyncApplyReport, String>, bool),
@@ -950,12 +965,8 @@ impl App {
             );
         }
         // Planned action per rel for the row badge.
-        let action_of = |rel: &str| {
-            dlg.plan
-                .as_ref()
-                .and_then(|plan| plan.actions.iter().find(|a| a.rel == rel))
-                .map(|a| a.kind)
-        };
+        let action_kinds = action_kinds_by_rel(dlg.plan.as_ref());
+        let action_of = |rel: &str| action_kinds.get(rel).copied();
         for (row, entry) in visible
             .iter()
             .skip(dlg.scroll)
@@ -1196,21 +1207,30 @@ impl NameAuditDlg {
         let Some(audit) = &self.audit else {
             return Vec::new();
         };
+        // Path -> row index, so grouping issues is linear
+        // instead of a row scan per issue. Row order stays
+        // first-appearance, tags stay in issue order, and the
+        // first present suggestion wins, as before.
         let mut rows: Vec<NaRow> = Vec::new();
+        let mut row_of: HashMap<&Path, usize> = HashMap::new();
         for issue in &audit.issues {
-            match rows.iter_mut().find(|r| r.path == issue.path) {
-                Some(row) => {
+            match row_of.get(issue.path.as_path()) {
+                Some(&i) => {
+                    let row = &mut rows[i];
                     row.tags.push(issue.kind.tag());
                     if row.suggestion.is_none() {
                         row.suggestion = issue.suggestion.clone();
                     }
                 }
-                None => rows.push(NaRow {
-                    path: issue.path.clone(),
-                    name: issue.name.clone(),
-                    tags: vec![issue.kind.tag()],
-                    suggestion: issue.suggestion.clone(),
-                }),
+                None => {
+                    row_of.insert(issue.path.as_path(), rows.len());
+                    rows.push(NaRow {
+                        path: issue.path.clone(),
+                        name: issue.name.clone(),
+                        tags: vec![issue.kind.tag()],
+                        suggestion: issue.suggestion.clone(),
+                    });
+                }
             }
         }
         rows.retain(|row| match self.filter {
@@ -2159,5 +2179,88 @@ mod tests {
             assert!(base.join(name).exists(), "{name} not restored");
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chief2141_name_audit_rows_and_action_kinds() {
+        use crabby_core::{NameAudit, NameIssue, NameIssueKind};
+        let issue = |path: &str, kind: NameIssueKind, suggestion: Option<&str>| NameIssue {
+            path: PathBuf::from(path),
+            name: path.to_string(),
+            kind,
+            suggestion: suggestion.map(str::to_string),
+        };
+        let mut dlg = NameAuditDlg {
+            root: PathBuf::from("/root"),
+            audit: Some(NameAudit {
+                issues: vec![
+                    issue("b.txt", NameIssueKind::ReservedDevice, None),
+                    issue("a.txt", NameIssueKind::InvalidChar(':'), Some("a_.txt")),
+                    // Interleaved duplicate: tags append in issue
+                    // order; first present suggestion wins.
+                    issue("b.txt", NameIssueKind::TrailingDotOrSpace, Some("b")),
+                    issue("b.txt", NameIssueKind::LeadingSpace, Some("b2")),
+                    issue("c.txt", NameIssueKind::EmptyStem, None),
+                ],
+                ..Default::default()
+            }),
+            filter: NaFilter::All,
+            selected: 0,
+            scroll: 0,
+            status: String::new(),
+            confirm_fix_all: false,
+            job: None,
+        };
+        let rows = dlg.rows();
+        assert_eq!(
+            rows.iter().map(|r| r.path.clone()).collect::<Vec<_>>(),
+            ["b.txt", "a.txt", "c.txt"].map(PathBuf::from),
+            "first-appearance row order"
+        );
+        assert_eq!(
+            rows[0].tags,
+            ["reserved-device", "trailing-dot-or-space", "leading-space"]
+        );
+        assert_eq!(rows[0].suggestion.as_deref(), Some("b"));
+        assert_eq!(rows[1].suggestion.as_deref(), Some("a_.txt"));
+        assert_eq!(rows[2].suggestion, None);
+        dlg.filter = NaFilter::Fixable;
+        assert_eq!(dlg.rows().len(), 2);
+        dlg.filter = NaFilter::Unfixable;
+        assert_eq!(dlg.rows()[0].path, PathBuf::from("c.txt"));
+        dlg.audit = None;
+        assert!(dlg.rows().is_empty());
+
+        // Action kinds: first action per rel wins; no plan and
+        // empty plan both yield an empty map.
+        use crabby_core::folder_compare::{
+            FolderCompareKind, FolderSyncAction, FolderSyncPlan,
+        };
+        let action = |rel: &str, kind: FolderSyncActionKind| FolderSyncAction {
+            rel: rel.to_string(),
+            kind,
+            entry_kind: FolderCompareKind::File,
+            bytes: 0,
+            reason: String::new(),
+        };
+        let plan_with = |actions: Vec<FolderSyncAction>| FolderSyncPlan {
+            mode: FolderSyncMode::UpdateLeftToRight,
+            left_root: PathBuf::from("/left"),
+            right_root: PathBuf::from("/right"),
+            actions,
+            summary: Default::default(),
+            from_partial_scan: false,
+        };
+        let plan = plan_with(vec![
+            action("x.txt", FolderSyncActionKind::CopyLeftToRight),
+            action("x.txt", FolderSyncActionKind::DeleteRight),
+            action("y.txt", FolderSyncActionKind::Skip),
+        ]);
+        let kinds = action_kinds_by_rel(Some(&plan));
+        assert_eq!(kinds.get("x.txt"), Some(&FolderSyncActionKind::CopyLeftToRight));
+        assert_eq!(kinds.get("y.txt"), Some(&FolderSyncActionKind::Skip));
+        assert_eq!(kinds.get("z.txt"), None);
+        assert!(action_kinds_by_rel(None).is_empty());
+        assert!(action_kinds_by_rel(Some(&plan_with(Vec::new()))).is_empty());
     }
 }

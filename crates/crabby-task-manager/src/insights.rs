@@ -157,13 +157,15 @@ pub struct StateCounts {
 
 impl StateCounts {
     pub fn total(&self) -> usize {
+        // Saturating: the fields are public, so an injected
+        // census near usize::MAX must not overflow-panic.
         self.running
-            + self.sleeping
-            + self.disk_sleep
-            + self.zombie
-            + self.stopped
-            + self.idle
-            + self.other
+            .saturating_add(self.sleeping)
+            .saturating_add(self.disk_sleep)
+            .saturating_add(self.zombie)
+            .saturating_add(self.stopped)
+            .saturating_add(self.idle)
+            .saturating_add(self.other)
     }
     pub fn summary_label(&self) -> String {
         format!(
@@ -405,9 +407,18 @@ impl HealthReport {
 /// reported as a count finding.
 pub const MAX_FINDINGS_PER_KIND: usize = 8;
 
-fn push_capped(findings: &mut Vec<Finding>, mut group: Vec<Finding>, code: &'static str) {
-    if group.len() > MAX_FINDINGS_PER_KIND {
-        let extra = group.len() - MAX_FINDINGS_PER_KIND;
+/// `group` may already be truncated
+/// to the cap while `total` carries the true group size, so
+/// callers need not format a finding (allocating its message)
+/// for every one of thousands of rows only to drop all but 8.
+fn push_capped_counted(
+    findings: &mut Vec<Finding>,
+    mut group: Vec<Finding>,
+    total: usize,
+    code: &'static str,
+) {
+    if total > MAX_FINDINGS_PER_KIND {
+        let extra = total - MAX_FINDINGS_PER_KIND;
         let severity = group[0].severity;
         group.truncate(MAX_FINDINGS_PER_KIND);
         group.push(Finding {
@@ -566,9 +577,10 @@ pub fn evaluate_health(
         .filter(|r| r.cpu_pct.is_finite() && r.cpu_pct >= thresholds.proc_cpu_pct)
         .collect();
     hot.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
-    push_capped(
+    push_capped_counted(
         &mut findings,
         hot.iter()
+            .take(MAX_FINDINGS_PER_KIND)
             .map(|r| Finding {
                 severity: Severity::Warning,
                 code: "process_cpu_high",
@@ -585,6 +597,7 @@ pub fn evaluate_health(
                 )),
             })
             .collect(),
+        hot.len(),
         "process_cpu_high",
     );
     if snap.mem.total_kb > 0 {
@@ -597,15 +610,19 @@ pub fn evaluate_health(
             })
             .collect();
         big.sort_by_key(|r| std::cmp::Reverse(r.proc.rss_kb));
-        push_capped(
+        push_capped_counted(
             &mut findings,
             big.iter()
+                .take(MAX_FINDINGS_PER_KIND)
                 .map(|r| Finding {
                     severity: Severity::Warning,
                     code: "process_memory_high",
                     message: format!(
                         "{} (pid {}) holds {} RSS ({:.0}% of RAM)",
-                        r.proc.name,
+                        crate::bounded::truncate_chars(
+                            &r.proc.name,
+                            crate::bounded::MAX_NAME_CHARS
+                        ),
                         r.proc.pid,
                         human_kb(r.proc.rss_kb),
                         r.proc.rss_kb as f64 / snap.mem.total_kb as f64 * 100.0
@@ -617,6 +634,7 @@ pub fn evaluate_health(
                     )),
                 })
                 .collect(),
+            big.len(),
             "process_memory_high",
         );
     }
@@ -624,12 +642,14 @@ pub fn evaluate_health(
     // the human knows who to fix; never suggest killing the
     // zombie itself (it is already dead).
     let by_pid = proctree::index_by_pid(&canonical);
-    push_capped(
+    let zombie_total = canonical.iter().filter(|r| r.proc.state == 'Z').count();
+    push_capped_counted(
         &mut findings,
         canonical
             .iter()
             .copied()
             .filter(|r| r.proc.state == 'Z')
+            .take(MAX_FINDINGS_PER_KIND)
             .map(|r| {
                 // Name the parent only when the link is
                 // plausible; a reused ppid is not the parent
@@ -665,6 +685,7 @@ pub fn evaluate_health(
                 }
             })
             .collect(),
+        zombie_total,
         "zombie",
     );
     // Disk sleep pile-up can mean a stuck device; a few D-state
@@ -736,7 +757,9 @@ pub fn export_findings_csv(report: &HealthReport) -> String {
         }
     }
     let mut out = String::from("severity,code,pid,name,message\n");
-    for f in &report.findings {
+    // Bounded like evaluate_health's own output; an injected
+    // report must not make the export unbounded.
+    for f in report.findings.iter().take(1_024) {
         out.push_str(&format!(
             "{},{},{},{},{}\n",
             f.severity.label(),
@@ -945,5 +968,42 @@ mod tests {
         let csv = export_findings_csv(&report);
         assert!(csv.starts_with("severity,code,pid,name,message\n"));
         assert!(csv.contains("'=evil"), "{csv}");
+    }
+
+    #[test]
+    fn chief1141_state_total_saturates_and_findings_capped() {
+        let counts = StateCounts {
+            running: usize::MAX,
+            sleeping: 1,
+            ..Default::default()
+        };
+        assert_eq!(counts.total(), usize::MAX);
+        // 40 zombies: 8 named findings + 1 overflow count, exact extra.
+        let rows: Vec<ProcRow> = (0..40).map(|i| row(100 + i, 1, "z", 'Z', 0.0, 0)).collect();
+        let report = evaluate_health(&rows, &snap(&rows), 0.0, AlertThresholds::default());
+        let zombies: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.code == "zombie")
+            .collect();
+        assert_eq!(zombies.len(), MAX_FINDINGS_PER_KIND + 1);
+        assert!(zombies.last().unwrap().message.contains("32 more"));
+        // Export caps an injected findings vec.
+        let big = HealthReport {
+            level: Severity::Info,
+            findings: (0..2_000)
+                .map(|_| Finding {
+                    severity: Severity::Info,
+                    code: "x",
+                    message: "m".into(),
+                    pid: None,
+                    name: None,
+                })
+                .collect(),
+            states: StateCounts::default(),
+            thresholds: AlertThresholds::default(),
+            assessable: true,
+        };
+        assert_eq!(export_findings_csv(&big).lines().count(), 1_025);
     }
 }

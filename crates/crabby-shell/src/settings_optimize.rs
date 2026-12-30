@@ -547,11 +547,7 @@ impl OptimizeSettings {
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
-    match s {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
+    foundation::text::parse_bool(s)
 }
 
 fn parse_history_line(key: &str, value: &str) -> Option<(usize, HistoryEntry)> {

@@ -195,9 +195,7 @@ pub fn parse_json(input: &str) -> JsCalResult<JVal> {
     Ok(v)
 }
 fn skip_ws(b: &[u8], pos: &mut usize) {
-    while *pos < b.len() && matches!(b[*pos], b' ' | b'\t' | b'\n' | b'\r') {
-        *pos += 1;
-    }
+    *pos = foundation::text::skip_ws(b, *pos);
 }
 fn parse_val(b: &[u8], pos: &mut usize, depth: usize) -> JsCalResult<JVal> {
     if depth > 48 {
@@ -674,13 +672,22 @@ fn ranged_list<T>(
     losses: &mut Vec<String>,
 ) -> Vec<T>
 where
-    T: TryFrom<i64>,
+    T: TryFrom<i64> + Copy + Eq + std::hash::Hash,
 {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut dropped = 0usize;
     for n in values {
         match valid(n).then(|| T::try_from(n).ok()).flatten() {
-            Some(v) => out.push(v),
+            // Dedupe (first wins): duplicate BY values are
+            // semantically inert but made describe() cubic
+            // and every BY scan pay per duplicate. ICS
+            // parse_rrule already dedupes.
+            Some(v) => {
+                if seen.insert(v) {
+                    out.push(v);
+                }
+            }
             None => dropped += 1,
         }
     }
@@ -766,10 +773,13 @@ pub fn parse_recurrence_rule(j: &JVal, losses: &mut Vec<String>) -> JsCalResult<
                     "nthOfPeriod is only valid with monthly/yearly frequency".into(),
                 ));
             }
-            rule.by_weekday.push(WeekdayRule {
+            let entry = WeekdayRule {
                 weekday: wd,
                 ordinal,
-            });
+            };
+            if !rule.by_weekday.contains(&entry) {
+                rule.by_weekday.push(entry);
+            }
         }
     }
     rule.by_month_day = ranged_list(
@@ -786,7 +796,11 @@ pub fn parse_recurrence_rule(j: &JVal, losses: &mut Vec<String>) -> JsCalResult<
                     .ok()
                     .filter(|n| (1..=12).contains(n) && s == n.to_string())
             }) {
-                Some(n) => rule.by_month.push(n),
+                Some(n) => {
+                    if !rule.by_month.contains(&n) {
+                        rule.by_month.push(n);
+                    }
+                }
                 _ => losses.push("byMonth leap-month value not representable locally".into()),
             }
         }
@@ -1209,6 +1223,14 @@ pub fn event_from_jscalendar(j: &JVal, calendar_id: &str) -> JsCalResult<(Event,
             let secs = parse_duration(d)?;
             if secs < 0 {
                 return Err(JsCalError::Malformed("event duration is negative".into()));
+            }
+            // Same magnitude cap as the ICS duration parser:
+            // P100000000000D imported an end in year
+            // 273,792,727 that no exporter could round-trip.
+            if secs > crate::ics::MAX_ICS_DURATION_SECONDS {
+                return Err(JsCalError::Malformed(
+                    "event duration exceeds the 100-year cap".into(),
+                ));
             }
             Some(secs)
         }
@@ -1916,6 +1938,16 @@ mod tests {
     }
 
     #[test]
+    fn event_duration_magnitude_capped() {
+        let doc = r#"{"@type":"Event","uid":"u1","title":"t","start":"2026-12-18T09:00:00","duration":"P100000000000D"}"#;
+        let value = parse_json(doc).unwrap();
+        assert!(event_from_jscalendar(&value, "cal1").is_err());
+        let doc = r#"{"@type":"Event","uid":"u1","title":"t","start":"2026-12-18T09:00:00","duration":"P30D"}"#;
+        let value = parse_json(doc).unwrap();
+        assert!(event_from_jscalendar(&value, "cal1").is_ok());
+    }
+
+    #[test]
     fn local_datetime_round_trip() {
         let dt = parse_local_datetime("2026-12-18T09:30:05").unwrap();
         assert_eq!(format_local_datetime(dt), "2026-12-18T09:30:05");
@@ -2205,5 +2237,19 @@ mod tests {
             "{:?}",
             r.losses
         );
+    }
+
+    #[test]
+    fn delegated_skip_ws_advances_past_json_whitespace_only() {
+        let b = b" \t\n\r x";
+        let mut pos = 0;
+        skip_ws(b, &mut pos);
+        assert_eq!(pos, 5);
+        let mut end = b.len();
+        skip_ws(b, &mut end);
+        assert_eq!(end, b.len());
+        let mut none = 5;
+        skip_ws(b, &mut none);
+        assert_eq!(none, 5);
     }
 }

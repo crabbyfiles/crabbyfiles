@@ -341,17 +341,21 @@ impl ColorSettings {
         // entries that round-trip honestly are emitted.
         let mut lines = vec![format!("color.intent={}", self.intent.slug())];
         let mut profiles: Vec<&IccProfile> = Vec::new();
+        // Folded-file set: the per-profile
+        // any(eq_ignore_ascii_case) scan was forged-profiles
+        // x kept-profiles. ASCII folding is exactly
+        // eq_ignore_ascii_case equivalence.
+        let mut seen_files: std::collections::HashSet<String> = std::collections::HashSet::new();
         for p in &self.profiles {
             if profiles.len() >= MAX_PROFILES
                 || !valid_profile_file(&p.file)
                 || p.description.len() > MAX_NAME_LEN
                 || p.description.chars().any(|c| c.is_control())
-                || profiles
-                    .iter()
-                    .any(|q| q.file.eq_ignore_ascii_case(&p.file))
+                || seen_files.contains(&p.file.to_ascii_lowercase())
             {
                 continue;
             }
+            seen_files.insert(p.file.to_ascii_lowercase());
             profiles.push(p);
             lines.push(format!(
                 "color.profile.{}={}:{}",
@@ -360,21 +364,27 @@ impl ColorSettings {
                 esc(&p.description)
             ));
         }
-        let installed = |class: DeviceClass, file: &str| {
-            profiles.iter().any(|p| p.file == file && p.class == class)
-        };
-        let mut seen_devices: Vec<&str> = Vec::new();
+        // Installed index keyed by (class slug, file): the
+        // closure rescanned kept profiles per assignment and
+        // per class default, over forged-unbounded lists.
+        let installed_set: std::collections::HashSet<(&str, &str)> = profiles
+            .iter()
+            .map(|p| (p.class.slug(), p.file.as_str()))
+            .collect();
+        let installed =
+            |class: DeviceClass, file: &str| installed_set.contains(&(class.slug(), file));
+        let mut seen_devices: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for (device, class, file) in &self.assignments {
             if seen_devices.len() >= MAX_DEVICES
                 || device.is_empty()
                 || device.len() > MAX_NAME_LEN
                 || device.chars().any(|c| c.is_control() || c == '=')
-                || seen_devices.contains(&device.as_str())
+                || seen_devices.contains(device.as_str())
                 || !installed(*class, file)
             {
                 continue;
             }
-            seen_devices.push(device);
+            seen_devices.insert(device);
             lines.push(format!(
                 "color.assign.{}={}:{}",
                 esc(device),
@@ -382,12 +392,12 @@ impl ColorSettings {
                 file
             ));
         }
-        let mut seen_defaults: Vec<DeviceClass> = Vec::new();
+        let mut seen_defaults: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for (class, file) in &self.class_defaults {
-            if seen_defaults.contains(class) || !installed(*class, file) {
+            if seen_defaults.contains(class.slug()) || !installed(*class, file) {
                 continue;
             }
-            seen_defaults.push(*class);
+            seen_defaults.insert(class.slug());
             lines.push(format!("color.default.{}={file}", class.slug()));
         }
         lines.join("\n")
@@ -403,8 +413,8 @@ impl ColorSettings {
         // wins, later copies counted instead of silently
         // re-pointing the intent, device or class default.
         let mut seen_intent = false;
-        let mut seen_assigns: Vec<String> = Vec::new();
-        let mut seen_defaults: Vec<DeviceClass> = Vec::new();
+        let mut seen_assigns: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen_defaults: std::collections::HashSet<&str> = std::collections::HashSet::new();
         // Profiles first so assignments validate against them.
         for pass in 0..2 {
             for line in text.lines() {
@@ -434,14 +444,14 @@ impl ColorSettings {
                         }
                         s.assign(&device, DeviceClass::from_slug(class)?, file)
                             .ok()?;
-                        seen_assigns.push(device);
+                        seen_assigns.insert(device);
                     } else if let Some(class) = key.strip_prefix("color.default.") {
                         let class = DeviceClass::from_slug(class)?;
-                        if seen_defaults.contains(&class) {
+                        if seen_defaults.contains(class.slug()) {
                             return None;
                         }
                         s.set_class_default(class, value).ok()?;
-                        seen_defaults.push(class);
+                        seen_defaults.insert(class.slug());
                     } else if key == "color.intent" {
                         if seen_intent {
                             return None;
@@ -812,5 +822,54 @@ mod proof24_tests {
                 .is_err(),
             "spoof device accepted"
         );
+    }
+}
+
+#[cfg(test)]
+mod chief0311_tests {
+    use super::*;
+
+    #[test]
+    fn chief0311_color_export_and_parse_first_wins() {
+        let mut s = ColorSettings::default();
+        // Forged state: case-variant duplicate profile,
+        // duplicate device, uninstalled assignment, duplicate
+        // class default.
+        s.profiles = vec![
+            profile("sRGB.icc", DeviceClass::Display),
+            profile("SRGB.ICC", DeviceClass::Display),
+            profile("CMYK.icc", DeviceClass::Printer),
+        ];
+        s.assignments = vec![
+            ("Mon".into(), DeviceClass::Display, "sRGB.icc".into()),
+            ("Mon".into(), DeviceClass::Display, "SRGB.ICC".into()),
+            ("Ghost".into(), DeviceClass::Display, "nope.icc".into()),
+            ("Print".into(), DeviceClass::Display, "CMYK.icc".into()),
+        ];
+        s.class_defaults = vec![
+            (DeviceClass::Display, "sRGB.icc".into()),
+            (DeviceClass::Display, "SRGB.ICC".into()),
+        ];
+        let text = s.to_text();
+        assert_eq!(text.matches("color.profile.").count(), 2, "{text}");
+        assert_eq!(text.matches("color.assign.").count(), 1, "{text}");
+        assert!(text.contains("color.assign.Mon=display:sRGB.icc"), "{text}");
+        assert_eq!(text.matches("color.default.").count(), 1, "{text}");
+        // Parse: duplicate assign/default lines counted, first wins.
+        let (back, skipped) = ColorSettings::from_text(
+            "color.profile.sRGB.icc=display:sRGB\ncolor.assign.Mon=display:sRGB.icc\ncolor.assign.Mon=display:sRGB.icc\ncolor.default.display=sRGB.icc\ncolor.default.display=sRGB.icc\n",
+        )
+        .unwrap();
+        assert_eq!(back.assignments.len(), 1);
+        assert_eq!(back.class_defaults.len(), 1);
+        assert_eq!(skipped, 2);
+    }
+
+    fn profile(file: &str, class: DeviceClass) -> IccProfile {
+        IccProfile {
+            file: file.into(),
+            description: file.trim_end_matches(".icc").into(),
+            class,
+        }
     }
 }

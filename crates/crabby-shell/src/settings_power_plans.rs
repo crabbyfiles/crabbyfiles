@@ -614,39 +614,17 @@ impl PowerPlanSet {
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
-    match s {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
+    foundation::text::parse_bool(s)
 }
 
 /// Join lines without exceeding `MAX_TEXT_BYTES`; whole lines
 /// are dropped rather than cut mid-line.
 fn bounded(lines: Vec<String>) -> String {
-    let mut out = String::new();
-    for line in lines {
-        let extra = if out.is_empty() {
-            line.len()
-        } else {
-            line.len() + 1
-        };
-        if out.len() + extra > MAX_TEXT_BYTES {
-            break;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(&line);
-    }
-    out
+    foundation::text::bounded_join(lines, MAX_TEXT_BYTES)
 }
 
 fn esc(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace(':', "%3A")
-        .replace('=', "%3D")
-        .replace('\n', "%0A")
+    foundation::text::escape_colon_equals_field(s)
 }
 
 fn unesc(s: &str) -> String {

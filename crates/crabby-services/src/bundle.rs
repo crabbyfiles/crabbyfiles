@@ -13,6 +13,12 @@ pub enum Locale {
 }
 
 pub fn parse_locale(s: &str) -> Option<Locale> {
+    // Length-capped first: a real locale spelling is a few
+    // dozen bytes; without this the language segment is
+    // lower-cased into a fresh allocation of input size.
+    if s.len() > 64 {
+        return None;
+    }
     // Shape-checked: `en-`, `en--US` and `-en` are not locales a
     // system reports; accepting them let a truncated/garbled
     // persisted value silently select a language. A suffix such
@@ -161,13 +167,36 @@ pub fn labels(locale: Locale) -> Labels {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Prefs {
     pub theme: Option<ThemeChoice>,
     pub filter: StateFilter,
     pub query: String,
     pub selected: Option<String>,
     pub locale: Locale,
+}
+
+/// Manual `Debug`: the search query and selected id are
+/// user/hostile text and may carry a credential shape
+/// (`password=…` typed into search). A derived impl would
+/// print them verbatim into any log that formats prefs, so
+/// both go through the same redact-before-cap path as export.
+impl std::fmt::Debug for Prefs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Prefs")
+            .field("theme", &self.theme)
+            .field("filter", &self.filter)
+            .field("query", &redact_display_capped(&self.query, 200, false))
+            .field(
+                "selected",
+                &self
+                    .selected
+                    .as_deref()
+                    .map(|s| redact_display_capped(s, 256, false)),
+            )
+            .field("locale", &self.locale)
+            .finish()
+    }
 }
 
 impl Default for Prefs {
@@ -228,6 +257,1352 @@ pub(crate) fn sanitize_text(s: &str, cap: usize) -> String {
         .collect()
 }
 
+/// Extra chars scanned past a display cap before redacting.
+/// Capping first leaked the prefix of any secret whose
+/// recognisable shape completed past the cap (a JWT cut before
+/// its second dot, `https://user:pass` cut before the `@`, a
+/// Digest `response=` past the cut): the redactor never saw
+/// the shape, so the partial secret stood. Redacting a bounded
+/// window that extends past the cap, then capping the redacted
+/// result, closes that without scanning unbounded input.
+pub(crate) const REDACT_SCAN_EXTRA: usize = 8192;
+
+pub(crate) const REDACTED_MARKER: &str = "[redacted]";
+
+/// Strip-join cleaning for redaction judgement: format and
+/// non-whitespace control chars are removed outright, joining
+/// the halves they split (`pass<ESC>word=`, `tok<ZWSP>en=`),
+/// while whitespace controls become a plain space so they stay
+/// separators (`--password<TAB>value` is still key + value,
+/// not one joined token). Collects at most `cap` cleaned
+/// chars, however much format/control padding precedes them:
+/// padding must not push a credential that lands inside the
+/// retained region out of the scan window ("sanitize-wide").
+fn sanitize_wide(text: &str, cap: usize) -> String {
+    text.chars()
+        .filter_map(|c| {
+            if matches!(c, '\t' | '\n' | '\r') {
+                Some(' ')
+            } else if c.is_control() || is_format_char(c) {
+                None
+            } else {
+                Some(c)
+            }
+        })
+        .take(cap)
+        .collect()
+}
+
+/// Supplemental auth-shape redaction the shared redactor does
+/// not cover: Digest auth parameters (`nonce=`/`opaque=` are
+/// not credential keys there, so a Digest header leaked its
+/// nonce/opaque after the scheme word consumed the one
+/// redaction), bare JWTs cut before the second dot, and URL
+/// authority userinfo cut before the `@`. Applied to the scan
+/// window before the shared redactor, never instead of it.
+pub(crate) fn redact_auth_supplement(text: &str) -> String {
+    fn is_word_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+    }
+    let bytes = text.as_bytes();
+    let lower: Vec<u8> = bytes.iter().map(|b| b.to_ascii_lowercase()).collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    // Digest context is not only forward from the scheme word:
+    // bare fragments (`username=…, nonce=…`), params before the
+    // scheme, JSON, and the challenge/info headers are the same
+    // credential exchange. Presence of an unconditional param
+    // or an auth header puts the whole window in Digest context
+    // (fail-closed: a stray `nonce` mention may over-redact a
+    // neighbouring username, never under-redact).
+    let lower_text = String::from_utf8_lossy(&lower);
+    let mut digest_from = [
+        "authentication-info",
+        "www-authenticate",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "nonce",
+        "cnonce",
+        "opaque",
+        "nextnonce",
+        "rspauth",
+    ]
+    .iter()
+    .any(|m| lower_text.contains(m));
+    while i < bytes.len() {
+        // JWT: `eyJ...` base64url token with at least one dot.
+        // The shared redactor needs two dots; a cap/window cut
+        // before the second dot leaked header+payload prefix.
+        // Case-insensitive-ish on the `eyJ` head (`EYJ...`,
+        // `eyj...` are the same shape to a downstream decoder
+        // that lower-cases, and a planted case flip must not
+        // shield it), and a parenthesised/bracketed/quoted JWT
+        // counts: only a word byte directly before the head
+        // (a longer slug containing it) disqualifies it.
+        if lower[i..].starts_with(b"eyj") && (i == 0 || !is_word_byte(bytes[i - 1])) {
+            let mut j = i;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'-' | b'_' | b'.'))
+            {
+                j += 1;
+            }
+            let token = &text[i..j];
+            let mut segments = token.split('.');
+            let head = segments.next().unwrap_or("");
+            let payload = segments.next().unwrap_or("");
+            if head.len() >= 8 && payload.len() >= 4 {
+                out.push_str(REDACTED_MARKER);
+                i = j;
+                continue;
+            }
+        }
+        // URL authority userinfo, terminated or cut: after
+        // `scheme://`, an authority containing `:` is userinfo
+        // even when the `@` is past the window
+        // (`https://user:hunter2`). Port exception, documented:
+        // a purely numeric tail is kept only when it is a
+        // plausible port (<= 65535, no leading zero) on a
+        // host-shaped authority (dotted host, `localhost`, or a
+        // bracketed literal) with no `@` — `example.com:8080`
+        // and `localhost:8080` are host:port, while
+        // `user:123456` (single label, numeric tail, no `@`)
+        // is a cut numeric password and redacts, as does any
+        // `user:pass@host` whatever the password's shape.
+        if text[i..].starts_with("://") {
+            let auth_start = i + 3;
+            let mut auth_end = auth_start;
+            while auth_end < bytes.len()
+                && bytes[auth_end] > b' '
+                && !matches!(
+                    bytes[auth_end],
+                    b'/' | b'?'
+                        | b'#'
+                        | b'"'
+                        | b'\''
+                        | b'<'
+                        | b'>'
+                        | b'`'
+                        | b','
+                        | b';'
+                        | b')'
+                        | b'}'
+                )
+            {
+                auth_end += 1;
+            }
+            let authority = &text[auth_start..auth_end];
+            // Bracketed host with no userinfo (`[::1]:8080`):
+            // its colons are address/port, never userinfo.
+            let bracketed_host = authority.starts_with('[')
+                && authority
+                    .find(']')
+                    .is_some_and(|close| !authority[..close].contains('@'));
+            if !bracketed_host {
+                if let Some(at) = authority.rfind('@') {
+                    let userinfo = &authority[..at];
+                    if let Some(colon) = userinfo.find(':') {
+                        let (user, pass) = (&userinfo[..colon], &userinfo[colon + 1..]);
+                        if !user.is_empty() && !pass.is_empty() {
+                            out.push_str("://[redacted]");
+                            out.push_str(&authority[at..]);
+                            i = auth_end;
+                            continue;
+                        }
+                    }
+                } else if let Some(colon) = authority.find(':') {
+                    let (user, pass) = (&authority[..colon], &authority[colon + 1..]);
+                    let numeric = !pass.is_empty() && pass.bytes().all(|b| b.is_ascii_digit());
+                    let host_shaped = user.contains('.') || user.eq_ignore_ascii_case("localhost");
+                    let port_exception = numeric
+                        && host_shaped
+                        && pass.len() <= 5
+                        && !(pass.len() > 1 && pass.starts_with('0'))
+                        && pass.parse::<u32>().is_ok_and(|p| p <= 65535);
+                    if !user.is_empty() && !pass.is_empty() && !port_exception {
+                        out.push_str("://[redacted]");
+                        i = auth_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        // Digest scheme word: its auth-param values redact for
+        // the rest of the window (see the param parse below).
+        if lower[i..].starts_with(b"digest")
+            && (i == 0 || !is_word_byte(bytes[i - 1]))
+            && bytes.get(i + 6).is_none_or(|b| !is_word_byte(*b))
+        {
+            digest_from = true;
+            out.push_str(&text[i..i + 6]);
+            i += 6;
+            continue;
+        }
+        // Auth-param assignment. The secret-bearing Digest
+        // params (`nonce`, `cnonce`, `opaque`, `response`)
+        // redact as params anywhere — a bare `nonce=...`
+        // fragment, a query string, a header tail with the
+        // scheme word cut off — not only after `Digest`. The
+        // remaining Digest params (username/realm/uri/qop/…)
+        // redact only in Digest context, where they are part
+        // of the credential exchange.
+        if (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_')
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let key_start = i;
+            while i < bytes.len() && is_word_byte(bytes[i]) {
+                i += 1;
+            }
+            let key = &lower[key_start..i];
+            // Unknown auth scheme (`Proxy-Authorization:
+            // Negotiate <token>`): the shared redactor consumes
+            // the scheme word as the header value and leaves the
+            // token standing as a benign tail. Keep header +
+            // scheme, redact the rest of the line. Known schemes
+            // keep their existing handling (Digest params above,
+            // Basic/Bearer value in the shared redactor).
+            if key.ends_with(b"authorization")
+                || key.ends_with(b"authenticate")
+                || key == b"authentication-info"
+            {
+                let mut j = i;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b':' {
+                    j += 1;
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    let scheme_start = j;
+                    while j < bytes.len() && is_word_byte(bytes[j]) {
+                        j += 1;
+                    }
+                    let scheme = &lower[scheme_start..j];
+                    if !scheme.is_empty()
+                        && !matches!(scheme, b"basic" | b"bearer" | b"digest" | b"token")
+                    {
+                        let mut k = j;
+                        while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+                            k += 1;
+                        }
+                        if k < bytes.len() && bytes[k] != b'\n' {
+                            out.push_str(&text[key_start..j]);
+                            out.push(' ');
+                            out.push_str(REDACTED_MARKER);
+                            while k < bytes.len() && bytes[k] != b'\n' {
+                                k += 1;
+                            }
+                            i = k;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let unconditional = matches!(
+                key,
+                b"nonce" | b"cnonce" | b"opaque" | b"response" | b"nextnonce" | b"rspauth"
+            );
+            let digest_param = digest_from
+                && matches!(
+                    key,
+                    b"username"
+                        | b"realm"
+                        | b"nonce"
+                        | b"uri"
+                        | b"response"
+                        | b"cnonce"
+                        | b"opaque"
+                        | b"qop"
+                        | b"nc"
+                        | b"algorithm"
+                        | b"stale"
+                        | b"domain"
+                );
+            if unconditional || digest_param {
+                let mut j = i;
+                // JSON-ish quoted key: `"nonce": "value"`.
+                if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                    j += 1;
+                }
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'=' || bytes[j] == b':') {
+                    j += 1;
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    let value_end = if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                        let quote = bytes[j];
+                        let mut k = j + 1;
+                        while k < bytes.len() {
+                            if bytes[k] == b'\\' {
+                                k += 2;
+                                continue;
+                            }
+                            if bytes[k] == quote {
+                                k += 1;
+                                break;
+                            }
+                            k += 1;
+                        }
+                        k.min(bytes.len())
+                    } else {
+                        let mut k = j;
+                        while k < bytes.len()
+                            && bytes[k] > b' '
+                            && !matches!(
+                                bytes[k],
+                                b',' | b';' | b'&' | b')' | b']' | b'}' | b'>' | b'"' | b'\''
+                            )
+                        {
+                            k += 1;
+                        }
+                        k
+                    };
+                    if value_end > j {
+                        out.push_str(&text[key_start..j]);
+                        out.push_str(REDACTED_MARKER);
+                        i = value_end;
+                        continue;
+                    }
+                }
+            }
+            out.push_str(&text[key_start..i]);
+            continue;
+        }
+        // Copy one char (byte index stays on a char boundary:
+        // every multi-byte step above stops at ASCII bytes).
+        let ch_len = text[i..].chars().next().map_or(1, |c| c.len_utf8());
+        out.push_str(&text[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+/// A planted `[redacted]` marker is not proof of redaction:
+/// `[redacted]hunter`, `[redacted]/hunter` and
+/// `hunter[redacted]` carry live residue glued to the marker.
+/// Legitimate marker placements are a value position
+/// (`token=[redacted]`, `nonce="[redacted]"`, `-p[redacted]`),
+/// userinfo (`://[redacted]@host`), a list item
+/// (`token=[redacted],nonce=[redacted]`), or punctuation
+/// closing around it (`([redacted])`). Anything alphanumeric
+/// glued to the marker outside those shapes is residue.
+fn marker_residue(text: &str) -> bool {
+    for (idx, _) in text.match_indices(REDACTED_MARKER) {
+        let token_start = text[..idx]
+            .rfind(char::is_whitespace)
+            .map(|p| p + text[p..].chars().next().map_or(1, |c| c.len_utf8()))
+            .unwrap_or(0);
+        let token_end = text[idx..]
+            .find(char::is_whitespace)
+            .map(|p| idx + p)
+            .unwrap_or(text.len());
+        let prefix = &text[token_start..idx];
+        let suffix = &text[idx + REDACTED_MARKER.len()..token_end];
+        // Alphanumeric glued before the marker is residue,
+        // except the `-p[redacted]` attached-password form
+        // the shared redactor itself emits.
+        let attached_p = prefix.len() >= 2
+            && prefix.len() <= 4
+            && prefix.starts_with('-')
+            && prefix[1..].chars().all(|c| c.is_ascii_alphabetic())
+            && prefix.ends_with('p');
+        if prefix.chars().last().is_some_and(|c| c.is_alphanumeric()) && !attached_p {
+            return true;
+        }
+        if suffix.is_empty() || suffix.starts_with('@') {
+            continue;
+        }
+        if let Some(rest) = suffix.strip_prefix([',', ';']) {
+            if rest.is_empty() || rest.starts_with(REDACTED_MARKER) {
+                continue;
+            }
+            // A following list assignment (`…,nonce=…`,
+            // `;theme=dark`) is a separate item, judged on
+            // its own; a bare word after the delimiter is
+            // glued residue (`token=[redacted],hunter`).
+            let key_len = rest
+                .find(['=', ':'])
+                .filter(|&p| {
+                    p > 0
+                        && rest[..p]
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                })
+                .unwrap_or(0);
+            if key_len > 0 {
+                continue;
+            }
+            return true;
+        }
+        // Closing punctuation only (`)`, `",`, `].`) is fine;
+        // anything alphanumeric in the suffix is residue.
+        if suffix.chars().any(|c| c.is_alphanumeric()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn placeholder_for(text: &str) -> String {
+    let mut p = "zxqplaceholderqxz".to_string();
+    while text.contains(&p) {
+        p.push('x');
+    }
+    p
+}
+
+/// Output cap for an uncapped scan of `text`: the shared
+/// redactor's cap is an output cap, and replacing a short
+/// value with `[redacted]` expands the text, so a cap of
+/// exactly the input length truncates the marker itself
+/// (`sync token=hunter2` at cap 18 came back
+/// `sync token=[redact`, which no marker check recognises).
+/// Six times the byte length bounds every token's expansion
+/// (`-p1` -> `-p[redacted]` is the worst ratio) with room.
+fn scan_cap_for(text: &str) -> usize {
+    text.len().saturating_mul(6).saturating_add(64)
+}
+
+/// Sentinel view: format/control runs collapse to one ZWSP
+/// instead of joining, preserving the "format char was the
+/// separator" signal (`password<ZWSP>hunter2` is key + value,
+/// which the shared redactor redacts whole; strip-joining it
+/// to `passwordhunter2` would launder it into a benign
+/// token). Whitespace controls stay separators. Collects
+/// until `cap` cleaned chars, like [`sanitize_wide`].
+fn sanitize_wide_sentinel(text: &str, cap: usize) -> String {
+    let mut out = String::new();
+    let mut cleaned = 0usize;
+    let mut in_format_run = false;
+    for c in text.chars() {
+        if cleaned >= cap {
+            break;
+        }
+        if matches!(c, '\t' | '\n' | '\r') {
+            out.push(' ');
+            cleaned += 1;
+            in_format_run = false;
+        } else if c.is_control() || is_format_char(c) {
+            if !in_format_run {
+                out.push('\u{200b}');
+                in_format_run = true;
+            }
+        } else {
+            out.push(c);
+            cleaned += 1;
+            in_format_run = false;
+        }
+    }
+    out
+}
+
+/// Did a scan of `scrubbed` (markers replaced by `placeholder`)
+/// consume anything beyond the placeholder itself? Token-pair
+/// comparison: a token that comes back as itself, or with
+/// exactly its placeholder swapped for the marker, or as a
+/// whole-token marker whose residue is only a key/separator
+/// (`session=<placeholder>;` under Cookie mode), consumed
+/// nothing live. Any other marker introduction consumed real
+/// credential material.
+fn scan_consumed_secret(scrubbed: &str, probed: &str, placeholder: &str) -> bool {
+    let before: Vec<&str> = scrubbed.split_whitespace().collect();
+    let after: Vec<&str> = probed.split_whitespace().collect();
+    if before.len() != after.len() {
+        // Token count moved (quoted spaced value collapsed,
+        // supplement ate a tail): a marker in the output of a
+        // scan whose input held no live shape we can account
+        // for token-by-token is treated as consumption.
+        return probed.contains(REDACTED_MARKER)
+            && probed != scrubbed.replace(placeholder, REDACTED_MARKER);
+    }
+    before.iter().zip(&after).any(|(s, p)| {
+        if s == p || !p.contains(REDACTED_MARKER) {
+            return false;
+        }
+        if !s.contains(placeholder) {
+            return true;
+        }
+        if *p == s.replace(placeholder, REDACTED_MARKER) {
+            return false;
+        }
+        if *p == REDACTED_MARKER {
+            let residue = s.replace(placeholder, "");
+            let value_part = match residue.rfind(['=', ':']) {
+                Some(pos) => &residue[pos + 1..],
+                None => residue.as_str(),
+            };
+            return value_part.chars().any(|c| c.is_alphanumeric())
+                && !(residue.len() <= 4
+                    && residue.starts_with('-')
+                    && residue[1..].chars().all(|c| c.is_ascii_alphabetic()));
+        }
+        true
+    })
+}
+
+/// Scan one scrubbed fragment (whole text, shield window, or
+/// single hint token) through supplement + shared redactor,
+/// uncapped, and report whether live material was consumed.
+fn fragment_consumes_secret(scrubbed: &str, placeholder: &str) -> bool {
+    let supplemented = redact_auth_supplement(scrubbed);
+    let probed = crate::unitfiles::redact_exec_capped(&supplemented, scan_cap_for(&supplemented));
+    // The supplement stage can itself consume the secret
+    // (nonce=…, userinfo, JWT) before the shared redactor
+    // runs; judge the combined output against the input.
+    scan_consumed_secret(scrubbed, &probed, placeholder)
+}
+
+/// Is the token after a marker a bare word that could be the
+/// live value the planted marker is shielding? Assignment
+/// items, options, paths and further markers are separate
+/// structure; a bare alphanumeric word is not. Returns the
+/// following token index and whether it sits behind a lone
+/// separator (`Cookie: [redacted] = hunter`), which is a
+/// value position even when the marker itself was produced
+/// by a real redaction.
+fn following_bare_token(tokens: &[&str], marker_idx: usize) -> Option<(usize, bool)> {
+    let mut next = marker_idx + 1;
+    let mut behind_separator = false;
+    while let Some(tok) = tokens.get(next) {
+        if tok
+            .chars()
+            .all(|c| matches!(c, '=' | ':' | ',' | ';' | '.' | ')' | ']' | '}' | '/'))
+        {
+            behind_separator = true;
+            next += 1;
+            continue;
+        }
+        break;
+    }
+    let tok = tokens.get(next)?;
+    if tok.contains(REDACTED_MARKER) {
+        return None;
+    }
+    let trimmed = tok.trim_start_matches(['"', '\'', '(', '[', '{']);
+    if trimmed.starts_with('-')
+        && trimmed[1..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '-')
+    {
+        return None; // next option, not a value continuation
+    }
+    // No assignment/path exemption: `ZQXW:tail`, `ZQXW=tail`
+    // and `ZQXW/tail` after a planted marker are the shielded
+    // value wearing structure. Provenance in verify_candidate
+    // already protects benign tails after a *real* redaction,
+    // so only planted-marker cases are repaired.
+    let glued_separator = trimmed.starts_with(['=', ':']);
+    trimmed
+        .trim_start_matches(['=', ':', '/'])
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric())
+        .then_some((next, behind_separator || glued_separator))
+}
+
+/// Credential-context hits for markers: scrub every marker
+/// to a placeholder and probe the context — never skip a
+/// window for containing a marker. A marker sitting in a
+/// credential-value position (the placeholder is consumed as
+/// the value, or the surrounding key/scheme says so) with a
+/// bare word after it may be shielding that word:
+/// `--password [redacted] hunter`, `Bearer [redacted] hunter`
+/// and `token=[redacted] hunter` are indistinguishable, in
+/// the candidate alone, from a legitimately redacted value
+/// followed by a benign word — provenance (was the marker
+/// planted in the original, or produced by redacting a real
+/// value?) decides, in [`verify_candidate`]. A marker
+/// terminated inside its token (`://[redacted]@host retry`)
+/// or followed by structure (assignment, option, end) is
+/// not a hit. Returns (marker token, following token,
+/// behind-separator) triples.
+fn marker_context_hits(
+    text: &str,
+    scrubbed: &str,
+    probed: &str,
+    placeholder: &str,
+) -> Vec<(usize, usize, bool)> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let scrubbed_tokens: Vec<&str> = scrubbed.split_whitespace().collect();
+    let probed_tokens: Vec<&str> = probed.split_whitespace().collect();
+    let aligned = tokens.len() == scrubbed_tokens.len() && tokens.len() == probed_tokens.len();
+    const CONTEXT_WORDS: &[&str] = &[
+        "--password",
+        "password",
+        "passwd",
+        "passphrase",
+        "--token",
+        "token",
+        "bearer",
+        "basic",
+        "digest",
+        "authorization",
+        "authorization:",
+        "proxy-authorization",
+        "proxy-authorization:",
+        "www-authenticate",
+        "www-authenticate:",
+        "proxy-authenticate",
+        "proxy-authenticate:",
+        "authentication-info",
+        "authentication-info:",
+        "cookie",
+        "cookie:",
+        "set-cookie",
+        "set-cookie:",
+        "session",
+        "secret",
+        "api-key",
+        "x-api-key",
+        "nonce",
+        "opaque",
+        "sid",
+        "csrf",
+        "xsrf",
+        "code",
+        "pass",
+        "pwd",
+        "pin",
+        "otp",
+        "totp",
+        "phpsessid",
+        "jsessionid",
+        "backupcode",
+        "--sid",
+        "--csrf",
+        "--xsrf",
+        "--code",
+        "--pass",
+        "--pwd",
+        "--pin",
+        "--otp",
+        "--totp",
+        "--phpsessid",
+        "--jsessionid",
+        "--backupcode",
+        "pw",
+        "jwt",
+        "sig",
+        "mfa",
+        "cert",
+        "api",
+        "user",
+        "auth",
+        "key",
+        "refresh",
+        "private",
+        "cookie",
+        "nonce",
+        "--api",
+        "--user-key",
+        "--auth",
+        "--key",
+        "--refresh",
+        "--private",
+        "--cookie",
+        "--nonce",
+        "--pw",
+        "--jwt",
+        "--sig",
+        "--mfa",
+        "--cert",
+        "-p",
+        "-u",
+        "--user",
+        "--proxy-user",
+        "--username",
+    ];
+    let mut hits = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        let Some(marker_at) = tok.rfind(REDACTED_MARKER) else {
+            continue;
+        };
+        let suffix = &tok[marker_at + REDACTED_MARKER.len()..];
+        // Terminated inside the token: userinfo host or a
+        // following list assignment closes the value.
+        if suffix.starts_with('@')
+            || (suffix.starts_with([',', ';'])
+                && suffix[1..].contains(['=', ':'])
+                && !suffix[1..].starts_with(REDACTED_MARKER))
+        {
+            continue;
+        }
+        if suffix.chars().any(|c| c.is_alphanumeric()) {
+            continue; // residue check already judged this
+        }
+        let Some((following, behind_separator)) = following_bare_token(&tokens, idx) else {
+            continue;
+        };
+        let prefix = &tok[..marker_at];
+        let prefix_lower = prefix.to_ascii_lowercase();
+        let assignment_value = (prefix.contains(['=', ':'])
+            || ((prefix.contains(['/', '\\'])
+                || ["%3a", "%2f", "%5c", "%252f", "%253a", "%255c"]
+                    .iter()
+                    .any(|sep| prefix_lower.contains(sep)))
+                && crate::unitfiles::slash_secret_key(prefix)))
+            && prefix.chars().any(|c| c.is_ascii_alphabetic());
+        let attached_p = prefix.len() >= 2
+            && prefix.len() <= 4
+            && prefix.starts_with('-')
+            && prefix.ends_with('p');
+        let prev_context = [idx.checked_sub(1), idx.checked_sub(2)]
+            .into_iter()
+            .flatten()
+            .any(|p| {
+                let prev = tokens[p]
+                    .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ',' | ';'))
+                    .to_ascii_lowercase();
+                CONTEXT_WORDS.contains(&prev.as_str())
+                    || crate::unitfiles::glued_secret_key(&prev)
+                    || crate::unitfiles::slash_secret_key(&prev)
+                    || prev.ends_with('=')
+                    || prev.ends_with(':')
+            });
+        let placeholder_consumed = aligned
+            && scrubbed_tokens[idx].contains(placeholder)
+            && !probed_tokens[idx].contains(placeholder)
+            && probed_tokens[idx].contains(REDACTED_MARKER);
+        if assignment_value || attached_p || prev_context || placeholder_consumed {
+            hits.push((idx, following, behind_separator));
+        }
+    }
+    hits
+}
+
+fn context_hits_for(text: &str) -> Vec<(usize, usize, bool)> {
+    let placeholder = placeholder_for(text);
+    let scrubbed = text.replace(REDACTED_MARKER, &placeholder);
+    let supplemented = redact_auth_supplement(&scrubbed);
+    let probed = crate::unitfiles::redact_exec_capped(&supplemented, scan_cap_for(&supplemented));
+    marker_context_hits(text, &scrubbed, &probed, &placeholder)
+}
+
+/// Why a text probes dirty, kept apart because the repair
+/// and the provenance judgement differ per reason.
+#[derive(Clone, Copy, Default)]
+struct ProbeReasons {
+    residue: bool,
+    consumed: bool,
+    context: bool,
+    context_separator: bool,
+    shield: bool,
+    hint: bool,
+}
+
+impl ProbeReasons {
+    fn any(&self) -> bool {
+        self.residue
+            || self.consumed
+            || self.context
+            || self.context_separator
+            || self.shield
+            || self.hint
+    }
+    fn context_only(&self) -> bool {
+        self.context
+            && !self.residue
+            && !self.consumed
+            && !self.context_separator
+            && !self.shield
+            && !self.hint
+    }
+}
+
+/// Does `text` carry a credential shape, live or shielded,
+/// and why? Judged on both the strip-joined cleaned view
+/// and the sentinel view (format char as separator), uncapped:
+/// the whole text through supplement + shared redactor,
+/// marker residue/context checks with markers scrubbed to a
+/// placeholder (no window is ever skipped for containing
+/// one), targeted windows behind pass-through shields
+/// (`-u`/`--user` next-arg, Cookie mode's one-token reach:
+/// `Cookie: session = hunter` and `-u password=hunter` ride
+/// through the whole-text scan), and standalone probing of
+/// credential-hint tokens a shield may have covered.
+fn probe_reasons(text: &str) -> ProbeReasons {
+    let cleaned = sanitize_wide(text, usize::MAX);
+    let mut reasons = ProbeReasons {
+        residue: marker_residue(&cleaned),
+        ..ProbeReasons::default()
+    };
+    let placeholder = placeholder_for(&cleaned);
+    let scrubbed = cleaned.replace(REDACTED_MARKER, &placeholder);
+    let supplemented = redact_auth_supplement(&scrubbed);
+    let probed = crate::unitfiles::redact_exec_capped(&supplemented, scan_cap_for(&supplemented));
+    reasons.consumed = scan_consumed_secret(&scrubbed, &probed, &placeholder);
+    let hits = marker_context_hits(&cleaned, &scrubbed, &probed, &placeholder);
+    reasons.context = !hits.is_empty();
+    reasons.context_separator = hits.iter().any(|h| h.2);
+    // Sentinel view: a format/control separator between key
+    // and value must judge as key + value, not join away.
+    let sentinel = sanitize_wide_sentinel(text, usize::MAX);
+    if sentinel != cleaned {
+        reasons.residue |= marker_residue(&sentinel);
+        let s_placeholder = placeholder_for(&sentinel);
+        let s_scrubbed = sentinel.replace(REDACTED_MARKER, &s_placeholder);
+        reasons.consumed |= fragment_consumes_secret(&s_scrubbed, &s_placeholder);
+    }
+    let tokens: Vec<&str> = scrubbed.split_whitespace().collect();
+    // Pass-through shields: probe the shielded argument(s)
+    // standalone, where the shield cannot cover them.
+    for (idx, tok) in tokens.iter().enumerate() {
+        let norm = tok
+            .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ',' | ';'))
+            .to_ascii_lowercase();
+        let shield = matches!(
+            norm.as_str(),
+            "-u" | "--user"
+                | "--proxy-user"
+                | "--username"
+                | "cookie:"
+                | "set-cookie:"
+                | "cookie="
+                | "set-cookie="
+        );
+        if !shield {
+            continue;
+        }
+        for width in 1..=6usize {
+            let Some(window) = tokens.get(idx + 1..idx + 1 + width) else {
+                break;
+            };
+            if fragment_consumes_secret(&window.join(" "), &placeholder) {
+                reasons.shield = true;
+            }
+        }
+    }
+    // Credential-hint tokens standalone: a nested assignment
+    // or userinfo token the whole scan passed through under
+    // some other context still judges itself.
+    const HINTS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "token",
+        "secret",
+        "cookie",
+        "session",
+        "authorization",
+        "bearer",
+        "basic",
+        "digest",
+        "nonce",
+        "opaque",
+        "cnonce",
+        "response",
+        "credential",
+        "private",
+        "apikey",
+        "api-key",
+        "api_key",
+        "jwt",
+        "sid",
+        "csrf",
+        "xsrf",
+        "code",
+        "pass",
+        "phpsessid",
+        "backupcode",
+        "pw",
+        "sig",
+        "mfa",
+        "cert",
+        "api",
+        "user",
+        "auth",
+        "key",
+        "refresh",
+        "private",
+        "cookie",
+        "nonce",
+        "totp",
+        "eyj",
+        "ghp_",
+        "github_pat_",
+        "sk-",
+        "akia",
+    ];
+    for tok in &tokens {
+        let lower = tok.to_ascii_lowercase();
+        let hint = HINTS.iter().any(|h| lower.contains(h))
+            || crate::unitfiles::glued_secret_key(tok)
+            || (tok.contains('@') && tok.contains(':'))
+            || (tok.contains('=') && lower.contains("key"));
+        if hint && fragment_consumes_secret(tok, &placeholder) {
+            reasons.hint = true;
+        }
+    }
+    reasons
+}
+
+fn credential_probe(text: &str) -> bool {
+    probe_reasons(text).any()
+}
+
+/// Supplement + shared-redactor candidate for `text`, from
+/// whichever view (strip-joined or sentinel) actually
+/// redacts: the cleaned view catches a key split by format
+/// chars (`nonce<ZWSP>=…`), the sentinel view catches a
+/// value separated by one (`password<ZWSP>hunter2`).
+fn redaction_candidate(text: &str) -> String {
+    let cleaned = sanitize_wide(text, usize::MAX);
+    let supplemented = redact_auth_supplement(&cleaned);
+    let candidate_clean =
+        crate::unitfiles::redact_exec_capped(&supplemented, scan_cap_for(&supplemented));
+    if candidate_clean.contains(REDACTED_MARKER) {
+        return candidate_clean;
+    }
+    let sentinel = sanitize_wide_sentinel(text, usize::MAX);
+    if sentinel != cleaned {
+        let supplemented = redact_auth_supplement(&sentinel);
+        let candidate_raw =
+            crate::unitfiles::redact_exec_capped(&supplemented, scan_cap_for(&supplemented));
+        if candidate_raw.contains(REDACTED_MARKER) {
+            return candidate_raw;
+        }
+    }
+    candidate_clean
+}
+
+/// One targeted repair of a dirty candidate: residue token
+/// to a marker, shielded window / hint token to its own
+/// redacted form, or the bare word behind a marker context
+/// to a marker. `None` when no targeted repair applies.
+fn repair_once(current: &str, reasons: &ProbeReasons) -> Option<String> {
+    let tokens: Vec<String> = current.split_whitespace().map(str::to_string).collect();
+    if reasons.residue {
+        let repaired: Vec<String> = tokens
+            .iter()
+            .map(|t| {
+                if t.contains(REDACTED_MARKER) && marker_residue(t) {
+                    REDACTED_MARKER.to_string()
+                } else {
+                    t.clone()
+                }
+            })
+            .collect();
+        if repaired != tokens {
+            return Some(repaired.join(" "));
+        }
+    }
+    let placeholder = placeholder_for(current);
+    if reasons.shield {
+        for (idx, tok) in tokens.iter().enumerate() {
+            let norm = tok
+                .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ',' | ';'))
+                .to_ascii_lowercase();
+            if !matches!(
+                norm.as_str(),
+                "-u" | "--user"
+                    | "--proxy-user"
+                    | "--username"
+                    | "cookie:"
+                    | "set-cookie:"
+                    | "cookie="
+                    | "set-cookie="
+            ) {
+                continue;
+            }
+            for width in 1..=6usize {
+                let Some(window) = tokens.get(idx + 1..idx + 1 + width) else {
+                    break;
+                };
+                let joined = window.join(" ");
+                let scrubbed = joined.replace(REDACTED_MARKER, &placeholder);
+                if fragment_consumes_secret(&scrubbed, &placeholder) {
+                    let replacement = redaction_candidate(&joined);
+                    let replacement = if credential_probe(&replacement) {
+                        REDACTED_MARKER.to_string()
+                    } else {
+                        replacement
+                    };
+                    let mut repaired: Vec<String> = tokens[..=idx].to_vec();
+                    repaired.push(replacement);
+                    repaired.extend_from_slice(&tokens[idx + 1 + width..]);
+                    return Some(repaired.join(" "));
+                }
+            }
+        }
+    }
+    if reasons.hint {
+        for (idx, tok) in tokens.iter().enumerate() {
+            let scrubbed = tok.replace(REDACTED_MARKER, &placeholder);
+            if fragment_consumes_secret(&scrubbed, &placeholder) {
+                let replacement = redaction_candidate(tok);
+                let replacement = if credential_probe(&replacement) {
+                    REDACTED_MARKER.to_string()
+                } else {
+                    replacement
+                };
+                let mut repaired = tokens.clone();
+                repaired[idx] = replacement;
+                return Some(repaired.join(" "));
+            }
+        }
+    }
+    if reasons.context || reasons.context_separator {
+        if let Some(&(_, following, _)) = context_hits_for(current).first() {
+            let mut repaired = tokens.clone();
+            if following < repaired.len() {
+                repaired[following] = REDACTED_MARKER.to_string();
+                return Some(repaired.join(" "));
+            }
+        }
+    }
+    None
+}
+
+/// Verify a redaction candidate against its provenance. A
+/// candidate dirty only for marker-context (a bare word
+/// after a redacted value) is accepted when the original
+/// had no planted marker context: the marker was produced
+/// by redacting a real value and the word is benign tail
+/// (`password=hunter2 tail`). When the original marker was
+/// planted (`token=[redacted] hunter2`), or the word sits
+/// behind a separator (`Cookie: [redacted] = hunter2`), the
+/// word is repaired to a marker. Shielded/hint/residue
+/// dirt is repaired token-targeted; anything unrepairable
+/// collapses to the whole-field marker rather than leak.
+fn verify_candidate_planted(
+    candidate: &str,
+    _original: &ProbeReasons,
+    planted: bool,
+    original_planted_cred: bool,
+) -> String {
+    let mut current = candidate.to_string();
+    if planted {
+        // Planted marker shielding a following token: repair
+        // it, in one O(tokens) pass. This is the closure of
+        // the old repair-and-recurse loop (which rescanned
+        // and walked back over marker runs, O(tokens^2)):
+        // a marker in credential position repairs the next
+        // bare token; when the credential source is the
+        // preceding non-marker token (`foo= [redacted] a b`,
+        // `sid [redacted] a b`) the repaired token is itself
+        // a marker in that same context, so the chain
+        // continues, while a marker whose only credential
+        // signal is its own separator (`token=[redacted] a`)
+        // repairs exactly one token. A non-alphanumeric
+        // token or a fresh non-marker token resets the
+        // context, exactly as the recursive form judged it.
+        // Bare short keys (`sid`, `csrf`, `code`, `pass`,
+        // `phpsessid`, `backupcode`, ...) are credential
+        // position too, matched by segment so `--sid` and
+        // `connect.sid` count but a substring does not.
+        let cred_prev = |t: &str| {
+            // Long credential words keep the old substring
+            // judgement; short keys match by segment below.
+            let lower = t.to_ascii_lowercase();
+            crate::unitfiles::glued_secret_key(t)
+                || crate::unitfiles::slash_secret_key(t)
+                || t.contains(['=', ':'])
+                || [
+                    "bearer",
+                    "basic",
+                    "digest",
+                    "token",
+                    "password",
+                    "secret",
+                    "authorization",
+                    "cookie",
+                    "session",
+                    "credential",
+                    "passphrase",
+                    "phpsessid",
+                    "backupcode",
+                ]
+                .iter()
+                .any(|w| lower.contains(w))
+                || lower
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|seg| {
+                        matches!(
+                            seg,
+                            "bearer"
+                                | "basic"
+                                | "digest"
+                                | "token"
+                                | "password"
+                                | "passwd"
+                                | "passphrase"
+                                | "secret"
+                                | "authorization"
+                                | "cookie"
+                                | "session"
+                                | "credential"
+                                | "auth"
+                                | "api"
+                                | "key"
+                                | "nonce"
+                                | "opaque"
+                                | "sid"
+                                | "csrf"
+                                | "xsrf"
+                                | "code"
+                                | "pass"
+                                | "pwd"
+                                | "pin"
+                                | "otp"
+                                | "totp"
+                                | "phpsessid"
+                                | "jsessionid"
+                                | "backupcode"
+                                | "jwt"
+                                | "pw"
+                                | "sig"
+                                | "mfa"
+                                | "cert"
+                                | "private"
+                                | "user"
+                                | "refresh"
+                        )
+                    })
+        };
+        let toks: Vec<&str> = candidate.split_whitespace().collect();
+        let mut repaired: Vec<String> = toks.iter().map(|s| s.to_string()).collect();
+        let mut changed = false;
+        let mut last_non_marker: Option<&str> = None;
+        // Whether the next bare token is shielded, and
+        // whether repairing it keeps the chain alive.
+        let mut trigger: Option<bool> = None;
+        let mut first_marker = true;
+        for (idx, tok) in toks.iter().enumerate() {
+            if tok.contains(REDACTED_MARKER) {
+                let prev_cred = last_non_marker.is_some_and(cred_prev);
+                // Slash / percent separator before the marker
+                // (`mysid/[redacted] hunter2`,
+                // `mysid%3A[redacted] hunter2`) is credential
+                // position too; a benign path prefix
+                // (`theme/[redacted] news`) is not.
+                let prefix = tok.split(REDACTED_MARKER).next().unwrap_or("");
+                let prefix_lower = prefix.to_ascii_lowercase();
+                let slash_cred = (prefix.contains(['/', '\\'])
+                    || ["%3a", "%2f", "%5c", "%252f", "%253a", "%255c"]
+                        .iter()
+                        .any(|sep| prefix_lower.contains(sep)))
+                    && crate::unitfiles::slash_secret_key(prefix);
+                trigger = if prev_cred || tok.contains(['=', ':']) || slash_cred {
+                    Some(prev_cred)
+                } else if first_marker && original_planted_cred {
+                    // Candidate collapsed to a bare marker
+                    // (`sid%3A[redacted] hunter2` -> `[redacted]
+                    // hunter2`), losing the credential prefix:
+                    // provenance from the original still
+                    // repairs the follower.
+                    Some(false)
+                } else {
+                    None
+                };
+                first_marker = false;
+                continue;
+            }
+            if let Some(continuing) = trigger.take() {
+                if tok.chars().any(|c| c.is_alphanumeric()) {
+                    repaired[idx] = REDACTED_MARKER.to_string();
+                    changed = true;
+                    if continuing {
+                        trigger = Some(true);
+                    }
+                    continue;
+                }
+            }
+            last_non_marker = Some(tok);
+        }
+        if changed {
+            current = repaired.join(" ");
+        }
+    }
+    if !planted {
+        let r = probe_reasons(candidate);
+        // Consumed waiver only when the original itself
+        // consumed live material (marker is ours), never
+        // for planted input (planted branch above).
+        if !r.residue
+            && (!r.consumed || _original.consumed)
+            && !r.shield
+            && !r.hint
+            && !r.context_separator
+        {
+            return candidate.to_string();
+        }
+    }
+    for _ in 0..8 {
+        let reasons = probe_reasons(&current);
+        if !reasons.any() {
+            return current;
+        }
+        if reasons.context_only() && !planted {
+            return current;
+        }
+        match repair_once(&current, &reasons) {
+            Some(repaired) if repaired != current => current = repaired,
+            _ => break,
+        }
+    }
+    let reasons = probe_reasons(&current);
+    if !reasons.any() || (reasons.context_only() && !planted) {
+        current
+    } else {
+        REDACTED_MARKER.into()
+    }
+}
+
+/// Was a marker in the original planted in credential
+/// position (exact/glued key on an assignment, slash,
+/// backslash or percent separator, or a credential word
+/// before it)? Provenance for candidates that collapse to
+/// a bare marker and lose the prefix.
+fn planted_marker_cred_context(text: &str) -> bool {
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    toks.iter().enumerate().any(|(idx, tok)| {
+        if !tok.contains(REDACTED_MARKER) {
+            return false;
+        }
+        let prefix = tok.split(REDACTED_MARKER).next().unwrap_or("");
+        let lower = prefix.to_ascii_lowercase();
+        let prefix_cred = (prefix.contains(['=', ':', '/', '\\'])
+            || ["%3a", "%2f", "%5c", "%252f", "%253a", "%255c"]
+                .iter()
+                .any(|sep| lower.contains(sep)))
+            && crate::unitfiles::slash_secret_key(prefix);
+        let prev_cred = idx > 0 && {
+            let prev = toks[idx - 1]
+                .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ',' | ';'))
+                .to_ascii_lowercase();
+            crate::unitfiles::slash_secret_key(&prev)
+                || prev.ends_with(['=', ':'])
+                || [
+                    "bearer",
+                    "basic",
+                    "digest",
+                    "token",
+                    "password",
+                    "secret",
+                    "authorization",
+                    "cookie",
+                    "session",
+                    "api",
+                    "user",
+                    "auth",
+                    "key",
+                    "refresh",
+                    "private",
+                    "nonce",
+                    "sid",
+                    "csrf",
+                    "code",
+                    "pass",
+                    "backupcode",
+                    "phpsessid",
+                ]
+                .contains(&prev.as_str())
+        };
+        prefix_cred || prev_cred
+    })
+}
+
+/// Redact a field already cleaned and capped to exactly what
+/// will be retained/displayed, guaranteeing the retained
+/// region was actually scanned. Detection is uncapped (no
+/// short-field shortcut — a multi-byte prefix or a long
+/// single token must not push the credential past the scan,
+/// and a six-token spaced assignment is judged whole). A
+/// field with no credential shape returns verbatim;
+/// otherwise the candidate is verified with provenance and
+/// repaired token-targeted where a shield, planted marker
+/// or spaced Cookie assignment left live material behind.
+/// Input is bounded fail-closed: retained callers cap at
+/// 4096 chars, so a field past a generous 16384-char bound
+/// collapses to the marker rather than probing unbounded
+/// hand-built input.
+pub(crate) fn redact_retained(retained: &str) -> String {
+    if retained.is_empty() {
+        return String::new();
+    }
+    if retained.char_indices().nth(16384).is_some() {
+        return REDACTED_MARKER.into();
+    }
+    let original = probe_reasons(retained);
+    if !original.any() {
+        return retained.to_string();
+    }
+    verify_candidate_planted(
+        &redaction_candidate(retained),
+        &original,
+        retained.contains(REDACTED_MARKER),
+        planted_marker_cred_context(retained),
+    )
+}
+
+/// Unified display redaction pipeline, the one path every
+/// display/export/Debug sink should take: sanitize-wide
+/// strip-join (format/control padding cannot push a
+/// credential out of the window, a control splitting a key
+/// cannot shield it) over a scan window extending
+/// [`REDACT_SCAN_EXTRA`] chars past `cap`, supplement, shared
+/// redactor over the whole scan window (`cap + 8192`, not its
+/// 512-char default), cap the redacted result to `cap` chars,
+/// then verify the retained region with provenance so
+/// pass-through contexts and planted markers cannot leak
+/// into the capped field, while a benign tail after a real
+/// redaction survives. The sentinel view runs alongside so a
+/// format char used as the key/value separator still judges
+/// as key + value. `exec` selects the argv form
+/// (whitespace-normalising even when benign); otherwise
+/// benign free text keeps its spacing.
+pub(crate) fn redact_display_capped(text: &str, cap: usize, exec: bool) -> String {
+    if cap == 0 {
+        return String::new();
+    }
+    let scan_cap = cap.saturating_add(REDACT_SCAN_EXTRA);
+    let window = sanitize_wide(text, scan_cap);
+    let supplemented = redact_auth_supplement(&window);
+    let redacted = crate::unitfiles::redact_exec_capped(&supplemented, scan_cap);
+    let chosen = if redacted.contains(REDACTED_MARKER) {
+        redacted
+    } else {
+        // Sentinel view: `password<ZWSP>hunter2` strip-joins
+        // to a benign token in the cleaned view; judged with
+        // the separator preserved it is key + value.
+        let sentinel = sanitize_wide_sentinel(text, scan_cap);
+        let raw_redacted = if sentinel != window {
+            let supplemented = redact_auth_supplement(&sentinel);
+            crate::unitfiles::redact_exec_capped(&supplemented, scan_cap)
+        } else {
+            String::new()
+        };
+        if raw_redacted.contains(REDACTED_MARKER) {
+            raw_redacted
+        } else if exec {
+            redacted
+        } else {
+            window.clone()
+        }
+    };
+    let capped: String = chosen.chars().take(cap).collect();
+    // Provenance from the scan window: was a marker context
+    // planted in the original, or produced by redaction?
+    let original = probe_reasons(&window);
+    let verified = verify_candidate_planted(
+        &capped,
+        &original,
+        window.contains(REDACTED_MARKER),
+        planted_marker_cred_context(&window),
+    );
+    verified.chars().take(cap).collect()
+}
+
+/// Free-text display redaction capped to `cap` chars; see
+/// [`redact_display_capped`].
+pub fn redact_display_text(text: &str, cap: usize) -> String {
+    redact_display_capped(text, cap, false)
+}
+
 pub fn serialize_prefs(p: &Prefs) -> String {
     let theme = match p.theme {
         Some(ThemeChoice::Light) => "light",
@@ -239,7 +1614,12 @@ pub fn serialize_prefs(p: &Prefs) -> String {
         "# crabby-services preferences\ntheme={theme}\nfilter={}\nlocale={}\nquery={}\nselected={}\n",
         filter_name(p.filter),
         p.locale.code(),
-        sanitize_text(&p.query, 200),
+        // The persisted query is a durable sink: a
+        // credential-shaped search (`password=…` typed into
+        // search) must not be written to disk verbatim.
+        // Redact over the scan window past the 200-char cap,
+        // then cap; benign queries keep their exact spacing.
+        redact_display_capped(&p.query, 200, false),
         // A selected id that is not a valid service id (or would
         // truncate into a different one) is dropped, not persisted.
         p.selected
@@ -258,7 +1638,21 @@ pub fn parse_prefs(text: &str) -> Prefs {
     // but mints no verdict. Query is data, so its edge spaces are
     // preserved exactly as the writer emitted them.
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for line in text.split('\n').take(1024) {
+    // Byte budget, not a line count: the old 1024-line cap made
+    // a recognisable prefs file (load cap 64 KiB, blank lines
+    // allowed by `looks_like_prefs`) silently lose every key
+    // after 1024 blank lines. Scanning stops once past the
+    // same 64 KiB the file path enforces, so hostile text is
+    // still bounded; the first line is always examined so a
+    // single over-long query still sanitises to its cap.
+    let mut scanned = 0usize;
+    for (i, line) in text.split('\n').enumerate() {
+        scanned = scanned
+            .saturating_add(line.len())
+            .saturating_add(usize::from(i > 0));
+        if i > 0 && scanned > PREFS_MAX_BYTES {
+            break;
+        }
         if line.contains('\r') {
             continue;
         }
@@ -290,7 +1684,10 @@ pub fn parse_prefs(text: &str) -> Prefs {
                     _ => Locale::En,
                 }
             }
-            "query" => p.query = sanitize_text(v, 200),
+            // Same redaction as the writer: a planted prefs
+            // file must not restore a credential-shaped query
+            // into the search box verbatim.
+            "query" => p.query = redact_display_capped(v, 200, false),
             "selected" if !v.is_empty() => {
                 // Exact valid id only: a path/flag-shaped or
                 // over-long value must not truncate into a
@@ -439,10 +1836,12 @@ fn check_existing_prefs(path: &std::path::Path) -> Result<(), String> {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => {
+            // Debug-escape the path: it comes from the
+            // environment and may carry control/newline bytes
+            // that must not inject into the error message.
             return Err(format!(
-                "refusing to overwrite preferences path {}: {e}",
-                path.display()
-            ))
+                "refusing to overwrite preferences path {path:?}: {e}"
+            ));
         }
     };
     if existing.len() > PREFS_MAX_BYTES {
@@ -505,24 +1904,44 @@ fn load_prefs_at(path: &std::path::Path) -> Prefs {
     }
 }
 
+/// Create the prefs parent directory if needed. Refuses a
+/// symlinked parent chain (writing through
+/// `~/.config/crabby-services -> elsewhere` would drop the
+/// prefs file, and rename over a file, in a directory the user
+/// never chose), and a leaf directory we create is owner-only
+/// on Unix rather than umask-default world-readable — the
+/// 0600 file inside does not help if the directory listing
+/// and temp names are visible to everyone. A pre-existing
+/// directory's permissions are the user's choice and are
+/// left alone.
+fn ensure_prefs_parent(path: &std::path::Path) -> Result<(), String> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if !prefs_parent_chain_ok(path) {
+        return Err("refusing to save preferences through a symlinked directory".into());
+    }
+    #[cfg(unix)]
+    let leaf_existed = std::fs::symlink_metadata(parent).is_ok();
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    // Re-check the whole chain after creation: an ancestor
+    // swapped between the first check and create_dir_all
+    // redirects where the directory (and rename) lands.
+    if !prefs_parent_chain_ok(path) {
+        return Err("preferences directory is not a real directory".into());
+    }
+    #[cfg(unix)]
+    if !leaf_existed {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub fn save_prefs(p: &Prefs) -> Result<(), String> {
     let path = prefs_path().ok_or("no HOME for preferences")?;
-    // Refuse a symlinked parent component chain tail: writing
-    // through ~/.config/crabby-services -> elsewhere would drop
-    // the prefs file (and rename over a file) in a directory the
-    // user never chose. Existing parents must be real dirs.
-    if let Some(parent) = path.parent() {
-        if !prefs_parent_chain_ok(&path) {
-            return Err("refusing to save preferences through a symlinked directory".into());
-        }
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        // Re-check the whole chain after creation: an ancestor
-        // swapped between the first check and create_dir_all
-        // redirects where the directory (and rename) lands.
-        if !prefs_parent_chain_ok(&path) {
-            return Err("preferences directory is not a real directory".into());
-        }
-    }
+    ensure_prefs_parent(&path)?;
     // Never rename over an existing non-regular file, and never
     // clobber a regular file that is not recognisably ours when
     // the env override points somewhere unexpected: an existing
@@ -657,12 +2076,41 @@ pub fn export_csv(services: &[Service]) -> String {
         let startup = s.startup.label().to_ascii_lowercase();
         let pid = s.main_pid.map(|p| p.to_string()).unwrap_or_default();
         let domain = s.launchd_domain.map(|d| d.label()).unwrap_or_default();
-        let name = crate::unitfiles::redact_free_text(&s.name);
-        let description = crate::unitfiles::redact_free_text(&s.description);
-        let id = crate::unitfiles::redact_free_text(&s.id);
-        let load_state = crate::unitfiles::redact_free_text(&s.load_state);
-        let active_state = crate::unitfiles::redact_free_text(&s.active_state);
-        let sub_state = crate::unitfiles::redact_free_text(&s.sub_state);
+        // Redact-before-cap on the original field: the
+        // unified pipeline scans past the 4096-char retained
+        // region (sanitize-wide, so format-char padding
+        // pulling a credential into the retained region is
+        // seen, and a credential straddling the cap is
+        // judged whole), then caps. Only when that scan
+        // found nothing to redact is the CSV-structural form
+        // (tab/CR/LF kept for `csv_field` quoting/formula
+        // guards) retained, and only after `redact_retained`
+        // verifies exactly that retained form clean.
+        let field = |text: &str| {
+            let redacted = redact_display_capped(text, 4096, false);
+            if redacted.contains("[redact") {
+                return redacted;
+            }
+            let retained: String = text
+                .chars()
+                .filter(|c| {
+                    matches!(c, '\t' | '\r' | '\n') || (!c.is_control() && !is_format_char(*c))
+                })
+                .take(4096)
+                .collect();
+            let verified = redact_retained(&retained);
+            if verified == retained {
+                retained
+            } else {
+                sanitize_text(&verified, 4096)
+            }
+        };
+        let name = field(&s.name);
+        let description = field(&s.description);
+        let id = field(&s.id);
+        let load_state = field(&s.load_state);
+        let active_state = field(&s.active_state);
+        let sub_state = field(&s.sub_state);
         let row: [&str; 11] = [
             &id,
             &name,
@@ -723,7 +2171,16 @@ pub fn health(services: &[Service]) -> Health {
     } else {
         // Not "all healthy": stopped/paused/masked services are in
         // this list too, and state alone does not prove health.
-        "no failed or unknown-state services".to_string()
+        // Paused/masked counts ride along so the verdict does
+        // not read as a clean bill for a list containing them.
+        let mut verdict = "no failed or unknown-state services".to_string();
+        if counts.paused > 0 {
+            verdict.push_str(&format!("; {} paused", counts.paused));
+        }
+        if masked > 0 {
+            verdict.push_str(&format!("; {masked} masked"));
+        }
+        verdict
     };
     Health {
         captured_at: crate::now_unix_secs(),
@@ -1162,5 +2619,489 @@ mod services5_resume1_tests {
         );
         assert!(!prefs_parent_chain_ok(&base.join("link/prefs.txt")));
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod audit_resume1_tests {
+    use super::*;
+
+    #[test]
+    fn locale_length_capped() {
+        assert_eq!(parse_locale(&format!("en-{}", "a".repeat(200))), None);
+        assert_eq!(parse_locale("en_US.UTF-8"), Some(Locale::En));
+    }
+
+    #[test]
+    fn prefs_keys_after_many_blank_lines_still_parse() {
+        // Recognisable prefs (blank lines allowed, within the
+        // 64 KiB load cap) must not lose keys past line 1024.
+        let text = format!("{}theme=dark\nquery=ssh\n", "\n".repeat(2000));
+        assert!(looks_like_prefs(text.as_bytes()));
+        let p = parse_prefs(&text);
+        assert_eq!(p.theme, Some(ThemeChoice::Dark));
+        assert_eq!(p.query, "ssh");
+        // Past the byte budget scanning stops: keys after a
+        // huge filler line are not reached.
+        let text = format!("{}\ntheme=dark\n", "x".repeat(PREFS_MAX_BYTES + 1));
+        assert_eq!(parse_prefs(&text).theme, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prefs_parent_created_owner_only_existing_untouched() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = std::env::temp_dir().join(format!(
+            "crabby-services-audit-prefs-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let path = base.join("cfg/prefs.txt");
+        ensure_prefs_parent(&path).unwrap();
+        let mode = std::fs::metadata(base.join("cfg"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "new prefs dir is owner-only");
+        // A pre-existing directory keeps the user's permissions.
+        std::fs::set_permissions(base.join("cfg"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_prefs_parent(&path).unwrap();
+        let mode = std::fs::metadata(base.join("cfg"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    fn csv_with_description(desc: String) -> String {
+        let mut svcs = crate::demo_services();
+        svcs[0].description = desc;
+        export_csv(&svcs)
+    }
+
+    #[test]
+    fn export_redacts_credential_past_scan_prefix() {
+        // Padding past the shared redactor's scan prefix must
+        // not let a late credential ride the original field
+        // into the CSV (retained region is 4096 chars).
+        let pad = "ordinary words here ".repeat(60); // >1200 chars
+        for shape in [
+            "password=hunter2",
+            "Authorization: Basic hunter2",
+            "Authorization: Digest hunter2",
+            "Authorization: Bearer hunter2",
+            "bearer=hunter2",
+            "Bearer hunter2",
+            "password = hunter2",
+            "password=\"hunter2 secret\"",
+            "password=\\\"hunter2\\\"",
+            "https://user:hunter2@example.invalid/x",
+            "pass%77ord=hunter2",
+            "api%2dkey=hunter2",
+            "Cookie: session=hunter2",
+            "-u user:hunter2",
+        ] {
+            let csv = csv_with_description(format!("{pad}{shape}"));
+            assert!(!csv.contains("hunter2"), "{shape}: {csv}");
+        }
+        // Format-char padding pulling the credential into the
+        // retained region is judged on the retained form.
+        let csv = csv_with_description(format!("{}password=hunter2", "\u{200b} ".repeat(2000)));
+        assert!(!csv.contains("hunter2"), "{csv}");
+    }
+
+    #[test]
+    fn export_user_option_pass_through_and_clean_long_field() {
+        // `--user` makes the shared redactor pass the next
+        // argument through as a bare user name, even when it
+        // is itself a credential assignment.
+        let csv = csv_with_description("--user password=hunter2".into());
+        assert!(!csv.contains("hunter2"), "{csv}");
+        let csv = csv_with_description("--user alice token=abc123 password=hunter2".into());
+        assert!(!csv.contains("hunter2"), "{csv}");
+        // A clean long field is retained past 512 chars, not
+        // truncated by the redaction path.
+        let long = "lorem ipsum dolor sit amet ".repeat(60);
+        let csv = csv_with_description(long.clone());
+        assert!(csv.contains(long.trim_end()), "clean field retained");
+    }
+
+    #[test]
+    fn export_redacted_field_keeps_context() {
+        // A marker produced by redacting a real value keeps
+        // its context, benign tail included (provenance: the
+        // original held no planted marker).
+        let csv = csv_with_description("Cron token=hunter2 nightly".into());
+        assert!(csv.contains("Cron token=[redacted] nightly"), "{csv}");
+        let csv = csv_with_description("Authorization: Bearer hunter2 ok".into());
+        assert!(csv.contains("Bearer [redacted] ok"), "{csv}");
+        assert!(!csv.contains("hunter2"), "{csv}");
+        // A planted marker shielding a bare word does not:
+        // the word is repaired away.
+        let csv = csv_with_description("Cron token=[redacted] hunter2".into());
+        assert!(!csv.contains("hunter2"), "{csv}");
+    }
+
+    #[test]
+    fn prefs_debug_redacts_query_and_selected() {
+        let p = Prefs {
+            query: "password=hunter2".into(),
+            selected: Some("token=hunter2".into()),
+            ..Prefs::default()
+        };
+        let dbg = format!("{p:?}");
+        assert!(!dbg.contains("hunter2"), "{dbg}");
+    }
+
+    #[test]
+    fn health_verdict_mentions_masked_and_paused() {
+        let mut svcs = crate::demo_services();
+        for s in &mut svcs {
+            s.state = ServiceState::Stopped;
+            s.startup = Startup::Manual;
+        }
+        svcs[0].startup = Startup::Masked;
+        svcs[1].state = ServiceState::Paused;
+        let h = health(&svcs);
+        assert_eq!(h.masked, 1);
+        assert!(h.verdict.contains("1 masked"), "{}", h.verdict);
+        assert!(h.verdict.contains("1 paused"), "{}", h.verdict);
+    }
+}
+
+#[cfg(test)]
+mod services_residuals_tests {
+    use super::*;
+
+    #[test]
+    fn planted_marker_and_cookie_spaced_do_not_leak() {
+        // A planted marker is not proof of redaction, and a
+        // spaced Cookie assignment rides through Cookie mode's
+        // one-token reach: none of these may keep `hunter2`
+        // (whole-field collapse is acceptable).
+        for shape in [
+            "[redacted]hunter2",
+            "[redacted]/hunter2",
+            "--password [redacted] hunter2",
+            "Bearer [redacted] hunter2",
+            "token=[redacted] hunter2",
+            "Cookie: session = hunter2",
+            "Cookie: session= hunter2",
+            "Cookie: session =hunter2",
+            "-u password=hunter2",
+            "--user session = hunter2",
+        ] {
+            for out in [
+                redact_display_text(shape, 512),
+                redact_display_capped(shape, 512, true),
+                redact_retained(shape),
+            ] {
+                assert!(!out.contains("hunter2"), "{shape:?} -> {out:?}");
+            }
+        }
+        // Terminated legit markers keep their context.
+        assert_eq!(
+            redact_display_text("token=hunter2", 512),
+            "token=[redacted]"
+        );
+        assert_eq!(
+            redact_display_text("see https://user:hunter2@example.com/x retry", 512),
+            "see https://[redacted]@example.com/x retry"
+        );
+        assert_eq!(
+            redact_display_text("the [redacted] file", 512),
+            "the [redacted] file"
+        );
+    }
+
+    #[test]
+    fn detection_uncapped_no_short_circuit() {
+        // Multi-byte prefix (byte length past the old scan
+        // cap while char length stayed under the shortcut),
+        // marker straddling the old 512 output cap, a long
+        // single token, and a six-token spaced assignment.
+        for shape in [
+            format!("{} password=hunter2", "é".repeat(300)),
+            format!("{} password=hunter2", "x".repeat(493)),
+            format!("{}password=hunter2", "x".repeat(700)),
+            "password = = = = hunter2".to_string(),
+            format!("{} password = = = = hunter2", "pad ".repeat(200)),
+        ] {
+            for out in [redact_retained(&shape), redact_display_text(&shape, 4096)] {
+                assert!(!out.contains("hunter2"), "{shape:.40} -> {out:.80}");
+            }
+        }
+    }
+
+    #[test]
+    fn supplement_digest_anywhere_jwt_userinfo() {
+        // Digest secret params as bare params anywhere.
+        for shape in [
+            "nonce=hunter2value",
+            "opaque=\"hunter2value\"",
+            "x?cnonce=hunter2value&y=1",
+            "response = hunter2value",
+            "--nonce=hunter2value",
+            "\"nonce\": \"hunter2value\"",
+        ] {
+            let out = redact_display_text(shape, 512);
+            assert!(!out.contains("hunter2"), "{shape} -> {out}");
+        }
+        // One-dot JWT, case-flipped head, parenthesised.
+        for shape in [
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0",
+            "EYJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0",
+            "(eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0)",
+            "jwt=(eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0) retry",
+        ] {
+            let out = redact_display_text(shape, 512);
+            assert!(!out.contains("eyJ"), "{shape} -> {out}");
+            assert!(!out.contains("EYJ"), "{shape} -> {out}");
+        }
+        // Userinfo without `@`, numeric password included;
+        // documented port exception for host-shaped authority.
+        for shape in [
+            "https://user:hunter2",
+            "https://user:123456",
+            "https://user:123456@example.com/x",
+            "https://myhost:8080",
+        ] {
+            let out = redact_display_text(shape, 512);
+            assert!(!out.contains("hunter2"), "{shape} -> {out}");
+            assert!(!out.contains("123456"), "{shape} -> {out}");
+            assert!(!out.contains(":8080"), "{shape} -> {out}");
+        }
+        for benign in [
+            "see https://example.com:8080/path monkey=banana",
+            "see https://localhost:8080/path",
+            "see https://127.0.0.1:8080/path",
+            "see https://[::1]:8080/path",
+        ] {
+            let out = redact_display_text(benign, 512);
+            assert!(out.contains(":8080"), "{benign} -> {out}");
+        }
+    }
+
+    #[test]
+    fn export_scans_past_4096_and_prefs_query_redacted() {
+        let mut svcs = crate::demo_services();
+        // Credential straddling the 4096 retained cap.
+        svcs[0].description = format!("{} password=hunter2", "x".repeat(4080));
+        let csv = export_csv(&svcs);
+        assert!(!csv.contains("hunter2"), "{csv:.200}");
+        // Format padding past the cap pulling the credential
+        // into the retained region (sanitize-wide).
+        svcs[0].description = format!("{}password=hunter2", "\u{200b}".repeat(6000));
+        let csv = export_csv(&svcs);
+        assert!(!csv.contains("hunter2"), "{csv:.200}");
+        // Benign CSV structure survives the scan.
+        svcs[0].description = "a\tb".into();
+        assert!(export_csv(&svcs).contains("\"a\tb\""));
+
+        // Serialize/parse/Debug never carry a credential query.
+        let p = Prefs {
+            query: "password=hunter2".into(),
+            ..Prefs::default()
+        };
+        let text = serialize_prefs(&p);
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!parse_prefs("query=password=hunter2\n")
+            .query
+            .contains("hunter2"));
+        assert!(!format!("{p:?}").contains("hunter2"));
+        // Benign query round-trips with edge spaces intact.
+        let p = Prefs {
+            query: " ssh ".into(),
+            ..Prefs::default()
+        };
+        assert_eq!(parse_prefs(&serialize_prefs(&p)).query, " ssh ");
+    }
+
+    #[test]
+    fn residuals2_marker_digest_proxy_shapes() {
+        for input in [
+            "Bearer [redacted] ZQXW9876/tail",
+            "Bearer [redacted] /ZQXW9876",
+            "Bearer [redacted] / ZQXW9876",
+            "token=[redacted] ZQXW9876/tail",
+            "Bearer [redacted] ZQXW9876:tail",
+            "Bearer [redacted] ZQXW9876=tail",
+            "Digest realm: ZQXW9876, nonce=n1",
+            "username=ZQXW9876, realm=r1, nonce=n1, response=rsp",
+            "{\"username\":\"ZQXW9876\",\"nonce\":\"n1\"}",
+            "Authentication-Info: nextnonce=\"ZQXW9876\", cnonce=\"cn\"",
+            "WWW-Authenticate: Digest realm=\"r\", domain=\"/ZQXW9876\", nonce=\"n1\"",
+            "Proxy-Authorization: Negotiate ZQXW9876",
+            "Proxy-Authorization: CustomScheme ZQXW9876",
+            "Authorization: Negotiate ZQXW9876",
+        ] {
+            let out = redact_display_text(input, 512);
+            assert!(!out.contains("ZQXW9876"), "{input} -> {out}");
+        }
+        // Benign tail after a real redaction survives.
+        let out = redact_display_text("Authorization: Bearer abcdefghijklmnop ok", 512);
+        assert!(out.contains("ok"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod remy_1910_bundle_tests {
+    use super::*;
+    #[test]
+    fn planted_marker_verify_all_pins() {
+        for shape in [
+            "foo= [redacted] hunter2",
+            "foo= [redacted] [redacted] hunter2",
+            "token=[redacted] hunter2 foo= [redacted] hunter3",
+        ] {
+            let out = redact_display_text(shape, 512);
+            assert!(!out.contains("hunter2"), "{shape:?} -> {out:?}");
+            assert!(!out.contains("hunter3"), "{shape:?} -> {out:?}");
+        }
+        assert_eq!(
+            redact_display_text("the [redacted] file", 512),
+            "the [redacted] file"
+        );
+    }
+
+    #[test]
+    fn remy_1923_planted_bare_short_key_pins() {
+        for shape in [
+            "sid [redacted] hunter2",
+            "csrf [redacted] hunter2",
+            "code [redacted] hunter2",
+            "pass [redacted] hunter2",
+            "phpsessid [redacted] hunter2",
+            "backupcode [redacted] hunter2",
+            "--sid [redacted] hunter2",
+            "foo= [redacted] hunter2 hunter3",
+            "pass == hunter2",
+            "sid := hunter2",
+            "pass => hunter2",
+            "connect.sid [redacted] hunter2",
+            "token == hunter2",
+        ] {
+            let out = redact_display_text(shape, 512);
+            assert!(
+                !out.contains("hunter2") && !out.contains("hunter3"),
+                "{shape:?} -> {out:?}"
+            );
+            let out = redact_retained(shape);
+            assert!(
+                !out.contains("hunter2") && !out.contains("hunter3"),
+                "retained {shape:?} -> {out:?}"
+            );
+        }
+        assert_eq!(
+            redact_display_text("the [redacted] file", 512),
+            "the [redacted] file"
+        );
+        // Retained input is bounded fail-closed.
+        let huge = "word ".repeat(5000);
+        assert_eq!(redact_retained(&huge), REDACTED_MARKER);
+    }
+
+    #[test]
+    fn remy_1934_planted_glued_key_pins() {
+        for shape in [
+            "mysid [redacted] hunter2",
+            "dbpass [redacted] hunter2",
+            "appcode [redacted] hunter2",
+            "--mysid [redacted] hunter2",
+            "mypw [redacted] hunter2",
+            "myjwt [redacted] hunter2",
+            "mysig [redacted] hunter2",
+            "mymfa [redacted] hunter2",
+            "mycert [redacted] hunter2",
+            "pw [redacted] hunter2",
+            "cert [redacted] hunter2",
+            "mysid hunter2",
+            "mypw=hunter2",
+        ] {
+            let out = redact_display_text(shape, 512);
+            assert!(!out.contains("hunter2"), "{shape:?} -> {out:?}");
+            let out = redact_retained(shape);
+            assert!(!out.contains("hunter2"), "retained {shape:?} -> {out:?}");
+        }
+        assert_eq!(
+            redact_display_text("the [redacted] file", 512),
+            "the [redacted] file"
+        );
+    }
+
+    #[test]
+    fn remy_1941_slash_percent_display_pins() {
+        for shape in [
+            "https://host/mysid/hunter2",
+            "mysid/hunter2",
+            "mysid%3Ahunter2",
+            "mys%69d%3Ahunter2",
+            "https://host/x?mysid%3Ahunter2",
+            "mysid%2Fhunter2",
+            "mysid/[redacted] hunter2",
+            "mysid%3A[redacted] hunter2",
+        ] {
+            let out = redact_display_text(shape, 512);
+            assert!(!out.contains("hunter2"), "{shape:?} -> {out:?}");
+            let out = redact_retained(shape);
+            assert!(!out.contains("hunter2"), "retained {shape:?} -> {out:?}");
+        }
+        assert_eq!(
+            redact_display_text("https://host/theme/dark", 512),
+            "https://host/theme/dark"
+        );
+        assert_eq!(
+            redact_display_text("the [redacted] file", 512),
+            "the [redacted] file"
+        );
+    }
+
+    #[test]
+    fn remy_1952_shield_backslash_planted_double_pins() {
+        for shape in [
+            "theme=dark,mysid/hunter2",
+            "theme=dark&mysid/hunter2",
+            "theme=dark|mysid/hunter2",
+            "mysid\\hunter2",
+            "api\\hunter2",
+            "https://host\\mysid\\hunter2",
+            "mysid%5Chunter2",
+            "sid%3A[redacted] hunter2",
+            "password%3A[redacted] hunter2",
+            "api%3A[redacted] hunter2",
+            "sid%2F[redacted] hunter2",
+            "sid/[redacted] hunter2",
+            "password/[redacted] hunter2",
+            "token/[redacted] hunter2",
+            "sid\\[redacted] hunter2",
+            "mysid%252Fhunter2",
+            "api%252Fhunter2",
+            "mysid%255Chunter2",
+        ] {
+            let out = redact_display_text(shape, 512);
+            assert!(!out.contains("hunter2"), "{shape:?} -> {out:?}");
+            let out = redact_retained(shape);
+            assert!(!out.contains("hunter2"), "retained {shape:?} -> {out:?}");
+        }
+        assert_eq!(
+            redact_display_text("https://host/theme/dark", 512),
+            "https://host/theme/dark"
+        );
+        assert_eq!(
+            redact_display_text("the [redacted] file", 512),
+            "the [redacted] file"
+        );
+        assert_eq!(
+            redact_display_text("theme/[redacted] news", 512),
+            "theme/[redacted] news"
+        );
     }
 }

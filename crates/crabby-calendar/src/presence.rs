@@ -19,6 +19,7 @@
 
 use crate::datetime::{Date, DateTime, Weekday};
 use crate::model::{CalendarStore, EventStatus, Occurrence};
+use crate::textfold::char_count_exceeds;
 
 pub const MAX_LOCATION_OVERRIDES: usize = 512;
 pub const MAX_OOO_BLOCKS: usize = 128;
@@ -219,7 +220,7 @@ impl OutOfOffice {
         if self.start.seconds_until(self.end) > MAX_PRESENCE_HORIZON_DAYS * 86_400 {
             return Err("out-of-office block exceeds the one-year horizon".into());
         }
-        if self.message.chars().count() > MAX_PRESENCE_TEXT_CHARS {
+        if char_count_exceeds(&self.message, MAX_PRESENCE_TEXT_CHARS) {
             return Err("out-of-office message too long".into());
         }
         Ok(())
@@ -355,7 +356,7 @@ impl FocusWindow {
         if self.start_minute >= self.end_minute || self.end_minute > 24 * 60 {
             return Err("focus window must start before it ends, within one day".into());
         }
-        if self.label.chars().count() > 200 {
+        if char_count_exceeds(&self.label, 200) {
             return Err("focus label too long".into());
         }
         Ok(())

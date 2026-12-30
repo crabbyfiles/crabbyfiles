@@ -82,15 +82,64 @@ pub const CLEAN_FIELD_MAX_CHARS: usize = 512;
 /// exact, non-blank, bounded text: empty, padded, oversized, or
 /// format-spoofed values (proof143) are absence, never proof a
 /// driver is bound.
+/// Placeholder spellings enumeration uses for "no value": absence,
+/// never identity evidence. Compared after folding case, brackets
+/// and trailing punctuation, so `<Unknown>`, `(none)` and `N/A.`
+/// are placeholders too, not bound-driver proof.
+fn is_placeholder(s: &str) -> bool {
+    let folded: String = s
+        .trim()
+        .trim_matches(['<', '>', '(', ')', '[', ']', '{', '}'])
+        .trim_end_matches(['.', ':', ';'])
+        .chars()
+        .map(|c| match c {
+            '_' | '-' => ' ',
+            c => c.to_ascii_lowercase(),
+        })
+        .collect();
+    let folded = folded.split_whitespace().collect::<Vec<_>>().join(" ");
+    matches!(
+        folded.as_str(),
+        "" | "unknown"
+            | "none"
+            | "n/a"
+            | "n.a"
+            | "na"
+            | "null"
+            | "nil"
+            | "not installed"
+            | "not available"
+            | "not applicable"
+            | "not present"
+            | "not connected"
+            | "not bound"
+            | "not detected"
+            | "not reported"
+            | "no driver"
+            | "no device"
+            | "missing"
+            | "unavailable"
+            | "unspecified"
+            | "undetected"
+            | "tbd"
+            | "todo"
+            | "?"
+            | "\u{2014}"
+            | "\u{2013}"
+            | "default unknown"
+            | "unknown device"
+            | "unknown driver"
+            | "unknown manufacturer"
+            | "unknown vendor"
+    ) || s
+        .chars()
+        .all(|c| matches!(c, '-' | '\u{2014}' | '\u{2013}' | '?' | '.'))
+}
+
 fn clean_field(v: &Option<String>) -> Option<&str> {
     v.as_deref().filter(|s| {
         !s.is_empty()
-            && !s.eq_ignore_ascii_case("unknown")
-            && !s.eq_ignore_ascii_case("none")
-            && !s.eq_ignore_ascii_case("n/a")
-            && !matches!(*s, "-" | "null" | "not installed")
-            && !s.eq_ignore_ascii_case("null")
-            && !s.eq_ignore_ascii_case("not installed")
+            && !is_placeholder(s)
             && s.len() <= CLEAN_FIELD_MAX_CHARS * 4
             && s.chars().take(CLEAN_FIELD_MAX_CHARS + 1).count() <= CLEAN_FIELD_MAX_CHARS
             && s.trim() == *s
@@ -111,13 +160,40 @@ fn driver_plan(d: &Device) -> DriverUpdatePlan {
     let mut steps = vec![
         "Crabby has no driver-store integration yet, so it cannot check for or install a newer driver.".into(),
     ];
-    match clean_field(&d.driver) {
-        Some(driver) => steps.push(format!(
+    // Status-aware: a driver *field* is only "currently bound"
+    // when the device is Working. Disabled/NoDriver/Unknown each
+    // change what an update could even mean.
+    match (d.status, clean_field(&d.driver)) {
+        (Status::Working, Some(driver)) => steps.push(format!(
             "Currently bound driver: {}. Whether a newer one exists is unknown to Crabby.",
             crate::redact_device_field(d, driver)
         )),
-        None => steps.push(
+        (Status::Working, None) => steps.push(
+            "No bound driver was reported, yet the device works; a driver update is not the remedy for missing evidence."
+                .into(),
+        ),
+        (Status::Disabled, Some(driver)) => steps.push(format!(
+            "Driver {} is recorded but the device is disabled; enable it first \u{2014} updating a driver does not switch a device on.",
+            crate::redact_device_field(d, driver)
+        )),
+        (Status::Disabled, None) => steps.push(
+            "The device is disabled and no driver is recorded; enable it and rescan before looking for a driver package."
+                .into(),
+        ),
+        (Status::NoDriver, Some(driver)) => steps.push(format!(
+            "Driver {} is recorded but not bound. Check the vendor/OS package source for this hardware ID, then rescan.",
+            crate::redact_device_field(d, driver)
+        )),
+        (Status::NoDriver, None) => steps.push(
             "No driver is bound. Check the vendor/OS package source for this hardware ID.".into(),
+        ),
+        (Status::Unknown, Some(driver)) => steps.push(format!(
+            "Driver {} is recorded, but whether it is bound could not be determined; refresh enumeration before seeking an update.",
+            crate::redact_device_field(d, driver)
+        )),
+        (Status::Unknown, None) => steps.push(
+            "Whether a driver is bound could not be determined; refresh enumeration before seeking an update."
+                .into(),
         ),
     }
     if let Some(mfr) = clean_field(&d.manufacturer) {
@@ -134,21 +210,21 @@ fn driver_plan(d: &Device) -> DriverUpdatePlan {
 }
 
 pub fn diagnose(d: &Device) -> Diagnosis {
-    let redact = |f: &str| crate::redact_device_field(d, f);
+    // Redact whole, then cap: capping first split secrets at the
+    // boundary and leaked the prefix shape.
+    let redact =
+        |f: &str, cap: usize| crate::sanitize_untrusted(&crate::redact_device_field(d, f), cap);
     let mut evidence = vec![
         format!("status: {}", d.status.label()),
-        format!("bus: {}", redact(&crate::sanitize_untrusted(&d.bus, 128))),
-        format!(
-            "location: {}",
-            redact(&crate::sanitize_untrusted(&d.location, 256))
-        ),
+        format!("bus: {}", redact(&d.bus, 128)),
+        format!("location: {}", redact(&d.location, 256)),
     ];
     evidence.push(match clean_field(&d.driver) {
-        Some(driver) => format!("driver: {}", redact(driver)),
+        Some(driver) => format!("driver: {}", redact(driver, 512)),
         None => "driver: none bound".into(),
     });
     if let Some(mfr) = clean_field(&d.manufacturer) {
-        evidence.push(format!("manufacturer: {}", redact(mfr)));
+        evidence.push(format!("manufacturer: {}", redact(mfr, 512)));
     }
     if d.properties.len() > 8192 {
         evidence.push("properties truncated: evidence past 8192 rows not examined".into());
@@ -259,7 +335,7 @@ pub fn diagnose(d: &Device) -> Diagnosis {
         }
     }
     let mut next_steps = next_steps;
-    let (severity, headline, detail) = if ambiguous_code {
+    let (mut severity, mut headline, mut detail) = if ambiguous_code {
         // Preserve status remediation (install/enable) and append
         // conflict handling; replacing steps hid the real fault.
         if next_steps == ["No action needed."] {
@@ -328,13 +404,25 @@ pub fn diagnose(d: &Device) -> Diagnosis {
             },
             format!("{detail} Its properties say: {}.", flags.join(", ")),
         )
-    } else if ev.negative_presence && d.status == Status::Working {
+    } else if ev.negative_presence {
+        // Every status, not only Working: "present but disabled /
+        // present but undriven / state unknown" all contradict
+        // not-present evidence, and the detail must say so.
         if next_steps == ["No action needed."] {
             next_steps = vec!["Refresh enumeration and check the OS device properties.".into()];
+        } else if !next_steps
+            .iter()
+            .any(|s| s.contains("OS device properties"))
+        {
+            next_steps.push("Refresh enumeration and check the OS device properties.".into());
         }
         (
             severity.max(Severity::Warning),
-            "Working status conflicts with presence evidence".into(),
+            if d.status == Status::Working {
+                "Working status conflicts with presence evidence".into()
+            } else {
+                format!("{headline}; presence evidence conflicts")
+            },
             format!(
                 "{detail} Its properties say it is not present/connected/enabled; the contradiction is not resolved in the device's favour."
             ),
@@ -358,6 +446,81 @@ pub fn diagnose(d: &Device) -> Diagnosis {
     } else {
         (severity, headline, detail)
     };
+    // Compose every material flag the branch above did not already
+    // represent. The branch chain is first-match, so without this
+    // pass co-occurring flags mask each other: a reported problem
+    // code hid restart/unsigned/presence, and restart/unsigned hid
+    // a presence conflict. Soft gaps (uncertain/garbage/truncated/
+    // missing fields) are disclosed in the detail and only raise
+    // an otherwise-Ok verdict to Info.
+    {
+        let text = format!("{headline} {detail}").to_ascii_lowercase();
+        let add_step = |steps: &mut Vec<String>, step: &str| {
+            steps.retain(|s| s != "No action needed.");
+            if !steps.iter().any(|s| s == step) {
+                steps.push(step.into());
+            }
+        };
+        let material: [(bool, &str, &str, &str); 3] = [
+            (
+                restart_required && !text.contains("restart"),
+                "restart required",
+                "Its properties also say a restart is required.",
+                "Restart the system to finish the pending change.",
+            ),
+            (
+                unsigned && !text.contains("unsigned") && !text.contains("signature"),
+                "driver unsigned",
+                "Its properties also say the driver is unsigned.",
+                "Install a signed driver from the manufacturer.",
+            ),
+            (
+                ev.negative_presence
+                    && !text.contains("presence")
+                    && !text.contains("not present"),
+                "presence evidence conflicts",
+                "Its properties also say it is not present/connected/enabled; the contradiction is not resolved in the device's favour.",
+                "Refresh enumeration and check the OS device properties.",
+            ),
+        ];
+        for (applies, label, sentence, step) in material {
+            if applies {
+                severity = severity.max(Severity::Warning);
+                headline = format!("{headline}; {label}");
+                detail = format!("{detail} {sentence}");
+                add_step(&mut next_steps, step);
+                if label == "driver unsigned" {
+                    add_step(
+                        &mut next_steps,
+                        "Do not disable signature enforcement permanently.",
+                    );
+                }
+            }
+        }
+        let soft: [(bool, &str); 2] = [
+            (
+                (ev.uncertain || ev.garbage_code || d.properties.len() > 8192)
+                    && !text.contains("incomplete")
+                    && !text.contains("past the 8192"),
+                "Restart/signature/problem-code evidence is also conflicting, unrecognized, or past the 8192-row scan bound.",
+            ),
+            (
+                d.status == Status::Working
+                    && !missing.is_empty()
+                    && !text.contains("evidence is missing")
+                    && !text.contains("missing evidence"),
+                "Driver/manufacturer evidence is also missing, so this is not an unqualified working verdict.",
+            ),
+        ];
+        for (applies, sentence) in soft {
+            if applies {
+                if severity == Severity::Ok {
+                    severity = Severity::Info;
+                }
+                detail = format!("{detail} {sentence}");
+            }
+        }
+    }
     Diagnosis {
         severity,
         headline,
@@ -443,12 +606,15 @@ pub fn health_summary(devices: &[Device]) -> HealthSummary {
     // Ids are untrusted enumeration text: sanitize, drop empties,
     // dedupe (keeping the highest-severity occurrence, which sorts
     // first) and cap the list. Counts above remain exact.
+    // HashSet membership: a Vec scan made dedupe O(cap) string
+    // compares per attention device in a large inventory.
     let mut seen: Vec<String> = Vec::new();
+    let mut seen_set: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut truncated = false;
     let batch = crate::devices_redactor(devices.iter());
     for (_, d) in attention {
         let clean = crate::sanitize_untrusted(&batch.redact_id(&d.id), 256);
-        if clean.is_empty() || seen.contains(&clean) {
+        if clean.is_empty() || seen_set.contains(&clean) {
             truncated = true;
             continue;
         }
@@ -456,6 +622,7 @@ pub fn health_summary(devices: &[Device]) -> HealthSummary {
             truncated = true;
             break;
         }
+        seen_set.insert(clean.clone());
         seen.push(clean);
     }
     s.attention_ids = seen;
@@ -789,5 +956,239 @@ mod devmgr6_tests {
         let mut w = dev(Status::Working, "pci", Vec::new());
         w.driver = Some("not installed".into());
         assert_eq!(diagnose(&w).severity, Severity::Info);
+    }
+}
+
+#[cfg(test)]
+mod flag_composition_tests {
+    use super::*;
+    fn dev(status: Status, props: Vec<(&str, &str)>) -> Device {
+        Device {
+            id: "pci:1".into(),
+            name: "Dev".into(),
+            category: Category::Network,
+            status,
+            manufacturer: Some("Acme".into()),
+            driver: Some("drv".into()),
+            bus: "pci".into(),
+            location: "slot".into(),
+            sysfs_path: None,
+            properties: props
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn problem_code_does_not_mask_restart_unsigned_presence() {
+        let d = diagnose(&dev(
+            Status::Working,
+            vec![
+                ("Problem code", "43"),
+                ("Restart required", "yes"),
+                ("Driver signed", "no"),
+                ("Present", "no"),
+            ],
+        ));
+        assert_eq!(d.severity, Severity::Warning);
+        for needle in ["43", "restart required", "unsigned", "presence"] {
+            assert!(d.headline.contains(needle), "{needle}: {}", d.headline);
+        }
+        assert!(d.next_steps.iter().any(|s| s.contains("Restart")));
+        assert!(d.next_steps.iter().any(|s| s.contains("signed driver")));
+        assert!(!d.next_steps.iter().any(|s| s == "No action needed."));
+    }
+
+    #[test]
+    fn restart_does_not_mask_presence_conflict() {
+        let d = diagnose(&dev(
+            Status::Working,
+            vec![("Restart required", "yes"), ("Connected", "no")],
+        ));
+        assert_eq!(d.severity, Severity::Warning);
+        assert!(d.headline.contains("Restart required"), "{}", d.headline);
+        assert!(d.headline.contains("presence"), "{}", d.headline);
+    }
+
+    #[test]
+    fn missing_evidence_disclosed_alongside_material_flag() {
+        let mut device = dev(Status::Working, vec![("Driver signed", "no")]);
+        device.manufacturer = None;
+        let d = diagnose(&device);
+        assert_eq!(d.severity, Severity::Warning);
+        assert!(
+            d.detail.contains("evidence is also missing"),
+            "{}",
+            d.detail
+        );
+    }
+
+    #[test]
+    fn single_flag_headlines_unchanged() {
+        let d = diagnose(&dev(Status::Working, vec![("Restart required", "yes")]));
+        assert_eq!(d.headline, "Restart required");
+        let d = diagnose(&dev(Status::Working, vec![]));
+        assert_eq!(d.headline, "Working properly");
+        assert_eq!(d.severity, Severity::Ok);
+    }
+}
+
+#[cfg(test)]
+mod depth_audit_tests {
+    use super::*;
+
+    fn dev(id: &str, status: Status) -> Device {
+        Device {
+            id: id.into(),
+            name: "Device".into(),
+            category: Category::Network,
+            status,
+            manufacturer: Some("Acme".into()),
+            driver: Some("drv".into()),
+            bus: "pci".into(),
+            location: "slot".into(),
+            sysfs_path: None,
+            properties: vec![],
+        }
+    }
+
+    #[test]
+    fn health_attention_dedupe_cap_and_counts_stay_exact() {
+        let mut devices: Vec<Device> = (0..ATTENTION_IDS_CAP + 50)
+            .map(|i| dev(&format!("pci:{i}"), Status::NoDriver))
+            .collect();
+        // Duplicates of an early id do not consume cap slots.
+        devices.push(dev("pci:0", Status::NoDriver));
+        devices.push(dev("pci:0", Status::Disabled));
+        let s = health_summary(&devices);
+        assert_eq!(s.total, ATTENTION_IDS_CAP + 52);
+        assert_eq!(s.problem, ATTENTION_IDS_CAP + 51);
+        assert_eq!(s.warning, 1);
+        assert_eq!(s.attention_ids.len(), ATTENTION_IDS_CAP);
+        assert!(s.attention_truncated);
+        assert_eq!(
+            s.attention_ids.iter().filter(|id| *id == "pci:0").count(),
+            1
+        );
+    }
+}
+
+#[cfg(test)]
+mod reapply_tests {
+    use super::*;
+    fn dev(status: Status, props: Vec<(&str, &str)>) -> Device {
+        Device {
+            id: "pci:1".into(),
+            name: "Dev".into(),
+            category: Category::Network,
+            status,
+            manufacturer: Some("Acme".into()),
+            driver: Some("drv".into()),
+            bus: "pci".into(),
+            location: "slot".into(),
+            sysfs_path: None,
+            properties: props
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        }
+    }
+    #[test]
+    fn negative_presence_disclosed_for_all_statuses() {
+        for (status, want) in [
+            (Status::Working, Severity::Warning),
+            (Status::NoDriver, Severity::Problem),
+            (Status::Disabled, Severity::Warning),
+            (Status::Unknown, Severity::Warning),
+        ] {
+            let d = diagnose(&dev(status, vec![("Present", "no")]));
+            assert_eq!(d.severity, want, "{status:?}");
+            assert!(
+                d.headline.contains("presence"),
+                "{status:?}: {}",
+                d.headline
+            );
+            assert!(d.detail.contains("not present"), "{status:?}: {}", d.detail);
+            assert!(
+                d.next_steps
+                    .iter()
+                    .any(|s| s.contains("OS device properties")),
+                "{status:?}: {:?}",
+                d.next_steps
+            );
+            assert!(!d.next_steps.iter().any(|s| s == "No action needed."));
+        }
+        // Disabled keeps its enable step alongside the conflict.
+        let d = diagnose(&dev(Status::Disabled, vec![("Connected", "no")]));
+        assert!(d.next_steps.iter().any(|s| s.contains("Enable")), "{d:?}");
+        // Co-occurring problem code does not mask it either.
+        let d = diagnose(&dev(
+            Status::Disabled,
+            vec![("Problem code", "43"), ("Present", "absent")],
+        ));
+        assert!(d.headline.contains("presence"), "{}", d.headline);
+    }
+    #[test]
+    fn expanded_placeholders_are_absence_not_evidence() {
+        for ph in [
+            "Not available",
+            "<unknown>",
+            "(none)",
+            "N/A.",
+            "no driver",
+            "not bound",
+            "unavailable",
+            "\u{2014}",
+            "unknown driver",
+            "Not_Applicable",
+            "missing",
+            "TBD",
+            "[null]",
+        ] {
+            let mut device = dev(Status::Working, vec![]);
+            device.driver = Some(ph.into());
+            let d = diagnose(&device);
+            assert_eq!(d.severity, Severity::Info, "driver {ph:?}");
+            assert!(!d.detail.contains("is bound"), "{ph:?}: {}", d.detail);
+            let mut device = dev(Status::Working, vec![]);
+            device.manufacturer = Some(ph.into());
+            assert_eq!(diagnose(&device).severity, Severity::Info, "mfr {ph:?}");
+        }
+        // Real names that merely contain placeholder words stay evidence.
+        let mut device = dev(Status::Working, vec![]);
+        device.driver = Some("nonexistent-bridge".into());
+        assert_eq!(diagnose(&device).severity, Severity::Ok);
+    }
+    #[test]
+    fn driver_plan_is_status_aware() {
+        let steps = |status: Status, driver: Option<&str>| {
+            let mut device = dev(status, vec![]);
+            device.driver = driver.map(str::to_string);
+            diagnose(&device).driver_update.steps.join(" ")
+        };
+        assert!(steps(Status::Working, Some("drv")).contains("Currently bound"));
+        let s = steps(Status::Disabled, Some("drv"));
+        assert!(
+            s.contains("disabled") && !s.contains("Currently bound"),
+            "{s}"
+        );
+        let s = steps(Status::NoDriver, Some("drv"));
+        assert!(s.contains("not bound"), "{s}");
+        let s = steps(Status::Unknown, Some("drv"));
+        assert!(s.contains("could not be determined"), "{s}");
+        assert!(steps(Status::Unknown, None).contains("could not be determined"));
+        assert!(steps(Status::Disabled, None).contains("enable it"));
+    }
+    #[test]
+    fn evidence_redacts_before_cap() {
+        let mut device = dev(Status::Working, vec![]);
+        device.location = format!("{} AA:BB:CC:DD:EE:FF", "x".repeat(248));
+        let d = diagnose(&device);
+        assert!(
+            d.evidence.iter().all(|e| !e.contains("AA:BB")),
+            "{:?}",
+            d.evidence
+        );
     }
 }

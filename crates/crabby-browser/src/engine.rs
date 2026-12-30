@@ -129,12 +129,12 @@
 //! the shell; cookies/cache are real (see above).
 //! Nothing here uses a webview, C library, or external crate.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::transport_security::{
     embedding_block, nosniff_block, referrer_header, Coep, Coop, EmbedMode, NosniffKind,
@@ -154,6 +154,117 @@ pub const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
 /// set a cookie is the normal login shape, not a loop.
 pub const MAX_REDIRECTS: usize = 20;
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
+
+thread_local! {
+    /// Per-navigation subresource deadline for the fetch layer
+    /// on this thread. Installed by the document load phases
+    /// (stylesheets/images/webfonts/scripts) so every fetch
+    /// start -- module imports, JS fetch/XHR, workers, Boa
+    /// dynamic scripts, later webfont sources, redirect hops
+    /// -- is gated, and in-flight socket timeouts are capped
+    /// by the remaining budget instead of FETCH_TIMEOUT alone.
+    static FETCH_DEADLINE: std::cell::Cell<Option<Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// RAII install of the fetch-layer subresource deadline;
+/// restores the previous value on drop.
+pub struct FetchDeadlineGuard(Option<Instant>);
+
+impl FetchDeadlineGuard {
+    pub fn install(deadline: Option<Instant>) -> Self {
+        Self(FETCH_DEADLINE.with(|d| d.replace(deadline)))
+    }
+}
+
+impl Drop for FetchDeadlineGuard {
+    fn drop(&mut self) {
+        FETCH_DEADLINE.with(|d| d.set(self.0));
+    }
+}
+
+fn fetch_deadline() -> Option<Instant> {
+    FETCH_DEADLINE.with(|d| d.get())
+}
+
+/// Err when the installed subresource budget is spent.
+fn fetch_budget_gate() -> FetchResult<()> {
+    match fetch_deadline() {
+        Some(deadline) if Instant::now() >= deadline => {
+            Err(FetchError::Io("subresource time budget exceeded".into()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Socket timeout for one operation: FETCH_TIMEOUT capped by
+/// the remaining subresource budget when one is installed.
+fn fetch_op_timeout() -> FetchResult<Duration> {
+    fetch_budget_gate()?;
+    Ok(match fetch_deadline() {
+        Some(deadline) => FETCH_TIMEOUT.min(deadline.saturating_duration_since(Instant::now())),
+        None => FETCH_TIMEOUT,
+    })
+}
+
+/// A stream whose socket timeouts can be refreshed. The
+/// timeout set at connect is the whole remaining budget;
+/// without refreshing before each read/write, a peer that
+/// drips until just before the deadline and then stalls
+/// blocks for that full captured value past the deadline.
+/// Refreshing per operation bounds overshoot to scheduling
+/// slack after the deadline itself.
+trait BudgetedIo: Read + Write {
+    fn refresh_timeouts(&self, timeout: Duration) -> std::io::Result<()>;
+}
+
+impl BudgetedIo for TcpStream {
+    fn refresh_timeouts(&self, timeout: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(timeout))?;
+        self.set_write_timeout(Some(timeout))
+    }
+}
+
+impl BudgetedIo for foundation::tls_client::TlsStream {
+    fn refresh_timeouts(&self, timeout: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(timeout))?;
+        self.set_write_timeout(Some(timeout))
+    }
+}
+
+/// Map an I/O failure that lands past the deadline to the
+/// named budget error, so callers report the budget, not a
+/// bare socket timeout.
+fn budget_or_io(e: std::io::Error) -> FetchError {
+    match fetch_budget_gate() {
+        Err(budget) => budget,
+        Ok(()) => io_err(e),
+    }
+}
+
+/// write_all with the timeout refreshed before each chunk,
+/// so a slow-reading peer cannot stretch one write past
+/// the deadline by the connect-time timeout.
+fn write_all_budgeted(stream: &mut dyn BudgetedIo, bytes: &[u8]) -> FetchResult<()> {
+    let mut written = 0;
+    while written < bytes.len() {
+        let timeout = fetch_op_timeout()?;
+        stream.refresh_timeouts(timeout).map_err(io_err)?;
+        let end = (written + 16384).min(bytes.len());
+        match stream.write(&bytes[written..end]) {
+            Ok(0) => {
+                return Err(io_err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write request",
+                )))
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(budget_or_io(e)),
+        }
+    }
+    stream.flush().map_err(budget_or_io)
+}
 
 // ------------------------------------------------------------------ color
 
@@ -597,6 +708,15 @@ pub struct Document {
     /// `X-Frame-Options` from the document response, when
     /// a valid value arrived.
     pub x_frame_options: Option<XFrameOptions>,
+    /// Total wall-clock budget for this navigation's
+    /// subresource loads (external CSS/@import, webfonts,
+    /// external scripts, images). Serial per-resource fetches
+    /// on a modern page (dozens of TLS handshakes) otherwise
+    /// stall first paint for minutes; past the deadline,
+    /// remaining subresources fail by name and the page
+    /// renders with what arrived. `None` = no budget
+    /// (headless/test callers); the shell sets it per load.
+    pub subresource_deadline: Option<Instant>,
 }
 
 impl Document {
@@ -615,6 +735,12 @@ impl Document {
         if dppx.is_finite() && dppx > 0.0 {
             self.media_env.resolution_dppx = dppx;
         }
+    }
+
+    /// True when the navigation subresource budget is spent.
+    pub fn subresource_budget_exceeded(&self) -> bool {
+        self.subresource_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     /// Attach `Content-Security-Policy` response headers and
@@ -837,11 +963,11 @@ impl Document {
         let root = self
             .root
             .find_first("article")
-            .filter(|e| collapse_ws(&e.text_content()).chars().count() >= 200)
+            .filter(|e| collapse_ws(&e.text_content()).chars().take(200).count() >= 200)
             .or_else(|| {
                 self.root
                     .find_first("main")
-                    .filter(|e| collapse_ws(&e.text_content()).chars().count() >= 200)
+                    .filter(|e| collapse_ws(&e.text_content()).chars().take(200).count() >= 200)
             })
             .unwrap_or_else(|| self.body());
         collect_reader(self, &[root], &ComputedStyle::default(), &mut out);
@@ -859,6 +985,7 @@ impl Document {
     /// interleaved as authored). Caps: 16 sheets, 512 KiB each.
     /// Returns (loaded, failed). Call before running scripts.
     pub fn load_external_stylesheets(&mut self) -> (usize, usize) {
+        let _budget = FetchDeadlineGuard::install(self.subresource_deadline);
         enum SheetSource {
             // (css, media, nonce)
             Inline(String, Option<String>, Option<String>),
@@ -881,7 +1008,7 @@ impl Document {
             } else if el.tag == "link"
                 && el
                     .attr("rel")
-                    .map(|r| r.to_ascii_lowercase().contains("stylesheet"))
+                    .map(|r| contains_ascii_ci(r, "stylesheet"))
                     .unwrap_or(false)
             {
                 if let Some(href) = el.attr("href") {
@@ -915,10 +1042,11 @@ impl Document {
             coep: Coep,
             referrer_policy: ReferrerPolicy,
             depth: usize,
-            visited: &mut Vec<String>,
+            visited: &mut HashSet<String>,
             sheets: &mut Vec<StyleSheet>,
             loaded: &mut usize,
             failed: &mut usize,
+            deadline: Option<Instant>,
         ) {
             let imports = std::mem::take(&mut sheet.imports);
             let mut imported_sheets: Vec<StyleSheet> = Vec::new();
@@ -942,7 +1070,7 @@ impl Document {
                     if visited.contains(&visit_key) || sheets.len() + imported_sheets.len() >= 32 {
                         continue;
                     }
-                    visited.push(visit_key);
+                    visited.insert(visit_key);
                     // @import is a stylesheet load of the
                     // document: CSP style-src + mixed content
                     // apply exactly as for <link>.
@@ -955,6 +1083,10 @@ impl Document {
                             continue;
                         }
                     };
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        *failed += 1;
+                        continue;
+                    }
                     match fetch_subresource_with_referrer(&url, source_url, referrer_policy) {
                         Ok(fetched)
                             if fetched.body.len() <= 512 * 1024
@@ -985,6 +1117,7 @@ impl Document {
                                 &mut sub_sheets,
                                 loaded,
                                 failed,
+                                deadline,
                             );
                             // The import's media condition and
                             // layer wrap the whole imported sheet,
@@ -1013,16 +1146,24 @@ impl Document {
                             // still orders before them), and the
                             // sub-sheets carry no order of their
                             // own into the global comparison.
-                            let mut insert_at =
-                                import.layer_order_index.min(sheet.layer_order.len());
+                            // Batch the merge: membership via a
+                            // set and one splice, instead of a
+                            // linear contains + shifting insert
+                            // per imported layer. Final order is
+                            // identical (new paths in encounter
+                            // order at the import point).
+                            let insert_at = import.layer_order_index.min(sheet.layer_order.len());
+                            let mut seen: std::collections::HashSet<Vec<String>> =
+                                sheet.layer_order.iter().cloned().collect();
+                            let mut new_paths: Vec<Vec<String>> = Vec::new();
                             for sub in &mut sub_sheets {
                                 for path in std::mem::take(&mut sub.layer_order) {
-                                    if !sheet.layer_order.contains(&path) {
-                                        sheet.layer_order.insert(insert_at, path);
-                                        insert_at += 1;
+                                    if seen.insert(path.clone()) {
+                                        new_paths.push(path);
                                     }
                                 }
                             }
+                            sheet.layer_order.splice(insert_at..insert_at, new_paths);
                             imported_sheets.extend(sub_sheets);
                         }
                         _ => *failed += 1,
@@ -1038,7 +1179,7 @@ impl Document {
             .iter()
             .any(|s| matches!(s, SheetSource::External(..)));
         let has_imports = sources.iter().any(|s| match s {
-            SheetSource::Inline(css, ..) => css.to_ascii_lowercase().contains("@import"),
+            SheetSource::Inline(css, ..) => contains_ascii_ci(css, "@import"),
             SheetSource::External(..) => false,
         });
         if !has_external && !has_imports {
@@ -1046,7 +1187,7 @@ impl Document {
         }
         let mut sheets = Vec::new();
         let (mut loaded, mut failed) = (0usize, 0usize);
-        let mut visited: Vec<String> = Vec::new();
+        let mut visited: HashSet<String> = HashSet::new();
         for source in sources {
             match source {
                 SheetSource::Inline(css, media, nonce) => {
@@ -1076,9 +1217,14 @@ impl Document {
                         &mut sheets,
                         &mut loaded,
                         &mut failed,
+                        self.subresource_deadline,
                     );
                 }
                 SheetSource::External(url, media, nonce, integrity, element_policy) => {
+                    if self.subresource_budget_exceeded() {
+                        failed += 1;
+                        continue;
+                    }
                     if loaded + failed >= 16 {
                         failed += 1;
                         continue;
@@ -1136,6 +1282,7 @@ impl Document {
                                 &mut sheets,
                                 &mut loaded,
                                 &mut failed,
+                                self.subresource_deadline,
                             );
                         }
                         _ => failed += 1,
@@ -1164,6 +1311,7 @@ impl Document {
     /// Failures are recorded in `image_errors` and keep the alt
     /// placeholder; nothing is faked. Returns (loaded, failed).
     pub fn load_images(&mut self) -> (usize, usize) {
+        let _budget = FetchDeadlineGuard::install(self.subresource_deadline);
         let mut urls: Vec<(String, Option<ReferrerPolicy>)> = Vec::new();
         collect_image_urls(&self.root, &self.base_url, &mut urls);
         urls.dedup_by(|a, b| a.0 == b.0);
@@ -1171,6 +1319,12 @@ impl Document {
         for (url, element_policy) in urls {
             if self.images.contains_key(&url) {
                 loaded += 1;
+                continue;
+            }
+            if self.subresource_budget_exceeded() {
+                self.image_errors
+                    .insert(url, "subresource time budget exceeded".into());
+                failed += 1;
                 continue;
             }
             if loaded + failed >= 32 {
@@ -1267,6 +1421,7 @@ impl Document {
     /// (loaded, failed). Idempotent: already-loaded faces and
     /// recorded failures are not retried.
     pub fn load_webfonts(&mut self) -> (usize, usize) {
+        let _budget = FetchDeadlineGuard::install(self.subresource_deadline);
         use crate::webfonts::{decode_to_sfnt, LoadedFace, MAX_WEBFONTS, MAX_WEBFONT_BYTES};
         // (face, base) pairs in declaration order.
         let declared: Vec<(crate::webfonts::FontFace, String)> = self
@@ -1302,9 +1457,24 @@ impl Document {
                 failed += 1;
                 continue;
             }
+            if self.subresource_budget_exceeded() {
+                self.webfont_errors.push((
+                    face.family.clone(),
+                    "subresource time budget exceeded".into(),
+                ));
+                failed += 1;
+                continue;
+            }
             let mut last_error = "no usable source".to_string();
             let mut done = false;
             for source in face.sources_by_preference() {
+                // Later sources start past the deadline only
+                // if gated here: the per-face check above ran
+                // before earlier sources consumed the budget.
+                if self.subresource_budget_exceeded() {
+                    last_error = "subresource time budget exceeded".into();
+                    break;
+                }
                 if let Some(local) = &source.local {
                     last_error = format!("local({local}) is not resolved against system fonts yet");
                     continue;
@@ -1312,7 +1482,7 @@ impl Document {
                 let Some(raw_url) = &source.url else { continue };
                 let url_path = raw_url.split(['?', '#']).next().unwrap_or(raw_url);
                 if source.format.as_deref() == Some("woff2")
-                    || url_path.to_ascii_lowercase().ends_with(".woff2")
+                    || ends_with_ascii_ci(url_path, ".woff2")
                 {
                     last_error =
                         "WOFF2 needs a Brotli decoder, which the engine does not have yet (WEBFONTS.md)"
@@ -1323,11 +1493,10 @@ impl Document {
                     last_error = format!("source URL {raw_url} is not loadable");
                     continue;
                 };
-                let lower = url.to_ascii_lowercase();
-                if !(lower.starts_with("http://")
-                    || lower.starts_with("https://")
-                    || lower.starts_with("file://")
-                    || lower.starts_with("data:"))
+                if !(starts_with_ascii_ci(&url, "http://")
+                    || starts_with_ascii_ci(&url, "https://")
+                    || starts_with_ascii_ci(&url, "file://")
+                    || starts_with_ascii_ci(&url, "data:"))
                 {
                     last_error = "only http/https/file/data font sources load".into();
                     continue;
@@ -1379,11 +1548,11 @@ impl Document {
                                 .map_err(|e| format!("font parse failed: {e:?}"))
                         }) {
                             Ok((font, format)) => {
-                                let shown_url = if final_url.len() > 120 {
-                                    format!("{}...", &final_url[..120])
-                                } else {
-                                    final_url
-                                };
+                                // Remote/redirect URL: a multi-byte
+                                // char may straddle byte 120, so
+                                // cut on a char boundary.
+                                let shown_url =
+                                    crate::web_security::truncate_url_display(&final_url, 120);
                                 self.webfonts.push(LoadedFace {
                                     face: face.clone(),
                                     font: Arc::new(font),
@@ -1890,6 +2059,7 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         coep: Coep::default(),
         permissions_policy: PermissionsPolicy::default(),
         x_frame_options: None,
+        subresource_deadline: None,
     }
 }
 
@@ -2037,6 +2207,68 @@ pub fn pick_srcset(srcset: &str) -> Option<String> {
     best.map(|(_, u)| u).or(first)
 }
 
+/// ASCII-case-insensitive substring test without allocating a
+/// lowercased copy of `haystack` (which can be a whole
+/// stylesheet). `needle` must already be lowercase ASCII; a
+/// non-ASCII haystack byte never folds, exactly as with
+/// `to_ascii_lowercase().contains(needle)`.
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    ascii_ci_contains(haystack.as_bytes(), needle.as_bytes())
+}
+
+/// Linear ASCII-case-insensitive substring search (KMP over
+/// folded bytes). The naive `windows(..).eq_ignore_ascii_case`
+/// scan is O(|haystack| * |needle|) on repetitive input —
+/// page/stylesheet-controlled for attribute selectors — where
+/// the lowercased `str::contains` it replaced was linear.
+/// Folding is bytewise ASCII only, so non-ASCII bytes must
+/// match exactly and a needle splitting a multi-byte
+/// character simply never matches, as before. The prefix
+/// table is O(|needle|); no haystack copy is made.
+fn ascii_ci_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let fold = |b: u8| b.to_ascii_lowercase();
+    let mut pi = vec![0usize; needle.len()];
+    let mut k = 0usize;
+    for i in 1..needle.len() {
+        while k > 0 && fold(needle[i]) != fold(needle[k]) {
+            k = pi[k - 1];
+        }
+        if fold(needle[i]) == fold(needle[k]) {
+            k += 1;
+        }
+        pi[i] = k;
+    }
+    let mut k = 0usize;
+    for &b in haystack {
+        while k > 0 && fold(b) != fold(needle[k]) {
+            k = pi[k - 1];
+        }
+        if fold(b) == fold(needle[k]) {
+            k += 1;
+            if k == needle.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn starts_with_ascii_ci(text: &str, prefix: &str) -> bool {
+    text.len() >= prefix.len()
+        && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn ends_with_ascii_ci(text: &str, suffix: &str) -> bool {
+    text.len() >= suffix.len()
+        && text.as_bytes()[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 /// Resolved URL an `<img>` will load: `srcset` wins over `src`
 /// (per spec when both present and srcset is valid).
 pub fn image_url_for(el: &Element, base: &str) -> Option<String> {
@@ -2049,7 +2281,7 @@ pub fn image_url_for(el: &Element, base: &str) -> Option<String> {
         return None;
     }
     // data: image URLs are allowed for images (not navigation).
-    if raw.to_ascii_lowercase().starts_with("data:image/") {
+    if starts_with_ascii_ci(raw, "data:image/") {
         return Some(raw.to_string());
     }
     resolve_url(base, raw)
@@ -2101,7 +2333,7 @@ fn count_external_css(el: &Element) -> usize {
         el.tag == "link"
             && el
                 .attr("rel")
-                .map(|r| r.to_ascii_lowercase().contains("stylesheet"))
+                .map(|r| contains_ascii_ci(r, "stylesheet"))
                 .unwrap_or(false),
     );
     for child in &el.children {
@@ -2138,6 +2370,12 @@ fn parse_tag(inside: &str) -> (String, Vec<(String, String)>) {
     }
     let tag = inside[..i].to_ascii_lowercase();
     let mut attrs: Vec<(String, String)> = Vec::new();
+    // First occurrence wins (HTML duplicate-attribute rule).
+    // A hostile tag can carry hundreds of thousands of
+    // attributes in one body, so past a small threshold the
+    // duplicate check switches from a linear rescan per
+    // attribute (quadratic) to a name set.
+    let mut seen: Option<std::collections::HashSet<String>> = None;
     while i < bytes.len() {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -2176,7 +2414,17 @@ fn parse_tag(inside: &str) -> (String, Vec<(String, String)>) {
                 value = inside[value_start..i].to_string();
             }
         }
-        if !name.is_empty() && !attrs.iter().any(|(k, _)| *k == name) {
+        if name.is_empty() {
+            continue;
+        }
+        if seen.is_none() && attrs.len() >= 32 {
+            seen = Some(attrs.iter().map(|(k, _)| k.clone()).collect());
+        }
+        let duplicate = match &mut seen {
+            Some(seen) => !seen.insert(name.clone()),
+            None => attrs.iter().any(|(k, _)| *k == name),
+        };
+        if !duplicate {
             attrs.push((name, decode_entities(&value)));
         }
     }
@@ -2499,19 +2747,20 @@ fn nth_filtered(
     b: i32,
     of: &Option<Vec<Selector>>,
     path: &[&Element],
-    ctx: &SiblingCtx,
+    siblings: &[&Element],
+    index: usize,
     from_end: bool,
     scope_index: usize,
 ) -> bool {
     let Some(selectors) = of else {
-        let pos = ctx.index as i32 + 1;
-        let count = ctx.siblings.len() as i32;
+        let pos = index as i32 + 1;
+        let count = siblings.len() as i32;
         return nth_matches(a, b, if from_end { count - pos + 1 } else { pos });
     };
     let el = path[path.len() - 1];
     let mut filtered_pos: Option<i32> = None;
     let mut filtered_count = 0i32;
-    for sibling in &ctx.siblings {
+    for sibling in siblings {
         let mut sibling_path: Vec<&Element> = path[..path.len() - 1].to_vec();
         sibling_path.push(sibling);
         if selectors
@@ -2566,7 +2815,12 @@ impl SimpleSelector {
         self.attrs.iter().all(|a| a.matches(el))
     }
 
-    fn matches_in_path(&self, path: &[&Element], scope_index: usize) -> bool {
+    fn matches_in_path<'a>(
+        &self,
+        path: &[&'a Element],
+        scope_index: usize,
+        memo: &mut SelectorMemo<'a>,
+    ) -> bool {
         let el = path[path.len() - 1];
         if !self.matches_basic(el) {
             return false;
@@ -2574,14 +2828,67 @@ impl SimpleSelector {
         if self.pseudos.is_empty() {
             return true;
         }
-        let ctx = sibling_ctx(path);
-        let pos = ctx.index as i32 + 1;
-        let count = ctx.siblings.len() as i32;
-        let type_pos = ctx.siblings[..=ctx.index]
-            .iter()
-            .filter(|e| e.tag == el.tag)
-            .count() as i32;
-        let type_count = ctx.siblings.iter().filter(|e| e.tag == el.tag).count() as i32;
+        // Only structural pseudos need sibling position.
+        // Deriving it per evaluation allocated a Vec of
+        // every element sibling and rescanned by tag --
+        // O(N) per state over a wide parent. The memo's
+        // per-parent sibling list is built once per match.
+        // The dummy values are only read by the structural
+        // arms, which imply the list is present. A subject
+        // that is not a child of its path parent keeps the
+        // old fallback (position 0 in a singleton list).
+        let needs_ctx = self.pseudos.iter().any(|pseudo| {
+            matches!(
+                pseudo,
+                PseudoClass::FirstChild
+                    | PseudoClass::LastChild
+                    | PseudoClass::OnlyChild
+                    | PseudoClass::FirstOfType
+                    | PseudoClass::LastOfType
+                    | PseudoClass::OnlyOfType
+                    | PseudoClass::NthChild(..)
+                    | PseudoClass::NthLastChild(..)
+                    | PseudoClass::NthOfType(..)
+                    | PseudoClass::NthLastOfType(..)
+            )
+        });
+        let ctx = if needs_ctx && path.len() >= 2 {
+            let list = memo.sibling_list(path[path.len() - 2]);
+            let index = list.index_of.get(&(el as *const Element as usize)).copied();
+            Some((list, index))
+        } else {
+            None
+        };
+        let (pos, count, type_pos, type_count) = match &ctx {
+            Some((list, Some(index))) => (
+                *index as i32 + 1,
+                list.siblings.len() as i32,
+                list.type_pos[*index],
+                list.type_count[*index],
+            ),
+            // Subject is not a child of its path parent:
+            // the old `sibling_ctx` fallback was index 0
+            // into the parent's children (or a singleton
+            // when the parent has no element children).
+            Some((list, None)) if !list.siblings.is_empty() => (
+                1,
+                list.siblings.len() as i32,
+                i32::from(list.siblings[0].tag == el.tag),
+                list.siblings.iter().filter(|e| e.tag == el.tag).count() as i32,
+            ),
+            _ => (1, 1, 1, 1),
+        };
+        // Sibling slice/index for the nth arms: the cached
+        // list when present, else the singleton fallback
+        // (root path or childless parent), matching the
+        // old `sibling_ctx`.
+        let singleton = [el];
+        let (nth_siblings, nth_index): (&[&Element], usize) = match &ctx {
+            Some((list, index)) if !list.siblings.is_empty() => {
+                (&list.siblings, index.unwrap_or(0))
+            }
+            _ => (&singleton, 0),
+        };
         self.pseudos.iter().all(|pseudo| match pseudo {
             PseudoClass::Never => false,
             // Pseudo-element rules match the originating
@@ -2605,11 +2912,18 @@ impl SimpleSelector {
             PseudoClass::FirstOfType => type_pos == 1,
             PseudoClass::LastOfType => type_pos == type_count,
             PseudoClass::OnlyOfType => type_count == 1,
-            PseudoClass::NthChild(a, b, of) => {
-                nth_filtered(*a, *b, of, path, &ctx, false, scope_index)
-            }
+            PseudoClass::NthChild(a, b, of) => nth_filtered(
+                *a,
+                *b,
+                of,
+                path,
+                nth_siblings,
+                nth_index,
+                false,
+                scope_index,
+            ),
             PseudoClass::NthLastChild(a, b, of) => {
-                nth_filtered(*a, *b, of, path, &ctx, true, scope_index)
+                nth_filtered(*a, *b, of, path, nth_siblings, nth_index, true, scope_index)
             }
             PseudoClass::NthOfType(a, b) => nth_matches(*a, *b, type_pos),
             PseudoClass::NthLastOfType(a, b) => nth_matches(*a, *b, type_count - type_pos + 1),
@@ -2751,19 +3065,59 @@ impl AttrSelector {
         ];
         let insensitive =
             self.insensitive || HTML_CASE_INSENSITIVE_ATTRS.contains(&self.name.as_str());
-        let (actual, value) = if insensitive {
-            (actual.to_ascii_lowercase(), self.value.to_ascii_lowercase())
-        } else {
-            (actual.to_string(), self.value.clone())
+        // Allocation-free equivalent of lowercasing both sides
+        // (when insensitive) and comparing: ASCII lowercasing
+        // is bytewise and length-preserving, and never folds a
+        // non-ASCII byte, so byte-slice `eq_ignore_ascii_case`
+        // windows give identical results for every operator,
+        // including values that split a multi-byte character
+        // (the folded bytes simply do not match).
+        let value = self.value.as_str();
+        let eq = |a: &str, b: &str| {
+            if insensitive {
+                a.eq_ignore_ascii_case(b)
+            } else {
+                a == b
+            }
+        };
+        let starts = |a: &str, b: &str| {
+            a.len() >= b.len()
+                && if insensitive {
+                    a.as_bytes()[..b.len()].eq_ignore_ascii_case(b.as_bytes())
+                } else {
+                    a.starts_with(b)
+                }
+        };
+        let ends = |a: &str, b: &str| {
+            a.len() >= b.len()
+                && if insensitive {
+                    a.as_bytes()[a.len() - b.len()..].eq_ignore_ascii_case(b.as_bytes())
+                } else {
+                    a.ends_with(b)
+                }
+        };
+        let contains = |a: &str, b: &str| {
+            if insensitive {
+                !b.is_empty() && ascii_ci_contains(a.as_bytes(), b.as_bytes())
+            } else {
+                a.contains(b)
+            }
         };
         match self.op {
             AttrOp::Exists => true,
-            AttrOp::Equals => actual == value,
-            AttrOp::Includes => !value.is_empty() && actual.split_whitespace().any(|w| w == value),
-            AttrOp::DashMatch => actual == value || actual.starts_with(&format!("{value}-")),
-            AttrOp::Prefix => !value.is_empty() && actual.starts_with(&value),
-            AttrOp::Suffix => !value.is_empty() && actual.ends_with(&value),
-            AttrOp::Substring => !value.is_empty() && actual.contains(&value),
+            AttrOp::Equals => eq(actual, value),
+            AttrOp::Includes => {
+                !value.is_empty() && actual.split_whitespace().any(|w| eq(w, value))
+            }
+            AttrOp::DashMatch => {
+                eq(actual, value)
+                    || (actual.len() > value.len()
+                        && starts(actual, value)
+                        && actual.as_bytes()[value.len()] == b'-')
+            }
+            AttrOp::Prefix => !value.is_empty() && starts(actual, value),
+            AttrOp::Suffix => !value.is_empty() && ends(actual, value),
+            AttrOp::Substring => !value.is_empty() && contains(actual, value),
         }
     }
 }
@@ -2779,6 +3133,110 @@ fn root_index(path: &[&Element]) -> usize {
     }
 }
 
+/// Element children of one parent, built once per match:
+/// the sibling list, each child's index in it, and each
+/// child's same-tag position/count. Deriving these per
+/// state (`sibling_ctx` allocates every sibling and scans
+/// for the subject; of-type pseudos rescan by tag) made
+/// matching over a wide parent quadratic in sibling width
+/// even with memoized states.
+struct SiblingList<'a> {
+    siblings: Vec<&'a Element>,
+    index_of: std::collections::HashMap<usize, usize>,
+    type_pos: Vec<i32>,
+    type_count: Vec<i32>,
+}
+
+/// Prefix-OR DP for one `(part, parent)` general-sibling
+/// query: `prefix_or[k]` is whether any of the first `k`
+/// siblings matches `part` (with the recorded ancestor
+/// chain). Entries are extended lazily and stop at the
+/// first `true` (the OR is monotone), so each sibling is
+/// evaluated at most once per `(part, parent)` per match
+/// instead of every subject rescanning all earlier
+/// siblings -- `span ~ div ~ div ...` over N siblings was
+/// O(parts x N^2) memo probes for one subject.
+struct SiblingPrefix {
+    /// Pointer path of the parent (`path[..len - 1]`); a
+    /// query arriving via a different ancestor chain for
+    /// the same parent element falls back to a direct scan
+    /// rather than trusting this entry.
+    prefix_path: Vec<usize>,
+    prefix_or: Vec<bool>,
+}
+
+/// Memo for one selector match. Descendant/general-sibling
+/// combinators branch over every ancestor/sibling, so a
+/// chain like `span div div div ...` (up to
+/// [`MAX_SELECTOR_PARTS`] parts) over a deeply nested page
+/// re-solves the same `(part, path)` subproblem
+/// combinatorially many times -- exponential backtracking
+/// from a few hundred bytes of CSS. The result for a state
+/// depends only on the part, the exact path, and the fixed
+/// scope/anchor of the top-level call, so memoizing it is
+/// semantics-preserving. One memo is shared across the
+/// candidate paths of a single `:has()` relative selector
+/// (same anchor/scope); it is never shared across
+/// different anchors, scopes, or top-level subjects, so
+/// DOM mutation between style passes cannot stale it.
+/// (Per-subject matching is linear in sibling width;
+/// styling all N siblings with a long `~` chain is still
+/// O(parts x N^2) in total without cross-subject sharing.)
+struct SelectorMemo<'a> {
+    states: std::collections::HashMap<(usize, Vec<usize>), bool>,
+    sibling_lists: std::collections::HashMap<usize, std::rc::Rc<SiblingList<'a>>>,
+    sibling_prefixes: std::collections::HashMap<(usize, usize), SiblingPrefix>,
+}
+
+impl<'a> SelectorMemo<'a> {
+    fn new() -> Self {
+        SelectorMemo {
+            states: std::collections::HashMap::new(),
+            sibling_lists: std::collections::HashMap::new(),
+            sibling_prefixes: std::collections::HashMap::new(),
+        }
+    }
+
+    fn sibling_list(&mut self, parent: &'a Element) -> std::rc::Rc<SiblingList<'a>> {
+        let key = parent as *const Element as usize;
+        if let Some(list) = self.sibling_lists.get(&key) {
+            return list.clone();
+        }
+        let siblings: Vec<&Element> = parent
+            .children
+            .iter()
+            .filter_map(|n| match n {
+                Node::Element(e) => Some(e),
+                Node::Text(_) => None,
+            })
+            .collect();
+        let index_of = siblings
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (*e as *const Element as usize, i))
+            .collect();
+        let mut type_pos = vec![0i32; siblings.len()];
+        let mut counts: std::collections::HashMap<&str, i32> = std::collections::HashMap::new();
+        for (i, e) in siblings.iter().enumerate() {
+            let count = counts.entry(e.tag.as_str()).or_insert(0);
+            *count += 1;
+            type_pos[i] = *count;
+        }
+        let type_count = siblings
+            .iter()
+            .map(|e| counts.get(e.tag.as_str()).copied().unwrap_or(0))
+            .collect();
+        let list = std::rc::Rc::new(SiblingList {
+            siblings,
+            index_of,
+            type_pos,
+            type_count,
+        });
+        self.sibling_lists.insert(key, list.clone());
+        list
+    }
+}
+
 impl Selector {
     pub(crate) fn matches(&self, path: &[&Element]) -> bool {
         // Document stylesheet: the scoping root is the root
@@ -2787,11 +3245,12 @@ impl Selector {
     }
 
     /// Match with `:scope` bound to `path[scope_index]`.
-    pub(crate) fn matches_scoped(&self, path: &[&Element], scope_index: usize) -> bool {
+    pub(crate) fn matches_scoped<'a>(&self, path: &[&'a Element], scope_index: usize) -> bool {
         if path.is_empty() || self.parts.is_empty() {
             return false;
         }
-        self.matches_from(self.parts.len() - 1, path, None, scope_index)
+        let mut memo = SelectorMemo::new();
+        self.matches_from(self.parts.len() - 1, path, None, scope_index, &mut memo)
     }
 
     /// `anchor` is set only for `:has()` relative selectors: when
@@ -2801,14 +3260,47 @@ impl Selector {
     /// to the `:has` element. This is what stops
     /// `div:has(div span)` from matching via the scope `div`
     /// itself: the first compound must match a *descendant* div.
-    fn matches_from(
+    fn matches_from<'a>(
         &self,
         part: usize,
-        path: &[&Element],
-        anchor: Option<(&[&Element], Combinator)>,
+        path: &[&'a Element],
+        anchor: Option<(&[&'a Element], Combinator)>,
         scope_index: usize,
+        memo: &mut SelectorMemo<'a>,
     ) -> bool {
-        if !self.parts[part].matches_in_path(path, scope_index) {
+        // Only chains of 3+ compounds can revisit a state
+        // (with 1-2 parts every subproblem is distinct), so
+        // short selectors -- the overwhelmingly common case --
+        // pay no key allocation or hashing.
+        let key = (self.parts.len() > 2).then(|| {
+            (
+                part,
+                path.iter()
+                    .map(|el| *el as *const Element as usize)
+                    .collect::<Vec<usize>>(),
+            )
+        });
+        if let Some(key) = &key {
+            if let Some(matched) = memo.states.get(key) {
+                return *matched;
+            }
+        }
+        let matched = self.matches_from_uncached(part, path, anchor, scope_index, memo);
+        if let Some(key) = key {
+            memo.states.insert(key, matched);
+        }
+        matched
+    }
+
+    fn matches_from_uncached<'a>(
+        &self,
+        part: usize,
+        path: &[&'a Element],
+        anchor: Option<(&[&'a Element], Combinator)>,
+        scope_index: usize,
+        memo: &mut SelectorMemo<'a>,
+    ) -> bool {
+        if !self.parts[part].matches_in_path(path, scope_index, memo) {
             return false;
         }
         if part == 0 {
@@ -2825,29 +3317,128 @@ impl Selector {
         match combinator {
             Combinator::Child => {
                 path.len() >= 2
-                    && self.matches_from(part - 1, &path[..path.len() - 1], anchor, scope_index)
+                    && self.matches_from(
+                        part - 1,
+                        &path[..path.len() - 1],
+                        anchor,
+                        scope_index,
+                        memo,
+                    )
             }
             Combinator::Descendant => (1..path.len())
                 .rev()
-                .any(|end| self.matches_from(part - 1, &path[..end], anchor, scope_index)),
+                .any(|end| self.matches_from(part - 1, &path[..end], anchor, scope_index, memo)),
             Combinator::Column => false,
             Combinator::AdjacentSibling | Combinator::GeneralSibling => {
-                let ctx = sibling_ctx(path);
-                if ctx.index == 0 {
+                if path.len() < 2 {
                     return false;
                 }
-                let candidates: Vec<usize> = if combinator == Combinator::AdjacentSibling {
-                    vec![ctx.index - 1]
-                } else {
-                    (0..ctx.index).rev().collect()
+                let parent = path[path.len() - 2];
+                let list = memo.sibling_list(parent);
+                // A subject that is not actually a child of
+                // its path parent (or is the first child)
+                // has no earlier sibling, as before.
+                let Some(&index) = list
+                    .index_of
+                    .get(&(path[path.len() - 1] as *const Element as usize))
+                else {
+                    return false;
                 };
-                candidates.into_iter().any(|i| {
-                    let mut sibling_path: Vec<&Element> = path[..path.len() - 1].to_vec();
-                    sibling_path.push(ctx.siblings[i]);
-                    self.matches_from(part - 1, &sibling_path, anchor, scope_index)
-                })
+                if index == 0 {
+                    return false;
+                }
+                // Reuse one sibling-path buffer (only its tail
+                // changes) instead of allocating a fresh path
+                // per candidate sibling.
+                let mut sibling_path: Vec<&Element> = path[..path.len() - 1].to_vec();
+                sibling_path.push(list.siblings[index - 1]);
+                if combinator == Combinator::AdjacentSibling {
+                    return self.matches_from(part - 1, &sibling_path, anchor, scope_index, memo);
+                }
+                // Nearest predecessor first: the common
+                // passing shape (`div ~ div`, match just
+                // before the subject) stays one probe
+                // instead of extending the prefix DP across
+                // every earlier sibling.
+                if self.matches_from(part - 1, &sibling_path, anchor, scope_index, memo) {
+                    return true;
+                }
+                self.general_sibling_matches(
+                    part - 1,
+                    path,
+                    &list,
+                    index,
+                    anchor,
+                    scope_index,
+                    memo,
+                )
             }
         }
+    }
+
+    /// Whether any sibling before `index` matches `part`,
+    /// via the per-`(part, parent)` prefix-OR DP in the
+    /// memo (see [`SiblingPrefix`]). Each sibling state is
+    /// evaluated at most once per `(part, parent)` per
+    /// match; extension stops at the first match.
+    #[allow(clippy::too_many_arguments)]
+    fn general_sibling_matches<'a>(
+        &self,
+        part: usize,
+        path: &[&'a Element],
+        list: &std::rc::Rc<SiblingList<'a>>,
+        index: usize,
+        anchor: Option<(&[&'a Element], Combinator)>,
+        scope_index: usize,
+        memo: &mut SelectorMemo<'a>,
+    ) -> bool {
+        let parent = path[path.len() - 2];
+        let key = (part, parent as *const Element as usize);
+        let prefix_path: Vec<usize> = path[..path.len() - 1]
+            .iter()
+            .map(|el| *el as *const Element as usize)
+            .collect();
+        // Take the entry out while extending: evaluating a
+        // sibling recurses into `matches_from` with the
+        // memo. Recursion only reaches smaller parts or
+        // other parents, so this entry cannot be re-entered
+        // mid-extension; if it somehow were, the fresh
+        // entry created then would simply be overwritten
+        // with equivalent values on reinsert.
+        let mut entry = match memo.sibling_prefixes.remove(&key) {
+            Some(entry) if entry.prefix_path == prefix_path => entry,
+            Some(other) => {
+                // Same parent element reached via a
+                // different ancestor chain: keep the cached
+                // entry and answer this query by direct
+                // scan (correct, just uncached).
+                memo.sibling_prefixes.insert(key, other);
+                let mut sibling_path: Vec<&Element> = path[..path.len() - 1].to_vec();
+                sibling_path.push(list.siblings[0]);
+                return (0..index).rev().any(|i| {
+                    let last = sibling_path.len() - 1;
+                    sibling_path[last] = list.siblings[i];
+                    self.matches_from(part, &sibling_path, anchor, scope_index, memo)
+                });
+            }
+            None => SiblingPrefix {
+                prefix_path,
+                prefix_or: vec![false],
+            },
+        };
+        let mut sibling_path: Vec<&Element> = path[..path.len() - 1].to_vec();
+        sibling_path.push(list.siblings[0]);
+        while entry.prefix_or.len() <= index && !entry.prefix_or[entry.prefix_or.len() - 1] {
+            let i = entry.prefix_or.len() - 1;
+            let last = sibling_path.len() - 1;
+            sibling_path[last] = list.siblings[i];
+            let matched = self.matches_from(part, &sibling_path, anchor, scope_index, memo);
+            let prior = entry.prefix_or[i];
+            entry.prefix_or.push(prior || matched);
+        }
+        let result = entry.prefix_or[index.min(entry.prefix_or.len() - 1)];
+        memo.sibling_prefixes.insert(key, entry);
+        result
     }
 }
 
@@ -2898,7 +3489,7 @@ fn anchored_to(path: &[&Element], scope: &[&Element], combinator: Combinator) ->
 const MAX_HAS_CANDIDATES: usize = 20_000;
 
 impl RelativeSelector {
-    fn matches_from_scope(&self, scope: &[&Element], scope_index: usize) -> bool {
+    fn matches_from_scope<'a>(&self, scope: &[&'a Element], scope_index: usize) -> bool {
         // Candidate targets: for descendant/child anchors the
         // matched element always lies in the scope subtree (later
         // sibling combinators stay inside it); for sibling anchors
@@ -2926,6 +3517,10 @@ impl RelativeSelector {
             }
         }
         let mut visited = 0usize;
+        // One memo across candidates: anchor and scope are
+        // fixed for this relative selector, and candidate
+        // subtrees overlap heavily in the ancestor states.
+        let mut memo = SelectorMemo::new();
         while let Some(path) = stack.pop() {
             visited += 1;
             if visited > MAX_HAS_CANDIDATES {
@@ -2937,6 +3532,7 @@ impl RelativeSelector {
                 &path,
                 Some((scope, self.combinator)),
                 scope_index,
+                &mut memo,
             ) {
                 return true;
             }
@@ -4198,14 +4794,27 @@ impl StyleSheet {
     }
 
     /// Record a layer path (and its parents) in creation
-    /// order. Returns false past [`MAX_CSS_LAYERS`].
-    fn register_layer(&mut self, path: &[String]) -> bool {
+    /// order. Returns false past [`MAX_CSS_LAYERS`]. `seen`
+    /// mirrors `layer_order` for the parse: a sheet can carry
+    /// hundreds of thousands of `@layer` blocks/statements
+    /// naming already-registered layers, and rescanning the
+    /// (up to [`MAX_CSS_LAYERS`]-entry) order list per block
+    /// made that quadratic.
+    fn register_layer(
+        &mut self,
+        path: &[String],
+        seen: &mut std::collections::HashSet<Vec<String>>,
+    ) -> bool {
+        if seen.is_empty() && !self.layer_order.is_empty() {
+            seen.extend(self.layer_order.iter().cloned());
+        }
         for len in 1..=path.len() {
             let prefix = &path[..len];
-            if !self.layer_order.iter().any(|p| p == prefix) {
+            if !seen.contains(prefix) {
                 if self.layer_order.len() >= MAX_CSS_LAYERS {
                     return false;
                 }
+                seen.insert(prefix.to_vec());
                 self.layer_order.push(prefix.to_vec());
             }
         }
@@ -4220,6 +4829,9 @@ impl StyleSheet {
 struct CssParseState {
     seen_non_import_rule: bool,
     anon_layers: usize,
+    /// Mirror of the sheet's `layer_order` (see
+    /// `StyleSheet::register_layer`).
+    layer_seen: std::collections::HashSet<Vec<String>>,
 }
 
 #[derive(Clone, Default)]
@@ -4737,7 +5349,7 @@ fn parse_css_block(
                     };
                     let mut path = ctx.layer.clone().unwrap_or_default();
                     path.extend(segments);
-                    if sheet.register_layer(&path) {
+                    if sheet.register_layer(&path, &mut state.layer_seen) {
                         let mut inner_ctx = ctx.clone();
                         inner_ctx.layer = Some(path);
                         parse_css_block(body, &inner_ctx, sheet, depth + 1, state);
@@ -4855,7 +5467,7 @@ fn handle_css_statement(
                     }
                 }
                 for path in &paths {
-                    sheet.register_layer(path);
+                    sheet.register_layer(path, &mut state.layer_seen);
                 }
             }
             "charset" => {}
@@ -4878,7 +5490,10 @@ fn parse_import(
     state: &mut CssParseState,
 ) -> Option<CssImport> {
     let rest = trim_css(after_name);
-    let (href, mut rest) = if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("url(") {
+    let (href, mut rest) = if rest
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("url("))
+    {
         let inner = &rest[4..];
         let close = find_paren_close(&format!("({inner}"))?;
         // `close` indexes the synthetic '('; the real close
@@ -4903,8 +5518,9 @@ fn parse_import(
     let mut supports: Option<String> = None;
     loop {
         rest = trim_css(rest);
-        if rest.len() >= 5
-            && rest[..5].eq_ignore_ascii_case("layer")
+        if rest
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("layer"))
             && (rest.len() == 5 || rest[5..].starts_with(['(', ' ', '\t', '\n', COMMENT_SENTINEL]))
             && layer.is_none()
         {
@@ -4912,17 +5528,18 @@ fn parse_import(
             if let Some(paren) = after.strip_prefix('(') {
                 let close = find_paren_close(&format!("({paren}"))?;
                 let path = parse_layer_name(&paren[..close - 1])?;
-                sheet.register_layer(&path);
+                sheet.register_layer(&path, &mut state.layer_seen);
                 layer = Some(path);
                 rest = &after[close + 1..];
             } else {
                 let path = anonymous_layer(state);
-                sheet.register_layer(&path);
+                sheet.register_layer(&path, &mut state.layer_seen);
                 layer = Some(path);
                 rest = after;
             }
-        } else if rest.len() >= 9
-            && rest[..9].eq_ignore_ascii_case("supports(")
+        } else if rest
+            .get(..9)
+            .is_some_and(|p| p.eq_ignore_ascii_case("supports("))
             && supports.is_none()
         {
             let after = &rest[8..];
@@ -8042,7 +8659,9 @@ fn substitute_vars(
         }
         let is_var = (b == b'v' || b == b'V')
             && value[i..].len() >= 4
-            && value[i + 1..i + 3].eq_ignore_ascii_case("ar")
+            && value
+                .get(i + 1..i + 3)
+                .is_some_and(|p| p.eq_ignore_ascii_case("ar"))
             && bytes[i + 3] == b'('
             && !out
                 .chars()
@@ -8151,7 +8770,12 @@ fn utf8_len(first: u8) -> usize {
 fn resolve_custom_properties(props: &mut [(String, Option<String>)], declared: &[String]) {
     use std::collections::{HashMap, HashSet};
     struct Resolver {
-        raw: Vec<(String, Option<String>)>,
+        // First occurrence wins, matching the old linear
+        // `find`. Indexed because resolving N declared
+        // properties each rescanned the whole property list
+        // (quadratic in custom-property count, which a hostile
+        // sheet can push into the thousands per element).
+        raw: HashMap<String, Option<String>>,
         memo: HashMap<String, Option<String>>,
         cyclic: HashSet<String>,
     }
@@ -8166,11 +8790,7 @@ fn resolve_custom_properties(props: &mut [(String, Option<String>)], declared: &
                 }
                 return None;
             }
-            let raw = self
-                .raw
-                .iter()
-                .find(|(n, _)| n == name)
-                .and_then(|(_, v)| v.clone());
+            let raw = self.raw.get(name).cloned().flatten();
             let Some(raw) = raw else {
                 // Undefined or guaranteed-invalid already.
                 self.memo.insert(name.to_string(), None);
@@ -8194,8 +8814,12 @@ fn resolve_custom_properties(props: &mut [(String, Option<String>)], declared: &
             result
         }
     }
+    let mut raw: HashMap<String, Option<String>> = HashMap::with_capacity(props.len());
+    for (name, value) in props.iter() {
+        raw.entry(name.clone()).or_insert_with(|| value.clone());
+    }
     let mut resolver = Resolver {
-        raw: props.to_vec(),
+        raw,
         memo: HashMap::new(),
         cyclic: HashSet::new(),
     };
@@ -8203,8 +8827,9 @@ fn resolve_custom_properties(props: &mut [(String, Option<String>)], declared: &
         let mut stack = Vec::new();
         resolver.resolve(name, &mut stack);
     }
+    let declared_set: HashSet<&str> = declared.iter().map(|d| d.as_str()).collect();
     for (name, value) in props.iter_mut() {
-        if declared.iter().any(|d| d == name) {
+        if declared_set.contains(name.as_str()) {
             if let Some(resolved) = resolver.memo.get(name) {
                 *value = resolved.clone();
             }
@@ -8391,34 +9016,106 @@ fn apply_declarations(
     inherited_custom: &[(String, Option<String>)],
 ) {
     let mut declared: Vec<String> = Vec::new();
-    for (name, value) in decls {
-        if !is_custom_property_name(name) {
-            continue;
-        }
-        if !declared.contains(name) {
-            declared.push(name.clone());
-        }
-        let set = |style: &mut ComputedStyle, v: Option<String>| {
-            if let Some(slot) = style.custom_properties.iter_mut().find(|(n, _)| n == name) {
-                slot.1 = v;
-            } else {
-                style.custom_properties.push((name.clone(), v));
+    if decls.iter().any(|(name, _)| is_custom_property_name(name)) {
+        // Indexed collection: the old loop rescanned
+        // `declared`, the property list, and the inherited
+        // list for every custom declaration (and `retain`
+        // rescanned on every removal), which is quadratic
+        // when a hostile sheet declares thousands of custom
+        // properties on one element. Tombstone slots preserve
+        // the exact observable order: existing entries keep
+        // position, a removed-then-redeclared name appends at
+        // its redeclaration point, duplicates keep
+        // first-match set / remove-all semantics.
+        use std::collections::{HashMap, HashSet};
+        type Slots = Vec<Option<(String, Option<String>)>>;
+        // `positions` holds only *live* slot positions per
+        // name: removal tombstones them and clears the list,
+        // so alternating remove/redeclare (`--a: inherit`
+        // with no inherited value, then `--a: 1px`, tens of
+        // thousands of times in one sheet) stays O(1) per
+        // declaration instead of rescanning every tombstone
+        // ever appended. A name's live list can only exceed
+        // one entry via duplicates already present in the
+        // inherited slots; `set_custom` never adds a second
+        // live entry.
+        fn set_custom(
+            slots: &mut Slots,
+            positions: &mut HashMap<String, Vec<usize>>,
+            name: &str,
+            value: Option<String>,
+        ) {
+            if let Some(&pos) = positions.get(name).and_then(|list| list.first()) {
+                slots[pos].as_mut().expect("live slot").1 = value;
+                return;
             }
-        };
-        match value.trim().to_ascii_lowercase().as_str() {
-            // `initial` is the guaranteed-invalid value.
-            "initial" => set(style, None),
-            // Custom properties are inherited by default, so
-            // `unset` is `inherit`; `revert`/`revert-layer`
-            // approximate as `inherit` (no origin tracking).
-            "inherit" | "unset" | "revert" | "revert-layer" => {
-                match inherited_custom.iter().find(|(n, _)| n == name) {
-                    Some((_, v)) => set(style, v.clone()),
-                    None => style.custom_properties.retain(|(n, _)| n != name),
+            let pos = slots.len();
+            slots.push(Some((name.to_string(), value)));
+            positions.entry(name.to_string()).or_default().push(pos);
+        }
+        fn remove_custom(
+            slots: &mut Slots,
+            positions: &mut HashMap<String, Vec<usize>>,
+            name: &str,
+        ) {
+            if let Some(list) = positions.get_mut(name) {
+                for &pos in list.iter() {
+                    slots[pos] = None;
                 }
+                list.clear();
             }
-            _ => set(style, Some(value.trim().to_string())),
         }
+        let mut slots: Slots = std::mem::take(&mut style.custom_properties)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mut positions: HashMap<String, Vec<usize>> = HashMap::with_capacity(slots.len());
+        for (pos, slot) in slots.iter().enumerate() {
+            if let Some((name, _)) = slot {
+                positions.entry(name.clone()).or_default().push(pos);
+            }
+        }
+        let mut declared_seen: HashSet<&str> = HashSet::new();
+        // Built lazily: only `inherit`-family values consult it.
+        let mut inherited_index: Option<HashMap<&str, &Option<String>>> = None;
+        for (name, value) in decls {
+            if !is_custom_property_name(name) {
+                continue;
+            }
+            if declared_seen.insert(name.as_str()) {
+                declared.push(name.clone());
+            }
+            match value.trim().to_ascii_lowercase().as_str() {
+                // `initial` is the guaranteed-invalid value.
+                "initial" => set_custom(&mut slots, &mut positions, name, None),
+                // Custom properties are inherited by default, so
+                // `unset` is `inherit`; `revert`/`revert-layer`
+                // approximate as `inherit` (no origin tracking).
+                "inherit" | "unset" | "revert" | "revert-layer" => {
+                    let index = inherited_index.get_or_insert_with(|| {
+                        let mut index = HashMap::with_capacity(inherited_custom.len());
+                        for (n, v) in inherited_custom {
+                            index.entry(n.as_str()).or_insert(v);
+                        }
+                        index
+                    });
+                    match index.get(name.as_str()) {
+                        Some(v) => {
+                            let v = (*v).clone();
+                            set_custom(&mut slots, &mut positions, name, v);
+                        }
+                        None => remove_custom(&mut slots, &mut positions, name),
+                    }
+                }
+                _ => set_custom(
+                    &mut slots,
+                    &mut positions,
+                    name,
+                    Some(value.trim().to_string()),
+                ),
+            }
+        }
+        style.custom_properties = slots.into_iter().flatten().collect();
     }
     if !declared.is_empty() {
         resolve_custom_properties(&mut style.custom_properties, &declared);
@@ -8458,6 +9155,26 @@ fn apply_declarations(
     // element gone. An authored `display` declaration after
     // the visibility one clears this (it wins outright).
     let mut visibility_forced_display: Option<Display> = style.display_before_visibility;
+    // `var()` lookup index (name -> first position), built
+    // only when it can pay off: many custom properties and at
+    // least one `var(` reference. Without it every reference
+    // rescanned the property list, so declarations x
+    // properties was quadratic. Custom properties do not
+    // change during the loop below, so positions stay valid.
+    let var_index: Option<std::collections::HashMap<String, usize>> =
+        if style.custom_properties.len() > 16
+            && decls.iter().any(|(name, value)| {
+                !is_custom_property_name(name) && contains_ascii_ci(value, "var(")
+            })
+        {
+            let mut index = std::collections::HashMap::with_capacity(style.custom_properties.len());
+            for (pos, (name, _)) in style.custom_properties.iter().enumerate() {
+                index.entry(name.clone()).or_insert(pos);
+            }
+            Some(index)
+        } else {
+            None
+        };
     for (name, value) in decls {
         if let Some(size) = final_font_size.filter(|_| font_size_pending) {
             running_font_size = style.font_size;
@@ -8473,11 +9190,15 @@ fn apply_declarations(
         }
         let substituted = {
             let props = &style.custom_properties;
-            let mut lookup = |n: &str| {
-                props
+            let mut lookup = |n: &str| match &var_index {
+                Some(index) => index
+                    .get(n)
+                    .and_then(|&pos| props.get(pos))
+                    .and_then(|(_, v)| v.clone()),
+                None => props
                     .iter()
                     .find(|(p, _)| p == n)
-                    .and_then(|(_, v)| v.clone())
+                    .and_then(|(_, v)| v.clone()),
             };
             substitute_vars(value, &mut lookup, 0)
         };
@@ -9209,19 +9930,43 @@ fn apply_flex_basis(style: &mut ComputedStyle, v: &str) {
 /// track repeated by the layout based on container width is out
 /// of subset scope: it degrades to one `1fr` column.
 pub fn parse_tracks(v: &str, font_size: f32) -> Vec<TrackSize> {
+    parse_tracks_depth(v, font_size, 0)
+}
+
+/// Track-list cap shared by `parse_tracks`/`parse_grid_areas`:
+/// the layout only ever materializes this many tracks/rows/
+/// area columns, so parsing stops there instead of building
+/// (then truncating) an unbounded list from a hostile value.
+const MAX_GRID_TRACKS: usize = 24;
+/// `repeat()` nesting cap. Nested `repeat()` is invalid CSS,
+/// but the recursive descent used to follow it to whatever
+/// depth the stylesheet spelled (`repeat(1,repeat(1,...` x
+/// 100k), overflowing the stack. Past the cap the repeat
+/// degrades to one flexible track, like auto-fill.
+const MAX_REPEAT_DEPTH: usize = 4;
+
+fn parse_tracks_depth(v: &str, font_size: f32, depth: usize) -> Vec<TrackSize> {
     let mut out = Vec::new();
     let mut rest = v.trim();
-    while !rest.is_empty() {
+    while !rest.is_empty() && out.len() < MAX_GRID_TRACKS {
         if let Some(inner) = rest.strip_prefix("repeat(") {
             let Some(close) = matching_paren(inner) else {
                 break;
             };
             let args = &inner[..close];
-            if let Some((count, tracks)) = args.split_once(',') {
-                let tracks = parse_tracks(tracks.trim(), font_size);
+            if depth >= MAX_REPEAT_DEPTH {
+                out.push(TrackSize::Fr(1.0));
+            } else if let Some((count, tracks)) = args.split_once(',') {
+                let tracks = parse_tracks_depth(tracks.trim(), font_size, depth + 1);
                 if let Ok(n) = count.trim().parse::<usize>() {
-                    for _ in 0..n.min(24) {
-                        out.extend(tracks.iter().copied());
+                    for _ in 0..n.min(MAX_GRID_TRACKS) {
+                        // Stop at the cap instead of extending
+                        // 24x past it and truncating after.
+                        let room = MAX_GRID_TRACKS - out.len();
+                        out.extend(tracks.iter().take(room).copied());
+                        if out.len() >= MAX_GRID_TRACKS {
+                            break;
+                        }
                     }
                 } else {
                     // auto-fill / auto-fit: one flexible column.
@@ -9253,11 +9998,10 @@ pub fn parse_tracks(v: &str, font_size: f32) -> Vec<TrackSize> {
             continue;
         }
         // One track token; whitespace inside a calc() sum does
-        // not end it.
-        let token_end = split_value_tokens(rest)
-            .first()
-            .map(|t| t.len())
-            .unwrap_or(rest.len());
+        // not end it. Scan only that first token: splitting
+        // the whole remaining value per token made a long
+        // track list quadratic in its length.
+        let token_end = first_value_token_len(rest);
         let token = &rest[..token_end];
         if !token.starts_with('[') {
             // Named lines `[name]` are skipped.
@@ -9265,8 +10009,34 @@ pub fn parse_tracks(v: &str, font_size: f32) -> Vec<TrackSize> {
         }
         rest = rest[token_end..].trim_start();
     }
-    out.truncate(24);
+    out.truncate(MAX_GRID_TRACKS);
     out
+}
+
+/// Length of the first top-level value token in `v` (which
+/// must not start with whitespace): ends at whitespace
+/// outside parens/quotes, matching `split_value_tokens`'
+/// first element without scanning the rest of the value.
+fn first_value_token_len(v: &str) -> usize {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    for (i, c) in v.char_indices() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '(' => depth += 1,
+                ')' => depth = (depth - 1).max(0),
+                c if c.is_whitespace() && depth == 0 => return i,
+                _ => {}
+            },
+        }
+    }
+    v.len()
 }
 
 /// Parse one side of a grid line pair: `2`, `-1`, `span 3`,
@@ -9327,15 +10097,20 @@ fn parse_grid_areas(v: &str) -> Vec<Vec<String>> {
         let Some(close) = after.find(quote) else {
             break;
         };
+        // Cap cells per row like rows/tracks: an uncapped row
+        // (`"a a a ..."` x 1M) became an area span that sized
+        // the layout occupancy grid, even though only
+        // MAX_GRID_TRACKS columns are ever materialized.
         let row: Vec<String> = after[..close]
             .split_whitespace()
+            .take(MAX_GRID_TRACKS)
             .map(|c| c.to_string())
             .collect();
         if !row.is_empty() {
             rows.push(row);
         }
         rest = &after[close + 1..];
-        if rows.len() >= 24 {
+        if rows.len() >= MAX_GRID_TRACKS {
             break;
         }
     }
@@ -9489,23 +10264,54 @@ fn cascade_ordered_declarations(
     matched: &[((u32, u32, u32), usize, &StyleRule)],
     inline: &[Declaration],
 ) -> Vec<(String, String)> {
-    let layer_index = if matched.iter().any(|(_, _, rule)| rule.layer.is_some()) {
+    let layered = matched.iter().any(|(_, _, rule)| rule.layer.is_some());
+    let layer_index = if layered {
         document_layer_index(doc)
     } else {
         HashMap::new()
     };
-    let mut decls: Vec<(String, String)> = Vec::new();
-    for tier_important in [false, true] {
+    // This runs per element, so avoid work that scales with
+    // matched declarations more than once: `declarations_full`
+    // cloned every declaration of every matched rule for
+    // *each* tier (including the tier that then dropped it),
+    // and the rule sort ran twice even when no layer made
+    // the two tiers' orders differ.
+    let sort_rules = |tier_important: bool| {
         let mut rules: Vec<&((u32, u32, u32), usize, &StyleRule)> = matched.iter().collect();
         rules.sort_by(|a, b| {
             cmp_layer_precedence(&a.2.layer, &b.2.layer, &layer_index, tier_important)
                 .then_with(|| a.0.cmp(&b.0))
                 .then_with(|| a.1.cmp(&b.1))
         });
+        rules
+    };
+    let normal_rules = sort_rules(false);
+    let important_rules = if layered {
+        sort_rules(true)
+    } else {
+        Vec::new()
+    };
+    let total: usize = matched
+        .iter()
+        .map(|(_, _, rule)| rule.declarations.len())
+        .sum::<usize>()
+        + inline.len();
+    let mut decls: Vec<(String, String)> = Vec::with_capacity(total);
+    for (tier_important, rules) in [
+        (false, &normal_rules),
+        (
+            true,
+            if layered {
+                &important_rules
+            } else {
+                &normal_rules
+            },
+        ),
+    ] {
         for (_, _, rule) in rules {
-            for decl in rule.declarations_full() {
-                if decl.important == tier_important {
-                    decls.push((decl.name, decl.value));
+            for (i, (name, value)) in rule.declarations.iter().enumerate() {
+                if rule.important.get(i).copied().unwrap_or(false) == tier_important {
+                    decls.push((name.clone(), value.clone()));
                 }
             }
         }
@@ -11578,6 +12384,11 @@ struct Ctx<'a> {
     viewport_h: f32,
     /// Fragment anchors (unzoomed y), first occurrence wins.
     anchors: Vec<(String, f32)>,
+    /// Names already in `anchors`, so recording each element's
+    /// anchor is O(1) instead of a scan of every anchor so
+    /// far (a page with N id-bearing elements laid out in
+    /// O(N^2) string compares). Mirrors `element_offsets_seen`.
+    anchors_seen: std::collections::HashSet<String>,
     /// Element border-box tops by DOM path (unzoomed y).
     element_offsets: Vec<(Vec<usize>, f32)>,
     element_offsets_seen: std::collections::HashSet<Vec<usize>>,
@@ -11972,6 +12783,7 @@ fn layout_document_inner(
         viewport_w: width,
         viewport_h: height_vp,
         anchors: Vec::new(),
+        anchors_seen: std::collections::HashSet::new(),
         element_offsets: Vec::new(),
         element_offsets_seen: std::collections::HashSet::new(),
         element_rects: Vec::new(),
@@ -12285,7 +13097,11 @@ impl Ctx<'_> {
             }
         });
         if let Some(name) = name {
-            if !self.anchors.iter().any(|(existing, _)| existing == name) {
+            // Borrowed probe first: duplicates allocate nothing,
+            // and a new anchor pays one extra owned copy for the
+            // seen-set in exchange for O(1) recording.
+            if !self.anchors_seen.contains(name) {
+                self.anchors_seen.insert(name.to_string());
                 self.anchors.push((name.to_string(), y.max(0.0)));
             }
         }
@@ -16800,6 +17616,14 @@ fn fetch_kind(
     request: &HttpRequest,
     ctx: &RequestContext,
 ) -> FetchResult<Fetched> {
+    // Subresource budget gate at the single fetch choke
+    // point: module imports, JS fetch/XHR/preflight, worker
+    // scripts and dynamic scripts all start here. Top-level
+    // navigation is exempt (the deadline starts after the
+    // main document fetch+parse).
+    if !ctx.top_level_navigation {
+        fetch_budget_gate()?;
+    }
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("data:") {
         if !request.is_get() {
@@ -17347,16 +18171,20 @@ fn proxy_from_env(scheme: &str, host: &str) -> Option<Proxy> {
 }
 
 fn tcp_connect(host: &str, port: u16) -> FetchResult<TcpStream> {
+    // Gate immediately before resolving. The resolver call
+    // itself cannot be capped by a socket timeout, so a
+    // slow resolver can overshoot the budget (documented
+    // limit in docs/BROWSER_MODERN_SITES.md); connect and
+    // every later read/write refresh from the remaining
+    // budget per operation.
+    fetch_budget_gate()?;
     let mut last_err: Option<std::io::Error> = None;
     for addr in (host, port).to_socket_addrs().map_err(io_err)? {
-        match TcpStream::connect_timeout(&addr, FETCH_TIMEOUT) {
+        let timeout = fetch_op_timeout()?;
+        match TcpStream::connect_timeout(&addr, timeout) {
             Ok(stream) => {
-                stream
-                    .set_read_timeout(Some(FETCH_TIMEOUT))
-                    .map_err(io_err)?;
-                stream
-                    .set_write_timeout(Some(FETCH_TIMEOUT))
-                    .map_err(io_err)?;
+                stream.set_read_timeout(Some(timeout)).map_err(io_err)?;
+                stream.set_write_timeout(Some(timeout)).map_err(io_err)?;
                 return Ok(stream);
             }
             Err(e) => last_err = Some(e),
@@ -17367,20 +18195,58 @@ fn tcp_connect(host: &str, port: u16) -> FetchResult<TcpStream> {
     })))
 }
 
+/// Authority form for a Host header / CONNECT target:
+/// IPv6 literals are bracketed (`[::1]:8443`). The stored
+/// host is unbracketed, so interpolating it raw produced
+/// `Host: ::1:8443`, which no recipient can split into
+/// host and port the way this client meant it.
+fn authority(host: &str, port: Option<u16>) -> String {
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match port {
+        Some(p) => format!("{host}:{p}"),
+        None => host,
+    }
+}
+
+/// A value that may be interpolated into a request header
+/// line: non-empty, bounded, no controls/DEL (CR/LF/NUL
+/// above all). Obs-text bytes pass (cookie/ETag values may
+/// carry them); anything else is dropped by callers rather
+/// than escaped, matching `sanitized_custom_headers`.
+fn header_value_safe(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 8192
+        && value
+            .bytes()
+            .all(|b| b == b'\t' || (0x20..0x7f).contains(&b) || b >= 0x80)
+}
+
 /// Open a CONNECT tunnel through `proxy` to host:port.
 fn proxy_tunnel(proxy: &Proxy, host: &str, port: u16) -> FetchResult<TcpStream> {
     let mut stream = tcp_connect(&proxy.host, proxy.port)?;
-    let mut request = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+    let target = authority(host, Some(port));
+    let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
     if let Some(auth) = &proxy.authorization {
-        request.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+        if header_value_safe(auth) {
+            request.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+        }
     }
     request.push_str("\r\n");
-    stream.write_all(request.as_bytes()).map_err(io_err)?;
+    write_all_budgeted(&mut stream, request.as_bytes())?;
     // Byte-wise header read so no TLS bytes are swallowed.
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
-        if stream.read(&mut byte).map_err(io_err)? == 0 || head.len() > 16384 {
+        // Refresh per byte: drip-then-stall CONNECT headers
+        // are bounded by the remaining budget, not the
+        // timeout captured when the proxy connection opened.
+        let timeout = fetch_op_timeout()?;
+        stream.refresh_timeouts(timeout).map_err(io_err)?;
+        if stream.read(&mut byte).map_err(budget_or_io)? == 0 || head.len() > 16384 {
             return Err(FetchError::Io("proxy closed during CONNECT".into()));
         }
         head.push(byte[0]);
@@ -17742,8 +18608,26 @@ fn fetch_http_via_ctx(
     request: &HttpRequest,
     ctx: &RequestContext,
 ) -> FetchResult<Fetched> {
+    // Per-hop budget gate: redirect hops re-enter here, not
+    // fetch_kind, so a chain cannot walk past the deadline.
+    if !ctx.top_level_navigation {
+        fetch_budget_gate()?;
+    }
     if redirects > MAX_REDIRECTS {
         return Err(FetchError::Unsupported("too many redirects".into()));
+    }
+    // The method is interpolated into the request line.
+    // Script callers normalize it, but this layer must not
+    // trust that: a method with a space or CR/LF would
+    // split the request head (request smuggling).
+    if request.method.is_empty()
+        || request.method.len() > 64
+        || !request.method.bytes().all(is_tchar)
+    {
+        return Err(FetchError::Unsupported(format!(
+            "invalid HTTP method: {:?}",
+            request.method.chars().take(80).collect::<String>()
+        )));
     }
     // HSTS rewrite per hop: a redirect to http on a pinned
     // host is upgraded before the request is built (the
@@ -17821,10 +18705,7 @@ fn fetch_http_via_ctx(
     // Credentials never enter the cache layer: Cookie is not
     // computed here and Authorization is filtered out, matching
     // netstate's refusal to key variants by either.
-    let host_header = match parsed.port {
-        Some(p) => format!("{}:{p}", parsed.host),
-        None => parsed.host.clone(),
-    };
+    let host_header = authority(&parsed.host, parsed.port);
     let accept = match kind {
         FetchKind::Document => "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
         FetchKind::Subresource => "text/css,text/javascript,application/javascript,application/json,text/plain;q=0.9,*/*;q=0.1",
@@ -17962,7 +18843,16 @@ fn fetch_http_via_ctx(
         path.push_str(q);
     }
     let target = if !secure && proxy.is_some() {
-        url.to_string() // absolute-form for HTTP proxies
+        // Absolute-form for HTTP proxies, rebuilt from the
+        // parsed URL: the caller's string may carry
+        // userinfo credentials or a fragment, neither of
+        // which may go on the wire to a proxy.
+        format!(
+            "{}://{}{}",
+            parsed.scheme,
+            authority(&parsed.host, parsed.port),
+            path
+        )
     } else {
         path.clone()
     };
@@ -17970,6 +18860,7 @@ fn fetch_http_via_ctx(
         (false, Some(p)) => p
             .authorization
             .as_ref()
+            .filter(|a| header_value_safe(a))
             .map(|a| format!("Proxy-Authorization: {a}\r\n"))
             .unwrap_or_default(),
         _ => String::new(),
@@ -18029,19 +18920,34 @@ fn fetch_http_via_ctx(
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     if let Some(cookie) = &cookie_header {
-        head.push_str(&format!("Cookie: {cookie}\r\n"));
+        if header_value_safe(cookie) {
+            head.push_str(&format!("Cookie: {cookie}\r\n"));
+        }
     }
     if let Some(stale) = &stale_entry {
+        // Validators come from a previous response (or a
+        // crafted cache file): re-validate before they are
+        // interpolated into a new request head.
         if let Some(etag) = &stale.etag {
-            head.push_str(&format!("If-None-Match: {etag}\r\n"));
+            if header_value_safe(etag) {
+                head.push_str(&format!("If-None-Match: {etag}\r\n"));
+            }
         }
         if let Some(lm) = &stale.last_modified {
-            head.push_str(&format!("If-Modified-Since: {lm}\r\n"));
+            if header_value_safe(lm) {
+                head.push_str(&format!("If-Modified-Since: {lm}\r\n"));
+            }
         }
     }
     if !request.is_get_or_head() || !request.body.is_empty() {
+        // The typed content_type bypasses the custom-header
+        // sanitizer (a Blob type or explicit header upstream
+        // owns it), so the wire layer re-checks it: a value
+        // with CR/LF is omitted, never split into headers.
         if let Some(ct) = &request.content_type {
-            head.push_str(&format!("Content-Type: {ct}\r\n"));
+            if header_value_safe(ct) {
+                head.push_str(&format!("Content-Type: {ct}\r\n"));
+            }
         }
         head.push_str(&format!("Content-Length: {}\r\n", request.body.len()));
     }
@@ -18055,8 +18961,10 @@ fn fetch_http_via_ctx(
             // hostname verification, ALPN http/1.1. No downgrade.
             let roots = foundation::tls_client::RootStore::system_cached()
                 .map_err(|e| FetchError::Tls(e.to_string()))?;
+            fetch_budget_gate()?;
             let mut config = foundation::tls_client::TlsConnectConfig::new(roots);
             config.timeout = Some(FETCH_TIMEOUT);
+            config.deadline = fetch_deadline();
             let mut stream = match proxy {
                 Some(proxy) => {
                     let tcp = proxy_tunnel(proxy, &parsed.host, port)?;
@@ -18066,7 +18974,7 @@ fn fetch_http_via_ctx(
                 None => foundation::tls_client::TlsStream::connect(&parsed.host, port, &config)
                     .map_err(|e| FetchError::Tls(e.to_string()))?,
             };
-            stream.write_all(&wire).map_err(io_err)?;
+            write_all_budgeted(&mut stream, &wire)?;
             read_capped(&mut stream, kind)
         } else {
             let (connect_host, connect_port) = match proxy {
@@ -18074,7 +18982,7 @@ fn fetch_http_via_ctx(
                 None => (parsed.host.as_str(), port),
             };
             let mut stream = tcp_connect(connect_host, connect_port)?;
-            stream.write_all(&wire).map_err(io_err)?;
+            write_all_budgeted(&mut stream, &wire)?;
             read_capped(&mut stream, kind)
         }
     })();
@@ -18301,7 +19209,7 @@ fn fetch_http_via_ctx(
 /// size cap (as opposed to EOF or framing-complete): a body
 /// short of its Content-Length means truncation at EOF, but
 /// deliberate truncation at the cap.
-fn read_capped(stream: &mut dyn Read, kind: FetchKind) -> FetchResult<(Vec<u8>, bool)> {
+fn read_capped(stream: &mut dyn BudgetedIo, kind: FetchKind) -> FetchResult<(Vec<u8>, bool)> {
     let cap = match kind {
         FetchKind::Binary => MAX_IMAGE_BYTES,
         FetchKind::Document => MAX_DOWNLOAD_BYTES,
@@ -18309,14 +19217,29 @@ fn read_capped(stream: &mut dyn Read, kind: FetchKind) -> FetchResult<(Vec<u8>, 
     };
     let mut raw = Vec::new();
     let mut buf = [0u8; 16384];
+    // Incremental framing state: re-walking the whole
+    // response after every 16 KiB read is quadratic on a
+    // hostile body (millions of tiny chunks, or a huge
+    // head), so each byte is examined once.
+    let mut progress = ResponseProgress::new();
     loop {
         // Stop as soon as the response is complete per its
         // framing, instead of waiting for EOF: keep-alive servers
         // may hold the socket open despite Connection: close.
-        if response_complete(&raw) {
+        if progress.check(&raw) {
             break;
         }
-        let n = stream.read(&mut buf).map_err(io_err)?;
+        // Drip-then-stall bound: refresh the socket timeout
+        // to the remaining budget before each read, so the
+        // final stalled read blocks only until the deadline,
+        // not for the timeout captured at connect.
+        let timeout = fetch_op_timeout()?;
+        stream.refresh_timeouts(timeout).map_err(io_err)?;
+        let n = match stream.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(budget_or_io(e)),
+        };
         if n == 0 {
             break;
         }
@@ -18500,6 +19423,17 @@ fn transfer_framing<'a>(values: impl Iterator<Item = &'a str>) -> TransferFramin
     }
 }
 
+/// Response head bounds: a head (status line + fields) or
+/// a single field/trailer line past these is malformed,
+/// however the body is framed. Without them a hostile
+/// server spends the whole read cap on header bytes the
+/// parser then materializes as thousands of field strings.
+const MAX_RESPONSE_HEAD_BYTES: usize = 256 * 1024;
+const MAX_RESPONSE_HEADERS: usize = 1024;
+const MAX_FIELD_LINE_BYTES: usize = 64 * 1024;
+/// Chunk-size line bound (size + extensions).
+const MAX_CHUNK_SIZE_LINE_BYTES: usize = 8192;
+
 /// Verdict on a chunked trailer section (the field lines
 /// after the terminal zero chunk, RFC 9112 section 7.1).
 enum TrailerVerdict {
@@ -18530,7 +19464,7 @@ enum TrailerVerdict {
 /// shape where a downstream reader merges it into the
 /// head this client already framed by, so it is rejected
 /// rather than ignored. Shared by `decode_chunked` and
-/// `chunked_body_complete` so the read loop stops on
+/// the read-progress checker so the read loop stops on
 /// exactly the sections the parser accepts or rejects,
 /// and waits only on a section that is merely truncated
 /// (a partial line that could still complete validly).
@@ -18547,6 +19481,19 @@ fn validate_trailer_section(rest: &[u8]) -> TrailerVerdict {
     let mut pos = 0;
     loop {
         let Some(line_end) = rest[pos..].windows(2).position(|w| w == b"\r\n") else {
+            // A trailing CR may be half of the line's CRLF
+            // split across reads, so it does not count
+            // toward the cap: a line of exactly the cap
+            // buffers cap+1 bytes before the LF arrives,
+            // and deciding there would reject a line the
+            // complete-line check below accepts. Any other
+            // byte past the cap is line content (a bare CR
+            // inside the line is rejected just below).
+            let buffered = rest.len() - pos;
+            let content = buffered - usize::from(rest.ends_with(b"\r"));
+            if content > MAX_FIELD_LINE_BYTES {
+                return TrailerVerdict::Invalid("chunk trailer line too long");
+            }
             // Partial line: truncated unless the bytes
             // already contradict the grammar -- a bare LF,
             // a CR that is not half of a split CRLF, an
@@ -18587,6 +19534,9 @@ fn validate_trailer_section(rest: &[u8]) -> TrailerVerdict {
             return TrailerVerdict::Truncated;
         };
         let line = &rest[pos..pos + line_end];
+        if line.len() > MAX_FIELD_LINE_BYTES {
+            return TrailerVerdict::Invalid("chunk trailer line too long");
+        }
         if line.is_empty() {
             return TrailerVerdict::Complete { consumed: pos + 2 };
         }
@@ -18601,68 +19551,6 @@ fn validate_trailer_section(rest: &[u8]) -> TrailerVerdict {
             return TrailerVerdict::Invalid("framing field in chunk trailer");
         }
         pos += line_end + 2;
-    }
-}
-
-/// Has a chunked body (RFC 9112 section 7.1) fully arrived?
-/// Walks the same framing `decode_chunked` accepts -- chunk
-/// sizes with optional extensions, data plus CRLF, a terminal
-/// zero chunk, then a trailer section ending in an empty
-/// line -- instead of substring-searching for a terminator:
-/// "\r\n0\r\n" inside chunk *data* is payload, and a terminal
-/// chunk spelled `00` or `0; ext`, or followed directly by
-/// trailers, is still terminal. Bytes that already contradict
-/// the framing count as complete so the parser can reject
-/// them promptly rather than the read waiting for EOF on a
-/// keep-alive connection; merely truncated framing waits.
-fn chunked_body_complete(data: &[u8]) -> bool {
-    let mut pos = 0;
-    loop {
-        let Some(line_end) = data[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return false;
-        };
-        let line = &data[pos..pos + line_end];
-        let size_text = line.split(|b| *b == b';').next().unwrap_or(b"");
-        let size_text = size_text.trim_ascii();
-        if size_text.is_empty() || !size_text.iter().all(|b| b.is_ascii_hexdigit()) {
-            return true;
-        }
-        let Ok(size) = usize::from_str_radix(
-            std::str::from_utf8(size_text).expect("hex digits are ASCII"),
-            16,
-        ) else {
-            return true;
-        };
-        pos += line_end + 2;
-        if size == 0 {
-            // Same trailer validation as the parser: a
-            // complete or already-invalid section is
-            // decided (stop reading; the parser accepts or
-            // rejects it), a merely truncated one waits.
-            // Substring-searching CRLFCRLF here would stop
-            // the read inside a trailer value and hand the
-            // parser a section it must reject as truncated.
-            return !matches!(
-                validate_trailer_section(&data[pos..]),
-                TrailerVerdict::Truncated
-            );
-        }
-        let Some(end) = pos.checked_add(size) else {
-            return true;
-        };
-        if data.len() <= end {
-            return false;
-        }
-        if data[end] != b'\r' {
-            return true;
-        }
-        if data.len() == end + 1 {
-            return false;
-        }
-        if data[end + 1] != b'\n' {
-            return true;
-        }
-        pos = end + 2;
     }
 }
 
@@ -18745,104 +19633,337 @@ fn duplicate_singleton_header<'a>(fields: impl Iterator<Item = &'a str>) -> Opti
     None
 }
 
-/// Is `raw` a complete HTTP response (headers plus a body that
-/// satisfies Content-Length or the chunked terminator)?
+/// Incremental response-framing checker for the read loop.
+///
+/// `check` is called with the whole buffer-so-far after
+/// each read, but resumes where the last call stopped:
+/// interim heads are skipped once, the final head is
+/// parsed once, and chunked framing resumes at the first
+/// incomplete chunk. Re-walking from byte zero per read
+/// was quadratic on hostile bodies (millions of tiny
+/// chunks, a near-cap head) inside the read cap.
+///
+/// Semantics match `parse_http_response` exactly: bytes
+/// that already contradict the framing count as complete
+/// so the parser can reject them promptly instead of the
+/// read waiting for EOF on a keep-alive connection;
+/// merely truncated framing waits.
+struct ResponseProgress {
+    /// Start of the head currently being scanned (advances
+    /// past interim 1xx heads).
+    head_start: usize,
+    /// Resume offset for the head-terminator search.
+    search_from: usize,
+    /// Final head decided: (body_start, framing).
+    framing: Option<(usize, ProgressFraming)>,
+    /// Chunked: start of the current chunk-size line, or
+    /// of the trailer's first incomplete line.
+    chunk_pos: usize,
+    /// Chunked: resume offset for the size-line CRLF search.
+    chunk_search_from: usize,
+    /// Chunked: data end of a chunk whose size line is
+    /// already parsed but whose data has not all arrived.
+    pending_chunk_end: Option<usize>,
+    in_trailer: bool,
+    done: bool,
+}
+
+enum ProgressFraming {
+    Length(Option<usize>),
+    Chunked,
+}
+
+impl ResponseProgress {
+    fn new() -> Self {
+        ResponseProgress {
+            head_start: 0,
+            search_from: 0,
+            framing: None,
+            chunk_pos: 0,
+            chunk_search_from: 0,
+            pending_chunk_end: None,
+            in_trailer: false,
+            done: false,
+        }
+    }
+
+    fn finish(&mut self) -> bool {
+        self.done = true;
+        true
+    }
+
+    fn check(&mut self, raw: &[u8]) -> bool {
+        if self.done {
+            return true;
+        }
+        if self.framing.is_none() && !self.scan_head(raw) {
+            return self.done;
+        }
+        if self.done {
+            return true;
+        }
+        let (body_start, length) = match self.framing.as_ref().unwrap() {
+            (body_start, ProgressFraming::Length(len)) => (*body_start, Some(*len)),
+            (body_start, ProgressFraming::Chunked) => (*body_start, None),
+        };
+        match length {
+            Some(len) => len.is_some_and(|len| raw.len() - body_start >= len),
+            None => self.check_chunked(raw),
+        }
+    }
+
+    /// Scan for the final head. Returns true when framing
+    /// is decided (or `done` is set), false to wait for
+    /// more bytes.
+    fn scan_head(&mut self, raw: &[u8]) -> bool {
+        loop {
+            // Skip interim heads iteratively: a hostile
+            // server can stack thousands of tiny 1xx heads
+            // inside the read cap, so this must neither
+            // stop at the first one (the final response has
+            // not arrived yet) nor recurse per head.
+            let Some(rel) = raw[self.search_from..]
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+            else {
+                self.search_from = raw.len().saturating_sub(3).max(self.head_start);
+                // A trailing prefix of the CRLFCRLF
+                // terminator split across reads does not
+                // count toward the cap: a head of exactly
+                // the cap buffers up to cap+3 bytes before
+                // the terminator completes, and deciding
+                // there would reject a head the
+                // complete-head check below accepts. Head
+                // content cannot end in a bare CR/LF (that
+                // is rejected as a bare line ending), so a
+                // trailing terminator prefix is unambiguous
+                // enough to discount; anything past the cap
+                // beyond it is head content.
+                let buffered = raw.len() - self.head_start;
+                let terminator_prefix = [b"\r\n\r".as_slice(), b"\r\n", b"\r"]
+                    .iter()
+                    .find(|prefix| raw.ends_with(prefix))
+                    .map_or(0, |prefix| prefix.len());
+                if buffered.saturating_sub(terminator_prefix) > MAX_RESPONSE_HEAD_BYTES {
+                    return self.finish();
+                }
+                return false;
+            };
+            let split = self.search_from + rel;
+            if split - self.head_start > MAX_RESPONSE_HEAD_BYTES {
+                return self.finish();
+            }
+            let head_bytes = &raw[self.head_start..split];
+            // Not lowercased: the status line's `HTTP` name
+            // is case-sensitive, and the field-name checks
+            // below are already case-insensitive.
+            if head_has_bare_line_ending(head_bytes) {
+                return self.finish();
+            }
+            let head = String::from_utf8_lossy(head_bytes).into_owned();
+            // A malformed status line is decided by the
+            // head alone, like a malformed field line
+            // below: stop reading so `parse_http_response`
+            // can reject it instead of waiting for a body
+            // framed under a status (`0204`, `+103`,
+            // `GARBAGE 200`) it will not honour.
+            let Some(status) = head_status(&head) else {
+                return self.finish();
+            };
+            if is_interim_status(status) {
+                self.head_start = split + 4;
+                self.search_from = self.head_start;
+                continue;
+            }
+            // Field lines only, never the status line: a
+            // version token spelled like a framing field
+            // (`Transfer-Encoding:chunked 200 OK`) is not a
+            // field the parser sees, so it must not frame
+            // the read either. A malformed field line
+            // (obs-fold, whitespace before the colon, no
+            // colon, control bytes) is decided by the head
+            // alone, exactly like an unsupported coding
+            // below: stop reading so `parse_http_response`
+            // can reject it instead of waiting for a body
+            // framed by a field it will not honour, or for
+            // EOF on a keep-alive socket.
+            let mut fields: Vec<(&str, &str)> = Vec::new();
+            for line in head.lines().skip(1) {
+                match parse_field_line(line) {
+                    Some(field) => fields.push(field),
+                    None => return self.finish(),
+                }
+                if fields.len() > MAX_RESPONSE_HEADERS {
+                    return self.finish();
+                }
+            }
+            // A duplicate singleton field is decided by the
+            // head alone, like a malformed field line: stop
+            // reading so the parser rejects it instead of
+            // waiting for a body.
+            if duplicate_singleton_header(fields.iter().map(|(name, _)| *name)).is_some() {
+                return self.finish();
+            }
+            // Same Content-Length validation as the parser,
+            // even beside chunked Transfer-Encoding or a
+            // bodyless status (the parser validates the
+            // length it then ignores): an invalid or
+            // conflicting length is decided by the head
+            // alone, so stop reading for the rejection
+            // instead of waiting on framing that means
+            // nothing.
+            let content_length =
+                match validated_content_length(fields.iter().filter_map(|(name, value)| {
+                    name.eq_ignore_ascii_case("content-length")
+                        .then_some(*value)
+                })) {
+                    Ok(len) => len,
+                    Err(_) => return self.finish(),
+                };
+            // 101/204/304 end at the empty line whatever
+            // framing headers claim (RFC 9112 section 6.3);
+            // a 304's Content-Length is the would-be
+            // length, not wire bytes.
+            if status == 101 || status == 204 || status == 304 {
+                return self.finish();
+            }
+            let body_start = split + 4;
+            // Same token classification as
+            // `parse_http_response`, over the actual
+            // Transfer-Encoding fields: "chunked" inside
+            // some other field's value is not framing, and
+            // a lookalike coding (`chunked2`) is not
+            // chunked either.
+            let framing = transfer_framing(fields.iter().filter_map(|(name, value)| {
+                name.eq_ignore_ascii_case("transfer-encoding")
+                    .then_some(*value)
+            }));
+            match framing {
+                TransferFraming::Chunked => {
+                    self.chunk_pos = body_start;
+                    self.chunk_search_from = body_start;
+                    self.framing = Some((body_start, ProgressFraming::Chunked));
+                }
+                // The head alone decides this response is
+                // rejected; stop reading so the parser can
+                // say so instead of waiting for EOF or a
+                // terminator that means nothing under an
+                // unsupported coding.
+                TransferFraming::Unsupported(_) => return self.finish(),
+                // No transfer coding: the validated
+                // Content-Length frames the body, and with
+                // no framing headers only EOF completes the
+                // response.
+                TransferFraming::Absent => {
+                    self.framing = Some((body_start, ProgressFraming::Length(content_length)));
+                }
+            }
+            return true;
+        }
+    }
+
+    /// Chunked framing, resumed at the first incomplete
+    /// chunk: walks the same framing `decode_chunked`
+    /// accepts -- chunk sizes with optional extensions,
+    /// data plus CRLF, a terminal zero chunk, then a
+    /// trailer section ending in an empty line -- instead
+    /// of substring-searching for a terminator:
+    /// "\r\n0\r\n" inside chunk *data* is payload, and a
+    /// terminal chunk spelled `00` or `0; ext`, or
+    /// followed directly by trailers, is still terminal.
+    fn check_chunked(&mut self, raw: &[u8]) -> bool {
+        loop {
+            if self.in_trailer {
+                // Same trailer validation as the parser: a
+                // complete or already-invalid section is
+                // decided (stop reading; the parser accepts
+                // or rejects it), a merely truncated one
+                // waits. Resume at the first incomplete
+                // line: complete lines already validated
+                // are not re-walked per read.
+                match validate_trailer_section(&raw[self.chunk_pos..]) {
+                    TrailerVerdict::Truncated => {
+                        let slice = &raw[self.chunk_pos..];
+                        if let Some(rel) = slice.windows(2).rposition(|w| w == b"\r\n") {
+                            self.chunk_pos += rel + 2;
+                        }
+                        return false;
+                    }
+                    _ => return self.finish(),
+                }
+            }
+            if let Some(end) = self.pending_chunk_end {
+                if raw.len() <= end {
+                    return false;
+                }
+                if raw[end] != b'\r' {
+                    return self.finish();
+                }
+                if raw.len() == end + 1 {
+                    return false;
+                }
+                if raw[end + 1] != b'\n' {
+                    return self.finish();
+                }
+                self.chunk_pos = end + 2;
+                self.chunk_search_from = self.chunk_pos;
+                self.pending_chunk_end = None;
+                continue;
+            }
+            let Some(rel) = raw[self.chunk_search_from..]
+                .windows(2)
+                .position(|w| w == b"\r\n")
+            else {
+                // A trailing CR may be half of the line's
+                // CRLF split across reads, so it does not
+                // count toward the cap: a size line of
+                // exactly the cap buffers cap+1 bytes
+                // before the LF arrives, and deciding there
+                // would reject a line the complete-line
+                // check below accepts.
+                let buffered = raw.len() - self.chunk_pos;
+                let content = buffered - usize::from(raw.ends_with(b"\r"));
+                if content > MAX_CHUNK_SIZE_LINE_BYTES {
+                    return self.finish();
+                }
+                self.chunk_search_from = raw.len().saturating_sub(1).max(self.chunk_pos);
+                return false;
+            };
+            let line_end = self.chunk_search_from + rel;
+            let line = &raw[self.chunk_pos..line_end];
+            if line.len() > MAX_CHUNK_SIZE_LINE_BYTES {
+                return self.finish();
+            }
+            let size_text = line.split(|b| *b == b';').next().unwrap_or(b"");
+            let size_text = size_text.trim_ascii();
+            if size_text.is_empty() || !size_text.iter().all(|b| b.is_ascii_hexdigit()) {
+                return self.finish();
+            }
+            let Ok(size) = usize::from_str_radix(
+                std::str::from_utf8(size_text).expect("hex digits are ASCII"),
+                16,
+            ) else {
+                return self.finish();
+            };
+            let data_start = line_end + 2;
+            if size == 0 {
+                self.in_trailer = true;
+                self.chunk_pos = data_start;
+                continue;
+            }
+            let Some(end) = data_start.checked_add(size) else {
+                return self.finish();
+            };
+            self.pending_chunk_end = Some(end);
+        }
+    }
+}
+
+/// Is `raw` a complete HTTP response (headers plus a body
+/// that satisfies Content-Length or the chunked
+/// terminator)? One-shot form of [`ResponseProgress`].
 fn response_complete(raw: &[u8]) -> bool {
-    // Skip interim heads iteratively: a hostile server can
-    // stack thousands of tiny 1xx heads inside the read cap,
-    // so this must neither stop at the first one (the final
-    // response has not arrived yet) nor recurse per head.
-    let mut raw = raw;
-    let (split, head, status) = loop {
-        let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return false;
-        };
-        // Not lowercased: the status line's `HTTP` name is
-        // case-sensitive, and the field-name checks below are
-        // already case-insensitive.
-        if head_has_bare_line_ending(&raw[..split]) {
-            return true;
-        }
-        let head = String::from_utf8_lossy(&raw[..split]).into_owned();
-        // A malformed status line is decided by the head
-        // alone, like a malformed field line below: stop
-        // reading so `parse_http_response` can reject it
-        // instead of waiting for a body framed under a status
-        // (`0204`, `+103`, `GARBAGE 200`) it will not honour.
-        let Some(status) = head_status(&head) else {
-            return true;
-        };
-        if is_interim_status(status) {
-            raw = &raw[split + 4..];
-            continue;
-        }
-        break (split, head, status);
-    };
-    // Field lines only, never the status line: a version
-    // token spelled like a framing field
-    // (`Transfer-Encoding:chunked 200 OK`) is not a field
-    // the parser sees, so it must not frame the read either.
-    // A malformed field line (obs-fold, whitespace before
-    // the colon, no colon, control bytes) is decided by the
-    // head alone, exactly like an unsupported coding below:
-    // stop reading so `parse_http_response` can reject it
-    // instead of waiting for a body framed by a field it
-    // will not honour, or for EOF on a keep-alive socket.
-    let mut fields: Vec<(&str, &str)> = Vec::new();
-    for line in head.lines().skip(1) {
-        match parse_field_line(line) {
-            Some(field) => fields.push(field),
-            None => return true,
-        }
-    }
-    // A duplicate singleton field is decided by the head
-    // alone, like a malformed field line: stop reading so
-    // the parser rejects it instead of waiting for a body.
-    if duplicate_singleton_header(fields.iter().map(|(name, _)| *name)).is_some() {
-        return true;
-    }
-    // Same Content-Length validation as the parser, even
-    // beside chunked Transfer-Encoding or a bodyless
-    // status (the parser validates the length it then
-    // ignores): an invalid or conflicting length is
-    // decided by the head alone, so stop reading for the
-    // rejection instead of waiting on framing that means
-    // nothing.
-    let content_length =
-        match validated_content_length(fields.iter().filter_map(|(name, value)| {
-            name.eq_ignore_ascii_case("content-length")
-                .then_some(*value)
-        })) {
-            Ok(len) => len,
-            Err(_) => return true,
-        };
-    // 101/204/304 end at the empty line whatever framing
-    // headers claim (RFC 9112 section 6.3); a 304's
-    // Content-Length is the would-be length, not wire bytes.
-    if status == 101 || status == 204 || status == 304 {
-        return true;
-    }
-    let body_len = raw.len() - (split + 4);
-    // Same token classification as `parse_http_response`,
-    // over the actual Transfer-Encoding fields: "chunked"
-    // inside some other field's value is not framing, and a
-    // lookalike coding (`chunked2`) is not chunked either.
-    let framing = transfer_framing(fields.iter().filter_map(|(name, value)| {
-        name.eq_ignore_ascii_case("transfer-encoding")
-            .then_some(*value)
-    }));
-    match framing {
-        TransferFraming::Chunked => chunked_body_complete(&raw[split + 4..]),
-        // The head alone decides this response is rejected;
-        // stop reading so the parser can say so instead of
-        // waiting for EOF or a terminator that means nothing
-        // under an unsupported coding.
-        TransferFraming::Unsupported(_) => true,
-        // No transfer coding: the validated Content-Length
-        // frames the body, and with no framing headers only
-        // EOF completes the response.
-        TransferFraming::Absent => content_length.is_some_and(|len| body_len >= len),
-    }
+    ResponseProgress::new().check(raw)
 }
 
 #[derive(Debug)]
@@ -18881,6 +20002,11 @@ fn parse_http_response_inner(raw: &[u8], allow_short_body: bool) -> FetchResult<
         let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
             break;
         };
+        if split > MAX_RESPONSE_HEAD_BYTES {
+            return Err(FetchError::Io(
+                "malformed HTTP response (head too large)".into(),
+            ));
+        }
         if head_has_bare_line_ending(&raw[..split]) {
             return Err(FetchError::Io(
                 "malformed HTTP response (bare line ending in head)".into(),
@@ -18898,6 +20024,11 @@ fn parse_http_response_inner(raw: &[u8], allow_short_body: bool) -> FetchResult<
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| FetchError::Io("malformed HTTP response (no header end)".into()))?;
+    if split > MAX_RESPONSE_HEAD_BYTES {
+        return Err(FetchError::Io(
+            "malformed HTTP response (head too large)".into(),
+        ));
+    }
     let head = String::from_utf8_lossy(&raw[..split]).into_owned();
     let mut lines = head.lines();
     let status_line = lines.next().unwrap_or("");
@@ -18918,6 +20049,11 @@ fn parse_http_response_inner(raw: &[u8], allow_short_body: bool) -> FetchResult<
             ))
         })?;
         headers.push((name.to_string(), value.to_string()));
+        if headers.len() > MAX_RESPONSE_HEADERS {
+            return Err(FetchError::Io(
+                "malformed HTTP response (too many headers)".into(),
+            ));
+        }
     }
     if let Some(name) = duplicate_singleton_header(headers.iter().map(|(name, _)| name.as_str())) {
         return Err(FetchError::Io(format!("duplicate {name} response header")));
@@ -18982,6 +20118,9 @@ pub fn decode_chunked(data: &[u8]) -> FetchResult<Vec<u8>> {
             .position(|w| w == b"\r\n")
             .ok_or_else(|| FetchError::Io("truncated chunk header".into()))?;
         let line = &data[pos..pos + line_end];
+        if line.len() > MAX_CHUNK_SIZE_LINE_BYTES {
+            return Err(FetchError::Io("chunk size line too long".into()));
+        }
         // Chunk size is 1*HEXDIG (RFC 9112 7.1), optionally
         // followed by chunk extensions. `from_str_radix` alone
         // would also accept a leading `+`, so gate the grammar
@@ -19083,6 +20222,79 @@ mod tests {
         let doc = parse_html(html, base);
         let layout = layout_document(&doc, 900.0, 1.0, &approx_measure);
         (doc, layout)
+    }
+
+    #[test]
+    fn attr_selector_ops_allocation_free_semantics() {
+        let el = |name: &str, value: &str| Element {
+            tag: "div".into(),
+            attrs: vec![(name.into(), value.into())],
+            children: Vec::new(),
+        };
+        let sel = |name: &str, op: AttrOp, value: &str, insensitive: bool| AttrSelector {
+            name: name.into(),
+            op,
+            value: value.into(),
+            insensitive,
+        };
+        let m = |actual: &str, op: AttrOp, value: &str, insensitive: bool| {
+            sel("data-x", op, value, insensitive).matches(&el("data-x", actual))
+        };
+        // Equals: ASCII fold only under `i` (or the HTML list);
+        // non-ASCII letters never fold.
+        assert!(m("AbC", AttrOp::Equals, "aBc", true));
+        assert!(!m("AbC", AttrOp::Equals, "aBc", false));
+        assert!(!m("\u{c4}BC", AttrOp::Equals, "\u{e4}bc", true));
+        assert!(m("\u{c4}BC", AttrOp::Equals, "\u{c4}bc", true));
+        assert!(sel("type", AttrOp::Equals, "TEXT", false).matches(&el("type", "text")));
+        assert!(!sel("data-x", AttrOp::Exists, "", false).matches(&el("other", "1")));
+        // Includes: whole whitespace-separated word, empty
+        // value never matches.
+        assert!(m("warm HOT cold", AttrOp::Includes, "hot", true));
+        assert!(!m("warm HOT cold", AttrOp::Includes, "hot", false));
+        assert!(!m("warm hot", AttrOp::Includes, "", true));
+        assert!(!m("warm hot", AttrOp::Includes, "warm hot", true));
+        // DashMatch: exact, or value followed by '-'; the
+        // empty value matches "" and a leading '-'.
+        assert!(m("en-US", AttrOp::DashMatch, "EN", true));
+        assert!(m("en-", AttrOp::DashMatch, "en", false));
+        assert!(!m("enUS", AttrOp::DashMatch, "en", false));
+        assert!(m("-x", AttrOp::DashMatch, "", false));
+        assert!(m("", AttrOp::DashMatch, "", false));
+        assert!(!m("x", AttrOp::DashMatch, "", false));
+        // Prefix / suffix / substring, incl. non-ASCII edges:
+        // a value splitting or folding a multi-byte character
+        // does not match; empty values never match.
+        let actual = "\u{c4}pfel-KUCHEN";
+        assert!(m(actual, AttrOp::Prefix, "\u{c4}PF", true));
+        assert!(!m(actual, AttrOp::Prefix, "\u{e4}pf", true));
+        assert!(m(actual, AttrOp::Suffix, "kuchen", true));
+        assert!(m(actual, AttrOp::Substring, "FEL-KU", true));
+        assert!(!m(actual, AttrOp::Substring, "fel-ku", false));
+        assert!(!m("\u{e9}clair", AttrOp::Prefix, "\u{c9}", true));
+        for op in [AttrOp::Prefix, AttrOp::Suffix, AttrOp::Substring] {
+            assert!(!m(actual, op, "", true));
+            assert!(!m("", op, "x", true));
+        }
+        // The shared ASCII-CI substring helper behind the
+        // @import / rel=stylesheet probes.
+        assert!(contains_ascii_ci("@IMPORT url(x);", "@import"));
+        assert!(contains_ascii_ci("alternate StyleSheet", "stylesheet"));
+        assert!(contains_ascii_ci("stylesheetx", "stylesheet"));
+        assert!(!contains_ascii_ci("style sheet", "stylesheet"));
+        assert!(!contains_ascii_ci("", "@import"));
+        // Repetitive hostile input stays linear (KMP): a long
+        // `a` run against a long `a...b` needle must not match,
+        // and the same needle ending in `a` must.
+        let run = "a".repeat(100_000);
+        let miss = format!("{}B", "a".repeat(50_000));
+        let hit = "A".repeat(50_000);
+        assert!(!m(&run, AttrOp::Substring, &miss, true));
+        assert!(m(&run, AttrOp::Substring, &hit, true));
+        assert!(!contains_ascii_ci(&run, &miss.to_ascii_lowercase()));
+        // Overlap handling: partial matches restart correctly.
+        assert!(m("aAaB", AttrOp::Substring, "aaab", true));
+        assert!(!m("aAaC", AttrOp::Substring, "aaab", true));
     }
 
     #[test]
@@ -20093,6 +21305,203 @@ mod tests {
     }
 
     #[test]
+    fn authority_brackets_ipv6_and_header_values_are_checked() {
+        assert_eq!(authority("::1", Some(8443)), "[::1]:8443");
+        assert_eq!(authority("::ffff:127.0.0.1", None), "[::ffff:127.0.0.1]");
+        assert_eq!(authority("example.com", Some(8080)), "example.com:8080");
+        assert_eq!(authority("example.com", None), "example.com");
+        assert!(header_value_safe("text/plain; charset=utf-8"));
+        assert!(!header_value_safe("text/plain\r\nInjected: 1"));
+        assert!(!header_value_safe("a\0b"));
+        assert!(!header_value_safe(""));
+        assert!(!header_value_safe(&"x".repeat(8193)));
+    }
+
+    #[test]
+    fn response_progress_incremental_matches_one_shot() {
+        // Feed every prefix: the incremental checker must
+        // agree with the one-shot verdict at each length,
+        // for chunked-with-trailer, Content-Length, and
+        // stacked interim heads.
+        let cases: Vec<&[u8]> = vec![
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-T: 1\r\n\r\n",
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5; ext=1\r\nhello\r\n0\r\n\r\n",
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 99\r\n\r\n",
+        ];
+        for raw in cases {
+            let mut progress = ResponseProgress::new();
+            for end in 0..=raw.len() {
+                assert_eq!(
+                    progress.check(&raw[..end]),
+                    response_complete(&raw[..end]),
+                    "prefix {end} of {:?}",
+                    String::from_utf8_lossy(raw)
+                );
+            }
+            assert!(progress.check(raw));
+        }
+        // Many tiny chunks complete, and a hostile chunk
+        // size line is decided without waiting for EOF.
+        let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..5000 {
+            raw.extend_from_slice(b"1\r\nx\r\n");
+        }
+        raw.extend_from_slice(b"0\r\n\r\n");
+        let mut progress = ResponseProgress::new();
+        let mut at = 0;
+        while at < raw.len() {
+            at = (at + 16384).min(raw.len());
+            let done = progress.check(&raw[..at]);
+            assert_eq!(done, at == raw.len());
+        }
+        let hostile = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{}",
+            "f".repeat(MAX_CHUNK_SIZE_LINE_BYTES + 1)
+        );
+        assert!(response_complete(hostile.as_bytes()));
+        assert!(decode_chunked(
+            format!("{};x\r\n0\r\n\r\n", "f".repeat(MAX_CHUNK_SIZE_LINE_BYTES)).as_bytes()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn remy_2535_framing_caps_prefix_equivalence() {
+        // Exact-cap head, terminator split across reads:
+        // incremental and one-shot verdicts wait until the
+        // CRLFCRLF completes, then accept.
+        let prefix = "HTTP/1.1 200 OK\r\nX-Big: ";
+        let suffix = "\r\nContent-Length: 0";
+        let pad = MAX_RESPONSE_HEAD_BYTES - prefix.len() - suffix.len();
+        let head = format!("{prefix}{}{suffix}", "x".repeat(pad));
+        assert_eq!(head.len(), MAX_RESPONSE_HEAD_BYTES);
+        let raw = format!("{head}\r\n\r\n");
+        let mut progress = ResponseProgress::new();
+        for end in [
+            MAX_RESPONSE_HEAD_BYTES + 1,
+            MAX_RESPONSE_HEAD_BYTES + 2,
+            MAX_RESPONSE_HEAD_BYTES + 3,
+        ] {
+            assert!(!progress.check(&raw.as_bytes()[..end]), "head prefix {end}");
+            assert!(!response_complete(&raw.as_bytes()[..end]));
+        }
+        assert!(progress.check(raw.as_bytes()));
+        assert!(parse_http_response(raw.as_bytes()).is_ok());
+        // Cap+1 head is decided once past cap+3 buffered
+        // bytes and rejected by the parser.
+        let head = format!("{prefix}{}{suffix}", "x".repeat(pad + 1));
+        let raw = format!("{head}\r\n\r\n");
+        assert!(response_complete(
+            &raw.as_bytes()[..MAX_RESPONSE_HEAD_BYTES + 1]
+        ));
+        assert!(response_complete(
+            &raw.as_bytes()[..MAX_RESPONSE_HEAD_BYTES + 4]
+        ));
+        assert!(parse_http_response(raw.as_bytes()).is_err());
+
+        let chunked_head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        // Exact-cap chunk-size line, CRLF split: waits on
+        // the CR, then completes and parses.
+        let line = format!("5;{}", "x".repeat(MAX_CHUNK_SIZE_LINE_BYTES - 2));
+        assert_eq!(line.len(), MAX_CHUNK_SIZE_LINE_BYTES);
+        let mut raw = chunked_head.to_vec();
+        raw.extend_from_slice(line.as_bytes());
+        raw.extend_from_slice(b"\r\nhello\r\n0\r\n\r\n");
+        let split = chunked_head.len() + MAX_CHUNK_SIZE_LINE_BYTES + 1;
+        let mut progress = ResponseProgress::new();
+        assert!(!progress.check(&raw[..split]));
+        assert!(!response_complete(&raw[..split]));
+        assert!(progress.check(&raw));
+        assert_eq!(parse_http_response(&raw).unwrap().body, b"hello");
+        // Cap+1 size line is decided and rejected.
+        let line = format!("5;{}", "x".repeat(MAX_CHUNK_SIZE_LINE_BYTES - 1));
+        let mut raw = chunked_head.to_vec();
+        raw.extend_from_slice(line.as_bytes());
+        raw.extend_from_slice(b"\r\nhello\r\n0\r\n\r\n");
+        let split = chunked_head.len() + MAX_CHUNK_SIZE_LINE_BYTES + 2;
+        assert!(response_complete(&raw[..split - 1]));
+        assert!(response_complete(&raw[..split]));
+        assert!(parse_http_response(&raw).is_err());
+
+        // Exact-cap trailer line, CRLF split: waits on the
+        // CR, then completes and parses.
+        let line = format!("X-T: {}", "x".repeat(MAX_FIELD_LINE_BYTES - 5));
+        assert_eq!(line.len(), MAX_FIELD_LINE_BYTES);
+        let mut raw = chunked_head.to_vec();
+        raw.extend_from_slice(b"0\r\n");
+        raw.extend_from_slice(line.as_bytes());
+        raw.extend_from_slice(b"\r\n\r\n");
+        let split = chunked_head.len() + 3 + MAX_FIELD_LINE_BYTES + 1;
+        let mut progress = ResponseProgress::new();
+        assert!(!progress.check(&raw[..split]));
+        assert!(!response_complete(&raw[..split]));
+        assert!(progress.check(&raw));
+        assert!(parse_http_response(&raw).is_ok());
+        // Cap+1 trailer line is decided and rejected.
+        let line = format!("X-T: {}", "x".repeat(MAX_FIELD_LINE_BYTES - 4));
+        let mut raw = chunked_head.to_vec();
+        raw.extend_from_slice(b"0\r\n");
+        raw.extend_from_slice(line.as_bytes());
+        raw.extend_from_slice(b"\r\n\r\n");
+        let split = chunked_head.len() + 3 + MAX_FIELD_LINE_BYTES + 2;
+        assert!(response_complete(&raw[..split - 1]));
+        assert!(response_complete(&raw[..split]));
+        assert!(parse_http_response(&raw).is_err());
+    }
+
+    #[test]
+    fn response_head_and_header_count_caps() {
+        let mut raw = String::from("HTTP/1.1 200 OK\r\n");
+        for i in 0..=MAX_RESPONSE_HEADERS {
+            raw.push_str(&format!("X-H{i}: v\r\n"));
+        }
+        raw.push_str("Content-Length: 0\r\n\r\n");
+        assert!(parse_http_response(raw.as_bytes()).is_err());
+        assert!(response_complete(raw.as_bytes()));
+        let big_value = "x".repeat(MAX_RESPONSE_HEAD_BYTES);
+        let raw = format!("HTTP/1.1 200 OK\r\nX-Big: {big_value}\r\n\r\n");
+        assert!(parse_http_response(raw.as_bytes()).is_err());
+        assert!(response_complete(raw.as_bytes()));
+        // A head that never terminates is decided at the cap.
+        let raw = format!("HTTP/1.1 200 OK\r\nX-Big: {big_value}");
+        assert!(response_complete(raw.as_bytes()));
+    }
+
+    #[test]
+    fn wire_head_refuses_method_and_content_type_injection() {
+        // Invalid method: refused before any connection.
+        let mut request = HttpRequest::get();
+        request.method = "GET /evil HTTP/1.1\r\nInjected: 1".into();
+        assert!(fetch_api("http://127.0.0.1:1/", "http://127.0.0.1/", &request).is_err());
+        // Content-Type with CRLF is omitted, not split.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut stream = accept_timeout(&listener).unwrap();
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok",
+            );
+            request
+        });
+        let mut request = HttpRequest::post("text/plain\r\nInjected: 1", b"hi".to_vec());
+        request.method = "POST".into();
+        let fetched = fetch_api(
+            &format!("http://127.0.0.1:{port}/submit"),
+            &format!("http://127.0.0.1:{port}/"),
+            &request,
+        )
+        .unwrap();
+        assert_eq!(fetched.body, "ok");
+        let wire = server.join().unwrap();
+        assert!(!wire.contains("Injected"), "{wire}");
+        assert!(wire.contains(&format!("Host: 127.0.0.1:{port}")), "{wire}");
+    }
+
+    #[test]
     fn chunked_decoder_rejects_hostile_framing() {
         // A chunk size near usize::MAX must be a clean error,
         // never an arithmetic-overflow panic on hostile input.
@@ -20947,6 +22356,116 @@ mod tests {
     }
 
     #[test]
+    fn subresource_budget_expired_skips_fetches() {
+        // Expired budget: external CSS and images fail by name
+        // without any network fetch (unroutable hosts would
+        // otherwise stall the load for the fetch timeout).
+        let mut doc = parse_html(
+            "<link rel=stylesheet href='https://invalid.example/x.css'>\
+             <img src='https://invalid.example/x.png' alt='x'><p>hi</p>",
+            "https://example.com/",
+        );
+        doc.subresource_deadline = Some(Instant::now() - Duration::from_millis(1));
+        assert!(doc.subresource_budget_exceeded());
+        assert_eq!(doc.load_external_stylesheets(), (0, 1));
+        assert_eq!(doc.load_images(), (0, 1));
+        assert!(doc
+            .image_errors
+            .values()
+            .any(|e| e.contains("subresource time budget")));
+    }
+
+    #[test]
+    fn remy_2559_budget_gates_all_fetch_starts_and_caps_inflight() {
+        // Expired budget installed at the fetch layer: JS
+        // fetch, worker script and binary subresource all
+        // fail by name without network (unroutable hosts).
+        {
+            let _g = FetchDeadlineGuard::install(Some(Instant::now() - Duration::from_millis(1)));
+            let req = HttpRequest::get();
+            for err in [
+                fetch_api("https://invalid.example/x", "https://example.com/", &req)
+                    .unwrap_err()
+                    .to_string(),
+                fetch_worker_script("https://invalid.example/w.js", "https://example.com/")
+                    .unwrap_err()
+                    .to_string(),
+                fetch_binary_from(
+                    "https://invalid.example/x.png",
+                    Some("https://example.com/"),
+                )
+                .unwrap_err()
+                .to_string(),
+            ] {
+                assert!(err.contains("subresource time budget"), "{err}");
+            }
+            // Top-level navigation stays exempt from the gate
+            // (it fails on DNS/connect, not the budget name) --
+            // asserted via the gate helper only, no network.
+            assert!(fetch_budget_gate().is_err());
+        }
+        // Multi-source webfont past the deadline: later
+        // sources never start; error names the budget.
+        let mut doc = parse_html(
+            "<style>@font-face{font-family:X;src:url(https://invalid.example/a.woff) format('woff'),url(https://invalid.example/b.ttf) format('truetype')}</style><p>hi</p>",
+            "https://example.com/",
+        );
+        assert_eq!(doc.load_external_stylesheets(), (0, 0));
+        doc.subresource_deadline = Some(Instant::now() - Duration::from_millis(1));
+        assert_eq!(doc.load_webfonts(), (0, 1));
+        assert!(
+            doc.webfont_errors
+                .iter()
+                .any(|(_, e)| e.contains("subresource time budget")),
+            "{:?}",
+            doc.webfont_errors
+        );
+        // In-flight drip-then-stall: server drips a byte
+        // every 100ms past most of a 600ms budget, then
+        // stalls holding the socket open. Total elapsed
+        // must stay within budget + small slack -- with the
+        // connect-time timeout left in force, the stalled
+        // read would block ~600ms past the deadline.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: 1000\r\n\r\n",
+                );
+                for _ in 0..5 {
+                    if stream.write_all(b"x").is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                // Stall: hold open well past the budget.
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
+        let started = Instant::now();
+        let err = {
+            let _g = FetchDeadlineGuard::install(Some(Instant::now() + Duration::from_millis(600)));
+            fetch_subresource_with_referrer(
+                &format!("http://127.0.0.1:{port}/slow.css"),
+                "http://127.0.0.1/",
+                ReferrerPolicy::default(),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        assert!(err.contains("subresource time budget"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_millis(1100),
+            "drip-then-stall load took {:?} (600ms budget + slack)",
+            started.elapsed()
+        );
+        let _ = server.join();
+    }
+
+    #[test]
     fn external_stylesheet_and_script_load_in_order() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -21196,6 +22715,34 @@ mod tests {
             parse_tracks("minmax(120px, 2fr) 25%", 16.0),
             vec![TrackSize::Fr(2.0), TrackSize::Pct(25.0)]
         );
+    }
+
+    #[test]
+    fn hostile_grid_values_stay_bounded() {
+        // Deeply nested repeat() recursed once per level and
+        // overflowed the stack; it now degrades past the
+        // nesting cap and still yields a bounded track list.
+        let nested = format!("{}1fr{}", "repeat(1, ".repeat(10_000), ")".repeat(10_000));
+        let tracks = parse_tracks(&nested, 16.0);
+        assert!(!tracks.is_empty() && tracks.len() <= MAX_GRID_TRACKS);
+        // A long plain track list stops at the cap (and no
+        // longer rescans the whole value per token).
+        let long = "1fr ".repeat(100_000);
+        assert_eq!(parse_tracks(&long, 16.0).len(), MAX_GRID_TRACKS);
+        // repeat() expansion stops at the cap too.
+        assert_eq!(
+            parse_tracks("repeat(24, 1fr 2fr 3fr)", 16.0).len(),
+            MAX_GRID_TRACKS
+        );
+        // Calc tokens with inner whitespace still parse as one
+        // track via the first-token scan.
+        assert_eq!(parse_tracks("calc(100px + 20px) 1fr", 16.0).len(), 2);
+        // Grid-area rows cap cells like rows/tracks, so a wide
+        // row cannot size the occupancy grid.
+        let wide = format!("\"{}\"", "a ".repeat(100_000));
+        let areas = parse_grid_areas(&wide);
+        assert_eq!(areas.len(), 1);
+        assert_eq!(areas[0].len(), MAX_GRID_TRACKS);
     }
 
     #[test]
@@ -25094,6 +26641,254 @@ mod tests {
     }
 
     #[test]
+    fn selector_backtracking_is_memoized_not_exponential() {
+        // `span div div ...` over deeply nested divs: without
+        // memoization the descendant combinator re-solves the
+        // same (part, ancestor) states combinatorially. This
+        // must return (false) promptly; the positive chain
+        // and a general-sibling chain pin matching semantics.
+        let html = format!(
+            "<html><body>{}x{}</body></html>",
+            "<div>".repeat(120),
+            "</div>".repeat(120)
+        );
+        let doc = parse_html(&html, "https://example.com/");
+        let mut path: Vec<&Element> = vec![&doc.root];
+        loop {
+            let el = path.last().unwrap();
+            let next = el.children.iter().find_map(|node| match node {
+                Node::Element(child) if matches!(child.tag.as_str(), "html" | "body" | "div") => {
+                    Some(child)
+                }
+                _ => None,
+            });
+            match next {
+                Some(child) => path.push(child),
+                None => break,
+            }
+        }
+        assert!(path.len() > 100, "path depth {}", path.len());
+        let failing = parse_selector(&format!("span {}", "div ".repeat(20).trim())).unwrap();
+        assert!(!failing.matches(&path));
+        let passing = parse_selector(&"div ".repeat(20).trim().to_string()).unwrap();
+        assert!(passing.matches(&path));
+
+        // General-sibling chain with no leading span.
+        let html = format!("<html><body>{}</body></html>", "<div></div>".repeat(200));
+        let doc = parse_html(&html, "https://example.com/");
+        let body = doc.body();
+        let last_div = body
+            .children
+            .iter()
+            .rev()
+            .find_map(|node| match node {
+                Node::Element(child) if child.tag == "div" => Some(child),
+                _ => None,
+            })
+            .unwrap();
+        let html_el = doc.root.find_first("html").unwrap();
+        let sibling_path = vec![&doc.root, html_el, body, last_div];
+        let failing = parse_selector(&format!("span ~ {}", "div ~ ".repeat(14) + "div")).unwrap();
+        assert!(!failing.matches(&sibling_path));
+        let passing = parse_selector(&("div ~ ".repeat(14) + "div")).unwrap();
+        assert!(passing.matches(&sibling_path));
+    }
+
+    #[test]
+    fn parse_tag_many_attributes_first_wins() {
+        // Past the dedup-set threshold: first occurrence wins,
+        // including case-insensitive duplicates (names are
+        // lowercased before dedup).
+        let mut inside = String::from("div ");
+        for i in 0..5000 {
+            inside.push_str(&format!("a{i}=\"{i}\" "));
+        }
+        inside.push_str("a0=\"dup\" A4999=\"dup2\" id=\"x\"");
+        let (tag, attrs) = parse_tag(&inside);
+        assert_eq!(tag, "div");
+        assert_eq!(attrs.len(), 5001);
+        assert_eq!(attrs[0], ("a0".to_string(), "0".to_string()));
+        assert_eq!(attrs[4999], ("a4999".to_string(), "4999".to_string()));
+        assert_eq!(attrs[5000], ("id".to_string(), "x".to_string()));
+    }
+
+    #[test]
+    fn layer_registration_repeats_keep_creation_order() {
+        let css = format!(
+            "{}@layer b, a; @layer a {{ p {{ color: rgb(1,0,0) }} }} \
+             @layer b {{ p {{ color: rgb(2,0,0) }} }}",
+            "@layer a;".repeat(5000)
+        );
+        let sheet = parse_css(&css);
+        assert_eq!(
+            sheet.layer_order,
+            vec![vec!["a".to_string()], vec!["b".to_string()]]
+        );
+        assert_eq!(sheet.rules.len(), 2);
+    }
+
+    #[test]
+    fn custom_property_indexing_preserves_order_and_removal() {
+        // Many properties (indexed path), a removal via
+        // `inherit` with no inherited value, then a
+        // redeclaration appending at the end; var() lookup
+        // through the index.
+        let mut decls: Vec<(String, String)> = (0..2000)
+            .map(|i| (format!("--p{i}"), format!("{i}px")))
+            .collect();
+        decls.push(("--a".into(), "1px".into()));
+        decls.push(("--b".into(), "2px".into()));
+        decls.push(("--a".into(), "inherit".into()));
+        decls.push(("--a".into(), "3px".into()));
+        decls.push(("width".into(), "var(--p1999)".into()));
+        let mut style = ComputedStyle::default();
+        apply_declarations(&mut style, &decls, &[]);
+        let names: Vec<&str> = style
+            .custom_properties
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(names.len(), 2002);
+        assert_eq!(&names[2000..], &["--b", "--a"]);
+        assert_eq!(style.custom_properties[2001].1.as_deref(), Some("3px"));
+        assert_eq!(style.width, Some(1999.0));
+
+        // Inherited lookup: first duplicate wins.
+        let inherited = vec![
+            ("--x".to_string(), Some("7px".to_string())),
+            ("--x".to_string(), Some("9px".to_string())),
+        ];
+        let mut style = ComputedStyle::default();
+        apply_declarations(
+            &mut style,
+            &[
+                ("--x".into(), "inherit".into()),
+                ("width".into(), "var(--x)".into()),
+            ],
+            &inherited,
+        );
+        assert_eq!(style.width, Some(7.0));
+    }
+
+    #[test]
+    fn general_sibling_wide_parent_prefix_dp() {
+        // 20k siblings, 15-part `~` chain: memoized states
+        // alone still rescanned every earlier sibling per
+        // state (O(parts x N^2) probes for the last
+        // subject); the prefix-OR DP evaluates each sibling
+        // once per (part, parent). Failing (no span) and
+        // passing (span first) must both return promptly,
+        // and chain-length semantics stay exact.
+        let html = format!("<html><body>{}</body></html>", "<div></div>".repeat(20_000));
+        let doc = parse_html(&html, "https://example.com/");
+        let body = doc.body();
+        let divs: Vec<&Element> = body
+            .children
+            .iter()
+            .filter_map(|node| match node {
+                Node::Element(child) if child.tag == "div" => Some(child),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(divs.len(), 20_000);
+        let html_el = doc.root.find_first("html").unwrap();
+        macro_rules! path_to {
+            ($el:expr) => {
+                vec![&doc.root, html_el, body, $el]
+            };
+        }
+        let failing = parse_selector(&format!("span ~ {}", "div ~ ".repeat(14) + "div")).unwrap();
+        assert!(!failing.matches(&path_to!(divs[19_999])));
+        let passing = parse_selector(&("div ~ ".repeat(14) + "div")).unwrap();
+        assert!(passing.matches(&path_to!(divs[19_999])));
+        // Exact chain length: 15 divs need 14 predecessors.
+        assert!(!passing.matches(&path_to!(divs[13])));
+        assert!(passing.matches(&path_to!(divs[14])));
+        // Structural pseudo in the chain over the wide
+        // parent (cached sibling list, not per-state scans).
+        let nth = parse_selector("div:nth-child(2n) ~ div ~ div").unwrap();
+        assert!(nth.matches(&path_to!(divs[19_999])));
+        assert!(!nth.matches(&path_to!(divs[1])));
+
+        // Match only at the very start / only just before
+        // the subject both resolve.
+        let html = format!(
+            "<html><body><span></span>{}</body></html>",
+            "<div></div>".repeat(20_000)
+        );
+        let doc = parse_html(&html, "https://example.com/");
+        let body = doc.body();
+        let last_div = body
+            .children
+            .iter()
+            .rev()
+            .find_map(|node| match node {
+                Node::Element(child) if child.tag == "div" => Some(child),
+                _ => None,
+            })
+            .unwrap();
+        let html_el = doc.root.find_first("html").unwrap();
+        let last_path = vec![&doc.root, html_el, body, last_div];
+        assert!(failing.matches(&last_path));
+        let adjacent = parse_selector("span + div").unwrap();
+        assert!(!adjacent.matches(&last_path));
+    }
+
+    #[test]
+    fn custom_property_alternating_remove_redeclare() {
+        // Alternating removal (`inherit` with no inherited
+        // value) and redeclaration: tombstone positions
+        // must not accumulate into a rescan per cycle.
+        // Final state and order stay exact.
+        let mut decls: Vec<(String, String)> = Vec::new();
+        for i in 0..50_000 {
+            decls.push(("--a".into(), "inherit".into()));
+            decls.push(("--a".into(), format!("{i}px")));
+        }
+        decls.push(("--b".into(), "2px".into()));
+        decls.push(("width".into(), "var(--a)".into()));
+        let mut style = ComputedStyle::default();
+        apply_declarations(&mut style, &decls, &[]);
+        assert_eq!(
+            style.custom_properties,
+            vec![
+                ("--a".to_string(), Some("49999px".to_string())),
+                ("--b".to_string(), Some("2px".to_string())),
+            ]
+        );
+        assert_eq!(style.width, Some(49999.0));
+
+        // Ending on a removal leaves no entry; duplicate
+        // initial slots are all removed, and a set updates
+        // the first duplicate (resolution then writes the
+        // resolved value to every duplicate, as before).
+        let mut style = ComputedStyle {
+            custom_properties: vec![
+                ("--a".into(), Some("1px".into())),
+                ("--b".into(), Some("2px".into())),
+                ("--a".into(), Some("3px".into())),
+            ],
+            ..ComputedStyle::default()
+        };
+        apply_declarations(&mut style, &[("--a".into(), "9px".into())], &[]);
+        assert_eq!(style.custom_properties[0].1.as_deref(), Some("9px"));
+        assert_eq!(style.custom_properties[2].1.as_deref(), Some("9px"));
+        apply_declarations(
+            &mut style,
+            &[
+                ("--a".into(), "inherit".into()),
+                ("--a".into(), "5px".into()),
+                ("--a".into(), "inherit".into()),
+            ],
+            &[],
+        );
+        assert_eq!(
+            style.custom_properties,
+            vec![("--b".to_string(), Some("2px".to_string()))]
+        );
+    }
+
+    #[test]
     fn has_relative_selector_matching_and_cascade() {
         let html = r#"<html><head><style>
             body{margin:0}
@@ -25341,6 +27136,30 @@ mod tests {
         assert_eq!(doc.root.count_tag("script"), 0);
         assert!(doc.plain_text().contains("tail"));
         assert!(!doc.plain_text().contains("leaked"));
+    }
+
+    #[test]
+    fn hostile_multibyte_css_import_and_var_do_not_panic() {
+        // Fixed-width byte slices (`rest[..4]` for `url(`,
+        // `rest[..5]`/`rest[..9]` for `layer`/`supports(`,
+        // `value[i + 1..i + 3]` for `var(`) panicked when the
+        // cut landed inside a multibyte char: `€` is 3 bytes,
+        // so each of these hostile inputs split one.
+        assert!(parse_css("@import €€;").imports.is_empty());
+        let sheet = parse_css("@import \"x.css\" €€;");
+        assert_eq!(sheet.imports.len(), 1);
+        assert_eq!(sheet.imports[0].href, "x.css");
+        assert_eq!(
+            substitute_vars("v€x", &mut |_| None, 0).as_deref(),
+            Some("v€x")
+        );
+        // The ASCII forms the slices were probing for still parse.
+        let sheet = parse_css("@import url(x.css) layer(base) supports(display: flex) screen;");
+        assert_eq!(sheet.imports.len(), 1);
+        assert_eq!(sheet.imports[0].href, "x.css");
+        assert_eq!(sheet.imports[0].layer, Some(vec!["base".to_string()]));
+        assert!(sheet.imports[0].supports.is_some());
+        assert_eq!(sheet.imports[0].media.as_deref(), Some("screen"));
     }
 
     #[test]
@@ -25610,6 +27429,43 @@ mod tests {
         assert!(layout.anchor_y("legacy").is_some());
         assert!(layout.anchor_y("with%20space").is_some());
         assert!(layout.anchor_y("missing").is_none());
+    }
+
+    #[test]
+    fn fragment_anchors_many_ids_keep_order_and_first_wins() {
+        // Recording is backed by a seen-set (was a linear scan
+        // per element, O(N^2) on id-heavy pages); order and
+        // first-occurrence-wins must be unchanged at scale,
+        // including duplicates of the first and last anchors
+        // appearing after every distinct anchor.
+        let n = 2_000usize;
+        let mut html = String::from("<html><head><style>body{margin:0}</style></head><body>");
+        for i in 0..n {
+            html.push_str(&format!("<div id=\"anchor-{i}\">x</div>"));
+        }
+        html.push_str("<div id=\"anchor-0\">dup-first</div>");
+        html.push_str(&format!("<div id=\"anchor-{}\">dup-last</div>", n - 1));
+        html.push_str("<p><a name=\"legacy-tail\">tail</a></p>");
+        html.push_str("</body></html>");
+        let (_doc, layout) = laid_out(&html, "https://example.com/");
+        let names: Vec<&str> = layout
+            .anchors
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let mut expected: Vec<String> = (0..n).map(|i| format!("anchor-{i}")).collect();
+        expected.push("legacy-tail".to_string());
+        assert_eq!(names, expected);
+        // Duplicates did not move the recorded offsets: each
+        // anchor's y is non-decreasing in document order and
+        // the first anchor stays at the top.
+        assert_eq!(layout.anchors[0].1, 0.0);
+        assert!(
+            layout.anchors.windows(2).all(|w| w[0].1 <= w[1].1),
+            "anchor offsets out of document order"
+        );
+        assert_eq!(layout.anchor_y("anchor-0"), Some(0.0));
+        assert!(layout.anchor_y(&format!("anchor-{}", n - 1)).is_some());
     }
 
     fn fill_radii(layout: &Layout, color: CssColor) -> CornerRadii {

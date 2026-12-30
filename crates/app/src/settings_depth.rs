@@ -34,7 +34,15 @@ pub(crate) fn fixture_active() -> bool {
 }
 
 fn read_trim(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
+    // Bounded single-open read: sysfs/proc/os-release values
+    // are small (cpuinfo/mounts on a many-core/container host
+    // are the largest, hence the generous 16 MiB cap matching
+    // the core sidecar cap); a FIFO/device at a fixture-root
+    // path refuses promptly instead of hanging the page, and
+    // over-cap is the same `None` as unreadable. Symlinks
+    // (os-release, sysfs device links) still load.
+    let bytes = foundation::fs::read_bytes_bounded(path, 16 * 1024 * 1024, true).ok()??;
+    String::from_utf8(bytes)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -461,6 +469,34 @@ mod tests {
 
     fn getter<'a>(map: HashMap<&'a str, &'a str>) -> impl Fn(&str) -> Option<String> + 'a {
         move |k| map.get(k).map(|v| v.to_string())
+    }
+
+    #[test]
+    fn chief1341_read_trim_bounded_and_fifo_refused() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-settings-depth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("status");
+        std::fs::write(&small, "  Charging\n").unwrap();
+        assert_eq!(read_trim(&small).as_deref(), Some("Charging"));
+        let big = dir.join("cpuinfo");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(16 * 1024 * 1024 + 1).unwrap();
+        drop(file);
+        assert_eq!(read_trim(&big), None, "over-cap reads as unreadable");
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("fifo");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if matches!(made, Ok(status) if status.success()) {
+                assert_eq!(read_trim(&fifo), None, "FIFO must refuse, not hang");
+            }
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&small, &link).unwrap();
+            assert_eq!(read_trim(&link).as_deref(), Some("Charging"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

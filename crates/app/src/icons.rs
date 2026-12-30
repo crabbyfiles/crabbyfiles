@@ -366,6 +366,7 @@ pub enum Glyph {
     Split,
     Preview,
     Gauge,
+    More,
 }
 
 pub fn glyph(p: &mut Painter, r: Rect, g: Glyph, color: Color) {
@@ -542,6 +543,12 @@ pub fn glyph(p: &mut Painter, r: Rect, g: Glyph, color: Color) {
             );
             p.circle_border(c, s * 0.14, w, color);
             p.circle(c, s * 0.06, color);
+        }
+        Glyph::More => {
+            // Horizontal ellipsis: three filled dots.
+            for dx in [-0.26f32, 0.0, 0.26] {
+                p.circle(pt(c.x + s * dx, c.y), s * 0.075, color);
+            }
         }
         Glyph::Moon => {
             // Crescent as a single polygon (outer arc + inner arc).

@@ -383,7 +383,9 @@ impl RemoteSettings {
         // Scalar keys are single-assignment: an appended
         // duplicate must not flip enabled/NLA/password
         // posture last-wins. allowed_user stays repeatable.
-        let mut seen_scalars: Vec<&str> = Vec::new();
+        // Seen-set: every non-allowed_user key is inserted,
+        // known or not (quadratic Vec scan).
+        let mut seen_scalars: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for line in text.lines() {
             if let Some((key, _)) = line.trim().split_once('=') {
                 if key != "remote.desktop.allowed_user"
@@ -393,7 +395,7 @@ impl RemoteSettings {
                     return Err(RemoteError::DuplicateKey(key.to_string()));
                 }
                 if key != "remote.desktop.allowed_user" {
-                    seen_scalars.push(key);
+                    seen_scalars.insert(key);
                 }
             }
             let line = line.trim();
@@ -451,11 +453,7 @@ fn opt_mins(mins: Option<u32>) -> String {
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
-    match s {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
+    foundation::text::parse_bool(s)
 }
 
 fn parse_opt_mins(s: &str) -> Option<Option<u32>> {
@@ -469,29 +467,11 @@ fn parse_opt_mins(s: &str) -> Option<Option<u32>> {
 /// Join lines without exceeding `MAX_TEXT_BYTES`; whole lines
 /// are dropped rather than cut mid-line.
 fn bounded(lines: Vec<String>) -> String {
-    let mut out = String::new();
-    for line in lines {
-        let extra = if out.is_empty() {
-            line.len()
-        } else {
-            line.len() + 1
-        };
-        if out.len() + extra > MAX_TEXT_BYTES {
-            break;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(&line);
-    }
-    out
+    foundation::text::bounded_join(lines, MAX_TEXT_BYTES)
 }
 
 fn esc(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace(':', "%3A")
-        .replace('=', "%3D")
-        .replace('\n', "%0A")
+    foundation::text::escape_colon_equals_field(s)
 }
 
 fn unesc(s: &str) -> String {

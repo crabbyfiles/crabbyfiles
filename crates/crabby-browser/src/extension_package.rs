@@ -1496,7 +1496,7 @@ fn normalize_entry_path(raw: &str, diags: &mut Diags) -> Option<(String, bool)> 
         diags.error("$", "zip entry with an empty name");
         return None;
     }
-    if raw.chars().count() > MAX_PACKAGE_PATH_CHARS {
+    if raw.chars().take(MAX_PACKAGE_PATH_CHARS + 1).count() > MAX_PACKAGE_PATH_CHARS {
         diags.error(
             raw,
             format!("entry path exceeds {MAX_PACKAGE_PATH_CHARS} chars"),

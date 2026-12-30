@@ -77,12 +77,34 @@ impl Strut {
             Edge::Left | Edge::Right => monitor.w / 2,
             Edge::Top | Edge::Bottom => monitor.h / 2,
         };
+        // wm7: a forged reversed span never covered anything,
+        // so the strut was silently escapable. `partial()`
+        // sorts; sanitizing a struct literal must too. The
+        // span is also intersected with the monitor's edge:
+        // a span lying wholly past the monitor reserved a
+        // strip in invisible space and pushed windows that
+        // never touched this monitor.
+        let (edge_lo, edge_hi) = match self.edge {
+            Edge::Left | Edge::Right => (monitor.y, monitor.bottom().saturating_sub(1)),
+            Edge::Top | Edge::Bottom => (monitor.x, monitor.right().saturating_sub(1)),
+        };
+        let span = self.span.map(|(s, e)| {
+            (
+                s.min(e).clamp(edge_lo, edge_hi.max(edge_lo)),
+                s.max(e).clamp(edge_lo, edge_hi.max(edge_lo)),
+            )
+        });
+        let span_on_monitor = match self.span {
+            None => true,
+            Some((s, e)) => s.min(e) <= edge_hi && edge_lo <= s.max(e),
+        };
         Strut {
-            thickness: self.thickness.clamp(0, limit.max(0)),
-            // wm7: a forged reversed span never covered anything,
-            // so the strut was silently escapable. `partial()`
-            // sorts; sanitizing a struct literal must too.
-            span: self.span.map(|(s, e)| (s.min(e), s.max(e))),
+            thickness: if span_on_monitor {
+                self.thickness.clamp(0, limit.max(0))
+            } else {
+                0
+            },
+            span,
             ..self
         }
     }
@@ -139,6 +161,11 @@ pub fn work_area_with_struts(monitor: Geo, struts: &[Strut]) -> Geo {
 /// True when `rect` does not intrude into any strut
 /// (full or partial) of `monitor`.
 pub fn rect_avoids_struts(rect: Geo, monitor: Geo, struts: &[Strut]) -> bool {
+    // An empty/inverted rect intrudes into nothing; its
+    // reversed extent otherwise matched the strip test.
+    if rect.w <= 0 || rect.h <= 0 {
+        return true;
+    }
     let m = monitor.sanitized();
     // wm8: check every strut (linear, allocation-free, early
     // exit on intrusion). Capping at a 64-prefix returned
@@ -559,15 +586,21 @@ pub fn smart_place(area: Geo, w: i32, h: i32, existing: &[Geo]) -> Geo {
 /// and neither does a sticky window on another monitor.
 /// Duplicate window ids occupy once; rects are sanitised.
 pub fn occupying_rects(wm: &Wm, workspace: u64, exclude: Option<u64>) -> Vec<Geo> {
-    // First monitor record wins for a duplicated id, as in
-    // the model's own visibility checks.
+    // Duplicated monitor ids are ambiguous (see below).
     let mut shown: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    let mut ambiguous: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for m in &wm.monitors {
-        shown.entry(m.id).or_insert(m.workspace);
+        // A duplicated monitor id is ambiguous: the model
+        // treats its windows as not visible, so they occupy
+        // nothing here either (first-record-wins disagreed).
+        if shown.insert(m.id, m.workspace).is_some() {
+            ambiguous.insert(m.id);
+        }
     }
     let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
     wm.windows
         .iter()
+        .filter(|w| !ambiguous.contains(&w.monitor))
         .filter(|w| Some(w.id) != exclude && seen.insert(w.id))
         .filter(|w| w.workspace == workspace || w.sticky)
         .filter(|w| w.state != WindowState::Minimized)
@@ -861,12 +894,16 @@ pub fn focus_fallback(wm: &Wm, closing: u64) -> Option<u64> {
         by_id.entry(w.id).or_insert(w);
     }
     let mut shown: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    let mut ambiguous: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for m in &wm.monitors {
-        shown.entry(m.id).or_insert(m.workspace);
+        if shown.insert(m.id, m.workspace).is_some() {
+            ambiguous.insert(m.id);
+        }
     }
     let closing_ws = by_id.get(&closing).map(|w| w.workspace);
     let usable = |w: &Window| {
         w.id != closing
+            && !ambiguous.contains(&w.monitor)
             && w.state != WindowState::Minimized
             && shown
                 .get(&w.monitor)
@@ -1494,5 +1531,75 @@ mod wm8_tests {
             0,
             "placed overlapping past-cap occupant: {placed:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod wm_depth_d_tests {
+    use super::*;
+    use crate::model::demo_wm;
+
+    #[test]
+    fn wm_depth_d_strut_span_off_monitor_and_empty_rect() {
+        let monitor = Geo::new(0, 0, 1000, 800);
+        // Span wholly below the monitor: no reservation in
+        // invisible space, no push for a window down there.
+        let off = [Strut::partial(Edge::Left, 100, 2000, 3000)];
+        assert!(rect_avoids_struts(
+            Geo::new(0, 2100, 300, 100),
+            monitor,
+            &off
+        ));
+        assert_eq!(
+            push_out_of_struts(Geo::new(0, 100, 300, 100), monitor, &off).x,
+            0
+        );
+        // Span partly on the monitor still blocks its part.
+        let part = [Strut::partial(Edge::Left, 100, 700, 3000)];
+        assert!(!rect_avoids_struts(
+            Geo::new(0, 750, 300, 40),
+            monitor,
+            &part
+        ));
+        assert!(rect_avoids_struts(
+            Geo::new(0, 100, 300, 40),
+            monitor,
+            &part
+        ));
+        // Empty/inverted rects intrude into nothing.
+        let full = [Strut::full(Edge::Left, 100)];
+        assert!(rect_avoids_struts(
+            Geo::new(10, 10, -5, 100),
+            monitor,
+            &full
+        ));
+        assert!(rect_avoids_struts(Geo::new(10, 10, 100, 0), monitor, &full));
+    }
+
+    #[test]
+    fn wm_depth_d_duplicate_monitor_windows_not_visible() {
+        let mut wm = demo_wm();
+        let ws1 = wm.workspaces[0].id;
+        let base = occupying_rects(&wm, ws1, None).len();
+        assert!(base >= 1);
+        // Duplicate the primary monitor record: its windows
+        // are ambiguous/not visible in the model, so they
+        // occupy nothing and are never a focus fallback.
+        let dup = wm.monitors[0].clone();
+        wm.monitors.push(dup);
+        assert_eq!(occupying_rects(&wm, ws1, None).len(), 0);
+        let closing = wm
+            .windows
+            .iter()
+            .find(|w| w.workspace == ws1)
+            .map(|w| w.id)
+            .unwrap();
+        if let Some(id) = focus_fallback(&wm, closing) {
+            let w = wm.window(id).unwrap();
+            assert_ne!(
+                w.monitor, wm.monitors[0].id,
+                "fallback on ambiguous monitor"
+            );
+        }
     }
 }

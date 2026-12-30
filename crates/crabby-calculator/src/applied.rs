@@ -32,7 +32,7 @@ pub const MAX_SOLVER_ITERATIONS: usize = 10_000;
 pub const MAX_CASH_FLOWS: usize = 100_000;
 
 fn fin(v: f64) -> Option<f64> {
-    v.is_finite().then_some(v)
+    foundation::text::finite_or_none(v)
 }
 
 fn dataset(values: &[f64], min: usize) -> Option<()> {
@@ -5199,18 +5199,7 @@ pub fn bit_rotate(value: u64, width: u32, shift: i32) -> Option<u64> {
 
 /// CRC-32 (IEEE, reflected, poly 0xEDB88320) of a byte string.
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
+    foundation::checksum::crc32(data)
 }
 
 /// CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF).

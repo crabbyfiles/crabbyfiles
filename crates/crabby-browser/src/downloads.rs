@@ -189,16 +189,13 @@ pub fn parse_content_disposition(value: &str) -> (bool, Option<String>) {
         if let Some((name, raw)) = part.split_once('=') {
             // First occurrence wins: a duplicate parameter
             // must not swap the suggested name.
-            match name.trim().to_ascii_lowercase().as_str() {
-                "filename" if !seen_filename => {
-                    seen_filename = true;
-                    filename = Some(unquote(raw));
-                }
-                "filename*" if !seen_filename_star => {
-                    seen_filename_star = true;
-                    filename_star = decode_rfc5987(&unquote(raw));
-                }
-                _ => {}
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("filename") && !seen_filename {
+                seen_filename = true;
+                filename = Some(unquote(raw));
+            } else if name.eq_ignore_ascii_case("filename*") && !seen_filename_star {
+                seen_filename_star = true;
+                filename_star = decode_rfc5987(&unquote(raw));
             }
         }
     }
@@ -273,11 +270,8 @@ pub fn decide(
 /// an existing extension (the server's name wins).
 fn ensure_extension(filename: String, mime: &str) -> String {
     let has_ext = filename
-        .rsplit('.')
-        .next()
-        .map(|ext| ext.len() >= 1 && ext.len() <= 10 && filename.contains('.'))
-        .unwrap_or(false)
-        && !filename.ends_with('.');
+        .rfind('.')
+        .is_some_and(|dot| (1..=10).contains(&(filename.len() - dot - 1)));
     if has_ext {
         return filename;
     }
@@ -309,7 +303,7 @@ pub fn is_executable_name(filename: &str) -> bool {
     let lower = filename.to_ascii_lowercase();
     let lower = lower.trim_end_matches(['.', ' ']);
     let lower = lower.split(':').next().unwrap_or(lower);
-    let lower = lower.trim_end_matches(['.', ' ']).to_string();
+    let lower = lower.trim_end_matches(['.', ' ']);
     let ext = lower.rsplit('.').next().unwrap_or("");
     if matches!(
         ext,
@@ -368,6 +362,20 @@ pub fn is_executable_name(filename: &str) -> bool {
             | "action"
             | "command"
             | "terminal"
+            | "desktop"
+            | "msix"
+            | "appx"
+            | "xpi"
+            | "crx"
+            | "dylib"
+            | "ko"
+            | "jnlp"
+            | "application"
+            | "xbap"
+            | "search-ms"
+            | "library-ms"
+            | "settingcontent-ms"
+            | "diagcab"
     ) {
         return true;
     }
@@ -411,6 +419,11 @@ pub fn downloads_dir(override_dir: Option<&Path>) -> PathBuf {
 /// Collision-free path inside `dir` for `filename`:
 /// `name.ext`, then `name (2).ext`, `name (3).ext`, ...
 pub fn unique_path(dir: &Path, filename: &str) -> PathBuf {
+    // chief1111: sanitize here too (like part_path_for): this
+    // is a public entry point, and a hostile "../x" filename
+    // must never escape `dir` even if a caller forgot.
+    let clean = sanitize_filename(filename);
+    let filename = clean.as_str();
     // symlink_metadata, not exists(): a dangling symlink at
     // the candidate name must count as taken, otherwise
     // save_download retries the same name forever (hard_link
@@ -890,6 +903,18 @@ pub fn range_verdict(
 mod tests {
     use super::*;
 
+    #[test]
+    fn chief1111_unique_path_sanitizes_traversal() {
+        let dir = std::env::temp_dir().join("chief1111-unique-path");
+        let _ = std::fs::create_dir_all(&dir);
+        let p = unique_path(&dir, "../../evil.txt");
+        assert_eq!(p.parent(), Some(dir.as_path()), "{p:?}");
+        assert!(p
+            .file_name()
+            .is_some_and(|n| n != ".." && !n.to_string_lossy().contains('/')));
+        assert_eq!(unique_path(&dir, "a.txt"), dir.join("a.txt"));
+    }
+
     fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
             .iter()
@@ -1303,5 +1328,15 @@ mod tests {
             assert!(is_executable_name(name), "{name}");
         }
         assert!(!is_executable_name("setup.pdf."));
+        for name in [
+            "launcher.desktop",
+            "app.msix",
+            "addon.xpi",
+            "ext.crx",
+            "lib.dylib",
+            "search.search-ms",
+        ] {
+            assert!(is_executable_name(name), "{name}");
+        }
     }
 }

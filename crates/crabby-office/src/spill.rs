@@ -206,18 +206,25 @@ pub fn unique(array: &ArrayGrid, by_col: bool, exactly_once: bool) -> Result<Arr
         let t = array.transpose();
         return Ok(unique(&t, false, exactly_once)?.transpose());
     }
-    let mut counts: Vec<(Vec<String>, usize, usize)> = Vec::new(); // key, count, first row
+    // Hash index into the order-preserving counts vec: a
+    // linear find per row was quadratic at the 100,000-cell
+    // spill cap with distinct values.
+    let mut counts: Vec<(usize, usize)> = Vec::new(); // count, first row
+    let mut index: std::collections::HashMap<Vec<String>, usize> = std::collections::HashMap::new();
     for (i, row) in array.rows.iter().enumerate() {
         let key = unique_key(row);
-        match counts.iter_mut().find(|(k, _, _)| *k == key) {
-            Some(entry) => entry.1 += 1,
-            None => counts.push((key, 1, i)),
+        match index.get(&key) {
+            Some(&at) => counts[at].0 += 1,
+            None => {
+                index.insert(key, counts.len());
+                counts.push((1, i));
+            }
         }
     }
     let rows: Vec<Vec<CellValue>> = counts
         .into_iter()
-        .filter(|(_, count, _)| !exactly_once || *count == 1)
-        .map(|(_, _, first)| {
+        .filter(|(count, _)| !exactly_once || *count == 1)
+        .map(|(_, first)| {
             array.rows[first]
                 .iter()
                 .map(|v| match v {
@@ -583,12 +590,25 @@ pub fn choose_rows(array: &ArrayGrid, picks: &[i64]) -> Result<ArrayGrid, String
 /// vertical spill, in first-appearance order; no repeat is
 /// `#N/A` (Excel), non-numerics ignored.
 pub fn mode_mult(array: &ArrayGrid) -> Result<ArrayGrid, String> {
+    // Hash index, first-appearance order kept in counts.
+    // -0.0 and 0.0 are one value (== semantics, first
+    // spelling kept); NaN never equals itself, so each NaN
+    // stays its own count-1 entry, as the linear find did.
     let mut counts: Vec<(f64, usize)> = Vec::new();
-    for v in array.flatten() {
+    let mut index: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for v in array.rows.iter().flatten() {
         if let CellValue::Number(n) = v {
-            match counts.iter_mut().find(|(m, _)| *m == n) {
-                Some(entry) => entry.1 += 1,
-                None => counts.push((n, 1)),
+            if n.is_nan() {
+                counts.push((*n, 1));
+                continue;
+            }
+            let key = if *n == 0.0 { 0.0f64 } else { *n }.to_bits();
+            match index.get(&key) {
+                Some(&at) => counts[at].1 += 1,
+                None => {
+                    index.insert(key, counts.len());
+                    counts.push((*n, 1));
+                }
             }
         }
     }
@@ -1282,10 +1302,7 @@ mod tests {
             Err("#VALUE!".to_string())
         );
         let wide = sequence(1, 60_000, 1.0, 1.0).unwrap();
-        assert_eq!(
-            hstack(&[wide.clone(), wide]),
-            Err("#VALUE!".to_string())
-        );
+        assert_eq!(hstack(&[wide.clone(), wide]), Err("#VALUE!".to_string()));
         let thousand = sequence(1_000, 1, 1.0, 1.0).unwrap();
         assert_eq!(
             choose_cols(&thousand, &vec![1; 1_000]),
@@ -1301,7 +1318,14 @@ mod tests {
         // 401 x 400 cells, past the cap.
         let text = format!("{};{}", "a,".repeat(399) + "a", "a;".repeat(399) + "a");
         assert_eq!(
-            text_split(&text, &[",".into()], &[";".into()], false, false, pad.clone()),
+            text_split(
+                &text,
+                &[",".into()],
+                &[";".into()],
+                false,
+                false,
+                pad.clone()
+            ),
             Err("#VALUE!".to_string())
         );
         // Exactly at the cap still works.
@@ -1317,6 +1341,45 @@ mod tests {
                 .width(),
             MAX_SPILL_CELLS
         );
+    }
+
+    #[test]
+    fn chief1111_unique_mode_mult_hash_index_order() {
+        // First-appearance order, case-insensitive text,
+        // blank = 0, exactly-once filtering.
+        let a = grid(vec![
+            vec![text("B")],
+            vec![text("a")],
+            vec![text("b")],
+            vec![CellValue::Empty],
+            vec![CellValue::Number(0.0)],
+            vec![text("A")],
+        ]);
+        assert_eq!(
+            displays(&unique(&a, false, false).unwrap()),
+            vec![vec!["B"], vec!["a"], vec!["0"]]
+        );
+        assert!(unique(&a, false, true).is_err(), "no exactly-once rows");
+        let many: Vec<Vec<CellValue>> = (0..20_000)
+            .map(|i| vec![CellValue::Number(i as f64)])
+            .collect();
+        assert_eq!(unique(&grid(many), false, false).unwrap().height(), 20_000);
+        // MODE.MULT ties in first-appearance order; -0/0 one
+        // value; NaN never a mode.
+        let m = nums(vec![vec![2.0], vec![1.0], vec![2.0], vec![1.0], vec![3.0]]);
+        assert_eq!(
+            displays(&mode_mult(&m).unwrap()),
+            vec![vec!["2"], vec!["1"]]
+        );
+        let z = grid(vec![
+            vec![CellValue::Number(-0.0)],
+            vec![CellValue::Number(0.0)],
+            vec![CellValue::Number(f64::NAN)],
+            vec![CellValue::Number(f64::NAN)],
+        ]);
+        let modes = mode_mult(&z).unwrap();
+        assert_eq!(modes.height(), 1);
+        assert_eq!(modes.rows[0][0].display(), "0");
     }
 
     #[test]

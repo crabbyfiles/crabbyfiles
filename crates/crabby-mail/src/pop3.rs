@@ -67,6 +67,11 @@ pub const MAX_POP3_LINE: usize = 8 * 1024;
 pub const MAX_POP3_MESSAGE_LINE: usize = 4 * 1024 * 1024;
 /// Default cap on one downloaded message.
 pub const MAX_POP3_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Default aggregate cap on bytes retained by one
+/// `fetch_new` pass. The per-message and count caps alone
+/// multiply (100 x 64 MiB retained before import); this
+/// bounds the product, deferring the rest to a later pass.
+pub const MAX_POP3_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 /// When a message exceeds the caller's cap the client
 /// drains to the multiline terminator so the session stays
 /// usable, but only this far; past it the session is
@@ -214,6 +219,12 @@ pub struct Pop3FetchOptions {
     /// Refuse (and do not mark seen) messages larger than
     /// this; the session stays usable via draining.
     pub max_message_bytes: usize,
+    /// Stop the pass once retained downloads would exceed
+    /// this many bytes total (0 = no aggregate limit). The
+    /// message that would cross it stays unseen and is
+    /// counted deferred; a single message larger than the
+    /// total is still kept (the per-message cap governs).
+    pub max_total_bytes: usize,
 }
 
 impl Default for Pop3FetchOptions {
@@ -222,6 +233,7 @@ impl Default for Pop3FetchOptions {
             delete_after_download: false,
             max_messages: 0,
             max_message_bytes: MAX_POP3_MESSAGE_BYTES,
+            max_total_bytes: MAX_POP3_TOTAL_BYTES,
         }
     }
 }
@@ -514,9 +526,13 @@ impl<T: Transport> Pop3Client<T> {
         let raw = self.read_multiline(MAX_POP3_LISTING * 128)?;
         let text = String::from_utf8(raw)
             .map_err(|_| MailError::Protocol("POP3 listing is not UTF-8".into()))?;
+        // Cap during collection: collecting first let a
+        // hostile listing allocate tens of millions of
+        // Strings before the entry cap was checked.
         let lines: Vec<String> = text
             .split("\r\n")
             .filter(|l| !l.is_empty())
+            .take(MAX_POP3_LISTING + 1)
             .map(|l| l.to_string())
             .collect();
         if lines.len() > MAX_POP3_LISTING {
@@ -975,9 +991,22 @@ impl<T: Transport> Pop3Client<T> {
             deferred,
             ..Default::default()
         };
-        for entry in plan {
+        let plan_len = plan.len();
+        let mut retained_bytes = 0usize;
+        for (idx, entry) in plan.into_iter().enumerate() {
             match self.retrieve(entry.number, options.max_message_bytes) {
                 Ok(raw) => {
+                    if options.max_total_bytes > 0
+                        && retained_bytes > 0
+                        && retained_bytes.saturating_add(raw.len()) > options.max_total_bytes
+                    {
+                        // Aggregate cap: leave this and the
+                        // rest unseen for a later pass rather
+                        // than retaining unbounded downloads.
+                        report.deferred += plan_len - idx;
+                        break;
+                    }
+                    retained_bytes = retained_bytes.saturating_add(raw.len());
                     seen.insert(entry.uidl.clone());
                     let uidl = entry.uidl.clone();
                     report.downloaded.push(Pop3Downloaded {
@@ -1502,6 +1531,31 @@ mod tests {
         let s = sent(&c);
         assert!(s.contains("RETR 2\r\nDELE 2\r\n"), "{s}");
         assert!(!s.contains("DELE 3"), "{s}");
+    }
+
+    #[test]
+    fn fetch_new_aggregate_byte_cap_defers_rest() {
+        // Two ~20-byte messages, total cap 25: the second
+        // stays unseen/deferred instead of being retained
+        // past the aggregate budget.
+        let script = format!(
+            "{GREETING}{CAPA}+OK user\r\n+OK ready\r\n\
+             +OK\r\n1 a\r\n2 b\r\n.\r\n\
+             +OK 20 octets\r\nSubject: one\r\n\r\nbody\r\n.\r\n\
+             +OK 20 octets\r\nSubject: two\r\n\r\nbody\r\n.\r\n\
+             +OK bye\r\n"
+        );
+        let mut c = client(&script, true);
+        c.authenticate_password("maya", &Secret::new("pw")).unwrap();
+        let mut seen = HashSet::new();
+        let options = Pop3FetchOptions {
+            max_total_bytes: 25,
+            ..Default::default()
+        };
+        let report = c.fetch_new(&mut seen, &options).unwrap();
+        assert_eq!(report.downloaded.len(), 1);
+        assert_eq!(report.deferred, 1);
+        assert!(seen.contains("a") && !seen.contains("b"));
     }
 
     #[test]

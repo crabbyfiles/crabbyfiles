@@ -48,12 +48,14 @@ pub mod sound;
 pub mod tz;
 pub use crabby_suite_ui::png;
 
-pub use a11y::{inbox_lines, inbox_tree, A11yNode};
+pub use a11y::{inbox_lines, inbox_tree, A11yNode, MAX_A11Y_NODES};
 pub use agent::{
     ActionInfo, AgentApi, AgentPermissions, AuditEntry, DigestFlushReport, RedactedNotification,
-    Summary,
+    Summary, MAX_AGENT_POSTS_PER_MINUTE, MAX_AUDIT_ENTRIES, MAX_SEARCH_RESULTS,
 };
-pub use banner::{Banner, BannerOutcome, BannerPolicy, BannerQueue};
+pub use banner::{
+    Banner, BannerOutcome, BannerPolicy, BannerQueue, MAX_QUEUED_BANNERS, MAX_RECENT_SHOWS,
+};
 pub use dbus_server::{
     classify_sender_identity, exe_slug, is_unique_sender_name, IdentityVerdict, NotificationServer,
     OutgoingSignal, Reply as DBusReply, SenderCredentials,
@@ -106,10 +108,37 @@ pub use tz::{
     TzType, MAX_TZIF_BYTES,
 };
 
-/// Wall-clock Unix seconds.
+/// Wall-clock Unix seconds. A pre-epoch clock reads 0 and a
+/// clock past the `i64` range saturates instead of wrapping
+/// negative through an `as` cast.
 pub fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
+        .map(|d| unix_secs_saturating(d.as_secs()))
         .unwrap_or(0)
+}
+
+fn unix_secs_saturating(secs: u64) -> i64 {
+    i64::try_from(secs).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn now_unix_saturates_and_caps_are_exported() {
+        assert_eq!(unix_secs_saturating(0), 0);
+        assert_eq!(unix_secs_saturating(i64::MAX as u64), i64::MAX);
+        assert_eq!(unix_secs_saturating(u64::MAX), i64::MAX);
+        assert!(now_unix() > 0);
+        // The hardening caps are reachable from the crate root,
+        // not only through their defining modules.
+        assert!(MAX_A11Y_NODES > 0);
+        assert!(MAX_AGENT_POSTS_PER_MINUTE > 0);
+        assert!(MAX_AUDIT_ENTRIES > 0);
+        assert!(MAX_SEARCH_RESULTS > 0);
+        assert!(MAX_QUEUED_BANNERS > 0);
+        assert!(MAX_RECENT_SHOWS > 0);
+    }
 }

@@ -164,7 +164,10 @@ pub fn serialize_with_tray_pins(state: &QuickState, pins: &[(String, String)]) -
             if bluetooth { "on" } else { "off" }
         ));
     }
-    let mut written: Vec<(String, String)> = Vec::new();
+    // Membership set (chief0211): the Vec contains rescanned
+    // every written pin per candidate, O(pins * MAX_TRAY_PINS)
+    // on a hostile pin list. Order and cap break unchanged.
+    let mut written: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     // Filter/dedupe before the cap (proof14): 4096 junk pins
     // crowded a valid pin out of the take(4096) prefix.
     for (service, path) in pins.iter() {
@@ -172,13 +175,12 @@ pub fn serialize_with_tray_pins(state: &QuickState, pins: &[(String, String)]) -
             break;
         }
         if let Some(pin) = clean_tray_pin(service, path) {
-            if !written.contains(&pin) {
+            if written.insert(pin.clone()) {
                 out.push_str(&format!(
                     "tray-pin {} {}\n",
                     esc_tray_id(&pin.0),
                     esc_tray_id(&pin.1)
                 ));
-                written.push(pin);
             }
         }
     }
@@ -187,15 +189,7 @@ pub fn serialize_with_tray_pins(state: &QuickState, pins: &[(String, String)]) -
 
 /// Canonical decimal as `serialize` writes it.
 fn canon_i64(s: &str) -> Option<i64> {
-    let digits = s.strip_prefix('-').unwrap_or(s);
-    if digits.is_empty()
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-        || (digits.len() > 1 && digits.starts_with('0'))
-        || s == "-0"
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_i64_option(s)
 }
 
 fn parse_on_off(s: Option<&str>) -> Option<bool> {
@@ -253,37 +247,49 @@ pub fn deserialize_with_tray_pins(
         None => text,
     };
     let mut saw_header = false;
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     // First value wins: an appended duplicate record must
     // not override the value the store first declared (the
     // repair note still surfaces the corruption).
     let mut is_duplicate = |key: &str, repairs: &mut Vec<String>| -> bool {
-        if seen.iter().any(|k| k == key) {
+        if seen.contains(key) {
             repairs.push(format!("duplicate {key} record ignored; first value wins"));
             true
         } else {
-            seen.push(key.to_string());
+            seen.insert(key.to_string());
             false
         }
     };
     // split('\n'), not lines(): lines() strips a trailing CR,
     // laundering a CRLF file into canonical records. A final
     // segment with no LF is a torn record, dropped with a note.
-    let mut raw_lines: Vec<&str> = text.split('\n').collect();
-    if text.ends_with('\n') {
-        raw_lines.pop();
-    } else if !text.is_empty() {
-        raw_lines.pop();
+    // Stream the split instead of collecting every line
+    // slice first: the final segment is always dropped
+    // (the empty artifact after a trailing LF, or the torn
+    // unterminated record, noted before any line repairs
+    // exactly as before). Empty text keeps its one blank
+    // segment, as the collected version did.
+    if !text.is_empty() && !text.ends_with('\n') {
         repairs.push("unterminated final record ignored (torn write?)".into());
     }
-    for (lineno, raw) in raw_lines.into_iter().enumerate() {
+    let mut segments = text.split('\n').peekable();
+    let mut lineno = 0usize;
+    while let Some(raw) = segments.next() {
+        if !text.is_empty() && segments.peek().is_none() {
+            break; // final segment: artifact or torn record
+        }
+        let lineno = {
+            let n = lineno;
+            lineno += 1;
+            n
+        };
         if lineno >= MAX_STORE_LINES {
             repairs.push(format!(
                 "store truncated at {MAX_STORE_LINES} lines; rest ignored"
             ));
             break;
         }
-        if raw.chars().count() > MAX_LINE_CHARS {
+        if raw.chars().take(MAX_LINE_CHARS + 1).count() > MAX_LINE_CHARS {
             repairs.push(format!("line {} too long; ignored", lineno + 1));
             continue;
         }
@@ -1573,5 +1579,29 @@ mod proof156_tests {
         let (_state, repairs) =
             deserialize("crabby-quicksettings 1\n\n# note\u{202e}evil\ntoggle dnd on\n").unwrap();
         assert!(repairs.len() >= 2, "blank/spoof-comment noted: {repairs:?}");
+    }
+
+    #[test]
+    fn chief0211_tray_pin_dedup_semantics() {
+        let state = QuickState::default();
+        let pins: Vec<(String, String)> = vec![
+            ("org.example.App".into(), "/StatusNotifierItem".into()),
+            ("org.example.App".into(), "/StatusNotifierItem".into()),
+            ("org.example.Other".into(), "/StatusNotifierItem".into()),
+            ("org.example.App".into(), "/StatusNotifierItem".into()),
+        ];
+        let text = serialize_with_tray_pins(&state, &pins);
+        assert_eq!(
+            text.matches("tray-pin org.example.App /StatusNotifierItem")
+                .count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("tray-pin org.example.Other /StatusNotifierItem")
+                .count(),
+            1,
+            "{text}"
+        );
     }
 }

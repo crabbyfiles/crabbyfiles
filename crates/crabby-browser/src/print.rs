@@ -179,7 +179,14 @@ pub fn parse_page_range(text: &str, total: usize) -> Result<Vec<usize>, String> 
     if text.is_empty() {
         return Ok((1..=total).collect());
     }
-    let mut pages: Vec<usize> = Vec::new();
+    // Collect clipped intervals first, then sort/merge and
+    // expand only the merged coverage. Expanding every part
+    // (even behind a seen-set) made a list repeating a wide
+    // range ("1-100000" x 100000) iterate pages x repeats;
+    // merging first bounds expansion by `total` and the rest
+    // by the part count. Validation below still runs per
+    // part in author order, so error precedence is unchanged.
+    let mut intervals: Vec<(usize, usize)> = Vec::new();
     for part in text.split(',') {
         let part = part.trim();
         if part.is_empty() {
@@ -216,13 +223,20 @@ pub fn parse_page_range(text: &str, total: usize) -> Result<Vec<usize>, String> 
         if lo > total {
             return Err(format!("Page {lo} is past the end ({total} pages)"));
         }
-        for n in lo..=hi.min(total) {
-            if !pages.contains(&n) {
-                pages.push(n);
-            }
+        intervals.push((lo, hi.min(total)));
+    }
+    intervals.sort_unstable();
+    let mut pages: Vec<usize> = Vec::new();
+    let mut covered_to = 0usize;
+    for (lo, hi) in intervals {
+        // Skip the already-covered prefix of this interval;
+        // a fully covered repeat expands nothing at all.
+        let start = lo.max(covered_to.saturating_add(1));
+        if start <= hi {
+            pages.extend(start..=hi);
+            covered_to = hi;
         }
     }
-    pages.sort_unstable();
     if pages.is_empty() {
         return Err("No pages selected".into());
     }
@@ -247,28 +261,32 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(8);
     let mut lines = Vec::new();
     let mut cur = String::new();
+    let mut cur_chars = 0usize;
     for word in text.split_whitespace() {
         let mut word = word;
-        while word.chars().count() > width {
+        // Hard-split overlong words; the (width+1)-th char's
+        // byte index is the cut, found in one scan per chunk
+        // instead of recounting the whole remainder each time.
+        while let Some((cut, _)) = word.char_indices().nth(width) {
             if !cur.is_empty() {
                 lines.push(std::mem::take(&mut cur));
+                cur_chars = 0;
             }
-            let cut: String = word.chars().take(width).collect();
-            lines.push(cut);
-            word = &word[word
-                .char_indices()
-                .nth(width)
-                .map(|(i, _)| i)
-                .unwrap_or(word.len())..];
+            lines.push(word[..cut].to_string());
+            word = &word[cut..];
         }
+        let word_chars = word.chars().count();
         if cur.is_empty() {
             cur = word.to_string();
-        } else if cur.chars().count() + 1 + word.chars().count() <= width {
+            cur_chars = word_chars;
+        } else if cur_chars + 1 + word_chars <= width {
             cur.push(' ');
             cur.push_str(word);
+            cur_chars += 1 + word_chars;
         } else {
             lines.push(std::mem::take(&mut cur));
             cur = word.to_string();
+            cur_chars = word_chars;
         }
     }
     if !cur.is_empty() {
@@ -286,8 +304,12 @@ pub fn paginate(settings: &PrintSettings, title: &str, paragraphs: &[String]) ->
     let width = settings.chars_per_line();
     let per_page = settings.lines_per_page();
     let mut all: Vec<PrintLine> = Vec::new();
-    if !title.trim().is_empty() {
-        for line in wrap_text(title.trim(), width.saturating_sub(8).max(16)) {
+    // Trimmed once: re-trimming (and re-comparing against)
+    // a long title for every paragraph is quadratic in
+    // paragraphs x title length.
+    let title_trimmed = title.trim();
+    if !title_trimmed.is_empty() {
+        for line in wrap_text(title_trimmed, width.saturating_sub(8).max(16)) {
             all.push(PrintLine {
                 text: line,
                 heading: true,
@@ -299,7 +321,7 @@ pub fn paginate(settings: &PrintSettings, title: &str, paragraphs: &[String]) ->
         });
     }
     for para in paragraphs {
-        if para.trim() == title.trim() {
+        if para.trim() == title_trimmed {
             continue;
         }
         for line in wrap_text(para, width) {
@@ -391,7 +413,14 @@ pub fn render_pdf(
 
     // Object layout: 1 catalog, 2 pages, 3/4 fonts, then per page
     // a page object + content object.
-    let chosen: Vec<&PrintPage> = selected.iter().filter_map(|n| pages.get(n - 1)).collect();
+    // Keep each page paired with its 1-based number: a
+    // selected 0 underflowed `n - 1` (panic in debug), and
+    // an out-of-range selection shifted every later footer
+    // onto the wrong page number.
+    let chosen: Vec<(usize, &PrintPage)> = selected
+        .iter()
+        .filter_map(|n| n.checked_sub(1).and_then(|i| pages.get(i)).map(|p| (*n, p)))
+        .collect();
     let total = pages.len();
     let mut objects: Vec<Vec<u8>> = Vec::new();
     let page_obj = |i: usize| 5 + i * 2;
@@ -416,7 +445,21 @@ pub fn render_pdf(
             .to_vec(),
     );
 
-    for (i, page) in chosen.iter().enumerate() {
+    // Header/footer escapes are page-invariant except the
+    // page number; escaping a long title/URL once instead
+    // of per page avoids pages x title work. The replaced
+    // count still accrues per page, as before.
+    let mut head_replaced = 0usize;
+    let mut url_replaced = 0usize;
+    let (head, foot_url) = if settings.headers_footers {
+        (
+            pdf_escape(title, &mut head_replaced),
+            pdf_escape(url, &mut url_replaced),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    for (i, (page_number, page)) in chosen.iter().enumerate() {
         let content_obj = page_obj(i) + 1;
         objects.push(
             format!(
@@ -429,15 +472,12 @@ pub fn render_pdf(
         let mut stream = String::new();
         let mut y = ph - margin;
         if settings.headers_footers {
-            let head = pdf_escape(title, &mut replaced);
+            replaced += head_replaced + url_replaced;
             stream.push_str(&format!(
                 "BT /F1 8 Tf 0.45 g {margin:.1} {:.1} Td ({head}) Tj ET\n",
                 ph - margin + 14.0
             ));
-            let foot = pdf_escape(
-                &format!("{url}   -   Page {} of {total}", selected[i]),
-                &mut replaced,
-            );
+            let foot = format!("{foot_url}   -   Page {page_number} of {total}");
             stream.push_str(&format!(
                 "BT /F1 8 Tf 0.45 g {margin:.1} {:.1} Td ({foot}) Tj ET\n",
                 margin - 18.0
@@ -499,6 +539,20 @@ pub fn render_pdf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrap_text_long_words_and_exact_width_pin() {
+        let long = "x".repeat(25);
+        assert_eq!(
+            wrap_text(&long, 10),
+            vec!["x".repeat(10), "x".repeat(10), "x".repeat(5)]
+        );
+        assert_eq!(wrap_text("1234567890", 10), vec!["1234567890"]);
+        assert_eq!(wrap_text("aaa bbb cc", 8), vec!["aaa bbb", "cc"]);
+        assert_eq!(wrap_text("", 10), vec![""]);
+        // Multi-byte chars split on char boundaries.
+        assert_eq!(wrap_text(&"é".repeat(12), 10).len(), 2);
+    }
 
     #[test]
     fn range_parsing() {
@@ -577,5 +631,66 @@ mod tests {
                 "offset for object {i}"
             );
         }
+    }
+
+    #[test]
+    fn chief0641b_page_range_repeated_wide_ranges_and_pdf_selection() {
+        // Repeated wide ranges dedupe exactly (seen-set,
+        // not a contains rescan per page).
+        let text = vec!["1-2000"; 50].join(",");
+        let pages = parse_page_range(&text, 2000).unwrap();
+        assert_eq!(pages.len(), 2000);
+        assert_eq!(pages.first(), Some(&1));
+        assert_eq!(pages.last(), Some(&2000));
+        assert_eq!(parse_page_range("3,1,3,2-3", 5).unwrap(), vec![1, 2, 3]);
+
+        // Selected 0 / out-of-range must not panic or shift
+        // footer page numbers onto the wrong page.
+        let settings = PrintSettings::default();
+        let mk = |t: &str| PrintPage {
+            lines: vec![PrintLine {
+                text: t.into(),
+                heading: false,
+            }],
+        };
+        let doc = vec![mk("one"), mk("two"), mk("three")];
+        let out = render_pdf(
+            &settings,
+            "T\u{20ac}",
+            "https://e.com/\u{20ac}",
+            &doc,
+            &[0, 3, 99, 1],
+        );
+        assert_eq!(out.pages_written, 2);
+        let text = String::from_utf8_lossy(&out.bytes);
+        let p3 = text.find("Page 3 of 3").expect("footer for page 3");
+        let p1 = text.find("Page 1 of 3").expect("footer for page 1");
+        assert!(p3 < p1, "selection order preserved");
+        // Replaced-char count accrues per written page
+        // (title + URL euro signs, 2 pages).
+        assert_eq!(out.replaced_chars, 4);
+    }
+
+    #[test]
+    fn chief0711_page_range_repeated_wide_ranges_skip_covered() {
+        // 100k repeats of a 100k-wide range: expanding every
+        // repeat (even behind a seen-set) is 10^10 iterations
+        // and infeasible; merged-interval expansion returns
+        // the 100k covered pages directly.
+        let text = vec!["1-100000"; 100_000].join(",");
+        let pages = parse_page_range(&text, 100_000).unwrap();
+        assert_eq!(pages.len(), 100_000);
+        assert_eq!(pages.first(), Some(&1));
+        assert_eq!(pages.last(), Some(&100_000));
+        // Partial overlaps / contained / adjacent intervals
+        // merge exactly, in sorted order.
+        assert_eq!(
+            parse_page_range("2-5,1-3,4-10,7,12,11", 20).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        );
+        assert_eq!(parse_page_range("5-6,1-2", 6).unwrap(), vec![1, 2, 5, 6]);
+        // Validation still runs for covered repeats.
+        assert!(parse_page_range("1-5,9-3", 10).is_err());
+        assert!(parse_page_range("1-5,99", 10).is_err());
     }
 }

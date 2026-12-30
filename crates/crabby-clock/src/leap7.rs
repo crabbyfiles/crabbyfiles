@@ -27,8 +27,8 @@
 
 use crate::planner::CivilDate;
 use crate::time::{
-    checked_unix_from_civil, civil_from_unix, day_of_year, iso_week_date, Civil, MAX_OFFSET_MIN,
-    MIN_OFFSET_MIN, MONTHS, WEEKDAYS_SHORT,
+    checked_unix_from_civil, civil_from_unix, day_of_year, iso_week_date, Civil, MONTHS,
+    WEEKDAYS_SHORT,
 };
 
 /// Longest timestamp / cron text accepted.
@@ -48,7 +48,7 @@ pub const MAX_TIDE_CONSTITUENTS: usize = 64;
 pub const MAX_TIDE_EXTREMA: usize = 512;
 
 fn valid_offset(offset_min: i32) -> bool {
-    (MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&offset_min)
+    crate::time::valid_offset_min(offset_min)
 }
 
 // ---------- Sidereal time, equation of time, analemma ----------

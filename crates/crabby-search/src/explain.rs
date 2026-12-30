@@ -78,15 +78,18 @@ pub fn explain_query(raw: &str) -> QueryExplanation {
     let mut phrases = Vec::new();
     let mut exclusions = Vec::new();
     let mut operators = Vec::new();
-    for token in &tokens {
+    // Consume the tokens (chief1441): cloning each text
+    // out of a Vec that is dropped right after doubled
+    // every term/phrase/exclusion allocation per keystroke.
+    for token in tokens {
         if token.negated {
-            exclusions.push(token.text.clone());
-        } else if let Some(op) = is_operator(token) {
+            exclusions.push(token.text);
+        } else if let Some(op) = is_operator(&token) {
             operators.push(op);
         } else if token.phrase {
-            phrases.push(token.text.clone());
+            phrases.push(token.text);
         } else {
-            terms.push(token.text.clone());
+            terms.push(token.text);
         }
     }
     let is_browse = terms.is_empty() && phrases.is_empty() && operators.is_empty();
@@ -116,39 +119,62 @@ impl QueryExplanation {
     pub fn summary(&self) -> String {
         // Echoed query text is rendered/announced: strip
         // control and format/bidi spoofing characters.
-        let clean = |s: &str| -> String {
-            s.chars()
-                .filter(|c| !c.is_control() && !crate::model::is_format_char(*c))
-                .collect()
-        };
-        let clean_list = |v: &[String]| -> Vec<String> { v.iter().map(|s| clean(s)).collect() };
-        let mut parts: Vec<String> = Vec::new();
-        parts.push(match self.scope {
-            Some(cat) => cat.label().to_string(),
-            None => "All categories".to_string(),
+        // Streamed into one buffer (chief1441): the old
+        // form allocated a cleaned String per term, a Vec
+        // per list, a joined String per part, then joined
+        // the parts again. Output is byte-identical.
+        fn push_clean(out: &mut String, s: &str) {
+            out.extend(
+                s.chars()
+                    .filter(|c| !c.is_control() && !crate::model::is_format_char(*c)),
+            );
+        }
+        fn push_part(out: &mut String, first: &mut bool) {
+            if *first {
+                *first = false;
+            } else {
+                out.push_str(" \u{b7} ");
+            }
+        }
+        fn push_list(out: &mut String, first: &mut bool, label: &str, list: &[String]) {
+            if list.is_empty() {
+                return;
+            }
+            push_part(out, first);
+            out.push_str(label);
+            for (i, item) in list.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                push_clean(out, item);
+            }
+        }
+        let mut out = String::new();
+        let mut first = true;
+        push_part(&mut out, &mut first);
+        out.push_str(match self.scope {
+            Some(cat) => cat.label(),
+            None => "All categories",
         });
         if self.is_browse {
-            parts.push("browse (recents first)".to_string());
+            push_part(&mut out, &mut first);
+            out.push_str("browse (recents first)");
         }
-        if !self.terms.is_empty() {
-            parts.push(format!("terms: {}", clean_list(&self.terms).join(", ")));
-        }
-        if !self.phrases.is_empty() {
-            parts.push(format!("phrases: {}", clean_list(&self.phrases).join(", ")));
-        }
-        if !self.exclusions.is_empty() {
-            parts.push(format!(
-                "excluding: {}",
-                clean_list(&self.exclusions).join(", ")
-            ));
-        }
+        push_list(&mut out, &mut first, "terms: ", &self.terms);
+        push_list(&mut out, &mut first, "phrases: ", &self.phrases);
+        push_list(&mut out, &mut first, "excluding: ", &self.exclusions);
         for (key, value) in &self.operators {
-            parts.push(format!("{}={}", clean(key), clean(value)));
+            push_part(&mut out, &mut first);
+            push_clean(&mut out, key);
+            out.push('=');
+            push_clean(&mut out, value);
         }
         if let Some(answer) = &self.conversion {
-            parts.push(format!("conversion: {answer}"));
+            push_part(&mut out, &mut first);
+            out.push_str("conversion: ");
+            out.push_str(answer);
         }
-        parts.join(" · ")
+        out
     }
 }
 
@@ -170,31 +196,49 @@ impl ResultGroup {
     }
 }
 
+/// Position in [`Category::ALL`], spelled out so the
+/// single-pass grouping/faceting below needs no linear
+/// position scan per item or per sort comparison
+/// (chief1441). Pinned against `Category::ALL` by test.
+fn category_rank(c: Category) -> usize {
+    match c {
+        Category::App => 0,
+        Category::File => 1,
+        Category::Setting => 2,
+        Category::Action => 3,
+        Category::Calculator => 4,
+        Category::Clipboard => 5,
+        Category::SavedSearch => 6,
+    }
+}
+
 /// Group ranked results by category. Sections are ordered by
 /// their best item's score (so the section containing the
 /// overall top hit leads), ties broken by category order in
 /// [`Category::ALL`]. Empty sections are omitted.
 pub fn group_results(results: Vec<ScoredItem>) -> Vec<ResultGroup> {
-    let mut groups: Vec<ResultGroup> = Vec::new();
+    // Fixed slots by category instead of a linear group
+    // search per item. Slot order before the sort cannot
+    // matter: (top score, category rank) is a total order
+    // over distinct categories, exactly as before.
+    let mut slots: [Option<ResultGroup>; Category::ALL.len()] = Default::default();
     for item in results {
-        match groups.iter_mut().find(|g| g.category == item.item.category) {
+        let slot = &mut slots[category_rank(item.item.category)];
+        match slot {
             Some(group) => group.items.push(item),
-            None => groups.push(ResultGroup {
-                category: item.item.category,
-                items: vec![item],
-            }),
+            None => {
+                *slot = Some(ResultGroup {
+                    category: item.item.category,
+                    items: vec![item],
+                })
+            }
         }
     }
+    let mut groups: Vec<ResultGroup> = slots.into_iter().flatten().collect();
     groups.sort_by(|a, b| {
-        b.top_score().cmp(&a.top_score()).then_with(|| {
-            let rank = |c: Category| {
-                Category::ALL
-                    .iter()
-                    .position(|x| *x == c)
-                    .unwrap_or(usize::MAX)
-            };
-            rank(a.category).cmp(&rank(b.category))
-        })
+        b.top_score()
+            .cmp(&a.top_score())
+            .then_with(|| category_rank(a.category).cmp(&category_rank(b.category)))
     });
     groups
 }
@@ -203,15 +247,14 @@ pub fn group_results(results: Vec<ScoredItem>) -> Vec<ResultGroup> {
 /// result count, in [`Category::ALL`] order, zeros included
 /// so chips can render disabled instead of disappearing.
 pub fn facet_counts(results: &[ScoredItem]) -> Vec<(Category, usize)> {
-    Category::ALL
-        .iter()
-        .map(|cat| {
-            (
-                *cat,
-                results.iter().filter(|r| r.item.category == *cat).count(),
-            )
-        })
-        .collect()
+    // One pass (chief1441): rescanning the whole result
+    // list once per category made facet chips quadratic
+    // in categories x results on every keystroke.
+    let mut counts = [0usize; Category::ALL.len()];
+    for r in results {
+        counts[category_rank(r.item.category)] += 1;
+    }
+    Category::ALL.iter().copied().zip(counts).collect()
 }
 
 /// One page of results with the honest total, for agent/API
@@ -241,32 +284,66 @@ pub fn page_results(results: &[ScoredItem], offset: usize, page_size: usize) -> 
     }
 }
 
-/// Bounded Levenshtein distance: returns `None` as soon as
-/// the distance provably exceeds `max`, so long words stay
-/// cheap. Operates on chars, case-insensitively.
-fn edit_distance_at_most(a: &str, b: &str, max: usize) -> Option<usize> {
-    let a: Vec<char> = a.chars().flat_map(|c| c.to_lowercase()).collect();
-    let b: Vec<char> = b.chars().flat_map(|c| c.to_lowercase()).collect();
+/// Char-wise lowercase fold, exactly the folding
+/// [`edit_distance_at_most`] has always applied
+/// (`Σ` folds to `σ` regardless of position; whole-string
+/// folding would produce final `ς` and change distances).
+fn fold_chars(s: &str) -> Vec<char> {
+    s.chars().flat_map(|c| c.to_lowercase()).collect()
+}
+
+/// Bounded Levenshtein distance over pre-folded chars:
+/// returns `None` as soon as the distance provably
+/// exceeds `max`, so long words stay cheap. Callers fold
+/// each term and vocabulary word once; folding both sides
+/// (two `Vec<char>` allocations) inside this call made
+/// suggestion search allocate per term x vocabulary word.
+/// DP rows live on the stack for folded words up to
+/// [`MAX_SUGGESTION_WORD_CHARS`] chars with maximal
+/// lowercase expansion, heap only past that.
+fn edit_distance_at_most(a: &[char], b: &[char], max: usize) -> Option<usize> {
     if a.len().abs_diff(b.len()) > max {
         return None;
     }
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut cur: Vec<usize> = vec![0; b.len() + 1];
-    for i in 1..=a.len() {
-        cur[0] = i;
-        let mut row_min = cur[0];
-        for j in 1..=b.len() {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
-            row_min = row_min.min(cur[j]);
+    // 48 chars, each lowercasing to at most 3 chars.
+    const STACK_ROW: usize = MAX_SUGGESTION_WORD_CHARS * 3 + 1;
+    fn run(
+        a: &[char],
+        b: &[char],
+        max: usize,
+        prev: &mut [usize],
+        cur: &mut [usize],
+    ) -> Option<usize> {
+        for (j, cell) in prev.iter_mut().take(b.len() + 1).enumerate() {
+            *cell = j;
         }
-        if row_min > max {
-            return None;
+        let mut prev = &mut prev[..=b.len()];
+        let mut cur = &mut cur[..=b.len()];
+        for i in 1..=a.len() {
+            cur[0] = i;
+            let mut row_min = cur[0];
+            for j in 1..=b.len() {
+                let cost = usize::from(a[i - 1] != b[j - 1]);
+                cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+                row_min = row_min.min(cur[j]);
+            }
+            if row_min > max {
+                return None;
+            }
+            std::mem::swap(&mut prev, &mut cur);
         }
-        std::mem::swap(&mut prev, &mut cur);
+        let dist = prev[b.len()];
+        (dist <= max).then_some(dist)
     }
-    let dist = prev[b.len()];
-    (dist <= max).then_some(dist)
+    if b.len() < STACK_ROW {
+        let mut prev = [0usize; STACK_ROW];
+        let mut cur = [0usize; STACK_ROW];
+        run(a, b, max, &mut prev, &mut cur)
+    } else {
+        let mut prev = vec![0usize; b.len() + 1];
+        let mut cur = vec![0usize; b.len() + 1];
+        run(a, b, max, &mut prev, &mut cur)
+    }
 }
 
 /// A suggested corrected query, with the word it fixes.
@@ -297,16 +374,48 @@ pub fn suggest_corrections(raw_query: &str, candidate_titles: &[&str]) -> Vec<Su
     // the old quadratic scan).
     const MAX_VOCAB_WORDS: usize = 4_096;
     const MAX_TITLE_SCAN_CHARS: usize = 4_096;
-    let mut vocab: Vec<String> = Vec::new();
+    // Each vocabulary word is folded once, here: its
+    // char-wise fold for edit distance and its
+    // whole-string lowercase for the candidate sort key
+    // (the two differ for final sigma, and both spellings
+    // are historical semantics). Re-folding per term x
+    // word was the allocation hot spot.
+    struct VocabWord {
+        word: String,
+        folded: Vec<char>,
+        lower: String,
+    }
+    let mut vocab: Vec<VocabWord> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     'titles: for title in candidate_titles.iter().take(MAX_SUGGESTION_CANDIDATES) {
-        let scanned: String = title.chars().take(MAX_TITLE_SCAN_CHARS).collect();
-        for word in scanned.split(|c: char| !c.is_alphanumeric()) {
-            let n = word.chars().count();
-            if (3..=MAX_SUGGESTION_WORD_CHARS).contains(&n)
-                && seen.insert(word.to_ascii_lowercase())
-            {
-                vocab.push(word.to_string());
+        // Borrow the scanned prefix instead of collecting
+        // a fresh String per title.
+        let scan_end = title
+            .char_indices()
+            .nth(MAX_TITLE_SCAN_CHARS)
+            .map(|(i, _)| i)
+            .unwrap_or(title.len());
+        for word in title[..scan_end].split(|c: char| !c.is_alphanumeric()) {
+            let n = word.chars().take(MAX_SUGGESTION_WORD_CHARS + 1).count();
+            if !(3..=MAX_SUGGESTION_WORD_CHARS).contains(&n) {
+                continue;
+            }
+            // Dedup key is the ASCII fold; a word already
+            // ASCII-lowercase (the common case) checks the
+            // set borrowed, allocating only when kept.
+            let fresh = if word.bytes().any(|b| b.is_ascii_uppercase()) {
+                seen.insert(word.to_ascii_lowercase())
+            } else if seen.contains(word) {
+                false
+            } else {
+                seen.insert(word.to_string())
+            };
+            if fresh {
+                vocab.push(VocabWord {
+                    folded: fold_chars(word),
+                    lower: word.to_lowercase(),
+                    word: word.to_string(),
+                });
                 if vocab.len() >= MAX_VOCAB_WORDS {
                     break 'titles;
                 }
@@ -314,59 +423,104 @@ pub fn suggest_corrections(raw_query: &str, candidate_titles: &[&str]) -> Vec<Su
         }
     }
     let mut out: Vec<Suggestion> = Vec::new();
+    // Rebuild inputs are query-constant: tokenising the
+    // explanation and re-deriving the scope prefix inside
+    // the per-correction loop repeated both up to three
+    // times per term. Computed lazily on first correction
+    // so a query with nothing to suggest pays neither.
+    let mut rebuild: Option<(Vec<QueryToken>, &'static str)> = None;
     let mut seen_terms: std::collections::HashSet<String> = std::collections::HashSet::new();
     for term in explanation.terms.iter().take(32) {
-        if !seen_terms.insert(term.to_ascii_lowercase()) {
+        // One ASCII fold per term serves both dedup and
+        // the vocabulary membership test.
+        let term_ascii = term.to_ascii_lowercase();
+        if seen_terms.contains(&term_ascii) {
             continue;
         }
-        let term_len = term.chars().count();
+        // `seen` already holds every vocab word ASCII-folded,
+        // which is exactly the eq_ignore_ascii_case test
+        // below it replaced (chief0941): rescanning the whole
+        // vocab per term was quadratic in vocab x terms.
+        let in_vocab = seen.contains(&term_ascii);
+        seen_terms.insert(term_ascii);
+        let term_len = term.chars().take(MAX_SUGGESTION_WORD_CHARS + 1).count();
         if term_len < 4 || term_len > MAX_SUGGESTION_WORD_CHARS {
             continue;
         }
-        if vocab.iter().any(|w| w.eq_ignore_ascii_case(term)) {
+        if in_vocab {
             continue; // spelled as some real title spells it
         }
+        let term_folded = fold_chars(term);
         // Allow 1 edit for short words, 2 for longer ones
         // (a transposition like reprot/report costs 2).
         let max_dist = if term_len >= 6 { 2 } else { 1 };
-        let mut best: Vec<(usize, &String)> = vocab
-            .iter()
-            .filter_map(|w| edit_distance_at_most(term, w, max_dist).map(|d| (d, w)))
-            .filter(|(d, _)| *d > 0)
-            .collect();
-        best.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
-        });
-        for (distance, correction) in best.into_iter().take(3) {
+        // Decorate once with the folded correction and keep
+        // only the best three (chief0941): fully sorting up
+        // to MAX_VOCAB_WORDS candidates with a comparator
+        // that lowercased both sides per comparison, just to
+        // take three, was the keystroke-path cost. The vocab
+        // index tiebreak reproduces the old stable sort's
+        // order among equal (distance, folded) pairs exactly.
+        // Bounded top-three insertion (chief1441):
+        // collecting every matching vocabulary word (up to
+        // MAX_VOCAB_WORDS) per term just to keep three
+        // allocated a Vec proportional to the vocabulary
+        // on the zero-result keystroke path. The kept
+        // three, their order, and the (distance, folded,
+        // vocab index) tiebreak are exactly the old
+        // collect-select-sort result.
+        let mut best: Vec<(usize, &String, usize, &String)> = Vec::with_capacity(3);
+        for (i, w) in vocab.iter().enumerate() {
+            let Some(d) =
+                edit_distance_at_most(&term_folded, &w.folded, max_dist).filter(|d| *d > 0)
+            else {
+                continue;
+            };
+            let cand = (d, &w.lower, i, &w.word);
+            let pos = best.partition_point(|b| {
+                b.0.cmp(&cand.0)
+                    .then_with(|| b.1.cmp(cand.1))
+                    .then(b.2.cmp(&cand.2))
+                    == std::cmp::Ordering::Less
+            });
+            if pos < 3 {
+                best.insert(pos, cand);
+                best.truncate(3);
+            }
+        }
+        for (distance, _, _, correction) in best {
             // Rebuild from the original tokens in order, with
             // this one term replaced: scope, operators
             // (`ext:pdf`), phrases and negated phrases all
             // survive — dropping an operator silently widened
             // the corrected search.
-            // An escaped scope (`\app:notes reprot`) must keep
-            // its backslash, or re-running the correction
-            // would scope the search the user escaped from.
-            let trimmed = raw_query.trim_start();
-            let escaped_scope = explanation.scope.is_none()
-                && trimmed
-                    .strip_prefix('\\')
-                    .is_some_and(|rest| parse_query(rest).scope.is_some());
-            let prefix = if escaped_scope {
-                "\\"
-            } else {
-                match explanation.scope {
-                    // Calculator scope keeps its `=` marker:
-                    // dropping it silently un-scopes the
-                    // corrected query into a plain search.
-                    Some(cat) => cat.prefix(),
-                    None => "",
-                }
-            };
+            let (rebuild_tokens, prefix) = rebuild.get_or_insert_with(|| {
+                // An escaped scope (`\app:notes reprot`) must
+                // keep its backslash, or re-running the
+                // correction would scope the search the user
+                // escaped from.
+                let trimmed = raw_query.trim_start();
+                let escaped_scope = explanation.scope.is_none()
+                    && trimmed
+                        .strip_prefix('\\')
+                        .is_some_and(|rest| parse_query(rest).scope.is_some());
+                let prefix = if escaped_scope {
+                    "\\"
+                } else {
+                    match explanation.scope {
+                        // Calculator scope keeps its `=` marker:
+                        // dropping it silently un-scopes the
+                        // corrected query into a plain search.
+                        Some(cat) => cat.prefix(),
+                        None => "",
+                    }
+                };
+                (tokenize_query(&explanation.text), prefix)
+            });
             let quote = |text: &str| -> String {
                 format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
             };
-            let parts: Vec<String> = tokenize_query(&explanation.text)
+            let parts: Vec<String> = rebuild_tokens
                 .iter()
                 .map(|tok| {
                     let body = if tok.phrase {
@@ -395,11 +549,7 @@ pub fn suggest_corrections(raw_query: &str, candidate_titles: &[&str]) -> Vec<Su
             }
         }
     }
-    out.sort_by(|a, b| {
-        a.distance
-            .cmp(&b.distance)
-            .then_with(|| a.query.to_lowercase().cmp(&b.query.to_lowercase()))
-    });
+    out.sort_by_cached_key(|s| (s.distance, s.query.to_lowercase()));
     out.truncate(MAX_SUGGESTIONS);
     out
 }
@@ -535,6 +685,29 @@ mod tests {
     }
 
     #[test]
+    fn chief0941_suggestions_top_three_from_large_vocab() {
+        // Regression (chief0941): the candidate list (vocab up
+        // to 4096) was fully sorted with a comparator that
+        // lowercased both sides per comparison, only to keep
+        // three; the already-spelled check also rescanned the
+        // whole vocab per term. Order: distance, then folded
+        // correction.
+        let mut titles: Vec<String> = (0..2_000).map(|i| format!("filler{i}")).collect();
+        titles.extend([
+            "Report".into(),
+            "reports".into(),
+            "repot".into(),
+            "repeat".into(),
+        ]);
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let s = suggest_corrections("reprot", &refs);
+        let corrections: Vec<&str> = s.iter().map(|x| x.correction.as_str()).collect();
+        assert_eq!(corrections, vec!["repot", "repeat", "Report"], "{s:?}");
+        // Correctly spelled (any ASCII case) stays silent.
+        assert!(suggest_corrections("REPORT", &refs).is_empty());
+    }
+
+    #[test]
     fn suggestions_leave_correct_and_short_terms_alone() {
         let titles = ["Terminal", "Cat"];
         assert!(suggest_corrections("terminal", &titles).is_empty());
@@ -552,10 +725,13 @@ mod tests {
 
     #[test]
     fn edit_distance_is_bounded_and_case_insensitive() {
-        assert_eq!(edit_distance_at_most("Report", "report", 1), Some(0));
-        assert_eq!(edit_distance_at_most("reprot", "report", 2), Some(2));
-        assert_eq!(edit_distance_at_most("aaaa", "bbbb", 2), None);
-        assert_eq!(edit_distance_at_most("a", "abcdefghij", 2), None);
+        let dist = |a: &str, b: &str, max: usize| {
+            edit_distance_at_most(&fold_chars(a), &fold_chars(b), max)
+        };
+        assert_eq!(dist("Report", "report", 1), Some(0));
+        assert_eq!(dist("reprot", "report", 2), Some(2));
+        assert_eq!(dist("aaaa", "bbbb", 2), None);
+        assert_eq!(dist("a", "abcdefghij", 2), None);
     }
 }
 
@@ -616,5 +792,307 @@ mod resume2_tests {
         let s = suggest_corrections("=terminl", &["Terminal"]);
         assert_eq!(s.len(), 1, "{s:?}");
         assert_eq!(s[0].query, "=Terminal");
+    }
+}
+
+#[cfg(test)]
+mod chief1141_prefold_tests {
+    use super::*;
+
+    /// Reference distance: the pre-prefold implementation
+    /// (fold both sides inside the call, heap rows).
+    fn reference_distance(a: &str, b: &str, max: usize) -> Option<usize> {
+        let a: Vec<char> = a.chars().flat_map(|c| c.to_lowercase()).collect();
+        let b: Vec<char> = b.chars().flat_map(|c| c.to_lowercase()).collect();
+        if a.len().abs_diff(b.len()) > max {
+            return None;
+        }
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        let mut cur: Vec<usize> = vec![0; b.len() + 1];
+        for i in 1..=a.len() {
+            cur[0] = i;
+            let mut row_min = cur[0];
+            for j in 1..=b.len() {
+                let cost = usize::from(a[i - 1] != b[j - 1]);
+                cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+                row_min = row_min.min(cur[j]);
+            }
+            if row_min > max {
+                return None;
+            }
+            std::mem::swap(&mut prev, &mut cur);
+        }
+        let dist = prev[b.len()];
+        (dist <= max).then_some(dist)
+    }
+
+    #[test]
+    fn prefolder_distance_equals_reference_across_unicode() {
+        // Sigma (char-wise fold, never final form), sharp
+        // s, dotted capital I (expands), and words past
+        // the stack-row boundary all agree with the
+        // reference, at every bound.
+        let words = [
+            "report",
+            "Report",
+            "ΟΔΟΣ",
+            "οδος",
+            "οδοσ",
+            "straße",
+            "STRASSE",
+            "İstanbul",
+            "istanbul",
+            "Äpfel",
+            "apfel",
+            "",
+            "a",
+        ];
+        for a in words {
+            for b in words {
+                for max in [0usize, 1, 2, 5] {
+                    assert_eq!(
+                        edit_distance_at_most(&fold_chars(a), &fold_chars(b), max),
+                        reference_distance(a, b, max),
+                        "{a:?} vs {b:?} max {max}"
+                    );
+                }
+            }
+        }
+        // Folded length past the stack rows (heap path):
+        // 60 dotted capitals fold to 120 chars.
+        let long_a = "İ".repeat(60);
+        let long_b = "i\u{307}".repeat(59);
+        assert_eq!(
+            edit_distance_at_most(&fold_chars(&long_a), &fold_chars(&long_b), 2),
+            reference_distance(&long_a, &long_b, 2)
+        );
+    }
+
+    #[test]
+    fn suggestions_unchanged_for_unicode_and_duplicate_vocab() {
+        // Duplicate words in mixed case dedup exactly as
+        // before (ASCII fold key, first spelling kept),
+        // and a Greek typo corrects through the
+        // char-wise-folded vocabulary.
+        let titles = ["Report report REPORT Quarterly", "ΟΔΟΣ οδοσ"];
+        let s = suggest_corrections("reprot", &titles);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(s[0].correction, "Report");
+        // Already-spelled terms (any ASCII case) stay silent
+        // even when the term fold is reused for membership.
+        assert!(suggest_corrections("REPORT report", &titles).is_empty());
+        // Large vocabulary: 4k distinct words, suggestion
+        // still exact and bounded (no per-word refold).
+        let many: Vec<String> = (0..4_000).map(|i| format!("word{i} report")).collect();
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        let s = suggest_corrections("reprot", &refs);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(s[0].correction, "report");
+    }
+}
+
+#[cfg(test)]
+mod chief1241_lane2_tests {
+    use super::*;
+
+    #[test]
+    fn multi_term_corrections_rebuild_from_shared_tokens() {
+        // Two mistyped terms in one scoped query: each
+        // correction rebuilds from the same hoisted token
+        // list/prefix, preserving scope, operator, phrase,
+        // and the other term verbatim.
+        let titles = ["Quarterly report.pdf", "Terminal settings"];
+        let s = suggest_corrections("file:reprot terminl ext:pdf \"q3 final\"", &titles);
+        let queries: Vec<&str> = s.iter().map(|x| x.query.as_str()).collect();
+        assert!(
+            queries.contains(&"file:report terminl ext:pdf \"q3 final\""),
+            "{queries:?}"
+        );
+        assert!(
+            queries.contains(&"file:reprot Terminal ext:pdf \"q3 final\""),
+            "{queries:?}"
+        );
+        // Escaped scope prefix is shared the same way.
+        let s = suggest_corrections("\\app:notes reprot terminl", &titles);
+        let queries: Vec<&str> = s.iter().map(|x| x.query.as_str()).collect();
+        assert!(
+            queries.iter().all(|q| q.starts_with("\\app:notes ")),
+            "{queries:?}"
+        );
+        assert_eq!(queries.len(), 2, "{queries:?}");
+    }
+}
+
+#[cfg(test)]
+mod chief1441_tests {
+    use super::*;
+    use crate::model::{ItemAction, Preview, SearchItem, SourceStatus};
+
+    fn scored(category: Category, score: i32) -> ScoredItem {
+        ScoredItem {
+            item: SearchItem {
+                id: format!("{}:{score}", category.label()),
+                title: "t".into(),
+                subtitle: String::new(),
+                category,
+                keywords: Vec::new(),
+                provider: "test".into(),
+                status: SourceStatus::Live,
+                action: ItemAction::Info,
+                preview: Preview {
+                    heading: "t".into(),
+                    body: Vec::new(),
+                    meta: Vec::new(),
+                },
+                sensitive: false,
+                rank_hint: None,
+            },
+            score,
+            matched: Vec::new(),
+            uses: 0,
+            last_used_unix: 0,
+        }
+    }
+
+    #[test]
+    fn chief1441_category_rank_and_single_pass_facets() {
+        for (i, cat) in Category::ALL.iter().enumerate() {
+            assert_eq!(category_rank(*cat), i);
+        }
+        let results: Vec<ScoredItem> = [
+            (Category::File, 10),
+            (Category::App, 30),
+            (Category::File, 5),
+            (Category::SavedSearch, 30),
+            (Category::App, 1),
+        ]
+        .iter()
+        .map(|(c, s)| scored(*c, *s))
+        .collect();
+        let facets = facet_counts(&results);
+        for (cat, count) in &facets {
+            assert_eq!(
+                *count,
+                results.iter().filter(|r| r.item.category == *cat).count(),
+                "{cat:?}"
+            );
+        }
+        let groups = group_results(results);
+        let order: Vec<Category> = groups.iter().map(|g| g.category).collect();
+        // Top scores: App 30, Saved 30 (rank breaks tie), File 10.
+        assert_eq!(
+            order,
+            [Category::App, Category::SavedSearch, Category::File]
+        );
+        assert_eq!(groups[2].items.len(), 2);
+        assert_eq!(groups[2].items[0].score, 10);
+    }
+
+    #[test]
+    fn chief1441_summary_streamed_byte_identical() {
+        let e = explain_query("file:report \"q3 plan\" -draft ext:pdf");
+        assert_eq!(
+            e.summary(),
+            "Files \u{b7} terms: report \u{b7} phrases: q3 plan \
+             \u{b7} excluding: draft \u{b7} ext=pdf"
+        );
+        let spoof = QueryExplanation {
+            scope: None,
+            text: String::new(),
+            terms: vec!["a\u{202e}b".into(), "c\u{7}d".into()],
+            phrases: Vec::new(),
+            exclusions: Vec::new(),
+            operators: vec![("ext".into(), "p\u{2066}df".into())],
+            is_browse: false,
+            conversion: None,
+        };
+        assert_eq!(
+            spoof.summary(),
+            "All categories \u{b7} terms: ab, cd \u{b7} ext=pdf"
+        );
+    }
+
+    #[test]
+    fn chief1441_suggestion_top_three_matches_collect_sort() {
+        // Many near words, including case variants that tie
+        // on (distance, folded): the bounded insertion must
+        // keep exactly the old collect-select-sort three.
+        let titles = [
+            "Report", "report", "REPORT", "repot", "repeat", "reports", "resort", "retort",
+            "deport", "export", "rapport", "repert",
+        ];
+        let got: Vec<String> = suggest_corrections("reprot", &titles)
+            .iter()
+            .map(|s| s.correction.clone())
+            .collect();
+        // Reference over the same vocabulary construction:
+        // distinct ASCII-folded words in title order.
+        let mut seen = std::collections::HashSet::new();
+        let mut vocab: Vec<&str> = Vec::new();
+        for title in titles {
+            if seen.insert(title.to_ascii_lowercase()) {
+                vocab.push(title);
+            }
+        }
+        let term_folded = fold_chars("reprot");
+        let mut best: Vec<(usize, String, usize, &str)> = vocab
+            .iter()
+            .enumerate()
+            .filter_map(|(i, w)| {
+                edit_distance_at_most(&term_folded, &fold_chars(w), 2)
+                    .filter(|d| *d > 0)
+                    .map(|d| (d, w.to_lowercase(), i, *w))
+            })
+            .collect();
+        best.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then(a.2.cmp(&b.2))
+        });
+        let want: Vec<String> = best
+            .iter()
+            .take(3)
+            .map(|(_, _, _, w)| w.to_string())
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(got.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod chief2141_lane3_tests {
+    use super::*;
+
+    #[test]
+    fn verbatim_terms_are_skipped_case_insensitively() {
+        let titles = ["Terminal", "Quarterly report.pdf"];
+        assert!(suggest_corrections("terminal", &titles).is_empty());
+        assert!(suggest_corrections("TERMINAL", &titles).is_empty());
+        // A verbatim term is left alone while its neighbour
+        // is still corrected in place.
+        let s = suggest_corrections("terminal reprot", &titles);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(s[0].query, "terminal report");
+        assert_eq!(s[0].mistyped, "reprot");
+    }
+
+    #[test]
+    fn suggestion_ordering_distance_then_folded_query() {
+        // Within one term: equal distances order by the
+        // folded correction, spelling preserved.
+        let titles = ["Cats", "Cata", "Catb"];
+        let s = suggest_corrections("catx", &titles);
+        let queries: Vec<&str> = s.iter().map(|x| x.query.as_str()).collect();
+        assert_eq!(queries, ["Cata", "Catb", "Cats"]);
+        assert!(s.iter().all(|x| x.distance == 1));
+
+        // Across terms: the closer correction leads even
+        // when its term comes second in the query.
+        let titles = ["Terminal", "Quarterly report.pdf"];
+        let s = suggest_corrections("reprot terminl", &titles);
+        let queries: Vec<&str> = s.iter().map(|x| x.query.as_str()).collect();
+        assert_eq!(queries, ["reprot Terminal", "report terminl"]);
+        assert_eq!(s[0].distance, 1);
+        assert_eq!(s[1].distance, 2);
     }
 }

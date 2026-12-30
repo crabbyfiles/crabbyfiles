@@ -12,6 +12,7 @@
 //! (0600); symlink / corrupt / oversized files are refused
 //! and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -254,12 +255,10 @@ impl AutocorrectBook {
                 "already {MAX_ENTRIES} autocorrect entries; refusing"
             ));
         }
-        for (i, entry) in self.entries.iter().enumerate() {
+        let mut seen_entries_trigger: HashSet<String> = HashSet::new();
+        for entry in &self.entries {
             entry.validate()?;
-            if self.entries[..i]
-                .iter()
-                .any(|e| e.trigger.eq_ignore_ascii_case(&entry.trigger))
-            {
+            if !seen_entries_trigger.insert(entry.trigger.to_ascii_lowercase()) {
                 return Err(format!(
                     "autocorrect trigger {:?} repeats; refusing a duplicate/conflict",
                     entry.trigger
@@ -579,6 +578,14 @@ impl AutocorrectBook {
     }
 
     pub fn decode(text: &str) -> Result<AutocorrectBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_AUTOCORRECT_BYTES {
+            return Err("autocorrect file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-autocorrect v1") {
             return Err("autocorrect file has an unknown header".into());
@@ -639,10 +646,7 @@ impl AutocorrectBook {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -749,6 +753,12 @@ pub fn save_autocorrect(dir: &Path, book: &AutocorrectBook) -> Result<PathBuf, S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = AutocorrectBook::decode(&"x".repeat(MAX_AUTOCORRECT_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]

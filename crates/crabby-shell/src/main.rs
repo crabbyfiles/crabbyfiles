@@ -7658,6 +7658,13 @@ fn notif_panel_layout(
             .cloned()
             .collect()
     };
+    // First-position index (chief1111): position() rescanned
+    // items per grouped card. Duplicate ids keep the first
+    // slot, exactly as position() answered.
+    let mut first_pos: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for (i, n) in items.iter().enumerate() {
+        first_pos.entry(n.id).or_insert(i);
+    }
     let mut cards = Vec::new();
     let mut headers = Vec::new();
     let mut y = body.y() + 148.0;
@@ -7668,7 +7675,7 @@ fn notif_panel_layout(
         let idxs: Vec<usize> = group
             .items
             .iter()
-            .filter_map(|n| items.iter().position(|m| m.id == n.id))
+            .filter_map(|n| first_pos.get(&n.id).copied())
             .collect();
         headers.push((
             format!("{} · {}", group.app, group.summary()),
@@ -7753,16 +7760,26 @@ fn start_apps(shell: &Shell) -> Vec<LauncherApp> {
     {
         return base;
     }
+    // Exec indexes (chief1111): find-per-pin plus the
+    // out-scan dedupe were catalogue-quadratic per draw.
+    // First app per exec wins, as find() answered; dedupe
+    // keeps first occurrence order.
+    let mut by_exec: std::collections::HashMap<&str, &LauncherApp> =
+        std::collections::HashMap::new();
+    for app in &shell.apps {
+        by_exec.entry(app.exec.as_str()).or_insert(app);
+    }
     let mut out: Vec<LauncherApp> = Vec::new();
+    let mut seen_exec: std::collections::HashSet<String> = std::collections::HashSet::new();
     for pin in shell.start.pins.pins() {
-        if let Some(app) = shell.apps.iter().find(|a| a.exec == pin.app_id) {
-            if !out.iter().any(|a: &LauncherApp| a.exec == app.exec) {
-                out.push(app.clone());
+        if let Some(app) = by_exec.get(pin.app_id.as_str()) {
+            if seen_exec.insert(app.exec.clone()) {
+                out.push((*app).clone());
             }
         }
     }
     for app in base {
-        if !out.iter().any(|a: &LauncherApp| a.exec == app.exec) {
+        if seen_exec.insert(app.exec.clone()) {
             out.push(app);
         }
     }
@@ -7810,18 +7827,35 @@ fn toggle_start_pin(shell: &mut Shell) {
 /// to stop recommending.
 fn recommended_apps(shell: &Shell) -> Vec<LauncherApp> {
     let limit = shell.start.layout().visible_recommended().max(4);
+    // First-app-per-exec/name indexes + seen set
+    // (chief1111): find() per candidate (session launches
+    // are unbounded) rescanned the catalogue, and the
+    // dedupe scan grew with every accepted app even
+    // though the result truncates to `limit` -- pushes
+    // past the limit were dead work, so push now stops
+    // there. First-match and order are unchanged.
+    let mut by_exec: std::collections::HashMap<&str, &LauncherApp> =
+        std::collections::HashMap::new();
+    let mut by_name: std::collections::HashMap<&str, &LauncherApp> =
+        std::collections::HashMap::new();
+    for app in &shell.apps {
+        by_exec.entry(app.exec.as_str()).or_insert(app);
+        by_name.entry(app.name.as_str()).or_insert(app);
+    }
     let mut out: Vec<LauncherApp> = Vec::new();
-    let push = |app: &LauncherApp, out: &mut Vec<LauncherApp>| {
-        if !shell.start.is_pinned(&app.exec)
+    let mut seen_exec: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push = |app: &LauncherApp, out: &mut Vec<LauncherApp>| {
+        if out.len() < limit
+            && !shell.start.is_pinned(&app.exec)
             && !shell.start.recommended.is_blocked(&app.exec)
-            && !out.iter().any(|a: &LauncherApp| a.exec == app.exec)
+            && seen_exec.insert(app.exec.clone())
         {
             out.push(app.clone());
         }
     };
     // Start surface frecency (dismiss/block/pinned aware) first.
     for item in shell.start.recommended_top(unix_now(), limit) {
-        if let Some(app) = shell.apps.iter().find(|a| a.exec == item.id) {
+        if let Some(app) = by_exec.get(item.id.as_str()) {
             push(app, &mut out);
         }
     }
@@ -7834,12 +7868,15 @@ fn recommended_apps(shell: &Shell) -> Vec<LauncherApp> {
         .map(|(_, e)| e.as_str())
         .collect();
     for record in shell.launch_history.ranked(unix_now(), 6, &pinned) {
-        if let Some(app) = shell.apps.iter().find(|a| a.exec == record.exec) {
+        if let Some(app) = by_exec.get(record.exec.as_str()) {
             push(app, &mut out);
         }
     }
     for name in &shell.launched {
-        if let Some(app) = shell.apps.iter().find(|a| &a.name == name) {
+        if out.len() >= limit {
+            break;
+        }
+        if let Some(app) = by_name.get(name.as_str()) {
             push(app, &mut out);
         }
     }
@@ -7863,7 +7900,7 @@ fn recommended_apps(shell: &Shell) -> Vec<LauncherApp> {
         {
             if !shell.start.is_pinned(&app.exec)
                 && !shell.start.recommended.is_blocked(&app.exec)
-                && !out.iter().any(|a: &LauncherApp| a.exec == app.exec)
+                && seen_exec.insert(app.exec.clone())
             {
                 out.push(app.clone());
             }
@@ -7896,16 +7933,24 @@ fn launcher_visible_apps(shell: &Shell) -> Vec<LauncherApp> {
             label: a.name.clone(),
         })
         .collect();
+    // Exec indexes (chief1111), as in start_apps: the
+    // base-loop dedupe scan was catalogue-quadratic.
+    let mut by_exec: std::collections::HashMap<&str, &LauncherApp> =
+        std::collections::HashMap::new();
+    for app in &shell.apps {
+        by_exec.entry(app.exec.as_str()).or_insert(app);
+    }
     let mut out: Vec<LauncherApp> = Vec::new();
+    let mut seen_exec: std::collections::HashSet<String> = std::collections::HashSet::new();
     for hit in shell.start.search(&shell.query, &catalogue, 48) {
-        if let Some(app) = shell.apps.iter().find(|a| a.exec == hit.app_id) {
-            if !out.iter().any(|a: &LauncherApp| a.exec == app.exec) {
-                out.push(app.clone());
+        if let Some(app) = by_exec.get(hit.app_id.as_str()) {
+            if seen_exec.insert(app.exec.clone()) {
+                out.push((*app).clone());
             }
         }
     }
     for app in base {
-        if !out.iter().any(|a: &LauncherApp| a.exec == app.exec) {
+        if seen_exec.insert(app.exec.clone()) {
             out.push(app);
         }
     }
@@ -7971,11 +8016,18 @@ fn start_all_apps_sorted(shell: &Shell) -> Vec<LauncherApp> {
         })
         .collect();
     let (groups, _) = shell.start.all_apps(catalogue);
+    // First-app-per-exec index (chief1111): find() per hit
+    // was catalogue-quadratic.
+    let mut by_exec: std::collections::HashMap<&str, &LauncherApp> =
+        std::collections::HashMap::new();
+    for app in &shell.apps {
+        by_exec.entry(app.exec.as_str()).or_insert(app);
+    }
     let mut out = Vec::new();
     for (_, apps) in groups {
         for hit in apps {
-            if let Some(app) = shell.apps.iter().find(|a| a.exec == hit.app_id) {
-                out.push(app.clone());
+            if let Some(app) = by_exec.get(hit.app_id.as_str()) {
+                out.push((*app).clone());
             }
         }
     }

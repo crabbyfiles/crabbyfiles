@@ -220,6 +220,14 @@ impl RecoveryKitPlan {
     }
 
     pub fn decode(text: &str) -> Result<RecoveryKitPlan, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_KIT_BYTES {
+            return Err("recovery-kit file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-backup-recovery-kit v1") {
             return Err("recovery-kit file has an unknown header".into());
@@ -376,6 +384,12 @@ pub fn save_kit(job_dir: &Path, plan: &RecoveryKitPlan) -> Result<PathBuf, Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = RecoveryKitPlan::decode(&"x".repeat(MAX_KIT_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     fn plan() -> RecoveryKitPlan {

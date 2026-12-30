@@ -19,6 +19,77 @@ use std::path::{Path, PathBuf};
 /// and parses as defaults instead of being read unbounded.
 pub const MAX_PREFS_BYTES: u64 = 64 * 1024;
 const MAX_VALUE_CHARS: usize = 128;
+/// Path caps: a prefs path is a short config path, never a
+/// hostile multi-kilobyte component chain. The file-name cap
+/// leaves room for the `.<name>.tmp-<32 hex>` temp shape
+/// inside the usual 255-byte component limit.
+const MAX_PREFS_PATH_BYTES: usize = 4096;
+const MAX_PREFS_PATH_COMPONENTS: usize = 64;
+const MAX_PREFS_FILE_NAME_BYTES: usize = 200;
+
+/// Directory components prefs must never be planted in or
+/// read from, compared case-insensitively with trailing
+/// dots/spaces stripped (Windows and case-insensitive
+/// filesystems treat ` .SSH. ` spellings as the same dir).
+/// Credential stores and key material live here; a greeter
+/// prefs write has no business creating files beside them.
+const SENSITIVE_COMPONENTS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".password-store",
+    "keyrings",
+    "keychains",
+];
+
+fn is_sensitive_component(part: &str) -> bool {
+    let normalized = part.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    SENSITIVE_COMPONENTS.contains(&normalized.as_str())
+}
+
+/// Basenames a prefs save must never replace, however the
+/// path was spelled: replacing any of these with prefs
+/// grammar is a wrong-target write, not a prefs save.
+fn is_sensitive_file_name(name: &str) -> bool {
+    let lower = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "passwd"
+            | "shadow"
+            | "group"
+            | "gshadow"
+            | "sudoers"
+            | "authorized_keys"
+            | "authorized_keys2"
+            | "known_hosts"
+            | ".bashrc"
+            | ".bash_profile"
+            | ".profile"
+            | ".zshrc"
+            | ".env"
+            | "credentials"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | ".netrc"
+            | ".git-credentials"
+            | ".npmrc"
+            | ".pypirc"
+            | ".dockercfg"
+    ) || lower.starts_with("id_rsa.")
+        || lower.starts_with("id_ed25519.")
+        || lower.starts_with("id_ecdsa.")
+        || lower.starts_with("id_dsa.")
+        // Key material by extension: replacing a `.pem`/`.key`
+        // with prefs grammar destroys it just as surely.
+        || [".pem", ".key", ".p12", ".pfx", ".kdbx", ".keytab"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+}
 
 /// Where greeter prefs live by default:
 /// `$XDG_CONFIG_HOME/crabby/login-prefs.txt` or
@@ -48,7 +119,6 @@ pub fn default_path_from(
         let Some(text) = p.to_str() else {
             return false;
         };
-        let text = text.to_string();
         if text.is_empty() || text.len() > 1024 {
             return false;
         }
@@ -59,25 +129,57 @@ pub fn default_path_from(
             return false;
         }
         if os == "windows" {
-            // Drive-absolute only: a UNC base would put greeter
-            // prefs on a network share another host controls.
+            // Drive-absolute only: a UNC or device (`\\?\`,
+            // `\\.\`) base would put greeter prefs on a
+            // network share or device namespace another host
+            // controls. Components must be plain Win32 names:
+            // no alternate-data-stream `:` spellings, no
+            // trailing dot/space aliases, no reserved device
+            // names, no system or credential-store dirs.
             let b = text.as_bytes();
+            let reserved = |part: &str| {
+                let stem = part
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(['.', ' '])
+                    .to_ascii_uppercase();
+                matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+                    || (stem.len() == 4
+                        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                        && stem.as_bytes()[3].is_ascii_digit())
+            };
             b.len() > 3
                 && b[0].is_ascii_alphabetic()
                 && b[1] == b':'
                 && (b[2] == b'\\' || b[2] == b'/')
-                && !text[3..]
-                    .split(['\\', '/'])
-                    .any(|part| part.is_empty() || part == "." || part == "..")
+                && text[3..].split(['\\', '/']).all(|part| {
+                    !part.is_empty()
+                        && part != "."
+                        && part != ".."
+                        && part.len() <= 255
+                        && !part.contains(':')
+                        && part.trim_end_matches(['.', ' ']) == part
+                        && !reserved(part)
+                        && !is_sensitive_component(part)
+                        && !matches!(
+                            part.to_ascii_lowercase().as_str(),
+                            "windows"
+                                | "system32"
+                                | "syswow64"
+                                | "program files"
+                                | "program files (x86)"
+                                | "programdata"
+                        )
+                })
         } else {
             // Clean absolute only: root, `//`, trailing slash
             // and `.`/`..` detours are not a home/config base.
             text.len() > 1
                 && text.starts_with('/')
-                && text
-                    .split('/')
-                    .skip(1)
-                    .all(|part| !part.is_empty() && part != "." && part != "..")
+                && text.split('/').skip(1).all(|part| {
+                    !part.is_empty() && part != "." && part != ".." && part.len() <= 255
+                })
                 // Staged/system bases are not a home (login6):
                 // untrusted XDG/HOME must not plant prefs in
                 // world-writable or system dirs. /var/lib/<user>
@@ -87,10 +189,9 @@ pub fn default_path_from(
                     .any(|p| text == *p || text.starts_with(&format!("{p}/")))
                 // Sensitive dot-dirs are not a prefs base
                 // (login7): prefs creation must not land in
-                // ~/.ssh or ~/.gnupg.
-                && !text
-                    .split('/')
-                    .any(|part| matches!(part, ".ssh" | ".gnupg" | ".aws"))
+                // ~/.ssh or ~/.gnupg, under any case or
+                // trailing-dot spelling of them either.
+                && !text.split('/').any(is_sensitive_component)
         }
     };
     // One trailing slash on an otherwise clean base is
@@ -103,6 +204,12 @@ pub fn default_path_from(
         match p.to_str() {
             Some(text) if text.len() > 1 && text.ends_with('/') => {
                 PathBuf::from(text.trim_end_matches('/'))
+            }
+            // A trailing backslash is a separator spelling on
+            // Windows only; on Unix it is a filename byte and
+            // trimming it would name a different directory.
+            Some(text) if os == "windows" && text.len() > 3 && text.ends_with('\\') => {
+                PathBuf::from(text.trim_end_matches('\\'))
             }
             _ => p,
         }
@@ -142,7 +249,10 @@ pub enum PrefsLoadStatus {
     InvalidUtf8,
     /// Readable and trusted, but not exact writer grammar.
     InvalidFormat,
-    IoError(String),
+    /// OS error, by kind only: the error text and the path
+    /// that produced it never ride along into logs or Debug
+    /// output (a prefs path names the account's home).
+    IoError(std::io::ErrorKind),
 }
 
 fn read_bounded(path: &Path) -> Result<String, PrefsLoadStatus> {
@@ -151,6 +261,22 @@ fn read_bounded(path: &Path) -> Result<String, PrefsLoadStatus> {
     // must not trust a target save would never write), and a
     // fifo at the prefs path refuses instead of blocking on
     // open. Defaults cover every refusal.
+    // Non-Unix has no O_NOFOLLOW in std: refuse a symlink or
+    // non-regular entry by metadata before opening. The
+    // check-to-open race remains on those platforms (a
+    // swapped-in link could still be followed); the grammar,
+    // size and parent checks still bound what loads.
+    #[cfg(not(unix))]
+    match std::fs::symlink_metadata(path) {
+        Ok(md) if md.file_type().is_symlink() || !md.is_file() => {
+            return Err(PrefsLoadStatus::UntrustedFile);
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(PrefsLoadStatus::Missing);
+        }
+        Err(e) => return Err(PrefsLoadStatus::IoError(e.kind())),
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -175,12 +301,12 @@ fn read_bounded(path: &Path) -> Result<String, PrefsLoadStatus> {
             // documented UntrustedFile case, not a bare IO error.
             PrefsLoadStatus::UntrustedFile
         } else {
-            PrefsLoadStatus::IoError(e.to_string())
+            PrefsLoadStatus::IoError(e.kind())
         }
     })?;
     let meta = file
         .metadata()
-        .map_err(|e| PrefsLoadStatus::IoError(e.to_string()))?;
+        .map_err(|e| PrefsLoadStatus::IoError(e.kind()))?;
     if !meta.is_file() {
         return Err(PrefsLoadStatus::UntrustedFile);
     }
@@ -190,23 +316,38 @@ fn read_bounded(path: &Path) -> Result<String, PrefsLoadStatus> {
         // A group/world-writable or foreign-owned prefs file
         // can preselect the user/session/locale/keyboard in
         // the greeter; treat it as absent and load safe
-        // defaults, mirroring lock prefs. Save writes 0600
-        // owner-only, so anything looser was not written by us.
-        if meta.mode() & 0o7077 != 0 || meta.uid() != crate::discover::euid() || meta.nlink() != 1 {
+        // defaults, mirroring lock prefs. Save writes exactly
+        // 0600 owner-only, so any other mode — executable,
+        // read-only, special bits — was not written by us.
+        if meta.mode() & 0o7777 != 0o600
+            || meta.uid() != crate::discover::euid()
+            || meta.nlink() != 1
+        {
             return Err(PrefsLoadStatus::UntrustedFile);
         }
+    }
+    if meta.len() > MAX_PREFS_BYTES {
+        return Err(PrefsLoadStatus::Oversize);
     }
     // Read cap+1 bytes so oversize is proven, not truncated
     // into a parseable prefix: anything larger than the cap
     // is corrupt or forged and loads as defaults whole.
-    let mut buf = Vec::new();
-    file.take(MAX_PREFS_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| PrefsLoadStatus::IoError(e.to_string()))?;
+    // Pre-sized so growth reallocations never free an
+    // unwiped copy of the prefs text.
+    let mut buf = Vec::with_capacity((MAX_PREFS_BYTES + 1) as usize);
+    if let Err(e) = file.take(MAX_PREFS_BYTES + 1).read_to_end(&mut buf) {
+        crate::model::wipe_bytes(&mut buf);
+        return Err(PrefsLoadStatus::IoError(e.kind()));
+    }
     if buf.len() as u64 > MAX_PREFS_BYTES {
+        crate::model::wipe_bytes(&mut buf);
         return Err(PrefsLoadStatus::Oversize);
     }
-    String::from_utf8(buf).map_err(|_| PrefsLoadStatus::InvalidUtf8)
+    String::from_utf8(buf).map_err(|e| {
+        let mut bytes = e.into_bytes();
+        crate::model::wipe_bytes(&mut bytes);
+        PrefsLoadStatus::InvalidUtf8
+    })
 }
 
 /// Every existing component of `parent` must be a plain
@@ -221,8 +362,13 @@ fn check_parent_components(parent: &Path) -> std::io::Result<()> {
     let total = parent.components().count();
     for (i, comp) in parent.components().enumerate() {
         cur.push(comp.as_os_str());
-        let Ok(md) = std::fs::symlink_metadata(&cur) else {
-            continue; // not created yet; create_dir_all makes it
+        let md = match std::fs::symlink_metadata(&cur) {
+            Ok(md) => md,
+            // Not created yet; save creates it level by level.
+            // Any other metadata failure (permission, loop) is
+            // not "missing" and must not be read as first run.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
         };
         if md.file_type().is_symlink() {
             if is_macos_canonical_link(&cur) {
@@ -230,16 +376,13 @@ fn check_parent_components(parent: &Path) -> std::io::Result<()> {
             }
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("prefs directory component is a symlink: {}", cur.display()),
+                "prefs directory component is a symlink",
             ));
         }
         if !md.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!(
-                    "prefs directory component is not a directory: {}",
-                    cur.display()
-                ),
+                "prefs directory component is not a directory",
             ));
         }
         // Ancestor trust (login7): a group/world-writable
@@ -263,10 +406,7 @@ fn check_parent_components(parent: &Path) -> std::io::Result<()> {
             {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "prefs directory ancestor is foreign-owned or writable: {}",
-                        cur.display()
-                    ),
+                    "prefs directory ancestor is foreign-owned or writable",
                 ));
             }
         }
@@ -313,22 +453,23 @@ fn verify_final_dir(dir: &Path) -> std::io::Result<()> {
     if md.file_type().is_symlink() || !md.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!(
-                "prefs directory is not a plain directory: {}",
-                dir.display()
-            ),
+            "prefs directory is not a plain directory",
         ));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if md.uid() != crate::discover::euid() || md.mode() & 0o022 != 0 {
+        // Owner rwx, no group/world write, no special bits:
+        // a setgid final dir would group-own every temp, and
+        // a dir the owner cannot fully use cannot be the
+        // designated prefs dir save/load can trust.
+        if md.uid() != crate::discover::euid()
+            || md.mode() & 0o700 != 0o700
+            || md.mode() & 0o7022 != 0
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "prefs directory is foreign-owned or group/world-writable: {}",
-                    dir.display()
-                ),
+                "prefs directory is foreign-owned or group/world-writable",
             ));
         }
     }
@@ -345,7 +486,9 @@ fn temp_suffix() -> String {
         let mut bytes = [0u8; 16];
         if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
             if f.read_exact(&mut bytes).is_ok() {
-                return bytes.iter().map(|b| format!("{b:02x}")).collect();
+                let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                crate::model::wipe_bytes(&mut bytes);
+                return suffix;
             }
         }
     }
@@ -393,13 +536,17 @@ fn cleanup_stale_temps(dir: &Path, file_name: &str, max_age: std::time::Duration
         let Ok(md) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if !md.is_file() || md.file_type().is_symlink() {
+        if !md.is_file() || md.file_type().is_symlink() || md.len() > MAX_PREFS_BYTES {
             continue;
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if md.uid() != crate::discover::euid() || md.mode() & 0o7077 != 0 {
+            // Exactly the temp shape save creates: own uid,
+            // mode 0600, single link. Anything else with a
+            // temp-shaped name is not ours to delete.
+            if md.uid() != crate::discover::euid() || md.mode() & 0o7777 != 0o600 || md.nlink() != 1
+            {
                 continue;
             }
         }
@@ -412,6 +559,110 @@ fn cleanup_stale_temps(dir: &Path, file_name: &str, max_age: std::time::Duration
             let _ = std::fs::remove_file(&path);
         }
     }
+}
+
+/// One path discipline for load and save: absolute, capped,
+/// no `.`/`..` detours, a plain UTF-8 file name that is not
+/// a sensitive basename, no credential-store component, and
+/// a real parent directory (never the filesystem root, whose
+/// ownership/mode save must never tighten or trust as a
+/// prefs dir). Relative paths are cwd-dependent and can land
+/// prefs in a tree the caller never named.
+fn validate_prefs_path(path: &Path) -> bool {
+    if !path.is_absolute() || path.as_os_str().len() > MAX_PREFS_PATH_BYTES {
+        return false;
+    }
+    // components() normalises interior CurDir away; judge the
+    // raw spelling so `/home/alice/./prefs` is refused too.
+    if let Some(raw) = path.to_str() {
+        // Writer shape only: no `//` (POSIX implementation-
+        // defined / UNC spelling), empty interior segments,
+        // or a trailing separator naming a directory.
+        if raw.starts_with("//")
+            || raw.ends_with('/')
+            || raw
+                .split('/')
+                .skip(1)
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return false;
+        }
+        #[cfg(windows)]
+        if raw.ends_with('\\')
+            || raw
+                .split('\\')
+                .skip(1)
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return false;
+        }
+    }
+    let mut components = 0usize;
+    for comp in path.components() {
+        components += 1;
+        if components > MAX_PREFS_PATH_COMPONENTS {
+            return false;
+        }
+        match comp {
+            std::path::Component::RootDir => {}
+            std::path::Component::Normal(part) => {
+                let Some(part) = part.to_str() else {
+                    return false;
+                };
+                if part.len() > 255
+                    || part
+                        .chars()
+                        .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
+                    || is_sensitive_component(part)
+                {
+                    return false;
+                }
+                #[cfg(windows)]
+                {
+                    // ADS `:` spellings, trailing dot/space
+                    // aliases and reserved device names name
+                    // a different file than spelled.
+                    let stem = part
+                        .split('.')
+                        .next()
+                        .unwrap_or("")
+                        .trim_end_matches(['.', ' '])
+                        .to_ascii_uppercase();
+                    if part.contains(':')
+                        || part.trim_end_matches(['.', ' ']) != part
+                        || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+                        || (stem.len() == 4
+                            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                            && stem.as_bytes()[3].is_ascii_digit())
+                    {
+                        return false;
+                    }
+                }
+            }
+            // Prefix (Windows drive) is the root spelling;
+            // CurDir/ParentDir are detours, never writer paths.
+            std::path::Component::Prefix(_) => {}
+            std::path::Component::CurDir | std::path::Component::ParentDir => return false,
+        }
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if parent.as_os_str().is_empty()
+        || !parent
+            .components()
+            .any(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    !name.is_empty()
+        && name.len() <= MAX_PREFS_FILE_NAME_BYTES
+        && name != "."
+        && name != ".."
+        && !is_sensitive_file_name(name)
 }
 
 /// Write via a fresh, exclusively-created temp file with a
@@ -432,47 +683,70 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
             "prefs text exceeds cap",
         ));
     }
-    // A bare filename's final directory is the cwd; verify
-    // it too rather than exempting the spelled-nowhere case.
-    let parent_owned;
-    let parent = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        Some(p) => p,
-        None => {
-            parent_owned = PathBuf::from(".");
-            &parent_owned
-        }
-    };
+    // Sealed to prefs: this helper writes exact writer
+    // grammar only, so no caller can park arbitrary (or
+    // secret) text on disk through the prefs path, and the
+    // path itself passes the same discipline load applies.
+    if !validate_prefs_path(path) || GreeterPrefs::deserialize_checked(text).is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "prefs path or text is not writer-shaped",
+        ));
+    }
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "prefs path has no parent")
+    })?;
     check_parent_components(parent)?;
-    let existed = std::fs::symlink_metadata(parent).is_ok();
+    let existed = match std::fs::symlink_metadata(parent) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
     if !existed {
-        // Create ancestors normally, then the final dir with
-        // mode 0700 atomically: create_dir_all + chmod left a
-        // umask-dependent world-writable window.
-        if let Some(grand) = parent.parent().filter(|p| !p.as_os_str().is_empty()) {
-            // Created ancestors never group/world-writable
-            // whatever the umask (login6).
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                std::fs::DirBuilder::new()
-                    .mode(0o755)
-                    .recursive(true)
-                    .create(grand)?;
+        // Create level by level, re-checking each prefix
+        // before descending: recursive creation below a
+        // component swapped for a symlink mid-create would
+        // plant directories inside the link target before
+        // any re-check could refuse. Ancestors are created
+        // 0755, the final prefs dir 0700, both umask-bound
+        // only downward (never group/world-writable).
+        let mut cur = PathBuf::new();
+        let total = parent.components().count();
+        for (i, comp) in parent.components().enumerate() {
+            cur.push(comp.as_os_str());
+            if !matches!(comp, std::path::Component::Normal(_)) {
+                continue;
             }
-            #[cfg(not(unix))]
-            std::fs::create_dir_all(grand)?;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            match std::fs::DirBuilder::new().mode(0o700).create(parent) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            match std::fs::symlink_metadata(&cur) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let mode = if i + 1 == total { 0o700 } else { 0o755 };
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        match std::fs::DirBuilder::new().mode(mode).create(&cur) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = mode;
+                        match std::fs::create_dir(&cur) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
                 Err(e) => return Err(e),
             }
+            // The level just created (or raced into place)
+            // must be a plain directory before the next
+            // level is created beneath it.
+            check_parent_components(&cur)?;
         }
-        #[cfg(not(unix))]
-        std::fs::create_dir_all(parent)?;
     }
     // Re-check after creation: a component swapped for a
     // symlink between the preflight and mkdir must not
@@ -500,12 +774,15 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
         // saving prefs must not have.
         let designated = parent
             .file_name()
-            .is_some_and(|n| n == "crabby" || n == "Crabby");
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("crabby"));
+        // A dir we just created ends exactly 0700 whatever
+        // the umask stripped; a pre-existing designated dir
+        // is tightened when it carries group/other/special
+        // bits. Shared parents are never chmodded (login6).
         let tighten = md.uid() == crate::discover::euid()
-            && md.mode() & 0o077 != 0
-            && (!existed || designated) // login6 Remy: never chmod home/shared parents
-            && parent != Path::new(".")
-            && parent != Path::new("/");
+            && ((!existed && md.mode() & 0o7777 != 0o700)
+                || (designated && md.mode() & 0o7077 != 0));
         if tighten && !md.file_type().is_symlink() {
             use std::os::unix::fs::OpenOptionsExt;
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -522,10 +799,13 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     #[cfg(not(unix))]
     let _ = existed;
     verify_final_dir(parent)?;
+    // Validated UTF-8 above; never lossy-rebuild the name
+    // the temp/cleanup shape is derived from.
     let file_name = path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "prefs".into());
+        .and_then(|n| n.to_str())
+        .unwrap_or("prefs")
+        .to_string();
     cleanup_stale_temps(parent, &file_name, std::time::Duration::from_secs(3600));
     let mut last_err = None;
     for _attempt in 0..16u32 {
@@ -553,9 +833,44 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
                         return Err(e);
                     }
                 }
+                // The temp we rename must be the file we
+                // created: regular, single-linked, ours,
+                // exactly 0600 on Unix. Anything else means
+                // the directory was swapped under us.
+                #[allow(unused_mut)]
+                let mut temp_ok = file.metadata().is_ok_and(|md| md.is_file());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    temp_ok = temp_ok
+                        && file.metadata().is_ok_and(|md| {
+                            md.uid() == crate::discover::euid()
+                                && md.mode() & 0o7777 == 0o600
+                                && md.nlink() == 1
+                        });
+                }
+                if !temp_ok {
+                    drop(file);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "prefs temp file is not owner-only",
+                    ));
+                }
                 let write_result = file
                     .write_all(text.as_bytes())
-                    .and_then(|()| file.sync_all());
+                    .and_then(|()| file.sync_all())
+                    .and_then(|()| file.metadata())
+                    .and_then(|md| {
+                        if md.len() == text.len() as u64 {
+                            Ok(())
+                        } else {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::WriteZero,
+                                "prefs temp file length mismatch",
+                            ))
+                        }
+                    });
                 drop(file);
                 if let Err(e) = write_result {
                     let _ = std::fs::remove_file(&tmp);
@@ -592,6 +907,37 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
                         }
                     }
                 };
+                // Never replace a foreign-owned, multiply
+                // linked, or non-regular existing target: a
+                // hardlink's other name would keep the old
+                // prefs as residue, and a fifo/device at the
+                // prefs path is not ours to unlink. A symlink
+                // target is replaced itself, never followed.
+                match std::fs::symlink_metadata(path) {
+                    Ok(md) if !md.file_type().is_symlink() => {
+                        #[allow(unused_mut)]
+                        let mut target_ok = md.is_file();
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            target_ok =
+                                target_ok && md.uid() == crate::discover::euid() && md.nlink() == 1;
+                        }
+                        if !target_ok {
+                            let _ = std::fs::remove_file(&tmp);
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "existing prefs target is not an owned regular file",
+                            ));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                }
                 if let Err(e) = std::fs::rename(&tmp, path) {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(e);
@@ -602,7 +948,7 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
                         dir.sync_all().map_err(|e| {
                             std::io::Error::new(
                                 e.kind(),
-                                format!("prefs written but directory fsync failed: {e}"),
+                                "prefs written but directory fsync failed",
                             )
                         })?;
                     }
@@ -626,6 +972,11 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 /// format characters (bidi overrides, zero-width, word joiner
 /// and friends are name-spoofing kit, not identifier text).
 fn clean_value(raw: &str) -> Option<String> {
+    // Cap before allocating the decoded copy: 128 chars is
+    // at most 512 UTF-8 bytes, escaped or not.
+    if raw.len() > MAX_VALUE_CHARS * 4 {
+        return None;
+    }
     let value = unesc(raw)?;
     // Same spoof set as the credential/identity surfaces:
     // a narrower local list remembered invisibles (braille
@@ -647,6 +998,8 @@ fn clean_value(raw: &str) -> Option<String> {
             .chars()
             .any(|c| c.is_whitespace() || c == '/' || c == '\\')
     {
+        let mut value = value;
+        crate::model::wipe_string(&mut value);
         None
     } else {
         Some(value)
@@ -657,7 +1010,7 @@ use crate::model::{
     AccessibilitySettings, DesktopSession, LocalePicker, LoginUser, KEYBOARDS, LOCALES,
 };
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct GreeterPrefs {
     pub last_user: Option<String>,
     pub last_session: Option<String>,
@@ -666,17 +1019,60 @@ pub struct GreeterPrefs {
     pub accessibility: AccessibilitySettings,
 }
 
+/// Debug shows presence only, never the remembered values:
+/// fields are public, so a value mistakenly assigned here
+/// (or simply the last username) must not ride into logs.
+impl std::fmt::Debug for GreeterPrefs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GreeterPrefs")
+            .field("last_user", &self.last_user.is_some())
+            .field("last_session", &self.last_session.is_some())
+            .field("locale_code", &self.locale_code.is_some())
+            .field("keyboard_code", &self.keyboard_code.is_some())
+            .field("accessibility", &self.accessibility)
+            .finish()
+    }
+}
+
+/// Remembered identity text wipes on drop, like the model
+/// readout rows: a replaced/dropped prefs value (fields are
+/// public, a secret can be assigned by mistake) must not sit
+/// in freed heap. `Clone` still duplicates while alive.
+impl Drop for GreeterPrefs {
+    fn drop(&mut self) {
+        for field in [
+            &mut self.last_user,
+            &mut self.last_session,
+            &mut self.locale_code,
+            &mut self.keyboard_code,
+        ] {
+            if let Some(value) = field {
+                crate::model::wipe_string(value);
+            }
+        }
+    }
+}
+
+/// Single-pass escape: a `replace` chain frees unwiped
+/// intermediate copies of the value.
 fn esc(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace('\t', "%09")
-        .replace('\n', "%0A")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '\t' => out.push_str("%09"),
+            '\n' => out.push_str("%0A"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 /// Strict inverse of [`esc`]: only `%25`/`%09`/`%0A` decode.
 /// `%2F`, lowercase `%0a`, `%zz`, or a stray `%` is not a
 /// value this writer produced; preserving/decoding it would
 /// remember a user/session identity nobody signed in with.
 fn unesc(s: &str) -> Option<String> {
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
         if c == '%' {
@@ -684,7 +1080,10 @@ fn unesc(s: &str) -> Option<String> {
                 (Some('2'), Some('5')) => out.push('%'),
                 (Some('0'), Some('9')) => out.push('\t'),
                 (Some('0'), Some('A')) => out.push('\n'),
-                _ => return None,
+                _ => {
+                    crate::model::wipe_string(&mut out);
+                    return None;
+                }
             }
         } else {
             out.push(c);
@@ -710,38 +1109,49 @@ impl GreeterPrefs {
         // `deserialize` are written at all.
         // Locale/keyboard are only written when the picker can
         // select them, matching what `deserialize` accepts.
+        // Borrow, never clone, the public fields: a hostile
+        // oversize assigned value must not be copied before
+        // the length/predicate filters refuse it. Each
+        // predicate checks length before scanning content.
         let locale = self
             .locale_code
-            .clone()
-            .filter(|c| LOCALES.iter().any(|l| l.code == c));
+            .as_deref()
+            .filter(|c| LOCALES.iter().any(|l| l.code == *c));
         let keyboard = self
             .keyboard_code
-            .clone()
-            .filter(|c| KEYBOARDS.iter().any(|k| k.code == c));
+            .as_deref()
+            .filter(|c| KEYBOARDS.iter().any(|k| k.code == *c));
         // Remembered user/session must satisfy the same
         // username/session-id predicates discovery enforces:
         // a directly-assigned `../evil` or `bad name` is not
         // a choice this writer records.
         let user = self
             .last_user
-            .clone()
+            .as_deref()
             .filter(|u| crate::discover::is_valid_username(u));
         let session = self
             .last_session
-            .clone()
+            .as_deref()
             .filter(|id| crate::discover::is_valid_session_id(id));
         for (key, value) in [
-            ("user", &user),
-            ("session", &session),
-            ("locale", &locale),
-            ("keyboard", &keyboard),
+            ("user", user),
+            ("session", session),
+            ("locale", locale),
+            ("keyboard", keyboard),
         ] {
-            if let Some(v) = value
-                .as_deref()
-                .filter(|v| v.chars().count() <= MAX_VALUE_CHARS)
-                .and_then(|v| clean_value(&esc(v)))
-            {
-                out.push_str(&format!("{key}\t{}\n", esc(&v)));
+            if let Some(v) = value.filter(|v| v.len() <= MAX_VALUE_CHARS * 4) {
+                let mut escaped = esc(v);
+                let cleaned = clean_value(&escaped);
+                crate::model::wipe_string(&mut escaped);
+                if let Some(mut v) = cleaned {
+                    let mut row_value = esc(&v);
+                    out.push_str(key);
+                    out.push('\t');
+                    out.push_str(&row_value);
+                    out.push('\n');
+                    crate::model::wipe_string(&mut row_value);
+                    crate::model::wipe_string(&mut v);
+                }
             }
         }
         out.push_str(&format!(
@@ -775,8 +1185,15 @@ impl GreeterPrefs {
         if text.len() as u64 > MAX_PREFS_BYTES || !text.ends_with('\n') || text.contains('\r') {
             return None;
         }
+        // Count rows before collecting them: a cap-sized
+        // file of bare newlines must not allocate a row
+        // vector thousands of entries long to be refused.
+        let rows = text.bytes().filter(|b| *b == b'\n').count();
+        if !(2..=6).contains(&rows) {
+            return None;
+        }
         let lines: Vec<&str> = text[..text.len() - 1].split('\n').collect();
-        if lines.len() < 2 || lines.len() > 6 || lines[0] != "crabby-greeter\t1" {
+        if lines[0] != "crabby-greeter\t1" || lines.iter().any(|line| line.len() > 512) {
             return None;
         }
         let mut prefs = GreeterPrefs::default();
@@ -799,8 +1216,20 @@ impl GreeterPrefs {
                 return None;
             }
             next = pos + 1;
-            let Some(value) = clean_value(raw).filter(|v| esc(v) == raw) else {
-                return None;
+            // Manual filter: `Option::filter` would drop a
+            // non-canonical value unwiped.
+            let mut value = match clean_value(raw) {
+                Some(mut value) => {
+                    let mut escaped = esc(&value);
+                    let exact = escaped == raw;
+                    crate::model::wipe_string(&mut escaped);
+                    if !exact {
+                        crate::model::wipe_string(&mut value);
+                        return None;
+                    }
+                    value
+                }
+                None => return None,
             };
             match key {
                 // Remembered values must pass the discovery
@@ -819,7 +1248,10 @@ impl GreeterPrefs {
                 "keyboard" if KEYBOARDS.iter().any(|k| k.code == value) => {
                     prefs.keyboard_code = Some(value)
                 }
-                _ => return None,
+                _ => {
+                    crate::model::wipe_string(&mut value);
+                    return None;
+                }
             }
         }
         let a11y: Vec<&str> = lines[lines.len() - 1].split('\t').collect();
@@ -843,20 +1275,16 @@ impl GreeterPrefs {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        // Absolute, `..`-free only (login7): a relative or
-        // detouring path is cwd-dependent and can land
-        // prefs in a tree the caller never named.
-        if !path.is_absolute()
-            || path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
+        if !validate_prefs_path(path) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "prefs path must be absolute without .. components",
+                "prefs path is not a trusted absolute prefs path",
             ));
         }
-        save_atomic(path, &self.serialize())
+        let mut text = self.serialize();
+        let result = save_atomic(path, &text);
+        crate::model::wipe_string(&mut text);
+        result
     }
 
     pub fn load_from(path: &Path) -> GreeterPrefs {
@@ -867,11 +1295,7 @@ impl GreeterPrefs {
     /// they were: missing vs untrusted vs corrupt are
     /// different facts and must not fold into one silence.
     pub fn load_from_with_status(path: &Path) -> (GreeterPrefs, PrefsLoadStatus) {
-        if !path.is_absolute()
-            || path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
+        if !validate_prefs_path(path) {
             return (GreeterPrefs::default(), PrefsLoadStatus::UntrustedParent);
         }
         // Same parent discipline as save: a symlinked parent
@@ -879,13 +1303,8 @@ impl GreeterPrefs {
         // final directory, means the file read is not where
         // the spelled path says, so defaults win. A missing
         // final directory is simply a first run.
-        let parent_owned;
-        let parent = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            Some(p) => p,
-            None => {
-                parent_owned = PathBuf::from(".");
-                &parent_owned
-            }
+        let Some(parent) = path.parent() else {
+            return (GreeterPrefs::default(), PrefsLoadStatus::UntrustedParent);
         };
         if check_parent_components(parent).is_err() {
             return (GreeterPrefs::default(), PrefsLoadStatus::UntrustedParent);
@@ -900,18 +1319,26 @@ impl GreeterPrefs {
                 return (GreeterPrefs::default(), PrefsLoadStatus::Missing);
             }
             Err(e) => {
-                return (
-                    GreeterPrefs::default(),
-                    PrefsLoadStatus::IoError(e.to_string()),
-                );
+                return (GreeterPrefs::default(), PrefsLoadStatus::IoError(e.kind()));
             }
         }
-        match read_bounded(path) {
-            Ok(text) => match Self::deserialize_checked(&text) {
-                Some(prefs) => (prefs, PrefsLoadStatus::Loaded),
-                None => (GreeterPrefs::default(), PrefsLoadStatus::InvalidFormat),
-            },
-            Err(status) => (GreeterPrefs::default(), status),
+        let mut text = match read_bounded(path) {
+            Ok(text) => text,
+            Err(status) => return (GreeterPrefs::default(), status),
+        };
+        // Re-verify the parent after the read: a component
+        // swapped during it means the bytes may not be from
+        // where the spelled path says, however clean they
+        // parse.
+        if check_parent_components(parent).is_err() || verify_final_dir(parent).is_err() {
+            crate::model::wipe_string(&mut text);
+            return (GreeterPrefs::default(), PrefsLoadStatus::UntrustedParent);
+        }
+        let parsed = Self::deserialize_checked(&text);
+        crate::model::wipe_string(&mut text);
+        match parsed {
+            Some(prefs) => (prefs, PrefsLoadStatus::Loaded),
+            None => (GreeterPrefs::default(), PrefsLoadStatus::InvalidFormat),
         }
     }
 
@@ -923,6 +1350,18 @@ impl GreeterPrefs {
     /// selects the first entry.
     pub fn user_index_opt(&self, users: &[LoginUser]) -> Option<usize> {
         if users.is_empty() {
+            return None;
+        }
+        // Bounded scan: past the diagnostics cap uniqueness
+        // cannot be proven without walking a hostile readout,
+        // so a remembered name selects nobody.
+        if self.last_user.is_some() && users.len() > 8192 {
+            return None;
+        }
+        // Past the identity cap a remembered value can match
+        // no valid readout row; select nobody without scanning
+        // comparisons against every row.
+        if self.last_user.as_deref().is_some_and(|n| n.len() > 256) {
             return None;
         }
         match &self.last_user {
@@ -954,13 +1393,22 @@ impl GreeterPrefs {
     }
     pub fn remembered_user_missing(&self, users: &[LoginUser]) -> bool {
         match &self.last_user {
-            Some(name) => !users.iter().any(|u| &u.username == name),
+            // Same scan cap as `user_index_opt`: not found
+            // within the cap reads as missing, never as a
+            // reason to walk an unbounded readout.
+            Some(name) => name.len() > 256 || !users.iter().take(8192).any(|u| &u.username == name),
             None => false,
         }
     }
     /// [`Self::user_index_opt`] for sessions.
     pub fn session_index_opt(&self, sessions: &[DesktopSession]) -> Option<usize> {
         if sessions.is_empty() {
+            return None;
+        }
+        if self.last_session.is_some() && sessions.len() > 2048 {
+            return None;
+        }
+        if self.last_session.as_deref().is_some_and(|n| n.len() > 256) {
             return None;
         }
         match &self.last_session {
@@ -982,7 +1430,7 @@ impl GreeterPrefs {
     }
     pub fn remembered_session_missing(&self, sessions: &[DesktopSession]) -> bool {
         match &self.last_session {
-            Some(id) => !sessions.iter().any(|s| &s.id == id),
+            Some(id) => id.len() > 256 || !sessions.iter().take(2048).any(|s| &s.id == id),
             None => false,
         }
     }
@@ -1013,13 +1461,41 @@ impl GreeterPrefs {
         // user paired with a new session/locale.
         if !crate::discover::is_valid_username(user)
             || !crate::discover::is_valid_session_id(session)
+            // A forged picker index falls back to the default
+            // code in `locale()`/`keyboard()`; recording that
+            // fallback would remember a language nobody chose.
+            || picker.locale >= LOCALES.len()
+            || picker.keyboard >= KEYBOARDS.len()
         {
             return;
         }
-        let (Some(user), Some(session)) = (clean_value(&esc(user)), clean_value(&esc(session)))
-        else {
-            return;
+        let mut escaped_user = esc(user);
+        let mut escaped_session = esc(session);
+        let cleaned = (clean_value(&escaped_user), clean_value(&escaped_session));
+        crate::model::wipe_string(&mut escaped_user);
+        crate::model::wipe_string(&mut escaped_session);
+        let (user, session) = match cleaned {
+            (Some(user), Some(session)) => (user, session),
+            (mut user, mut session) => {
+                if let Some(value) = &mut user {
+                    crate::model::wipe_string(value);
+                }
+                if let Some(value) = &mut session {
+                    crate::model::wipe_string(value);
+                }
+                return;
+            }
         };
+        for field in [
+            &mut self.last_user,
+            &mut self.last_session,
+            &mut self.locale_code,
+            &mut self.keyboard_code,
+        ] {
+            if let Some(old) = field {
+                crate::model::wipe_string(old);
+            }
+        }
         self.last_user = Some(user);
         self.last_session = Some(session);
         self.locale_code = Some(picker.locale().code.to_string());
@@ -1035,7 +1511,9 @@ mod tests {
         let mut prefs = GreeterPrefs {
             last_user: Some("alice".into()),
             last_session: Some("old".into()),
-            ..GreeterPrefs::default()
+            locale_code: None,
+            keyboard_code: None,
+            accessibility: AccessibilitySettings::default(),
         };
         let before = prefs.clone();
         prefs.record_sign_in("bad\u{202e}", "new-session", LocalePicker::default());
@@ -1300,7 +1778,10 @@ mod hostile_tests {
         let path = dir.join("prefs.txt");
         let prefs = GreeterPrefs {
             last_user: Some("mallory".into()),
-            ..Default::default()
+            last_session: None,
+            locale_code: None,
+            keyboard_code: None,
+            accessibility: AccessibilitySettings::default(),
         };
         prefs.save_to(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
@@ -1399,7 +1880,10 @@ mod proof70_tests {
             let path = dir.join("prefs.txt");
             let prefs = GreeterPrefs {
                 last_user: Some("mallory".into()),
-                ..Default::default()
+                last_session: None,
+                locale_code: None,
+                keyboard_code: None,
+                accessibility: AccessibilitySettings::default(),
             };
             prefs.save_to(&path).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
@@ -1918,5 +2402,340 @@ mod login7_tests {
             let bad = PathBuf::from(std::ffi::OsString::from_vec(b"/home/al\xffice/".to_vec()));
             assert!(default_path_from(None, Some(bad), None, "linux").is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod login_depth_tests {
+    use super::*;
+
+    #[test]
+    fn debug_and_io_status_never_carry_values_or_paths() {
+        let mut prefs = GreeterPrefs::default();
+        prefs.last_user = Some("hunter2-secret".into());
+        prefs.last_session = Some("session-secret".into());
+        let dbg = format!("{prefs:?}");
+        assert!(
+            !dbg.contains("hunter2") && !dbg.contains("session-secret"),
+            "{dbg}"
+        );
+        assert!(dbg.contains("last_user: true"), "{dbg}");
+        let status = PrefsLoadStatus::IoError(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(format!("{status:?}"), "IoError(PermissionDenied)");
+    }
+
+    #[test]
+    fn sensitive_paths_and_basenames_refused() {
+        let prefs = GreeterPrefs::default();
+        for bad in [
+            "/home/alice/.ssh/login-prefs.txt",
+            "/home/alice/.SSH./login-prefs.txt",
+            "/home/alice/.config/crabby/authorized_keys",
+            "/etc/passwd",
+            "/home/alice/.bashrc",
+            "/login-prefs.txt",
+            "/home/alice/./login-prefs.txt",
+            "/home/alice/crabby/.env",
+        ] {
+            assert!(prefs.save_to(Path::new(bad)).is_err(), "{bad}");
+            assert_eq!(
+                GreeterPrefs::load_from_with_status(Path::new(bad)).1,
+                PrefsLoadStatus::UntrustedParent,
+                "{bad}"
+            );
+        }
+        // Deep and overlong paths refuse before any IO.
+        let deep = format!("/{}/login-prefs.txt", "a/".repeat(80));
+        assert!(prefs.save_to(Path::new(&deep)).is_err());
+        let long_name = format!("/tmp/crabby/{}.txt", "x".repeat(250));
+        assert!(prefs.save_to(Path::new(&long_name)).is_err());
+    }
+
+    #[test]
+    fn default_path_windows_and_sensitive_spellings() {
+        // Trailing backslash is ordinary Windows spelling.
+        let win = default_path_from(
+            None,
+            None,
+            Some(PathBuf::from(r"C:\Users\alice\AppData\Roaming\")),
+            "windows",
+        )
+        .expect("trailing-backslash APPDATA is usable");
+        assert!(win.to_string_lossy().contains("Roaming"), "{win:?}");
+        assert!(win.ends_with("login-prefs.txt"), "{win:?}");
+        for bad in [
+            r"C:\Windows\System32",
+            r"C:\Users\alice\.ssh",
+            r"C:\Users\alice\AppData\Roaming:ads",
+            r"C:\Users\CON\AppData\Roaming",
+            r"C:\Users\alice.\AppData\Roaming",
+            r"\\?\C:\Users\alice\AppData\Roaming",
+        ] {
+            assert_eq!(
+                default_path_from(None, None, Some(PathBuf::from(bad)), "windows"),
+                None,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            default_path_from(
+                None,
+                Some(PathBuf::from("/home/alice/.KUBE")),
+                None,
+                "linux"
+            ),
+            None
+        );
+        assert_eq!(
+            default_path_from(
+                None,
+                Some(PathBuf::from("/Users/alice/Library/Keychains")),
+                None,
+                "macos"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn deserialize_row_count_and_line_caps() {
+        let many_rows = "\n".repeat(60_000);
+        assert_eq!(
+            GreeterPrefs::deserialize(&many_rows),
+            GreeterPrefs::default()
+        );
+        let long_line = format!(
+            "crabby-greeter\t1\nuser\t{}\na11y\t0\t0\t0\t1\t0\t0\t0\n",
+            "x".repeat(600)
+        );
+        assert_eq!(
+            GreeterPrefs::deserialize(&long_line),
+            GreeterPrefs::default()
+        );
+        assert_eq!(clean_value(&"x".repeat(10_000)), None);
+    }
+
+    #[test]
+    fn record_sign_in_forged_picker_refused_atomically() {
+        let mut prefs = GreeterPrefs::default();
+        prefs.record_sign_in(
+            "alice",
+            "crabby-shell",
+            LocalePicker {
+                locale: 99,
+                keyboard: 0,
+            },
+        );
+        assert_eq!(prefs, GreeterPrefs::default());
+        prefs.record_sign_in(
+            "alice",
+            "crabby-shell",
+            LocalePicker {
+                locale: 0,
+                keyboard: usize::MAX,
+            },
+        );
+        assert_eq!(prefs, GreeterPrefs::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_atomic_sealed_to_grammar_and_owned_target() {
+        use std::os::unix::fs::PermissionsExt;
+        let base =
+            std::env::temp_dir().join(format!("crabby-login-depth-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = base.join("login-prefs.txt");
+        // Arbitrary/secret text cannot ride the prefs helper.
+        assert!(save_atomic(&path, "hunter2\n").is_err());
+        assert!(!path.exists());
+        assert!(save_atomic(
+            Path::new("relative/login-prefs.txt"),
+            &GreeterPrefs::default().serialize()
+        )
+        .is_err());
+        // A hardlinked existing target is never replaced:
+        // the other name would keep the old prefs as residue.
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let other = base.join("other.txt");
+        std::fs::hard_link(&path, &other).unwrap();
+        assert!(GreeterPrefs::default().save_to(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "old");
+        std::fs::remove_file(&other).unwrap();
+        // Exact writer mode only on load: 0400/0700 are not
+        // writer output even though owner-only.
+        GreeterPrefs::default().save_to(&path).unwrap();
+        for mode in [0o400, 0o700, 0o640] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                GreeterPrefs::load_from_with_status(&path).1,
+                PrefsLoadStatus::UntrustedFile,
+                "mode {mode:o}"
+            );
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            GreeterPrefs::load_from_with_status(&path).1,
+            PrefsLoadStatus::Loaded
+        );
+        // Error text never carries the path.
+        let err = GreeterPrefs::default()
+            .save_to(&base.join(".ssh").join("login-prefs.txt"))
+            .unwrap_err();
+        assert!(!err.to_string().contains("crabby-login-depth"), "{err}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_creation_and_special_bit_final_dir() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base =
+            std::env::temp_dir().join(format!("crabby-login-depth-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Level-by-level creation of a deep designated path.
+        let path = base.join("a/b/crabby/login-prefs.txt");
+        GreeterPrefs::default().save_to(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(base.join("a/b/crabby")).unwrap().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            GreeterPrefs::load_from_with_status(&path).1,
+            PrefsLoadStatus::Loaded
+        );
+        // A setgid designated dir is tightened to plain 0700
+        // on save and refused on load until then.
+        std::fs::set_permissions(
+            base.join("a/b/crabby"),
+            std::fs::Permissions::from_mode(0o2700),
+        )
+        .unwrap();
+        assert_eq!(
+            GreeterPrefs::load_from_with_status(&path).1,
+            PrefsLoadStatus::UntrustedParent
+        );
+        GreeterPrefs::default().save_to(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(base.join("a/b/crabby")).unwrap().mode() & 0o7777,
+            0o700
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod login_depth2_tests {
+    use super::*;
+
+    #[test]
+    fn depth2_path_shape_and_key_material_refused() {
+        let prefs = GreeterPrefs::default();
+        for bad in [
+            "//home/alice/crabby/login-prefs.txt",
+            "/home/alice/crabby//login-prefs.txt",
+            "/home/alice/crabby/login-prefs.txt/",
+            "/home/alice/.netrc",
+            "/home/alice/.git-credentials",
+            "/home/alice/private.pem",
+            "/home/alice/server.key",
+            "/home/alice/vault.kdbx",
+            "/home/alice/id_ecdsa.pub",
+        ] {
+            assert!(prefs.save_to(Path::new(bad)).is_err(), "{bad}");
+            assert_eq!(
+                GreeterPrefs::load_from_with_status(Path::new(bad)).1,
+                PrefsLoadStatus::UntrustedParent,
+                "{bad}"
+            );
+        }
+        // Ordinary prefs names still validate (load: missing
+        // parent is a first run, not a refusal).
+        assert_eq!(
+            GreeterPrefs::load_from_with_status(Path::new(
+                "/nonexistent-crabby-depth2/crabby/login-prefs.txt"
+            ))
+            .1,
+            PrefsLoadStatus::Missing
+        );
+    }
+
+    #[test]
+    fn depth2_esc_unesc_and_record_replace_round_trip() {
+        assert_eq!(esc("a%b\tc\nd"), "a%25b%09c%0Ad");
+        assert_eq!(unesc("a%25b%09c%0Ad").as_deref(), Some("a%b\tc\nd"));
+        assert_eq!(unesc("a%2Fb"), None);
+        let mut prefs = GreeterPrefs::default();
+        prefs.record_sign_in("alice", "gnome", LocalePicker::default());
+        assert_eq!(prefs.last_user.as_deref(), Some("alice"));
+        prefs.record_sign_in("bob", "kde", LocalePicker::default());
+        assert_eq!(prefs.last_user.as_deref(), Some("bob"));
+        assert_eq!(prefs.last_session.as_deref(), Some("kde"));
+        let back = GreeterPrefs::deserialize(&prefs.serialize());
+        assert_eq!(back, prefs);
+    }
+}
+
+#[cfg(test)]
+mod login_residual_persist_tests {
+    use super::*;
+
+    #[test]
+    fn residual_serialize_and_debug_never_carry_secret_shaped_values() {
+        // Fields are public: a secret-shaped value assigned
+        // by mistake must not reach the prefs file (the
+        // username/session-id predicates refuse it) or a
+        // Debug log line (presence only).
+        let mut prefs = GreeterPrefs::default();
+        prefs.last_user = Some("password=hunter2x".into());
+        prefs.last_session = Some("gnome;token=hunter2x".into());
+        prefs.locale_code = Some("hunter2x".into());
+        let text = prefs.serialize();
+        assert!(!text.contains("hunter2x"), "{text:?}");
+        let dbg = format!("{prefs:?}");
+        assert!(!dbg.contains("hunter2x"), "{dbg}");
+        assert!(dbg.contains("last_user: true"), "{dbg}");
+        // Load status Debug is kind-only, never a path.
+        assert_eq!(
+            format!(
+                "{:?}",
+                PrefsLoadStatus::IoError(std::io::ErrorKind::PermissionDenied)
+            ),
+            "IoError(PermissionDenied)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod chief1141_tests {
+    use super::*;
+    use crate::model::{sample_sessions, sample_users};
+
+    #[test]
+    fn chief1141_remembered_lookup_oversize_value_selects_nobody() {
+        let users = sample_users();
+        let sessions = sample_sessions();
+        let mut prefs = GreeterPrefs::default();
+        // Boundary: a valid remembered name still resolves.
+        prefs.last_user = Some(users[0].username.clone());
+        assert_eq!(prefs.user_index_opt(&users), Some(0));
+        assert!(!prefs.remembered_user_missing(&users));
+        // Oversize remembered values (past any valid identity)
+        // select nobody and read as missing, without scanning
+        // comparisons against every readout row.
+        prefs.last_user = Some("a".repeat(1_000_000));
+        assert_eq!(prefs.user_index_opt(&users), None);
+        assert!(prefs.remembered_user_missing(&users));
+        prefs.last_session = Some(sessions[0].id.clone());
+        assert_eq!(prefs.session_index_opt(&sessions), Some(0));
+        assert!(!prefs.remembered_session_missing(&sessions));
+        prefs.last_session = Some("s".repeat(1_000_000));
+        assert_eq!(prefs.session_index_opt(&sessions), None);
+        assert!(prefs.remembered_session_missing(&sessions));
     }
 }

@@ -122,24 +122,15 @@ impl Rng {
         })
     }
     fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        foundation::checksum::xorshift64star_next(&mut self.0)
     }
     /// Uniform in `0..n` (`n == 0` yields 0).
     fn below(&mut self, n: usize) -> usize {
-        if n == 0 {
-            0
-        } else {
-            (self.next_u64() % n as u64) as usize
-        }
+        foundation::checksum::below_with(n, || self.next_u64())
     }
     /// Uniform in `0.0..1.0`.
     fn unit(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+        foundation::checksum::unit_f64(self.next_u64())
     }
 }
 
@@ -148,17 +139,7 @@ fn finite(v: f32) -> bool {
 }
 
 fn rgb(px: u32) -> [f32; 3] {
-    // Fully transparent pixels are canonical transparent
-    // black: stored RGB is invisible and must not drive
-    // analysis (proof round 5).
-    if px >> 24 == 0 {
-        return [0.0; 3];
-    }
-    [
-        ((px >> 16) & 0xff) as f32 / 255.0,
-        ((px >> 8) & 0xff) as f32 / 255.0,
-        (px & 0xff) as f32 / 255.0,
-    ]
+    foundation::color::rgb(px)
 }
 
 fn alpha(px: u32) -> u32 {

@@ -96,6 +96,12 @@ pub struct LayoutNode {
     pub rect: Rect,
 }
 
+/// Parallel measured tree retained for one `arrange` pass.
+struct MeasuredNode {
+    size: Size,
+    children: Vec<MeasuredNode>,
+}
+
 impl LayoutNode {
     pub fn leaf(intrinsic: Size) -> Self {
         Self {
@@ -165,22 +171,37 @@ impl LayoutNode {
 
     /// Intrinsic size given available space (used for flex children sizing).
     pub fn measure(&self) -> Size {
-        self.measure_at(0)
+        self.measure_tree(0).size
     }
 
-    fn measure_at(&self, depth: usize) -> Size {
+    /// Measure the whole subtree once, retaining every node's size.
+    ///
+    /// `arrange` used to call `measure` on each child and then
+    /// re-measure every descendant again while recursing, so a
+    /// depth-`d` tree cost O(n*d) subtree walks (O(n^2) for a
+    /// chain, up to the depth cap). Building the parallel
+    /// measured tree makes both `measure` and `arrange` O(n);
+    /// the retained sizes are exactly the values the recursive
+    /// measure returned, node for node.
+    fn measure_tree(&self, depth: usize) -> MeasuredNode {
         if self.children.is_empty() || depth >= MAX_LAYOUT_DEPTH {
-            return Size::new(
-                sane(self.width.unwrap_or(self.intrinsic.width)),
-                sane(self.height.unwrap_or(self.intrinsic.height)),
-            );
+            return MeasuredNode {
+                size: Size::new(
+                    sane(self.width.unwrap_or(self.intrinsic.width)),
+                    sane(self.height.unwrap_or(self.intrinsic.height)),
+                ),
+                children: Vec::new(),
+            };
         }
         let gap = sane(self.gap);
+        let row = self.is_row();
         let mut main = 0.0f32;
         let mut cross = 0.0f32;
+        let mut children = Vec::with_capacity(self.children.len());
         for (i, child) in self.children.iter().enumerate() {
-            let s = child.measure_at(depth + 1);
-            let (cm, cc) = if self.is_row() {
+            let measured = child.measure_tree(depth + 1);
+            let s = measured.size;
+            let (cm, cc) = if row {
                 (s.width, s.height)
             } else {
                 (s.height, s.width)
@@ -190,8 +211,9 @@ impl LayoutNode {
                 main += gap;
             }
             cross = cross.max(cc);
+            children.push(measured);
         }
-        let size = if self.is_row() {
+        let size = if row {
             Size::new(
                 main + sane(self.padding.horizontal()),
                 cross + sane(self.padding.vertical()),
@@ -202,18 +224,22 @@ impl LayoutNode {
                 main + sane(self.padding.vertical()),
             )
         };
-        Size::new(
-            sane(self.width.unwrap_or(size.width)),
-            sane(self.height.unwrap_or(size.height)),
-        )
+        MeasuredNode {
+            size: Size::new(
+                sane(self.width.unwrap_or(size.width)),
+                sane(self.height.unwrap_or(size.height)),
+            ),
+            children,
+        }
     }
 
     /// Assign rects to this node and descendants inside `rect`.
     pub fn arrange(&mut self, rect: Rect) {
-        self.arrange_at(rect, 0);
+        let measured = self.measure_tree(0);
+        self.arrange_at(rect, 0, &measured);
     }
 
-    fn arrange_at(&mut self, rect: Rect, depth: usize) {
+    fn arrange_at(&mut self, rect: Rect, depth: usize, measured: &MeasuredNode) {
         let rect = Rect::new(
             sane_coord(rect.x()),
             sane_coord(rect.y()),
@@ -241,11 +267,9 @@ impl LayoutNode {
         let inner_main = if row { inner.width() } else { inner.height() };
         let inner_cross = if row { inner.height() } else { inner.width() };
         let gaps = gap * (self.children.len().saturating_sub(1)) as f32;
-        let measured: Vec<Size> = self
-            .children
-            .iter()
-            .map(|c| c.measure_at(depth + 1))
-            .collect();
+        // Sizes come from the single measured tree built by
+        // `arrange`; no subtree is re-measured while recursing.
+        let measured = &measured.children;
         let grow_of = |c: &LayoutNode| {
             if c.flex_grow.is_finite() {
                 c.flex_grow.clamp(0.0, 1000.0)
@@ -256,9 +280,9 @@ impl LayoutNode {
         let fixed_main: f32 = self
             .children
             .iter()
-            .zip(&measured)
+            .zip(measured.iter())
             .filter(|(c, _)| grow_of(c) <= 0.0)
-            .map(|(_, s)| if row { s.width } else { s.height })
+            .map(|(_, m)| if row { m.size.width } else { m.size.height })
             .sum();
         let total_grow: f32 = self.children.iter().map(grow_of).sum();
         let leftover = (inner_main - gaps - fixed_main).max(0.0);
@@ -287,7 +311,8 @@ impl LayoutNode {
         };
         let align = self.align;
         let mut cursor = (if row { inner.x() } else { inner.y() }) + lead;
-        for (child, size) in self.children.iter_mut().zip(&measured) {
+        for (child, child_measured) in self.children.iter_mut().zip(measured.iter()) {
+            let size = child_measured.size;
             let grow = grow_of(child);
             let main = if grow > 0.0 && total_grow > 0.0 {
                 leftover * grow / total_grow
@@ -312,7 +337,7 @@ impl LayoutNode {
             } else {
                 Rect::new(inner.x() + cross_off, cursor, cross, main)
             };
-            child.arrange_at(child_rect, depth + 1);
+            child.arrange_at(child_rect, depth + 1, child_measured);
             cursor += main + gap + extra_gap;
         }
     }
@@ -451,5 +476,32 @@ mod tests {
         let root = LayoutNode::container(Direction::Row, kids).with_gap(1_000_000.0);
         let m = root.measure();
         assert!(m.width.is_finite() && m.width > 0.0, "{m:?}");
+    }
+    #[test]
+    fn deep_and_wide_arrange_rects_are_exact() {
+        // 60-deep chain of padded columns around a leaf: arrange
+        // reuses one measured tree; rects must match the old
+        // re-measuring recursion exactly.
+        let mut node = LayoutNode::leaf(Size::new(10.0, 10.0));
+        for _ in 0..60 {
+            node =
+                LayoutNode::container(Direction::Column, vec![node]).with_padding(Edges::all(1.0));
+        }
+        assert_eq!(node.measure(), Size::new(130.0, 130.0));
+        node.arrange(Rect::new(0.0, 0.0, 200.0, 200.0));
+        let mut cur = &node;
+        for depth in 1..=60 {
+            cur = &cur.children[0];
+            assert_eq!(cur.rect.x(), depth as f32);
+            assert_eq!(cur.rect.width(), 200.0 - 2.0 * depth as f32);
+        }
+        // Wide row: 5,000 fixed leaves, last rect exact.
+        let kids: Vec<_> = (0..5_000)
+            .map(|_| LayoutNode::leaf(Size::new(2.0, 3.0)))
+            .collect();
+        let mut root = LayoutNode::container(Direction::Row, kids).with_gap(1.0);
+        root.arrange(Rect::new(0.0, 0.0, 20_000.0, 10.0));
+        assert_eq!(root.children[4_999].rect.x(), 4_999.0 * 3.0);
+        assert_eq!(root.measure().width, 5_000.0 * 2.0 + 4_999.0);
     }
 }

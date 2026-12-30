@@ -702,11 +702,13 @@ impl AgentApi {
 
     pub fn list_bookmarks(&self, query: &str) -> Result<Vec<Bookmark>, String> {
         self.read_gate()?;
+        // Limited search stops scanning at MAX_RESULTS
+        // matches instead of collecting every match (up to
+        // the 10,000-bookmark cap) to take 200.
         Ok(self
             .bookmarks
-            .search(query)
+            .search_limited(query, MAX_RESULTS)
             .into_iter()
-            .take(MAX_RESULTS)
             .cloned()
             .collect())
     }
@@ -717,9 +719,8 @@ impl AgentApi {
         self.read_gate()?;
         Ok(self
             .reading_list
-            .search(query)
+            .search_filtered_limited(query, None, false, MAX_RESULTS)
             .into_iter()
-            .take(MAX_RESULTS)
             .cloned()
             .collect())
     }
@@ -758,17 +759,24 @@ impl AgentApi {
         }
         let hits: Vec<HistoryEntry> = self
             .history
-            .search(query)
+            .search_limited(query, MAX_RESULTS)
             .into_iter()
-            .take(MAX_RESULTS)
             .cloned()
             .collect();
+        // Bounded audit count: a hostile query is not
+        // walked whole just to log its length.
+        let query_chars = query.chars().take(8_193).count();
+        let query_len = if query_chars > 8_192 {
+            "8192+".to_string()
+        } else {
+            query_chars.to_string()
+        };
         self.log(
             now,
             "search_history",
             format!(
                 "query ({} chars): {} entries returned",
-                query.chars().count(),
+                query_len,
                 hits.len()
             ),
             true,
@@ -1525,7 +1533,9 @@ impl AgentApi {
         }
         self.history
             .record(&entry.url, &entry.title, now.max(0) as u64);
-        let index = self.session.open_tab(entry, true);
+        let Some(index) = self.session.open_tab(entry, true) else {
+            return Err("tab limit reached; close a tab first".into());
+        };
         self.memory_saver
             .note_activity(self.session.tabs()[index].id, now);
         let view = self.tab_view(index);
@@ -2164,9 +2174,13 @@ impl AgentApi {
                     summary.skipped_other += 1;
                     continue;
                 }
-                let index = self
+                let Some(index) = self
                     .session
-                    .open_tab(NavEntry::new(tab.url.clone(), tab.title.clone()), false);
+                    .open_tab(NavEntry::new(tab.url.clone(), tab.title.clone()), false)
+                else {
+                    summary.skipped_other += 1;
+                    continue;
+                };
                 let live_id = self.session.tabs()[index].id;
                 self.session.activate(index);
                 let active = self.session.active_mut();
@@ -3179,10 +3193,9 @@ impl AgentApi {
             .collect();
         out.extend(
             self.site_permissions
-                .site_rows(query, now_u)
+                .site_rows_window(query, now_u, 0, MAX_RESULTS, false)
+                .1
                 .into_iter()
-                .filter(|row| !row.expired)
-                .take(MAX_RESULTS)
                 .map(|row| SitePermissionView {
                     origin: row.origin,
                     kind: row.kind.name(),

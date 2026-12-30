@@ -378,29 +378,8 @@ impl SyncSession {
     }
 }
 
-fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\t', "\\t")
-        .replace('\n', "\\n")
-}
+use crate::reminders::{escape, unescape};
 
-fn unescape(s: &str) -> Result<String, String> {
-    let mut out = String::new();
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('\\') => out.push('\\'),
-                Some('t') => out.push('\t'),
-                Some('n') => out.push('\n'),
-                other => return Err(format!("bad escape \\{other:?}")),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    Ok(out)
-}
 
 #[cfg(test)]
 mod tests {

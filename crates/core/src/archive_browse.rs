@@ -42,6 +42,7 @@
 use std::collections::HashMap;
 
 use crate::archive::ArchiveEntry;
+use crate::entry::lower_cow;
 use crate::unicode_norm::equivalence_key;
 
 /// Deepest entry path (components) the browser will index.
@@ -329,7 +330,8 @@ impl ArchiveTree {
         // budget runs out mid-chain they are rolled back so no
         // empty implicit folders leak into the listing.
         let arena_mark = self.nodes.len();
-        let mut created: Vec<(usize, String)> = Vec::new(); // (parent, full)
+        // (parent, full, parent child count before this insert)
+        let mut created: Vec<(usize, String, usize)> = Vec::new();
         let mut parent = 0usize;
         let mut full = String::new();
         for part in &parts {
@@ -342,8 +344,14 @@ impl ArchiveTree {
                 continue;
             }
             if self.nodes.len() >= limits.max_nodes {
-                for (p, f) in created.iter().rev() {
-                    self.nodes[*p].children.retain(|&c| c < arena_mark);
+                // Each created node was appended last to its
+                // parent's children and nothing else was appended
+                // there during this insert, so truncating to the
+                // recorded count rolls back in O(1) instead of
+                // rescanning a possibly huge child list per node
+                // (and again on every later budget-tripping entry).
+                for (p, f, children_before) in created.iter().rev() {
+                    self.nodes[*p].children.truncate(*children_before);
                     self.by_path.remove(f);
                 }
                 self.nodes.truncate(arena_mark);
@@ -352,8 +360,9 @@ impl ArchiveTree {
             let idx = self.nodes.len();
             self.nodes.push(Node::new(part.to_string(), full.clone()));
             self.by_path.insert(full.clone(), idx);
+            let children_before = self.nodes[parent].children.len();
             self.nodes[parent].children.push(idx);
-            created.push((parent, full.clone()));
+            created.push((parent, full.clone(), children_before));
             parent = idx;
         }
         let node = &mut self.nodes[parent];
@@ -448,19 +457,27 @@ impl ArchiveTree {
                 }
             }
             let mut children = std::mem::take(&mut self.nodes[i].children);
+            // Chief1441: lowercase each child name once, not
+            // twice per comparison (a flat 100k-entry archive
+            // sorted with ~1.7M comparisons allocated ~3.4M
+            // strings). Stable sort over positions with the
+            // identical comparator keys, so tie order is
+            // unchanged.
+            let lowers: Vec<String> = children
+                .iter()
+                .map(|&c| self.nodes[c].name.to_lowercase())
+                .collect();
             let nodes = &self.nodes;
-            children.sort_by(|&a, &b| {
+            let mut order: Vec<usize> = (0..children.len()).collect();
+            order.sort_by(|&x, &y| {
+                let (a, b) = (children[x], children[y]);
                 nodes[b]
                     .is_dir()
                     .cmp(&nodes[a].is_dir())
-                    .then_with(|| {
-                        nodes[a]
-                            .name
-                            .to_lowercase()
-                            .cmp(&nodes[b].name.to_lowercase())
-                    })
+                    .then_with(|| lowers[x].cmp(&lowers[y]))
                     .then_with(|| nodes[a].full.cmp(&nodes[b].full))
             });
+            children = order.into_iter().map(|x| children[x]).collect();
             self.nodes[i].children = children;
         }
         self.diagnostics.equivalent_groups = equivalent_groups;
@@ -557,15 +574,17 @@ impl ArchiveTree {
         }
         let mut ranked: Vec<(SearchMatchKind, usize, usize)> = Vec::new();
         for (i, node) in self.nodes.iter().enumerate().skip(1) {
-            let name = node.name.to_lowercase();
-            let full = node.full.to_lowercase();
+            // Borrow when already lowercase (most archive
+            // paths); exact same strings either way.
+            let name = lower_cow(&node.name);
+            let full = lower_cow(&node.full);
             // A hit's kind is its weakest term: every term must
             // match somewhere, and one parent-only term keeps
             // the row below rows matching in their own name.
             let mut kind = SearchMatchKind::ExactName;
             let mut matched = true;
             for term in &terms {
-                let term_kind = if &name == term {
+                let term_kind = if name.as_ref() == term.as_str() {
                     SearchMatchKind::ExactName
                 } else if name.starts_with(term.as_str()) {
                     SearchMatchKind::NamePrefix
@@ -921,6 +940,33 @@ mod tests {
     }
 
     #[test]
+    fn chief0211_node_budget_rollback_with_many_root_children() {
+        // Rollback after a budget trip must remove only the created
+        // chain, however many siblings the parent already has, and
+        // repeat cleanly for every later budget-tripping entry.
+        let mut entries: Vec<ArchiveEntry> = (0..1000)
+            .map(|i| entry(&format!("f{i}.txt"), 1, false))
+            .collect();
+        for i in 0..100 {
+            entries.push(entry(&format!("newdir{i}/file.txt"), 1, false));
+        }
+        let limits = BrowseLimits {
+            max_depth: 256,
+            max_nodes: 1002, // root + 1000 files + 1 transient dir
+        };
+        let tree = ArchiveTree::build_with_limits(&entries, limits);
+        assert_eq!(tree.diagnostics().skipped.len(), 100);
+        assert!(tree
+            .diagnostics()
+            .skipped
+            .iter()
+            .all(|(_, r)| *r == UnsafeReason::NodeBudget));
+        let root = tree.children("");
+        assert_eq!(root.len(), 1000);
+        assert!(root.iter().all(|r| !r.name.starts_with("newdir")));
+    }
+
+    #[test]
     fn search_is_bounded_sorted_and_case_insensitive() {
         let entries = vec![
             entry("Docs/Report.PDF", 1, false),
@@ -1039,5 +1085,39 @@ mod tests {
         let tree = ArchiveTree::build(&[entry("/", 0, true), entry("./", 0, true)]);
         assert!(tree.children("").is_empty());
         assert_eq!(tree.diagnostics().unsafe_count(), 2);
+    }
+
+    #[test]
+    fn chief1441_cached_sort_and_search_semantics() {
+        // Folders first, then case-insensitive name, then full
+        // path for case-only ties (A.txt before a.txt).
+        let entries = vec![
+            entry("b.txt", 1, false),
+            entry("aaa.txt", 1, false),
+            entry("Zdir/", 0, true),
+            entry("a.txt", 1, false),
+            entry("A.txt", 1, false),
+            entry("Mdir/", 0, true),
+        ];
+        let tree = ArchiveTree::build(&entries);
+        let names: Vec<String> = tree.children("").iter().map(|r| r.name.clone()).collect();
+        assert_eq!(
+            names,
+            ["Mdir", "Zdir", "A.txt", "a.txt", "aaa.txt", "b.txt"]
+        );
+        // Search ranking unchanged for upper/lowercase paths.
+        let entries = vec![
+            entry("Docs/REPORT.txt", 1, false),
+            entry("report.txt", 1, false),
+            entry("my-report.txt", 1, false),
+        ];
+        let tree = ArchiveTree::build(&entries);
+        let hits = tree.search("REPORT", 10);
+        let fulls: Vec<&str> = hits.iter().map(|r| r.full.as_str()).collect();
+        assert_eq!(
+            fulls,
+            ["report.txt", "Docs/REPORT.txt", "my-report.txt"],
+            "exact/prefix name hits rank above substring"
+        );
     }
 }

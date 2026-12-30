@@ -20,6 +20,7 @@
 //! owner-only (0600) sidecar; symlink / corrupt / oversized
 //! files are refused and bounds refuse rather than clamp.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -117,21 +118,7 @@ fn valid_text(text: &str, what: &str, allow_empty: bool) -> Result<(), String> {
 }
 
 fn is_format_char(c: char) -> bool {
-    // Canonical invisible/format set (incl. noncharacters):
-    // a recorded label must not visually impersonate another
-    // or hide credential material from review.
-    (c as u32 & 0xffff) >= 0xfffe
-        || matches!(c,
-            '\u{00ad}' | '\u{034f}' | '\u{061c}'
-            | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
-            | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
-            | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
-            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-            | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
-            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+    foundation::text::is_format_char(c)
 }
 
 // Credential scan on a normalized copy: fullwidth ASCII
@@ -283,6 +270,7 @@ impl TrackedChanges {
                 "tracked changes already hold {MAX_CHANGES} changes; refusing"
             ));
         }
+        let mut pending_structural_blocks: HashSet<usize> = HashSet::new();
         for (i, change) in self.changes.iter().enumerate() {
             if change.id != format!("chg-{}", i + 1) {
                 return Err(format!(
@@ -345,11 +333,7 @@ impl TrackedChanges {
                         _ => {}
                     }
                     if change.state == ChangeState::Pending
-                        && self.changes[..i].iter().any(|c| {
-                            c.state == ChangeState::Pending
-                                && c.kind != TrackedKind::Insert
-                                && c.block == change.block
-                        })
+                        && !pending_structural_blocks.insert(change.block)
                     {
                         return Err(format!(
                             "base block {} already has a pending structural change; refusing",
@@ -592,8 +576,9 @@ impl TrackedChanges {
 
     pub fn authors(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         for change in &self.changes {
-            if !out.contains(&change.author) {
+            if seen.insert(change.author.as_str()) {
                 out.push(change.author.clone());
             }
         }
@@ -679,34 +664,35 @@ impl TrackedChanges {
     /// Final blocks: base with accepted changes applied;
     /// pending and rejected changes keep the original text.
     pub fn final_blocks(&self) -> Vec<String> {
+        // Index accepted changes by block once instead of
+        // rescanning every change per base block. Insert
+        // order within a block and the first structural
+        // change per block are exactly as before.
+        let mut inserts: HashMap<usize, Vec<&TrackedChange>> = HashMap::new();
+        let mut structural: HashMap<usize, &TrackedChange> = HashMap::new();
+        for change in &self.changes {
+            if change.state != ChangeState::Accepted {
+                continue;
+            }
+            if change.kind == TrackedKind::Insert {
+                inserts.entry(change.block).or_default().push(change);
+            } else {
+                structural.entry(change.block).or_insert(change);
+            }
+        }
         let mut out: Vec<String> = Vec::new();
         for (index, block) in self.base.iter().enumerate() {
-            for change in &self.changes {
-                if change.kind == TrackedKind::Insert
-                    && change.block == index
-                    && change.state == ChangeState::Accepted
-                {
-                    out.push(change.after.clone());
-                }
+            if let Some(block_inserts) = inserts.get(&index) {
+                out.extend(block_inserts.iter().map(|c| c.after.clone()));
             }
-            let structural = self.changes.iter().find(|c| {
-                c.kind != TrackedKind::Insert
-                    && c.block == index
-                    && c.state == ChangeState::Accepted
-            });
-            match structural {
+            match structural.get(&index) {
                 Some(change) if change.kind == TrackedKind::Delete => {}
                 Some(change) => out.push(change.after.clone()),
                 None => out.push(block.clone()),
             }
         }
-        for change in &self.changes {
-            if change.kind == TrackedKind::Insert
-                && change.block == self.base.len()
-                && change.state == ChangeState::Accepted
-            {
-                out.push(change.after.clone());
-            }
+        if let Some(tail_inserts) = inserts.get(&self.base.len()) {
+            out.extend(tail_inserts.iter().map(|c| c.after.clone()));
         }
         out
     }
@@ -823,6 +809,14 @@ impl TrackedChanges {
     }
 
     pub fn decode(text: &str) -> Result<TrackedChanges, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_TRACKED_BYTES {
+            return Err("tracked-changes file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-tracked-changes v1") {
             return Err("tracked-changes file has an unknown header".into());
@@ -883,10 +877,7 @@ impl TrackedChanges {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -949,6 +940,18 @@ pub fn load_tracked(dir: &Path) -> Result<Option<TrackedChanges>, String> {
 
 pub fn save_tracked(dir: &Path, doc: &TrackedChanges) -> Result<PathBuf, String> {
     doc.validate()?;
+    // Encode and size-check before touching disk: a
+    // cap-legal book can encode past the load cap
+    // (escape expansion / multibyte text), and saving it
+    // would brick the sidecar -- load would refuse the
+    // file save just wrote.
+    let encoded = doc.encode();
+    if encoded.len() > MAX_TRACKED_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_TRACKED_BYTES}-byte file cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = tracked_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -975,8 +978,7 @@ pub fn save_tracked(dir: &Path, doc: &TrackedChanges) -> Result<PathBuf, String>
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(doc.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -996,6 +998,12 @@ pub fn save_tracked(dir: &Path, doc: &TrackedChanges) -> Result<PathBuf, String>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = TrackedChanges::decode(&"x".repeat(MAX_TRACKED_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     fn doc() -> TrackedChanges {
@@ -1208,5 +1216,132 @@ mod tests {
         .unwrap();
         doc.validate().unwrap();
         assert_eq!(TrackedChanges::decode(&doc.encode()).unwrap(), doc);
+    }
+}
+
+#[cfg(test)]
+mod lane3_pinning_tests {
+    use super::*;
+
+    fn change(
+        id: usize,
+        author: &str,
+        kind: TrackedKind,
+        block: usize,
+        before: &str,
+        after: &str,
+        state: ChangeState,
+    ) -> TrackedChange {
+        TrackedChange {
+            id: format!("chg-{id}"),
+            author: author.to_string(),
+            kind,
+            block,
+            before: before.to_string(),
+            after: after.to_string(),
+            note: String::new(),
+            state,
+            created_unix: 0,
+        }
+    }
+
+    #[test]
+    fn final_blocks_and_authors_order_unchanged() {
+        let doc = TrackedChanges {
+            title: "t".to_string(),
+            base: vec!["one".into(), "two".into(), "three".into()],
+            changes: vec![
+                change(
+                    1,
+                    "Bo",
+                    TrackedKind::Insert,
+                    1,
+                    "",
+                    "ins-a",
+                    ChangeState::Accepted,
+                ),
+                change(
+                    2,
+                    "Ada",
+                    TrackedKind::Replace,
+                    1,
+                    "two",
+                    "TWO",
+                    ChangeState::Accepted,
+                ),
+                change(
+                    3,
+                    "Bo",
+                    TrackedKind::Insert,
+                    1,
+                    "",
+                    "ins-b",
+                    ChangeState::Accepted,
+                ),
+                change(
+                    4,
+                    "Cy",
+                    TrackedKind::Delete,
+                    2,
+                    "three",
+                    "",
+                    ChangeState::Accepted,
+                ),
+                change(
+                    5,
+                    "Ada",
+                    TrackedKind::Insert,
+                    3,
+                    "",
+                    "tail",
+                    ChangeState::Accepted,
+                ),
+                change(
+                    6,
+                    "Dee",
+                    TrackedKind::Insert,
+                    0,
+                    "",
+                    "pending",
+                    ChangeState::Pending,
+                ),
+                // Second accepted structural change on block 1
+                // must not displace the first.
+                change(
+                    7,
+                    "Bo",
+                    TrackedKind::Replace,
+                    1,
+                    "two",
+                    "dos",
+                    ChangeState::Accepted,
+                ),
+            ],
+        };
+        assert_eq!(
+            doc.final_blocks(),
+            vec!["one", "ins-a", "ins-b", "TWO", "tail"]
+        );
+        assert_eq!(doc.authors(), vec!["Bo", "Ada", "Cy", "Dee"]);
+    }
+
+    #[test]
+    fn chief2211_save_refuses_book_load_would_refuse() {
+        // 300 base blocks x 2,000 chars is cap-legal but
+        // encodes past the 512KiB load cap.
+        let mut doc = TrackedChanges::demo();
+        doc.base = (0..300).map(|_| "x".repeat(2_000)).collect();
+        doc.changes = Vec::new();
+        assert!(doc.validate().is_ok());
+        assert!(doc.encode().len() > MAX_TRACKED_BYTES);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-office-tracked-chief2211-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let err = save_tracked(&dir, &doc).unwrap_err();
+        assert!(err.contains("refusing to save"), "{err}");
+        assert!(!tracked_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

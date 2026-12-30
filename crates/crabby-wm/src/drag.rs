@@ -418,6 +418,22 @@ impl MoveDrag {
         if self.config.keep_titlebar_visible && !work_areas.is_empty() {
             rect = clamp_titlebar_visible(rect, work_areas, self.config.titlebar_h);
         }
+        // Titlebar clamping may have pulled the rect off the
+        // snapped stop (e.g. snapped to a neighbour outside
+        // every work area): a guide the final rect no longer
+        // aligns with is stale UI, drop it.
+        guides.retain(|g| match *g {
+            Guide::Vertical(x) => {
+                rect.x == x
+                    || rect.right() == x
+                    || (rect.x as i64 + rect.w as i64 / 2 - x as i64).abs() <= 1
+            }
+            Guide::Horizontal(y) => {
+                rect.y == y
+                    || rect.bottom() == y
+                    || (rect.y as i64 + rect.h as i64 / 2 - y as i64).abs() <= 1
+            }
+        });
         let preview = work_areas
             .iter()
             .find(|a| a.contains(px, py))
@@ -451,6 +467,12 @@ impl MoveDrag {
         // for far-edge, abutting and centre alignment.
         let mut stops: Vec<(i32, i32)> = Vec::new();
         for a in work_areas {
+            // A degenerate (zero/negative-size) area has no
+            // edges to snap to; its inverted stops would
+            // capture the drag into invisible space.
+            if a.w <= 0 || a.h <= 0 {
+                continue;
+            }
             let (lo, hi) = if x_axis {
                 (a.x, a.right())
             } else {
@@ -468,6 +490,9 @@ impl MoveDrag {
         }
         if cfg.snap_to_windows {
             for n in neighbours.iter().take(128) {
+                if n.w <= 0 || n.h <= 0 {
+                    continue;
+                }
                 let (lo, hi) = if x_axis {
                     (n.x, n.right())
                 } else {
@@ -700,15 +725,33 @@ impl ResizeDrag {
             // Re-apply constraints after magnetic adjustment so
             // a snap can never violate min/max size; keep the
             // anchored edge fixed.
-            let (cw, ch) = self.constraints.apply(rect.w, rect.h);
-            if self.handle.affects_left() && !self.from_center {
-                rect.x = rect.right().saturating_sub(cw);
-            }
-            if self.handle.affects_top() && !self.from_center {
-                rect.y = rect.bottom().saturating_sub(ch);
+            // Use the *derived* constraints: re-applying
+            // `self.constraints` dropped a Shift aspect lock
+            // (which lives only in the derived copy) whenever
+            // a magnetic snap engaged.
+            let (cw, ch) = constraints.apply(rect.w, rect.h);
+            if self.from_center {
+                // Keep the snapped rect centred when the
+                // re-clamp changes its size, as the initial
+                // anchoring did.
+                rect.x = rect.x.saturating_add((rect.w - cw) / 2);
+                rect.y = rect.y.saturating_add((rect.h - ch) / 2);
+            } else {
+                if self.handle.affects_left() {
+                    rect.x = rect.right().saturating_sub(cw);
+                }
+                if self.handle.affects_top() {
+                    rect.y = rect.bottom().saturating_sub(ch);
+                }
             }
             rect.w = cw;
             rect.h = ch;
+            // A guide whose edge the re-clamp moved away
+            // from is stale; do not draw it.
+            guides.retain(|g| match *g {
+                Guide::Vertical(x) => rect.x == x || rect.right() == x,
+                Guide::Horizontal(y) => rect.y == y || rect.bottom() == y,
+            });
         }
         DragStep {
             rect,
@@ -725,13 +768,16 @@ impl ResizeDrag {
 /// grabbable somewhere). Moves the rect the minimum amount.
 pub fn clamp_titlebar_visible(rect: Geo, work_areas: &[Geo], titlebar_h: i32) -> Geo {
     let work_areas = capped_work_areas(work_areas);
-    if work_areas.is_empty() {
+    // Degenerate areas are not places a titlebar can be
+    // grabbable; clamping into one pulled the rect to its
+    // inverted bounds.
+    if !work_areas.iter().any(|a| a.w > 0 && a.h > 0) {
         return rect;
     }
     let min_visible = 64.min(rect.w.max(1));
     let tb_h = titlebar_h.clamp(8, 128).min(rect.h.max(1));
     // Already grabbable somewhere?
-    for a in work_areas {
+    for a in work_areas.iter().filter(|a| a.w > 0 && a.h > 0) {
         let vis_w = rect
             .right()
             .min(a.right())
@@ -751,6 +797,7 @@ pub fn clamp_titlebar_visible(rect: Geo, work_areas: &[Geo], titlebar_h: i32) ->
     let (cx, cy) = rect.center();
     let nearest = work_areas
         .iter()
+        .filter(|a| a.w > 0 && a.h > 0)
         .min_by_key(|a| {
             let (ax, ay) = a.center();
             (cx as i64 - ax as i64).abs() + (cy as i64 - ay as i64).abs()
@@ -782,12 +829,12 @@ pub fn is_offscreen(rect: Geo, work_areas: &[Geo], titlebar_h: i32) -> bool {
     // where the clamp cannot move it yet the visible
     // titlebar is below the grabbable minimum.
     let work_areas = capped_work_areas(work_areas);
-    if work_areas.is_empty() {
+    if !work_areas.iter().any(|a| a.w > 0 && a.h > 0) {
         return false;
     }
     let min_visible = 64.min(rect.w.max(1));
     let tb_h = titlebar_h.clamp(8, 128).min(rect.h.max(1));
-    !work_areas.iter().any(|a| {
+    !work_areas.iter().filter(|a| a.w > 0 && a.h > 0).any(|a| {
         let vis_w = rect
             .right()
             .min(a.right())
@@ -1401,5 +1448,87 @@ mod wm7_tests {
             32,
         );
         assert_eq!(plan.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod wm_depth_d_tests {
+    use super::*;
+
+    #[test]
+    fn wm_depth_d_resize_snap_keeps_shift_aspect_and_drops_stale_guide() {
+        // Shift aspect lock (2:1) + magnetic snap to the
+        // work-area edge: re-clamping with the un-derived
+        // constraints used to drop the lock (1000x497).
+        let mut drag = ResizeDrag::begin(
+            Geo::new(0, 0, 800, 400),
+            ResizeHandle::East,
+            800,
+            200,
+            SizeConstraints::default(),
+            DragConfig::default(),
+        );
+        drag.lock_aspect = true;
+        let step = drag.update(995, 200, &[Geo::new(0, 0, 1000, 1080)]);
+        assert_eq!((step.rect.w, step.rect.h), (1000, 500), "{step:?}");
+        assert!(step.guides.contains(&Guide::Vertical(1000)));
+
+        // Max-size re-clamp moves the edge off the guide:
+        // the guide must not be drawn stale.
+        let mut drag = ResizeDrag::begin(
+            Geo::new(0, 0, 800, 400),
+            ResizeHandle::East,
+            800,
+            200,
+            SizeConstraints {
+                max_w: 900,
+                ..SizeConstraints::default()
+            },
+            DragConfig {
+                snap_distance: 128,
+                ..DragConfig::default()
+            },
+        );
+        let step = drag.update(995, 200, &[Geo::new(0, 0, 1000, 1080)]);
+        assert_eq!(step.rect.w, 900);
+        assert!(step.guides.is_empty(), "stale guide: {step:?}");
+    }
+
+    #[test]
+    fn wm_depth_d_move_guide_dropped_after_titlebar_clamp_and_degenerate_ignored() {
+        // Snap to a neighbour wholly outside the work area,
+        // then titlebar clamping pulls the rect back: the
+        // neighbour guide no longer aligns with anything.
+        let mut drag = MoveDrag::begin(
+            Geo::new(100, 100, 400, 300),
+            200,
+            110,
+            DragConfig::default(),
+        );
+        let step = drag.update(
+            5100,
+            110,
+            &[Geo::new(0, 0, 1920, 1080)],
+            &[Geo::new(5000, 100, 400, 300)],
+        );
+        assert!(step.rect.x < 1920, "{step:?}");
+        assert!(
+            !step.guides.contains(&Guide::Vertical(5000)),
+            "stale guide: {step:?}"
+        );
+        // Degenerate neighbour/area stops never capture.
+        let mut drag = MoveDrag::begin(
+            Geo::new(100, 100, 400, 300),
+            200,
+            110,
+            DragConfig::default(),
+        );
+        let step = drag.update(
+            205,
+            110,
+            &[Geo::new(0, 0, -1920, 1080)],
+            &[Geo::new(105, 100, -400, 300)],
+        );
+        assert_eq!(step.rect.x, 105, "{step:?}");
     }
 }

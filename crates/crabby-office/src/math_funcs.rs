@@ -419,14 +419,29 @@ pub fn aggregate(
             }
         }
         13 => {
-            let mut best: Option<(f64, usize)> = None;
+            // Single-pass counts keyed by normalized bits
+            // (-0.0 and 0.0 are one value, first spelling
+            // wins; NaN never equals itself, so it can
+            // never be the mode). Ties keep the value
+            // encountered first, as the old scan did.
+            let mut counts: std::collections::HashMap<u64, (f64, usize, usize)> =
+                std::collections::HashMap::new();
             for (i, n) in ns.iter().enumerate() {
-                if ns[..i].contains(n) {
+                if n.is_nan() {
                     continue;
                 }
-                let count = ns.iter().filter(|m| *m == n).count();
-                if best.is_none_or(|(_, c)| count > c) {
-                    best = Some((*n, count));
+                let key = if *n == 0.0 { 0 } else { n.to_bits() };
+                let entry = counts.entry(key).or_insert((*n, 0, i));
+                entry.1 += 1;
+            }
+            let mut best: Option<(f64, usize)> = None;
+            let mut best_first = usize::MAX;
+            for (value, count, first) in counts.values() {
+                if best.is_none_or(|(_, c)| *count > c)
+                    || (best.is_some_and(|(_, c)| *count == c) && *first < best_first)
+                {
+                    best = Some((*value, *count));
+                    best_first = *first;
                 }
             }
             match best {

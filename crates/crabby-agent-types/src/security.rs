@@ -564,10 +564,15 @@ fn is_secret_key(key: &str) -> bool {
         if !secret.contains(['-', '_']) {
             return segments.contains(secret);
         }
-        let secret_segments: Vec<&str> = secret.split(['-', '_']).collect();
-        segments
-            .windows(secret_segments.len())
-            .any(|window| window == secret_segments.as_slice())
+        // Compare segment windows against the secret's own
+        // split iterator: collecting that split into a Vec
+        // per secret key, per token judged, was the
+        // redactor's largest allocation source.
+        let secret_len = secret.split(['-', '_']).count();
+        secret_len <= segments.len()
+            && segments
+                .windows(secret_len)
+                .any(|window| window.iter().copied().eq(secret.split(['-', '_'])))
     })
 }
 
@@ -706,6 +711,20 @@ fn push_xml_tag_tail_redacted(tail: &[char], out: &mut String) {
     }
 }
 
+/// Two-char hex byte, exactly `u8::from_str_radix` on a
+/// two-char string (including its leading-`+` acceptance)
+/// without collecting the pair into a String first. The
+/// redactor probes this per `%` in every token.
+fn hex_byte(a: char, b: char) -> Option<u8> {
+    if a == '+' {
+        return b.to_digit(16).map(|d| d as u8);
+    }
+    match (a.to_digit(16), b.to_digit(16)) {
+        (Some(hi), Some(lo)) => Some((hi * 16 + lo) as u8),
+        _ => None,
+    }
+}
+
 /// Redact secrets and personal paths from text destined for an
 /// audit sink, export, or agent-visible error. Conservative by
 /// design: it would rather redact a long opaque token than leak a
@@ -764,8 +783,7 @@ pub fn redact_secrets(text: &str) -> String {
                 // `api%5fkey=`) are the same key; encoded
                 // separators (`%3d`) stay for the pct_sep path.
                 if chars[i] == '%' && i + 2 < chars.len() {
-                    let hex: String = chars[i + 1..i + 3].iter().collect();
-                    if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                    if let Some(byte) = hex_byte(chars[i + 1], chars[i + 2]) {
                         let decoded = byte as char;
                         if decoded.is_ascii_alphanumeric() || matches!(decoded, '_' | '-' | '.') {
                             i += 3;
@@ -775,26 +793,29 @@ pub fn redact_secrets(text: &str) -> String {
                 }
                 break;
             }
-            let token: String = chars[start..i].iter().collect();
+            // The token itself is never materialized: it is
+            // emitted from `chars[start..i]` at each exit, and
+            // only the cleaned key spelling below allocates.
+            // (Previously every word in the text paid for a
+            // token String, a token_chars Vec, a cleaned
+            // String, and a lowercased key String.)
             // Key checks judge the cleaned spelling: format
             // characters stripped, percent-encoding decoded, so
             // `pass\u{200b}word=` cannot split past the list.
             let key_token: String = {
-                let mut cleaned = String::with_capacity(token.len());
-                let token_chars: Vec<char> = token.chars().collect();
-                let mut j = 0;
-                while j < token_chars.len() {
-                    let c = token_chars[j];
+                let mut cleaned = String::with_capacity(i - start);
+                let mut j = start;
+                while j < i {
+                    let c = chars[j];
                     if is_invisible_format_char(c) || is_combining_mark(c) {
                         j += 1;
-                    } else if c == '%' && j + 2 < token_chars.len() {
-                        let hex: String = token_chars[j + 1..j + 3].iter().collect();
-                        match u8::from_str_radix(&hex, 16) {
-                            Ok(byte) => {
+                    } else if c == '%' && j + 2 < i {
+                        match hex_byte(chars[j + 1], chars[j + 2]) {
+                            Some(byte) => {
                                 cleaned.push(byte as char);
                                 j += 3;
                             }
-                            Err(_) => {
+                            None => {
                                 cleaned.push(c);
                                 j += 1;
                             }
@@ -809,7 +830,15 @@ pub fn redact_secrets(text: &str) -> String {
             // key=value / key: value, including JSON spelling
             // `"password": "value"` (closing quote before the
             // separator) and compound keys (`my_password=`).
-            let key = key_token.to_ascii_lowercase();
+            // Judged once per token and reused by the XML,
+            // flag, and assignment shapes below (each used
+            // to re-run the full secret-key scan). Key
+            // comparisons are ASCII-case-insensitive against
+            // the cleaned spelling instead of allocating a
+            // lowercased copy per token; `to_ascii_lowercase`
+            // only ever affected ASCII bytes, so the verdicts
+            // are identical.
+            let secret_key = is_secret_key(&key_token);
             // XML shape `<password>value</password>`: no =/:
             // separator. Fullwidth angle brackets / tag name,
             // attributes, spacing, and a namespace prefix are
@@ -818,9 +847,9 @@ pub fn redact_secrets(text: &str) -> String {
             // (`<password value="..."/>`), so they redact with
             // the element text. A closing tag is not an opening
             // one and redacts nothing after it.
-            if is_secret_key(&key_token) {
+            if secret_key {
                 if let Some((tail_end, self_closing)) = xml_secret_tag_tail(&chars, start, i) {
-                    out.push_str(&token);
+                    out.extend(&chars[start..i]);
                     push_xml_tag_tail_redacted(&chars[i..tail_end], &mut out);
                     i = tail_end;
                     if !self_closing {
@@ -833,22 +862,22 @@ pub fn redact_secrets(text: &str) -> String {
                 }
             }
             // Flag shape `--password value` (argv in audit details).
-            if is_secret_key(&key_token)
+            if secret_key
                 && start >= 2
                 && fold_fullwidth(chars[start - 1]) == '-'
                 && fold_fullwidth(chars[start - 2]) == '-'
                 && i < chars.len()
                 && (matches!(chars[i], ' ' | '\t' | '\n' | '\r') || is_unicode_space(chars[i]))
             {
-                out.push_str(&token);
+                out.extend(&chars[start..i]);
                 redact_value(&chars, &mut i, &mut out);
                 continue;
             }
             // Two-word key `api key = value` / `client secret: value`.
-            if matches!(
-                key.as_str(),
-                "api" | "client" | "access" | "refresh" | "private" | "auth"
-            ) && i < chars.len()
+            if ["api", "client", "access", "refresh", "private", "auth"]
+                .iter()
+                .any(|want| key_token.eq_ignore_ascii_case(want))
+                && i < chars.len()
                 && matches!(chars[i], ' ' | '\t')
             {
                 let mut probe = i;
@@ -859,13 +888,19 @@ pub fn redact_secrets(text: &str) -> String {
                 while probe < chars.len() && is_key_token_char(chars[probe]) {
                     probe += 1;
                 }
-                let second: String = chars[wstart..probe]
-                    .iter()
-                    .filter(|c| !is_invisible_format_char(**c) && !is_combining_mark(**c))
-                    .map(|c| fold_fullwidth(*c))
-                    .collect::<String>()
-                    .to_ascii_lowercase();
-                if matches!(second.as_str(), "key" | "secret" | "token") {
+                // Bounded compare: the targets are at most
+                // six chars, so a longer cleaned word cannot
+                // match and is never collected.
+                let second_matches = ["key", "secret", "token"].iter().any(|want| {
+                    let mut cleaned = chars[wstart..probe]
+                        .iter()
+                        .filter(|c| !is_invisible_format_char(**c) && !is_combining_mark(**c))
+                        .map(|c| fold_fullwidth(*c));
+                    want.chars()
+                        .all(|w| cleaned.next().is_some_and(|c| c.eq_ignore_ascii_case(&w)))
+                        && cleaned.next().is_none()
+                });
+                if second_matches {
                     let mut sep_probe = probe;
                     while sep_probe < chars.len() && matches!(chars[sep_probe], ' ' | '\t') {
                         sep_probe += 1;
@@ -894,13 +929,9 @@ pub fn redact_secrets(text: &str) -> String {
             // Percent-encoded separator (`password%3Dvalue` in a
             // logged URL/form body) is the same assignment.
             let pct_sep = if sep_at + 2 < chars.len() && chars[sep_at] == '%' {
-                let hex: String = chars[sep_at + 1..sep_at + 3]
-                    .iter()
-                    .collect::<String>()
-                    .to_ascii_lowercase();
-                match hex.as_str() {
-                    "3d" => Some('='),
-                    "3a" => Some(':'),
+                match hex_byte(chars[sep_at + 1], chars[sep_at + 2]) {
+                    Some(0x3d) => Some('='),
+                    Some(0x3a) => Some(':'),
                     _ => None,
                 }
             } else {
@@ -922,8 +953,8 @@ pub fn redact_secrets(text: &str) -> String {
             } else {
                 (None, 0)
             };
-            if is_secret_key(&key_token) && sep.is_some() {
-                out.push_str(&token);
+            if secret_key && sep.is_some() {
+                out.extend(&chars[start..i]);
                 // Preserve a JSON closing quote, then the separator.
                 out.extend(&chars[i..sep_at]);
                 out.extend(&chars[sep_at..sep_at + sep_len]);
@@ -935,17 +966,25 @@ pub fn redact_secrets(text: &str) -> String {
                 while probe < chars.len() && is_sep_space(chars[probe]) {
                     probe += 1;
                 }
+                // Bounded: only "bearer"/"basic" matter, so
+                // collect at most seven letters -- a longer
+                // alphabetic run cannot equal either, and a
+                // match's run length is the target's length.
                 let scheme: String = chars[probe..]
                     .iter()
                     .take_while(|c| c.is_ascii_alphabetic())
+                    .take(7)
                     .collect::<String>()
                     .to_ascii_lowercase();
                 // Compound header names (`Proxy-Authorization`,
                 // `my_cookie`) carry the same whole-line secret;
                 // exact-key checks redacted only the scheme word
                 // and leaked the credential after it.
-                let header_segment =
-                    |want: &str| key.split(['-', '_', '.']).any(|segment| segment == want);
+                let header_segment = |want: &str| {
+                    key_token
+                        .split(['-', '_', '.'])
+                        .any(|segment| segment.eq_ignore_ascii_case(want))
+                };
                 // Any secret key carrying a scheme word
                 // (`auth: Bearer ...`, `token: Basic ...`):
                 // redacting only the scheme would leak the
@@ -978,7 +1017,7 @@ pub fn redact_secrets(text: &str) -> String {
                 }
                 continue;
             }
-            if (key == "bearer" || key == "basic")
+            if (key_token.eq_ignore_ascii_case("bearer") || key_token.eq_ignore_ascii_case("basic"))
                 && i < chars.len()
                 && (matches!(chars[i], ' ' | '\t' | '\n' | '\r' | ':')
                     || is_unicode_space(chars[i]))
@@ -988,7 +1027,7 @@ pub fn redact_secrets(text: &str) -> String {
                     .next()
                     .is_some()
             {
-                out.push_str(&token);
+                out.extend(&chars[start..i]);
                 if chars[i] == ':' {
                     out.push(':');
                     i += 1;
@@ -1005,7 +1044,7 @@ pub fn redact_secrets(text: &str) -> String {
                     j += 1;
                 }
                 if j < chars.len() && chars[j] == '@' && j > sep_at + 1 {
-                    out.push_str(&token);
+                    out.extend(&chars[start..i]);
                     out.push(':');
                     out.push_str(REDACTED);
                     out.push('@');
@@ -1016,7 +1055,7 @@ pub fn redact_secrets(text: &str) -> String {
             if token_is_secret(&key_token) {
                 out.push_str(REDACTED);
             } else {
-                out.push_str(&token);
+                out.extend(&chars[start..i]);
             }
             continue;
         }
@@ -1105,6 +1144,19 @@ fn token_is_secret(token: &str) -> bool {
 }
 
 fn redact_home_paths(text: &str) -> String {
+    // One linear build per prefix pass, in the historical
+    // pass order. The previous shape used `replace_range`
+    // per occurrence, memmoving the tail of the string
+    // every time: text dense with home paths (the scan cap
+    // is 64 KiB, so thousands of occurrences) was quadratic.
+    // Pass order and match rules are unchanged, including
+    // rescanning after a replacement and skipping a
+    // malformed occurrence (`/home//x` with an empty user
+    // segment after separator collapse) without letting it
+    // shield a later real home path: `search_from` tracks
+    // where the next `find` starts, `cursor` what has been
+    // emitted, mirroring the old `from` offset (including
+    // same-prefix nesting: `/home/alice/home/bob` -> `~~`).
     let mut out = text.to_string();
     for prefix in [
         "/var/home/",
@@ -1115,32 +1167,44 @@ fn redact_home_paths(text: &str) -> String {
         "\\users\\",
         "/root/",
     ] {
-        // Scan with an offset so one malformed occurrence
-        // (`/home//x`) cannot shield a later real home path.
-        let mut from = 0;
-        while let Some(rel) = out[from..].find(prefix) {
-            let at = from + rel;
+        if !out.contains(prefix) {
+            continue;
+        }
+        let sep = if prefix.contains('\\') { '\\' } else { '/' };
+        let mut next = String::with_capacity(out.len());
+        let mut cursor = 0;
+        let mut search_from = 0;
+        while let Some(rel) = out[search_from..].find(prefix) {
+            let at = search_from + rel;
             if prefix == "/root/" {
-                out.replace_range(at..at + prefix.len(), "~/");
-                from = at + 2;
+                next.push_str(&out[cursor..at]);
+                next.push_str("~/");
+                cursor = at + prefix.len();
+                search_from = cursor;
                 continue;
             }
             let rest = &out[at + prefix.len()..];
-            let sep = if prefix.contains('\\') { '\\' } else { '/' };
             // Collapse repeated separators: /home//alice must
             // not shield the username behind an empty segment.
             let trimmed = rest.trim_start_matches(sep);
             let extra = rest.len() - trimmed.len();
             let user_len = trimmed.find(sep).unwrap_or(trimmed.len());
             if user_len == 0 {
-                from = at + prefix.len();
+                search_from = at + prefix.len();
                 continue;
             }
-            out.replace_range(at..at + prefix.len() + extra + user_len, "~");
-            from = at + 1;
+            next.push_str(&out[cursor..at]);
+            next.push('~');
+            cursor = at + prefix.len() + extra + user_len;
+            search_from = cursor;
         }
+        next.push_str(&out[cursor..]);
+        out = next;
     }
     // ~alice/... names the user just as plainly.
+    if !out.contains('~') {
+        return out;
+    }
     let mut out2 = String::with_capacity(out.len());
     let mut rest = out.as_str();
     while let Some(pos) = rest.find('~') {
@@ -1712,11 +1776,18 @@ impl ConfirmationRecord {
             // a host that failed to hash must hear about it.
             return Err(TokenError::PlanMismatch);
         }
+        // Saturating expiry near i64::MAX minted a record that
+        // was already expired at its own issuance instant
+        // (now >= expires_at == MAX): refuse at issue instead
+        // of handing out a stillborn token.
+        let expires_at_unix = now_unix
+            .checked_add(ttl_secs)
+            .ok_or(TokenError::InvalidTtl)?;
         Ok(Self {
             session_binding: session_binding.to_string(),
             plan_digest,
             issued_at_unix: now_unix,
-            expires_at_unix: now_unix.saturating_add(ttl_secs),
+            expires_at_unix,
             state: TokenState::Pending,
         })
     }
@@ -2073,6 +2144,26 @@ impl AgentError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1141_confirmation_issue_refuses_expiry_overflow() {
+        // Saturating expiry minted a stillborn record at
+        // now == i64::MAX (already expired at issuance).
+        assert_eq!(
+            ConfirmationRecord::issue("session-1", [7u8; 32], i64::MAX, 5).unwrap_err(),
+            TokenError::InvalidTtl
+        );
+        assert_eq!(
+            ConfirmationRecord::issue("session-1", [7u8; 32], i64::MAX - 4, 5).unwrap_err(),
+            TokenError::InvalidTtl
+        );
+        // Boundary: expiry exactly i64::MAX still issues and
+        // approves one second before it.
+        let mut record =
+            ConfirmationRecord::issue("session-1", [7u8; 32], i64::MAX - 5, 5).unwrap();
+        assert_eq!(record.expires_at_unix(), i64::MAX);
+        record.approve(i64::MAX - 1).unwrap();
+    }
     use crate::AuditOutcome;
     use std::path::PathBuf;
 
@@ -2849,5 +2940,67 @@ mod proof164_tests {
             redact_secrets("<passwordless>enabled</passwordless>"),
             "<passwordless>enabled</passwordless>"
         );
+    }
+
+    #[test]
+    fn redact_alloc_cuts_keep_verdicts() {
+        // Percent-encoded key spelling still redacts.
+        let out = redact_secrets("pass%77ord=hunter2secret end");
+        assert!(!out.contains("hunter2secret"), "{out}");
+        // Two-word keys, and near-miss second words that must
+        // not redact the following assignment.
+        let out = redact_secrets("api key = abcdefsecret end");
+        assert!(!out.contains("abcdefsecret"), "{out}");
+        let out = redact_secrets("api keyboard = visiblevalue end");
+        assert!(out.contains("visiblevalue"), "{out}");
+        // Scheme word longer than bearer/basic is not a
+        // scheme: `auth` is itself a secret key, so the
+        // value token redacts and the following word stays;
+        // a true scheme word stays visible and the
+        // credential after it redacts instead.
+        assert_eq!(
+            redact_secrets("auth: bearerx visiblevalue end"),
+            "auth: [REDACTED] visiblevalue end"
+        );
+        assert_eq!(
+            redact_secrets("auth: bearer visiblevalue end"),
+            "auth: bearer [REDACTED] end"
+        );
+        let out = redact_secrets("Authorization: Bearer abcdefsecret end");
+        assert!(!out.contains("abcdefsecret"), "{out}");
+        assert!(out.contains("Bearer"), "{out}");
+        // Compound header segment, any case.
+        let out = redact_secrets("Proxy-AUTHORIZATION: Digest response=abcdefsecret");
+        assert!(!out.contains("abcdefsecret"), "{out}");
+        // Ordinary prose is untouched.
+        assert_eq!(
+            redact_secrets("the quick brown fox lists files"),
+            "the quick brown fox lists files"
+        );
+    }
+
+    #[test]
+    fn redact_home_paths_pass_order_and_density() {
+        // Pass order is observable: /home/ runs before
+        // /Users/ and /root/ runs last, and the inner
+        // replacement removes the slash the outer prefix
+        // would need, so the outer spelling survives with
+        // the username already gone.
+        assert_eq!(redact_home_paths("/Users/home/alice/x"), "/Users~/x");
+        assert_eq!(redact_home_paths("/home/alice/Users/bob/x"), "~~/x");
+        assert_eq!(redact_home_paths("/root/home/alice/x"), "/root~/x");
+        assert_eq!(redact_home_paths("/home/alice/home/bob/x"), "~~/x");
+        assert_eq!(redact_home_paths("/home//alice/x"), "~/x");
+        assert_eq!(redact_home_paths("/home/"), "/home/");
+        assert_eq!(
+            redact_home_paths("~alice/x and ~5 minutes"),
+            "~[REDACTED]/x and ~5 minutes"
+        );
+        // Dense occurrences: every one redacts (the linear
+        // build must not skip after a replacement).
+        let dense = "/home/alice/f ".repeat(2_000);
+        let out = redact_home_paths(&dense);
+        assert!(!out.contains("alice"), "dense home paths leaked");
+        assert_eq!(out.matches("~/f").count(), 2_000);
     }
 }

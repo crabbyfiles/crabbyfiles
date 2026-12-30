@@ -228,7 +228,7 @@ pub fn phonetic(c: char) -> Option<&'static str> {
 }
 
 fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    foundation::text::is_word_char(c)
 }
 
 /// Word spans (char columns, end-exclusive) in a line.

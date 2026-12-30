@@ -54,7 +54,7 @@
 //! [`CommandDispatch`] values. Caps below are labeled subset
 //! limits where they differ from Chrome.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::extension_package::is_valid_extension_id;
 use crate::extensions::{parse_match_pattern, ManifestCommand, MatchPattern};
@@ -277,7 +277,7 @@ fn validate_title(title: &str, item_type: MenuItemType) -> Result<String, String
     if title.is_empty() {
         return Err("menu item title must not be empty".into());
     }
-    if title.chars().count() > MAX_MENU_TITLE_CHARS {
+    if title.chars().take(MAX_MENU_TITLE_CHARS + 1).count() > MAX_MENU_TITLE_CHARS {
         return Err(format!(
             "menu item title past the {MAX_MENU_TITLE_CHARS}-character cap"
         ));
@@ -319,7 +319,7 @@ fn parse_patterns(raw: &[String], what: &str) -> Result<Vec<MatchPattern>, Strin
 }
 
 fn validate_item_id(id: &str) -> Result<(), String> {
-    if id.is_empty() || id.chars().count() > MAX_MENU_ID_CHARS {
+    if id.is_empty() || id.chars().take(MAX_MENU_ID_CHARS + 1).count() > MAX_MENU_ID_CHARS {
         return Err(format!(
             "menu item id must be 1..={MAX_MENU_ID_CHARS} characters"
         ));
@@ -525,15 +525,34 @@ impl MenuRegistry {
                 }
                 id.clone()
             }
-            None => loop {
-                self.next_auto_id += 1;
-                let candidate = format!("crabby-menu-{}", self.next_auto_id);
-                if !existing.iter().any(|item| item.id == candidate) {
-                    break candidate;
+            None => {
+                // One set build, then O(1) candidate checks:
+                // scanning `existing` per candidate made an
+                // auto create O(N^2) when explicit ids
+                // `crabby-menu-{k+1..k+N}` sat ahead of the
+                // counter.
+                let taken: HashSet<&str> = existing.iter().map(|item| item.id.as_str()).collect();
+                loop {
+                    // Reserve u64::MAX: crafted state at MAX
+                    // made `+= 1` panic/wrap and reissue ids.
+                    if self.next_auto_id >= u64::MAX - 1 {
+                        return Err("menu auto-id counter exhausted".into());
+                    }
+                    self.next_auto_id += 1;
+                    let candidate = format!("crabby-menu-{}", self.next_auto_id);
+                    if !taken.contains(candidate.as_str()) {
+                        break candidate;
+                    }
                 }
-            },
+            }
         };
         Self::check_parent(existing, None, create.parent_id.as_deref())?;
+        // Reserve u64::MAX as never-issued sequence (see
+        // auto-id): a crafted stored sequence at MAX made
+        // the next create panic/wrap to a duplicate.
+        if self.next_sequence >= u64::MAX - 1 {
+            return Err("menu sequence counter exhausted".into());
+        }
         self.versions
             .insert(extension_id.to_string(), manifest_version);
         self.next_sequence += 1;
@@ -1170,7 +1189,7 @@ pub fn parse_shortcut(raw: &str, platform: ShortcutPlatform) -> Result<Shortcut,
     if raw.is_empty() {
         return Err("shortcut is empty".into());
     }
-    if raw.chars().count() > 64 {
+    if raw.chars().take(64 + 1).count() > 64 {
         return Err("shortcut past the length cap".into());
     }
     let mut shortcut = Shortcut {
@@ -1881,7 +1900,22 @@ impl ExtensionMenus {
                     .field()?
                     .parse()
                     .map_err(|_| "invalid menu sequence in menu state".to_string())?;
-                menus.menus.create(
+                if sequence == u64::MAX {
+                    return Err("menu sequence exhausted in menu state".into());
+                }
+                // Restore goes through `create` for
+                // validation, but its sequence allocation
+                // must not refuse a stored state: an item
+                // carrying the last issuable sequence
+                // (MAX-1) decoded before another extension's
+                // items made the next restore-create hit the
+                // exhaustion guard, so issued state did not
+                // round-trip. Park the counter at zero for
+                // the validation create, then restore the
+                // max of what was stored.
+                let parked_sequence = menus.menus.next_sequence;
+                menus.menus.next_sequence = 0;
+                let restored = menus.menus.create(
                     &extension_id,
                     manifest_version,
                     &MenuCreate {
@@ -1901,7 +1935,9 @@ impl ExtensionMenus {
                         checked: Some(checked),
                         has_onclick,
                     },
-                )?;
+                );
+                menus.menus.next_sequence = parked_sequence.max(sequence);
+                restored?;
                 if let Some(item) = menus
                     .menus
                     .items
@@ -1910,7 +1946,6 @@ impl ExtensionMenus {
                 {
                     item.sequence = sequence;
                 }
-                menus.menus.next_sequence = menus.menus.next_sequence.max(sequence);
             }
         }
         menus.menus.next_auto_id = next_auto_id;
@@ -1924,7 +1959,7 @@ impl ExtensionMenus {
             for _ in 0..command_count {
                 let name = reader.field()?;
                 if name.is_empty()
-                    || name.chars().count() > 128
+                    || name.chars().take(128 + 1).count() > 128
                     || name.chars().any(|c| c.is_control() || c.is_whitespace())
                 {
                     return Err(format!("invalid command name \"{name}\" in menu state"));
@@ -2636,5 +2671,68 @@ mod tests {
                 assert_eq!(loaded.save_state(), saved, "step {step}");
             }
         }
+    }
+
+    #[test]
+    fn chief0841_menu_counters_exhaust_fail_closed() {
+        // Sequence: MAX-1 is the last issuable; the next
+        // create refuses instead of panicking/wrapping.
+        let mut menus = MenuRegistry::new();
+        menus.next_sequence = u64::MAX - 2;
+        menus.create(EXT_A, 3, &create("a", "A")).unwrap();
+        assert!(menus.create(EXT_A, 3, &create("b", "B")).is_err());
+        // Auto-id at the reserve refuses auto allocation.
+        let mut menus = MenuRegistry::new();
+        menus.next_auto_id = u64::MAX - 1;
+        let auto = MenuCreate {
+            title: Some("Auto".into()),
+            ..MenuCreate::default()
+        };
+        assert!(menus.create(EXT_A, 3, &auto).is_err());
+        // Crafted state carrying sequence MAX refuses.
+        let mut menus = ExtensionMenus::new(ShortcutPlatform::Linux);
+        menus.menus.create(EXT_A, 3, &create("a", "A")).unwrap();
+        menus.menus.items.get_mut(EXT_A).unwrap()[0].sequence = u64::MAX;
+        assert!(ExtensionMenus::from_state(&menus.save_state()).is_err());
+    }
+
+    #[test]
+    fn chief1011_menu_exhausted_sequence_round_trips_multi_extension() {
+        // Last issuable sequence (MAX-1) on the first
+        // extension, more items on a second: restore must
+        // not let create()'s sequence guard refuse the
+        // state it issued.
+        let mut menus = ExtensionMenus::new(ShortcutPlatform::Linux);
+        menus.menus.next_sequence = u64::MAX - 2;
+        menus.menus.create(EXT_A, 3, &create("a", "A")).unwrap();
+        // Second extension item with an ordinary stored
+        // sequence, decoded after the MAX-1 item.
+        menus.menus.next_sequence = 1;
+        menus.menus.create(EXT_B, 3, &create("b", "B")).unwrap();
+        menus.menus.next_sequence = u64::MAX - 1;
+        let saved = menus.save_state();
+        let loaded = ExtensionMenus::from_state(&saved).unwrap();
+        assert_eq!(loaded.save_state(), saved);
+        // And the restored registry still refuses the next
+        // create instead of wrapping.
+        let mut loaded = loaded;
+        assert!(loaded.menus.create(EXT_A, 3, &create("c", "C")).is_err());
+    }
+
+    #[test]
+    fn chief1011_menu_auto_id_skips_taken_run() {
+        // Explicit ids ahead of the counter: auto create
+        // lands past the whole run.
+        let mut menus = MenuRegistry::new();
+        for n in 1..=50 {
+            menus
+                .create(EXT_A, 3, &create(&format!("crabby-menu-{n}"), "X"))
+                .unwrap();
+        }
+        let auto = MenuCreate {
+            title: Some("Auto".into()),
+            ..MenuCreate::default()
+        };
+        assert_eq!(menus.create(EXT_A, 3, &auto).unwrap(), "crabby-menu-51");
     }
 }

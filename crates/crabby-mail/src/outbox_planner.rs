@@ -440,15 +440,18 @@ pub fn plan_recipient_retry(
             "outcome count out of bounds".into(),
         ));
     }
-    let mut envelope: Vec<&str> = Vec::with_capacity(envelope_recipients.len());
+    // Membership set, not a Vec rescan per recipient
+    // (500-recipient envelopes made validation quadratic).
+    // Error order unchanged: validate, then duplicate.
+    let mut envelope: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(envelope_recipients.len());
     for r in envelope_recipients {
         check_id("recipient", r)?;
-        if envelope.contains(&r.as_str()) {
+        if !envelope.insert(r.as_str()) {
             return Err(OutboxError::InvalidEntry(format!(
                 "duplicate envelope recipient {r:?}"
             )));
         }
-        envelope.push(r.as_str());
     }
     let mut by_recipient: BTreeMap<&str, FailureClass> = BTreeMap::new();
     for o in outcomes {
@@ -726,16 +729,19 @@ pub fn plan_outbox(
     if snapshot.len() > MAX_OUTBOX_PLAN_ENTRIES {
         return Err(OutboxError::TooManyEntries(snapshot.len()));
     }
-    let mut seen_ids: Vec<&str> = Vec::with_capacity(snapshot.len());
+    // Membership set, not a Vec rescan per entry (a
+    // 2,048-entry snapshot made planning quadratic).
+    // Error order unchanged: validate, then duplicate.
+    let mut seen_ids: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(snapshot.len());
     for e in snapshot {
         e.validate()?;
-        if seen_ids.contains(&e.id.as_str()) {
+        if !seen_ids.insert(e.id.as_str()) {
             return Err(OutboxError::InvalidEntry(format!(
                 "duplicate entry id {:?}",
                 e.id
             )));
         }
-        seen_ids.push(e.id.as_str());
     }
 
     // Drain order: priority lane first, then oldest queued,
@@ -1017,6 +1023,42 @@ mod tests {
         assert_eq!(parse_enhanced_status("x.y.z"), None);
         assert_eq!(parse_enhanced_status("5.7.1.2"), None);
         assert_eq!(parse_enhanced_status(""), None);
+    }
+
+    #[test]
+    fn chief0641_outbox_duplicate_sets_error_order() {
+        // Set-based duplicate checks keep error order and
+        // wording: first duplicate named, non-envelope and
+        // duplicate outcomes refused, entry validation
+        // still runs before the duplicate-id check.
+        let env: Vec<String> = (0..200).map(|i| format!("u{i}@x.com")).collect();
+        let mut dup_env = env.clone();
+        dup_env.push("u7@x.com".into());
+        let err = plan_recipient_retry(&dup_env, &[]).unwrap_err();
+        assert!(format!("{err:?}").contains("u7@x.com"), "{err:?}");
+        let err = plan_recipient_retry(
+            &env,
+            &[RecipientOutcome::from_reply("ghost@x.com", 250, None)],
+        )
+        .unwrap_err();
+        assert!(format!("{err:?}").contains("ghost@x.com"), "{err:?}");
+        let snapshot: Vec<_> = (0..500).map(|i| entry(&format!("e{i}"))).collect();
+        assert!(plan_outbox(&snapshot, &OutboxPolicy::default(), NOW).is_ok());
+        let mut dup = snapshot.clone();
+        dup.push(entry("e9"));
+        let err = plan_outbox(&dup, &OutboxPolicy::default(), NOW).unwrap_err();
+        assert!(format!("{err:?}").contains("e9"), "{err:?}");
+        // An invalid duplicate reports its validation
+        // error, not the duplicate-id error.
+        let mut invalid_dup = snapshot;
+        let mut bad = entry("e9");
+        bad.recipients.clear();
+        invalid_dup.push(bad);
+        let err = plan_outbox(&invalid_dup, &OutboxPolicy::default(), NOW).unwrap_err();
+        assert!(
+            !format!("{err:?}").contains("duplicate entry id"),
+            "{err:?}"
+        );
     }
 
     #[test]

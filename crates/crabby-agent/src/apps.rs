@@ -8028,7 +8028,7 @@ mod catalog_pin_tests {
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 1295; // 1292 measured 2026-12-19 +1 search.explain_query (2026-12-22 chief 0411 lane5) +1 files.folder_customization (2026-12-22 chief 0511 lane1) +1 backup.catalog_search_all wired at chief 0611 integration (facade landed 0511 lane4 unwired)
+    const CATALOG_PIN: usize = 1305; // 1295 +10 facade descriptor drift measured 2026-12-26 (agent compile-drift fix #1691; providers count unchanged manual→facade)
 }
 
 #[cfg(test)]

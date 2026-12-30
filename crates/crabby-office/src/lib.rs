@@ -106,7 +106,7 @@ pub use chart::{
 };
 pub use compare::{
     compare_documents, plan_merge, ChangeKind, CompareReport, CompareRow, MergePlan, MergePolicy,
-    MergeRow, MergeRowKind, WordSpan, MAX_COMPARE_BLOCKS, MAX_COMPARE_CHARS,
+    MergeRow, MergeRowKind, WordSpan, MAX_COMPARE_BLOCKS, MAX_COMPARE_CHARS, MAX_PAIR_WORD_OPS,
 };
 pub use export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
 pub use history::{
@@ -156,49 +156,7 @@ pub use writer::{
 /// read; loaders keep their own `take(cap + 1)` bound and
 /// error vocabulary. Shared by every Office sidecar loader,
 /// mirroring the Backup/Store posture.
-pub(crate) fn open_regular_no_follow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    #[cfg(not(unix))]
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "not a regular non-symlink file; refusing",
-            ));
-        }
-        Ok(_) => {}
-        Err(e) => return Err(e),
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        ))]
-        options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK (BSD)
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        )))]
-        options.custom_flags(0o400_000 | 0o4_000); // O_NOFOLLOW | O_NONBLOCK (Linux)
-    }
-    let file = options.open(path)?;
-    match file.metadata() {
-        Ok(meta) if meta.is_file() => Ok(file),
-        _ => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "not a regular file (FIFO/device/directory refused)",
-        )),
-    }
-}
+pub(crate) use foundation::fs::open_regular_nofollow as open_regular_no_follow;
 
 /// Escape a field for the line-oriented own formats
 /// (`\` -> `\\`, newline -> `\n`, tab -> `\t`, `|` -> `\|`).

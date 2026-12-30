@@ -69,7 +69,7 @@ use crate::library::{
     clean_display_text, html_escape, parse_netscape_links, storable_url, Bookmark, Bookmarks,
     History, HistoryEntry, MAX_BOOKMARKS, MAX_IMPORT_BYTES, MAX_TITLE_CHARS, MAX_URL_BYTES,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// Hard cap on planned add/update/merge actions in one import,
 /// whatever the policy asks for.
@@ -520,8 +520,13 @@ pub fn canonical_folder_path(segments: &[String], max_depth: usize) -> (Vec<Stri
         }
         out.push(collapsed);
     }
-    while out.join("/").chars().count() > MAX_FOLDER_PATH_CHARS && out.len() > 1 {
-        out.pop();
+    // Track the joined length instead of re-joining and
+    // re-counting after every pop (quadratic on deep paths).
+    let mut joined_chars: usize =
+        out.iter().map(|s| s.chars().count()).sum::<usize>() + out.len().saturating_sub(1);
+    while joined_chars > MAX_FOLDER_PATH_CHARS && out.len() > 1 {
+        let popped = out.pop().expect("len > 1");
+        joined_chars -= popped.chars().count() + 1;
         truncated = true;
     }
     (out, truncated)
@@ -623,6 +628,11 @@ impl<'a> JsonParser<'a> {
             Some(b'{') => {
                 self.pos += 1;
                 let mut fields = Vec::new();
+                // Key -> index into `fields`, so duplicate
+                // detection is a map lookup per key instead of
+                // a scan of every prior key (quadratic on a
+                // hostile many-key object within the node cap).
+                let mut seen: BTreeMap<String, usize> = BTreeMap::new();
                 self.ws();
                 if self.bytes.get(self.pos) == Some(&b'}') {
                     self.pos += 1;
@@ -642,11 +652,12 @@ impl<'a> JsonParser<'a> {
                     // a hostile file could show one URL and
                     // plant another): refuse the whole file.
                     // Same-value duplicates are harmless.
-                    if let Some((_, prior)) = fields.iter().find(|(k, _)| *k == key) {
-                        if *prior != value {
+                    if let Some(&index) = seen.get(&key) {
+                        if fields[index].1 != value {
                             return Err("duplicate JSON key with differing values".into());
                         }
                     } else {
+                        seen.insert(key.clone(), fields.len());
                         fields.push((key, value));
                     }
                     self.ws();
@@ -817,10 +828,20 @@ impl<'a> JsonParser<'a> {
                 0x00..=0x1f => return Err("raw control character in JSON string".into()),
                 _ => {
                     // Copy one UTF-8 char (input is &str, so the
-                    // bytes are already valid UTF-8).
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                    // bytes are already valid UTF-8). Decode
+                    // only that char's bytes: validating the
+                    // whole remaining input per char made a
+                    // long string quadratic in file size.
+                    let width = match byte {
+                        0x00..=0x7f => 1,
+                        0xc0..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        _ => 4,
+                    };
+                    let end = (self.pos + width).min(self.bytes.len());
+                    let text = std::str::from_utf8(&self.bytes[self.pos..end])
                         .map_err(|_| "invalid UTF-8".to_string())?;
-                    let c = rest.chars().next().ok_or("unterminated JSON string")?;
+                    let c = text.chars().next().ok_or("unterminated JSON string")?;
                     out.push(c);
                     self.pos += c.len_utf8();
                 }
@@ -1461,6 +1482,10 @@ pub fn plan_import(
     // Pass 2: resolve against the existing library, folder
     // merge, and the action caps.
     let mut folders_to_create: Vec<String> = Vec::new();
+    // Mirror set for O(1) membership: scanning the Vec per
+    // folder segment per row is quadratic at the caps
+    // (10k rows x depth x 2k folders).
+    let mut folders_seen: HashSet<String> = HashSet::new();
     let mut planned_actions = 0usize;
     let mut planned_bookmark_adds = 0usize;
     let mut planned_history_adds = 0usize;
@@ -1630,10 +1655,11 @@ pub fn plan_import(
                         probe.push(segment.clone());
                         let joined = probe.join("/");
                         if existing_folders.contains_key(&joined.to_ascii_lowercase())
-                            || folders_to_create.contains(&joined)
+                            || folders_seen.contains(&joined)
                         {
                             kept = probe;
                         } else if folders_to_create.len() < policy.max_folders {
+                            folders_seen.insert(joined.clone());
                             folders_to_create.push(joined);
                             kept = probe;
                         } else {
@@ -1727,16 +1753,12 @@ pub fn apply_import_plan(
                         report.rejected_on_apply += 1;
                     }
                 } else {
+                    // Indexed lookups: scanning `items` per
+                    // update row is quadratic at the 10k cap.
                     let id = row
                         .existing_id
-                        .filter(|id| bookmarks.items().iter().any(|b| b.id == *id))
-                        .or_else(|| {
-                            bookmarks
-                                .items()
-                                .iter()
-                                .find(|b| b.url == url)
-                                .map(|b| b.id)
-                        });
+                        .filter(|id| bookmarks.contains_id(*id))
+                        .or_else(|| bookmarks.get(&url).map(|b| b.id));
                     match id {
                         Some(id) => {
                             // A title that cleans to nothing
@@ -1794,8 +1816,9 @@ pub fn apply_import_plan(
         history.restore(merged);
         // Count only rows still present after the store cap:
         // a row truncated out by restore was not added.
+        let present: HashSet<&str> = history.entries().iter().map(|e| e.url.as_str()).collect();
         for url in by_url.keys() {
-            if history.entries().iter().any(|e| &e.url == url) {
+            if present.contains(url.as_str()) {
                 if before.contains(url) {
                     report.history_updated += 1;
                 } else {
@@ -1995,21 +2018,21 @@ pub fn plan_export(
 
     if policy.include_bookmarks {
         let mut sorted: Vec<&Bookmark> = bookmarks.items().iter().collect();
-        sorted.sort_by(|a, b| {
-            a.folder
-                .to_ascii_lowercase()
-                .cmp(&b.folder.to_ascii_lowercase())
-                .then(
-                    a.title
-                        .to_ascii_lowercase()
-                        .cmp(&b.title.to_ascii_lowercase()),
-                )
-                .then(a.url.cmp(&b.url))
+        // Fold each key once, not twice per comparison.
+        sorted.sort_by_cached_key(|b| {
+            (
+                b.folder.to_ascii_lowercase(),
+                b.title.to_ascii_lowercase(),
+                b.url.clone(),
+            )
         });
         for bookmark in sorted {
             if let Some(prefix) = &folder_prefix {
                 let folder = bookmark.folder.to_ascii_lowercase();
-                if folder != *prefix && !folder.starts_with(&format!("{prefix}/")) {
+                let under_prefix = folder.len() > prefix.len()
+                    && folder.starts_with(prefix.as_str())
+                    && folder.as_bytes()[prefix.len()] == b'/';
+                if folder != *prefix && !under_prefix {
                     report.excluded_filter += 1;
                     continue;
                 }
@@ -3238,5 +3261,131 @@ mod tests {
             .find(|i| i.action == ImportAction::Update)
             .expect("folder fill updates");
         assert_eq!(update.existing_id, Some(first_id));
+    }
+
+    #[test]
+    fn chief0511_long_json_string_stays_linear() {
+        // Regression: the string reader revalidated the whole
+        // remaining input for every char (quadratic in file
+        // size). A 200k-char title must parse as one linear
+        // pass and still truncate to the title cap, keeping
+        // the leading multi-byte char intact.
+        let (bookmarks, history) = empty();
+        let json = format!(
+            "[{{\"url\":\"https://e.example/\",\"title\":\"\u{e9}{}\"}}]",
+            "a".repeat(200_000)
+        );
+        let plan = plan_import(
+            &json,
+            None,
+            &bookmarks,
+            &history,
+            &ImportPolicy::default(),
+            NOW,
+        );
+        assert_eq!(plan.report.add_bookmarks, 1, "{:?}", plan.report);
+        assert!(plan.items[0].title.starts_with('\u{e9}'));
+        assert!(plan.items[0].title.chars().count() <= MAX_TITLE_CHARS);
+    }
+
+    #[test]
+    fn chief0511_many_json_keys_stay_linear_and_dedupe() {
+        // Regression: duplicate-key detection scanned every
+        // prior key for each new key (quadratic; ~3.1e10
+        // comparisons at the 250k node cap). 60k distinct keys
+        // must parse in one indexed pass, a same-value
+        // duplicate stays harmless, and a differing duplicate
+        // after them still refuses the whole file.
+        let (bookmarks, history) = empty();
+        let mut json = String::from("{");
+        for i in 0..60_000 {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!("\"k{i}\":0"));
+        }
+        let same = format!("{json},\"k0\":0}}");
+        let plan = plan_import(
+            &same,
+            None,
+            &bookmarks,
+            &history,
+            &ImportPolicy::default(),
+            NOW,
+        );
+        assert!(plan.report.parse_error.is_none(), "{:?}", plan.report);
+        let differing = format!("{json},\"k0\":1}}");
+        let plan = plan_import(
+            &differing,
+            None,
+            &bookmarks,
+            &history,
+            &ImportPolicy::default(),
+            NOW,
+        );
+        assert!(plan.report.parse_error.is_some(), "{:?}", plan.report);
+        assert!(plan.items.is_empty());
+    }
+
+    #[test]
+    fn chief1011_apply_plan_indexed_dedup_and_update_fallback() {
+        // Apply must keep its counts/semantics with indexed
+        // lookups: a duplicate Add row updates in place, an
+        // Update with a stale existing_id falls back to the
+        // URL, an Update naming a live id updates that row,
+        // and an Update matching neither is rejected.
+        let (mut bookmarks, mut history) = empty();
+        assert!(bookmarks.add("Seed", "https://seed.example/", "Old", NOW));
+        let seed_id = bookmarks.items()[0].id;
+        let row = |action, title: &str, url: &str, existing_id| PlannedImport {
+            kind: LibraryItemKind::Bookmark,
+            action,
+            title: title.to_string(),
+            url: url.to_string(),
+            folder_path: vec!["New".to_string()],
+            added: Some(NOW),
+            last_visited: Some(NOW),
+            visit_count: 1,
+            existing_id,
+            credentials_stripped: false,
+            reject: None,
+        };
+        let plan = ImportPlan {
+            report: ImportReport::default(),
+            items: vec![
+                row(ImportAction::Add, "One", "https://one.example/", None),
+                row(ImportAction::Add, "One v2", "https://one.example/", None),
+                row(
+                    ImportAction::Update,
+                    "Seed v2",
+                    "https://seed.example/",
+                    Some(999_999),
+                ),
+                row(
+                    ImportAction::Update,
+                    "Renamed by id",
+                    "https://other.example/",
+                    Some(seed_id),
+                ),
+                row(
+                    ImportAction::Update,
+                    "Ghost",
+                    "https://ghost.example/",
+                    Some(888_888),
+                ),
+            ],
+            folders_to_create: Vec::new(),
+        };
+        let applied = apply_import_plan(&plan, &mut bookmarks, &mut history, NOW);
+        assert_eq!(applied.bookmarks_added, 1, "{applied:?}");
+        assert_eq!(applied.bookmarks_updated, 3, "{applied:?}");
+        assert_eq!(applied.rejected_on_apply, 1, "{applied:?}");
+        assert_eq!(bookmarks.len(), 2);
+        // Order preserved: seed first, the single add second.
+        assert_eq!(bookmarks.items()[0].url, "https://seed.example/");
+        assert_eq!(bookmarks.items()[0].title, "Renamed by id");
+        assert_eq!(bookmarks.items()[1].url, "https://one.example/");
+        assert_eq!(bookmarks.items()[1].title, "One v2");
+        assert_eq!(bookmarks.items()[1].folder, "New");
     }
 }

@@ -638,18 +638,32 @@ impl KeyboardSettings {
 
     /// Pairs of enabled shortcuts claiming the same chord.
     pub fn conflicts(&self) -> Vec<(&Shortcut, &Shortcut)> {
-        let mut out = Vec::new();
-        for (i, a) in self.shortcuts.iter().enumerate() {
-            if !a.enabled {
-                continue;
+        // Group by chord first (chief1111): the pairwise
+        // scan was quadratic in the pub shortcut list even
+        // when no two chords matched. Pair output itself is
+        // inherently pairwise for a shared chord; pairs are
+        // re-sorted into the old (first, second) index
+        // order, so the result is identical.
+        let mut by_chord: std::collections::HashMap<&KeyChord, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, s) in self.shortcuts.iter().enumerate() {
+            if s.enabled {
+                by_chord.entry(&s.chord).or_default().push(i);
             }
-            for b in self.shortcuts.iter().skip(i + 1) {
-                if b.enabled && a.chord == b.chord {
-                    out.push((a, b));
+        }
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for idxs in by_chord.values() {
+            for (a, &i) in idxs.iter().enumerate() {
+                for &j in &idxs[a + 1..] {
+                    pairs.push((i, j));
                 }
             }
         }
-        out
+        pairs.sort_unstable();
+        pairs
+            .into_iter()
+            .map(|(i, j)| (&self.shortcuts[i], &self.shortcuts[j]))
+            .collect()
     }
 }
 
@@ -1287,15 +1301,13 @@ impl InputSettings {
                 format!("shortcuts {:?} and {:?} both claim {}", a.id, b.id, a.chord),
             );
         }
-        let mut ids: Vec<&str> = Vec::new();
+        let mut ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for s in &self.keyboard.shortcuts {
-            if ids.contains(&s.id.as_str()) {
+            if !ids.insert(s.id.as_str()) {
                 err(
                     "keyboard.shortcuts",
                     format!("duplicate shortcut id {:?}", s.id),
                 );
-            } else {
-                ids.push(s.id.as_str());
             }
         }
 
@@ -1451,8 +1463,8 @@ impl InputSettings {
         }
         self.keyboard.repeat_delay_ms = clamp_u16(self.keyboard.repeat_delay_ms, 100, 2000);
         self.keyboard.repeat_interval_ms = clamp_u16(self.keyboard.repeat_interval_ms, 10, 500);
-        let mut seen_chords: Vec<KeyChord> = Vec::new();
-        let mut seen_ids: Vec<String> = Vec::new();
+        let mut seen_chords: std::collections::HashSet<KeyChord> = std::collections::HashSet::new();
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         self.keyboard.shortcuts.retain(|s| {
             let plain_key = !s.chord.modifiers.any() && s.chord.key.chars().count() == 1;
             let ok = valid_id(&s.id)
@@ -1462,9 +1474,9 @@ impl InputSettings {
                 && !seen_ids.contains(&s.id)
                 && !(s.enabled && seen_chords.contains(&s.chord));
             if ok {
-                seen_ids.push(s.id.clone());
+                seen_ids.insert(s.id.clone());
                 if s.enabled {
-                    seen_chords.push(s.chord.clone());
+                    seen_chords.insert(s.chord.clone());
                 }
             }
             ok
@@ -1499,24 +1511,27 @@ impl InputSettings {
         self.agent.audit_retention_days = clamp_u16(self.agent.audit_retention_days, 1, 365);
         self.agent.audit_max_entries = self.agent.audit_max_entries.clamp(1, 1_000_000);
         let dedupe = |apps: &mut Vec<String>| {
-            let mut seen: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             apps.retain(|a| {
                 let ok = valid_id(a) && !seen.contains(a);
                 if ok {
-                    seen.push(a.clone());
+                    seen.insert(a.clone());
                 }
                 ok
             });
         };
         dedupe(&mut self.agent.allowed_apps);
         dedupe(&mut self.agent.blocked_apps);
-        let blocked = self.agent.blocked_apps.clone();
-        self.agent.allowed_apps.retain(|a| !blocked.contains(a));
-        let mut seen: Vec<KeyChord> = Vec::new();
+        let blocked: std::collections::HashSet<&str> =
+            self.agent.blocked_apps.iter().map(|a| a.as_str()).collect();
+        self.agent
+            .allowed_apps
+            .retain(|a| !blocked.contains(a.as_str()));
+        let mut seen: std::collections::HashSet<KeyChord> = std::collections::HashSet::new();
         self.agent.blocked_chords.retain(|c| {
             let ok = !seen.contains(c);
             if ok {
-                seen.push(c.clone());
+                seen.insert(c.clone());
             }
             ok
         });
@@ -1713,7 +1728,7 @@ impl InputSettings {
     pub fn from_config_text(text: &str) -> (Self, Vec<String>) {
         let mut s = InputSettings::default();
         let mut warnings: Vec<String> = Vec::new();
-        let mut seen_keys: Vec<&str> = Vec::new();
+        let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for (idx, raw) in text.lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -1731,7 +1746,7 @@ impl InputSettings {
                 ));
                 continue;
             }
-            seen_keys.push(key);
+            seen_keys.insert(key);
             if !s.apply_config_value(key, value) {
                 warnings.push(format!("line {}: ignored {key}={value}", idx + 1));
             }
@@ -2887,5 +2902,66 @@ mod proof29_tests {
         let mut req = AgentRequest::new(AgentAction::KeyChord);
         req.chord = KeyChord::parse("Ctrl+Shift+T");
         assert_eq!(a.authorize(&req).decision, Permission::Allow);
+    }
+}
+
+#[cfg(test)]
+mod chief0641_tests {
+    use super::*;
+
+    #[test]
+    fn chief0641_parse_many_unknown_keys_first_wins() {
+        let mut text = String::new();
+        for i in 0..20_000 {
+            text.push_str(&format!("unknown.k{i}=1\n"));
+        }
+        text.push_str("agent.enabled=true\nagent.enabled=false\n");
+        let (s, warnings) = InputSettings::from_config_text(&text);
+        assert!(s.agent.enabled);
+        assert!(warnings.iter().any(|w| w.contains("duplicate key")));
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    fn shortcut(id: &str, chord: &str, enabled: bool) -> Shortcut {
+        Shortcut {
+            id: id.into(),
+            chord: KeyChord::parse(chord).unwrap(),
+            action: "act".into(),
+            enabled,
+        }
+    }
+
+    #[test]
+    fn chief1111_conflicts_pair_order_and_disabled() {
+        let mut k = KeyboardSettings::default();
+        k.shortcuts = vec![
+            shortcut("a", "Ctrl+Alt+A", true),
+            shortcut("b", "Ctrl+Alt+B", true),
+            shortcut("c", "Ctrl+Alt+A", true),
+            shortcut("d", "Ctrl+Alt+B", true),
+            shortcut("e", "Ctrl+Alt+A", true),
+            shortcut("f", "Ctrl+Alt+A", false),
+        ];
+        let pairs: Vec<(&str, &str)> = k
+            .conflicts()
+            .iter()
+            .map(|(a, b)| (a.id.as_str(), b.id.as_str()))
+            .collect();
+        assert_eq!(pairs, [("a", "c"), ("a", "e"), ("b", "d"), ("c", "e")]);
+        // Distinct chords at scale: no pairs.
+        k.shortcuts = (0..2000)
+            .map(|i| {
+                shortcut(
+                    &format!("s{i}"),
+                    &format!("Ctrl+Alt+F{}", i % 12 + 1),
+                    i < 12,
+                )
+            })
+            .collect();
+        assert!(k.conflicts().is_empty());
     }
 }

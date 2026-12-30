@@ -672,23 +672,84 @@ const US_STATES: &[&str] = &[
 ];
 const US_SECOND: &[&str] = &["k12", "cc", "lib", "state", "dst", "gen", "mus", "tec"];
 
-fn labels(host: &str) -> Vec<String> {
-    host.trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
-        .split('.')
-        .filter(|l| !l.is_empty())
-        .map(|l| l.to_string())
-        .collect()
+fn normalized(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
-fn is_ip(labels: &[String]) -> bool {
+fn label_refs(normalized: &str) -> Vec<&str> {
+    normalized.split('.').filter(|l| !l.is_empty()).collect()
+}
+
+fn is_ip(labels: &[&str]) -> bool {
     // IPv4 dotted quad, or anything containing ':' (IPv6 literal
     // already stripped of brackets by the URL parser).
     labels.len() == 4
         && labels.iter().all(|l| {
             l.len() <= 3 && l.bytes().all(|b| b.is_ascii_digit()) && l.parse::<u8>().is_ok()
         })
+}
+
+/// True when the trailing labels of `labels` are exactly `rule`'s
+/// labels, compared in place: the old code joined the trailing
+/// labels into a fresh `String` for every one of the ~600 rules
+/// on every call (and recomputed each rule's label count).
+fn suffix_eq(labels: &[&str], rule: &str) -> bool {
+    let mut tail = labels.iter().rev();
+    for part in rule.rsplit('.') {
+        if tail.next() != Some(&part) {
+            return false;
+        }
+    }
+    true
+}
+
+fn rule_labels(rule: &str) -> usize {
+    rule.matches('.').count() + 1
+}
+
+/// Label count of the public suffix of already-normalized
+/// `labels`, or `None` when no listed rule matches (callers
+/// then apply the last-two-labels rule). IP/localhost/single
+/// label hosts have no suffix here.
+fn public_suffix_count(labels: &[&str]) -> Option<usize> {
+    if labels.len() < 2 || is_ip(labels) {
+        return None;
+    }
+    // Exception rule wins over everything: when the host is the
+    // exception or sits under it (`www.city.kobe.jp`), the suffix
+    // is the exception rule minus its leftmost label.
+    for exception in EXCEPTIONS {
+        if suffix_eq(labels, exception) {
+            return Some(rule_labels(exception) - 1);
+        }
+    }
+    // Longest exact/private match wins.
+    let mut best: Option<usize> = None; // label count of suffix
+    for rule in EXACT.iter().chain(PRIVATE.iter()) {
+        // Cheap length gate before the label walk: a rule with
+        // more labels than the host can never match, and one no
+        // longer than the current best cannot improve it.
+        if suffix_eq(labels, rule) {
+            let n = rule_labels(rule);
+            best = Some(best.map_or(n, |b| b.max(n)));
+        }
+    }
+    // US state second-level: <second>.<state>.us
+    if labels.len() >= 3
+        && labels[labels.len() - 1] == "us"
+        && US_STATES.contains(&labels[labels.len() - 2])
+        && US_SECOND.contains(&labels[labels.len() - 3])
+    {
+        best = Some(best.map_or(3, |b| b.max(3)));
+    }
+    // Wildcard: <anything>.<parent> is a suffix.
+    for parent in WILDCARD_PARENTS {
+        if labels.len() >= rule_labels(parent) + 1 && suffix_eq(labels, parent) {
+            let n = rule_labels(parent) + 1;
+            best = Some(best.map_or(n, |b| b.max(n)));
+        }
+    }
+    best
 }
 
 /// The public suffix of `host` per the curated table, or `None`
@@ -698,67 +759,38 @@ pub fn public_suffix(host: &str) -> Option<String> {
     if host.contains(':') {
         return None;
     }
-    let labels = labels(host);
-    if labels.len() < 2 || is_ip(&labels) || labels == ["localhost"] {
-        return None;
-    }
-    // Exception rule wins over everything: when the host is the
-    // exception or sits under it (`www.city.kobe.jp`), the suffix
-    // is the exception rule minus its leftmost label.
-    for exception in EXCEPTIONS {
-        let n = exception.matches('.').count() + 1;
-        if labels.len() >= n && labels[labels.len() - n..].join(".") == *exception {
-            return Some(labels[labels.len() - n + 1..].join("."));
-        }
-    }
-    // Longest exact/private match wins.
-    let mut best: Option<usize> = None; // label count of suffix
-    for rule in EXACT.iter().chain(PRIVATE.iter()) {
-        let n = rule.matches('.').count() + 1;
-        if labels.len() >= n && labels[labels.len() - n..].join(".") == *rule {
-            best = Some(best.map_or(n, |b| b.max(n)));
-        }
-    }
-    // US state second-level: <second>.<state>.us
-    if labels.len() >= 3
-        && labels[labels.len() - 1] == "us"
-        && US_STATES.contains(&labels[labels.len() - 2].as_str())
-        && US_SECOND.contains(&labels[labels.len() - 3].as_str())
-    {
-        best = Some(best.map_or(3, |b| b.max(3)));
-    }
-    // Wildcard: <anything>.<parent> is a suffix.
-    for parent in WILDCARD_PARENTS {
-        let n = parent.matches('.').count() + 1;
-        if labels.len() >= n + 1 && labels[labels.len() - n..].join(".") == *parent {
-            best = Some(best.map_or(n + 1, |b| b.max(n + 1)));
-        }
-    }
-    best.map(|n| labels[labels.len() - n..].join("."))
+    let normalized = normalized(host);
+    let labels = label_refs(&normalized);
+    public_suffix_count(&labels).map(|n| labels[labels.len() - n..].join("."))
 }
 
 /// True when `host` is itself a public suffix (no registrable
 /// domain under it): `co.uk`, `github.io`, `example.ck`.
 pub fn is_public_suffix(host: &str) -> bool {
-    match public_suffix(host) {
-        Some(suffix) => suffix == labels(host).join("."),
-        None => false,
+    if host.contains(':') {
+        return false;
     }
+    let normalized = normalized(host);
+    // chief1111: empty interior labels are invalid, not
+    // collapsed ("co..uk" is not "co.uk"); a single label
+    // ("com", "localhost") is itself a public suffix, so
+    // cookie Domain= gating on this alone cannot accept a
+    // supercookie domain.
+    if normalized.is_empty() || normalized.starts_with('.') || normalized.contains("..") {
+        return false;
+    }
+    let labels = label_refs(&normalized);
+    labels.len() == 1 || public_suffix_count(&labels) == Some(labels.len())
 }
 
-/// Registrable domain (eTLD+1): one label above the public
-/// suffix. `None` when the host *is* a public suffix, an IP, or
-/// a single label (no registrable domain exists).
-pub fn registrable_domain(host: &str) -> Option<String> {
-    if host.contains(':') {
+/// Registrable domain (eTLD+1) from normalized labels: one
+/// label above the public suffix. `None` when the host *is* a
+/// public suffix, an IP, or a single label.
+fn registrable_from_labels(labels: &[&str]) -> Option<String> {
+    if labels.len() < 2 || is_ip(labels) {
         return None;
     }
-    let labels = labels(host);
-    if labels.len() < 2 || is_ip(&labels) {
-        return None;
-    }
-    if let Some(suffix) = public_suffix(host) {
-        let n = suffix.matches('.').count() + 1;
+    if let Some(n) = public_suffix_count(labels) {
         if labels.len() <= n {
             return None;
         }
@@ -768,15 +800,26 @@ pub fn registrable_domain(host: &str) -> Option<String> {
     Some(labels[labels.len() - 2..].join("."))
 }
 
+/// Registrable domain (eTLD+1): one label above the public
+/// suffix. `None` when the host *is* a public suffix, an IP, or
+/// a single label (no registrable domain exists).
+pub fn registrable_domain(host: &str) -> Option<String> {
+    if host.contains(':') {
+        return None;
+    }
+    let normalized = normalized(host);
+    registrable_from_labels(&label_refs(&normalized))
+}
+
 /// Site of a host for SameSite / third-party decisions: the
 /// registrable domain when one exists, else the host itself
 /// (IPs, localhost, single labels, bare public suffixes).
 pub fn site_of_host(host: &str) -> String {
-    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let normalized = normalized(host);
     if normalized == "localhost" || normalized.contains(':') {
         return normalized;
     }
-    registrable_domain(&normalized).unwrap_or(normalized)
+    registrable_from_labels(&label_refs(&normalized)).unwrap_or(normalized)
 }
 
 /// Same-site test between two hosts (schemeful site is the
@@ -788,6 +831,42 @@ pub fn same_site(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_single_label_and_empty_labels() {
+        assert!(is_public_suffix("com"));
+        assert!(is_public_suffix("localhost"));
+        assert!(!is_public_suffix("co..uk"));
+        assert!(!is_public_suffix(".co.uk"));
+        assert!(is_public_suffix("co.uk"));
+        assert!(!is_public_suffix("example.com"));
+    }
+
+    #[test]
+    fn suffix_matching_pins_case_dots_exceptions_and_long_hosts() {
+        assert_eq!(
+            public_suffix("WWW.Example.CO.UK..").as_deref(),
+            Some("co.uk")
+        );
+        assert!(is_public_suffix("CO.UK."));
+        assert!(!is_public_suffix("example.co.uk"));
+        assert_eq!(
+            public_suffix("www.city.kobe.jp").as_deref(),
+            Some("kobe.jp")
+        );
+        assert_eq!(
+            registrable_domain("city.kobe.jp").as_deref(),
+            Some("city.kobe.jp")
+        );
+        assert_eq!(site_of_host("a.b.example.ck"), "b.example.ck");
+        assert_eq!(public_suffix("localhost"), None);
+        assert_eq!(public_suffix("127.0.0.1"), None);
+        assert_eq!(site_of_host("[::1]"), "[::1]");
+        // A host with hundreds of labels still resolves by its tail.
+        let long = format!("{}.example.co.uk", vec!["x"; 300].join("."));
+        assert_eq!(registrable_domain(&long).as_deref(), Some("example.co.uk"));
+        assert!(same_site(&long, "other.example.co.uk"));
+    }
 
     #[test]
     fn multi_label_suffixes() {

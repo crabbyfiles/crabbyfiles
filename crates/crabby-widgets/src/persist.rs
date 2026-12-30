@@ -171,9 +171,15 @@ pub fn serialize_board(board: &Board) -> String {
             continue;
         }
         seen.push(w.id);
-        let mut w = w.clone();
-        w.config = w.config.sanitised_for_kind(w.kind);
-        widgets.push(w);
+        // Sanitise from the borrowed config: cloning the
+        // whole widget first copied a forged megabyte
+        // title/to-do list only for the sanitiser to cap it.
+        widgets.push(WidgetInstance {
+            id: w.id,
+            kind: w.kind,
+            size: w.size,
+            config: w.config.sanitised_borrowed(w.kind),
+        });
     }
     let max_id = widgets.iter().map(|w| w.id).max().unwrap_or(0);
     let next_id = if board.next_id > max_id && board.next_id <= MAX_WIDGET_ID + 1 {
@@ -293,7 +299,22 @@ impl Json {
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    nodes: usize,
 }
+
+/// Total JSON node budget: a legitimate board (24 widgets,
+/// 24 to-dos each, capped fields) needs well under 4k
+/// nodes; the 1 MiB byte cap alone let a hostile array
+/// materialise ~500k nodes before any board cap applied.
+const MAX_JSON_NODES: usize = 8192;
+/// Longest string token: board fields cap at 280 chars, so
+/// 16k is generous forward-compatibility headroom while
+/// bounding one token's materialisation.
+const MAX_JSON_STRING_BYTES: usize = 16_384;
+/// Longest object key (known keys are < 16 bytes).
+const MAX_JSON_KEY_BYTES: usize = 128;
+/// Longest number token (ids are <= 16 digits).
+const MAX_JSON_NUMBER_BYTES: usize = 64;
 
 /// Nesting cap so a hostile/corrupt file cannot overflow the
 /// stack through `[[[[...`.
@@ -313,11 +334,7 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
-        {
-            self.pos += 1;
-        }
+        self.pos = foundation::text::skip_ws(self.bytes, self.pos);
     }
 
     fn peek(&mut self) -> Result<u8, String> {
@@ -351,6 +368,9 @@ impl<'a> Parser<'a> {
         self.expect(b'"')?;
         let mut out = String::new();
         loop {
+            if out.len() > MAX_JSON_STRING_BYTES {
+                return Err(self.error("string too long"));
+            }
             let b = *self
                 .bytes
                 .get(self.pos)
@@ -467,6 +487,12 @@ impl<'a> Parser<'a> {
             Some(b'1'..=b'9') => {
                 while digit(self, self.pos) {
                     self.pos += 1;
+                    // Cap inside the loop: a megabyte of
+                    // digits is refused at the bound, not
+                    // scanned whole first.
+                    if self.pos - start > MAX_JSON_NUMBER_BYTES {
+                        return Err(self.error("number token too long"));
+                    }
                 }
             }
             _ => return Err(self.error("bad number")),
@@ -478,6 +504,9 @@ impl<'a> Parser<'a> {
             }
             while digit(self, self.pos) {
                 self.pos += 1;
+                if self.pos - start > MAX_JSON_NUMBER_BYTES {
+                    return Err(self.error("number token too long"));
+                }
             }
         }
         if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
@@ -490,7 +519,13 @@ impl<'a> Parser<'a> {
             }
             while digit(self, self.pos) {
                 self.pos += 1;
+                if self.pos - start > MAX_JSON_NUMBER_BYTES {
+                    return Err(self.error("number token too long"));
+                }
             }
+        }
+        if self.pos - start > MAX_JSON_NUMBER_BYTES {
+            return Err(self.error("number token too long"));
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| self.error("bad number"))?;
@@ -508,6 +543,10 @@ impl<'a> Parser<'a> {
     }
 
     fn value(&mut self, depth: usize) -> Result<Json, String> {
+        self.nodes += 1;
+        if self.nodes > MAX_JSON_NODES {
+            return Err(self.error("too many JSON values"));
+        }
         if depth > MAX_DEPTH {
             return Err(self.error("nesting too deep"));
         }
@@ -524,13 +563,16 @@ impl<'a> Parser<'a> {
                         return Err(self.error("too many keys in one object"));
                     }
                     let key = self.string()?;
+                    if key.len() > MAX_JSON_KEY_BYTES {
+                        return Err(self.error("object key too long"));
+                    }
                     self.expect(b':')?;
                     let value = self.value(depth + 1)?;
                     // Duplicate keys are ambiguous (readers
                     // disagree on first-vs-last wins); a board
                     // file must not mean two boards at once.
                     if pairs.iter().any(|(k, _)| *k == key) {
-                        return Err(self.error(&format!("duplicate key {key:?}")));
+                        return Err(self.error("duplicate key"));
                     }
                     pairs.push((key, value));
                     match self.peek()? {
@@ -576,6 +618,7 @@ fn parse_json(text: &str) -> Result<Json, String> {
     let mut parser = Parser {
         bytes: text.as_bytes(),
         pos: 0,
+        nodes: 0,
     };
     let value = parser.value(0)?;
     parser.skip_ws();
@@ -710,8 +753,8 @@ pub fn deserialize_board(text: &str) -> Result<Board, String> {
             .get("kind")
             .and_then(Json::as_str)
             .ok_or_else(|| format!("widget {i}: missing kind"))?;
-        let kind = WidgetKind::from_id(kind_id)
-            .ok_or_else(|| format!("widget {i}: unknown kind {kind_id:?}"))?;
+        let kind =
+            WidgetKind::from_id(kind_id).ok_or_else(|| format!("widget {i}: unknown kind"))?;
         // Present-but-wrong-typed size refuses; only a
         // missing size defaults.
         let size = match w.get("size") {
@@ -719,7 +762,7 @@ pub fn deserialize_board(text: &str) -> Result<Board, String> {
                 let s = v
                     .as_str()
                     .ok_or_else(|| format!("widget {i}: size is not a string"))?;
-                WidgetSize::from_id(s).ok_or_else(|| format!("widget {i}: unknown size {s:?}"))?
+                WidgetSize::from_id(s).ok_or_else(|| format!("widget {i}: unknown size"))?
             }
             None => kind.default_size(),
         };
@@ -977,19 +1020,27 @@ pub fn load_board_or_recover(path: &Path, now_unix: i64) -> BoardLoad {
     match load_board(path) {
         Ok(board) => BoardLoad::Loaded(board),
         Err(error) => {
+            // Quarantine only a regular file load actually
+            // refused on content: renaming through a
+            // symlinked parent, a directory, or a `..` path
+            // would move a victim the loader refused to touch.
             let mut quarantined_to = None;
-            for attempt in 0..100u32 {
-                let suffix = if attempt == 0 {
-                    format!("corrupt-{now_unix}")
-                } else {
-                    format!("corrupt-{now_unix}-{attempt}")
-                };
-                let candidate = path.with_extension(suffix);
-                if std::fs::symlink_metadata(&candidate).is_err()
-                    && std::fs::rename(path, &candidate).is_ok()
-                {
-                    quarantined_to = Some(candidate);
-                    break;
+            if refuse_symlink(path, "quarantine").is_ok()
+                && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+            {
+                for attempt in 0..100u32 {
+                    let suffix = if attempt == 0 {
+                        format!("corrupt-{now_unix}")
+                    } else {
+                        format!("corrupt-{now_unix}-{attempt}")
+                    };
+                    let candidate = path.with_extension(suffix);
+                    if std::fs::symlink_metadata(&candidate).is_err()
+                        && std::fs::rename(path, &candidate).is_ok()
+                    {
+                        quarantined_to = Some(candidate);
+                        break;
+                    }
                 }
             }
             BoardLoad::Recovered {
@@ -1578,5 +1629,88 @@ mod proof24_tests {
             "spoof title survived serialize"
         );
         assert!(back.next_id <= crate::model::MAX_WIDGET_ID + 1);
+    }
+
+    #[test]
+    fn proof2211_json_budgets_and_quarantine_guard() {
+        // Node breadth budget within the byte cap.
+        let flood = format!("{{\"future\":[{}]}}", "0,".repeat(50_000) + "0");
+        let err = deserialize_board(&flood).unwrap_err();
+        assert!(err.len() < 200, "{err}");
+        // Long key / number token / unknown kind: refused
+        // with a short error, never echoed whole.
+        let long_key = format!("{{\"{}\":1}}", "k".repeat(5_000));
+        assert!(deserialize_board(&long_key).unwrap_err().len() < 200);
+        let long_num = format!("{{\"version\":{}}}", "1".repeat(5_000));
+        assert!(deserialize_board(&long_num).unwrap_err().len() < 200);
+        // Fraction/exponent digit runs hit the same cap.
+        let long_frac = format!("{{\"version\":1.{}}}", "1".repeat(5_000));
+        assert!(deserialize_board(&long_frac).unwrap_err().len() < 200);
+        let long_exp = format!("{{\"version\":1e{}}}", "1".repeat(5_000));
+        assert!(deserialize_board(&long_exp).unwrap_err().len() < 200);
+        let mut board = Board::starter();
+        board.widgets.truncate(1);
+        let text = serialize_board(&board).replace(
+            &format!("\"{}\"", board.widgets[0].kind.id()),
+            &format!("\"{}\"", "z".repeat(5_000)),
+        );
+        // String-token cap refuses it before kind lookup.
+        assert!(deserialize_board(&text).unwrap_err().len() < 200);
+        // Quarantine must not rename through a symlinked
+        // parent or move a directory.
+        #[cfg(unix)]
+        {
+            let base = std::env::temp_dir()
+                .join(format!("crabby-widgets-proof2211-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let real = base.join("real");
+            std::fs::create_dir_all(&real).unwrap();
+            std::fs::write(real.join("victim.json"), "keep").unwrap();
+            std::os::unix::fs::symlink(&real, base.join("linkdir")).unwrap();
+            let out = load_board_or_recover(&base.join("linkdir/victim.json"), 42);
+            assert!(
+                matches!(
+                    out,
+                    BoardLoad::Recovered {
+                        quarantined_to: None,
+                        ..
+                    }
+                ),
+                "{out:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(real.join("victim.json")).unwrap(),
+                "keep"
+            );
+            let dir_store = base.join("dirstore.json");
+            std::fs::create_dir_all(&dir_store).unwrap();
+            let out = load_board_or_recover(&dir_store, 42);
+            assert!(
+                matches!(
+                    out,
+                    BoardLoad::Recovered {
+                        quarantined_to: None,
+                        ..
+                    }
+                ),
+                "{out:?}"
+            );
+            assert!(dir_store.is_dir());
+            // Regular corrupt file still quarantines.
+            let corrupt = base.join("board.json");
+            std::fs::write(&corrupt, "{nope").unwrap();
+            let out = load_board_or_recover(&corrupt, 42);
+            assert!(
+                matches!(
+                    out,
+                    BoardLoad::Recovered {
+                        quarantined_to: Some(_),
+                        ..
+                    }
+                ),
+                "{out:?}"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }

@@ -27,19 +27,13 @@ pub(crate) fn draw_background(p: &mut Painter, w: f32, h: f32, design: &PaintDes
 /// corner radius so rows/fields can never paint square
 /// corners over the card edge. Pair with [`end_card`].
 pub(crate) fn begin_card(p: &mut Painter, r: Rect, radius: f32, fill: Color, glass: bool) {
-    if glass && fill.a < 255 {
-        p.glass_panel(r, radius, fill, 7.0);
-    } else {
-        p.rounded_rect(r, radius, fill);
-    }
-    p.push_rounded_clip(r, render::CornerRadii::uniform(radius));
+    crabby_suite_ui::chrome::begin_card(p, r, radius, fill, glass)
 }
 
 /// Finish a card begun with [`begin_card`]: pop the clip and
 /// stroke the hairline border over the contents' edge.
 pub(crate) fn end_card(p: &mut Painter, r: Rect, radius: f32, border: Color) {
-    p.pop_clip();
-    p.border(r, radius, 1.0, border);
+    crabby_suite_ui::chrome::end_card(p, r, radius, border)
 }
 
 /// Floating surface (dialog / overlay panel): shadow,

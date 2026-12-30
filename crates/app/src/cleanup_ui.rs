@@ -14,6 +14,12 @@ use std::sync::Arc;
 
 const CLEAN_VISIBLE: usize = 11;
 const CLEAN_ROW_H: f32 = 34.0;
+/// Bucket/count array size, derived from the category list
+/// itself: adding a category grows the arrays with `ALL`
+/// (and the exhaustive `category_slot` match then fails to
+/// compile until its slot is added) instead of `zip(ALL, …)`
+/// silently dropping the new category.
+const CATEGORY_COUNT: usize = CleanupCategory::ALL.len();
 
 /// One flattened row: a category header (Space toggles the
 /// whole category) or one candidate (Space toggles the item).
@@ -41,19 +47,36 @@ pub(crate) struct CleanupDlg {
 }
 
 impl CleanupDlg {
+    /// Slot of a category in `CleanupCategory::ALL` order.
+    fn category_slot(category: CleanupCategory) -> usize {
+        match category {
+            CleanupCategory::Temporary => 0,
+            CleanupCategory::Cache => 1,
+            CleanupCategory::Logs => 2,
+            CleanupCategory::Installers => 3,
+            CleanupCategory::OldLarge => 4,
+            CleanupCategory::EmptyFiles => 5,
+            CleanupCategory::EmptyFolders => 6,
+            CleanupCategory::BrokenSymlinks => 7,
+        }
+    }
+
     fn rows(&self) -> Vec<CleanRow> {
         let mut rows = Vec::new();
         let Some(report) = &self.report else {
             return rows;
         };
-        for category in CleanupCategory::ALL {
-            let items: Vec<usize> = report
-                .candidates
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.category == category)
-                .map(|(i, _)| i)
-                .collect();
+        // One pass bucketing candidates by category (candidate
+        // order kept within each bucket, headers in ALL order,
+        // empty categories skipped — exactly as the old
+        // scan-per-category form). rows() runs on every draw,
+        // click, and keypress, so it must not rescan a large
+        // candidate list once per category.
+        let mut buckets: [Vec<usize>; CATEGORY_COUNT] = std::array::from_fn(|_| Vec::new());
+        for (i, cand) in report.candidates.iter().enumerate() {
+            buckets[Self::category_slot(cand.category)].push(i);
+        }
+        for (category, items) in CleanupCategory::ALL.into_iter().zip(buckets) {
             if items.is_empty() {
                 continue;
             }
@@ -61,6 +84,23 @@ impl CleanupDlg {
             rows.extend(items.into_iter().map(CleanRow::Item));
         }
         rows
+    }
+
+    /// `(listed, checked)` candidate counts per category slot
+    /// (ALL order), in one pass. The draw path used to rescan
+    /// every candidate twice per visible category header.
+    fn category_counts(&self) -> [(usize, usize); CATEGORY_COUNT] {
+        let mut counts = [(0usize, 0usize); CATEGORY_COUNT];
+        if let Some(report) = &self.report {
+            for cand in &report.candidates {
+                let slot = &mut counts[Self::category_slot(cand.category)];
+                slot.0 += 1;
+                if self.checked.contains(&cand.path) {
+                    slot.1 += 1;
+                }
+            }
+        }
+        counts
     }
 
     fn clamp(&mut self) {
@@ -359,6 +399,10 @@ impl App {
             }
         }
         let rows = dlg.rows();
+        // Lazy: counts scan every candidate, so only pay for
+        // them when a category header is actually visible
+        // (a page of plain items needs no counts at all).
+        let mut category_counts: Option<[(usize, usize); CATEGORY_COUNT]> = None;
         for visible_row in 0..CLEAN_VISIBLE {
             let row_idx = dlg.scroll + visible_row;
             let Some(row) = rows.get(row_idx).copied() else {
@@ -373,16 +417,9 @@ impl App {
             match row {
                 CleanRow::Category(category) => {
                     let total = report.total_for(category);
-                    let checked_in_cat = report
-                        .candidates
-                        .iter()
-                        .filter(|c| c.category == category && dlg.checked.contains(&c.path))
-                        .count();
-                    let listed_in_cat = report
-                        .candidates
-                        .iter()
-                        .filter(|c| c.category == category)
-                        .count();
+                    let (listed_in_cat, checked_in_cat) = category_counts
+                        .get_or_insert_with(|| dlg.category_counts())
+                        [CleanupDlg::category_slot(category)];
                     let mark = if checked_in_cat == 0 {
                         "[ ]"
                     } else if checked_in_cat == listed_in_cat {
@@ -713,5 +750,61 @@ mod tests {
         dlg.selected = 1;
         dlg.toggle_selected();
         assert_eq!(dlg.checked.len(), 1);
+    }
+
+    #[test]
+    fn rows_and_counts_interleaved_categories() {
+        // Candidates interleaved across categories: headers in
+        // ALL order, candidate order kept inside each category,
+        // empty categories skipped.
+        let mut dlg = dlg_with(vec![
+            cand("/data/s.msi", CleanupCategory::Installers, 30),
+            cand("/data/a.tmp", CleanupCategory::Temporary, 10),
+            cand("/data/c.log", CleanupCategory::Logs, 5),
+            cand("/data/b.tmp", CleanupCategory::Temporary, 20),
+        ]);
+        let rows = dlg.rows();
+        let shape: Vec<String> = rows
+            .iter()
+            .map(|r| match r {
+                CleanRow::Category(c) => format!("H:{}", c.tag()),
+                CleanRow::Item(i) => format!("I:{i}"),
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                "H:temporary",
+                "I:1",
+                "I:3",
+                "H:logs",
+                "I:2",
+                "H:installers",
+                "I:0"
+            ]
+        );
+        dlg.checked.insert(PathBuf::from("/data/a.tmp"));
+        dlg.checked.insert(PathBuf::from("/data/s.msi"));
+        let counts = dlg.category_counts();
+        assert_eq!(
+            counts[CleanupDlg::category_slot(CleanupCategory::Temporary)],
+            (2, 1)
+        );
+        assert_eq!(
+            counts[CleanupDlg::category_slot(CleanupCategory::Logs)],
+            (1, 0)
+        );
+        assert_eq!(
+            counts[CleanupDlg::category_slot(CleanupCategory::Installers)],
+            (1, 1)
+        );
+        assert_eq!(
+            counts[CleanupDlg::category_slot(CleanupCategory::Cache)],
+            (0, 0)
+        );
+        // Slot order is ALL order.
+        for (slot, category) in CleanupCategory::ALL.into_iter().enumerate() {
+            assert_eq!(CleanupDlg::category_slot(category), slot);
+        }
     }
 }

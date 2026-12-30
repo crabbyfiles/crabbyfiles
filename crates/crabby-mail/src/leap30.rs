@@ -706,10 +706,10 @@ pub fn peer_freshness(last_seen_unix: i64, now_unix: i64) -> PeerFreshness {
     if last_seen_unix <= 0 {
         return PeerFreshness::Unknown;
     }
-    if last_seen_unix > now_unix + 86_400 {
+    if last_seen_unix > now_unix.saturating_add(86_400) {
         return PeerFreshness::Future;
     }
-    if now_unix - last_seen_unix > crate::pgp_surface::AUTOCRYPT_STALE_SECS {
+    if now_unix.saturating_sub(last_seen_unix) > crate::pgp_surface::AUTOCRYPT_STALE_SECS {
         PeerFreshness::Stale
     } else {
         PeerFreshness::Fresh
@@ -1378,5 +1378,12 @@ mod tests {
         assert_eq!(ready.rows[0].state, "stale");
         assert_eq!(ready.rows[1].state, "missing");
         assert_eq!(ready.recommendation, EncryptionRecommendation::Disable);
+    }
+
+    #[test]
+    fn peer_freshness_extremes_do_not_overflow() {
+        assert_eq!(peer_freshness(i64::MAX, i64::MAX), PeerFreshness::Fresh);
+        assert_eq!(peer_freshness(1, i64::MAX), PeerFreshness::Stale);
+        assert_eq!(peer_freshness(i64::MAX, i64::MIN), PeerFreshness::Future);
     }
 }

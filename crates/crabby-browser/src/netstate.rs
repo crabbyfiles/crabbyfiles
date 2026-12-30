@@ -371,10 +371,12 @@ fn default_path(request_path: &str) -> String {
 }
 
 fn is_trustworthy(parsed: &ParsedUrl) -> bool {
-    parsed.scheme == "https"
-        || parsed.host == "localhost"
-        || parsed.host == "127.0.0.1"
-        || parsed.host == "::1"
+    // The shared loopback judgement, not three spellings:
+    // sub.localhost, the whole 127.0.0.0/8 block and
+    // IPv4-mapped ::ffff:127.0.0.1 are potentially
+    // trustworthy for secure contexts and autofill, so
+    // Secure cookies set/sent there must agree.
+    parsed.scheme == "https" || crate::url::is_local_host(&parsed.host)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -797,48 +799,47 @@ impl CookieJar {
     }
 
     fn enforce_caps(&mut self, now: i64) {
-        self.purge_expired(now);
-        // Per-domain cap: evict oldest (lowest seq) first.
-        loop {
-            let mut counts: HashMap<&str, usize> = HashMap::new();
-            for c in &self.cookies {
-                *counts.entry(c.domain.as_str()).or_default() += 1;
-            }
-            let Some(over) = counts
-                .iter()
-                .find(|(_, &n)| n > MAX_COOKIES_PER_DOMAIN)
-                .map(|(d, _)| d.to_string())
-            else {
-                break;
-            };
-            if let Some(i) = self
-                .cookies
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.domain == over)
-                .min_by_key(|(_, c)| c.seq)
-                .map(|(i, _)| i)
-            {
-                self.cookies.remove(i);
-            } else {
-                break;
-            }
-        }
-        while self.cookies.len() > MAX_COOKIES {
-            if let Some(i) = self
-                .cookies
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, c)| c.seq)
-                .map(|(i, _)| i)
-            {
-                self.cookies.remove(i);
-            } else {
-                break;
-            }
-        }
+        Self::compact_cookies(&mut self.cookies, now);
     }
 
+    /// Drop expired cookies and evict down to the caps:
+    /// the survivor set `enforce_caps` keeps, factored out
+    /// so profile loading can compact a prefix of the file
+    /// to its survivors (see `deserialize`).
+    fn compact_cookies(cookies: &mut Vec<Cookie>, now: i64) {
+        cookies.retain(|c| c.expires_at.map(|e| e > now).unwrap_or(true));
+        if cookies.len() <= MAX_COOKIES_PER_DOMAIN {
+            return;
+        }
+        // One descending-seq pass decides every eviction:
+        // a cookie survives iff it is among its domain's
+        // newest MAX_COOKIES_PER_DOMAIN and among the
+        // newest MAX_COOKIES such survivors. The old loop
+        // rebuilt per-domain counts and removed one cookie
+        // per scan, which is quadratic on a crafted profile
+        // file holding far more cookies than the caps.
+        let mut order: Vec<usize> = (0..cookies.len()).collect();
+        order.sort_unstable_by_key(|&i| std::cmp::Reverse(cookies[i].seq));
+        let mut per_domain: HashMap<&str, usize> = HashMap::new();
+        let mut keep = vec![false; cookies.len()];
+        let mut kept = 0usize;
+        for i in order {
+            let domain = cookies[i].domain.as_str();
+            let count = per_domain.entry(domain).or_default();
+            if *count >= MAX_COOKIES_PER_DOMAIN || kept >= MAX_COOKIES {
+                continue;
+            }
+            *count += 1;
+            kept += 1;
+            keep[i] = true;
+        }
+        let mut index = 0usize;
+        cookies.retain(|_| {
+            let survives = keep[index];
+            index += 1;
+            survives
+        });
+    }
     fn matching<'a>(
         &'a self,
         parsed: &ParsedUrl,
@@ -968,8 +969,50 @@ impl CookieJar {
         out
     }
 
+    /// Duplicate identities: the later cookie replaces the
+    /// earlier, exactly as a wire re-set would, instead of
+    /// both being sent.
+    fn dedupe_cookies(cookies: Vec<Cookie>) -> Vec<Cookie> {
+        let mut seen: std::collections::HashSet<(String, String, String, Option<String>)> =
+            std::collections::HashSet::new();
+        let mut kept: Vec<Cookie> = cookies
+            .into_iter()
+            .rev()
+            .filter(|c| {
+                seen.insert((
+                    c.name.clone(),
+                    c.domain.clone(),
+                    c.path.clone(),
+                    c.partition_key.clone(),
+                ))
+            })
+            .collect();
+        kept.reverse();
+        kept
+    }
+
     pub fn deserialize(text: &str, now: i64) -> CookieJar {
         let mut jar = CookieJar::new();
+        // Bound memory on a crafted multi-megabyte profile
+        // file by periodically compacting the cookies read
+        // so far to their survivor set (duplicate-identity
+        // replacement plus both caps), never by keeping
+        // only the newest MAX_COOKIES raw lines: newer
+        // lines can collapse under the per-domain cap or
+        // duplicate replacement, so an older cookie a raw
+        // ring discarded may be exactly one every cap
+        // would have kept. A cookie evicted from a
+        // prefix's survivors can never re-enter -- later
+        // lines are only newer, duplicate replacement
+        // never shrinks the distinct-identity count, and
+        // the capped-survivor count never decreases -- so
+        // prefix compaction decides the same final set as
+        // selecting over the whole file. Compaction runs
+        // at most once per 512 lines past the cap, so the
+        // load stays linear-ish and pending stays within
+        // roughly MAX_COOKIES + 512 cookies.
+        let mut pending: Vec<Cookie> = Vec::with_capacity(MAX_COOKIES + 513);
+        let mut compact_at = MAX_COOKIES + 1;
         for line in text.lines() {
             if line.starts_with('#') || line.trim().is_empty() {
                 continue;
@@ -987,43 +1030,113 @@ impl CookieJar {
                 continue;
             };
             // A crafted/imported profile file gets the same
-            // invariants as the wire: no public-suffix domain
-            // cookies, no SameSite=None without Secure, bounded
-            // name+value, absolute path, no control bytes that
-            // could split a later `Cookie:` header.
+            // invariants as the wire: token cookie names,
+            // canonical lowercase domains, no public-suffix
+            // domain cookies, SameSite=None and Partitioned
+            // only with Secure, __Secure-/__Host- prefixes
+            // enforced, bounded name+value, absolute path
+            // without whitespace/control bytes that could
+            // split a later `Cookie:` header, and the same
+            // 400-day lifetime cap (a far-future expiry in
+            // the file is not an immortal cookie).
             let secure = f[5] == "1";
+            let host_only = f[3] == "1";
+            let lower_name = name.to_ascii_lowercase();
+            let partition_key = if f.len() >= 10 && f[9] != "-" {
+                // A malformed partition key must not silently
+                // become "unpartitioned" and escape CHIPS
+                // isolation.
+                match unesc(f[9]) {
+                    Some(key)
+                        if ((key.starts_with("http://") && key.len() > "http://".len())
+                            || (key.starts_with("https://") && key.len() > "https://".len()))
+                            && !key.chars().any(|c| c.is_control() || c.is_whitespace()) =>
+                    {
+                        Some(key)
+                    }
+                    _ => continue,
+                }
+            } else {
+                None
+            };
+            let domain_ok = !domain.is_empty()
+                && domain.len() <= 253
+                && domain == domain.to_lowercase()
+                && !domain.ends_with('.')
+                && if domain.contains(':') {
+                    domain.parse::<std::net::Ipv6Addr>().is_ok()
+                } else {
+                    domain.split('.').all(|label| {
+                        !label.is_empty()
+                            && label.len() <= 63
+                            && !label.starts_with('-')
+                            && !label.ends_with('-')
+                            && label
+                                .chars()
+                                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '+' | '=' | '$'))
+                    })
+                };
             if exp <= now
                 || name.is_empty()
-                || domain.is_empty()
+                || !domain_ok
                 || name.len() + value.len() > MAX_COOKIE_BYTES
                 || !path.starts_with('/')
-                || name.chars().any(|c| c.is_control() || c.is_whitespace())
+                || path.len() > 8192
+                || path.chars().any(|c| c.is_control() || c.is_whitespace())
+                || name.chars().any(|c| {
+                    c.is_control()
+                        || c.is_whitespace()
+                        || matches!(
+                            c,
+                            '(' | ')'
+                                | '<'
+                                | '>'
+                                | '@'
+                                | ','
+                                | ';'
+                                | ':'
+                                | '\\'
+                                | '"'
+                                | '/'
+                                | '['
+                                | ']'
+                                | '?'
+                                | '='
+                                | '{'
+                                | '}'
+                        )
+                })
                 || value.chars().any(|c| c.is_control() || c == ';')
-                || (f[3] != "1" && is_public_suffix(&domain))
+                || (!host_only && is_public_suffix(&domain))
                 || (f[7] == "none" && !secure)
+                || (partition_key.is_some() && !secure)
+                || (lower_name.starts_with("__secure-") && !secure)
+                || (lower_name.starts_with("__host-")
+                    && (!secure || !host_only || path != "/"))
+                || !matches!(f[3], "0" | "1")
+                || !matches!(f[5], "0" | "1")
+                || !matches!(f[6], "0" | "1")
+                || !matches!(f[7], "strict" | "lax" | "none")
+                || (f.len() == 12 && !matches!(f[11], "0" | "1"))
             {
                 continue;
             }
             jar.next_seq += 1;
-            jar.cookies.push(Cookie {
+            pending.push(Cookie {
                 name,
                 value,
                 domain,
-                host_only: f[3] == "1",
+                host_only,
                 path,
-                secure: f[5] == "1",
+                secure,
                 http_only: f[6] == "1",
                 same_site: match f[7] {
                     "strict" => SameSite::Strict,
                     "none" => SameSite::None,
                     _ => SameSite::Lax,
                 },
-                partition_key: if f.len() >= 10 && f[9] != "-" {
-                    unesc(f[9])
-                } else {
-                    None
-                },
-                expires_at: Some(exp),
+                partition_key,
+                expires_at: Some(exp.min(now.saturating_add(MAX_COOKIE_LIFETIME_SECS))),
                 seq: jar.next_seq,
                 // Pre-v3 lines recorded neither field: unknown
                 // set time + treated as explicit, so a restored
@@ -1037,7 +1150,13 @@ impl CookieJar {
                 },
                 same_site_explicit: f.len() != 12 || f[11] == "1",
             });
+            if pending.len() >= compact_at {
+                pending = Self::dedupe_cookies(pending);
+                Self::compact_cookies(&mut pending, now);
+                compact_at = pending.len() + 512;
+            }
         }
+        jar.cookies = Self::dedupe_cookies(pending);
         jar.enforce_caps(now);
         jar
     }
@@ -1375,6 +1494,10 @@ pub enum CacheDecision {
 
 pub const DEFAULT_CACHE_CAP_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_CACHE_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+/// Entry-count cap beside the byte cap: approx_bytes carries
+/// no per-entry overhead and each entry is one disk file, so
+/// a flood of tiny entries must still be bounded.
+pub const MAX_CACHE_ENTRIES: usize = 8_192;
 
 fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
@@ -1829,6 +1952,10 @@ impl HttpCache {
             for entry in self.entries.values().flat_map(|v| v.iter()) {
                 let _ = std::fs::remove_file(disk_path_for(dir, entry));
             }
+            // Orphans the in-memory map no longer knows (invalid
+            // or evicted-then-replanted files, stale write
+            // tmps) go too; foreign files stay.
+            sweep_cache_namespace(dir);
         }
         self.entries.clear();
         bytes
@@ -1850,31 +1977,59 @@ impl HttpCache {
                     continue;
                 }
                 let name = item.file_name().to_string_lossy().into_owned();
-                if !name.ends_with(".entry")
-                    || !name[..name.len() - 6]
-                        .chars()
-                        .all(|c| c.is_ascii_hexdigit())
-                {
+                // Orphan sweep, own namespace only: stale write
+                // tmps (a live writer's fresh tmp is left
+                // alone) are removed best-effort.
+                if is_cache_tmp_name(&name) {
+                    if cache_tmp_is_stale(&path) {
+                        let _ = std::fs::remove_file(&path);
+                    }
                     continue;
                 }
-                let Ok(bytes) = std::fs::read(&path) else {
+                if !is_cache_entry_name(&name) {
+                    continue; // foreign file: untouched
+                }
+                // A planted symlink in our namespace is removed
+                // as a link (remove_file never follows it to
+                // its target); directories/FIFOs are left.
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
                     continue;
                 };
-                if bytes.len() > MAX_CACHE_ENTRY_BYTES + 65536 {
+                if meta.file_type().is_symlink() {
+                    let _ = std::fs::remove_file(&path);
                     continue;
                 }
-                if let Some(mut entry) = decode_entry(&bytes) {
-                    // The file name must be the hash of its URL +
-                    // secondary key: a renamed/planted file
-                    // cannot shadow another variant.
-                    if disk_path_for(&canon, &entry) == path {
-                        // Entries written before key normalization
-                        // may carry a fragment/default port; the
-                        // map key and entry URL are the normalized
+                if !meta.is_file() {
+                    continue;
+                }
+                // Bounded single-open, no-follow read: an entry
+                // grown past the cap is never loaded whole. An
+                // own-namespace file that is oversized,
+                // undecodable, or hash-mismatched is an orphan
+                // and is swept; a valid entry is kept.
+                let Ok(Some(bytes)) = foundation::fs::read_bytes_bounded(
+                    &path,
+                    (MAX_CACHE_ENTRY_BYTES + 65536) as u64,
+                    false,
+                ) else {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                };
+                match decode_entry(&bytes) {
+                    Some(mut entry) if disk_path_for(&canon, &entry) == path => {
+                        // The file name is the hash of its URL +
+                        // secondary key: a renamed/planted file
+                        // cannot shadow another variant. Entries
+                        // written before key normalization may
+                        // carry a fragment/default port; the map
+                        // key and entry URL are the normalized
                         // form from here on.
                         entry.url = cache_key(&entry.url);
                         self.insert_variant(entry);
                         loaded += 1;
+                    }
+                    _ => {
+                        let _ = std::fs::remove_file(&path);
                     }
                 }
             }
@@ -2361,6 +2516,8 @@ impl HttpCache {
                 i += 1;
             }
         }
+        // Merged headers can grow the entry past either cap.
+        self.evict_to_cap();
         Some(out.with_age(now))
     }
 
@@ -2455,11 +2612,13 @@ impl HttpCache {
             }
             let _ = write_entry_file(dir, &out);
         }
+        // Merged headers can grow the entry past either cap.
+        self.evict_to_cap();
         true
     }
 
     fn evict_to_cap(&mut self) {
-        while self.bytes() > self.cap_bytes {
+        while self.bytes() > self.cap_bytes || self.len() > MAX_CACHE_ENTRIES {
             let victim = self
                 .entries
                 .iter()
@@ -2475,6 +2634,74 @@ impl HttpCache {
                 break;
             };
             self.remove_variant(&key, index);
+        }
+    }
+}
+
+/// A write tmp (`<hex>.entry.tmp<pid>`, see write_entry_file)
+/// older than this is an orphan from a crashed writer; a
+/// fresher one may belong to a live writer and is left alone.
+const CACHE_TMP_STALE_SECS: u64 = 24 * 60 * 60;
+
+fn is_cache_hex_stem(stem: &str) -> bool {
+    !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Own-namespace entry file: `<hex>.entry`.
+fn is_cache_entry_name(name: &str) -> bool {
+    name.strip_suffix(".entry").is_some_and(is_cache_hex_stem)
+}
+
+/// Own-namespace write tmp: `<hex>.entry.tmp<pid>`.
+fn is_cache_tmp_name(name: &str) -> bool {
+    match name.split_once(".entry.tmp") {
+        Some((stem, pid)) => {
+            is_cache_hex_stem(stem) && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// True only for a regular file or symlink whose mtime is
+/// more than [`CACHE_TMP_STALE_SECS`] old. A missing/future
+/// mtime leaves the file alone.
+fn cache_tmp_is_stale(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() && !meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    std::time::SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age.as_secs() > CACHE_TMP_STALE_SECS)
+}
+
+/// Remove every own-namespace file in `dir` (hex `.entry`
+/// regular files and symlink links, plus stale write tmps),
+/// best-effort. Foreign files, directories, and fresh tmps
+/// are untouched.
+fn sweep_cache_namespace(dir: &Path) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for item in read.flatten() {
+        let path = item.path();
+        if path.parent() != Some(dir) {
+            continue;
+        }
+        let name = item.file_name().to_string_lossy().into_owned();
+        if is_cache_entry_name(&name) {
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if meta.is_file() || meta.file_type().is_symlink() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        } else if is_cache_tmp_name(&name) && cache_tmp_is_stale(&path) {
+            let _ = std::fs::remove_file(&path);
         }
     }
 }
@@ -2806,13 +3033,23 @@ impl NetState {
         std::fs::create_dir_all(dir)?;
         let canon = dir.canonicalize()?;
         let cookie_file = canon.join("cookies.txt");
-        let cookies = std::fs::read_to_string(&cookie_file)
+        // Bounded loads: deserialize caps apply only after the
+        // read, so cap from bytes read (cookies 3000 x ~4 KiB
+        // worst case; HSTS 1024 entries). Over-cap/FIFO takes
+        // the existing empty-store fallback; strict UTF-8.
+        let cookies = foundation::fs::read_bytes_bounded(&cookie_file, 32 * 1024 * 1024, true)
+            .ok()
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
             .map(|text| CookieJar::deserialize(&text, now_unix()))
             .unwrap_or_default();
         let mut cache = HttpCache::default();
         cache.open_disk(&canon.join("cache"))?;
         let hsts_file = canon.join("hsts.txt");
-        let hsts = std::fs::read_to_string(&hsts_file)
+        let hsts = foundation::fs::read_bytes_bounded(&hsts_file, 1024 * 1024, true)
+            .ok()
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
             .map(|text| HstsStore::deserialize(&text, now_unix()))
             .unwrap_or_default();
         Ok(NetState {
@@ -3835,6 +4072,178 @@ mod tests {
     }
 
     #[test]
+    fn cache_disk_oversized_and_symlink_entries_skipped() {
+        // Chief bounded-read leg 3: open_disk must not load an
+        // over-cap entry whole, and a planted symlink entry
+        // must not be followed out of the cache dir.
+        let dir = std::env::temp_dir().join(format!("crabby-cache-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cache = HttpCache::default();
+        cache.open_disk(&dir).unwrap();
+        let h = headers(&[("Cache-Control", "max-age=600")]);
+        assert!(cache.store("https://e.com/ok", 200, &h, b"ok", NOW, false));
+        let big = std::fs::File::create(dir.join("aaaa.entry")).unwrap();
+        big.set_len((MAX_CACHE_ENTRY_BYTES + 65536 + 1) as u64)
+            .unwrap();
+        drop(big);
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside.bin");
+            std::fs::write(&outside, b"secret").unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("bbbb.entry")).unwrap();
+        }
+        let mut reopened = HttpCache::default();
+        assert_eq!(reopened.open_disk(&dir).unwrap(), 1);
+        assert!(matches!(
+            reopened.lookup("https://e.com/ok", NOW + 1),
+            CacheLookup::Fresh(_)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1611_cache_entry_count_cap_evicts_oldest() {
+        // Tiny entries stay far under the byte cap; the count
+        // cap alone must bound the flood, LRU-first. Inserted
+        // via insert_variant (no disk, no per-store eviction
+        // scan) so 8193 entries stay fast; store() reaches the
+        // same evict_to_cap.
+        let mut cache = HttpCache::new(DEFAULT_CACHE_CAP_BYTES);
+        for i in 0..=MAX_CACHE_ENTRIES {
+            cache.insert_variant(CacheEntry {
+                url: format!("https://e.com/{i}"),
+                status: 200,
+                headers: Vec::new(),
+                body: b"x".to_vec(),
+                stored_at: NOW + i as i64,
+                last_access: NOW + i as i64,
+                freshness_lifetime: 600,
+                etag: None,
+                last_modified: None,
+                must_revalidate: false,
+                initial_age: 0,
+                stale_while_revalidate: None,
+                stale_if_error: None,
+                no_cache_response: false,
+                authorized_reuse: false,
+                immutable: false,
+                vary_fields: Vec::new(),
+                vary_values: Vec::new(),
+            });
+        }
+        assert_eq!(cache.len(), MAX_CACHE_ENTRIES + 1);
+        cache.evict_to_cap();
+        assert_eq!(cache.len(), MAX_CACHE_ENTRIES);
+        assert!(matches!(
+            cache.lookup("https://e.com/0", NOW + MAX_CACHE_ENTRIES as i64 + 1),
+            CacheLookup::Miss
+        ));
+        assert!(matches!(
+            cache.lookup(
+                &format!("https://e.com/{MAX_CACHE_ENTRIES}"),
+                NOW + MAX_CACHE_ENTRIES as i64 + 1
+            ),
+            CacheLookup::Fresh(_)
+        ));
+    }
+
+    #[test]
+    fn chief1611_cache_orphan_sweep_open_and_clear() {
+        let dir = std::env::temp_dir().join(format!("crabby-cache-orphan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cache = HttpCache::default();
+        cache.open_disk(&dir).unwrap();
+        let h = headers(&[("Cache-Control", "max-age=600")]);
+        assert!(cache.store("https://e.com/ok", 200, &h, b"ok", NOW, false));
+        let valid_path = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "entry"))
+            .unwrap();
+        let valid_bytes = std::fs::read(&valid_path).unwrap();
+        drop(cache);
+
+        let set_old = |path: &std::path::Path| {
+            let file = std::fs::File::create(path).unwrap();
+            file.set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86400),
+            )
+            .unwrap();
+        };
+        // Own-namespace orphans: undecodable, hash-mismatched,
+        // oversized, stale write tmp.
+        std::fs::write(dir.join("deadbeef.entry"), b"junk").unwrap();
+        let mismatch = ["0000000000000001.entry", "0000000000000002.entry"]
+            .iter()
+            .map(|n| dir.join(n))
+            .find(|p| p != &valid_path)
+            .unwrap();
+        std::fs::write(&mismatch, &valid_bytes).unwrap();
+        let big = std::fs::File::create(dir.join("cccc.entry")).unwrap();
+        big.set_len((MAX_CACHE_ENTRY_BYTES + 65536 + 1) as u64)
+            .unwrap();
+        drop(big);
+        set_old(&dir.join("dddd.entry.tmp12345"));
+        // Kept: fresh tmp (possible live writer) and foreign
+        // files, including a non-hex .entry and an old
+        // non-hex tmp.
+        std::fs::write(dir.join("eeee.entry.tmp12345"), b"live").unwrap();
+        std::fs::write(dir.join("outside.bin"), b"secret").unwrap();
+        std::fs::write(dir.join("zzzz.entry"), b"foreign").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"foreign").unwrap();
+        set_old(&dir.join("zzzz.entry.tmp12345"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("outside.bin"), dir.join("bbbb.entry")).unwrap();
+
+        let mut reopened = HttpCache::default();
+        assert_eq!(reopened.open_disk(&dir).unwrap(), 1);
+        assert!(valid_path.exists(), "valid entry must survive the sweep");
+        assert!(matches!(
+            reopened.lookup("https://e.com/ok", NOW + 1),
+            CacheLookup::Fresh(_)
+        ));
+        for gone in ["deadbeef.entry", "cccc.entry", "dddd.entry.tmp12345"] {
+            assert!(!dir.join(gone).exists(), "{gone} should be swept");
+        }
+        assert!(!mismatch.exists(), "hash-mismatched entry should be swept");
+        #[cfg(unix)]
+        assert!(
+            std::fs::symlink_metadata(dir.join("bbbb.entry")).is_err(),
+            "symlink link itself should be swept"
+        );
+        for kept in [
+            "eeee.entry.tmp12345",
+            "outside.bin",
+            "zzzz.entry",
+            "notes.txt",
+            "zzzz.entry.tmp12345",
+        ] {
+            assert!(dir.join(kept).exists(), "{kept} must be untouched");
+        }
+        assert_eq!(std::fs::read(dir.join("outside.bin")).unwrap(), b"secret");
+
+        // clear() sweeps the same namespace: valid and orphan
+        // .entry files and stale tmps go, foreign/fresh stay.
+        std::fs::write(dir.join("deadbeef.entry"), b"junk").unwrap();
+        set_old(&dir.join("dddd.entry.tmp12345"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("outside.bin"), dir.join("bbbb.entry")).unwrap();
+        reopened.clear();
+        assert!(reopened.is_empty());
+        for gone in ["deadbeef.entry", "dddd.entry.tmp12345"] {
+            assert!(!dir.join(gone).exists(), "{gone} should be cleared");
+        }
+        assert!(!valid_path.exists(), "valid entry should be cleared");
+        #[cfg(unix)]
+        assert!(std::fs::symlink_metadata(dir.join("bbbb.entry")).is_err());
+        for kept in ["eeee.entry.tmp12345", "outside.bin", "zzzz.entry"] {
+            assert!(dir.join(kept).exists(), "{kept} must survive clear");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn http_date_hostile_and_two_digit_years() {
         // Impossible calendar dates are invalid, not rolled over.
         assert_eq!(parse_http_date("Sun, 31 Feb 2027 08:49:37 GMT"), None);
@@ -4048,6 +4457,133 @@ mod tests {
                 .as_deref(),
             Some("ok=1")
         );
+    }
+
+    #[test]
+    fn cookie_deserialize_prefix_partition_duplicate_and_lifetime() {
+        let far = NOW + 100 * 365 * 86400;
+        let text = format!(
+            "# crabby-cookies v3\n\
+             __Host-sid\t1\texample.com\t0\t/\t1\t0\tlax\t{far}\t-\t{NOW}\t1\n\
+             __Secure-sid\t1\texample.com\t1\t/\t0\t0\tlax\t{far}\t-\t{NOW}\t1\n\
+             bad=name\t1\texample.com\t1\t/\t0\t0\tlax\t{far}\t-\t{NOW}\t1\n\
+             part\t1\texample.com\t1\t/\t0\t0\tlax\t{far}\thttps://top.example\t{NOW}\t1\n\
+             broken\t1\texample.com\t1\t/\t1\t0\tlax\t{far}\t%zz\t{NOW}\t1\n\
+             upper\t1\tEXAMPLE.com\t1\t/\t0\t0\tlax\t{far}\t-\t{NOW}\t1\n\
+             dup\told\texample.com\t1\t/\t0\t0\tlax\t{far}\t-\t{NOW}\t1\n\
+             dup\tnew\texample.com\t1\t/\t0\t0\tlax\t{far}\t-\t{NOW}\t1\n"
+        );
+        let jar = CookieJar::deserialize(&text, NOW);
+        assert_eq!(jar.len(), 1, "{:?}", jar.snapshot());
+        assert_eq!(
+            jar.cookie_header("https://example.com/", &ctx_nav(), NOW)
+                .as_deref(),
+            Some("dup=new")
+        );
+        // The 400-day cap applies on load too.
+        let later = NOW + MAX_COOKIE_LIFETIME_SECS + 1;
+        assert_eq!(jar.cookie_header("https://example.com/", &ctx_nav(), later), None);
+    }
+
+    #[test]
+    fn cookie_deserialize_ring_keeps_newest_within_caps() {
+        // Far more valid lines than the caps: only the
+        // newest survive, per-domain cap included.
+        let mut text = String::from("# crabby-cookies v3\n");
+        for i in 0..(MAX_COOKIES + 500) {
+            text.push_str(&format!(
+                "c{i}\tv\td{}.example\t1\t/\t0\t0\tlax\t{}\t-\t{NOW}\t1\n",
+                i % 10,
+                NOW + 3600
+            ));
+        }
+        let jar = CookieJar::deserialize(&text, NOW);
+        assert!(jar.len() <= MAX_COOKIES);
+        let names: Vec<String> = jar.snapshot().into_iter().map(|c| c.name).collect();
+        assert!(names.contains(&format!("c{}", MAX_COOKIES + 499)));
+        assert!(!names.contains(&"c0".to_string()));
+    }
+
+    #[test]
+    fn remy_2535_cookie_compaction_keeps_survivors() {
+        // Newer lines collapsing under the per-domain cap
+        // must not discard older cookies every cap keeps:
+        // 100 older cookies on distinct domains, then
+        // MAX_COOKIES newest distinct cookies on one
+        // domain, selects the 100 older plus that domain's
+        // newest MAX_COOKIES_PER_DOMAIN.
+        let mut text = String::from("# crabby-cookies v3\n");
+        for i in 0..100 {
+            text.push_str(&format!(
+                "old{i}\tv\td{i}.example\t1\t/\t0\t0\tlax\t{}\t-\t{NOW}\t1\n",
+                NOW + 3600
+            ));
+        }
+        for i in 0..MAX_COOKIES {
+            text.push_str(&format!(
+                "c{i}\tv\tbulk.example\t1\t/\t0\t0\tlax\t{}\t-\t{NOW}\t1\n",
+                NOW + 3600
+            ));
+        }
+        let jar = CookieJar::deserialize(&text, NOW);
+        assert_eq!(jar.len(), 100 + MAX_COOKIES_PER_DOMAIN);
+        let names: Vec<String> = jar.snapshot().into_iter().map(|c| c.name).collect();
+        for i in 0..100 {
+            assert!(names.contains(&format!("old{i}")), "old{i} lost");
+        }
+        assert!(names.contains(&format!("c{}", MAX_COOKIES - 1)));
+        assert!(names.contains(&format!("c{}", MAX_COOKIES - MAX_COOKIES_PER_DOMAIN)));
+        assert!(!names.contains(&format!("c{}", MAX_COOKIES - MAX_COOKIES_PER_DOMAIN - 1)));
+        // Duplicate form: MAX_COOKIES copies of one
+        // identity collapse to the newest copy, so the
+        // 100 older distinct cookies all survive too.
+        let mut text = String::from("# crabby-cookies v3\n");
+        for i in 0..100 {
+            text.push_str(&format!(
+                "old{i}\tv\td{i}.example\t1\t/\t0\t0\tlax\t{}\t-\t{NOW}\t1\n",
+                NOW + 3600
+            ));
+        }
+        for i in 0..MAX_COOKIES {
+            text.push_str(&format!(
+                "dup\tv{i}\tbulk.example\t1\t/\t0\t0\tlax\t{}\t-\t{NOW}\t1\n",
+                NOW + 3600
+            ));
+        }
+        let jar = CookieJar::deserialize(&text, NOW);
+        assert_eq!(jar.len(), 101);
+        assert_eq!(
+            jar.cookie_header("https://bulk.example/", &ctx_nav(), NOW)
+                .as_deref(),
+            Some(format!("dup=v{}", MAX_COOKIES - 1).as_str())
+        );
+        // A single-label top level mints an 8-byte
+        // `http://a` partition key; it must survive load.
+        let text = format!(
+            "# crabby-cookies v3\npart\t1\texample.com\t1\t/\t1\t0\tlax\t{}\thttp://a\t{NOW}\t1\n",
+            NOW + 3600
+        );
+        assert_eq!(CookieJar::deserialize(&text, NOW).len(), 1);
+    }
+
+    #[test]
+    fn secure_cookie_loopback_spellings_are_trustworthy() {
+        for url in [
+            "http://sub.localhost/",
+            "http://127.0.0.2/",
+            "http://[::ffff:127.0.0.1]/",
+        ] {
+            let mut jar = CookieJar::new();
+            assert!(
+                jar.store_from_header(url, "sid=1; Secure; Path=/", &ctx_nav(), NOW),
+                "{url}"
+            );
+            assert_eq!(
+                jar.cookie_header(url, &ctx_nav(), NOW).as_deref(),
+                Some("sid=1"),
+                "{url}"
+            );
+        }
     }
 
     #[test]
@@ -5411,6 +5947,18 @@ mod tests {
         let mut bytes = encode_entry(&entry);
         bytes.push(0);
         assert!(decode_entry(&bytes).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1511_over_cap_hsts_loads_empty() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-netstate-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hsts.txt"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+        let state = NetState::open(&dir).unwrap();
+        assert!(state.hsts.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

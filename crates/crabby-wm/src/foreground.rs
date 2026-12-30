@@ -183,10 +183,21 @@ pub fn render(
 }
 
 /// What this producer last published, for [`should_publish`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Published {
     pub app: Option<String>,
     pub epoch_secs: u64,
+}
+
+// The app identity is session activity data; Debug output
+// (logs, panic messages) must not carry it.
+impl std::fmt::Debug for Published {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Published")
+            .field("app", &self.app.as_ref().map(|_| "<redacted>"))
+            .field("epoch_secs", &self.epoch_secs)
+            .finish()
+    }
 }
 
 /// Pure refresh decision for a watching producer: publish
@@ -245,6 +256,14 @@ pub fn publish(
     updated_epoch_secs: u64,
 ) -> Result<PathBuf, String> {
     let text = render(app, writer_pid, updated_epoch_secs)?;
+    // Cap the path before the per-component stat walk (and
+    // before any error echoes it): a forged megabyte path
+    // with tens of thousands of components must not turn
+    // publish into an unbounded stat/alloc loop. 4096 bytes
+    // is the usual PATH_MAX; a real seam path is far shorter.
+    if path.as_os_str().len() > 4096 || path.components().count() > 128 {
+        return Err("seam path is implausibly long; refusing".into());
+    }
     if path.file_name().is_none() {
         return Err(format!("{} has no file name; refusing", path.display()));
     }
@@ -1019,5 +1038,21 @@ mod wm8_tests {
         let err = render(Some(&huge), 7, 1).unwrap_err();
         assert!(err.len() < 200, "unbounded identity echoed: {}", err.len());
         assert!(err.contains("1000000 bytes"), "{err}");
+    }
+    #[test]
+    fn huge_seam_path_refused_with_bounded_error() {
+        let huge = PathBuf::from(format!("/{}/seam.txt", "a/".repeat(100_000)));
+        let err = publish(&huge, None, 7, 1).unwrap_err();
+        assert!(err.len() < 200, "unbounded path echoed: {}", err.len());
+    }
+    #[test]
+    fn published_debug_redacts_app_identity() {
+        let published = Published {
+            app: Some("SecretApp".into()),
+            epoch_secs: 7,
+        };
+        let shown = format!("{published:?}");
+        assert!(!shown.contains("SecretApp"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
     }
 }

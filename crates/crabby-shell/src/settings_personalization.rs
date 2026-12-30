@@ -1296,10 +1296,12 @@ impl TaskbarSettings {
                 format!("{} pins, max {MAX_PINS}", self.pins.len()),
             );
         }
-        let mut seen: Vec<&str> = Vec::new();
+        // Hash set (chief1111): validate walks the pub list
+        // past MAX_PINS, so the Vec scan was quadratic.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for pin in &self.pins {
             check_app_id(errors, "personalization.taskbar.pins", &pin.app_id);
-            if seen.contains(&pin.app_id.as_str()) {
+            if seen.contains(pin.app_id.as_str()) {
                 err(
                     errors,
                     "personalization.taskbar.pins",
@@ -1307,7 +1309,7 @@ impl TaskbarSettings {
                     format!("{} is pinned twice", pin.app_id),
                 );
             }
-            seen.push(&pin.app_id);
+            seen.insert(pin.app_id.as_str());
             // Pin labels are display text, not names the platform
             // resolves: backslashes/quotes are fine, controls are not.
             if pin.label.trim().is_empty()
@@ -1808,10 +1810,10 @@ impl PersonalizationSettings {
                 ),
             );
         }
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for o in &self.app_overrides {
             check_app_id(&mut errors, "personalization.app_overrides", &o.app_id);
-            if seen.contains(&o.app_id.as_str()) {
+            if seen.contains(o.app_id.as_str()) {
                 err(
                     &mut errors,
                     "personalization.app_overrides",
@@ -1819,7 +1821,7 @@ impl PersonalizationSettings {
                     format!("{} has two overrides", o.app_id),
                 );
             }
-            seen.push(&o.app_id);
+            seen.insert(o.app_id.as_str());
             if o.theme.is_none() && o.accent.is_none() {
                 err(
                     &mut errors,
@@ -2369,12 +2371,13 @@ impl PersonalizationSettings {
         // Duplicate keys: first value wins (proof30), so an
         // appended duplicate cannot expose lock-screen
         // notifications / recent apps or disable reduce-motion.
-        let mut seen_keys: Vec<&str> = Vec::new();
+        // Seen-set: pairs are caller-supplied and unknown
+        // keys are inserted too (quadratic Vec scan).
+        let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for (key, value) in pairs {
-            if seen_keys.contains(&key) {
+            if !seen_keys.insert(key) {
                 continue;
             }
-            seen_keys.push(key);
             let v = value.trim();
             match key {
                 "personalization.theme" => {
@@ -4637,12 +4640,7 @@ fn run_argv(
 }
 
 fn last_line(text: &str) -> String {
-    text.trim()
-        .lines()
-        .last()
-        .unwrap_or("no output")
-        .trim()
-        .to_string()
+    foundation::text::last_line_or_no_output(text)
 }
 
 /// A path safe to hand to a desktop tool: absolute, bounded, no
@@ -7101,5 +7099,40 @@ mod proof26_tests {
             s.app_overrides
         );
         assert_eq!(s.app_overrides[0].theme, Some(ThemeMode::Dark));
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_validate_duplicate_pins_and_overrides_past_cap() {
+        let mut s = PersonalizationSettings::default();
+        s.taskbar.pins = (0..5000)
+            .map(|i| PinnedApp {
+                app_id: format!("app{}", i % 10),
+                label: "App".into(),
+            })
+            .collect();
+        s.app_overrides = (0..5000)
+            .map(|i| AppThemeOverride {
+                app_id: format!("app{}", i % 10),
+                theme: Some(ThemeMode::Dark),
+                accent: None,
+            })
+            .collect();
+        let errors = s.validate();
+        assert_eq!(
+            errors.iter().filter(|e| e.code == "duplicate_pin").count(),
+            4990
+        );
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|e| e.code == "duplicate_override")
+                .count(),
+            4990
+        );
     }
 }

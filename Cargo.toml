@@ -47,6 +47,7 @@ members = [
     "crates/crabby-agent-host",
     "crates/crabby-wm",
     "crates/crabby-login",
+    "crates/crabby-redact",
     "crates/crabby-widgets",
     "crates/crabby-nearby-jni",
     "crates/crabby-browser-jni",

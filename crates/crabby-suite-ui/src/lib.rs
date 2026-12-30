@@ -18,16 +18,18 @@
 //!   alpha scaling; the single owner replacing the per-app
 //!   `hover_fade` / `hover_fill` copies.
 //! * [`tokens`] — shared token-plus-offset helpers
-//!   ([`space_token`] / [`icon_token`] / [`sidebar_token`]
-//!   density-scaled, [`type_token`] nominal, [`elevation`]
-//!   shadow scale,
+//!   ([`space_token`] / [`icon_token`] / [`sidebar_token`] /
+//!   [`control_token`] density-scaled, [`type_token`] nominal,
+//!   [`elevation`] shadow scale,
 //!   [`shadow_alpha`] elevation
 //!   opacity scale, [`scrim_alpha`] / [`wash_alpha`] overlay
 //!   opacity scales, [`stroke`] stroke-width scale,
 //!   [`content`] content max-width scale, [`breakpoint`]
 //!   layout-threshold scale, [`dialog`] dialog
 //!   size scale, [`panel_size`] panel/card
-//!   size scale, [`row_pitch`] row pitch scale)
+//!   size scale, [`row_pitch`] row pitch scale,
+//!   [`border_alpha`] / [`ink_alpha`] stroke and text
+//!   opacity scales)
 //!   replacing the per-app copies, mirroring
 //!   [`radius_token`].
 //!
@@ -57,6 +59,9 @@
 //! `sidebar.width.*` is the density-scaled `sidebar_w` on
 //! [`Metrics`] (232 nominal; [`sidebar_token`] maps a
 //! nominal sidebar width onto it preserving its offset);
+//! `control.height.*` is [`control_token`] (chip/control/
+//! tab/row bands from [`density::Metrics`], nominal height
+//! plus scaled offset, current look only);
 //! `elevation.*` is the [`elevation`] shadow scale in
 //! [`tokens`] (nominal offset/blur pairs; the painter applies
 //! UI scale, colour/alpha stay per-surface);
@@ -132,11 +137,12 @@ pub use palette::{
 };
 pub use png::{adler32, crc32, encode_png_argb, encode_png_rgba, png_chunk};
 pub use tokens::{
-    breakpoint, breakpoint_token, content, content_token, dialog, dialog_token, elevation,
-    elevation_token, icon_token, icon_token_with, panel_size, panel_token, row_pitch,
-    row_pitch_token, row_pitch_token_with, scrim_alpha, shadow_alpha, sidebar_token,
-    sidebar_token_with, space_token, space_token_with, stroke, stroke_token, type_token,
-    type_token_with, wash_alpha, DialogSize, Elevation,
+    border_alpha, breakpoint, breakpoint_token, content, content_token, control_token,
+    control_token_with, dialog, dialog_token, elevation, elevation_token, icon_token,
+    icon_token_with, ink_alpha, panel_size, panel_token, row_pitch, row_pitch_token,
+    row_pitch_token_with, scrim_alpha, shadow_alpha, sidebar_token, sidebar_token_with,
+    space_token, space_token_with, stroke, stroke_token, type_token, type_token_with, wash_alpha,
+    DialogSize, Elevation,
 };
 pub use ui::{Density, DensityMetrics, UiScaleSettings};
 
@@ -166,6 +172,8 @@ mod token_tests {
             radius_token_with,
             space_token,
             space_token_with,
+            control_token,
+            control_token_with,
             type_token,
             type_token_with,
             elevation_token,
@@ -190,6 +198,8 @@ mod token_tests {
             shadow_alpha::CARD,
             scrim_alpha::MEDIUM,
             wash_alpha::TINT,
+            border_alpha::STANDARD,
+            ink_alpha::STRONG,
         );
         let _ = type_scale::BODY;
         let _ = app_palette(ThemeKind::Light);
@@ -209,9 +219,11 @@ mod token_tests {
             assert_ne!(pal.accent_ink, pal.on_accent, "{kind:?} Pal");
             assert_ne!(app.accent_ink, app.on_accent, "{kind:?} AppPalette");
             // OsTokens: accent_ink is the legacy on_accent alias
-            // (opposite meaning) and matches Pal::on_accent.
+            // (opposite meaning). Its on_accent is contrast-
+            // chosen against the raw accent (proof2211), while
+            // Pal deepens the accent so white clears AA there.
             assert_eq!(os.accent_ink, os.on_accent, "{kind:?} OsTokens alias");
-            assert_eq!(os.on_accent, pal.on_accent, "{kind:?} on-accent agrees");
+            assert!(os.on_accent.contrast_ratio(os.accent) >= 4.5, "{kind:?} AA");
             assert_ne!(os.accent_ink, pal.accent_ink, "{kind:?} opposite meanings");
         }
     }

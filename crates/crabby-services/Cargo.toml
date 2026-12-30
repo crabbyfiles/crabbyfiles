@@ -10,6 +10,7 @@ name = "crabby-services"
 path = "src/main.rs"
 
 [dependencies]
+crabby-redact = { path = "../crabby-redact" }
 foundation = { path = "../foundation" }
 platform = { path = "../platform" }
 render = { path = "../render" }

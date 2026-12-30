@@ -319,7 +319,9 @@ impl TrayStore {
         if lines.next() != Some("crabby-tray-prefs\t1") {
             return;
         }
-        let mut seen_prefs: Vec<String> = Vec::new();
+        // Hash set (chief1111): 16384 pref lines rescanned
+        // the seen Vec per line.
+        let mut seen_prefs: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut seen_order = false;
         for line in lines.take(16384) {
             let p: Vec<&str> = line.split('\t').collect();
@@ -331,7 +333,7 @@ impl TrayStore {
                     if let Some(id) = clean_id(&unesc(id)) {
                         if !seen_prefs.contains(&id) {
                             if let Some(v) = TrayVisibility::parse(v) {
-                                seen_prefs.push(id.clone());
+                                seen_prefs.insert(id.clone());
                                 self.set_visibility(&id, v);
                             }
                         }
@@ -341,23 +343,23 @@ impl TrayStore {
                     // Dedupe preserving first occurrence: a
                     // planted `order a,a,a` must not render
                     // icon `a` three times in the layout.
-                    let mut seen: Vec<String> = Vec::new();
+                    // Hash sets (chief1111): one planted order
+                    // line carries unbounded ids, and the Vec
+                    // contains dedupe/filter was quadratic in
+                    // it. First occurrence order is unchanged.
+                    let mut seen: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
                     let wanted: Vec<String> = v
                         .split(',')
                         .map(unesc)
                         .filter_map(|id| clean_id(&id))
-                        .filter(|id| {
-                            if seen.contains(id) {
-                                false
-                            } else {
-                                seen.push(id.clone());
-                                true
-                            }
-                        })
+                        .filter(|id| seen.insert(id.clone()))
                         .collect();
+                    let known: std::collections::HashSet<&str> =
+                        self.order.iter().map(|id| id.as_str()).collect();
                     let mut next: Vec<String> = wanted
                         .into_iter()
-                        .filter(|id| self.order.contains(id))
+                        .filter(|id| known.contains(id.as_str()))
                         .collect();
                     if next.is_empty() {
                         // Malformed/unknown-only order does not
@@ -365,8 +367,9 @@ impl TrayStore {
                         continue;
                     }
                     seen_order = true;
+                    let in_next: std::collections::HashSet<String> = next.iter().cloned().collect();
                     for id in &self.order {
-                        if !next.contains(id) {
+                        if !in_next.contains(id) {
                             next.push(id.clone());
                         }
                     }
@@ -1302,5 +1305,45 @@ mod proof33_tests {
             TrayAction::ActivateApp("app-a".into()),
             "attention must surface and click"
         );
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_prefs_first_wins_and_order_dedupe_at_scale() {
+        let mut store = TrayStore::new();
+        for id in ["a", "b", "c"] {
+            store
+                .register(TrayIcon {
+                    id: id.into(),
+                    app_id: id.into(),
+                    label: id.into(),
+                    tooltip: String::new(),
+                    state: TrayState::Passive,
+                    badge: 0,
+                })
+                .unwrap();
+        }
+        let mut text = String::from("crabby-tray-prefs\t1\n");
+        // First pref wins; a malformed first value does not
+        // claim the id. (a/b come before the filler: stored
+        // prefs cap at MAX_TRAY_PREFS, so filler first would
+        // crowd them out -- pre-existing bounded semantics.)
+        text.push_str("pref\ta\thide\npref\ta\tshow\n");
+        text.push_str("pref\tb\tbogus\npref\tb\tshow\n");
+        for i in 0..5000 {
+            text.push_str(&format!("pref\ticon{i}\thide\n"));
+        }
+        text.push_str("pref\ta\tshow\n");
+        // Order line: duplicates and unknowns collapse,
+        // missing registered icons append in store order.
+        text.push_str("order\tc,c,unknown,a\n");
+        store.load_prefs_text(&text);
+        assert_eq!(store.visibility("a"), TrayVisibility::Hide);
+        assert_eq!(store.visibility("b"), TrayVisibility::Show);
+        assert_eq!(store.order, ["c", "a", "b"]);
     }
 }

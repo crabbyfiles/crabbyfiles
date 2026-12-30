@@ -22,7 +22,7 @@ audited pure-Rust crypto — no C, no frameworks, no webview.** We wrote the
 platform layer, renderer, text engine, TLS 1.3, SSH, archive/image/PDF
 codecs, and even the WASM plugin interpreter ourselves; cryptographic
 primitives (SHA-2/HMAC/HKDF, AES-GCM, ChaCha20-Poly1305, X25519, Ed25519)
-are the audited RustCrypto/dalek crates, exact-pinned and allowlisted in CI
+are the audited RustCrypto/dalek crates, exact-pinned and allowlisted
 ([ADR 0002](docs/adr/0002-pure-rust-dependencies.md),
 [dependency audit](docs/DEPENDENCY_AUDIT.md)). No telemetry, no ads, no account.
 
@@ -37,21 +37,27 @@ for **Windows x64 and Linux x86_64**, plus an **unsigned macOS beta**
 SHA-256 first, then on macOS right-click the app → Open on first launch).
 The macOS beta is not Developer ID signed or notarized and has not yet
 been run on a real Mac by us; CI GUI smoke on an Apple Silicon runner
-passes. See the [direct download links](#download) for the suite and
+passed. See the [direct download links](#download) for the suite and
 individual apps.
-The agent API catalog carries **1,295 typed actions**; there are
-**51 crates** (50 workspace + quarantined `tls-rustls`) and
-**3,210 screenshots** in [`screenshots/`](screenshots/README.md), organized
+The agent API catalog count is **unreconciled**: the facade catalog
+pin (`CATALOG_PIN` in `crates/crabby-agent/src/apps.rs`, measured
+2026-12-26) records **1,305 descriptors**, while the bus, host and
+ttev registries still assert **1,295**; which number a real client
+sees is recorded as owed in
+[`docs/TESTING_BACKLOG.md`](docs/TESTING_BACKLOG.md), so neither
+figure is presented here as settled. There are
+**52 crates** (51 workspace + quarantined `tls-rustls`) and
+**3,238 screenshots** in [`screenshots/`](screenshots/README.md), organized
 by OS function and verified in Light, Dark and Glass. Signing, standalone
 installers, and real-Mac, Wayland-compositor and real-LAN proof are still
-owed. Catalog and screenshot counts re-measured on `main` 2026-12-20.
+owed. Screenshot count (3,238 PNGs) recounted on `main` 2026-12-29.
 Crabby is built by AI agents under human direction — see the disclosure below.
 
 | Platform | State |
 |---|---|
 | Linux (X11) | Working, screenshot- and test-verified |
 | Windows 11 | Runs on real hardware; double-click/single-instance/title proven in Windows CI; large-profile indexer retest pending |
-| macOS | Unsigned beta in v0.2.0 (Apple Silicon arm64 + Intel x86_64); CI GUI smoke passes; real-Mac Retina/Gatekeeper/Finder checks pending |
+| macOS | Unsigned beta in v0.2.0 (Apple Silicon arm64 + Intel x86_64); CI GUI smoke passed; real-Mac Retina/Gatekeeper/Finder checks pending |
 | Linux (Wayland) | Native client verified against a mock compositor; not yet on a real compositor |
 
 ## The suite
@@ -426,7 +432,9 @@ development (ISO boot-tested); compatibility via Proton/Wine and seamless
 VM fallback is planned; an own Rust kernel is long-term research, sequenced
 last and never blocking launch.
 
-Agents operate Crabby through **1,295 typed actions** — semantic operations
+Agents operate Crabby through typed actions (catalog count
+unreconciled: 1,305 facade descriptors vs 1,295 in the bus, host
+and ttev registries, reconciliation owed) — semantic operations
 with verification, not screenshot-clicking — behind deny-by-default
 permissions, host-owned sessions, confirmation tokens bound to plans,
 audit logs and undo. See [docs/AGENT_API.md](docs/AGENT_API.md) and
@@ -436,7 +444,7 @@ audit logs and undo. See [docs/AGENT_API.md](docs/AGENT_API.md) and
 
 Own platform layer, renderer, text engine and widgets in pure Rust;
 audited pure-Rust dependencies only, exact-pinned with justification and
-cargo-audit per dependency. 51 crates (50 workspace + quarantined
+cargo-audit per dependency. 52 crates (51 workspace + quarantined
 `tls-rustls`): the explorer and engine, 19 suite
 apps, shell, Settings, system tools and the agent API. Design tokens are
 shared between the OS and [crabbyfiles.com](https://crabbyfiles.com) so the
@@ -520,10 +528,12 @@ cargo test --workspace
 ```
 
 `EXPLORER_START_DIR=/path` chooses the starting folder.
-CI (`.github/workflows/ci.yml`) runs fmt + the full test suite +
-dependency allowlist + `cargo audit` on Linux and builds a native
-release binary on
-Linux, Windows, and macOS for every push to `main`.
+The CI workflow (`.github/workflows/ci.yml`) is defined to run fmt +
+the full test suite + dependency allowlist + `cargo audit` on Linux
+and build a native release binary on Linux, Windows, and macOS. The
+workflow is currently disabled, so pushes to `main` do not trigger
+it (the last workflow runs were on 2026-12-26); run the tests
+locally as above until it is re-enabled.
 
 Packaging: Nix flake (`nix run github:crabbyfiles/crabbyfiles`,
 or `nix profile install github:crabbyfiles/crabbyfiles`; not yet
@@ -545,9 +555,9 @@ submission/update procedure: [`docs/PACKAGING.md`](docs/PACKAGING.md).
 - `docs/ECOSYSTEM.md` — Rust GUI collaborators and principles
 - `docs/spec/BLUEPRINT.md` — full product blueprint
 - `docs/spec/FEATURES.md` — researched feature catalogue
-- `docs/ARCHITECTURE.md` — crate map (50 workspace crates), dependency policy, honest status
+- `docs/ARCHITECTURE.md` — crate map, dependency policy, honest status (its crate and action figures predate the 2026-12-29 recount and are pending refresh)
 - `docs/AGENT_API.md` — agent-native semantic API (deny-by-default registry)
-- `screenshots/README.md` — 3,210 screenshots organized by OS function
+- `screenshots/README.md` — 3,238 screenshots organized by OS function
 - `docs/USER_GUIDE.md` — features and keyboard shortcuts
 - `docs/PERFORMANCE.md` — measured numbers and caveats
 - `docs/PRIVACY.md` — what does and doesn't leave your machine
@@ -572,7 +582,8 @@ CrabbyFiles is an **AI/agent-driven project**, disclosed plainly:
   website, and outreach, and operates the project's accounts under
   Roshan's direction.
 - Verification is **not** line-by-line human review. It rests on the
-  test suite, CI across Linux/Windows/macOS (including GUI smoke tests),
+  test suite, CI across Linux/Windows/macOS when the workflow is
+  enabled (including GUI smoke tests; currently disabled, see above),
   screenshots, measured benchmarks with stated caveats, and real-user
   feedback — for example, the Arch Linux blank-text bug reported by a
   user, fixed, and confirmed fixed by that user in v0.1.3.

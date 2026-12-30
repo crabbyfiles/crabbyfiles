@@ -81,6 +81,11 @@ pub const MAX_NOTIFY_ACTIONS: usize = 16; // flat key/label strings
 /// Hard cap on hint entries scanned per Notify (consumed
 /// hints buried past it are rejected whole, never defaulted).
 pub const MAX_NOTIFY_HINTS: usize = 4096;
+/// Notify flood caps (per rolling minute): per sender
+/// connection, and across all senders so rotating fresh
+/// connections cannot reset the budget.
+pub const MAX_NOTIFY_PER_SENDER_PER_MINUTE: usize = 120;
+pub const MAX_NOTIFY_GLOBAL_PER_MINUTE: usize = 600;
 pub const MAX_EVENT_LOG: usize = 256;
 pub const MAX_PENDING_SIGNALS: usize = 1024;
 use crate::platform_bridge::{
@@ -146,15 +151,26 @@ pub const INTROSPECTION_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DT
 "#;
 
 /// A signal the transport must emit, in order.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct OutgoingSignal {
     pub member: &'static str,
     pub args: Vec<Value>,
 }
 
+/// Redacted: signal args carry sender-chosen action keys,
+/// which must not ride into logs via a derived `Debug`.
+impl std::fmt::Debug for OutgoingSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutgoingSignal")
+            .field("member", &self.member)
+            .field("args_len", &self.args.len())
+            .finish()
+    }
+}
+
 /// What to reply to one method call. The transport assigns the
 /// outgoing serial; dispatch stays pure and unit-testable.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Reply {
     Return(Vec<Value>),
     Error {
@@ -164,6 +180,26 @@ pub enum Reply {
     /// Not a method call for us (signal, stray reply, other path
     /// with no-reply semantics handled by the caller).
     None,
+}
+
+/// Redacted: error messages can echo sanitized sender
+/// strings (object paths, interface/member names); the
+/// error name and message length are enough for logs.
+impl std::fmt::Debug for Reply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Reply::Return(values) => f
+                .debug_struct("Reply::Return")
+                .field("values_len", &values.len())
+                .finish(),
+            Reply::Error { name, message } => f
+                .debug_struct("Reply::Error")
+                .field("name", name)
+                .field("message_len", &message.len())
+                .finish(),
+            Reply::None => write!(f, "Reply::None"),
+        }
+    }
 }
 
 fn invalid_args(message: impl Into<String>) -> Reply {
@@ -202,6 +238,9 @@ pub fn is_unique_sender_name(name: &str) -> bool {
         !part.is_empty()
             && part.bytes().all(|b| b.is_ascii_digit())
             && (part.len() == 1 || !part.starts_with('0'))
+            // Bus/connection numbers are u32-sized; a longer
+            // digit string is not a name the daemon stamps.
+            && part.parse::<u32>().is_ok()
     };
     canonical(major) && canonical(minor) && major != "0"
 }
@@ -220,10 +259,21 @@ fn as_str(v: &Value) -> Option<&str> {
 /// `exe_path: None` means the executable could not be read
 /// (process exited, hidepid, non-Linux Unix) — identity is
 /// then unverified, never assumed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SenderCredentials {
     pub pid: u32,
     pub exe_path: Option<String>,
+}
+
+/// Redacted: the executable path commonly embeds the
+/// username (`/home/<user>/...`); presence only in logs.
+impl std::fmt::Debug for SenderCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SenderCredentials")
+            .field("pid", &self.pid)
+            .field("exe_path_present", &self.exe_path.is_some())
+            .finish()
+    }
 }
 
 /// Outcome of checking a claimed app identity against the
@@ -261,10 +311,30 @@ impl IdentityVerdict {
 /// characters or U+FFFD (the scar of a lossy non-UTF-8 decode)
 /// yields `None`: `firefox\u{fffd}` must not label, let alone
 /// verify, as `firefox`.
+/// Strip a trailing `.exe` in any case (`Firefox.EXE`).
+fn strip_exe_suffix(base: &str) -> &str {
+    // Byte comparison first: slicing at len-4 panics when
+    // that offset lands inside a multi-byte character.
+    if base.len() >= 4 && base.as_bytes()[base.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &base[..base.len() - 4]
+    } else {
+        base
+    }
+}
+
 pub fn exe_slug(exe_path: &str) -> Option<String> {
+    // Cap before scanning/allocating: real exe paths are
+    // PATH_MAX-bounded, and the sanitize check below would
+    // otherwise materialize a copy of a hostile basename.
+    if exe_path.len() > 4096 {
+        return None;
+    }
     let base = exe_path.rsplit('/').next().unwrap_or(exe_path);
+    if base.len() > 1024 {
+        return None;
+    }
     let base = base.strip_suffix(" (deleted)").unwrap_or(base);
-    let base = base.strip_suffix(".exe").unwrap_or(base);
+    let base = strip_exe_suffix(base);
     if base.trim().is_empty()
         || base.contains('\u{fffd}')
         || sanitize_text(base, base.chars().count(), false) != base
@@ -291,7 +361,8 @@ pub fn exe_slug(exe_path: &str) -> Option<String> {
 /// its slug lands to the claim. Distinct executable names
 /// must not become the same verified identity by folding.
 fn exe_exact_slug(exe_path: &str) -> Option<String> {
-    if !exe_path.starts_with('/')
+    if exe_path.len() > 4096
+        || !exe_path.starts_with('/')
         || exe_path.contains("//")
         || exe_path.ends_with('/')
         || exe_path.split('/').any(|c| c == "." || c == "..")
@@ -300,7 +371,7 @@ fn exe_exact_slug(exe_path: &str) -> Option<String> {
     }
     let base = exe_path.rsplit('/').next()?;
     let base = base.strip_suffix(" (deleted)").unwrap_or(base);
-    let base = base.strip_suffix(".exe").unwrap_or(base);
+    let base = strip_exe_suffix(base);
     if base.is_empty()
         || base.len() > 128
         || base.starts_with('-')
@@ -335,6 +406,29 @@ fn is_proxy_exe(slug: &str) -> bool {
         "env",
         "flatpak",
         "snap",
+        // Launchers/interpreters/runtimes whose name proves
+        // nothing about the app behind them.
+        "deno",
+        "bun",
+        "java",
+        "javaw",
+        "dotnet",
+        "mono",
+        "wine",
+        "wine64",
+        "electron",
+        "systemd-run",
+        "gio",
+        "kdialog",
+        "zenity",
+        "sudo",
+        "pkexec",
+        "doas",
+        "ssh",
+        "docker",
+        "podman",
+        "setsid",
+        "nohup",
     ];
     if PROXIES.contains(&slug) {
         return true;
@@ -401,8 +495,20 @@ pub fn classify_sender_identity(
     // retained, not to any one of several claims: matching
     // app_name while retaining a desktop-entry app_id let a
     // sender inherit another app's permission row.
-    let bound = match (exe.as_deref(), desktop_entry.and_then(desktop_slugs)) {
-        (Some(exe), Some((full, last))) => exe == full || exe == last,
+    let bound = match (exe.as_deref(), desktop_entry) {
+        // A desktop-entry was claimed: verification binds to
+        // it or fails. Falling back to app_name when the
+        // entry is malformed (`com.bank.app `, `x.desktop
+        // .desktop`) would verify an identity the retained
+        // desktop-entry app_id never earned. The claimed app
+        // id must also be the retained one (full slug, or
+        // the exe slug a last-component match retains).
+        (Some(exe), Some(entry)) => match desktop_slugs(entry) {
+            Some((full, last)) => {
+                (exe == full || exe == last) && (claimed_app_id == full || claimed_app_id == exe)
+            }
+            None => false,
+        },
         (Some(exe), None) => {
             exe == claimed_app_id && exe == crate::platform_bridge::slugify_app_id(claimed_app_name)
         }
@@ -448,9 +554,26 @@ fn apply_sender_identity(
         }
         return verdict;
     }
-    let mut app_id = format!("unverified-{exe}");
-    app_id.truncate(128);
-    new.app_id = app_id;
+    // Truncating a long exe slug to fit would collapse
+    // distinct executables sharing the retained prefix onto
+    // one unverified permission row; hash the full slug into
+    // the tail instead (same FNV-1a + splitmix shape as
+    // `slugify_app_id`).
+    let app_id = format!("unverified-{exe}");
+    new.app_id = if app_id.len() <= 128 {
+        app_id
+    } else {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in exe.bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= exe.len() as u64;
+        hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        hash ^= hash >> 31;
+        format!("{}-{:016x}", &app_id[..111], hash)
+    };
     let claimed: String = new.app_name.trim().chars().take(47).collect();
     new.app_name = if claimed.is_empty() {
         "Unknown app (unverified)".to_string()
@@ -537,12 +660,12 @@ impl OwnerRecord {
         self.app_id == item.app_id
             && self.title == item.title
             && self.body == item.body
-            && self.actions
-                == item
-                    .actions
-                    .iter()
-                    .map(|a| (a.id.clone(), a.label.clone()))
-                    .collect::<Vec<_>>()
+            && self.actions.len() == item.actions.len()
+            && self
+                .actions
+                .iter()
+                .zip(item.actions.iter())
+                .all(|((id, label), a)| id == &a.id && label == &a.label)
             && self.created_unix == item.created_unix
             && self.urgency == item.urgency
             && self.expires_unix == item.expires_unix
@@ -589,6 +712,14 @@ pub struct NotificationServer {
     /// Per-sender Notify timestamps (monotonic) for the
     /// flood cap; bounded senders, pruned on use.
     notify_times: HashMap<String, VecDeque<std::time::Instant>>,
+    /// All-sender Notify timestamps: rotating fresh bus
+    /// connections must not reset the flood cap, since each
+    /// new unique name would otherwise get its own budget.
+    global_notify_times: VecDeque<std::time::Instant>,
+    /// Signals evicted from the bounded queue before they
+    /// could be sent (or unrepresentable ids): counted, so
+    /// the loss is observable instead of silent.
+    dropped_signals: u64,
 }
 
 impl Default for NotificationServer {
@@ -603,6 +734,8 @@ impl Default for NotificationServer {
             event_log: Vec::new(),
             sound: None,
             notify_times: HashMap::new(),
+            global_notify_times: VecDeque::new(),
+            dropped_signals: 0,
         }
     }
 }
@@ -692,6 +825,22 @@ impl NotificationServer {
         if !is_unique_sender_name(sender) {
             return;
         }
+        // Never cache an unbounded/hostile credential blob:
+        // pid 0 is no process, and an exe path past PATH_MAX
+        // (or carrying NUL) is unknown identity, stored as
+        // such instead of cloned on every cache read.
+        let credentials = credentials.and_then(|c| {
+            if c.pid == 0 {
+                None
+            } else {
+                Some(SenderCredentials {
+                    pid: c.pid,
+                    exe_path: c
+                        .exe_path
+                        .filter(|path| path.len() <= 4096 && !path.contains('\0')),
+                })
+            }
+        });
         if self.credentials.len() >= MAX_CACHED_CREDENTIALS
             && !self.credentials.contains_key(sender)
         {
@@ -703,8 +852,18 @@ impl NotificationServer {
     fn push_signal(&mut self, signal: OutgoingSignal) {
         while self.pending_signals.len() >= MAX_PENDING_SIGNALS {
             self.pending_signals.pop_front();
+            self.dropped_signals = self.dropped_signals.wrapping_add(1);
         }
         self.pending_signals.push_back(signal);
+    }
+
+    /// Signals dropped before sending because the bounded
+    /// queue was full, or because their notification id does
+    /// not fit the uint32 wire type. Monotonic; a rising
+    /// count means clients missed `NotificationClosed` /
+    /// `ActionInvoked` and the queue cap is the cause.
+    pub fn dropped_signal_count(&self) -> u64 {
+        self.dropped_signals
     }
 
     /// Bounded, redacted event log: callers pass ids/app slugs
@@ -720,13 +879,19 @@ impl NotificationServer {
     fn queue_closed(&mut self, id: u64, reason: &CloseReason) {
         self.resident_ids.remove(&id);
         self.owners.remove(&id);
-        self.push_signal(OutgoingSignal {
-            member: "NotificationClosed",
-            args: vec![
-                Value::UInt32(u32::try_from(id).unwrap_or(0)),
-                Value::UInt32(reason.dbus_code()),
-            ],
-        });
+        // An id past uint32 (hand-built/merged center) cannot
+        // be named on the wire; emitting id 0 would close a
+        // different notification in clients' view. Count the
+        // dropped signal instead of fabricating a target.
+        match u32::try_from(id) {
+            Ok(id) => self.push_signal(OutgoingSignal {
+                member: "NotificationClosed",
+                args: vec![Value::UInt32(id), Value::UInt32(reason.dbus_code())],
+            }),
+            Err(_) => {
+                self.dropped_signals = self.dropped_signals.wrapping_add(1);
+            }
+        }
     }
 
     /// Drop owner/resident bookkeeping for ids no longer live
@@ -769,13 +934,15 @@ impl NotificationServer {
                 sanitize_text(action_id, 64, false)
             ));
         }
+        // Refuse before closing: an id past uint32 cannot be
+        // named in ActionInvoked, and closing without the
+        // signal (or with id 0) misleads the owning client.
+        let wire_id = u32::try_from(id)
+            .map_err(|_| format!("notification id {id} does not fit the D-Bus uint32 id"))?;
         if self.is_resident(id) && action_id != "default" {
             self.push_signal(OutgoingSignal {
                 member: "ActionInvoked",
-                args: vec![
-                    Value::UInt32(u32::try_from(id).unwrap_or(0)),
-                    Value::String(action_id.to_string()),
-                ],
+                args: vec![Value::UInt32(wire_id), Value::String(action_id.to_string())],
             });
             self.push_log(format!(
                 "action {:?} invoked on notification {id}",
@@ -789,10 +956,7 @@ impl NotificationServer {
         self.mark_mutated();
         self.push_signal(OutgoingSignal {
             member: "ActionInvoked",
-            args: vec![
-                Value::UInt32(u32::try_from(id).unwrap_or(0)),
-                Value::String(action_id.to_string()),
-            ],
+            args: vec![Value::UInt32(wire_id), Value::String(action_id.to_string())],
         });
         self.push_log(format!(
             "action {:?} invoked on notification {id}",
@@ -826,6 +990,36 @@ impl NotificationServer {
         ids.len()
     }
 
+    /// Whether a Notify from `sender` would hit the flood
+    /// cap right now (per-sender or global), without
+    /// recording an attempt. The transport checks this
+    /// before resolving sender credentials, so a Notify
+    /// flood cannot force a bus round-trip (and up to the
+    /// resolve timeout of serve-loop stall) per message
+    /// past the cap.
+    pub fn notify_rate_limited(&mut self, sender: &str) -> bool {
+        let now = std::time::Instant::now();
+        let prune = |times: &mut VecDeque<std::time::Instant>| {
+            while times
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= std::time::Duration::from_secs(60))
+            {
+                times.pop_front();
+            }
+        };
+        prune(&mut self.global_notify_times);
+        if self.global_notify_times.len() >= MAX_NOTIFY_GLOBAL_PER_MINUTE {
+            return true;
+        }
+        match self.notify_times.get_mut(sender) {
+            Some(times) => {
+                prune(times);
+                times.len() >= MAX_NOTIFY_PER_SENDER_PER_MINUTE
+            }
+            None => false,
+        }
+    }
+
     fn notify(
         &mut self,
         sender: &str,
@@ -833,10 +1027,18 @@ impl NotificationServer {
         now_unix: i64,
         credentials: Option<&SenderCredentials>,
     ) -> Reply {
-        // Per-sender flood cap: valid Notify floods evict the
-        // inbox and force persist+fsync per call in the
-        // caller. 120/minute is far above human/app rates.
+        // Flood caps: valid Notify floods evict the inbox
+        // and force persist+fsync per call in the caller.
+        // 120/minute per sender (600 across all senders, so
+        // rotating connections cannot reset the budget) is
+        // far above human/app rates.
         {
+            if self.notify_rate_limited(sender) {
+                return Reply::Error {
+                    name: "org.freedesktop.DBus.Error.LimitsExceeded",
+                    message: "Notify rate limit exceeded for this sender".into(),
+                };
+            }
             let now = std::time::Instant::now();
             if self.notify_times.len() > 256 && !self.notify_times.contains_key(sender) {
                 // Evict only the stalest sender: clearing all
@@ -850,20 +1052,11 @@ impl NotificationServer {
                     self.notify_times.remove(&stalest);
                 }
             }
-            let times = self.notify_times.entry(sender.to_string()).or_default();
-            while times
-                .front()
-                .is_some_and(|t| now.duration_since(*t) >= std::time::Duration::from_secs(60))
-            {
-                times.pop_front();
-            }
-            if times.len() >= 120 {
-                return Reply::Error {
-                    name: "org.freedesktop.DBus.Error.LimitsExceeded",
-                    message: "Notify rate limit exceeded for this sender".into(),
-                };
-            }
-            times.push_back(now);
+            self.notify_times
+                .entry(sender.to_string())
+                .or_default()
+                .push_back(now);
+            self.global_notify_times.push_back(now);
         }
         if args.len() != 8 {
             return invalid_args(format!("Notify takes 8 arguments, got {}", args.len()));
@@ -881,7 +1074,7 @@ impl NotificationServer {
             return invalid_args("Notify signature must be susssasa{sv}i");
         };
         let action_pairs: Vec<String> = match &args[5] {
-            Value::Array { items, .. } => {
+            Value::Array { element, items } if element == "s" => {
                 if items.len() > MAX_NOTIFY_ACTIONS || items.len() % 2 != 0 {
                     return invalid_args("Notify actions exceed cap or are not key/label pairs");
                 }
@@ -892,12 +1085,24 @@ impl NotificationServer {
                         None => return invalid_args("Notify actions must be strings"),
                     }
                 }
+                // Duplicate or empty action keys are ambiguous
+                // targets (two "default"s, which label wins?)
+                // and are refused whole, like duplicate
+                // consumed hints. Keys are compared after the
+                // 128-char bound, so truncation twins count.
+                let mut seen_keys: std::collections::HashSet<&str> =
+                    std::collections::HashSet::new();
+                for pair in out.chunks_exact(2) {
+                    if pair[0].is_empty() || !seen_keys.insert(pair[0].as_str()) {
+                        return invalid_args("Notify action keys must be non-empty and unique");
+                    }
+                }
                 out
             }
             _ => return invalid_args("Notify actions must be an array of strings"),
         };
         let hints: &[Value] = match &args[6] {
-            Value::Array { items, .. } => items,
+            Value::Array { element, items } if element == "{sv}" => items,
             _ => return invalid_args("Notify hints must be a{sv}"),
         };
         // Bound hint scanning: consumed hints buried past a
@@ -935,6 +1140,13 @@ impl NotificationServer {
         // lookups are map hits, not rescans of up to 4096
         // entries per hint).
         let mut consumed: HashMap<&str, &Value> = HashMap::new();
+        // Duplicate keys of any kind make the dict ambiguous
+        // (a{sv} has one value per key by definition), and a
+        // key outside the hint-name grammar (empty, overlong,
+        // control/format/space-bearing) is not a hint name a
+        // sender can mean canonically. Unknown well-formed
+        // hints stay extensible and are ignored.
+        let mut seen_hint_keys: HashSet<&str> = HashSet::new();
         for item in hints {
             let Value::DictEntry(k, v) = item else {
                 return invalid_args("Notify hints must be a{sv}");
@@ -942,17 +1154,30 @@ impl NotificationServer {
             let Some(key) = as_str(k) else {
                 return invalid_args("Notify hint keys must be strings");
             };
+            if key.is_empty()
+                || key.len() > 128
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                || !seen_hint_keys.insert(key)
+            {
+                return invalid_args("Notify hint keys must be unique hint names");
+            }
             if CONSUMED_HINTS.contains(&key) {
-                if consumed.insert(key, v).is_some() {
-                    return invalid_args("Notify hints contain a duplicate consumed key");
-                }
+                consumed.insert(key, v);
             }
         }
-        // a{sv}: consumed values must be Variant-wrapped.
-        if consumed
-            .values()
-            .any(|v| !matches!(v, Value::Variant { .. }))
-        {
+        // a{sv}: consumed values must be Variant-wrapped, and
+        // the variant's declared signature must be the inner
+        // value's actual signature (a variant claiming "s"
+        // around a byte urgency is malformed grammar, however
+        // it was constructed).
+        if consumed.values().any(|v| match v {
+            Value::Variant { signature, value } => {
+                value.signature().ok().as_deref() != Some(signature.as_str())
+            }
+            _ => true,
+        }) {
             return invalid_args("Notify hint values must be variants");
         }
         let hint = |key: &str| match consumed.get(key).copied() {
@@ -1021,7 +1246,13 @@ impl NotificationServer {
             .map(|entry| crate::platform_bridge::bounded(entry, 256))
             .filter(|entry| !entry.trim().is_empty());
         if let Some(entry) = &desktop_entry {
-            new.app_id = crate::platform_bridge::slugify_app_id(entry);
+            // Retained id is the canonical full slug (the
+            // `.desktop` suffix is not part of the identity),
+            // matching what identity verification binds to.
+            new.app_id = match desktop_slugs(entry) {
+                Some((full, _)) => full,
+                None => crate::platform_bridge::slugify_app_id(entry),
+            };
         }
         // Verify the claimed identity against the sender
         // connection's PID/executable before it can touch the
@@ -1105,7 +1336,10 @@ impl NotificationServer {
                 self.retain_live();
                 Reply::Return(vec![Value::UInt32(u32::try_from(id).unwrap_or(0))])
             }
-            Err(e) => invalid_args(e),
+            // Center errors are static strings today; cap and
+            // sanitize anyway so a future error carrying
+            // sender text cannot ride back unbounded.
+            Err(e) => invalid_args(sanitize_text(&e, 128, false)),
         }
     }
 
@@ -1176,7 +1410,14 @@ impl NotificationServer {
         }
         let args = match msg.body_values() {
             Ok(values) => values,
-            Err(e) => return invalid_args(format!("undecodable body: {e}")),
+            // Decoder errors can echo sender-controlled
+            // signature text; cap/sanitize before reflecting.
+            Err(e) => {
+                return invalid_args(format!(
+                    "undecodable body: {}",
+                    sanitize_text(&e.to_string(), 128, false)
+                ))
+            }
         };
         match (interface, member) {
             (DBUS_INTERFACE, "Notify") => self.notify(sender, &args, now_unix, credentials),
@@ -1225,10 +1466,43 @@ impl NotificationServer {
             }
             (DBUS_INTERFACE, "GetCapabilities")
             | (DBUS_INTERFACE, "GetServerInformation")
-            | ("org.freedesktop.DBus.Introspectable", "Introspect")
-            | ("org.freedesktop.DBus.Properties", "GetAll")
+            | ("org.freedesktop.DBus.Introspectable", "Introspect") => {
+                invalid_args("wrong number or type of arguments")
+            }
+            // Properties on some other interface, and any
+            // interface we do not implement at all, is
+            // UnknownInterface -- distinct from a known
+            // interface with an unknown member, so clients
+            // can tell "wrong interface" from "wrong method".
+            ("org.freedesktop.DBus.Properties", "GetAll")
+            | ("org.freedesktop.DBus.Properties", "Get")
+                if matches!(args.first(), Some(Value::String(_)))
+                    && ((member == "GetAll" && args.len() == 1)
+                        || (member == "Get" && args.len() == 2)) =>
+            {
+                Reply::Error {
+                    name: "org.freedesktop.DBus.Error.UnknownInterface",
+                    message: format!(
+                        "no interface {}",
+                        sanitize_text(as_str(&args[0]).unwrap_or(""), 128, false)
+                    ),
+                }
+            }
+            ("org.freedesktop.DBus.Properties", "GetAll")
             | ("org.freedesktop.DBus.Properties", "Get") => {
                 invalid_args("wrong number or type of arguments")
+            }
+            _ if !matches!(
+                interface,
+                DBUS_INTERFACE
+                    | "org.freedesktop.DBus.Introspectable"
+                    | "org.freedesktop.DBus.Properties"
+            ) =>
+            {
+                Reply::Error {
+                    name: "org.freedesktop.DBus.Error.UnknownInterface",
+                    message: format!("no interface {}", sanitize_text(interface, 128, false)),
+                }
             }
             _ => Reply::Error {
                 name: "org.freedesktop.DBus.Error.UnknownMethod",
@@ -1284,23 +1558,59 @@ pub mod transport {
         // Shape: `<pid> (<comm>) <state> ...` with a canonical
         // pid and a non-empty comm; a bare `) ...` tail or a
         // `+123`/`0123` spelling is not a kernel stat line.
+        // Bounded scan: a real stat line is a few hundred
+        // bytes (comm is at most 15 visible chars).
+        if stat.len() > 4096 {
+            return None;
+        }
         let (pid, rest) = stat.split_once(" (")?;
         if pid.is_empty()
             || !pid.bytes().all(|b| b.is_ascii_digit())
             || (pid.len() > 1 && pid.starts_with('0'))
-            || pid.parse::<u32>().ok()? == 0
+            // Linux pid_max ceiling is 2^22.
+            || !matches!(pid.parse::<u32>(), Ok(1..=4_194_304))
         {
             return None;
         }
         let (comm, after_comm) = rest.rsplit_once(')')?;
-        if comm.is_empty() || !after_comm.starts_with(' ') {
+        if comm.is_empty() || comm.len() > 64 || !after_comm.starts_with(' ') {
             return None;
         }
-        let start = after_comm.split_whitespace().nth(19)?;
-        if start.is_empty()
-            || !start.bytes().all(|b| b.is_ascii_digit())
-            || (start.len() > 1 && start.starts_with('0'))
+        // Every field after comm has a canonical shape: a
+        // single-letter state, then decimal integers (some
+        // signed: tpgid/priority/nice/rss). A line whose
+        // other fields are garbage is not a kernel stat line
+        // that happens to carry a plausible start-time.
+        let mut fields = after_comm.split_whitespace();
+        let state = fields.next()?;
+        if state.len() != 1
+            || !matches!(
+                state,
+                "R" | "S" | "D" | "Z" | "T" | "t" | "W" | "X" | "x" | "K" | "P" | "I"
+            )
         {
+            return None;
+        }
+        let canonical_int = |tok: &str| {
+            let digits = tok.strip_prefix('-').unwrap_or(tok);
+            !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && (digits.len() == 1 || !digits.starts_with('0'))
+                && tok != "-0"
+        };
+        let mut start = None;
+        for (idx, tok) in fields.enumerate() {
+            if !canonical_int(tok) {
+                return None;
+            }
+            // Remainder index 19 is field 22 (start-time);
+            // state was index 0, so this is enumerate idx 18.
+            if idx == 18 {
+                start = Some(tok);
+            }
+        }
+        let start = start?;
+        if start.starts_with('-') {
             return None;
         }
         start.parse().ok().filter(|v| *v != 0)
@@ -1313,10 +1623,22 @@ pub mod transport {
     /// process's executable to the bus sender.
     #[cfg(target_os = "linux")]
     fn proc_exe_path(pid: u32) -> Option<String> {
-        let start_before = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Bounded: /proc stat is kernel-sized, but never slurp
+        // unbounded; over-cap takes the unknown-sender fallback.
+        let read_stat = || {
+            foundation::fs::read_bytes_bounded(
+                std::path::Path::new(&format!("/proc/{pid}/stat")),
+                64 * 1024,
+                true,
+            )
+            .ok()
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+        };
+        let start_before = read_stat()?;
         let start_before = parse_proc_stat_start_time(&start_before)?;
         let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-        let start_after = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let start_after = read_stat()?;
         if parse_proc_stat_start_time(&start_after)? != start_before {
             return None;
         }
@@ -1325,6 +1647,14 @@ pub mod transport {
         // binary mid-resolution is not attributed the old one.
         let exe_again = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
         if exe_again != exe {
+            return None;
+        }
+        // And the start time once more after the second link
+        // read: a PID recycled between the two exe reads
+        // (same exe path, different process) is not the bus
+        // sender either.
+        let start_final = read_stat()?;
+        if parse_proc_stat_start_time(&start_final)? != start_before {
             return None;
         }
         // Non-UTF-8 executable paths are unknown identity,
@@ -1370,8 +1700,10 @@ pub mod transport {
                 Duration::from_secs(2),
             )
             .ok()?;
-        let pid = match values.into_iter().next() {
-            Some(Value::UInt32(pid)) if pid != 0 => pid,
+        // Exactly one uint32: extra return values are a
+        // malformed daemon reply, not a pid to guess from.
+        let pid = match values.as_slice() {
+            [Value::UInt32(pid)] if *pid != 0 => *pid,
             _ => return None,
         };
         Some(SenderCredentials {
@@ -1439,7 +1771,13 @@ pub mod transport {
                     && msg.fields.member.as_deref() == Some("Notify")
                 {
                     match msg.fields.sender.as_deref() {
-                        Some(sender) if is_unique_sender_name(sender) => {
+                        // Past the flood cap, Notify is refused
+                        // in dispatch; do not first spend a bus
+                        // round-trip resolving its credentials.
+                        Some(sender)
+                            if is_unique_sender_name(sender)
+                                && !server.notify_rate_limited(sender) =>
+                        {
                             resolve_sender_credentials(conn, sender)
                         }
                         _ => None,
@@ -1519,7 +1857,7 @@ mod tests {
         call_from(":1.42", member, args)
     }
 
-    fn call_from(sender: &str, member: &str, args: Vec<Value>) -> Message {
+    pub(super) fn call_from(sender: &str, member: &str, args: Vec<Value>) -> Message {
         let mut msg = Message::method_call(
             7,
             Some(DBUS_INTERFACE),
@@ -2614,5 +2952,375 @@ mod mutation_signal_owner_exe_hardening_tests {
         );
         // Replacement-char basename does not even label.
         assert_eq!(exe_slug("/tmp/firefox\u{fffd}"), None);
+    }
+}
+
+#[cfg(test)]
+mod depth2_dbus_hardening_tests {
+    use super::tests::{call, call_from, hint_pair, notify_args};
+    use super::*;
+
+    fn creds(exe: &str) -> SenderCredentials {
+        SenderCredentials {
+            pid: 4242,
+            exe_path: Some(exe.into()),
+        }
+    }
+
+    #[test]
+    fn debug_output_redacts_sender_content() {
+        let signal = OutgoingSignal {
+            member: "ActionInvoked",
+            args: vec![Value::UInt32(1), Value::String("secret-action".into())],
+        };
+        assert!(!format!("{signal:?}").contains("secret-action"));
+        let reply = Reply::Error {
+            name: "org.freedesktop.DBus.Error.UnknownObject",
+            message: "no object at /secret/path".into(),
+        };
+        let dbg = format!("{reply:?}");
+        assert!(!dbg.contains("/secret/path"), "{dbg}");
+        let dbg = format!("{:?}", creds("/home/alice/bin/firefox"));
+        assert!(!dbg.contains("alice"), "{dbg}");
+    }
+
+    #[test]
+    fn sender_name_components_fit_u32() {
+        assert!(is_unique_sender_name(":1.4294967295"));
+        assert!(!is_unique_sender_name(":1.4294967296"));
+        assert!(!is_unique_sender_name(":4294967296.1"));
+    }
+
+    #[test]
+    fn exe_caps_case_and_multibyte_boundary() {
+        assert_eq!(exe_slug(&format!("/tmp/{}", "a".repeat(5000))), None);
+        assert_eq!(exe_slug(&format!("/{}", "a".repeat(2000))), None);
+        assert_eq!(exe_slug("/usr/bin/Firefox.EXE"), Some("firefox".into()));
+        // len-4 lands inside a multi-byte char: no panic.
+        assert!(exe_slug("/tmp/aééa").is_some());
+        assert_eq!(
+            classify_sender_identity(
+                "firefox",
+                "Firefox",
+                None,
+                Some(&creds("/usr/bin/Firefox.EXE"))
+            ),
+            IdentityVerdict::Verified
+        );
+        // Runtimes/launchers are unverified, not mismatched.
+        for exe in ["/usr/bin/java", "/usr/bin/electron", "/usr/bin/deno"] {
+            assert_eq!(
+                classify_sender_identity("firefox", "Firefox", None, Some(&creds(exe))),
+                IdentityVerdict::Unverified,
+                "{exe}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_desktop_entry_never_falls_back_to_app_name() {
+        // Exe and app_name agree, but a malformed desktop-entry
+        // was claimed: verification must bind to it or fail.
+        for entry in ["com.bank.app ", "firefox.desktop.desktop", "", "My App"] {
+            assert_ne!(
+                classify_sender_identity(
+                    "firefox",
+                    "Firefox",
+                    Some(entry),
+                    Some(&creds("/usr/bin/firefox"))
+                ),
+                IdentityVerdict::Verified,
+                "{entry:?}"
+            );
+        }
+        // Claimed app id must be the retained identity.
+        assert_ne!(
+            classify_sender_identity(
+                "com-bank-app",
+                "Bank",
+                Some("org.mozilla.firefox"),
+                Some(&creds("/usr/bin/firefox"))
+            ),
+            IdentityVerdict::Verified
+        );
+        // End to end: `.desktop` suffix entry still verifies
+        // and retains the exe identity, unmarked.
+        let mut server = NotificationServer::default();
+        let reply = server.handle_message_with_identity(
+            &call(
+                "Notify",
+                notify_args(
+                    vec![],
+                    vec![hint_pair(
+                        "desktop-entry",
+                        Value::String("org.mozilla.firefox.desktop".into()),
+                    )],
+                ),
+            ),
+            1000,
+            Some(&creds("/usr/lib/firefox/firefox")),
+        );
+        assert_eq!(reply, Reply::Return(vec![Value::UInt32(1)]));
+        assert_eq!(server.center.get(1).unwrap().app_id, "firefox");
+        assert_eq!(server.center.get(1).unwrap().app_name, "Firefox");
+    }
+
+    #[test]
+    fn unverified_long_exe_ids_do_not_truncate_collide() {
+        let mk = |tail: &str| {
+            let exe = format!("/tmp/{}{tail}", "a".repeat(120));
+            let mut new = NewNotification::new("bank", "Bank", "t", "b");
+            apply_sender_identity(&mut new, None, Some(&creds(&exe)));
+            new.app_id
+        };
+        let a = mk("xxxxxxxx");
+        let b = mk("yyyyyyyy");
+        assert_ne!(a, b);
+        assert!(a.len() <= 128 && b.len() <= 128, "{a} {b}");
+        assert!(a.starts_with("unverified-"));
+    }
+
+    #[test]
+    fn credentials_cache_normalizes_hostile_blobs() {
+        let mut server = NotificationServer::default();
+        server.store_sender_credentials(
+            ":1.7",
+            Some(SenderCredentials {
+                pid: 0,
+                exe_path: Some("/usr/bin/firefox".into()),
+            }),
+        );
+        assert_eq!(server.cached_sender_credentials(":1.7"), Some(None));
+        server.store_sender_credentials(
+            ":1.8",
+            Some(SenderCredentials {
+                pid: 9,
+                exe_path: Some("x".repeat(100_000)),
+            }),
+        );
+        let cached = server.cached_sender_credentials(":1.8").unwrap().unwrap();
+        assert_eq!(cached.exe_path, None);
+    }
+
+    #[test]
+    fn notify_grammar_duplicates_and_signatures() {
+        // Duplicate/empty action keys refused whole.
+        for actions in [
+            vec!["default", "Open", "default", "Again"],
+            vec!["", "Open"],
+        ] {
+            let mut server = NotificationServer::default();
+            let reply = server.handle_message(&call("Notify", notify_args(actions, vec![])), 1000);
+            assert!(
+                matches!(
+                    reply,
+                    Reply::Error {
+                        name: "org.freedesktop.DBus.Error.InvalidArgs",
+                        ..
+                    }
+                ),
+                "{reply:?}"
+            );
+            assert!(server.center.items().is_empty());
+        }
+        // Duplicate unknown hints and malformed hint keys too.
+        for hints in [
+            vec![
+                hint_pair("x-vendor", Value::Bool(true)),
+                hint_pair("x-vendor", Value::Bool(false)),
+            ],
+            vec![hint_pair("bad key", Value::Bool(true))],
+            vec![hint_pair("", Value::Bool(true))],
+            vec![hint_pair(&"k".repeat(129), Value::Bool(true))],
+        ] {
+            let mut server = NotificationServer::default();
+            let reply = server.handle_message(&call("Notify", notify_args(vec![], hints)), 1000);
+            assert!(
+                matches!(
+                    reply,
+                    Reply::Error {
+                        name: "org.freedesktop.DBus.Error.InvalidArgs",
+                        ..
+                    }
+                ),
+                "{reply:?}"
+            );
+            assert!(server.center.items().is_empty());
+        }
+        // Hand-built args: wrong element signatures and a
+        // variant whose declared signature lies about its
+        // inner value are refused (direct notify path).
+        let mut server = NotificationServer::default();
+        let mut args = notify_args(vec![], vec![]);
+        args[5] = Value::array("i", vec![]);
+        assert!(matches!(
+            server.notify(":1.42", &args, 1000, None),
+            Reply::Error {
+                name: "org.freedesktop.DBus.Error.InvalidArgs",
+                ..
+            }
+        ));
+        let mut args = notify_args(vec![], vec![]);
+        args[6] = Value::array("s", vec![]);
+        assert!(matches!(
+            server.notify(":1.42", &args, 1000, None),
+            Reply::Error {
+                name: "org.freedesktop.DBus.Error.InvalidArgs",
+                ..
+            }
+        ));
+        let args = notify_args(
+            vec![],
+            vec![(
+                Value::String("urgency".into()),
+                Value::Variant {
+                    signature: "s".into(),
+                    value: Box::new(Value::Byte(2)),
+                },
+            )],
+        );
+        assert!(matches!(
+            server.notify(":1.42", &args, 1000, None),
+            Reply::Error {
+                name: "org.freedesktop.DBus.Error.InvalidArgs",
+                ..
+            }
+        ));
+        assert!(server.center.items().is_empty());
+    }
+
+    #[test]
+    fn global_flood_cap_survives_sender_rotation() {
+        let mut server = NotificationServer::default();
+        // Five senders exhaust the global budget at their
+        // per-sender caps; a sixth, fresh connection is
+        // still limited.
+        for sender in 1..=5 {
+            for _ in 0..MAX_NOTIFY_PER_SENDER_PER_MINUTE {
+                let reply = server.handle_message(
+                    &call_from(
+                        &format!(":1.{sender}"),
+                        "Notify",
+                        notify_args(vec![], vec![]),
+                    ),
+                    1000,
+                );
+                assert!(matches!(reply, Reply::Return(_)), "{reply:?}");
+            }
+        }
+        assert!(server.notify_rate_limited(":1.99"));
+        let reply = server.handle_message(
+            &call_from(":1.99", "Notify", notify_args(vec![], vec![])),
+            1000,
+        );
+        assert!(
+            matches!(
+                reply,
+                Reply::Error {
+                    name: "org.freedesktop.DBus.Error.LimitsExceeded",
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
+    }
+
+    #[test]
+    fn dropped_signals_are_counted_not_fabricated() {
+        let mut server = NotificationServer::default();
+        for _ in 0..(MAX_PENDING_SIGNALS + 5) {
+            server.push_signal(OutgoingSignal {
+                member: "NotificationClosed",
+                args: vec![Value::UInt32(1), Value::UInt32(2)],
+            });
+        }
+        assert_eq!(server.dropped_signal_count(), 5);
+        assert_eq!(server.drain_signals().len(), MAX_PENDING_SIGNALS);
+        // Unrepresentable id: no signal naming id 0.
+        server.queue_closed(u64::MAX, &CloseReason::Dismissed);
+        assert_eq!(server.dropped_signal_count(), 6);
+        assert!(server.drain_signals().is_empty());
+    }
+
+    #[test]
+    fn unknown_interface_distinct_from_unknown_method() {
+        let mut server = NotificationServer::default();
+        let mut msg = Message::method_call(
+            1,
+            Some(DBUS_INTERFACE),
+            DBUS_OBJECT_PATH,
+            Some("org.example.Nope"),
+            "Whatever",
+            &[],
+        )
+        .unwrap();
+        msg.fields.sender = Some(":1.42".into());
+        assert!(matches!(
+            server.handle_message(&msg, 0),
+            Reply::Error {
+                name: "org.freedesktop.DBus.Error.UnknownInterface",
+                ..
+            }
+        ));
+        let mut msg = Message::method_call(
+            1,
+            Some(DBUS_INTERFACE),
+            DBUS_OBJECT_PATH,
+            Some("org.freedesktop.DBus.Properties"),
+            "GetAll",
+            &[Value::String("org.example.Nope".into())],
+        )
+        .unwrap();
+        msg.fields.sender = Some(":1.42".into());
+        assert!(matches!(
+            server.handle_message(&msg, 0),
+            Reply::Error {
+                name: "org.freedesktop.DBus.Error.UnknownInterface",
+                ..
+            }
+        ));
+        // Known interface, unknown member stays UnknownMethod.
+        assert!(matches!(
+            server.handle_message(&call("Explode", vec![]), 0),
+            Reply::Error {
+                name: "org.freedesktop.DBus.Error.UnknownMethod",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn proc_stat_grammar_is_strict() {
+        #[cfg(unix)]
+        {
+            let tail = "S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 999 20";
+            assert_eq!(
+                transport::parse_proc_stat_start_time(&format!("123 (init) {tail}")),
+                Some(999)
+            );
+            for bad in [
+                // Garbage state / non-numeric fields / pid past ceiling.
+                "123 (init) Q 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 999 20".into(),
+                "123 (init) S x 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 999 20".into(),
+                "123 (init) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 999 junk".into(),
+                "123 (init) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 -999 20".into(),
+                format!("99999999 (init) {tail}"),
+                format!("123 ({}) {tail}", "x".repeat(100)),
+                "x".repeat(5000),
+            ] {
+                assert_eq!(
+                    transport::parse_proc_stat_start_time(&bad),
+                    None,
+                    "{bad:.60}"
+                );
+            }
+            // Signed fields (tpgid/nice) remain valid.
+            assert_eq!(
+                transport::parse_proc_stat_start_time(
+                    "123 (init) S 1 2 3 4 -1 6 7 8 9 10 11 12 13 14 15 16 17 18 999 20"
+                ),
+                Some(999)
+            );
+        }
     }
 }

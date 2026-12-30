@@ -227,9 +227,10 @@ impl CatalogSearchBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err("too many entries; refusing".into());
         }
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut seen_names: HashSet<&str> = HashSet::new();
+        for e in &self.entries {
             e.validate()?;
-            if self.entries[..i].iter().any(|x| x.name == e.name) {
+            if !seen_names.insert(e.name.as_str()) {
                 return Err(format!(
                     "catalog_search {} recorded twice; refusing duplicate",
                     e.name
@@ -478,16 +479,125 @@ impl CatalogSearchBook {
     /// Symlinked snapshot entries are skipped, matching
     /// `list_snapshots` (a symlinked snapshot is never trusted).
     pub fn refresh_from_job_dir(&mut self, job_dir: &Path) -> Result<Vec<String>, String> {
-        let manifests = load_job_manifests(job_dir)?;
-        if manifests.is_empty() {
+        // Validate before any pattern matching, matching
+        // refresh_from_timeline: a directly constructed
+        // over-cap pattern must refuse before it is run
+        // against every manifest path.
+        self.validate()?;
+        // Stream manifests one at a time (like shared_store's
+        // #1985 scan): retain only the latest manifest, the
+        // per-query snapshot-scope counts, and the two
+        // smallest (created, id) job representatives needed
+        // to reproduce Timeline's mixed-job refusal. Holding
+        // every manifest first let up to
+        // MAX_CATALOG_SNAPSHOTS manifests (each up to
+        // MAX_MANIFEST_BYTES / MAX_MANIFEST_RECORDS, capped
+        // in aggregate only by MAX_CATALOG_TOTAL_ENTRIES)
+        // exhaust memory before any count was derived.
+        let patterns: Vec<String> = self
+            .entries
+            .iter()
+            .map(|e| e.pattern.to_lowercase())
+            .collect();
+        let mut snapshot_counts = vec![0u64; self.entries.len()];
+        let mut latest: Option<crate::SnapshotManifest> = None;
+        // Smallest (created, id) per distinct job id, at most
+        // two kept: the oldest manifest's job, and the
+        // oldest manifest naming a different job.
+        let mut job_reps: Vec<(u64, String, String)> = Vec::new();
+        let visited = for_each_job_manifest(job_dir, |manifest| {
+            let rep = (
+                manifest.created_unix,
+                manifest.snapshot_id.clone(),
+                manifest.job_id.clone(),
+            );
+            match job_reps.iter_mut().find(|r| r.2 == rep.2) {
+                Some(existing) if (rep.0, &rep.1) < (existing.0, &existing.1) => {
+                    *existing = rep;
+                }
+                Some(_) => {}
+                None => job_reps.push(rep),
+            }
+            job_reps.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            job_reps.truncate(2);
+            for (i, e) in self.entries.iter().enumerate() {
+                if e.scope == "snapshots"
+                    && manifest_entry_paths(&manifest)
+                        .any(|path| pattern_matches_lower(&patterns[i], path))
+                {
+                    snapshot_counts[i] += 1;
+                }
+            }
+            let is_latest = latest.as_ref().is_none_or(|l| {
+                (manifest.created_unix, &manifest.snapshot_id) > (l.created_unix, &l.snapshot_id)
+            });
+            if is_latest {
+                latest = Some(manifest);
+            }
+            Ok(())
+        })
+        .map_err(|e| match e {
+            ManifestScanError::Load(e) | ManifestScanError::Visit(e) => e,
+        })?;
+        if visited == 0 {
             return Err(format!(
                 "cannot refresh catalog search: {} holds no snapshots yet",
                 job_dir.display()
             ));
         }
-        let timeline = crate::Timeline::new(manifests)
-            .map_err(|e| format!("cannot refresh catalog search: {e}"))?;
-        self.refresh_from_timeline(&timeline)
+        if job_reps.len() > 1 {
+            return Err(format!(
+                "cannot refresh catalog search: timeline mixes jobs {:?} and {:?}",
+                job_reps[0].2, job_reps[1].2
+            ));
+        }
+        let job_id = job_reps[0].2.clone();
+        let latest = latest.expect("visited > 0 retains a latest manifest");
+        // Same checks, order, lines and atomicity as
+        // refresh_from_timeline, over the streamed aggregates.
+        self.validate()?;
+        if self.owner != "job" && self.owner != job_id {
+            return Err(format!(
+                "catalog book belongs to job {:?}, not {:?}; refusing cross-job refresh",
+                self.owner, job_id
+            ));
+        }
+        let mut next = self.clone();
+        next.owner = job_id.clone();
+        let mut lines = vec![format!(
+            "Refreshed {} catalog quer(ies) from {} snapshot manifest(s) of job {:?}; latest {}.",
+            next.entries.len(),
+            visited,
+            job_id,
+            latest.snapshot_id
+        )];
+        for (i, e) in next.entries.iter_mut().enumerate() {
+            let count: u64 = match e.scope.as_str() {
+                "files" => manifest_entry_paths(&latest)
+                    .filter(|path| pattern_matches_lower(&patterns[i], path))
+                    .count() as u64,
+                "snapshots" => snapshot_counts[i],
+                "jobs" => u64::from(
+                    pattern_matches_lower(&patterns[i], &job_id)
+                        || pattern_matches_lower(&patterns[i], &latest.job_name),
+                ),
+                other => return Err(format!("catalog scope {other:?} cannot refresh; refusing")),
+            };
+            lines.push(format!(
+                "  {} ({} {:?}): {} -> {} match(es) in {}",
+                e.name, e.scope, e.pattern, e.matches, count, latest.snapshot_id
+            ));
+            e.matches = count;
+            e.snapshot = latest.snapshot_id.clone();
+            e.state = if count == 0 { "empty" } else { "saved" }.into();
+        }
+        next.validate()?;
+        *self = next;
+        lines.push(
+            "Counts derived from snapshot manifests only; no file bytes read and nothing restored."
+                .into(),
+        );
+        Ok(lines)
     }
 
     pub fn demo() -> Self {
@@ -502,6 +612,14 @@ impl CatalogSearchBook {
         o
     }
     pub fn decode(text: &str) -> Result<Self, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("catalog-search file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-backup-catalog_search v1") {
             return Err("catalog_search file has an unknown header".into());
@@ -553,10 +671,19 @@ pub fn pattern_matches(pattern: &str, path: &str) -> bool {
 /// [`pattern_matches`] with the pattern already lowercased, so
 /// a search over many paths normalizes it once.
 fn pattern_matches_lower(pattern: &str, path: &str) -> bool {
-    let pattern = pattern.to_string();
-    let path = path.to_lowercase();
+    // Borrow the path when it is already lowercase (the
+    // common case) instead of allocating a folded copy per
+    // path, and never clone the already-folded pattern.
+    let path: std::borrow::Cow<'_, str> = if path
+        .chars()
+        .any(|c| c.to_lowercase().ne(std::iter::once(c)))
+    {
+        std::borrow::Cow::Owned(path.to_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    };
     if !pattern.contains(['*', '?']) {
-        return path.contains(&pattern);
+        return path.contains(pattern);
     }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = path.chars().collect();
@@ -586,16 +713,25 @@ fn pattern_matches_lower(pattern: &str, path: &str) -> bool {
     pi == p.len()
 }
 
-/// Strictly load every snapshot manifest under
-/// `<job_dir>/snapshots/`, sorted by (created, id). A missing
-/// snapshots directory is an empty vec (job never ran); a real
-/// snapshot directory whose manifest is missing/malformed
-/// refuses, so partial catalogs never present as exact counts.
-/// Symlinked and dot-prefixed entries are skipped, matching
+/// Why a manifest scan stopped: the catalog itself refused
+/// (missing/malformed/spliced/over-cap), or the visitor
+/// refused and stopped the scan early. Callers wrap the two
+/// differently (e.g. cross-job search prefixes load errors
+/// with the job id but not its own aggregate-cap refusal).
+pub(crate) enum ManifestScanError {
+    Load(String),
+    Visit(String),
+}
+
+/// Snapshot directories under `<job_dir>/snapshots/`, sorted
+/// by directory name. A missing job/snapshots directory is
+/// an empty vec (job never ran); a symlinked job/snapshots
+/// tree refuses (a foreign catalog, backup5). Symlinked and
+/// dot-prefixed entries are skipped, matching
 /// `list_snapshots` (a symlinked snapshot is never trusted).
-pub fn load_job_manifests(job_dir: &Path) -> Result<Vec<crate::SnapshotManifest>, String> {
-    // A symlinked job/snapshots tree is a foreign catalog
-    // (backup5); refuse rather than present it as this job's.
+/// Only directory names are collected (bounded by the scan
+/// and snapshot caps), never manifest contents.
+fn snapshot_dirs(job_dir: &Path) -> Result<Vec<PathBuf>, String> {
     for dir in [job_dir, &job_dir.join("snapshots")] {
         match fs::symlink_metadata(dir) {
             Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
@@ -620,8 +756,7 @@ pub fn load_job_manifests(job_dir: &Path) -> Result<Vec<crate::SnapshotManifest>
             ))
         }
     };
-    let mut manifests = Vec::new();
-    let mut total_entries: usize = 0;
+    let mut dirs = Vec::new();
     let mut scanned_entries: usize = 0;
     for entry in entries {
         // Every entry counts toward the scan cap, including
@@ -643,38 +778,78 @@ pub fn load_job_manifests(job_dir: &Path) -> Result<Vec<crate::SnapshotManifest>
             Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
             _ => continue,
         }
-        if manifests.len() >= MAX_CATALOG_SNAPSHOTS {
+        if dirs.len() >= MAX_CATALOG_SNAPSHOTS {
             return Err(format!(
                 "cannot search catalog: more than {MAX_CATALOG_SNAPSHOTS} snapshots; refusing a partial catalog"
             ));
         }
-        let text = crate::read_manifest_text(&dir)
-            .map_err(|e| format!("cannot search catalog: snapshot {}: {e}", dir.display()))?;
-        let manifest = crate::SnapshotManifest::from_text(&text)
-            .map_err(|e| format!("cannot search catalog: snapshot {}: {e}", dir.display()))?;
+        dirs.push(dir);
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
+/// Visit each snapshot manifest under `<job_dir>/snapshots/`
+/// one at a time in sorted directory order, returning how
+/// many were visited. Only one parsed manifest (plus its
+/// raw text) is alive at a time unless the visitor retains
+/// it: the caps allow [`MAX_CATALOG_SNAPSHOTS`] snapshots
+/// totalling [`MAX_CATALOG_TOTAL_ENTRIES`] entries, and
+/// materializing them all first (the bulk loader this
+/// replaces, cf. shared_store #1985) could exhaust memory
+/// before a caller's aggregate cap ever tripped. A real
+/// snapshot directory whose manifest is missing/malformed
+/// refuses, so partial catalogs never present as exact
+/// counts; the aggregate entry cap trips mid-scan, before
+/// the over-cap manifest is visited. A visitor error stops
+/// the scan immediately; later manifests are not read or
+/// parsed.
+pub(crate) fn for_each_job_manifest<F>(
+    job_dir: &Path,
+    mut visit: F,
+) -> Result<usize, ManifestScanError>
+where
+    F: FnMut(crate::SnapshotManifest) -> Result<(), String>,
+{
+    let dirs = snapshot_dirs(job_dir).map_err(ManifestScanError::Load)?;
+    let mut total_entries: usize = 0;
+    let mut visited: usize = 0;
+    for dir in &dirs {
+        let dir_name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let text = crate::read_manifest_text(dir).map_err(|e| {
+            ManifestScanError::Load(format!(
+                "cannot search catalog: snapshot {}: {e}",
+                dir.display()
+            ))
+        })?;
+        let manifest = crate::SnapshotManifest::from_text(&text).map_err(|e| {
+            ManifestScanError::Load(format!(
+                "cannot search catalog: snapshot {}: {e}",
+                dir.display()
+            ))
+        })?;
         // Bind manifest to directory: a manifest spliced into
         // another snapshot's directory must not be searched
         // under either identity.
         if manifest.snapshot_id != dir_name {
-            return Err(format!(
+            return Err(ManifestScanError::Load(format!(
                 "cannot search catalog: snapshot directory {dir_name:?} holds a manifest naming {:?}; refusing a spliced catalog",
                 manifest.snapshot_id
-            ));
+            )));
         }
         total_entries = total_entries.saturating_add(manifest_entry_count(&manifest));
         if total_entries > MAX_CATALOG_TOTAL_ENTRIES {
-            return Err(format!(
+            return Err(ManifestScanError::Load(format!(
                 "cannot search catalog: over {MAX_CATALOG_TOTAL_ENTRIES} manifest entries; refusing a partial catalog"
-            ));
+            )));
         }
-        manifests.push(manifest);
+        visit(manifest).map_err(ManifestScanError::Visit)?;
+        visited += 1;
     }
-    manifests.sort_by(|a, b| {
-        a.created_unix
-            .cmp(&b.created_unix)
-            .then_with(|| a.snapshot_id.cmp(&b.snapshot_id))
-    });
-    Ok(manifests)
+    Ok(visited)
 }
 
 /// One distinct (job, path, kind) match in a cross-job search.
@@ -808,46 +983,50 @@ pub fn search_across_jobs(
     let mut snapshots_searched = 0usize;
     let mut jobs_without_snapshots = Vec::new();
     for job in jobs {
-        let manifests =
-            load_job_manifests(&job.job_dir()).map_err(|e| format!("job {:?}: {e}", job.id))?;
-        if manifests.is_empty() {
-            jobs_without_snapshots.push(job.id.clone());
-            continue;
-        }
-        let mut seen_snapshots: HashSet<&str> = HashSet::new();
-        for manifest in &manifests {
+        // Stream this job's manifests one at a time: only
+        // the grouped distinct matches (bounded by the
+        // entry cap) are retained, never the manifests.
+        // The cross-job snapshot/entry caps trip mid-scan,
+        // before the over-cap manifest is grouped.
+        let mut seen_snapshots: HashSet<String> = HashSet::new();
+        let mut grouped: Vec<CrossJobHit> = Vec::new();
+        // Group by (path, kind) via a hash index (the linear
+        // scan per entry was quadratic in distinct matches).
+        // The index remembers the last manifest counted, so
+        // duplicate entries in one manifest do not inflate
+        // snapshots_holding; `newest_keys` tracks each hit's
+        // newest (created, id), since visit order is by
+        // directory name, not creation time, and the job's
+        // latest snapshot is only known once the scan ends.
+        let mut grouped_index: HashMap<(String, &'static str), (usize, usize)> = HashMap::new();
+        let mut newest_keys: Vec<(u64, String)> = Vec::new();
+        let mut latest_key: Option<(u64, String)> = None;
+        let mut manifest_idx: usize = 0;
+        let visited = for_each_job_manifest(&job.job_dir(), |manifest| {
             if manifest.job_id != job.id {
                 return Err(format!(
                     "job {:?} holds snapshot {:?} naming job {:?}; refusing a spliced catalog",
                     job.id, manifest.snapshot_id, manifest.job_id
                 ));
             }
-            if !seen_snapshots.insert(manifest.snapshot_id.as_str()) {
+            if !seen_snapshots.insert(manifest.snapshot_id.clone()) {
                 return Err(format!(
                     "job {:?} holds snapshot {:?} twice; refusing",
                     job.id, manifest.snapshot_id
                 ));
             }
-            total_entries = total_entries.saturating_add(manifest_entry_count(manifest));
-        }
-        if snapshots_searched.saturating_add(manifests.len()) > MAX_CATALOG_SNAPSHOTS
-            || total_entries > MAX_CATALOG_TOTAL_ENTRIES
-        {
-            return Err(format!(
-                "cross-job catalog search over the snapshot/entry caps ({MAX_CATALOG_SNAPSHOTS} snapshots, {MAX_CATALOG_TOTAL_ENTRIES} entries); refusing a partial catalog"
-            ));
-        }
-        snapshots_searched += manifests.len();
-        let latest_id = &manifests.last().expect("non-empty").snapshot_id;
-        // Group by (path, kind) via a hash index (the linear
-        // scan per entry was quadratic in distinct matches),
-        // oldest first so the last write is the newest
-        // snapshot holding the match. The index also remembers
-        // the last manifest counted, so duplicate entries in
-        // one manifest do not inflate snapshots_holding.
-        let mut grouped: Vec<CrossJobHit> = Vec::new();
-        let mut grouped_index: HashMap<(String, &'static str), (usize, usize)> = HashMap::new();
-        for (manifest_idx, manifest) in manifests.iter().enumerate() {
+            total_entries = total_entries.saturating_add(manifest_entry_count(&manifest));
+            if snapshots_searched.saturating_add(manifest_idx + 1) > MAX_CATALOG_SNAPSHOTS
+                || total_entries > MAX_CATALOG_TOTAL_ENTRIES
+            {
+                return Err(format!(
+                    "cross-job catalog search over the snapshot/entry caps ({MAX_CATALOG_SNAPSHOTS} snapshots, {MAX_CATALOG_TOTAL_ENTRIES} entries); refusing a partial catalog"
+                ));
+            }
+            let key = (manifest.created_unix, manifest.snapshot_id.clone());
+            if latest_key.as_ref().is_none_or(|l| key > *l) {
+                latest_key = Some(key.clone());
+            }
             let entries = manifest
                 .files
                 .iter()
@@ -871,8 +1050,10 @@ pub fn search_across_jobs(
                 match grouped_index.get_mut(&(path.to_string(), kind)) {
                     Some((hit_idx, last_manifest_idx)) => {
                         let hit = &mut grouped[*hit_idx];
-                        hit.newest_snapshot = manifest.snapshot_id.clone();
-                        hit.in_latest = &manifest.snapshot_id == latest_id;
+                        if key > newest_keys[*hit_idx] {
+                            newest_keys[*hit_idx] = key.clone();
+                            hit.newest_snapshot = manifest.snapshot_id.clone();
+                        }
                         if *last_manifest_idx != manifest_idx {
                             hit.snapshots_holding += 1;
                             *last_manifest_idx = manifest_idx;
@@ -881,18 +1062,36 @@ pub fn search_across_jobs(
                     None => {
                         grouped_index
                             .insert((path.to_string(), kind), (grouped.len(), manifest_idx));
+                        newest_keys.push(key.clone());
                         grouped.push(CrossJobHit {
                             job_id: job.id.clone(),
                             job_name: job.name.clone(),
                             path: path.to_string(),
                             kind,
                             newest_snapshot: manifest.snapshot_id.clone(),
-                            in_latest: &manifest.snapshot_id == latest_id,
+                            // Fixed up after the scan, once
+                            // the latest snapshot is known.
+                            in_latest: false,
                             snapshots_holding: 1,
                         });
                     }
                 }
             }
+            manifest_idx += 1;
+            Ok(())
+        })
+        .map_err(|e| match e {
+            ManifestScanError::Load(e) => format!("job {:?}: {e}", job.id),
+            ManifestScanError::Visit(e) => e,
+        })?;
+        if visited == 0 {
+            jobs_without_snapshots.push(job.id.clone());
+            continue;
+        }
+        snapshots_searched += visited;
+        let latest_id = latest_key.expect("visited > 0").1;
+        for (hit, newest) in grouped.iter_mut().zip(&newest_keys) {
+            hit.in_latest = newest.1 == latest_id;
         }
         all_hits.extend(grouped);
     }
@@ -1025,6 +1224,12 @@ pub fn save(dir: &Path, book: &CatalogSearchBook) -> Result<PathBuf, String> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = CatalogSearchBook::decode(&"x".repeat(MAX_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]
@@ -1249,6 +1454,181 @@ mod tests {
             CatalogQuery::parse_spec("Invoices|files|invoice-2026|42|snap-21000|saved").is_ok()
         );
     }
+    fn write_catalog_manifest(
+        job_dir: &Path,
+        id: &str,
+        created: u64,
+        job_id: &str,
+        files: &[&str],
+    ) {
+        let dir = job_dir.join("snapshots").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = crate::SnapshotManifest {
+            version: 1,
+            snapshot_id: id.into(),
+            job_id: job_id.into(),
+            job_name: "Nightly Docs".into(),
+            created_unix: created,
+            parent_id: None,
+            parent_manifest_sha256: None,
+            sources: vec![],
+            empty_dirs: vec![],
+            symlinks: vec![],
+            dirs: vec![],
+            files: files
+                .iter()
+                .map(|rel| crate::FileEntry {
+                    rel_path: (*rel).into(),
+                    size: 1,
+                    modified_unix: 1,
+                    sha256_hex: "a".repeat(64),
+                    chunks: vec![],
+                    mode: None,
+                    hardlink_of: None,
+                })
+                .collect(),
+        };
+        fs::write(dir.join(crate::MANIFEST_NAME), manifest.to_text()).unwrap();
+    }
+
+    #[test]
+    fn streaming_scan_visits_sorted_and_stops_on_visitor_error() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-catalog-stream-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // Created out of directory order; visit order is the
+        // sorted directory order.
+        write_catalog_manifest(&dir, "snap-b", 100, "nightly-docs", &["b.txt"]);
+        write_catalog_manifest(&dir, "snap-a", 200, "nightly-docs", &["a.txt"]);
+        let mut seen = Vec::new();
+        let visited = for_each_job_manifest(&dir, |manifest| {
+            seen.push(manifest.snapshot_id.clone());
+            Ok(())
+        })
+        .map_err(|_| "stream")
+        .unwrap();
+        assert_eq!(visited, 2);
+        assert_eq!(seen, vec!["snap-a".to_string(), "snap-b".to_string()]);
+        // A corrupt later manifest is never parsed once the
+        // visitor stops the scan on the first one; without
+        // the visitor error the same catalog refuses on it.
+        let bad = dir.join("snapshots").join("snap-z");
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(bad.join(crate::MANIFEST_NAME), "not a manifest\n").unwrap();
+        let stopped = for_each_job_manifest(&dir, |_| Err("stop here".to_string()));
+        assert!(matches!(
+            stopped,
+            Err(ManifestScanError::Visit(ref e)) if e == "stop here"
+        ));
+        let control = for_each_job_manifest(&dir, |_| Ok(()));
+        assert!(matches!(control, Err(ManifestScanError::Load(_))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streamed_refresh_matches_timeline_refresh() {
+        let dir = std::env::temp_dir().join(format!("crabby-catalog-equiv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // Directory order disagrees with creation order: the
+        // latest snapshot is snap-a (created 200), not the
+        // last directory visited.
+        write_catalog_manifest(
+            &dir,
+            "snap-b",
+            100,
+            "nightly-docs",
+            &["0-docs/Invoice-2026-a.pdf", "0-docs/notes.txt"],
+        );
+        write_catalog_manifest(
+            &dir,
+            "snap-a",
+            200,
+            "nightly-docs",
+            &[
+                "0-docs/Invoice-2026-a.pdf",
+                "0-docs/invoice-2026-b.PDF",
+                "0-docs/photo.png",
+            ],
+        );
+        let spec = "Invoices|files|invoice-2026|42|snap-b|stale;Pdfs|files|*.pdf|9|snap-b|saved;History|snapshots|invoice-2026|1|snap-b|stale;Missing|files|zzz|3|snap-b|saved;Job|jobs|nightly|0|snap-b|empty";
+        let mut streamed = CatalogSearchBook::parse_spec("nightly-docs", "100", spec).unwrap();
+        let lines = streamed.refresh_from_job_dir(&dir).unwrap();
+        let mut timeline_book = CatalogSearchBook::parse_spec("nightly-docs", "100", spec).unwrap();
+        // Same manifests, timeline order (oldest first).
+        let mut manifests = Vec::new();
+        for_each_job_manifest(&dir, |manifest| {
+            manifests.push(manifest);
+            Ok(())
+        })
+        .map_err(|_| "stream")
+        .unwrap();
+        manifests.sort_by_key(|m| m.created_unix);
+        // Timeline ids differ from the fixture helper's only
+        // in name; counts must still agree entry for entry.
+        let timeline = crate::Timeline::new(manifests).unwrap();
+        let timeline_lines = timeline_book.refresh_from_timeline(&timeline).unwrap();
+        assert_eq!(streamed.entries, timeline_book.entries);
+        assert_eq!(streamed.owner, timeline_book.owner);
+        assert_eq!(lines.len(), timeline_lines.len());
+        assert!(lines[0].contains("latest snap-a"), "{lines:?}");
+        assert_eq!(streamed.entries[0].matches, 2);
+        assert_eq!(streamed.entries[2].matches, 2);
+        // Mixed-job catalogs and foreign owners still refuse
+        // through the streamed path, book unchanged.
+        write_catalog_manifest(&dir, "snap-c", 300, "other-job", &["x.txt"]);
+        let before = streamed.clone();
+        let err = streamed.refresh_from_job_dir(&dir).unwrap_err();
+        assert!(err.contains("mixes jobs"), "{err}");
+        assert_eq!(streamed, before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_job_newest_follows_creation_not_directory_order() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-catalog-xorder-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let job = crate::BackupJob::new("Nightly Docs", vec![dir.join("src")], dir.join("dest"));
+        assert_eq!(job.id, "nightly-docs");
+        // snap-a is newest by creation but first by directory
+        // name; snap-b holds the deleted-since match.
+        write_catalog_manifest(
+            &job.job_dir(),
+            "snap-b",
+            100,
+            "nightly-docs",
+            &["invoice-old.pdf", "invoice-kept.pdf"],
+        );
+        write_catalog_manifest(
+            &job.job_dir(),
+            "snap-a",
+            200,
+            "nightly-docs",
+            &["invoice-kept.pdf"],
+        );
+        let got = search_across_jobs(&[job], "invoice", 100).unwrap();
+        assert_eq!(got.snapshots_searched, 2);
+        assert_eq!(got.total_matches, 2);
+        assert_eq!(got.total_in_latest, 1);
+        assert_eq!(got.total_deleted, 1);
+        let kept = got
+            .hits
+            .iter()
+            .find(|h| h.path == "invoice-kept.pdf")
+            .unwrap();
+        assert_eq!(kept.newest_snapshot, "snap-a");
+        assert!(kept.in_latest);
+        assert_eq!(kept.snapshots_holding, 2);
+        let deleted = got
+            .hits
+            .iter()
+            .find(|h| h.path == "invoice-old.pdf")
+            .unwrap();
+        assert_eq!(deleted.newest_snapshot, "snap-b");
+        assert!(!deleted.in_latest);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn cross_job_fixture(tag: &str) -> (PathBuf, Vec<crate::BackupJob>) {
         let dir =
             std::env::temp_dir().join(format!("crabby-catalog-cross-{}-{tag}", std::process::id()));
@@ -1330,7 +1710,7 @@ mod tests {
         fs::rename(snapshots.join(&names[0]), snapshots.join("19990101-000000")).unwrap();
         let err = search_across_jobs(&jobs, "invoice", 100).unwrap_err();
         assert!(err.contains("spliced catalog"), "{err}");
-        assert!(load_job_manifests(&jobs[0].job_dir()).is_err());
+        assert!(for_each_job_manifest(&jobs[0].job_dir(), |_| Ok(())).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1353,10 +1733,19 @@ mod tests {
         assert!(err.contains("pics"), "{err}");
         fs::remove_dir_all(&bad).unwrap();
         // A manifest spliced from another job refuses too.
-        let docs_latest = load_job_manifests(&jobs[0].job_dir())
-            .unwrap()
-            .pop()
-            .unwrap();
+        let mut docs_latest: Option<crate::SnapshotManifest> = None;
+        for_each_job_manifest(&jobs[0].job_dir(), |manifest| {
+            if docs_latest
+                .as_ref()
+                .is_none_or(|l| manifest.created_unix > l.created_unix)
+            {
+                docs_latest = Some(manifest);
+            }
+            Ok(())
+        })
+        .map_err(|_| "stream docs manifests")
+        .unwrap();
+        let docs_latest = docs_latest.unwrap();
         let spliced = jobs[1].snapshots_dir().join("20990102-000000");
         fs::create_dir_all(&spliced).unwrap();
         fs::write(spliced.join(crate::MANIFEST_NAME), docs_latest.to_text()).unwrap();
@@ -1369,3 +1758,19 @@ mod tests {
 pub use load as load_catalog_search;
 pub use path as catalog_search_path;
 pub use save as save_catalog_search;
+
+#[cfg(test)]
+mod lane3_pinning_tests {
+    use super::*;
+
+    #[test]
+    fn pattern_fold_semantics_unchanged() {
+        assert!(pattern_matches("DOCS", "docs/readme.txt"));
+        assert!(pattern_matches("*.TXT", "docs/ReadMe.txt"));
+        assert!(pattern_matches("STR?SSE", "strasse"));
+        // Unicode fold: dotted capital I folds to i + combining dot.
+        assert!(pattern_matches("\u{130}", "i\u{307}stanbul"));
+        assert!(!pattern_matches("*.txt", "docs/readme.md"));
+        assert!(pattern_matches("", "anything"));
+    }
+}

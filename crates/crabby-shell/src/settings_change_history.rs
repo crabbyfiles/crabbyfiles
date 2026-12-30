@@ -39,10 +39,7 @@ fn esc(s: &str) -> String {
     if s == "-" {
         return "%2D".into();
     }
-    s.replace('%', "%25")
-        .replace('\t', "%09")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_percent_field(s)
 }
 fn unesc(s: &str) -> String {
     s.replace("%2D", "-")

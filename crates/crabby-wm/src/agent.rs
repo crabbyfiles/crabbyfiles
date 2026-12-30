@@ -199,7 +199,7 @@ impl AgentPermissions {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AuditEntry {
     pub at_unix: i64,
     pub action: String,
@@ -217,7 +217,7 @@ pub struct ActionInfo {
     pub reason: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct WindowView {
     pub id: u64,
     pub title: String,
@@ -232,7 +232,7 @@ pub struct WindowView {
     pub visible: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct WorkspaceView {
     pub id: u64,
     pub name: String,
@@ -241,7 +241,7 @@ pub struct WorkspaceView {
     pub shown_on_monitor: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct MonitorView {
     pub id: u64,
     pub name: String,
@@ -252,10 +252,77 @@ pub struct MonitorView {
     pub workspace: u64,
 }
 
+// Manual Debug for the read views and audit entries: their
+// strings are sanitised, but they are still user content
+// (titles, names, a caller-supplied verb) and a stray
+// `{:?}` must not put them in a log line — the same rule
+// `CloseToken` already follows.
+impl std::fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("at_unix", &self.at_unix)
+            .field("action", &"<redacted>")
+            .field("detail", &"<redacted>")
+            .field("ok", &self.ok)
+            .field("undo_note", &"<redacted>")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for WindowView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowView")
+            .field("id", &self.id)
+            .field("title", &"<redacted>")
+            .field("app", &"<redacted>")
+            .field("workspace", &self.workspace)
+            .field("workspace_name", &"<redacted>")
+            .field("monitor", &self.monitor)
+            .field("state", &self.state)
+            .field("placement", &self.placement)
+            .field("rect", &self.rect)
+            .field("focused", &self.focused)
+            .field("visible", &self.visible)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for WorkspaceView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceView")
+            .field("id", &self.id)
+            .field("name", &"<redacted>")
+            .field("layout", &self.layout)
+            .field("window_count", &self.window_count)
+            .field("shown_on_monitor", &self.shown_on_monitor)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for MonitorView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MonitorView")
+            .field("id", &self.id)
+            .field("name", &"<redacted>")
+            .field("rect", &self.rect)
+            .field("work_area", &self.work_area)
+            .field("scale_milli", &self.scale_milli)
+            .field("primary", &self.primary)
+            .field("workspace", &self.workspace)
+            .finish()
+    }
+}
+
 /// Why an incoming replacement model is refused, if it is.
 /// Caps are checked before the duplicate scan so a hostile
 /// oversized model is refused without walking it all.
 fn validate_replacement(wm: &Wm) -> Option<&'static str> {
+    // The model invariants delete/remove enforce (never
+    // zero workspaces/monitors) apply to a replacement too:
+    // installing an empty model strands every later verb.
+    if wm.workspaces.is_empty() || wm.monitors.is_empty() {
+        return Some("model has no workspace or no monitor");
+    }
     if wm.windows.len() > MAX_WINDOWS {
         return Some("window count over cap");
     }
@@ -328,15 +395,33 @@ fn validate_replacement(wm: &Wm) -> Option<&'static str> {
     {
         return Some("mru/z-order references a missing window");
     }
+    // A repeated id in MRU/z-order is forged state the
+    // model itself never produces (focus/close retain the
+    // id out before reinserting); it makes stacking and
+    // Alt-Tab order ambiguous.
+    for order in [&wm.mru, &wm.z_order] {
+        let mut seen_order = std::collections::HashSet::new();
+        if order.iter().any(|id| !seen_order.insert(*id)) {
+            return Some("duplicate id in mru/z-order");
+        }
+    }
     let mut names = std::collections::HashSet::new();
     for ws in &wm.workspaces {
-        if !names.insert(sanitize_display_text(&ws.name, MAX_WORKSPACE_NAME_CHARS).to_lowercase()) {
+        let clean = sanitize_display_text(&ws.name, MAX_WORKSPACE_NAME_CHARS);
+        if clean.is_empty() {
+            return Some("workspace name is empty after sanitisation");
+        }
+        if !names.insert(clean.to_lowercase()) {
             return Some("duplicate workspace name after sanitisation");
         }
     }
     names.clear();
     for m in &wm.monitors {
-        if !names.insert(sanitize_display_text(&m.name, MAX_MONITOR_NAME_CHARS).to_lowercase()) {
+        let clean = sanitize_display_text(&m.name, MAX_MONITOR_NAME_CHARS);
+        if clean.is_empty() {
+            return Some("monitor name is empty after sanitisation");
+        }
+        if !names.insert(clean.to_lowercase()) {
             return Some("duplicate monitor name after sanitisation");
         }
         if !ws_ids.contains(&m.workspace) {
@@ -418,6 +503,38 @@ impl AgentApi {
     /// titles included, must not leak past the read gate).
     pub fn wm_snapshot(&self) -> Option<Wm> {
         if !self.permissions.can_read {
+            return None;
+        }
+        // Bound the clone before making it: a forged model
+        // past the collection caps, or with a label past
+        // the byte cap every entry path enforces, is refused
+        // (`None`) rather than cloned whole. Truncating
+        // instead would destroy windows on host commit-back.
+        if self.wm.windows.len() > MAX_WINDOWS
+            || self.wm.workspaces.len() > MAX_LIST_WORKSPACES
+            || self.wm.monitors.len() > MAX_LIST_MONITORS
+            || self.wm.mru.len() > MAX_WINDOWS
+            || self.wm.z_order.len() > MAX_WINDOWS
+        {
+            return None;
+        }
+        let over = |s: &str, cap: usize| s.len() > cap.saturating_mul(4);
+        if self
+            .wm
+            .windows
+            .iter()
+            .any(|w| over(&w.title, MAX_TITLE_CHARS) || over(&w.app, MAX_APP_CHARS))
+            || self
+                .wm
+                .workspaces
+                .iter()
+                .any(|w| over(&w.name, MAX_WORKSPACE_NAME_CHARS))
+            || self
+                .wm
+                .monitors
+                .iter()
+                .any(|m| over(&m.name, MAX_MONITOR_NAME_CHARS))
+        {
             return None;
         }
         // The clone crosses the read gate, so its labels get
@@ -631,8 +748,21 @@ impl AgentApi {
                 .or_insert_with(|| sanitize_display_text(&ws.name, MAX_WORKSPACE_NAME_CHARS));
         }
         let mut mon_ws: std::collections::HashMap<u64, u64> = Default::default();
+        let mut dup_monitors: std::collections::HashSet<u64> = Default::default();
         for m in self.wm.monitors.iter().take(8192) {
-            mon_ws.entry(m.id).or_insert(m.workspace);
+            if mon_ws.insert(m.id, m.workspace).is_some() {
+                dup_monitors.insert(m.id);
+            }
+        }
+        // Duplicate window ids within the shown window:
+        // neither twin is focused/visible for targeting,
+        // matching the model's own refusal to act on them.
+        let mut seen_windows: std::collections::HashSet<u64> = Default::default();
+        let mut dup_windows: std::collections::HashSet<u64> = Default::default();
+        for w in self.wm.windows.iter().take(8192) {
+            if !seen_windows.insert(w.id) {
+                dup_windows.insert(w.id);
+            }
         }
         Ok(self
             .wm
@@ -652,8 +782,10 @@ impl AgentApi {
                 state: w.state.label().to_string(),
                 placement: w.placement.label(),
                 rect: w.rect,
-                focused: self.wm.focused == Some(w.id),
+                focused: self.wm.focused == Some(w.id) && !dup_windows.contains(&w.id),
                 visible: w.state != WindowState::Minimized
+                    && !dup_windows.contains(&w.id)
+                    && !dup_monitors.contains(&w.monitor)
                     && mon_ws
                         .get(&w.monitor)
                         .is_some_and(|ws| w.sticky || *ws == w.workspace),
@@ -911,7 +1043,17 @@ impl AgentApi {
         } else {
             // Exists but on a hidden workspace is a different
             // refusal from no such window; say which.
-            let reason = if self.wm.window(id).is_some() {
+            let reason = if self
+                .wm
+                .windows
+                .iter()
+                .filter(|w| w.id == id)
+                .take(2)
+                .count()
+                > 1
+            {
+                format!("ambiguous duplicate window id {id}; refusing")
+            } else if self.wm.window(id).is_some() {
                 format!("window {id} is on a hidden workspace; switch to it first")
             } else {
                 format!("no window {id}")
@@ -1193,6 +1335,22 @@ impl AgentApi {
             );
             return Err(format!("no window {id}"));
         };
+        // Bound the identity work before cloning/hashing:
+        // a forged megabyte title must not be cloned and
+        // fingerprinted whole. The byte cap is the one
+        // every entry path enforces (chars x 4), so a
+        // legitimately stored label always passes.
+        if win.title.len() > MAX_TITLE_CHARS * 4 || win.app.len() > MAX_APP_CHARS * 4 {
+            let reason = format!("window {id} identity label over cap; refusing");
+            self.log(
+                now,
+                "request_close",
+                reason.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(reason);
+        }
         let (title, app) = (win.title.clone(), win.app.clone());
         // Expired tokens free their slots first; live ones
         // are never silently evicted (wm5).
@@ -1318,7 +1476,9 @@ impl AgentApi {
         }
         match self.wm.window(id) {
             Some(win)
-                if identity_fingerprint(&win.title, &win.app) == pending.identity
+                if win.title.len() <= MAX_TITLE_CHARS * 4
+                    && win.app.len() <= MAX_APP_CHARS * 4
+                    && identity_fingerprint(&win.title, &win.app) == pending.identity
                     && sanitize_display_text(&win.title, MAX_TITLE_CHARS) == pending.title
                     && sanitize_display_text(&win.app, MAX_APP_CHARS) == pending.app => {}
             Some(_) => {
@@ -1928,5 +2088,77 @@ mod wm5_tests {
         wm.z_order = vec![1; MAX_WINDOWS + 500];
         let api = AgentApi::new(wm, full());
         assert!(api.wm.mru.len() <= MAX_WINDOWS && api.wm.z_order.len() <= MAX_WINDOWS);
+    }
+}
+
+#[cfg(test)]
+mod wm_depth_tests {
+    use super::*;
+    fn full() -> AgentPermissions {
+        AgentPermissions {
+            can_read: true,
+            can_control: true,
+            can_close: true,
+        }
+    }
+
+    #[test]
+    fn wm_depth_close_identity_label_cap_and_snapshot_bound() {
+        let mut wm = crate::model::demo_wm();
+        let id = wm.windows[0].id;
+        wm.windows[0].title = "x".repeat(MAX_TITLE_CHARS * 4 + 1);
+        let mut api = AgentApi::new(wm, full());
+        // Over-cap identity: refused, no token minted, and
+        // the snapshot refuses the unbounded clone too.
+        assert!(api.request_close(id, 10).is_err());
+        assert!(api.pending_closes.is_empty());
+        assert!(api.wm_snapshot().is_none());
+        // A title mutated over cap after issuance cancels
+        // the close instead of being hashed whole.
+        let mut api = AgentApi::new(crate::model::demo_wm(), full());
+        let id = api.wm.windows[0].id;
+        let token = api.request_close(id, 10).unwrap();
+        api.wm.windows[0].title = "y".repeat(MAX_TITLE_CHARS * 4 + 1);
+        assert!(api.close_with_token(id, &token.token, 11).is_err());
+        assert!(api.wm.window(id).is_some());
+    }
+
+    #[test]
+    fn wm_depth_replace_refuses_empty_and_duplicate_order() {
+        let mut api = AgentApi::new(crate::model::demo_wm(), full());
+        let mut bad = crate::model::demo_wm();
+        bad.workspaces.clear();
+        bad.monitors.clear();
+        bad.windows.clear();
+        bad.focused = None;
+        bad.mru.clear();
+        bad.z_order.clear();
+        assert!(!api.replace_wm(bad));
+        let mut bad = crate::model::demo_wm();
+        let first = bad.mru[0];
+        bad.mru.push(first);
+        assert!(!api.replace_wm(bad));
+        let mut bad = crate::model::demo_wm();
+        bad.workspaces[0].name = "\u{202e}\u{200b}".into();
+        assert!(!api.replace_wm(bad));
+        assert!(api.replace_wm(crate::model::demo_wm()));
+    }
+
+    #[test]
+    fn wm_depth_list_and_focus_report_ambiguity_and_debug_redacts() {
+        let mut wm = crate::model::demo_wm();
+        let dup = wm.windows[0].clone();
+        let id = dup.id;
+        wm.focused = Some(id);
+        wm.windows.push(dup);
+        let mut api = AgentApi::new(wm, full());
+        let views = api.list_windows().unwrap();
+        assert!(views
+            .iter()
+            .filter(|v| v.id == id)
+            .all(|v| !v.focused && !v.visible));
+        let err = api.focus(id, 10).unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+        assert!(!format!("{:?}", views[0]).contains(views[0].title.as_str()));
     }
 }

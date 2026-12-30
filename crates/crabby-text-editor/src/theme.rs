@@ -36,6 +36,7 @@
 //! [`TextEditorDesign::pal`]).
 
 use crabby_suite_ui::chrome::{self as suite, Pal};
+use crabby_suite_ui::ink_on;
 use foundation::Color;
 use ui::{Theme, ThemeKind};
 
@@ -48,38 +49,6 @@ pub(crate) const DEFAULT_ACCENT: Color = suite::CRAB;
 /// Secondary brand mark colour (sea teal), sparing use.
 /// Same anchor Paint uses for its teal accent family.
 pub(crate) const TEAL: Color = Color::rgb(0x0e, 0x7c, 0x86);
-
-/// Deepen `accent` toward black until white text on it is AA.
-/// Any user colour works: pale yellows become a readable
-/// amber, saturated hues keep their identity.
-fn deepen_for_white(accent: Color) -> Color {
-    let mut c = Color::rgb(accent.r, accent.g, accent.b);
-    for _ in 0..48 {
-        if Color::WHITE.contrast_ratio(c) >= 4.5 {
-            break;
-        }
-        c = c.lerp(Color::BLACK, 0.08);
-    }
-    c
-}
-
-/// Move `accent` until it reads as text (AA) on `surface`:
-/// darken on light surfaces, lighten on dark ones.
-fn ink_on(accent: Color, surface: Color) -> Color {
-    let mut c = Color::rgb(accent.r, accent.g, accent.b);
-    let toward = if surface.contrast_ratio(Color::BLACK) > surface.contrast_ratio(Color::WHITE) {
-        Color::BLACK
-    } else {
-        Color::WHITE
-    };
-    for _ in 0..48 {
-        if c.contrast_ratio(surface) >= 4.5 {
-            break;
-        }
-        c = c.lerp(toward, 0.08);
-    }
-    c
-}
 
 /// Rotate `base`'s hue by `deg` (syntax roles stay related
 /// to the accent/teal anchors instead of a forked VS Code
@@ -293,7 +262,7 @@ impl TextEditorDesign {
         let radius_card = (m.radius_lg + 6.0).clamp(12.0, 18.0);
         let radius_control = (m.radius_md + 4.0).clamp(8.0, 12.0);
         let radius_dialog = (m.radius_xl + 4.0).clamp(14.0, 20.0);
-        let accent_fill = deepen_for_white(accent);
+        let accent_fill = ink_on(accent, Color::WHITE);
         let (motion_fast_ms, motion_base_ms) = if reduced_motion { (0, 0) } else { (120, 200) };
         // Paper/dialog are opaque in every theme (Glass
         // rule): the shared Glass content token is 228 alpha,

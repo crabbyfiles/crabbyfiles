@@ -338,9 +338,15 @@ impl App {
             .find(|e| e.is_dir)
             .map(|e| e.path)
             .unwrap_or_else(|| self.tab_ref().current.clone());
-        let snapshot = std::fs::read_to_string(snapshot_path(&root))
-            .ok()
-            .and_then(|text| crabby_core::storage::decode_snapshot(&text).ok());
+        // Own snapshot, but never slurp it whole before the
+        // decoder's line bound: cap at 64 MiB, strict UTF-8,
+        // over-cap/FIFO takes the no-snapshot fallback.
+        let snapshot =
+            foundation::fs::read_bytes_bounded(&snapshot_path(&root), 64 * 1024 * 1024, true)
+                .ok()
+                .flatten()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .and_then(|text| crabby_core::storage::decode_snapshot(&text).ok());
         self.storage_dlg = Some(StorageDlg {
             root,
             tab: 0,

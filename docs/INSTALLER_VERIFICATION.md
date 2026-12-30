@@ -127,7 +127,7 @@ In dependency order (detail in
    with its `SHA256SUMS.txt` line (next section). Nothing is
    published today; do not fabricate the asset, URL, or hash.
 4. Code signing (Authenticode for every exe, the DLL, and the
-   installer) — blocked on Roshan's spend decision (Azure
+   installer) — blocked on the owner's spend decision (Azure
    Trusted Signing ~$9.99/mo not approved; SignPath declined
    for now). Unsigned until then; say so in release notes.
 5. Only then regenerate the winget manifest from the published

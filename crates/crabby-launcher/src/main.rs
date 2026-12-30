@@ -11,9 +11,9 @@
 //! _STORE. CRABBY_LAUNCHER_RENDER_SIZE=2560x1440 sizes the
 //! render frame; CRABBY_LAUNCHER_STATE=empty|error|loading|
 //! dialog forces that render-only UI state for screenshot QA
-//! (never live; dialog arms the launch confirmation and never
-//! launches); CRABBY_LAUNCHER_ACCENT=coral|teal|navy picks the
-//! accent token.
+//! (never live; dialog arms the launch confirmation for the
+//! exact selected app and blocks everything underneath it);
+//! CRABBY_LAUNCHER_ACCENT=coral|teal|navy picks the accent token.
 //!
 //! The Start style defaults to the host convention (Windows on
 //! Windows, Linux elsewhere); the Crabby crab style is an
@@ -24,8 +24,9 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    row_pitch, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha, HoverFades,
+    border_alpha, breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token,
+    ink_alpha, panel_size, radius_token, row_pitch, scrim_alpha, shadow_alpha, sidebar_token,
+    space_token, stroke, type_token, wash_alpha, HoverFades,
 };
 
 use std::path::PathBuf;
@@ -133,47 +134,183 @@ impl PendingRedraw {
     }
 }
 
-fn env_accent(raw: Option<std::ffi::OsString>) -> Result<Option<AccentChoice>, String> {
+/// Hard caps for argv/env/text input: a launcher invocation
+/// is a handful of short selectors, never an allocation or
+/// log-flooding licence.
+const MAX_ARGS: usize = 64;
+const MAX_ARG_BYTES: usize = 4096;
+const MAX_QUERY_CHARS: usize = 256;
+const MAX_STATUS_CHARS: usize = 512;
+const MAX_VISIBLE: usize = 512;
+const MAX_RENDER_PNG_BYTES: usize = 64 * 1024 * 1024;
+
+/// Canonical invisible/format spoof set, parity with the
+/// library's `is_format_spoof` (proof94): the binary crate
+/// cannot reach that `pub(crate)` helper, so the list is
+/// duplicated here rather than narrowed — a narrower list in
+/// query/status/display sanitizers would split identity from
+/// what the user sees.
+fn is_format_spoof(c: char) -> bool {
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+}
+
+fn has_spoof(s: &str) -> bool {
+    s.chars().any(|c| c.is_control() || is_format_spoof(c))
+}
+
+/// Display sanitizer for text that reaches the frame
+/// (status, app name/description, command line, query):
+/// control/format-spoof characters are dropped and the
+/// result is capped, so a hostile discovered name or path
+/// cannot reorder the UI text or make per-frame fitting walk
+/// an unbounded string.
+fn display_text(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut kept = 0usize;
+    for c in s.chars() {
+        if kept >= max_chars {
+            out.push('\u{2026}');
+            break;
+        }
+        if !c.is_control() && !is_format_spoof(c) {
+            out.push(c);
+            kept += 1;
+        }
+    }
+    out
+}
+
+/// Bounded, sanitized echo of an untrusted selector value for
+/// error messages: never the raw unbounded value.
+fn shown_value(v: &str) -> String {
+    format!("{:?}", display_text(v, 64))
+}
+
+/// Strict env selector text: set-but-invalid (non-UTF-8,
+/// empty, over-long, control/format-spoof) is a hard error,
+/// never a silent fallback to a default or the real store —
+/// that fallback defeated exactly the isolation the variable
+/// was set for.
+fn env_text(name: &str, raw: Option<std::ffi::OsString>) -> Result<Option<String>, String> {
     match raw {
         None => Ok(None),
         Some(v) => {
+            if v.len() > MAX_ARG_BYTES {
+                return Err(format!("{name} is over {MAX_ARG_BYTES} bytes; refusing"));
+            }
             let v = v
                 .into_string()
-                .map_err(|_| "CRABBY_LAUNCHER_ACCENT is not valid UTF-8".to_string())?;
-            AccentChoice::from_name(&v)
-                .map(Some)
-                .ok_or_else(|| format!("unknown CRABBY_LAUNCHER_ACCENT {v:?} (coral|teal|navy)"))
+                .map_err(|_| format!("{name} is not valid UTF-8"))?;
+            if v.is_empty() || has_spoof(&v) {
+                return Err(format!(
+                    "{name} is empty or contains control/format characters; refusing"
+                ));
+            }
+            Ok(Some(v))
         }
+    }
+}
+
+fn env_theme(raw: Option<std::ffi::OsString>) -> Result<Option<ThemeKind>, String> {
+    match env_text("CRABBY_LAUNCHER_THEME", raw)? {
+        None => Ok(None),
+        Some(v) => chrome::theme_from_str(&v).map(Some).ok_or_else(|| {
+            format!(
+                "unknown CRABBY_LAUNCHER_THEME {} (light|dark|glass)",
+                shown_value(&v)
+            )
+        }),
+    }
+}
+
+fn env_style(raw: Option<std::ffi::OsString>) -> Result<Option<StartStyle>, String> {
+    match env_text("CRABBY_LAUNCHER_STYLE", raw)? {
+        None => Ok(None),
+        Some(v) => StartStyle::from_slug(&v).map(Some).ok_or_else(|| {
+            format!(
+                "unknown CRABBY_LAUNCHER_STYLE {} (windows|linux|crabby)",
+                shown_value(&v)
+            )
+        }),
+    }
+}
+
+/// Env path selector. The store must be absolute (a relative
+/// env store resolves against whatever cwd the launcher was
+/// started from, where a planted store could be read or
+/// overwritten); a render destination may be relative, as
+/// screenshot QA writes beside the checkout.
+fn env_path(
+    name: &str,
+    raw: Option<std::ffi::OsString>,
+    absolute_only: bool,
+) -> Result<Option<PathBuf>, String> {
+    match env_text(name, raw)? {
+        None => Ok(None),
+        Some(v) => {
+            let p = PathBuf::from(&v);
+            if p.file_name().is_none() || (absolute_only && !p.is_absolute()) {
+                return Err(format!(
+                    "{name} {} is not a usable {}path; refusing to fall back",
+                    shown_value(&v),
+                    if absolute_only { "absolute " } else { "" }
+                ));
+            }
+            Ok(Some(p))
+        }
+    }
+}
+
+fn env_accent(raw: Option<std::ffi::OsString>) -> Result<Option<AccentChoice>, String> {
+    match env_text("CRABBY_LAUNCHER_ACCENT", raw)? {
+        None => Ok(None),
+        Some(v) => AccentChoice::from_name(&v).map(Some).ok_or_else(|| {
+            format!(
+                "unknown CRABBY_LAUNCHER_ACCENT {} (coral|teal|navy)",
+                shown_value(&v)
+            )
+        }),
     }
 }
 
 fn env_ui_state(raw: Option<std::ffi::OsString>) -> Result<Option<UiState>, String> {
-    match raw {
+    match env_text("CRABBY_LAUNCHER_STATE", raw)? {
         None => Ok(None),
-        Some(v) => {
-            let v = v
-                .into_string()
-                .map_err(|_| "CRABBY_LAUNCHER_STATE is not valid UTF-8".to_string())?;
-            match v.as_str() {
-                "empty" => Ok(Some(UiState::Empty)),
-                "error" => Ok(Some(UiState::Error)),
-                "loading" => Ok(Some(UiState::Loading)),
-                "dialog" => Ok(Some(UiState::Dialog)),
-                _ => Err(format!(
-                    "unknown CRABBY_LAUNCHER_STATE {v:?} (empty|error|loading|dialog)"
-                )),
-            }
-        }
+        Some(v) => match v.as_str() {
+            "empty" => Ok(Some(UiState::Empty)),
+            "error" => Ok(Some(UiState::Error)),
+            "loading" => Ok(Some(UiState::Loading)),
+            "dialog" => Ok(Some(UiState::Dialog)),
+            _ => Err(format!(
+                "unknown CRABBY_LAUNCHER_STATE {} (empty|error|loading|dialog)",
+                shown_value(&v)
+            )),
+        },
     }
 }
 
 fn parse_render_size(s: &str) -> Option<(u32, u32)> {
+    // Canonical decimal only, bounded length: leading zeros
+    // are a second spelling, and an unbounded digit string is
+    // never parsed or echoed.
+    if s.len() > 9 {
+        return None;
+    }
     let (w, h) = s.split_once('x')?;
-    if w.is_empty()
-        || h.is_empty()
-        || !w.bytes().all(|b| b.is_ascii_digit())
-        || !h.bytes().all(|b| b.is_ascii_digit())
-    {
+    let canon = |v: &str| {
+        !v.is_empty()
+            && v.bytes().all(|b| b.is_ascii_digit())
+            && !(v.len() > 1 && v.starts_with('0'))
+    };
+    if !canon(w) || !canon(h) {
         return None;
     }
     let (w, h) = (w.parse().ok()?, h.parse().ok()?);
@@ -184,16 +321,14 @@ fn parse_render_size(s: &str) -> Option<(u32, u32)> {
 }
 
 fn env_render_size(raw: Option<std::ffi::OsString>) -> Result<Option<(u32, u32)>, String> {
-    match raw {
+    match env_text("CRABBY_LAUNCHER_RENDER_SIZE", raw)? {
         None => Ok(None),
-        Some(v) => {
-            let v = v
-                .into_string()
-                .map_err(|_| "CRABBY_LAUNCHER_RENDER_SIZE is not valid UTF-8".to_string())?;
-            parse_render_size(&v).map(Some).ok_or_else(|| {
-                format!("invalid CRABBY_LAUNCHER_RENDER_SIZE {v:?} (WxH, 1000x720..3840x2160)")
-            })
-        }
+        Some(v) => parse_render_size(&v).map(Some).ok_or_else(|| {
+            format!(
+                "invalid CRABBY_LAUNCHER_RENDER_SIZE {} (WxH, 1000x720..3840x2160)",
+                shown_value(&v)
+            )
+        }),
     }
 }
 
@@ -221,18 +356,23 @@ fn layout_content(w: f32, h: f32) -> Layout {
         0.0
     };
     let sidebar = (sidebar_w > 0.0).then(|| Rect::new(0.0, 0.0, sidebar_w, h));
-    let avail = (w - sidebar_w - 48.0).max(320.0);
+    let avail = (w - sidebar_w - space_token(48.0)).max(320.0);
     let content_w = avail.min(content::STANDARD);
-    let content_x = sidebar_w + 24.0 + (avail - content_w) / 2.0;
-    let refresh_btn = Rect::new(content_x + content_w - 84.0, 20.0, 84.0, 36.0);
-    let tx = refresh_btn.x() - 12.0 - 192.0;
+    let content_x = sidebar_w + space_token(24.0) + (avail - content_w) / 2.0;
+    let refresh_btn = Rect::new(
+        content_x + content_w - 84.0,
+        20.0,
+        84.0,
+        control_token(36.0),
+    );
+    let tx = refresh_btn.x() - space_token(12.0) - 192.0;
     let theme_btns = [
-        Rect::new(tx, 20.0, 64.0, 36.0),
-        Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
-        Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
+        Rect::new(tx, 20.0, 64.0, control_token(36.0)),
+        Rect::new(tx + 64.0, 20.0, 64.0, control_token(36.0)),
+        Rect::new(tx + 128.0, 20.0, 64.0, control_token(36.0)),
     ];
-    let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
-    let status_bar = Rect::new(content_x, h - 48.0, content_w, 36.0);
+    let accent_btn = Rect::new(tx - 36.0 - space_token(12.0), 20.0, 36.0, 36.0);
+    let status_bar = Rect::new(content_x, h - 36.0 - space_token(12.0), content_w, 36.0);
     Layout {
         sidebar,
         content_x,
@@ -307,6 +447,10 @@ struct App {
     running: std::collections::HashSet<String>,
     accent: AccentChoice,
     ui_state: UiState,
+    /// Exact app id the launch-confirmation dialog was armed
+    /// for. Confirm acts on this id only, never on whatever
+    /// happens to be selected when it is pressed.
+    confirm_target: Option<String>,
     /// Bumped on every registry/query mutation; the derived
     /// cache (sorted/pinned/recent/frequent/suggested/
     /// discovered lists, category counts, filtered entries)
@@ -397,12 +541,14 @@ impl App {
             running,
             accent: AccentChoice::Coral,
             ui_state: UiState::Normal,
+            confirm_target: None,
             generation: 0,
             derived: None,
         };
         if demo {
-            app.status =
-                "Demo data: seeded usage and discovered fixtures. Launches are dry runs.".into();
+            app.set_status(
+                "Demo data: seeded usage and discovered fixtures. Launches are dry runs.".into(),
+            );
         } else if let Some(path) = &app.store_path.clone() {
             match load_prefs(path) {
                 Ok(prefs) => {
@@ -412,26 +558,74 @@ impl App {
                     // Groups only hold still-pinned apps.
                     let pinned = app.registry.pinned.clone();
                     app.layout.prune(&pinned);
-                    app.status = format!(
+                    let status = format!(
                         "Loaded pins, usage and Start style from {}. {}",
                         path.display(),
                         app.discovered_note
                     );
+                    app.set_status(status);
                 }
-                Err(_) => {
-                    app.status = format!(
-                        "Fresh profile. {} Pins and usage will be saved.",
-                        app.discovered_note
+                Err(e) => {
+                    // Only a genuinely missing store is a fresh
+                    // profile. Any other failure (foreign,
+                    // malformed, symlinked, other-accessible)
+                    // disables persistence for the session, so a
+                    // later pin/style/launch can never overwrite
+                    // a file we refused to trust.
+                    let missing = matches!(
+                        std::fs::symlink_metadata(path),
+                        Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
                     );
+                    if missing {
+                        let status = format!(
+                            "Fresh profile. {} Pins and usage will be saved.",
+                            app.discovered_note
+                        );
+                        app.set_status(status);
+                    } else {
+                        app.store_path = None;
+                        app.set_status(format!(
+                            "Could not load launcher prefs ({e}); pins and usage are session-only and the file will not be overwritten."
+                        ));
+                    }
                 }
             }
         } else {
-            app.status = format!(
+            let status = format!(
                 "{}. Pins and usage are session-only (no config directory found).",
                 app.discovered_note
             );
+            app.set_status(status);
         }
         app
+    }
+
+    /// Status text is sanitized and capped at assignment:
+    /// it interpolates app names, argv and paths, and is
+    /// fitted every frame.
+    fn set_status(&mut self, status: String) {
+        self.status = display_text(&status, MAX_STATUS_CHARS);
+    }
+
+    fn modal(&self) -> bool {
+        self.ui_state != UiState::Normal
+    }
+
+    /// Arm the launch-confirmation dialog for the exact
+    /// currently selected, registry-known app.
+    fn arm_dialog(&mut self) {
+        self.confirm_target = self
+            .selected
+            .clone()
+            .filter(|id| self.registry.get(id).is_some());
+        self.ui_state = UiState::Dialog;
+    }
+
+    fn dismiss_dialog(&mut self) {
+        self.confirm_target = None;
+        if self.ui_state == UiState::Dialog {
+            self.ui_state = UiState::Normal;
+        }
     }
 
     fn persist(&mut self) {
@@ -445,7 +639,7 @@ impl App {
                 self.layout.clone(),
             );
             if let Err(e) = save_prefs(&prefs, path) {
-                self.status = format!("Could not save launcher prefs: {e}");
+                self.set_status(format!("Could not save launcher prefs: {e}"));
             }
         }
     }
@@ -538,9 +732,13 @@ impl App {
     /// re-probe running processes. Demo data is frozen and
     /// says so instead of pretending to refresh.
     fn refresh(&mut self) {
+        if self.modal() {
+            return;
+        }
         if self.demo {
-            self.status =
-                "Demo data is frozen; Refresh re-discovers installed apps in live mode.".into();
+            self.set_status(
+                "Demo data is frozen; Refresh re-discovers installed apps in live mode.".into(),
+            );
             return;
         }
         let desktop = discover_desktop_apps();
@@ -551,12 +749,25 @@ impl App {
         let probed =
             running_ids_from_process_names(self.registry.apps.iter(), &live_process_names());
         self.running.extend(probed);
+        // Running ids are registry ids only; a refresh must
+        // not accumulate stale or forged entries.
+        let known: std::collections::HashSet<&str> =
+            self.registry.apps.iter().map(|a| a.id.as_str()).collect();
+        self.running.retain(|id| known.contains(id.as_str()));
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|id| self.registry.get(id).is_none())
+        {
+            self.selected = None;
+        }
         self.invalidate_derived();
-        self.status = format!(
+        let status = format!(
             "Refreshed: {} apps in the registry ({added} newly discovered). {}",
             self.registry.apps.len(),
             self.discovered_note
         );
+        self.set_status(status);
     }
 
     fn click(&mut self, pt: Point) {
@@ -566,149 +777,222 @@ impl App {
         self.activate(&id);
     }
 
-    fn activate(&mut self, id: &str) {
-        if id == "accent" {
-            self.accent = self.accent.next();
-            self.status = format!("{} accent", self.accent.name());
+    /// The selected app, only when it is registry-known and
+    /// still inside the active search results. Enter/detail
+    /// actions must never launch or pin an invisible app left
+    /// selected by an earlier query.
+    fn actionable_selected(&mut self) -> Option<String> {
+        let id = self.selected.clone()?;
+        if self.registry.get(&id).is_none() {
+            self.selected = None;
+            return None;
+        }
+        if !self.query.trim().is_empty() && !self.derived().filtered.iter().any(|e| e.id == id) {
+            return None;
+        }
+        Some(id)
+    }
+
+    fn toggle_pin_known(&mut self, app_id: &str) {
+        let Some(name) = self.registry.get(app_id).map(|a| a.name.clone()) else {
             return;
+        };
+        self.selected = Some(app_id.to_string());
+        let pinned = self.registry.toggle_pin(app_id);
+        // Keep pin groups in step: unpinning releases the app
+        // from its group instead of leaving a stale member a
+        // later save would resurrect.
+        if !pinned {
+            let pinned_ids = self.registry.pinned.clone();
+            self.layout.prune(&pinned_ids);
         }
-        if id == "refresh" {
-            self.refresh();
-            return;
-        }
-        if let Some(name) = id.strip_prefix("theme:") {
-            if let Some(k) = chrome::theme_from_str(name) {
-                self.kind = k;
-                self.status = format!("{} theme", chrome::theme_name(k));
-            }
-            return;
-        }
-        if let Some(slug) = id.strip_prefix("style:") {
-            if let Some(style) = StartStyle::from_slug(slug) {
-                self.style = style;
-                self.menu_open = true;
-                self.status = format!("{} Start style: {}", style.label(), style.description());
-                self.persist();
-            }
-            return;
-        }
-        if id == "start-toggle" {
-            self.menu_open = !self.menu_open;
-            self.status = if self.menu_open {
-                format!("{} Start menu open.", self.style.label())
-            } else {
-                "Start menu closed. Press the Start button to reopen.".into()
-            };
-            return;
-        }
-        if let Some(rest) = id.strip_prefix("section:") {
-            self.section = match rest {
-                "home" => Section::Home,
-                "pinned" => Section::Pinned,
-                "recent" => Section::Recent,
-                "frequent" => Section::Frequent,
-                other => match other.strip_prefix("cat:").and_then(Category::from_label) {
-                    Some(c) => Section::Cat(c),
-                    None => self.section,
-                },
-            };
-            self.menu_open = true;
-            return;
-        }
-        if let Some(app_id) = id.strip_prefix("pin:") {
-            self.selected = Some(app_id.to_string());
-            let pinned = self.registry.toggle_pin(app_id);
-            let name = self
-                .registry
-                .get(app_id)
-                .map(|a| a.name.clone())
-                .unwrap_or_default();
-            self.status = if pinned {
-                format!("Pinned {name} to Start.")
-            } else {
-                format!("Unpinned {name} from Start.")
-            };
-            self.persist();
-            self.invalidate_derived();
-            return;
-        }
-        if let Some(app_id) = id.strip_prefix("app:") {
-            self.selected = Some(app_id.to_string());
-            return;
-        }
-        match id {
-            "launch" => self.launch_selected(),
-            "pin-toggle" => {
-                if let Some(app_id) = self.selected.clone() {
-                    let pinned = self.registry.toggle_pin(&app_id);
-                    let name = self
-                        .registry
-                        .get(&app_id)
-                        .map(|a| a.name.clone())
-                        .unwrap_or_default();
-                    self.status = if pinned {
-                        format!("Pinned {name} to Start.")
-                    } else {
-                        format!("Unpinned {name} from Start.")
-                    };
-                    self.persist();
-                }
-            }
-            "clear-query" => {
-                self.query.clear();
-            }
-            _ => {}
-        }
+        self.set_status(if pinned {
+            format!("Pinned {name} to Start.")
+        } else {
+            format!("Unpinned {name} from Start.")
+        });
+        self.persist();
         self.invalidate_derived();
     }
 
+    /// Hit-id dispatch. Ids are untrusted input (a stale or
+    /// forged hit must be a no-op, never a state change):
+    /// every form is matched exactly, app/pin ids must resolve
+    /// in the registry, and while a modal state (dialog or
+    /// forced empty/error/loading overlay) is up, only the
+    /// dialog's own cancel/confirm — confirm bound to the
+    /// exact armed target — do anything. The `#<n>` suffix on
+    /// app/pin/section hits is the per-surface occurrence
+    /// nonce draw adds because the shared hit registry keeps
+    /// only the first registration of a duplicate id; the id
+    /// before it is still validated exactly.
+    fn activate(&mut self, id: &str) {
+        if self.ui_state == UiState::Dialog {
+            if id == "dialog-cancel" {
+                self.dismiss_dialog();
+                self.set_status("Launch cancelled.".into());
+            } else if let Some(target) = id.strip_prefix("dialog-confirm:") {
+                if self.confirm_target.as_deref() == Some(target)
+                    && self.registry.get(target).is_some()
+                {
+                    let target = target.to_string();
+                    self.dismiss_dialog();
+                    self.launch_app(&target);
+                }
+                // Wrong-target confirm: no-op, dialog stays up.
+            }
+            return;
+        }
+        if self.modal() {
+            return;
+        }
+        fn unnonce(rest: &str) -> &str {
+            match rest.rsplit_once('#') {
+                Some((head, tail))
+                    if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    head
+                }
+                _ => rest,
+            }
+        }
+        match id {
+            "accent" => {
+                self.accent = self.accent.next();
+                self.set_status(format!("{} accent", self.accent.name()));
+            }
+            "refresh" => self.refresh(),
+            "start-toggle" => {
+                self.menu_open = !self.menu_open;
+                self.set_status(if self.menu_open {
+                    format!("{} Start menu open.", self.style.label())
+                } else {
+                    "Start menu closed. Press the Start button to reopen.".into()
+                });
+            }
+            "launch" => self.launch_selected(),
+            "pin-toggle" => {
+                if let Some(app_id) = self.actionable_selected() {
+                    self.toggle_pin_known(&app_id);
+                }
+            }
+            "clear-query" => {
+                if !self.query.is_empty() {
+                    self.query.clear();
+                    self.invalidate_derived();
+                }
+            }
+            _ => {
+                if let Some(name) = id.strip_prefix("theme:") {
+                    // Exact hit spelling only; CLI/env theme
+                    // parsing keeps its own case rules.
+                    let kind = match name {
+                        "light" => Some(ThemeKind::Light),
+                        "dark" => Some(ThemeKind::Dark),
+                        "glass" => Some(ThemeKind::Glass),
+                        _ => None,
+                    };
+                    if let Some(k) = kind {
+                        self.kind = k;
+                        self.set_status(format!("{} theme", chrome::theme_name(k)));
+                    }
+                } else if let Some(slug) = id.strip_prefix("style:") {
+                    if let Some(style) = StartStyle::from_slug(slug) {
+                        self.style = style;
+                        self.menu_open = true;
+                        self.set_status(format!(
+                            "{} Start style: {}",
+                            style.label(),
+                            style.description()
+                        ));
+                        self.persist();
+                    }
+                } else if let Some(rest) = id.strip_prefix("section:") {
+                    let section = match unnonce(rest) {
+                        "home" => Some(Section::Home),
+                        "pinned" => Some(Section::Pinned),
+                        "recent" => Some(Section::Recent),
+                        "frequent" => Some(Section::Frequent),
+                        other => other
+                            .strip_prefix("cat:")
+                            .and_then(Category::from_label)
+                            .map(Section::Cat),
+                    };
+                    if let Some(section) = section {
+                        self.section = section;
+                        self.menu_open = true;
+                        self.invalidate_derived();
+                    }
+                } else if let Some(app_id) = id.strip_prefix("pin:") {
+                    let app_id = unnonce(app_id);
+                    if self.registry.get(app_id).is_some() {
+                        let app_id = app_id.to_string();
+                        self.toggle_pin_known(&app_id);
+                    }
+                } else if let Some(app_id) = id.strip_prefix("app:") {
+                    let app_id = unnonce(app_id);
+                    if self.registry.get(app_id).is_some() {
+                        self.selected = Some(app_id.to_string());
+                    }
+                }
+                // Anything else is a forged/stale hit: no-op.
+            }
+        }
+    }
+
     fn launch_selected(&mut self) {
-        let Some(app_id) = self.selected.clone() else {
-            self.status = "Select an app first.".into();
+        if self.modal() {
+            return;
+        }
+        let Some(app_id) = self.actionable_selected() else {
+            self.set_status("Select an app first.".into());
             return;
         };
-        let Some(app) = self.registry.get(&app_id).cloned() else {
-            self.status = "Selected app is no longer in the registry.".into();
+        self.launch_app(&app_id);
+    }
+
+    /// Launch one exact registry-known app id. The dialog
+    /// confirm path calls this with its armed target, so a
+    /// selection change can never redirect a confirmation.
+    fn launch_app(&mut self, app_id: &str) {
+        let Some(app) = self.registry.get(app_id).cloned() else {
+            self.set_status("Selected app is no longer in the registry.".into());
             return;
         };
         match plan_for(&app, &[]) {
             Ok(plan) => {
                 if self.demo {
-                    self.running.insert(app_id.clone());
-                    self.registry.record_launch(&app_id, self.now());
-                    self.status = format!(
+                    self.running.insert(app_id.to_string());
+                    self.registry.record_launch(app_id, self.now());
+                    self.set_status(format!(
                         "Demo dry run: would launch {} (argv, no shell).",
                         plan.display()
-                    );
+                    ));
                 } else {
                     match execute(&plan) {
                         Ok(outcome) => {
-                            self.running.insert(app_id.clone());
-                            self.registry.record_launch(&app_id, self.now());
-                            self.status = format!(
+                            self.running.insert(app_id.to_string());
+                            self.registry.record_launch(app_id, self.now());
+                            self.set_status(format!(
                                 "Launched {}: {} (pid {}).",
                                 app.name,
                                 outcome.how,
                                 outcome.pid.map(|p| p.to_string()).unwrap_or_default()
-                            );
+                            ));
                             self.persist();
                         }
-                        Err(e) => {
-                            self.status = e;
-                        }
+                        Err(e) => self.set_status(e),
                     }
                 }
             }
-            Err(e) => {
-                self.status = e;
-            }
+            Err(e) => self.set_status(e),
         }
         self.invalidate_derived();
     }
 
     fn move_selection(&mut self, delta: i32) {
         // (selection only; no derived invalidation)
-        if self.visible.is_empty() {
+        if self.modal() || self.visible.is_empty() {
             return;
         }
         let cur = self
@@ -716,8 +1000,45 @@ impl App {
             .as_ref()
             .and_then(|s| self.visible.iter().position(|v| v == s))
             .unwrap_or(0) as i32;
-        let next = (cur + delta).clamp(0, self.visible.len() as i32 - 1) as usize;
+        let next = cur
+            .saturating_add(delta)
+            .clamp(0, self.visible.len() as i32 - 1) as usize;
         self.selected = Some(self.visible[next].clone());
+    }
+
+    /// Typed/pasted search text: modal-blocked, control and
+    /// format-spoof characters dropped, capped in characters
+    /// (the same cap `--query` enforces), and the scan itself
+    /// bounded so a huge paste is not walked whole.
+    fn type_text(&mut self, s: &str) {
+        if self.modal() {
+            return;
+        }
+        let mut changed = false;
+        let mut len = self.query.chars().count();
+        for c in s.chars().take(MAX_QUERY_CHARS * 4) {
+            if len >= MAX_QUERY_CHARS {
+                break;
+            }
+            if !c.is_control() && !is_format_spoof(c) {
+                self.query.push(c);
+                len += 1;
+                changed = true;
+            }
+        }
+        if changed {
+            self.menu_open = true;
+            self.invalidate_derived();
+        }
+    }
+
+    /// Record an on-screen app for arrow-key navigation:
+    /// deduplicated (the same app appears in several bands)
+    /// and capped.
+    fn note_visible(&mut self, id: &str) {
+        if self.visible.len() < MAX_VISIBLE && !self.visible.iter().any(|v| v == id) {
+            self.visible.push(id.to_string());
+        }
     }
 }
 
@@ -783,7 +1104,7 @@ fn draw_pin_glyph(p: &mut Painter, c: Point, s: f32, color: Color) {
 /// current text scale; rows reserve this much room so the pill
 /// never overlaps the name/description.
 fn pinned_pill_w(text: &Text) -> f32 {
-    text.width("Pinned", 11.0) + 36.0
+    text.width("Pinned", type_token(11.0)) + space_token(36.0)
 }
 
 /// Pin toggle anchored to the top-right inside `anchor` (a tile
@@ -806,7 +1127,7 @@ fn draw_pin_button(
     let r = if pinned && labelled {
         // Roomy tile/row: labelled pill, unmistakable at a glance.
         let w = pinned_pill_w(text);
-        let r = Rect::new(right - w, top, w, 23.0);
+        let r = Rect::new(right - w, top, w, control_token(23.0));
         p.shadow(
             r,
             radius_token(11.5),
@@ -819,7 +1140,7 @@ fn draw_pin_button(
             r,
             radius_token(11.5),
             stroke::HAIRLINE,
-            Color::WHITE.with_alpha(90),
+            Color::WHITE.with_alpha(border_alpha::SOFT),
         );
         draw_pin_glyph(
             p,
@@ -827,7 +1148,14 @@ fn draw_pin_button(
             6.5,
             pal.on_accent,
         );
-        text.draw_bold(p, "Pinned", r.x() + 24.0, r.y() + 15.5, 11.0, pal.on_accent);
+        text.draw_bold(
+            p,
+            "Pinned",
+            r.x() + space_token(24.0),
+            r.y() + 15.5,
+            type_token(11.0),
+            pal.on_accent,
+        );
         r
     } else if pinned {
         // Narrow tile: filled orange badge with a white pin.
@@ -841,7 +1169,12 @@ fn draw_pin_button(
             pal.accent.with_alpha(shadow_alpha::GLOW),
         );
         p.circle(c, 13.5, pal.accent);
-        p.circle_border(c, 13.5, stroke::HAIRLINE, Color::WHITE.with_alpha(90));
+        p.circle_border(
+            c,
+            13.5,
+            stroke::HAIRLINE,
+            Color::WHITE.with_alpha(border_alpha::SOFT),
+        );
         draw_pin_glyph(p, c, 7.5, pal.on_accent);
         r
     } else {
@@ -855,7 +1188,10 @@ fn draw_pin_button(
         r
     };
     // Slightly generous hit target; still inside the tile/row.
-    app.hits.push(r.inflate(3.0), format!("pin:{}", entry.id));
+    app.hits.push(
+        r.inflate(3.0),
+        format!("pin:{}#{}", entry.id, app.hits.len()),
+    );
 }
 
 /// Running indicator: green dot with a paper ring so it reads
@@ -896,13 +1232,20 @@ fn draw_clipped(
             app_pal.bg_top,
             app_pal.bg_bottom,
         );
-        text.draw_bold(&mut p, "Window too small", 24.0, 48.0, 16.0, app_pal.ink);
+        text.draw_bold(
+            &mut p,
+            "Window too small",
+            24.0,
+            48.0,
+            type_token(16.0),
+            app_pal.ink,
+        );
         text.draw(
             &mut p,
             "Resize to at least 720x520 to use Crabby Launcher.",
             24.0,
             76.0,
-            13.0,
+            type_token(13.0),
             app_pal.muted,
         );
         if clip.is_some() {
@@ -931,13 +1274,13 @@ fn draw_clipped(
         draw_sidebar(app, text, &mut p, sidebar, &pal);
     }
     // Header: title/subtitle clamped clear of the command pill.
-    let title_max = (l.accent_btn.x() - l.content_x - 24.0).max(120.0);
+    let title_max = (l.accent_btn.x() - l.content_x - space_token(24.0)).max(120.0);
     text.draw_bold(
         &mut p,
-        &text.fit("Launcher", 24.0, title_max),
+        &text.fit("Launcher", type_token(24.0), title_max),
         l.content_x,
         40.0,
-        24.0,
+        type_token(24.0),
         app_pal.ink,
     );
     let subtitle = if app.demo {
@@ -947,10 +1290,10 @@ fn draw_clipped(
     };
     text.draw(
         &mut p,
-        &text.fit(subtitle, 13.0, title_max),
+        &text.fit(subtitle, type_token(13.0), title_max),
         l.content_x,
         60.0,
-        13.0,
+        type_token(13.0),
         app_pal.muted,
     );
     draw_command_bar(app, text, &mut p, &l);
@@ -963,8 +1306,8 @@ fn draw_clipped(
         draw_section_nav(app, text, &mut p, l.content_x, l.content_w, 124.0, &pal);
         170.0
     };
-    let detail_y = l.status_bar.y() - 12.0 - TASKBAR_H - 10.0 - DETAIL_H;
-    let content_h = (detail_y - 12.0 - cy).max(160.0);
+    let detail_y = l.status_bar.y() - space_token(12.0) - TASKBAR_H - space_token(10.0) - DETAIL_H;
+    let content_h = (detail_y - space_token(12.0) - cy).max(160.0);
     if app.menu_open {
         let searching = !app.query.trim().is_empty();
         if searching || app.section != Section::Home {
@@ -1053,12 +1396,19 @@ fn draw_clipped(
         &mut p,
         l.content_x,
         l.content_w,
-        detail_y + DETAIL_H + 10.0,
+        detail_y + DETAIL_H + space_token(10.0),
         &pal,
     );
     draw_status_bar(app, text, &mut p, &l, &pal);
-    if app.ui_state == UiState::Dialog {
-        draw_dialog(app, text, &mut p, w, h, &pal);
+    if app.modal() {
+        // Modal: nothing under the overlay is clickable or
+        // arrow-navigable. The dialog registers only its own
+        // cancel/confirm hits, bound to the armed target.
+        app.hits.clear();
+        app.visible.clear();
+        if app.ui_state == UiState::Dialog {
+            draw_dialog(app, text, &mut p, w, h, &pal);
+        }
     }
     if clip.is_some() {
         p.pop_clip();
@@ -1073,17 +1423,24 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
     let app_pal = app_palette(app.kind);
     p.rounded_rect_gradient(sidebar, 0.0, app_pal.chrome, app_pal.chrome_bottom);
     chrome::crab_mark(p, Point::new(34.0, 36.0), icon_token(9.0), accent_fill(app));
-    text.draw(p, "Launcher", 54.0, 42.0, 17.0, Color::WHITE);
+    text.draw(p, "Launcher", 54.0, 42.0, type_token(17.0), Color::WHITE);
     text.draw(
         p,
         "Crabby Start menu",
-        28.0,
+        space_token(28.0),
         72.0,
-        12.5,
-        Color::WHITE.with_alpha(200),
+        type_token(12.5),
+        Color::WHITE.with_alpha(ink_alpha::STRONG),
     );
-    let white_a = Color::WHITE.with_alpha(200);
-    text.draw(p, "SECTIONS", 28.0, 112.0, 12.0, white_a);
+    let white_a = Color::WHITE.with_alpha(ink_alpha::STRONG);
+    text.draw(
+        p,
+        "SECTIONS",
+        space_token(28.0),
+        112.0,
+        type_token(12.0),
+        white_a,
+    );
     let (total, pinned_n, recent_n, frequent_n, categories) = {
         let d = app.derived();
         (
@@ -1123,21 +1480,38 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
             },
         ),
     ];
-    let foot_base = sidebar.bottom() - 24.0 - sources.len() as f32 * 18.0 - 22.0;
+    let foot_base = sidebar.bottom() - space_token(24.0) - sources.len() as f32 * 18.0 - 22.0;
     let mut cy = 124.0;
     for (i, (section, count)) in rows.iter().enumerate() {
         if i == 4 {
             cy += 6.0;
             p.fill_rect(
-                Rect::new(28.0, cy, sidebar.width() - 56.0, 1.0),
-                Color::WHITE.with_alpha(45),
+                Rect::new(
+                    space_token(28.0),
+                    cy,
+                    sidebar.width() - space_token(56.0),
+                    1.0,
+                ),
+                Color::WHITE.with_alpha(border_alpha::DIVIDER),
             );
-            cy += 10.0;
-            text.draw(p, "CATEGORIES", 28.0, cy + 12.0, 10.5, white_a);
+            cy += space_token(10.0);
+            text.draw(
+                p,
+                "CATEGORIES",
+                space_token(28.0),
+                cy + 12.0,
+                type_token(10.5),
+                white_a,
+            );
             cy += 22.0;
         }
-        let r = Rect::new(16.0, cy, sidebar.width() - 32.0, 40.0);
-        if r.bottom() > foot_base - 12.0 {
+        let r = Rect::new(
+            space_token(16.0),
+            cy,
+            sidebar.width() - space_token(32.0),
+            control_token(40.0),
+        );
+        if r.bottom() > foot_base - space_token(12.0) {
             break;
         }
         let active = *section == app.section && app.query.trim().is_empty();
@@ -1158,34 +1532,50 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
         p.circle(Point::new(r.x() + 22.0, r.center().y), 4.0, fg);
         text.draw(
             p,
-            &text.fit(&section.label(), 14.0, r.width() - 84.0),
-            r.x() + 40.0,
+            &text.fit(
+                &section.label(),
+                type_token(14.0),
+                r.width() - space_token(84.0),
+            ),
+            r.x() + space_token(40.0),
             r.center().y + 5.0,
-            14.0,
+            type_token(14.0),
             fg,
         );
         text.draw_right(
             p,
             &count.to_string(),
-            r.right() - 16.0,
+            r.right() - space_token(16.0),
             r.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             if active { fg } else { white_a },
             false,
         );
-        app.hits.push(r, section.id());
+        app.hits
+            .push(r, format!("{}#{}", section.id(), app.hits.len()));
         cy += row_pitch::SECTION;
     }
-    text.draw(p, "SOURCES", 28.0, foot_base, 11.5, white_a);
+    text.draw(
+        p,
+        "SOURCES",
+        space_token(28.0),
+        foot_base,
+        type_token(11.5),
+        white_a,
+    );
     for (i, (label, source)) in sources.iter().enumerate() {
         let ry = foot_base + 20.0 + i as f32 * 18.0;
         p.circle(Point::new(34.0, ry - 4.0), 4.0, app_pal.teal);
         text.draw(
             p,
-            &text.fit(&format!("{label}: {source}"), 11.5, sidebar.width() - 56.0),
-            48.0,
+            &text.fit(
+                &format!("{label}: {source}"),
+                type_token(11.5),
+                sidebar.width() - space_token(56.0),
+            ),
+            space_token(48.0),
             ry,
-            11.5,
+            type_token(11.5),
             Color::WHITE,
         );
     }
@@ -1195,10 +1585,10 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
 fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
     let app_pal = app_palette(app.kind);
     let pill_r = Rect::new(
-        l.accent_btn.x() - 8.0,
+        l.accent_btn.x() - space_token(8.0),
         16.0,
-        l.refresh_btn.right() - l.accent_btn.x() + 16.0,
-        44.0,
+        l.refresh_btn.right() - l.accent_btn.x() + space_token(16.0),
+        control_token(44.0),
     );
     p.rounded_rect(pill_r, radius_token(22.0), app_pal.content.with_alpha(255));
     p.border(pill_r, radius_token(22.0), stroke::HAIRLINE, app_pal.line);
@@ -1223,7 +1613,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             name,
             r.center().x,
             r.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             if active {
                 app_pal.on_accent
             } else {
@@ -1246,7 +1636,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         "Refresh",
         r.center().x,
         r.center().y + 5.0,
-        13.0,
+        type_token(13.0),
         app_pal.ink,
         false,
     );
@@ -1272,28 +1662,32 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         accent_fill(app),
     );
     let hint = "Type to search  \u{b7}  Enter launch  \u{b7}  F1/F2/F3 Start style";
-    let hint_w = text.width(hint, 12.0);
+    let hint_w = text.width(hint, type_token(12.0));
     let show_hint = l.status_bar.width() > hint_w + 420.0;
     let status_max = if show_hint {
-        l.status_bar.width() - hint_w - 64.0
+        l.status_bar.width() - hint_w - space_token(64.0)
     } else {
-        l.status_bar.width() - 48.0
+        l.status_bar.width() - space_token(48.0)
     };
     text.draw(
         p,
-        &text.fit(&app.status, 12.5, status_max.max(80.0)),
-        l.status_bar.x() + 34.0,
+        &text.fit(
+            &display_text(&app.status, MAX_STATUS_CHARS),
+            type_token(12.5),
+            status_max.max(80.0),
+        ),
+        l.status_bar.x() + space_token(34.0),
         l.status_bar.center().y + 4.5,
-        12.5,
+        type_token(12.5),
         pal.muted,
     );
     if show_hint {
         text.draw_right(
             p,
             hint,
-            l.status_bar.right() - 18.0,
+            l.status_bar.right() - space_token(18.0),
             l.status_bar.center().y + 4.5,
-            12.0,
+            type_token(12.0),
             pal.faint,
             false,
         );
@@ -1346,12 +1740,12 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout, cy: f32) {
         title,
         card.center().x,
         card.y() + 104.0,
-        19.0,
+        type_token(19.0),
         app_pal.ink,
         true,
     );
     for (i, line) in text
-        .wrap(body, 13.5, card.width() - 80.0, 3)
+        .wrap(body, type_token(13.5), card.width() - space_token(80.0), 3)
         .iter()
         .enumerate()
     {
@@ -1360,13 +1754,18 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout, cy: f32) {
             line,
             card.center().x,
             card.y() + 134.0 + i as f32 * 19.0,
-            13.5,
+            type_token(13.5),
             app_pal.muted,
             false,
         );
     }
     if app.ui_state == UiState::Loading {
-        let bar = Rect::new(card.center().x - 110.0, card.bottom() - 42.0, 220.0, 6.0);
+        let bar = Rect::new(
+            card.center().x - 110.0,
+            card.bottom() - 6.0 - space_token(36.0),
+            220.0,
+            6.0,
+        );
         p.rounded_rect(bar, 3.0, app_pal.line);
         p.rounded_rect(
             Rect::new(bar.x(), bar.y(), 88.0, 6.0),
@@ -1377,9 +1776,10 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout, cy: f32) {
 }
 
 /// Launch-confirmation dialog (render-only forced for
-/// screenshot QA; it never launches). Opaque navy-tokenized
-/// card over a dimmed frame, exact argv shown.
-fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
+/// screenshot QA). Opaque navy-tokenized card over a dimmed
+/// frame, exact argv shown; only its cancel/confirm hits are
+/// live, and confirm is bound to the armed target.
+fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
     let app_pal = app_palette(app.kind);
     p.fill_rect(
         Rect::new(0.0, 0.0, w, h),
@@ -1406,24 +1806,33 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
         icon_token(9.0),
         accent_fill(app),
     );
-    let entry = app.selected.as_ref().and_then(|id| app.registry.get(id));
+    // The dialog speaks for its armed target only, never for
+    // a selection changed after it was armed.
+    let entry = app
+        .confirm_target
+        .as_ref()
+        .and_then(|id| app.registry.get(id));
     let (name, cmd) = match entry {
         Some(e) => (
-            e.name.clone(),
+            display_text(&e.name, 128),
             if e.argv.is_empty() {
                 "no launch target".to_string()
             } else {
-                e.command_line()
+                display_text(&e.command_line(), 512)
             },
         ),
         None => ("the selected app".into(), String::new()),
     };
     text.draw_bold(
         p,
-        &text.fit(&format!("Launch {name}?"), 19.0, card.width() - 110.0),
-        card.x() + 68.0,
+        &text.fit(
+            &format!("Launch {name}?"),
+            type_token(19.0),
+            card.width() - space_token(110.0),
+        ),
+        card.x() + space_token(68.0),
         card.y() + 50.0,
-        19.0,
+        type_token(19.0),
         Color::WHITE,
     );
     let body = if app.demo {
@@ -1432,21 +1841,26 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
         "This spawns the exact argv below directly, never through a shell."
     };
     for (i, line) in text
-        .wrap(body, 13.5, card.width() - 64.0, 3)
+        .wrap(body, type_token(13.5), card.width() - space_token(64.0), 3)
         .iter()
         .enumerate()
     {
         text.draw(
             p,
             line,
-            card.x() + 32.0,
+            card.x() + space_token(32.0),
             card.y() + 88.0 + i as f32 * 20.0,
-            13.5,
-            Color::WHITE.with_alpha(210),
+            type_token(13.5),
+            Color::WHITE.with_alpha(ink_alpha::CARD),
         );
     }
     if !cmd.is_empty() {
-        let cmd_r = Rect::new(card.x() + 32.0, card.y() + 152.0, card.width() - 64.0, 36.0);
+        let cmd_r = Rect::new(
+            card.x() + space_token(32.0),
+            card.y() + 152.0,
+            card.width() - space_token(64.0),
+            control_token(36.0),
+        );
         p.rounded_rect(
             cmd_r,
             radius_token(10.0),
@@ -1454,15 +1868,25 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
         );
         text.draw(
             p,
-            &text.fit(&cmd, 12.5, cmd_r.width() - 24.0),
-            cmd_r.x() + 12.0,
+            &text.fit(&cmd, type_token(12.5), cmd_r.width() - space_token(24.0)),
+            cmd_r.x() + space_token(12.0),
             cmd_r.y() + 23.0,
-            12.5,
+            type_token(12.5),
             Color::WHITE,
         );
     }
-    let cancel = Rect::new(card.right() - 252.0, card.bottom() - 58.0, 104.0, 38.0);
-    let confirm = Rect::new(card.right() - 136.0, card.bottom() - 58.0, 104.0, 38.0);
+    let cancel = Rect::new(
+        card.right() - space_token(32.0) - 104.0 - space_token(12.0) - 104.0,
+        card.bottom() - 38.0 - space_token(20.0),
+        104.0,
+        control_token(38.0),
+    );
+    let confirm = Rect::new(
+        card.right() - space_token(32.0) - 104.0,
+        card.bottom() - 38.0 - space_token(20.0),
+        104.0,
+        control_token(38.0),
+    );
     p.rounded_rect(
         cancel,
         radius_token(19.0),
@@ -1473,7 +1897,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
         "Cancel",
         cancel.center().x,
         cancel.center().y + 5.0,
-        13.5,
+        type_token(13.5),
         Color::WHITE,
         false,
     );
@@ -1483,17 +1907,23 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
         "Launch",
         confirm.center().x,
         confirm.center().y + 5.0,
-        13.5,
+        type_token(13.5),
         app_pal.on_accent,
         true,
     );
+    app.hits.push(cancel, "dialog-cancel");
+    if let Some(target) = &app.confirm_target {
+        if app.registry.get(target).is_some() {
+            app.hits.push(confirm, format!("dialog-confirm:{target}"));
+        }
+    }
     let _ = pal;
 }
 
 fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: f32, pal: &Pal) {
     // Search field (always focused: typing goes here).
     let field_w = (w - 3.0 * 108.0 - 190.0).clamp(260.0, 520.0);
-    let field = Rect::new(x, y, field_w, 40.0);
+    let field = Rect::new(x, y, field_w, control_token(40.0));
     p.rounded_rect(field, radius_token(10.0), pal.field);
     p.border(field, radius_token(10.0), stroke::GLYPH, pal.accent_ink);
     crabby_suite_ui::icons::draw_glyph(
@@ -1507,15 +1937,31 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
         text.draw(
             p,
             "Search apps, keywords, categories",
-            field.x() + 42.0,
+            field.x() + space_token(42.0),
             y + 26.0,
-            14.0,
+            type_token(14.0),
             pal.faint,
         );
     } else {
-        let shown = text.fit(&app.query, 14.5, field.width() - 92.0);
-        text.draw(p, &shown, field.x() + 42.0, y + 26.0, 14.5, pal.ink);
-        let clear = Rect::new(field.x() + field.width() - 38.0, y + 6.0, 30.0, 28.0);
+        let shown = text.fit(
+            &display_text(&app.query, MAX_QUERY_CHARS),
+            type_token(14.5),
+            field.width() - space_token(92.0),
+        );
+        text.draw(
+            p,
+            &shown,
+            field.x() + space_token(42.0),
+            y + 26.0,
+            type_token(14.5),
+            pal.ink,
+        );
+        let clear = Rect::new(
+            field.x() + field.width() - 30.0 - space_token(8.0),
+            y + 6.0,
+            30.0,
+            control_token(28.0),
+        );
         chrome::button(
             text,
             p,
@@ -1524,17 +1970,25 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
             Btn::Ghost,
             pal,
             clear.contains(app.hover),
-            14.0,
+            type_token(14.0),
         );
         app.hits.push(clear, "clear-query");
     }
     // Start style switcher.
     let label = "Start style";
-    let switch_w = 3.0 * 104.0 + 16.0;
+    let switch_w = 3.0 * 104.0 + space_token(16.0);
     let sx = x + w - switch_w;
-    text.draw_right(p, label, sx - 14.0, y + 26.0, 13.0, pal.muted, true);
+    text.draw_right(
+        p,
+        label,
+        sx - space_token(14.0),
+        y + 26.0,
+        type_token(13.0),
+        pal.muted,
+        true,
+    );
     for (i, style) in StartStyle::ALL.iter().enumerate() {
-        let r = Rect::new(sx + i as f32 * 108.0, y, 104.0, 40.0);
+        let r = Rect::new(sx + i as f32 * 108.0, y, 104.0, control_token(40.0));
         let active = *style == app.style;
         if active {
             p.rounded_rect(r, radius_token(8.0), pal.accent);
@@ -1565,18 +2019,18 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
         text.draw_bold(
             p,
             style.label(),
-            r.x() + 36.0,
+            r.x() + space_token(36.0),
             y + 25.0,
-            14.0,
+            type_token(14.0),
             if active { pal.on_accent } else { pal.ink },
         );
         app.hits.push(r, format!("style:{}", style.slug()));
     }
-    let mut after_field = field.x() + field.width() + 14.0;
+    let mut after_field = field.x() + field.width() + space_token(14.0);
     if app.demo {
         let label = "DEMO DATA";
-        let cw = text.width(label, 11.0) + 18.0;
-        let r = Rect::new(after_field, y + 8.0, cw, 24.0);
+        let cw = text.width(label, type_token(11.0)) + space_token(18.0);
+        let r = Rect::new(after_field, y + 8.0, cw, control_token(24.0));
         p.rounded_rect(
             r,
             radius_token(12.0),
@@ -1586,38 +2040,47 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
             r,
             radius_token(12.0),
             stroke::HAIRLINE,
-            pal.accent.with_alpha(140),
+            pal.accent.with_alpha(border_alpha::MEDIUM),
         );
         text.draw_center(
             p,
             label,
             r.x() + cw / 2.0,
             y + 24.0,
-            11.0,
+            type_token(11.0),
             pal.accent_ink,
             true,
         );
-        after_field += cw + 16.0;
+        after_field += cw + space_token(16.0);
     }
     // Registry count, right-aligned ahead of the style switcher
     // (it used to share the section chip row and squeeze it).
     // Falls back to the short form rather than truncating.
-    let count_right = sx - 14.0 - text.width(label, 13.0) - 20.0;
+    let count_right =
+        sx - space_token(14.0) - text.width(label, type_token(13.0)) - space_token(20.0);
     let count_full = format!(
         "{} apps \u{b7} {}",
         app.registry.apps.len(),
         app.discovered_note
     );
     let count_short = format!("{} apps", app.registry.apps.len());
-    let count = if after_field + text.width(&count_full, 12.0) <= count_right {
+    let count = if after_field + text.width(&count_full, type_token(12.0)) <= count_right {
         Some(count_full)
-    } else if after_field + text.width(&count_short, 12.0) <= count_right {
+    } else if after_field + text.width(&count_short, type_token(12.0)) <= count_right {
         Some(count_short)
     } else {
         None
     };
     if let Some(count) = count {
-        text.draw_right(p, &count, count_right, y + 25.0, 12.0, pal.faint, false);
+        text.draw_right(
+            p,
+            &count,
+            count_right,
+            y + 25.0,
+            type_token(12.0),
+            pal.faint,
+            false,
+        );
     }
 }
 
@@ -1654,11 +2117,11 @@ fn draw_section_nav(
     let mut cx = x;
     for section in sections(app) {
         let label = section.label();
-        let bw = text.width(&label, 13.0) + 36.0;
+        let bw = text.width(&label, type_token(13.0)) + space_token(36.0);
         if cx + bw > x + w {
             break;
         }
-        let r = Rect::new(cx, y, bw, 34.0);
+        let r = Rect::new(cx, y, bw, control_token(34.0));
         let active = section == app.section && app.query.trim().is_empty();
         if active {
             p.shadow(
@@ -1686,12 +2149,13 @@ fn draw_section_nav(
             &label,
             r.x() + bw / 2.0,
             y + 21.5,
-            13.0,
+            type_token(13.0),
             if active { pal.on_accent } else { pal.ink },
             active,
         );
-        app.hits.push(r, section.id());
-        cx += bw + 8.0;
+        app.hits
+            .push(r, format!("{}#{}", section.id(), app.hits.len()));
+        cx += bw + space_token(8.0);
     }
 }
 
@@ -1750,7 +2214,11 @@ fn draw_tile(
             icon_token(38.0)
         },
     );
-    let name = text.fit(&entry.name, 12.5, r.width() - 12.0);
+    let name = text.fit(
+        &display_text(&entry.name, 128),
+        type_token(12.5),
+        r.width() - space_token(12.0),
+    );
     let mut name_y = (icon_cy + 40.0).min(r.y() + r.height() - 12.0);
     if !entry.launchable {
         name_y = name_y.min(r.y() + r.height() - 24.0);
@@ -1760,7 +2228,7 @@ fn draw_tile(
         &name,
         r.x() + r.width() / 2.0,
         name_y,
-        12.5,
+        type_token(12.5),
         pal.ink,
         selected,
     );
@@ -1773,13 +2241,14 @@ fn draw_tile(
             "not launchable",
             r.x() + r.width() / 2.0,
             r.y() + r.height() - 7.0,
-            10.0,
+            type_token(10.0),
             pal.warn,
             false,
         );
     }
-    app.hits.push(r, format!("app:{}", entry.id));
-    app.visible.push(entry.id.clone());
+    app.hits
+        .push(r, format!("app:{}#{}", entry.id, app.hits.len()));
+    app.note_visible(&entry.id);
     // Labelled pill only where the tile is big enough that it
     // cannot cover the icon; smaller tiles get the round badge.
     let labelled = r.width() >= 155.0 && r.height() >= 100.0;
@@ -1802,7 +2271,7 @@ fn draw_grid(
     pal: &Pal,
     glass: bool,
 ) -> usize {
-    let gap = 12.0;
+    let gap = space_token(12.0);
     let tile_w = (w - gap * (cols as f32 - 1.0)) / cols as f32;
     // Large grids get taller, roomier tiles (fewer, bigger
     // targets like a real Start surface); small fixed-height
@@ -1859,31 +2328,35 @@ fn draw_row(
     // Reserve room for the pin pill/button so text never slides
     // underneath it.
     let pin_reserve = if app.registry.is_pinned(&entry.id) {
-        pinned_pill_w(text) + 20.0
+        pinned_pill_w(text) + space_token(20.0)
     } else {
-        44.0
+        space_token(44.0)
     };
-    let text_w = (r.width() - 48.0 - pin_reserve).max(40.0);
+    let text_w = (r.width() - space_token(48.0) - pin_reserve).max(40.0);
     text.draw_bold(
         p,
-        &text.fit(&entry.name, 13.5, text_w),
-        r.x() + 48.0,
+        &text.fit(&display_text(&entry.name, 128), type_token(13.5), text_w),
+        r.x() + space_token(48.0),
         r.y()
             + if show_desc {
                 20.0
             } else {
                 r.height() / 2.0 + 5.0
             },
-        13.5,
+        type_token(13.5),
         pal.ink,
     );
     if show_desc {
         text.draw(
             p,
-            &text.fit(&entry.description, 11.5, text_w),
-            r.x() + 48.0,
+            &text.fit(
+                &display_text(&entry.description, 256),
+                type_token(11.5),
+                text_w,
+            ),
+            r.x() + space_token(48.0),
             r.y() + 38.0,
-            11.5,
+            type_token(11.5),
             pal.muted,
         );
     }
@@ -1894,8 +2367,9 @@ fn draw_row(
             pal,
         );
     }
-    app.hits.push(r, format!("app:{}", entry.id));
-    app.visible.push(entry.id.clone());
+    app.hits
+        .push(r, format!("app:{}#{}", entry.id, app.hits.len()));
+    app.note_visible(&entry.id);
     // Anchor so the pill/button sits vertically centred in the row.
     let anchor = Rect::new(
         r.x(),
@@ -1916,7 +2390,7 @@ fn more_note(text: &Text, p: &mut Painter, shown: usize, total: usize, x: f32, y
             ),
             x,
             y,
-            12.0,
+            type_token(12.0),
             pal.faint,
         );
     }
@@ -1941,14 +2415,23 @@ fn draw_filtered(
     let (gx, gw) = if app.style == StartStyle::Linux && !sidebar {
         let linux_w = sidebar_token(216.0);
         draw_linux_sidebar(app, text, p, x, y, linux_w, h, pal, glass);
-        (x + linux_w + 16.0, w - linux_w - 16.0)
+        (
+            x + linux_w + space_token(16.0),
+            w - linux_w - space_token(16.0),
+        )
     } else {
         (x, w)
     };
     let entries = app.section_entries();
     // Keep the selection inside the filtered set so Enter and
     // the detail strip always act on a visible result.
-    if !entries.is_empty() && !entries.iter().any(|e| Some(&e.id) == app.selected.as_ref()) {
+    if entries.is_empty() {
+        // No visible result: Enter/detail must not act on an
+        // invisible app selected by an earlier query.
+        if !app.query.trim().is_empty() {
+            app.selected = None;
+        }
+    } else if !entries.iter().any(|e| Some(&e.id) == app.selected.as_ref()) {
         app.selected = Some(entries[0].id.clone());
     }
     let panel = Rect::new(gx, y, gw, h);
@@ -1956,16 +2439,27 @@ fn draw_filtered(
     let title = if app.query.trim().is_empty() {
         format!("{} ({})", app.section.label(), entries.len())
     } else {
-        format!("Results for \"{}\" ({})", app.query.trim(), entries.len())
+        format!(
+            "Results for \"{}\" ({})",
+            display_text(app.query.trim(), MAX_QUERY_CHARS),
+            entries.len()
+        )
     };
-    chrome::heading(text, p, &title, gx + 16.0, y + 26.0, pal);
+    chrome::heading(text, p, &title, gx + space_token(16.0), y + 26.0, pal);
     if entries.is_empty() {
         let msg = if app.query.trim().is_empty() {
             "Nothing here yet. Launch an app and it will appear in Recent and Frequent."
         } else {
             "No apps match. Try a shorter search or another category."
         };
-        text.draw(p, msg, gx + 16.0, y + 60.0, 13.5, pal.muted);
+        text.draw(
+            p,
+            msg,
+            gx + space_token(16.0),
+            y + 60.0,
+            type_token(13.5),
+            pal.muted,
+        );
         return;
     }
     // Column count from a target tile width so long names
@@ -1976,15 +2470,23 @@ fn draw_filtered(
         text,
         p,
         &entries,
-        gx + 16.0,
+        gx + space_token(16.0),
         y + 42.0,
-        gw - 32.0,
-        h - 72.0,
+        gw - space_token(32.0),
+        h - space_token(72.0),
         cols,
         pal,
         glass,
     );
-    more_note(text, p, shown, entries.len(), gx + 16.0, y + h - 12.0, pal);
+    more_note(
+        text,
+        p,
+        shown,
+        entries.len(),
+        gx + space_token(16.0),
+        y + h - 12.0,
+        pal,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2002,26 +2504,26 @@ fn draw_windows_home(
     let left_w = w * 0.60;
     let panel = Rect::new(x, y, left_w, h);
     chrome::card(p, panel, pal, glass);
-    chrome::heading(text, p, "Pinned", x + 18.0, y + 28.0, pal);
+    chrome::heading(text, p, "Pinned", x + space_token(18.0), y + 28.0, pal);
     text.draw_right(
         p,
         "All apps >",
-        x + left_w - 18.0,
+        x + left_w - space_token(18.0),
         y + 28.0,
-        12.5,
+        type_token(12.5),
         pal.muted,
         false,
     );
     let pinned: Vec<AppEntry> = app.derived().pinned.clone();
-    let grid_h = 84.0 * 2.0 + 10.0;
+    let grid_h = 84.0 * 2.0 + space_token(10.0);
     let shown = draw_grid(
         app,
         text,
         p,
         &pinned,
-        x + 18.0,
+        x + space_token(18.0),
         y + 42.0,
-        left_w - 36.0,
+        left_w - space_token(36.0),
         grid_h,
         6,
         pal,
@@ -2032,19 +2534,19 @@ fn draw_windows_home(
         p,
         shown,
         pinned.len(),
-        x + 18.0,
-        y + 42.0 + grid_h + 16.0,
+        x + space_token(18.0),
+        y + 42.0 + grid_h + space_token(16.0),
         pal,
     );
 
-    let rec_y = y + 42.0 + grid_h + 34.0;
-    chrome::heading(text, p, "Recommended", x + 18.0, rec_y, pal);
+    let rec_y = y + 42.0 + grid_h + space_token(34.0);
+    chrome::heading(text, p, "Recommended", x + space_token(18.0), rec_y, pal);
     text.draw_right(
         p,
         "By frecency (recent + frequent)",
-        x + left_w - 18.0,
+        x + left_w - space_token(18.0),
         rec_y,
-        12.0,
+        type_token(12.0),
         pal.faint,
         false,
     );
@@ -2056,19 +2558,19 @@ fn draw_windows_home(
         text.draw(
             p,
             "Apps you launch will be recommended here.",
-            x + 18.0,
+            x + space_token(18.0),
             rec_y + 30.0,
-            13.0,
+            type_token(13.0),
             pal.muted,
         );
     }
     let mut rows_bottom = rec_y + 12.0;
     for (i, entry) in recent.iter().enumerate() {
         let r = Rect::new(
-            x + 12.0,
-            rec_y + 12.0 + i as f32 * row_pitch::APP,
-            left_w - 24.0,
-            46.0,
+            x + space_token(12.0),
+            rec_y + space_token(12.0) + i as f32 * row_pitch::APP,
+            left_w - space_token(24.0),
+            control_token(46.0),
         );
         if r.y() + 46.0 > y + h - 6.0 {
             break;
@@ -2080,24 +2582,31 @@ fn draw_windows_home(
     // apps instead of leaving it blank when few apps qualify
     // as Recommended. Labelled for what they are.
     let discovered: Vec<AppEntry> = app.derived().discovered.clone();
-    let disc_y = rows_bottom + 14.0;
+    let disc_y = rows_bottom + space_token(14.0);
     if !discovered.is_empty() && disc_y + 60.0 <= y + h - 6.0 {
-        chrome::heading(text, p, "Discovered apps", x + 18.0, disc_y, pal);
+        chrome::heading(
+            text,
+            p,
+            "Discovered apps",
+            x + space_token(18.0),
+            disc_y,
+            pal,
+        );
         text.draw_right(
             p,
             &app.discovered_note.clone(),
-            x + left_w - 18.0,
+            x + left_w - space_token(18.0),
             disc_y,
-            12.0,
+            type_token(12.0),
             pal.faint,
             false,
         );
         for (i, entry) in discovered.iter().enumerate() {
             let r = Rect::new(
-                x + 12.0,
-                disc_y + 12.0 + i as f32 * row_pitch::APP,
-                left_w - 24.0,
-                46.0,
+                x + space_token(12.0),
+                disc_y + space_token(12.0) + i as f32 * row_pitch::APP,
+                left_w - space_token(24.0),
+                control_token(46.0),
             );
             if r.y() + 46.0 > y + h - 2.0 {
                 break;
@@ -2107,19 +2616,19 @@ fn draw_windows_home(
     }
 
     // All apps alphabetical list.
-    let rx = x + left_w + 16.0;
+    let rx = x + left_w + space_token(16.0);
     let rw = x + w - rx;
     let rpanel = Rect::new(rx, y, rw, h);
     chrome::card(p, rpanel, pal, glass);
-    chrome::heading(text, p, "All apps", rx + 18.0, y + 28.0, pal);
+    chrome::heading(text, p, "All apps", rx + space_token(18.0), y + 28.0, pal);
     let all: Vec<AppEntry> = app.derived().all.clone();
-    let row_h = row_pitch::ALL_APPS;
-    let max_rows = ((h - 96.0) / row_h).floor().max(1.0) as usize;
+    let row_h = control_token(row_pitch::ALL_APPS);
+    let max_rows = ((h - space_token(96.0)) / row_h).floor().max(1.0) as usize;
     for (i, entry) in all.iter().take(max_rows).enumerate() {
         let r = Rect::new(
-            rx + 10.0,
+            rx + space_token(10.0),
             y + 42.0 + i as f32 * row_h,
-            rw - 20.0,
+            rw - space_token(20.0),
             row_h - 2.0,
         );
         draw_row(app, text, p, entry, r, pal, false);
@@ -2131,8 +2640,8 @@ fn draw_windows_home(
         p,
         max_rows.min(all.len()),
         all.len(),
-        rx + 18.0,
-        (y + 42.0 + max_rows.min(all.len()) as f32 * row_h + 18.0).min(y + h - 14.0),
+        rx + space_token(18.0),
+        (y + 42.0 + max_rows.min(all.len()) as f32 * row_h + space_token(18.0)).min(y + h - 14.0),
         pal,
     );
 }
@@ -2158,7 +2667,7 @@ fn draw_linux_sidebar(
     }
     let ink = pal.on_chrome;
     let muted = pal.on_chrome_muted;
-    let mut cy = y + 14.0;
+    let mut cy = y + space_token(14.0);
     let counts: Vec<(Section, usize)> = {
         let mut v = vec![
             (Section::Home, app.registry.apps.len()),
@@ -2173,16 +2682,28 @@ fn draw_linux_sidebar(
     };
     for (i, (section, count)) in counts.iter().enumerate() {
         if i == 4 {
-            cy += 8.0;
+            cy += space_token(8.0);
             p.fill_rect(
-                Rect::new(x + 14.0, cy, w - 28.0, 1.0),
-                Color::WHITE.with_alpha(45),
+                Rect::new(x + space_token(14.0), cy, w - space_token(28.0), 1.0),
+                Color::WHITE.with_alpha(border_alpha::DIVIDER),
             );
-            cy += 10.0;
-            text.draw(p, "CATEGORIES", x + 16.0, cy + 12.0, 10.5, muted);
+            cy += space_token(10.0);
+            text.draw(
+                p,
+                "CATEGORIES",
+                x + space_token(16.0),
+                cy + 12.0,
+                type_token(10.5),
+                muted,
+            );
             cy += 22.0;
         }
-        let r = Rect::new(x + 8.0, cy, w - 16.0, 34.0);
+        let r = Rect::new(
+            x + space_token(8.0),
+            cy,
+            w - space_token(16.0),
+            control_token(34.0),
+        );
         if r.y() + 34.0 > y + h - 6.0 {
             break;
         }
@@ -2199,25 +2720,26 @@ fn draw_linux_sidebar(
         text.draw_bold(
             p,
             &section.label(),
-            r.x() + 14.0,
+            r.x() + space_token(14.0),
             cy + 22.0,
-            13.5,
+            type_token(13.5),
             if active { pal.on_accent } else { ink },
         );
         text.draw_right(
             p,
             &count.to_string(),
-            r.x() + r.width() - 14.0,
+            r.x() + r.width() - space_token(14.0),
             cy + 22.0,
-            12.0,
+            type_token(12.0),
             if active {
-                pal.on_accent.with_alpha(210)
+                pal.on_accent.with_alpha(ink_alpha::ON_ACCENT)
             } else {
                 muted
             },
             false,
         );
-        app.hits.push(r, section.id());
+        app.hits
+            .push(r, format!("{}#{}", section.id(), app.hits.len()));
         cy += row_pitch::SECTION_COMPACT;
     }
 }
@@ -2243,7 +2765,10 @@ fn draw_linux_home(
     } else {
         let linux_w = sidebar_token(216.0);
         draw_linux_sidebar(app, text, p, x, y, linux_w, h, pal, glass);
-        (x + linux_w + 16.0, w - linux_w - 16.0)
+        (
+            x + linux_w + space_token(16.0),
+            w - linux_w - space_token(16.0),
+        )
     };
     chrome::heading(text, p, "All apps", gx, y + 20.0, pal);
     text.draw_right(
@@ -2251,7 +2776,7 @@ fn draw_linux_home(
         "Orange Pinned pill = pinned to Start \u{b7} green dot = running",
         x + w,
         y + 20.0,
-        12.0,
+        type_token(12.0),
         pal.faint,
         false,
     );
@@ -2264,7 +2789,7 @@ fn draw_linux_home(
         gx,
         y + 36.0,
         gw,
-        h - 62.0,
+        h - space_token(62.0),
         6,
         pal,
         glass,
@@ -2291,7 +2816,7 @@ fn draw_crabby_home(
         hero,
         radius_token(12.0),
         stroke::HAIRLINE,
-        pal.accent.with_alpha(160),
+        pal.accent.with_alpha(border_alpha::STANDARD),
     );
     chrome::crab_mark(
         p,
@@ -2299,7 +2824,14 @@ fn draw_crabby_home(
         icon_token(13.0),
         pal.accent,
     );
-    text.draw_bold(p, "Crabby Start", x + 92.0, y + 40.0, 24.0, Color::WHITE);
+    text.draw_bold(
+        p,
+        "Crabby Start",
+        x + space_token(92.0),
+        y + 40.0,
+        type_token(24.0),
+        Color::WHITE,
+    );
     let suite_n = app
         .registry
         .apps
@@ -2314,22 +2846,22 @@ fn draw_crabby_home(
     text.draw(
         p,
         &sub,
-        x + 92.0,
+        x + space_token(92.0),
         y + 64.0,
-        13.0,
-        Color::WHITE.with_alpha(190),
+        type_token(13.0),
+        Color::WHITE.with_alpha(ink_alpha::SUBTITLE),
     );
     text.draw_right(
         p,
         "Pure Rust · own engine · no shell launches",
-        x + w - 20.0,
+        x + w - space_token(20.0),
         y + 64.0,
-        12.0,
-        Color::WHITE.with_alpha(150),
+        type_token(12.0),
+        Color::WHITE.with_alpha(ink_alpha::MUTED),
         false,
     );
 
-    let py = y + 100.0;
+    let py = y + 84.0 + space_token(16.0);
     chrome::heading(text, p, "Pinned", x, py + 16.0, pal);
     let pinned: Vec<AppEntry> = app.derived().pinned.clone();
     // Adaptive: shrink the pinned grid so Frequent still
@@ -2354,11 +2886,11 @@ fn draw_crabby_home(
         shown,
         pinned.len(),
         x,
-        py + 28.0 + grid_h + 16.0,
+        py + 28.0 + grid_h + space_token(16.0),
         pal,
     );
 
-    let fy = py + 28.0 + grid_h + 30.0;
+    let fy = py + 28.0 + grid_h + space_token(30.0);
     if fy + 100.0 <= y + h {
         chrome::heading(text, p, "Frequent", x, fy + 16.0, pal);
         let frequent: Vec<AppEntry> = app.derived().frequent.clone();
@@ -2368,7 +2900,7 @@ fn draw_crabby_home(
                 "Apps you launch often will gather here.",
                 x,
                 fy + 46.0,
-                13.0,
+                type_token(13.0),
                 pal.muted,
             );
         } else {
@@ -2389,7 +2921,7 @@ fn draw_crabby_home(
     }
     // Desktop heights: fill the remaining band with the full
     // registry instead of leaving it blank.
-    let ay = fy + 28.0 + 96.0 + 22.0;
+    let ay = fy + 28.0 + 96.0 + space_token(22.0);
     if y + h - ay > 170.0 {
         chrome::heading(text, p, "All apps", x, ay + 16.0, pal);
         let all: Vec<AppEntry> = app.derived().all.clone();
@@ -2401,7 +2933,7 @@ fn draw_crabby_home(
             x,
             ay + 28.0,
             w,
-            y + h - ay - 52.0,
+            y + h - ay - space_token(52.0),
             8,
             pal,
             glass,
@@ -2435,7 +2967,7 @@ fn draw_closed(
         "Start menu closed",
         x + w / 2.0,
         y + h / 2.0 + 28.0,
-        20.0,
+        type_token(20.0),
         pal.ink,
         true,
     );
@@ -2447,7 +2979,7 @@ fn draw_closed(
         ),
         x + w / 2.0,
         y + h / 2.0 + 54.0,
-        13.5,
+        type_token(13.5),
         pal.muted,
         false,
     );
@@ -2474,9 +3006,9 @@ fn draw_detail(
         text.draw(
             p,
             "Select an app to see its details.",
-            x + 18.0,
+            x + space_token(18.0),
             y + 40.0,
-            14.0,
+            type_token(14.0),
             pal.muted,
         );
         return;
@@ -2495,57 +3027,73 @@ fn draw_detail(
     // the command line below.
     let pinned = app.registry.is_pinned(&entry.id);
     let pin_label = if pinned { "Unpin" } else { "Pin to Start" };
-    let launch_w = text.width("Launch", 13.5) + 68.0;
-    let pin_w = text.width(pin_label, 13.0) + 60.0;
-    let launch_r = Rect::new(x + w - 16.0 - launch_w, y + 13.0, launch_w, 40.0);
-    let pin_r = Rect::new(launch_r.x() - 12.0 - pin_w, y + 13.0, pin_w, 40.0);
-    let cmd = if entry.argv.is_empty() {
-        "no launch target".to_string()
-    } else if app.demo {
-        format!("{} \u{b7} dry run", entry.command_line())
-    } else {
-        entry.command_line()
-    };
-    let cmd_w = text.width(&cmd, 12.0).min(260.0);
-    let tx = x + 68.0;
-    let text_w = (pin_r.x() - 20.0 - cmd_w - 20.0 - tx).max(120.0);
+    let launch_w = text.width("Launch", type_token(13.5)) + space_token(68.0);
+    let pin_w = text.width(pin_label, type_token(13.0)) + space_token(60.0);
+    let launch_r = Rect::new(
+        x + w - space_token(16.0) - launch_w,
+        y + 13.0,
+        launch_w,
+        control_token(40.0),
+    );
+    let pin_r = Rect::new(
+        launch_r.x() - space_token(12.0) - pin_w,
+        y + 13.0,
+        pin_w,
+        control_token(40.0),
+    );
+    let cmd = display_text(
+        &if entry.argv.is_empty() {
+            "no launch target".to_string()
+        } else if app.demo {
+            format!("{} \u{b7} dry run", entry.command_line())
+        } else {
+            entry.command_line()
+        },
+        512,
+    );
+    let cmd_w = text.width(&cmd, type_token(12.0)).min(260.0);
+    let tx = x + space_token(68.0);
+    let text_w = (pin_r.x() - space_token(20.0) - cmd_w - space_token(20.0) - tx).max(120.0);
     let title = format!(
         "{}  ·  {}  ·  {}",
-        entry.name,
+        display_text(&entry.name, 128),
         entry.category.label(),
         entry.source.label()
     );
     text.draw_bold(
         p,
-        &text.fit(&title, 15.0, text_w),
+        &text.fit(&title, type_token(15.0), text_w),
         tx,
         y + 27.0,
-        15.0,
+        type_token(15.0),
         pal.ink,
     );
-    let detail = if entry.note.is_empty() {
-        entry.description.clone()
-    } else {
-        format!(
-            "{}. {}",
-            entry.description.trim_end_matches('.'),
-            entry.note
-        )
-    };
+    let detail = display_text(
+        &if entry.note.is_empty() {
+            entry.description.clone()
+        } else {
+            format!(
+                "{}. {}",
+                entry.description.trim_end_matches('.'),
+                entry.note
+            )
+        },
+        512,
+    );
     text.draw(
         p,
-        &text.fit(&detail, 12.5, text_w),
+        &text.fit(&detail, type_token(12.5), text_w),
         tx,
         y + 47.0,
-        12.5,
+        type_token(12.5),
         pal.muted,
     );
     text.draw_right(
         p,
-        &text.fit(&cmd, 12.0, cmd_w),
-        pin_r.x() - 20.0,
+        &text.fit(&cmd, type_token(12.0), cmd_w),
+        pin_r.x() - space_token(20.0),
         y + 40.0,
-        12.0,
+        type_token(12.0),
         pal.faint,
         false,
     );
@@ -2557,7 +3105,7 @@ fn draw_detail(
         Btn::Normal,
         pal,
         pin_r.contains(app.hover),
-        13.0,
+        type_token(13.0),
     );
     app.hits.push(pin_r, "pin-toggle");
     chrome::button(
@@ -2572,7 +3120,7 @@ fn draw_detail(
         },
         pal,
         launch_r.contains(app.hover),
-        13.5,
+        type_token(13.5),
     );
     app.hits.push(launch_r, "launch");
 }
@@ -2622,9 +3170,12 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
     // accent rule on top, rounded corners clipped by radius.
     let bar = Rect::new(x, y, w, TASKBAR_H);
     p.rounded_rect_gradient(bar, radius_token(14.0), pal.chrome, pal.chrome_bottom);
-    p.fill_rect(Rect::new(x + 14.0, y, w - 28.0, 2.0), pal.accent);
+    p.fill_rect(
+        Rect::new(x + space_token(14.0), y, w - space_token(28.0), 2.0),
+        pal.accent,
+    );
     // Start button: glyph follows the chosen style.
-    let start = Rect::new(x + 12.0, y + 7.0, 132.0, TASKBAR_H - 14.0);
+    let start = Rect::new(x + space_token(12.0), y + 7.0, 132.0, TASKBAR_H - 14.0);
     p.rounded_rect(
         start,
         radius_token(9.0),
@@ -2650,9 +3201,9 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
     text.draw_bold(
         p,
         "Start",
-        start.x() + 48.0,
+        start.x() + space_token(48.0),
         y + TASKBAR_H / 2.0 + 6.0,
-        15.0,
+        type_token(15.0),
         if app.menu_open {
             pal.on_accent
         } else {
@@ -2662,12 +3213,17 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
     app.hits.push(start, "start-toggle");
     // Pinned mini-icons, as on a real taskbar.
     let pinned: Vec<AppEntry> = app.derived().pinned.clone();
-    let mut cx = start.x() + start.width() + 22.0;
+    let mut cx = start.x() + start.width() + space_token(22.0);
     for entry in pinned.iter().take(10) {
         if cx + 38.0 > x + w - 190.0 {
             break;
         }
-        let r = Rect::new(cx, y + 8.0, 38.0, TASKBAR_H - 16.0);
+        let r = Rect::new(
+            cx,
+            y + space_token(8.0),
+            38.0,
+            TASKBAR_H - space_token(16.0),
+        );
         if r.contains(app.hover) {
             p.rounded_rect(
                 r,
@@ -2682,7 +3238,8 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
             Point::new(cx + 19.0, y + TASKBAR_H / 2.0),
             icon_token(30.0),
         );
-        app.hits.push(r, format!("app:{}", entry.id));
+        app.hits
+            .push(r, format!("app:{}#{}", entry.id, app.hits.len()));
         cx += 44.0;
     }
     let right = if app.demo {
@@ -2693,10 +3250,10 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
     text.draw_right(
         p,
         &right,
-        x + w - 16.0,
+        x + w - space_token(16.0),
         y + TASKBAR_H / 2.0 + 5.0,
-        12.5,
-        Color::WHITE.with_alpha(180),
+        type_token(12.5),
+        Color::WHITE.with_alpha(ink_alpha::MUTED_STRONG),
         false,
     );
 }
@@ -2716,6 +3273,15 @@ struct Args {
 }
 
 fn parse_args(args: Vec<String>) -> Result<Args, String> {
+    // Count and size caps first: a launcher invocation is a
+    // handful of short selectors, and no error path may echo
+    // an unbounded value back to the terminal.
+    if args.len() > MAX_ARGS {
+        return Err(format!("too many arguments (limit {MAX_ARGS})"));
+    }
+    if args.iter().any(|a| a.len() > MAX_ARG_BYTES) {
+        return Err(format!("argument over {MAX_ARG_BYTES} bytes; refusing"));
+    }
     let mut a = Args {
         theme: None,
         style: None,
@@ -2731,7 +3297,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     let mut it = args.into_iter().peekable();
     fn flag(inline: &Option<String>, name: &str) -> Result<(), String> {
         match inline {
-            Some(v) => Err(format!("{name} takes no value, got {v:?}")),
+            Some(v) => Err(format!("{name} takes no value, got {}", shown_value(v))),
             None => Ok(()),
         }
     }
@@ -2741,6 +3307,16 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         } else {
             Ok(())
         }
+    }
+    fn path_value(name: &str, v: String) -> Result<PathBuf, String> {
+        let p = PathBuf::from(&v);
+        if has_spoof(&v) || v.ends_with('/') || v.ends_with('\\') || p.file_name().is_none() {
+            return Err(format!(
+                "invalid {name} {} (control/format characters or no file name)",
+                shown_value(&v)
+            ));
+        }
+        Ok(p)
     }
     while let Some(arg) = it.next() {
         count += 1;
@@ -2782,49 +3358,36 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             "--theme" => {
                 dup(a.theme.is_some(), "--theme")?;
                 let v = value(&mut it, "--theme")?;
-                a.theme = Some(
-                    chrome::theme_from_str(&v)
-                        .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
-                );
+                a.theme = Some(chrome::theme_from_str(&v).ok_or_else(|| {
+                    format!("unknown theme {} (light|dark|glass)", shown_value(&v))
+                })?);
             }
             "--style" => {
                 dup(a.style.is_some(), "--style")?;
                 let v = value(&mut it, "--style")?;
-                a.style = Some(
-                    StartStyle::from_slug(&v)
-                        .ok_or_else(|| format!("unknown style {v:?} (windows|linux|crabby)"))?,
-                );
+                a.style = Some(StartStyle::from_slug(&v).ok_or_else(|| {
+                    format!("unknown style {} (windows|linux|crabby)", shown_value(&v))
+                })?);
             }
             "--render" => {
                 dup(a.render.is_some(), "--render")?;
                 let v = value(&mut it, "--render")?;
-                if v.chars().any(char::is_control) {
-                    return Err(format!("invalid --render {v:?} (control characters)"));
-                }
+                path_value("--render", v.clone())?;
                 a.render = Some(v);
             }
             "--store" => {
                 dup(a.store.is_some(), "--store")?;
                 let v = value(&mut it, "--store")?;
-                if v.chars().any(char::is_control) {
-                    return Err(format!("invalid --store {v:?} (control characters)"));
-                }
-                a.store = Some(PathBuf::from(v));
+                a.store = Some(path_value("--store", v)?);
             }
             "--query" => {
                 dup(a.query.is_some(), "--query")?;
                 let v = value(&mut it, "--query")?;
-                if v.chars().count() > 256
-                    || v.chars().any(|c| {
-                        c.is_control()
-                            || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}'
-                                | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                                | '\u{feff}')
-                    })
-                {
-                    return Err("--query must be at most 256 characters with no control or \
+                if v.chars().count() > MAX_QUERY_CHARS || has_spoof(&v) {
+                    return Err(format!(
+                        "--query must be at most {MAX_QUERY_CHARS} characters with no control or \
                          bidi/format-spoof characters"
-                        .into());
+                    ));
                 }
                 a.query = Some(v);
             }
@@ -2842,10 +3405,15 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                     "frequent" => Section::Frequent,
                     _ => Category::from_label(&v)
                         .map(Section::Cat)
-                        .ok_or_else(|| format!("unknown section {v:?}"))?,
+                        .ok_or_else(|| format!("unknown section {}", shown_value(&v)))?,
                 });
             }
-            other => return Err(format!("unknown argument {other:?} (try --help)")),
+            other => {
+                return Err(format!(
+                    "unknown argument {} (try --help)",
+                    shown_value(other)
+                ))
+            }
         }
     }
     if a.help && count > 1 {
@@ -2854,74 +3422,288 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     Ok(a)
 }
 
-fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        #[cfg(unix)]
-        let hardlinked = {
-            use std::os::unix::fs::MetadataExt;
-            meta.nlink() > 1
+/// Render destination guard, mirroring the persist store:
+/// trusted ancestors (no symlink, no other-writable except
+/// sticky), and an existing destination must be a plain
+/// single-link regular file, owner-only-accessible on Unix.
+/// Returns (parent identity, destination identity) for the
+/// pre-rename recheck; identity is dev/ino on Unix and a
+/// constant elsewhere (appearance still caught).
+fn check_render_destination(
+    path: &std::path::Path,
+    allow_missing_parent: bool,
+) -> Result<((u64, u64), Option<(u64, u64)>), String> {
+    if path.as_os_str().is_empty()
+        || path.as_os_str().len() > MAX_ARG_BYTES
+        || path.file_name().is_none()
+    {
+        return Err(format!(
+            "refusing render destination {} (empty, over-long, or no file name)",
+            path.display()
+        ));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    // Every ancestor, not just the parent: a symlinked or
+    // other-writable grandparent redirects the whole subtree.
+    let mut components: Vec<std::path::Component<'_>> = Vec::new();
+    if !parent.is_absolute() {
+        components.push(std::path::Component::CurDir);
+    }
+    components.extend(parent.components());
+    let mut cur = PathBuf::new();
+    let mut parent_id = (0u64, 0u64);
+    for (i, comp) in components.iter().enumerate() {
+        cur.push(comp.as_os_str());
+        let last = i + 1 == components.len();
+        let md = match std::fs::symlink_metadata(&cur) {
+            Ok(md) => md,
+            Err(e)
+                if allow_missing_parent
+                    && e.kind() == std::io::ErrorKind::NotFound
+                    && components[i..]
+                        .iter()
+                        .all(|c| matches!(c, std::path::Component::Normal(_))) =>
+            {
+                return Ok(((0, 0), None));
+            }
+            Err(e) => {
+                return Err(format!("refusing render parent {}: {e}", cur.display()));
+            }
         };
-        #[cfg(not(unix))]
-        let hardlinked = false;
-        if meta.file_type().is_symlink() || !meta.is_file() || hardlinked {
+        let md = if md.file_type().is_symlink() {
+            let canonical = std::fs::canonicalize(&cur).unwrap_or_default();
+            let exempt = matches!(cur.to_str(), Some("/tmp" | "/var" | "/etc"))
+                && canonical
+                    .to_str()
+                    .map(|c| c.starts_with("/private/"))
+                    .unwrap_or(false);
+            if !exempt {
+                return Err(format!(
+                    "refusing symlinked render parent {}",
+                    cur.display()
+                ));
+            }
+            std::fs::metadata(&cur)
+                .map_err(|e| format!("refusing render parent {}: {e}", cur.display()))?
+        } else {
+            md
+        };
+        if !md.is_dir() {
             return Err(format!(
-                "refusing symlinked/non-regular render destination {}",
-                path.display()
+                "render parent is not a directory: {}",
+                cur.display()
             ));
         }
-    }
-    let mut cur = path.parent();
-    while let Some(dir) = cur {
-        if dir.as_os_str().is_empty() {
-            break;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let mode = md.mode();
+            let sticky = mode & 0o1000 != 0;
+            if mode & 0o022 != 0 && !sticky {
+                return Err(format!(
+                    "render parent {} is group/world-writable; refusing",
+                    cur.display()
+                ));
+            }
+            if last && md.uid() != render_euid() && !sticky {
+                return Err(format!(
+                    "render parent {} is not owned by the current user; refusing",
+                    cur.display()
+                ));
+            }
+            if last {
+                parent_id = (md.dev(), md.ino());
+            }
         }
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
-                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
-                        && canonical
-                            .to_str()
-                            .map(|c| c.starts_with("/private/"))
-                            .unwrap_or(false);
-                    if !exempt {
-                        return Err(format!(
-                            "refusing symlinked render parent {}",
-                            dir.display()
-                        ));
-                    }
-                } else if !meta.is_dir() {
+        #[cfg(not(unix))]
+        let _ = last;
+    }
+    let dest_id = match std::fs::symlink_metadata(path) {
+        Ok(md) => {
+            if md.file_type().is_symlink() || !md.is_file() {
+                return Err(format!(
+                    "refusing symlinked/non-regular render destination {}",
+                    path.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if md.nlink() != 1 || md.uid() != render_euid() || md.mode() & 0o022 != 0 {
                     return Err(format!(
-                        "render parent is not a directory: {}",
-                        dir.display()
+                        "refusing hard-linked, foreign-owned or group/world-writable render destination {}",
+                        path.display()
                     ));
                 }
+                Some((md.dev(), md.ino()))
             }
-            Err(_) => break,
+            #[cfg(not(unix))]
+            {
+                Some((0, 0))
+            }
         }
-        cur = dir.parent();
-    }
-    Ok(())
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!(
+                "refusing render destination {}: {e}",
+                path.display()
+            ))
+        }
+    };
+    Ok((parent_id, dest_id))
 }
 
+#[cfg(unix)]
+fn render_euid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { geteuid() }
+}
+
+/// Atomic screenshot write: create-new 0600 temp beside the
+/// destination, fsync, identity recheck, rename, directory
+/// fsync. The old check-then-`fs::write` followed a symlink
+/// swapped in after the check and truncated its target.
 fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    if png.len() > MAX_RENDER_PNG_BYTES {
+        return Err(format!(
+            "rendered PNG over {MAX_RENDER_PNG_BYTES} byte cap; not writing"
+        ));
+    }
     let dest = std::path::Path::new(path);
-    check_render_destination(dest)?;
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
-            check_render_destination(dest)?;
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    // Guard existing ancestors before creating anything, so
+    // a planted symlink component is refused rather than
+    // creating directories inside its target; then create
+    // missing parents owner-only and guard the whole chain.
+    check_render_destination(dest, true)?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(parent)
+        .map_err(|e| format!("create render parent: {e}"))?;
+    let (parent_id, dest_id) = check_render_destination(dest, false)?;
+    let stem: String = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "render".into())
+        .chars()
+        .take(48)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut last_err = String::new();
+    for attempt in 0..64u32 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nonce = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+                .hash(&mut h);
+            std::process::id().hash(&mut h);
+            seq.hash(&mut h);
+            attempt.hash(&mut h);
+            h.finish()
+        };
+        let tmp = parent.join(format!(".{stem}.tmp-{nonce:016x}-{seq}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                let write = file
+                    .write_all(png)
+                    .and_then(|()| file.sync_all())
+                    .and_then(|()| file.metadata())
+                    .and_then(|md| {
+                        if md.is_file() && md.len() == png.len() as u64 {
+                            Ok(())
+                        } else {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "temp render size mismatch",
+                            ))
+                        }
+                    });
+                drop(file);
+                if let Err(e) = write {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("write screenshot png: {e}"));
+                }
+                match check_render_destination(dest, false) {
+                    Ok((p, d)) if p == parent_id && d == dest_id => {}
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err("render destination changed during write; refusing".into());
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                }
+                std::fs::rename(&tmp, dest).map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    format!("write screenshot png: {e}")
+                })?;
+                #[cfg(unix)]
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = e.to_string();
+                continue;
+            }
+            Err(e) => return Err(format!("write screenshot png: {e}")),
         }
     }
-    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+    Err(format!("could not create temp render file: {last_err}"))
 }
 
 fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
-    args.map(|a| {
-        a.into_string()
-            .map_err(|_| "argument is not valid UTF-8".to_string())
-    })
-    .collect()
+    let mut out = Vec::new();
+    for a in args {
+        if out.len() >= MAX_ARGS {
+            return Err(format!("too many arguments (limit {MAX_ARGS})"));
+        }
+        if a.len() > MAX_ARG_BYTES {
+            return Err(format!("argument over {MAX_ARG_BYTES} bytes; refusing"));
+        }
+        out.push(
+            a.into_string()
+                .map_err(|_| "argument is not valid UTF-8".to_string())?,
+        );
+    }
+    Ok(out)
 }
 
 const HELP: &str = "\
@@ -2968,6 +3750,17 @@ target, but only plain local programs launch from here (other
 targets show why not); URL shortcuts open through the OS handler.
 ";
 
+/// Cap window geometry from the platform: a bogus resize or
+/// scale factor must not size the framebuffer allocation.
+fn capped_window(w: u32, h: u32, scale: f32) -> (u32, u32, f32) {
+    let scale = if scale.is_finite() {
+        scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    (w.clamp(1, 7680), h.clamp(1, 4320), scale)
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let argv = match utf8_args(std::env::args_os().skip(1)) {
@@ -2989,60 +3782,52 @@ fn main() {
         return;
     }
     crabby_suite_ui::load_and_publish_density();
-    let env_accent = match env_accent(std::env::var_os("CRABBY_LAUNCHER_ACCENT")) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("crabby-launcher: {e}");
-            std::process::exit(2);
-        }
-    };
-    let env_state = match env_ui_state(std::env::var_os("CRABBY_LAUNCHER_STATE")) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("crabby-launcher: {e}");
-            std::process::exit(2);
-        }
-    };
-    let env_size = match env_render_size(std::env::var_os("CRABBY_LAUNCHER_RENDER_SIZE")) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("crabby-launcher: {e}");
-            std::process::exit(2);
-        }
-    };
-    let kind = args
-        .theme
-        .or_else(|| {
-            std::env::var("CRABBY_LAUNCHER_THEME")
-                .ok()
-                .and_then(|v| chrome::theme_from_str(&v))
-        })
-        .unwrap_or(ThemeKind::Light);
-    let style = args
-        .style
-        .or_else(|| {
-            std::env::var("CRABBY_LAUNCHER_STYLE")
-                .ok()
-                .and_then(|v| StartStyle::from_slug(&v))
-        })
-        .unwrap_or_else(StartStyle::host_default);
-    let render = args.render.clone().or_else(|| {
-        std::env::var("CRABBY_LAUNCHER_RENDER")
-            .ok()
-            .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
-    });
+    // Every env selector is strict: set-but-invalid is a hard
+    // error, never a silent fallback to a default theme, the
+    // live window, or the real store.
+    macro_rules! env_or_exit {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("crabby-launcher: {e}");
+                    std::process::exit(2);
+                }
+            }
+        };
+    }
+    let env_accent = env_or_exit!(env_accent(std::env::var_os("CRABBY_LAUNCHER_ACCENT")));
+    let env_state = env_or_exit!(env_ui_state(std::env::var_os("CRABBY_LAUNCHER_STATE")));
+    let env_size = env_or_exit!(env_render_size(std::env::var_os(
+        "CRABBY_LAUNCHER_RENDER_SIZE"
+    )));
+    let env_theme = env_or_exit!(env_theme(std::env::var_os("CRABBY_LAUNCHER_THEME")));
+    let env_style = env_or_exit!(env_style(std::env::var_os("CRABBY_LAUNCHER_STYLE")));
+    let env_render = env_or_exit!(env_path(
+        "CRABBY_LAUNCHER_RENDER",
+        std::env::var_os("CRABBY_LAUNCHER_RENDER"),
+        false
+    ));
+    let env_store = env_or_exit!(env_path(
+        "CRABBY_LAUNCHER_STORE",
+        std::env::var_os("CRABBY_LAUNCHER_STORE"),
+        true
+    ));
+    let kind = args.theme.or(env_theme).unwrap_or(ThemeKind::Light);
+    // An explicit CLI/env style wins over the persisted one;
+    // App::new loads prefs (and their style) first, so the
+    // explicit choice is reapplied below.
+    let explicit_style = args.style.or(env_style);
+    let style = explicit_style.unwrap_or_else(StartStyle::host_default);
+    let render = args
+        .render
+        .clone()
+        .or_else(|| env_render.map(|p| p.to_string_lossy().into_owned()));
     let demo = args.demo || render.is_some();
     let store = if demo {
         None
     } else {
-        args.store
-            .clone()
-            .or_else(|| {
-                std::env::var_os("CRABBY_LAUNCHER_STORE")
-                    .map(PathBuf::from)
-                    .filter(|p| !p.as_os_str().is_empty())
-            })
-            .or_else(default_store_path)
+        args.store.clone().or(env_store).or_else(default_store_path)
     };
     if render.is_none() && (env_state.is_some() || env_size.is_some()) {
         eprintln!(
@@ -3052,11 +3837,14 @@ fn main() {
         std::process::exit(2);
     }
     let mut app = App::new(kind, style, demo, store);
+    if let Some(style) = explicit_style {
+        if app.style != style {
+            app.style = style;
+            app.persist();
+        }
+    }
     // Shared appearance.accent seeds; per-app env wins.
     app.accent = env_accent.unwrap_or_else(load_shared_accent);
-    if let Some(state) = env_state {
-        app.ui_state = state;
-    }
     if let Some(q) = &args.query {
         app.query = q.clone();
     }
@@ -3065,6 +3853,15 @@ fn main() {
     }
     if args.closed {
         app.menu_open = false;
+    }
+    if let Some(state) = env_state {
+        if state == UiState::Dialog {
+            // Arm confirm for the exact selected app; the
+            // dialog never launches from a changed selection.
+            app.arm_dialog();
+        } else {
+            app.ui_state = state;
+        }
     }
     let text = Text::load();
 
@@ -3133,15 +3930,14 @@ fn main() {
         match window.next_event(wait) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
-                w = width;
-                h = height;
+                (w, h, _) = capped_window(width, height, 1.0);
                 pending.request_full();
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 let old = app.hover;
                 hover_prev = old;
                 app.hover = Point::new(x as f32, y as f32);
-                if app.ui_state != UiState::Dialog {
+                if !app.modal() {
                     for pt in [old, app.hover] {
                         damage.add_rect(DamageRect::new(
                             (pt.x - 280.0) as i32,
@@ -3163,19 +3959,25 @@ fn main() {
                 pending.request_full();
             }
             Some(Event::Text(s)) => {
-                for c in s.chars() {
-                    if !c.is_control() && app.query.len() < 64 {
-                        app.query.push(c);
-                        app.menu_open = true;
-                    }
-                }
-                app.invalidate_derived();
+                app.type_text(&s);
                 pending.request_full();
             }
             Some(Event::Key {
                 key, pressed: true, ..
             }) => {
                 match key {
+                    // Modal states block the keyboard too: only
+                    // dialog confirm (Enter, exact armed
+                    // target) and cancel (Escape) act.
+                    PKey::Enter if app.ui_state == UiState::Dialog => {
+                        if let Some(target) = app.confirm_target.clone() {
+                            app.activate(&format!("dialog-confirm:{target}"));
+                        }
+                    }
+                    PKey::Escape if app.ui_state == UiState::Dialog => {
+                        app.activate("dialog-cancel");
+                    }
+                    _ if app.modal() => {}
                     PKey::Backspace => {
                         app.query.pop();
                     }
@@ -3209,10 +4011,10 @@ fn main() {
             pacer.request_redraw();
         }
         if pacer.take_due(Instant::now()) && pending.dirty {
-            let scale = window.scale_factor();
+            let (w, h, scale) = capped_window(w, h, window.scale_factor());
             let (pw, ph) = (
-                ((w as f32 * scale) as u32).max(1),
-                ((h as f32 * scale) as u32).max(1),
+                ((w as f32 * scale) as u32).clamp(1, 7680),
+                ((h as f32 * scale) as u32).clamp(1, 4320),
             );
             if fb.width() != pw || fb.height() != ph {
                 fb.resize(pw, ph);
@@ -3252,7 +4054,6 @@ fn main() {
             pending.clear_after_present();
         }
     }
-    app.persist();
 }
 
 #[cfg(test)]
@@ -3477,6 +4278,75 @@ mod args_tests {
     }
 
     #[test]
+    fn type_token_identity_and_token_equality() {
+        use crabby_suite_ui::type_scale as ts;
+        // Nominal sizes preserved exactly (token + offset).
+        for nominal in [
+            11.0, 12.0, 13.0, 13.5, 14.0, 15.0, 16.0, 17.0, 26.0, 32.0, 40.0,
+        ] {
+            assert_eq!(type_token(nominal), nominal);
+        }
+        // Exact token sizes name their token.
+        assert_eq!(type_token(11.0), ts::MICRO);
+        assert_eq!(type_token(12.0), ts::CAPTION);
+        assert_eq!(type_token(13.5), ts::BODY_SM);
+        assert_eq!(type_token(14.0), ts::BODY);
+        assert_eq!(type_token(16.0), ts::TITLE);
+        assert_eq!(type_token(32.0), ts::DISPLAY);
+        // Invalid sizes fail closed.
+        assert_eq!(type_token(f32::NAN), 0.0);
+        assert_eq!(type_token(0.0), 0.0);
+        assert_eq!(type_token(-12.0), 0.0);
+    }
+
+    #[test]
+    fn space_token_offset_preserves_nominal_and_scales() {
+        // Launcher call sites use the per-app copy of the
+        // shared `space.*` token-plus-offset helper.
+        assert_eq!(
+            super::space_token(16.0),
+            crabby_suite_ui::space_token_with(crabby_suite_ui::density_metrics(), 16.0)
+        );
+        // The padding slider clamps to 60..=160, so build
+        // the 200%/50% equivalents by scaling the space
+        // tokens of the default metrics directly.
+        let at = |factor: f32| {
+            let mut m = crabby_suite_ui::UiDensity::default().metrics();
+            m.space_xs *= factor;
+            m.space_sm *= factor;
+            m.space_md *= factor;
+            m.space_lg *= factor;
+            m.space_xl *= factor;
+            m
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [8.0, 12.0, 16.0, 18.0, 24.0, 28.0, 48.0] {
+            assert_eq!(crabby_suite_ui::space_token_with(at(1.0), nominal), nominal);
+        }
+        // Padding scales token and offset together.
+        assert_eq!(crabby_suite_ui::space_token_with(at(2.0), 16.0), 32.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(2.0), 18.0), 36.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(0.5), 16.0), 8.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), f32::NAN), 0.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), 0.0), 0.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), -8.0), 0.0);
+    }
+
+    #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(border_alpha::SOFT, 90);
+        assert_eq!(ink_alpha::STRONG, 200);
+        assert_eq!(border_alpha::DIVIDER, 45);
+        assert_eq!(ink_alpha::CARD, 210);
+        assert_eq!(border_alpha::MEDIUM, 140);
+        assert_eq!(ink_alpha::ON_ACCENT, 210);
+        assert_eq!(border_alpha::STANDARD, 160);
+        assert_eq!(ink_alpha::SUBTITLE, 190);
+        assert_eq!(ink_alpha::MUTED, 150);
+        assert_eq!(ink_alpha::MUTED_STRONG, 180);
+    }
+
+    #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         let at = |radius_pct: u16| {
             crabby_suite_ui::UiDensity {
@@ -3665,5 +4535,260 @@ mod sidebar_token_tests {
             );
         }
         assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod control_token_tests {
+    #[test]
+    fn control_heights_preserve_nominal_and_scale() {
+        // Shared control.height.* bands pin the exact
+        // heights this app drew before adoption:
+        // pixel-identical at default density, scaling
+        // with the UI slider instead of freezing literals.
+        let at = |ui_scale_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                ui_scale_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [23.0, 24.0, 28.0, 34.0, 35.0, 36.0, 38.0, 40.0, 44.0, 46.0] {
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(200), nominal),
+                nominal * 2.0
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    fn demo_app() -> App {
+        App::new(ThemeKind::Light, StartStyle::Crabby, true, None)
+    }
+
+    #[test]
+    fn depth_forged_hit_ids_are_noops() {
+        let mut app = demo_app();
+        let selected = app.selected.clone();
+        let pinned = app.registry.pinned.clone();
+        let section = app.section;
+        let gen = app.generation;
+        for bad in [
+            "app:suite:nope",
+            "app:",
+            "app:suite:files:extra",
+            "pin:suite:nope",
+            "pin:",
+            "section:bogus",
+            "section:cat:bogus",
+            "section:HOME",
+            "theme:Light",
+            "theme:bogus",
+            "style:win",
+            "launch:suite:files",
+            "dialog-confirm:suite:files",
+            "dialog-cancel",
+            "",
+            "bogus",
+        ] {
+            app.activate(bad);
+            assert_eq!(app.selected, selected, "{bad}");
+            assert_eq!(app.registry.pinned, pinned, "{bad}");
+            assert!(app.section == section, "{bad}");
+            assert_eq!(app.generation, gen, "{bad}");
+            assert!(app.menu_open, "{bad}");
+        }
+        // Genuine forms, with and without the occurrence nonce.
+        app.activate("app:suite:clock#7");
+        assert_eq!(app.selected.as_deref(), Some("suite:clock"));
+        app.activate("section:pinned#3");
+        assert!(app.section == Section::Pinned);
+        app.activate("theme:dark");
+        assert_eq!(app.kind, ThemeKind::Dark);
+    }
+
+    #[test]
+    fn depth_modal_blocks_and_confirm_binds_exact_target() {
+        let mut app = demo_app();
+        app.selected = Some("suite:files".into());
+        app.arm_dialog();
+        assert_eq!(app.confirm_target.as_deref(), Some("suite:files"));
+        // Everything underneath is blocked.
+        app.activate("app:suite:clock");
+        app.activate("pin:suite:clock");
+        app.activate("style:linux");
+        app.activate("refresh");
+        app.type_text("clock");
+        app.move_selection(1);
+        app.launch_selected();
+        assert_eq!(app.selected.as_deref(), Some("suite:files"));
+        assert!(app.query.is_empty());
+        assert_eq!(app.style, StartStyle::Crabby);
+        // Wrong-target confirm: no launch, dialog stays up.
+        let before = app.registry.usage.get("suite:clock").map(|u| u.launches);
+        app.activate("dialog-confirm:suite:clock");
+        assert_eq!(app.ui_state, UiState::Dialog);
+        assert_eq!(
+            app.registry.usage.get("suite:clock").map(|u| u.launches),
+            before
+        );
+        // Even if selection somehow changed, confirm launches
+        // the armed target (demo dry run records it).
+        app.selected = Some("suite:clock".into());
+        let files_before = app.registry.usage["suite:files"].launches;
+        app.activate("dialog-confirm:suite:files");
+        assert_eq!(app.ui_state, UiState::Normal);
+        assert_eq!(app.confirm_target, None);
+        assert_eq!(app.registry.usage["suite:files"].launches, files_before + 1);
+        assert_eq!(
+            app.registry.usage.get("suite:clock").map(|u| u.launches),
+            before
+        );
+        // Cancel path and forced-overlay blocking.
+        app.selected = Some("suite:files".into());
+        app.arm_dialog();
+        app.activate("dialog-cancel");
+        assert_eq!(app.ui_state, UiState::Normal);
+        app.ui_state = UiState::Error;
+        app.activate("app:suite:clock");
+        app.type_text("x");
+        assert_eq!(app.selected.as_deref(), Some("suite:files"));
+        assert!(app.query.is_empty());
+    }
+
+    #[test]
+    fn depth_invisible_selection_cannot_launch_or_pin() {
+        let mut app = demo_app();
+        app.selected = Some("suite:files".into());
+        app.query = "clock".into();
+        app.invalidate_derived();
+        let files_before = app.registry.usage["suite:files"].launches;
+        app.launch_selected();
+        assert_eq!(app.registry.usage["suite:files"].launches, files_before);
+        let pinned_before = app.registry.is_pinned("suite:files");
+        app.activate("pin-toggle");
+        assert_eq!(app.registry.is_pinned("suite:files"), pinned_before);
+        // Visible selection still launches (demo dry run).
+        app.selected = Some("suite:clock".into());
+        let clock_before = app.registry.usage["suite:clock"].launches;
+        app.launch_selected();
+        assert_eq!(app.registry.usage["suite:clock"].launches, clock_before + 1);
+    }
+
+    #[test]
+    fn depth_argv_env_caps_and_strict_selectors() {
+        let p = |v: Vec<String>| parse_args(v);
+        assert!(p(vec!["--demo".into(); MAX_ARGS + 1]).is_err());
+        assert!(p(vec![format!("--query={}", "x".repeat(MAX_ARG_BYTES))]).is_err());
+        assert!(p(vec!["--query".into(), "a\u{200b}b".into()]).is_err());
+        assert!(p(vec!["--query".into(), "a\u{2060}b".into()]).is_err());
+        assert!(p(vec!["--store".into(), "a\u{202e}b".into()]).is_err());
+        assert!(p(vec!["--render".into(), "dir/".into()]).is_err());
+        assert!(p(vec!["--store".into(), "/".into()]).is_err());
+        // Error echoes are bounded and sanitized.
+        let err = match p(vec![format!("--bogus{}", "x".repeat(500))]) {
+            Ok(_) => panic!("bogus accepted"),
+            Err(e) => e,
+        };
+        assert!(err.len() < 160, "{err}");
+        let os = |v: &str| Some(std::ffi::OsString::from(v));
+        assert!(env_theme(os("bogus")).is_err());
+        assert!(env_theme(os("")).is_err());
+        assert_eq!(env_theme(os("dark")).unwrap(), Some(ThemeKind::Dark));
+        assert!(env_style(os("win")).is_err());
+        assert!(env_path("CRABBY_LAUNCHER_STORE", os("relative/store.txt"), true).is_err());
+        assert!(env_path("CRABBY_LAUNCHER_STORE", os(""), true).is_err());
+        assert!(
+            env_path("CRABBY_LAUNCHER_STORE", os("/tmp/store.txt"), true)
+                .unwrap()
+                .is_some()
+        );
+        assert!(env_path("CRABBY_LAUNCHER_RENDER", os("out.png"), false)
+            .unwrap()
+            .is_some());
+        assert!(env_render_size(os("01000x0720")).is_err());
+        assert!(env_render_size(os(&"9".repeat(100))).is_err());
+        assert!(utf8_args((0..MAX_ARGS + 1).map(|_| std::ffi::OsString::from("--demo"))).is_err());
+    }
+
+    #[test]
+    fn depth_sanitizers_and_window_caps() {
+        assert_eq!(display_text("a\u{202e}b\u{1b}[31mc", 64), "ab[31mc");
+        assert!(display_text(&"x".repeat(1000), 10).chars().count() <= 11);
+        let mut app = demo_app();
+        app.set_status(format!("evil\u{202e}{}", "x".repeat(5000)));
+        assert!(app.status.chars().count() <= MAX_STATUS_CHARS + 1);
+        assert!(!app.status.contains('\u{202e}'));
+        app.type_text(&format!("cl\u{200b}ock{}", "y".repeat(5000)));
+        assert_eq!(app.query.chars().count(), MAX_QUERY_CHARS);
+        assert!(!app.query.contains('\u{200b}'));
+        assert_eq!(capped_window(0, 99999, f32::NAN), (1, 4320, 1.0));
+        assert_eq!(capped_window(8000, 100, 99.0), (7680, 100, 4.0));
+        // Visible order dedupes and caps.
+        for _ in 0..3 {
+            app.note_visible("suite:files");
+        }
+        assert_eq!(app.visible, vec!["suite:files"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn depth_render_write_atomic_owner_only_and_guards() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "crabby-launcher-render-depth-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let set_mode = |p: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // New nested parents owner-only, file 0600.
+        let out = base.join("new/out.png");
+        write_render_png(out.to_str().unwrap(), b"png1").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"png1");
+        assert_eq!(
+            std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(base.join("new"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        // Overwriting our own regular file works and stays 0600.
+        write_render_png(out.to_str().unwrap(), b"png2").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"png2");
+        // Group-writable existing destination refused, intact.
+        set_mode(&out, 0o664);
+        assert!(write_render_png(out.to_str().unwrap(), b"png3").is_err());
+        assert_eq!(std::fs::read(&out).unwrap(), b"png2");
+        set_mode(&out, 0o600);
+        // Group-writable parent refused.
+        let shared = base.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        set_mode(&shared, 0o775);
+        assert!(write_render_png(shared.join("x.png").to_str().unwrap(), b"x").is_err());
+        assert!(!shared.join("x.png").exists());
+        set_mode(&shared, 0o755);
+        // Oversize payload refused before touching the dest.
+        assert!(
+            write_render_png(out.to_str().unwrap(), &vec![0u8; MAX_RENDER_PNG_BYTES + 1]).is_err()
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), b"png2");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

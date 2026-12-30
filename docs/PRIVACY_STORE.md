@@ -12,7 +12,7 @@ wins and this page must be corrected before submission.
 
 Nothing here claims a Store listing exists yet: no Partner
 Center submission, identity verification, or signing has been
-done (see "Still needed from Roshan" at the end).
+done (see "Still needed from the owner" at the end).
 
 ---
 
@@ -102,12 +102,12 @@ Store listing text, screenshots, and icon assets are validated
 by `packaging/windows/store-listing/validate-store-listing.py`
 against `listing.json` in the same folder.
 
-## Still needed from Roshan / real Windows
+## Still needed from the owner / real Windows
 
 1. Publish the page text above at crabbyfiles.com/privacy
    (site source is not in this repo; this draft is the content).
 2. Microsoft Partner Center developer account + identity
-   verification (individual account; ID check is Roshan-only).
+   verification (individual account; ID check is owner-only).
 3. Reserve the app name "CrabbyFiles" in Partner Center.
 4. Real Windows: build the MSIX (`packaging/msix-store` branch,
    unmerged), test install/launch/uninstall, then submit.

@@ -14,6 +14,19 @@ use crate::threading::{plan_threads_from_messages, PlannedThread, ThreadPlan, Th
 use crate::Message;
 use std::collections::{BTreeSet, HashMap};
 
+/// Examination budget for
+/// [`ConversationViewState::deserialize`]: duplicate,
+/// empty, and over-long roots are filtered during the
+/// scan so they cannot evict distinct valid roots, but
+/// the scan is capped so a hostile preference string
+/// (e.g. one root repeated millions of times) is never
+/// walked whole. Tradeoff: valid roots past this budget
+/// (16x the kept cap in parts, 8 MiB in bytes; a full
+/// legitimately-serialized state is ~4.2 MiB) are not
+/// recovered.
+pub const MAX_COLLAPSED_EXAMINED_PARTS: usize = 65_536;
+pub const MAX_COLLAPSED_EXAMINED_BYTES: usize = 8 * 1024 * 1024;
+
 /// One visible row of the threaded list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadRow {
@@ -56,7 +69,7 @@ pub struct ConversationViewState {
 
 impl ConversationViewState {
     pub fn toggle_thread(&mut self, root: &str) {
-        if !self.collapsed.remove(root) {
+        if !self.collapsed.remove(root) && root.len() <= 1024 && self.collapsed.len() < 4096 {
             self.collapsed.insert(root.to_string());
         }
     }
@@ -72,13 +85,40 @@ impl ConversationViewState {
     }
 
     pub fn deserialize(text: &str) -> ConversationViewState {
-        let mut parts = text.split('\t');
+        // Bounded before copying: at most 4096 roots, each
+        // at most 1024 bytes (message ids). Over-long roots
+        // are dropped, never truncated into a different
+        // thread's id. The examined-parts/byte budget above
+        // bounds total work even when distinct valid roots
+        // never reach the kept cap (duplicate-root flood).
+        // Floor the cut to a char boundary on the
+        // original string before slicing: slicing at the
+        // raw budget first panics when a multibyte char
+        // straddles it.
+        let mut cut = text.len().min(MAX_COLLAPSED_EXAMINED_BYTES);
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let mut examined = &text[..cut];
+        if examined.len() < text.len() {
+            // Drop a partial final part rather than
+            // inventing a root from a truncated id.
+            examined = match examined.rfind('\t') {
+                Some(at) => &examined[..at],
+                None => "",
+            };
+        }
+        let mut parts = examined.split('\t');
         let enabled = parts.next() == Some("1");
-        let collapsed = parts
-            .filter(|s| !s.is_empty())
-            .take(4096)
-            .map(str::to_string)
-            .collect();
+        let mut collapsed = BTreeSet::new();
+        for part in parts.take(MAX_COLLAPSED_EXAMINED_PARTS) {
+            if collapsed.len() >= 4096 {
+                break;
+            }
+            if !part.is_empty() && part.len() <= 1024 {
+                collapsed.insert(part.to_string());
+            }
+        }
         ConversationViewState { enabled, collapsed }
     }
 }
@@ -242,5 +282,57 @@ mod tests {
             "rows: {:?}",
             view.rows
         );
+    }
+
+    #[test]
+    fn deserialize_drops_overlong_roots_and_caps_count() {
+        let long = "x".repeat(2_000);
+        let state = ConversationViewState::deserialize(&format!("1\t{long}\tok"));
+        assert_eq!(state.collapsed.len(), 1);
+        assert!(state.collapsed.contains("ok"));
+        let many = format!(
+            "1{}",
+            (0..5_000).map(|i| format!("\tr{i}")).collect::<String>()
+        );
+        assert_eq!(
+            ConversationViewState::deserialize(&many).collapsed.len(),
+            4096
+        );
+        let mut state = ConversationViewState::default();
+        state.toggle_thread(&long);
+        assert!(state.collapsed.is_empty());
+    }
+
+    #[test]
+    fn deserialize_duplicate_roots_do_not_evict_valid_within_budget() {
+        // More duplicates than the kept cap, then a valid
+        // root: filter-during-scan must still recover it.
+        let text = format!("1{}\tok", "\tdup".repeat(5_000));
+        let state = ConversationViewState::deserialize(&text);
+        assert_eq!(state.collapsed.len(), 2);
+        assert!(state.collapsed.contains("ok"));
+        // Past the examined-parts budget the scan stops
+        // (documented tradeoff), so a duplicate flood
+        // cannot make deserialize walk the string whole.
+        let text = format!("1{}\tok", "\tdup".repeat(MAX_COLLAPSED_EXAMINED_PARTS));
+        let state = ConversationViewState::deserialize(&text);
+        assert_eq!(state.collapsed.len(), 1);
+        assert!(!state.collapsed.contains("ok"));
+    }
+
+    #[test]
+    fn deserialize_multibyte_straddling_byte_budget_does_not_panic() {
+        // A multibyte char straddling the examined-byte
+        // budget: the cut must floor to a char boundary
+        // before slicing, dropping the partial final part
+        // rather than panicking inside the char.
+        let prefix = "1\tok\t";
+        let filler = "x".repeat(MAX_COLLAPSED_EXAMINED_BYTES - prefix.len() - 1);
+        let text = format!("{prefix}{filler}\u{e9}\tlate");
+        let state = ConversationViewState::deserialize(&text);
+        assert!(state.enabled);
+        assert_eq!(state.collapsed.len(), 1);
+        assert!(state.collapsed.contains("ok"));
+        assert!(!state.collapsed.contains("late"));
     }
 }

@@ -287,8 +287,10 @@ impl FocusRegistry {
     pub fn retain_scope(&mut self, scope: ScopeId) -> Option<FocusChange> {
         let hint = self.focused_position_hint();
         self.entries.retain(|e| e.scope != scope);
+        let surviving: std::collections::HashSet<WidgetId> =
+            self.entries.iter().map(|e| e.id).collect();
         self.group_active
-            .retain(|_, active| self.entries.iter().any(|e| e.id == *active));
+            .retain(|_, active| surviving.contains(active));
         self.repair_focus_from(hint)
     }
 
@@ -584,16 +586,20 @@ impl FocusRegistry {
         // used to throw keyboard users back to the top.
         let order = self.tab_order();
         let target = match hint {
-            Some(pos) => order
-                .iter()
-                .copied()
-                .find(|id| {
-                    self.entries
-                        .iter()
-                        .position(|e| e.id == *id)
-                        .is_some_and(|p| p >= pos)
-                })
-                .or_else(|| order.first().copied()),
+            Some(pos) => {
+                // First registration position per id (the old
+                // per-stop `position` scan was O(stops * entries)
+                // and also resolved duplicates to the first).
+                let mut first_pos: HashMap<WidgetId, usize> = HashMap::new();
+                for (i, e) in self.entries.iter().enumerate() {
+                    first_pos.entry(e.id).or_insert(i);
+                }
+                order
+                    .iter()
+                    .copied()
+                    .find(|id| first_pos.get(id).is_some_and(|&p| p >= pos))
+                    .or_else(|| order.first().copied())
+            }
             None => order.first().copied(),
         };
         self.set_focus(
@@ -613,16 +619,32 @@ impl FocusRegistry {
         // reused in a dialog and the page underneath is two
         // groups, and a modal scope must never produce a Tab stop
         // outside itself via a shared group.
-        let mut seen_groups: Vec<(ScopeId, GroupId)> = Vec::new();
+        // Indexed in one pass: the previous form rescanned all
+        // entries per group (selected-member search, active-member
+        // `entry()` lookup, seen-group `contains`), which is
+        // O(entries * groups) on surfaces with many roving
+        // groups. First occurrence wins everywhere, matching the
+        // old linear `find` semantics for duplicate ids.
+        let mut seen_groups: std::collections::HashSet<(ScopeId, GroupId)> =
+            std::collections::HashSet::new();
+        let mut first_entry: HashMap<WidgetId, &FocusEntry> = HashMap::new();
+        let mut selected_of: HashMap<(ScopeId, GroupId), WidgetId> = HashMap::new();
+        for e in &self.entries {
+            first_entry.entry(e.id).or_insert(e);
+            if let Some(group) = e.group {
+                if e.selected && e.is_reachable() && self.in_active_scope(e) {
+                    selected_of.entry((e.scope, group)).or_insert(e.id);
+                }
+            }
+        }
         for (idx, e) in self.entries.iter().enumerate() {
             if !e.is_reachable() || e.tab_index < 0 || !self.in_active_scope(e) {
                 continue;
             }
             if let Some(group) = e.group {
-                if seen_groups.contains(&(e.scope, group)) {
+                if !seen_groups.insert((e.scope, group)) {
                     continue;
                 }
-                seen_groups.push((e.scope, group));
                 // The group's stop is its active member when that
                 // member is still reachable, else the selected
                 // member (active tab / checked radio), else its
@@ -632,25 +654,14 @@ impl FocusRegistry {
                     .get(&group)
                     .copied()
                     .filter(|id| {
-                        self.entry(*id).is_some_and(|a| {
+                        first_entry.get(id).is_some_and(|a| {
                             a.is_reachable()
                                 && a.group == Some(group)
                                 && a.scope == e.scope
                                 && self.in_active_scope(a)
                         })
                     })
-                    .or_else(|| {
-                        self.entries
-                            .iter()
-                            .find(|a| {
-                                a.group == Some(group)
-                                    && a.scope == e.scope
-                                    && a.selected
-                                    && a.is_reachable()
-                                    && self.in_active_scope(a)
-                            })
-                            .map(|a| a.id)
-                    })
+                    .or_else(|| selected_of.get(&(e.scope, group)).copied())
                     .unwrap_or(e.id);
                 stops.push((e.tab_index, idx, active));
             } else {
@@ -685,10 +696,16 @@ impl FocusRegistry {
                 Some(id)
             } else {
                 let group = self.entry(id).and_then(|e| e.group)?;
+                // First-occurrence group per id, indexed once
+                // instead of a linear `entry()` scan per stop.
+                let mut group_of: HashMap<WidgetId, Option<GroupId>> = HashMap::new();
+                for e in &self.entries {
+                    group_of.entry(e.id).or_insert(e.group);
+                }
                 order
                     .iter()
                     .copied()
-                    .find(|stop| self.entry(*stop).and_then(|e| e.group) == Some(group))
+                    .find(|stop| group_of.get(stop).copied().flatten() == Some(group))
             }
         });
         let next = match current_stop.and_then(|id| order.iter().position(|&x| x == id)) {
@@ -1358,5 +1375,45 @@ mod tests {
         reg.pop_scope();
         reg.focus(WidgetId(1), FocusModality::Keyboard);
         assert_eq!(reg.spatial_neighbour(NavDirection::Right), None);
+    }
+    #[test]
+    fn many_groups_tab_order_and_repair_stay_exact() {
+        // 400 roving groups x 3 members; the selected (last)
+        // member is each group's stop. Indexed tab_order must
+        // return exactly those stops in registration order.
+        let mut reg = FocusRegistry::new();
+        for g in 0..400u32 {
+            for m in 0..3u32 {
+                let id = g * 3 + m + 1;
+                reg.register(
+                    entry(id, 0.0, id as f32 * 10.0)
+                        .group(GroupId(g))
+                        .selected(m == 2),
+                );
+            }
+        }
+        let order = reg.tab_order();
+        assert_eq!(order.len(), 400);
+        for (g, stop) in order.iter().enumerate() {
+            assert_eq!(*stop, WidgetId(g as u32 * 3 + 3));
+        }
+        // Focus a non-stop member, Tab: maps to its group stop,
+        // then advances to the next group's stop.
+        reg.focus(WidgetId(4), FocusModality::Keyboard);
+        reg.handle_key(NavKey::Tab, false);
+        assert_eq!(reg.focused(), Some(WidgetId(9)));
+        // Disabling the focused stop repairs to the next stop
+        // at/after its old registration position.
+        reg.focus(WidgetId(6), FocusModality::Keyboard);
+        reg.register(
+            entry(6, 0.0, 60.0)
+                .group(GroupId(1))
+                .selected(true)
+                .enabled(false),
+        );
+        // Group 1's stop falls back to its first member (4),
+        // which sits before the hint, so repair lands on the
+        // next group whose stop is at/after the hint: group 2.
+        assert_eq!(reg.focused(), Some(WidgetId(9)));
     }
 }

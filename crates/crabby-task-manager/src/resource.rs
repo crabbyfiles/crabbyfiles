@@ -120,6 +120,9 @@ impl NetDev {
 /// first row (the kernel reports each interface once).
 pub fn parse_net_dev(text: &str) -> Vec<NetDev> {
     let mut out: Vec<NetDev> = Vec::new();
+    // HashSet dedup: scanning `out` per line is quadratic on a
+    // hostile body (8192 lines x 1024 kept rows).
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for line in text.lines().take(8_192) {
         if out.len() >= 1_024 {
             break;
@@ -150,7 +153,7 @@ pub fn parse_net_dev(text: &str) -> Vec<NetDev> {
                 }
             }
         }
-        if !ok || out.iter().any(|d: &NetDev| d.name == name) {
+        if !ok || !seen.insert(name.to_string()) {
             continue;
         }
         out.push(NetDev {
@@ -266,6 +269,7 @@ pub fn is_whole_disk_name(n: &str) -> bool {
 /// names keep the first row.
 pub fn parse_diskstats(text: &str) -> Vec<DiskStat> {
     let mut out: Vec<DiskStat> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for line in text.lines().take(8_192) {
         if out.len() >= 1_024 {
             break;
@@ -275,7 +279,7 @@ pub fn parse_diskstats(text: &str) -> Vec<DiskStat> {
             || f[2].chars().count() > crate::bounded::MAX_NAME_CHARS
             || f[0].parse::<u64>().is_err()
             || f[1].parse::<u64>().is_err()
-            || out.iter().any(|d: &DiskStat| d.name == f[2])
+            || seen.contains(f[2])
         {
             continue;
         }
@@ -293,6 +297,7 @@ pub fn parse_diskstats(text: &str) -> Vec<DiskStat> {
         if !ok {
             continue;
         }
+        seen.insert(f[2].to_string());
         out.push(DiskStat {
             name: f[2].to_string(),
             whole_disk: is_whole_disk_name(f[2]),
@@ -1063,13 +1068,23 @@ pub fn sort_disk_rates(rows: &mut [DiskRate]) {
 pub fn filter_net<'a>(rows: &'a [NetRate], q: &str) -> Vec<&'a NetRate> {
     let q = crate::bounded::truncate_chars(q.trim(), 256).to_lowercase();
     rows.iter()
-        .filter(|r| q.is_empty() || r.name.to_lowercase().contains(&q))
+        .filter(|r| {
+            q.is_empty()
+                || crate::bounded::truncate_chars(&r.name, 8_192)
+                    .to_lowercase()
+                    .contains(&q)
+        })
         .collect()
 }
 pub fn filter_disks<'a>(rows: &'a [DiskRate], q: &str) -> Vec<&'a DiskRate> {
     let q = crate::bounded::truncate_chars(q.trim(), 256).to_lowercase();
     rows.iter()
-        .filter(|r| q.is_empty() || r.name.to_lowercase().contains(&q))
+        .filter(|r| {
+            q.is_empty()
+                || crate::bounded::truncate_chars(&r.name, 8_192)
+                    .to_lowercase()
+                    .contains(&q)
+        })
         .collect()
 }
 
@@ -1727,5 +1742,31 @@ mod tests {
         ]);
         assert_eq!(g[0].0, "code");
         assert_eq!(g[1], ("firefox".to_string(), 2, 15.0, 150));
+    }
+
+    #[test]
+    fn chief1141_parse_dedup_keeps_first_valid_row() {
+        // Malformed first disk row must not claim the name; the
+        // valid second row wins, a third duplicate is dropped.
+        let disks = parse_diskstats(
+            "8 0 sda x 0 0 0 0 0 0 0 0 0 0\n\
+             8 0 sda 1 0 8 0 2 0 16 0 0 0 0\n\
+             8 0 sda 9 0 9 0 9 0 9 0 0 0 0\n",
+        );
+        assert_eq!(disks.len(), 1);
+        assert_eq!(disks[0].reads, 1);
+        let net = parse_net_dev(
+            "eth0: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n\
+             eth0: 99 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n",
+        );
+        assert_eq!(net.len(), 1);
+        assert_eq!(net[0].rx_bytes, 1);
+        // Filter still matches within the bounded prefix.
+        let rates = vec![NetRate {
+            name: "Eth0".into(),
+            ..Default::default()
+        }];
+        assert_eq!(filter_net(&rates, "eth").len(), 1);
+        assert_eq!(filter_net(&rates, "zzz").len(), 0);
     }
 }

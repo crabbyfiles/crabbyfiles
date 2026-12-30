@@ -256,7 +256,7 @@ impl Default for BookmarkTree {
 }
 
 fn clean_title(raw: &str) -> Result<String, String> {
-    if raw.chars().count() > MAX_BOOKMARK_TITLE_CHARS {
+    if raw.chars().take(MAX_BOOKMARK_TITLE_CHARS + 1).count() > MAX_BOOKMARK_TITLE_CHARS {
         return Err(format!(
             "bookmark title past the {MAX_BOOKMARK_TITLE_CHARS}-character cap"
         ));
@@ -507,11 +507,13 @@ impl BookmarkTree {
                         continue;
                     }
                     let title = node.title.to_lowercase();
-                    let url = node.url.as_deref().unwrap_or_default().to_lowercase();
-                    if tokens
-                        .iter()
-                        .all(|t| title.contains(t.as_str()) || url.contains(t.as_str()))
-                    {
+                    let matched = tokens.iter().all(|t| title.contains(t.as_str())) || {
+                        let url = node.url.as_deref().unwrap_or_default().to_lowercase();
+                        tokens
+                            .iter()
+                            .all(|t| title.contains(t.as_str()) || url.contains(t.as_str()))
+                    };
+                    if matched {
                         out.push(self.view(node));
                     }
                 }
@@ -579,6 +581,14 @@ impl BookmarkTree {
             return Err(format!(
                 "bookmark index {index} past the end of folder \"{parent_id}\" ({child_count} children)"
             ));
+        }
+        // u64::MAX is the exhausted sentinel, never issued:
+        // saturating at MAX reissued it, overwriting the
+        // live node in the map and duplicating the child.
+        // State with next_id == MAX loads (exhausted) and
+        // refuses here, so issued state always round-trips.
+        if self.next_id == u64::MAX {
+            return Err("bookmark id counter exhausted".into());
         }
         let id = self.next_id.to_string();
         self.next_id = self.next_id.saturating_add(1);
@@ -832,6 +842,11 @@ impl BookmarkTree {
             return Err(format!(
                 "managed bookmarks past the {MAX_MANAGED_BOOKMARKS} cap"
             ));
+        }
+        // Whole-batch id budget before any mutation (see
+        // create): issuing u64::MAX would overwrite a node.
+        if entries.len() as u64 > u64::MAX - self.next_id {
+            return Err("bookmark id counter exhausted".into());
         }
         // Validate everything before mutating.
         let mut cleaned = Vec::with_capacity(entries.len());
@@ -2038,6 +2053,51 @@ mod tests {
             let loaded =
                 BookmarkTree::from_state(&saved).unwrap_or_else(|e| panic!("step {step}: {e}"));
             assert_eq!(loaded.save_state(), saved, "step {step}");
+        }
+    }
+
+    #[test]
+    fn chief0841_bookmark_id_exhaustion_never_overwrites() {
+        let mut tree = BookmarkTree::new();
+        tree.next_id = u64::MAX - 1;
+        let node = create(&mut tree, None, "Last", Some("https://e.example/"), 1_000);
+        assert_eq!(node.id, (u64::MAX - 1).to_string());
+        // Exhausted state round-trips and refuses cleanly
+        // instead of reissuing MAX over the live node.
+        let mut restored = BookmarkTree::from_state(&tree.save_state()).unwrap();
+        assert!(restored
+            .create(
+                &BookmarkCreate {
+                    parent_id: None,
+                    index: None,
+                    title: Some("Nope".into()),
+                    url: Some("https://e.example/2".into()),
+                },
+                2_000,
+            )
+            .is_err());
+        assert!(restored
+            .set_managed(&[("M".into(), Some("https://e.example/".into()))], 2_000)
+            .is_err());
+        assert_eq!(
+            restored.get(&[(u64::MAX - 1).to_string()]).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn chief1011_bookmark_crafted_next_id_refused_at_decode() {
+        // Decode already validates next_id clears every
+        // stored id: pin it, so create can never overwrite
+        // a live node from crafted state.
+        let mut tree = BookmarkTree::new();
+        let node = create(&mut tree, None, "Live", Some("https://e.example/"), 1_000);
+        for crafted in [0, 4, node.id.parse::<u64>().unwrap()] {
+            tree.next_id = crafted;
+            assert!(
+                BookmarkTree::from_state(&tree.save_state()).is_err(),
+                "next_id {crafted}"
+            );
         }
     }
 }

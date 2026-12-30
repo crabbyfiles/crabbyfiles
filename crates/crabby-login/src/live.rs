@@ -38,8 +38,8 @@ use platform::dbus::Value;
 #[cfg(unix)]
 use platform::dbus_client::{parse_bus_addresses, Connection};
 
+use crate::discover::capped_redacted;
 use crate::model::{PowerAction, SecureEntry, SessionKind, LOCALES};
-use crate::shell::sanitize_display_text;
 
 #[cfg(unix)]
 const DBUS_TIMEOUT: Duration = Duration::from_millis(5000);
@@ -91,6 +91,10 @@ pub(crate) fn validated_helper_env(key: &str, value: &str) -> bool {
             };
             host.is_empty()
                 && !rest.is_empty()
+                // Display/screen numbers are small; a
+                // 500-digit spelling is not a display the
+                // session sets, only parser bait downstream.
+                && rest.len() <= 7
                 && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
                 && rest.matches('.').count() <= 1
                 && !rest.starts_with('.')
@@ -105,6 +109,9 @@ pub(crate) fn validated_helper_env(key: &str, value: &str) -> bool {
                 && value
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/'))
+                // Relative form is a socket basename in the
+                // runtime dir; a relative path with slashes
+                // walks out of it. Absolute must be clean.
                 && (!value.contains('/') || (clean_abs(value) && !staged(value)))
         }
         "XDG_RUNTIME_DIR" => {
@@ -126,6 +133,14 @@ pub(crate) fn validated_helper_env(key: &str, value: &str) -> bool {
         // Session bus: unix:path=<abs> or unix:abstract=<name>,
         // optionally with a guid. No tcp/other transports.
         "DBUS_SESSION_BUS_ADDRESS" => {
+            // D-Bus address values are percent-escaped and
+            // the bus library decodes them: `%2f..%2ftmp`
+            // would land in a staged dir this spelling
+            // check judged clean. Refuse escapes outright;
+            // real session addresses need none.
+            if value.contains('%') {
+                return false;
+            }
             let params_ok = value.split(',').skip(1).all(|param| {
                 param.strip_prefix("guid=").is_some_and(|g| {
                     !g.is_empty() && g.len() <= 64 && g.chars().all(|c| c.is_ascii_hexdigit())
@@ -143,6 +158,7 @@ pub(crate) fn validated_helper_env(key: &str, value: &str) -> bool {
             } else if let Some(name) = value.strip_prefix("unix:abstract=") {
                 let name = name.split(',').next().unwrap_or("");
                 !name.is_empty()
+                    && !name.split('/').any(|part| part == "." || part == "..")
                     && name
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/'))
@@ -156,6 +172,12 @@ pub(crate) fn validated_helper_env(key: &str, value: &str) -> bool {
                     .chars()
                     .next()
                     .is_some_and(|c| c.is_ascii_alphabetic())
+                && value
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                && !value.contains("..")
+                && value.matches('@').count() <= 1
                 && value
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
@@ -174,6 +196,12 @@ pub(crate) fn validated_helper_env(key: &str, value: &str) -> bool {
 pub(crate) fn check_helper_trusted(program: &str) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let base = program.rsplit('/').next().unwrap_or("");
+    // Error text reaches the window/log: the basename is
+    // caller text until the allowlist accepts it, so it is
+    // secret-redacted before its cap before any error
+    // echoes it (a basename can spell `password=...`).
+    let shown = capped_redacted(base, 32);
+    let base = shown.as_str();
     // Expected canonical basenames per named helper. `sh` is
     // only a test fixture program, never a production helper;
     // its canonical shell names are listed so the check stays
@@ -191,7 +219,16 @@ pub(crate) fn check_helper_trusted(program: &str) -> Result<(), String> {
         "sh" => &["sh", "dash", "bash"],
         _ => return Err(format!("helper {base} is not on the allowlist")),
     };
-    if !(program.starts_with("/usr/bin/") || program.starts_with("/bin/")) {
+    // Exact spelling `/usr/bin/<name>` or `/bin/<name>`:
+    // a `..`/`//` detour spelling that merely starts with
+    // a system prefix is not the path judged below, and
+    // the spawn uses this spelling, not the canonical one.
+    let spelled_ok = ["/usr/bin/", "/bin/"].iter().any(|prefix| {
+        program
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+    });
+    if !spelled_ok {
         return Err(format!("helper {base} is not in a system bin directory"));
     }
     let canonical =
@@ -202,8 +239,39 @@ pub(crate) fn check_helper_trusted(program: &str) -> Result<(), String> {
             "helper {base} resolves to an unexpected program; refusing to run it"
         ));
     }
-    let meta =
-        std::fs::metadata(&canonical).map_err(|_| format!("helper {base} is not installed"))?;
+    // Bind metadata to an opened fd (no-follow,
+    // non-blocking), as discover::executable_trusted does:
+    // `metadata(canonical)` judges whatever a swap put at
+    // the name between canonicalise and stat.
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o4000 | 0o400000;
+        #[cfg(target_os = "netbsd")]
+        let flags = 0x0004 | 0x0200;
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "netbsd")))]
+        let flags = 0x0004 | 0x0100;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(&canonical)
+            .map_err(|_| format!("helper {base} is not installed"))?
+    };
+    let meta = file
+        .metadata()
+        .map_err(|_| format!("helper {base} is not installed"))?;
+    let named_ok = |meta: &std::fs::Metadata| {
+        std::fs::symlink_metadata(&canonical).is_ok_and(|named| {
+            !named.file_type().is_symlink()
+                && named.dev() == meta.dev()
+                && named.ino() == meta.ino()
+        })
+    };
+    if !named_ok(&meta) {
+        return Err(format!(
+            "helper {base} changed while being checked; refusing to run it"
+        ));
+    }
     if !meta.is_file()
         || meta.uid() != 0
         || meta.mode() & 0o022 != 0
@@ -227,6 +295,15 @@ pub(crate) fn check_helper_trusted(program: &str) -> Result<(), String> {
             break;
         }
         ancestor = dir.parent();
+    }
+    // Still the judged file under the judged name after
+    // the ancestor walk, or the spawn runs a swap.
+    if std::fs::canonicalize(program).ok().as_deref() != Some(canonical.as_path())
+        || !named_ok(&meta)
+    {
+        return Err(format!(
+            "helper {base} changed while being checked; refusing to run it"
+        ));
     }
     Ok(())
 }
@@ -267,8 +344,32 @@ fn helper_command(program: &str) -> Command {
     cmd
 }
 
+/// Transport/protocol error text for the window/log:
+/// secret-redacted before its cap (a D-Bus/greetd/io
+/// error can embed userinfo or a `key=value` shape, and
+/// capping first would leak a secret's prefix). The raw
+/// copy is wiped, not dropped intact.
 fn clean_error(e: &dyn std::fmt::Display) -> String {
-    sanitize_display_text(&e.to_string(), 200)
+    let mut raw = e.to_string();
+    let out = capped_redacted(&raw, 200);
+    crate::discover::wipe_string(&mut raw);
+    out
+}
+
+/// Reap a killed child with a deadline: `wait()` after
+/// `kill()` still blocks on an uninterruptible child, and
+/// no greeter path (timeout, stop, drop) may hang on it.
+/// Returns whether the child was reaped.
+#[cfg(unix)]
+fn reap_bounded(child: &mut Child, budget: Duration) -> bool {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return true,
+            Ok(None) if std::time::Instant::now() >= deadline => return false,
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
 }
 
 /// Run a fixed-argv helper with a deadline and capped stdout
@@ -307,7 +408,9 @@ fn run_bounded(program: &str, args: &[&str]) -> Result<(bool, String), String> {
                 match limited.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if tx.send(chunk[..n].to_vec()).is_err() {
+                        let sent = tx.send(chunk[..n].to_vec());
+                        crate::discover::wipe(&mut chunk);
+                        if sent.is_err() {
                             break;
                         }
                     }
@@ -324,14 +427,14 @@ fn run_bounded(program: &str, args: &[&str]) -> Result<(bool, String), String> {
                 // deadline-bounded even if a grandchild holds
                 // the stdout pipe open.
                 let _ = child.kill();
-                let _ = child.wait();
+                reap_bounded(&mut child, Duration::from_millis(500));
                 return Err(format!("{program} timed out"));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => {
                 let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("could not wait for {program}: {e}"));
+                reap_bounded(&mut child, Duration::from_millis(500));
+                return Err(format!("could not wait for {program}: {}", clean_error(&e)));
             }
         }
     };
@@ -343,7 +446,10 @@ fn run_bounded(program: &str, args: &[&str]) -> Result<(bool, String), String> {
             break;
         };
         match rx.recv_timeout(wait) {
-            Ok(chunk) => buf.extend_from_slice(&chunk),
+            Ok(mut chunk) => {
+                buf.extend_from_slice(&chunk);
+                crate::discover::wipe(&mut chunk);
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 eof = true;
                 break;
@@ -355,9 +461,12 @@ fn run_bounded(program: &str, args: &[&str]) -> Result<(bool, String), String> {
     // a flooding or grandchild-held pipe supplying a
     // canonical prefix must fail, not verify.
     if !eof || buf.len() > 16_384 {
+        crate::discover::wipe(&mut buf);
         return Err(format!("{program} output was truncated or incomplete"));
     }
-    Ok((status.success(), String::from_utf8_lossy(&buf).into_owned()))
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    crate::discover::wipe(&mut buf);
+    Ok((status.success(), text))
 }
 
 // ---------- Desktop Entry Exec -> argv ----------
@@ -642,6 +751,18 @@ pub(crate) fn is_session_interpreter(program: &str) -> bool {
         || versioned_interpreter(&lowered)
 }
 
+/// An Exec token copy wiped on drop: `Exec` arguments can
+/// embed tokens, and every refusal path below must not
+/// drop the tokenised copies intact. Taken out only into
+/// the returned argv on success.
+struct ExecText(String);
+
+impl Drop for ExecText {
+    fn drop(&mut self) {
+        crate::discover::wipe_string(&mut self.0);
+    }
+}
+
 /// Parse a Desktop Entry `Exec` value into argv.
 ///
 /// Tokenising follows the Desktop Entry spec: whitespace splits,
@@ -675,8 +796,8 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
     }
     // (token, was_quoted): a quoted empty token is a real
     // argv entry and must not be silently dropped below.
-    let mut args: Vec<(String, bool)> = Vec::new();
-    let mut cur = String::new();
+    let mut args: Vec<(ExecText, bool)> = Vec::new();
+    let mut cur = ExecText(String::new());
     let mut cur_quoted = false;
     let mut in_quotes = false;
     let mut has_cur = false;
@@ -693,26 +814,26 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
                     return Err("session Exec ends with a dangling escape".into());
                 };
                 if in_quotes && !matches!(next, '"' | '`' | '$' | '\\') {
-                    cur.push('\\');
+                    cur.0.push('\\');
                 }
-                cur.push(next);
+                cur.0.push(next);
                 has_cur = true;
             }
             // ASCII space only (proof14): NBSP/other Unicode
             // whitespace is not a Desktop Entry separator.
             ' ' if !in_quotes => {
                 if has_cur {
-                    args.push((std::mem::take(&mut cur), cur_quoted));
+                    args.push((ExecText(std::mem::take(&mut cur.0)), cur_quoted));
                     has_cur = false;
                     cur_quoted = false;
                 }
             }
             c => {
-                cur.push(c);
+                cur.0.push(c);
                 has_cur = true;
             }
         }
-        if cur.len() > 1024 {
+        if cur.0.len() > 1024 {
             return Err("session Exec argument too long".into());
         }
     }
@@ -727,16 +848,16 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
     // or quoted ""), the next argument must not be promoted
     // into the program slot -- that runs a binary the session
     // file never named as its program.
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<ExecText> = Vec::new();
     for (index, (arg, quoted)) in args.into_iter().enumerate() {
-        let mut cleaned = String::with_capacity(arg.len());
+        let mut cleaned = ExecText(String::with_capacity(arg.0.len()));
         let mut stripped_code = false;
         let mut stripped_in_option_name = false;
-        let mut chars = arg.chars().peekable();
+        let mut chars = arg.0.chars().peekable();
         while let Some(c) = chars.next() {
             if c == '%' {
                 match chars.next() {
-                    Some('%') => cleaned.push('%'),
+                    Some('%') => cleaned.0.push('%'),
                     Some(code) if matches!(code, 'f' | 'F' | 'u' | 'U' | 'i' | 'c' | 'k') => {
                         // Known field codes are stripped, never
                         // substituted with a guess — but inside
@@ -752,7 +873,7 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
                         // an option name the file never wrote:
                         // `--%fforce` -> `--force` (proof20).
                         // `--flag=%f` strips after `=` and stays.
-                        if cleaned.starts_with('-') && !cleaned.contains('=') {
+                        if cleaned.0.starts_with('-') && !cleaned.0.contains('=') {
                             stripped_in_option_name = true;
                         }
                     }
@@ -761,13 +882,13 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
                     _ => return Err("session Exec has a malformed % field code".into()),
                 }
             } else {
-                cleaned.push(c);
+                cleaned.0.push(c);
             }
         }
         if stripped_in_option_name {
             return Err("session Exec field code manufactures an option-like argument".into());
         }
-        if stripped_code && cleaned.starts_with('-') {
+        if stripped_code && cleaned.0.starts_with('-') {
             // Stripping must not manufacture an option the
             // file never wrote as one (proof15): refuse when
             // removal changes the leading-dash count
@@ -777,12 +898,13 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
             // was already written as one (`--flag=%f`) keeps
             // its dash count and is allowed.
             let leading_dashes = |v: &str| v.chars().take_while(|c| *c == '-').count();
-            if leading_dashes(&cleaned) != leading_dashes(&arg) || cleaned.chars().all(|c| c == '-')
+            if leading_dashes(&cleaned.0) != leading_dashes(&arg.0)
+                || cleaned.0.chars().all(|c| c == '-')
             {
                 return Err("session Exec field code manufactures an option-like argument".into());
             }
         }
-        if cleaned.is_empty() && !quoted {
+        if cleaned.0.is_empty() && !quoted {
             // An empty/field-code first token must not promote
             // the next argument into the program position. An
             // explicitly quoted "" is a real empty argument and
@@ -792,14 +914,14 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
             }
             // Unquoted empty handled above; quoted empty
             // falls through to the checks below.
-        } else if cleaned.is_empty() && quoted && stripped_code {
+        } else if cleaned.0.is_empty() && quoted && stripped_code {
             // `"%f"` is not `""`: stripping must not
             // manufacture an empty argv entry the
             // session file never wrote (proof17).
             return Err(
                 "session Exec quoted field code would manufacture an empty argument".into(),
             );
-        } else if index == 0 && cleaned.is_empty() {
+        } else if index == 0 && cleaned.0.is_empty() {
             return Err("session Exec program is empty after field-code stripping".into());
         } else {
             out.push(cleaned);
@@ -811,7 +933,7 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
     if out.len() > 64 {
         return Err("session Exec has too many arguments".into());
     }
-    let program = &out[0];
+    let program = &out[0].0;
     let program_ok = program
         .rsplit('/')
         .next()
@@ -837,12 +959,15 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/'));
     if !program_ok {
-        return Err(format!(
-            "session Exec program is not a plain program/path: {}",
-            sanitize_display_text(program, 80)
-        ));
+        // No echo of the program token: it is file text
+        // that can embed a credential-shaped string, and
+        // capping an echo is not redacting it.
+        return Err("session Exec program is not a plain program/path".into());
     }
-    Ok(out)
+    Ok(out
+        .into_iter()
+        .map(|mut token| std::mem::take(&mut token.0))
+        .collect())
 }
 
 /// Resolve a relative session program to an absolute path in the
@@ -885,6 +1010,13 @@ pub fn resolve_program_in_for_user(
     dirs: &[&Path],
     auth_uid: Option<u32>,
 ) -> Result<Vec<String>, String> {
+    // Caller-supplied search dirs are a work budget too:
+    // each is stat-probed with its ancestors, so an
+    // unbounded slice stalls resolution. Refuse, don't
+    // silently search a prefix and call it not-found.
+    if dirs.len() > 16 {
+        return Err("too many session program search directories".into());
+    }
     let Some(program) = argv.first() else {
         return Err("session command is empty".into());
     };
@@ -976,10 +1108,22 @@ pub(crate) fn exec_usable(mode: u32, uid: u32, auth_uid: Option<u32>) -> bool {
 }
 
 fn in_system_dirs(path: &Path) -> bool {
-    path.starts_with("/usr")
-        || path.starts_with("/bin")
-        || path.starts_with("/sbin")
-        || path.starts_with("/etc")
+    // First component compared ASCII-case-insensitively,
+    // as in discover::is_system_path: on a case-insensitive
+    // filesystem `/USR` is `/usr` and gets system rules;
+    // on a case-sensitive one this only fails closed.
+    let mut components = path.components();
+    if !matches!(components.next(), Some(std::path::Component::RootDir)) {
+        return false;
+    }
+    match components.next() {
+        Some(std::path::Component::Normal(first)) => first.to_str().is_some_and(|name| {
+            ["usr", "bin", "sbin", "etc"]
+                .iter()
+                .any(|base| name.eq_ignore_ascii_case(base))
+        }),
+        _ => false,
+    }
 }
 
 /// Trust check for a session program: executable by the
@@ -1051,23 +1195,58 @@ fn is_executable_file(path: &Path, auth_uid: Option<u32>) -> bool {
         let Ok(canonical) = std::fs::canonicalize(path) else {
             return false;
         };
-        if canonical
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(is_session_interpreter)
+        // A non-UTF-8 canonical basename cannot be judged
+        // against the interpreter list: refuse, as
+        // discover::executable_trusted does.
+        match canonical.file_name().and_then(|n| n.to_str()) {
+            Some(base) if !is_session_interpreter(base) => {}
+            _ => return false,
+        }
+        // Bind metadata to an opened fd (no-follow,
+        // non-blocking) and keep the canonical name bound
+        // to that inode across the ancestor walk: a rename
+        // swap mid-check must not substitute content the
+        // name check never judged.
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let flags = 0o4000 | 0o400000;
+            #[cfg(target_os = "netbsd")]
+            let flags = 0x0004 | 0x0200;
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "netbsd")))]
+            let flags = 0x0004 | 0x0100;
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(flags)
+                .open(&canonical)
+            {
+                Ok(file) => file,
+                Err(_) => return false,
+            }
+        };
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        let named_ok = std::fs::symlink_metadata(&canonical).is_ok_and(|named| {
+            !named.file_type().is_symlink()
+                && named.dev() == meta.dev()
+                && named.ino() == meta.ino()
+        });
+        if !named_ok
+            || !ancestors_trusted(path, auth_uid)
+            || !ancestors_trusted(&canonical, auth_uid)
+            || std::fs::canonicalize(path).ok().as_deref() != Some(canonical.as_path())
+            || !std::fs::symlink_metadata(&canonical).is_ok_and(|named| {
+                !named.file_type().is_symlink()
+                    && named.dev() == meta.dev()
+                    && named.ino() == meta.ino()
+            })
         {
             return false;
         }
-        if !ancestors_trusted(path, auth_uid) || !ancestors_trusted(&canonical, auth_uid) {
-            return false;
-        }
-        std::fs::metadata(&canonical)
-            .map(|m| {
-                m.is_file()
-                    && program_trusted(path, m.mode(), m.uid(), auth_uid)
-                    && program_trusted(&canonical, m.mode(), m.uid(), auth_uid)
-            })
-            .unwrap_or(false)
+        meta.is_file()
+            && program_trusted(path, meta.mode(), meta.uid(), auth_uid)
+            && program_trusted(&canonical, meta.mode(), meta.uid(), auth_uid)
     }
     #[cfg(not(unix))]
     {
@@ -1188,7 +1367,7 @@ pub fn validate_greetd_sock_shape(value: Option<&std::ffi::OsStr>) -> Result<(),
 // ---------- greetd conversation driver ----------
 
 /// What the greeter UI should do next.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum GreetdStep {
     /// Show the PAM prompt/message and collect an answer
     /// (info/error prompts are acknowledged with no answer).
@@ -1211,19 +1390,64 @@ pub enum GreetdStep {
     Cancelled,
 }
 
+/// Redacted Debug: prompt/description text is server
+/// (PAM) text that can name the account or echo input;
+/// a log line must not carry it. Kind and length only.
+impl std::fmt::Debug for GreetdStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GreetdStep::Prompt { kind, message } => f
+                .debug_struct("Prompt")
+                .field("kind", kind)
+                .field(
+                    "message",
+                    &format_args!("<redacted {} chars>", message.chars().count()),
+                )
+                .finish(),
+            GreetdStep::Authenticated => write!(f, "Authenticated"),
+            GreetdStep::Started => write!(f, "Started"),
+            GreetdStep::AuthFailed { description } => f
+                .debug_struct("AuthFailed")
+                .field(
+                    "description",
+                    &format_args!("<redacted {} chars>", description.chars().count()),
+                )
+                .finish(),
+            GreetdStep::Failed { description } => f
+                .debug_struct("Failed")
+                .field(
+                    "description",
+                    &format_args!("<redacted {} chars>", description.chars().count()),
+                )
+                .finish(),
+            GreetdStep::Cancelled => write!(f, "Cancelled"),
+        }
+    }
+}
+
+/// PAM/server text for the window: secret-redacted
+/// before its 240-char cap (a prompt/description can echo
+/// a `key=value`/userinfo shape, and capping first would
+/// leak its prefix). The raw server copy is wiped.
+fn step_text(mut raw: String) -> String {
+    let out = capped_redacted(&raw, 240);
+    crate::discover::wipe_string(&mut raw);
+    out
+}
+
 fn step_from(event: ConversationEvent) -> GreetdStep {
     match event {
         ConversationEvent::Prompt { kind, message } => GreetdStep::Prompt {
             kind,
-            message: sanitize_display_text(&message, 240),
+            message: step_text(message),
         },
         ConversationEvent::Authenticated => GreetdStep::Authenticated,
         ConversationEvent::Started => GreetdStep::Started,
         ConversationEvent::AuthFailed { description } => GreetdStep::AuthFailed {
-            description: sanitize_display_text(&description, 240),
+            description: step_text(description),
         },
         ConversationEvent::Failed { description } => GreetdStep::Failed {
-            description: sanitize_display_text(&description, 240),
+            description: step_text(description),
         },
         ConversationEvent::Cancelled => GreetdStep::Cancelled,
     }
@@ -1398,7 +1622,16 @@ impl<S: Read + Write> GreetdSession<S> {
         let Some(program) = cmd.first() else {
             return Err("refusing to start an empty session command".into());
         };
+        // Same plain-program shape parse/resolve enforce:
+        // basename alnum-bounded, program charset only.
+        // Env is allowlisted to at most the two entries
+        // build_session_env emits (plus headroom); an
+        // unbounded env slice made the duplicate-key scan
+        // quadratic in caller-supplied length.
+        let base = program.rsplit('/').next().unwrap_or("");
         if cmd.len() > 64
+            || env.len() > 4
+            || cmd.iter().map(|a| a.len()).sum::<usize>() > 16_384
             || cmd.iter().any(|a| {
                 a.len() > 4096
                     || a.chars()
@@ -1406,6 +1639,17 @@ impl<S: Read + Write> GreetdSession<S> {
             })
             || !program.starts_with('/')
             || program.contains('=')
+            || !base
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            || !base
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            || !program
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/'))
             || program
                 .split('/')
                 .skip(1)
@@ -1600,8 +1844,11 @@ impl A11yLauncher {
             Ok(None) => Ok(child),
             Err(e) => {
                 let _ = child.kill();
-                let _ = child.wait();
-                Err(format!("could not confirm {program} launched: {e}"))
+                reap_bounded(&mut child, Duration::from_millis(500));
+                Err(format!(
+                    "could not confirm {program} launched: {}",
+                    clean_error(&e)
+                ))
             }
         }
     }
@@ -1644,18 +1891,26 @@ impl A11yLauncher {
                 // group cannot be group-killed without libc;
                 // see helper_command.)
                 let killed = child.kill();
-                let waited = child.wait();
-                match (killed, waited) {
-                    (Ok(()), Ok(_)) => Ok(format!("{label} stopped.")),
-                    // Kill error but wait reaped it: it is not
+                // Bounded reap: `wait()` after `kill()`
+                // still blocks on an uninterruptible child
+                // and would freeze password entry.
+                let reaped = reap_bounded(&mut child, Duration::from_secs(2));
+                if reaped {
+                    // Kill error but reaped: it is not
                     // running (login5), do not re-track a corpse.
-                    (Err(_), Ok(_)) => Ok(format!("{label} stopped.")),
-                    (Err(e), _) | (_, Err(e)) => {
-                        // May still be alive: keep tracking it
-                        // rather than orphaning a running tool.
-                        *slot = Some(child);
-                        Err(format!("{label} could not be stopped: {e}"))
-                    }
+                    Ok(format!("{label} stopped."))
+                } else {
+                    // May still be alive: keep tracking it
+                    // rather than orphaning a running tool,
+                    // and say so instead of claiming stopped.
+                    *slot = Some(child);
+                    Err(format!(
+                        "{label} could not be stopped{}",
+                        match killed {
+                            Err(e) => format!(": {}", clean_error(&e)),
+                            Ok(()) => " within the deadline; still tracked".to_string(),
+                        }
+                    ))
                 }
             }
             None => Ok(format!(
@@ -1765,16 +2020,7 @@ impl Drop for A11yLauncher {
                 // Bounded wait (login5): Drop must not hang
                 // the greeter exit on an unkillable child.
                 #[cfg(unix)]
-                {
-                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-                    loop {
-                        match child.try_wait() {
-                            Ok(Some(_)) | Err(_) => break,
-                            Ok(None) if std::time::Instant::now() >= deadline => break,
-                            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                        }
-                    }
-                }
+                reap_bounded(&mut child, Duration::from_secs(2));
                 #[cfg(not(unix))]
                 let _ = child.wait();
             }
@@ -1858,18 +2104,23 @@ pub fn verify_xkb_readback(code: &str, output: &str) -> Result<String, String> {
         "es" => ("es", None),
         _ => return Err("no setxkbmap mapping for the requested keyboard".to_string()),
     };
-    let layout = parse_xkb_query(output)
+    let mut layout = parse_xkb_query(output)
         .ok_or_else(|| "setxkbmap -query output had no single canonical layout".to_string())?;
     // Variant judged whole too: duplicate, empty or comma-list
     // variant lines are not proof the requested variant applied.
-    let variant = xkb_field(output, "variant")
+    let mut variant = xkb_field(output, "variant")
         .ok_or_else(|| "setxkbmap -query output had a malformed variant".to_string())?
         .map(str::to_string);
     if layout != want_layout || variant.as_deref() != want_variant {
-        // Cap the echoed values: they are command output, not
-        // trusted short identifiers.
-        let shown_layout = sanitize_display_text(&layout, 32);
-        let shown_variant = sanitize_display_text(variant.as_deref().unwrap_or("(none)"), 32);
+        // Redact before capping the echoed values: they are
+        // command output, not trusted short identifiers
+        // (a token-shaped layout value must not echo raw).
+        let shown_layout = capped_redacted(&layout, 32);
+        let shown_variant = capped_redacted(variant.as_deref().unwrap_or("(none)"), 32);
+        crate::discover::wipe_string(&mut layout);
+        if let Some(variant) = &mut variant {
+            crate::discover::wipe_string(variant);
+        }
         return Err(format!(
             "setxkbmap read back layout {shown_layout} variant {shown_variant}, not the requested layout"
         ));
@@ -3213,5 +3464,168 @@ mod login7_tests {
         assert!(is_session_interpreter("zsh.cmd"));
         assert!(!is_wrapper_program("gnome-session"));
         assert!(!is_wrapper_program("plasma-6"));
+    }
+}
+
+#[cfg(test)]
+mod login9_tests {
+    use super::*;
+
+    #[test]
+    fn login9_helper_env_grammar() {
+        // Percent-escapes are decoded by the bus library:
+        // a staged path spelled with escapes is refused.
+        assert!(!validated_helper_env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/run%2f..%2f..%2ftmp/bus"
+        ));
+        assert!(!validated_helper_env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:abstract=/tmp/../dbus-x"
+        ));
+        assert!(validated_helper_env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/run/user/1000/bus"
+        ));
+        assert!(!validated_helper_env("LANG", "en_US.UTF-8@"));
+        assert!(!validated_helper_env("LANG", "en-"));
+        assert!(validated_helper_env("LANG", "en_US.UTF-8"));
+        assert!(!validated_helper_env("DISPLAY", ":12345678"));
+        assert!(validated_helper_env("DISPLAY", ":0.0"));
+        assert!(!validated_helper_env("WAYLAND_DISPLAY", "sub/wayland-1"));
+        assert!(validated_helper_env("WAYLAND_DISPLAY", "wayland-1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login9_helper_spelling_and_error_sanitised() {
+        // Detour spelling is not the judged path.
+        assert!(check_helper_trusted("/usr/bin/../bin/orca").is_err());
+        assert!(check_helper_trusted("/usr/bin//orca").is_err());
+        // A hostile basename is sanitised before echo.
+        let err = check_helper_trusted("/usr/bin/evil\u{1b}[31m\u{202e}").unwrap_err();
+        assert!(
+            !err.contains('\u{1b}') && !err.contains('\u{202e}'),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn login9_greetd_step_debug_redacted() {
+        let step = GreetdStep::Prompt {
+            kind: AuthMessageKind::Secret,
+            message: "Password for hunter2:".into(),
+        };
+        let shown = format!("{step:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(shown.contains("redacted"), "{shown}");
+        let failed = GreetdStep::AuthFailed {
+            description: "hunter2 rejected".into(),
+        };
+        assert!(!format!("{failed:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn login9_exec_error_does_not_echo_program() {
+        let err = parse_exec_argv("evil;tokensecret --flag").unwrap_err();
+        assert!(!err.contains("tokensecret"), "{err}");
+        // Guard rewrite keeps quoted-empty semantics.
+        assert_eq!(
+            parse_exec_argv("gnome-session \"\" --flag").unwrap(),
+            ["gnome-session", "", "--flag"]
+        );
+    }
+
+    #[test]
+    fn login9_resolve_dirs_capped_and_system_case() {
+        let dirs: Vec<&Path> = (0..17).map(|_| Path::new("/usr/bin")).collect();
+        let err = resolve_program_in(&["true".to_string()], &dirs).unwrap_err();
+        assert!(err.contains("too many"), "{err}");
+        // /USR gets system (root-only) rules.
+        assert!(!program_trusted(
+            Path::new("/USR/bin/x-session"),
+            0o755,
+            1000,
+            Some(1000)
+        ));
+        assert!(program_trusted(
+            Path::new("/opt/x-session"),
+            0o755,
+            1000,
+            Some(1000)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login9_start_shape_and_env_cap() {
+        let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut session = GreetdSession::new(client);
+        // Metacharacter program refused before any post.
+        assert!(session
+            .start(&["/usr/bin/foo;bar".to_string()], &[])
+            .is_err());
+        // Oversize env refused before the duplicate scan.
+        let env: Vec<String> = (0..5).map(|_| "LANG=en_US.UTF-8".to_string()).collect();
+        assert!(session
+            .start(&["/usr/bin/gnome-session".to_string()], &env)
+            .is_err());
+    }
+}
+
+#[cfg(test)]
+mod login10_tests {
+    use super::*;
+
+    #[test]
+    fn login10_clean_error_and_step_text_redact_before_cap() {
+        let secret = "hunter2".repeat(40);
+        let err = std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("connect https://alice:{secret}@example.com failed"),
+        );
+        let shown = clean_error(&err);
+        assert!(
+            !shown.contains("hunter") && !shown.contains("alice"),
+            "{shown:?}"
+        );
+        assert!(shown.chars().count() <= 200);
+
+        let step = step_from(ConversationEvent::Prompt {
+            kind: AuthMessageKind::Secret,
+            message: format!("{} password={secret}", "P".repeat(220)),
+        });
+        match &step {
+            GreetdStep::Prompt { message, .. } => {
+                assert!(!message.contains("hunter"), "{message:?}");
+                assert!(message.chars().count() <= 240);
+            }
+            other => panic!("unexpected step {other:?}"),
+        }
+        // Ordinary PAM prompt stands.
+        let step = step_from(ConversationEvent::Prompt {
+            kind: AuthMessageKind::Secret,
+            message: "Password: ".into(),
+        });
+        match step {
+            GreetdStep::Prompt { message, .. } => assert_eq!(message, "Password:"),
+            other => panic!("unexpected step {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login10_helper_basename_redacted_before_cap() {
+        let err = check_helper_trusted(&format!("/usr/bin/password={}", "hunter2".repeat(10)))
+            .unwrap_err();
+        assert!(!err.contains("hunter"), "{err:?}");
+    }
+
+    #[test]
+    fn login10_xkb_readback_echo_redacted() {
+        // Token-shaped layout value (charset-legal) must not
+        // echo raw in the mismatch error.
+        let err = verify_xkb_readback("us", "layout:     sk-hunter2hunter2\n").unwrap_err();
+        assert!(!err.contains("hunter"), "{err:?}");
     }
 }

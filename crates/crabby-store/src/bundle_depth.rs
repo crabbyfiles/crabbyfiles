@@ -21,37 +21,13 @@ pub const MAX_BYTES: usize = 256 * 1024;
 pub const MAX_ENTRIES: usize = 500;
 
 fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
-    if text.trim().is_empty() || text.trim() != text {
-        return Err(format!("{what} is empty or padded"));
-    }
-    if text.chars().count() > max {
-        return Err(format!("{what} over {max} chars; refusing"));
-    }
-    if text
-        .chars()
-        .any(|c| c.is_control() || crate::is_format_char(c) || c == '|' || c == ';')
-    {
-        return Err(format!("{what} holds control or separator characters"));
-    }
-    let lower = text.to_ascii_lowercase();
-    for marker in ["password=", "token=", "secret=", "api_key=", "private key"] {
-        if lower.contains(marker) {
-            return Err(format!(
-                "{what} carries {marker} material; refusing to store secrets"
-            ));
-        }
-    }
-    Ok(())
+    foundation::text::valid_store_text_short(text, what, max)
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    crate::parse_canonical_u64(text)
-        .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
+    foundation::text::parse_canonical_u64_field(text, what)
 }
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 fn unesc(text: &str) -> Result<String, String> {
     crate::unesc_canonical(text, false)
@@ -68,7 +44,7 @@ pub const STATES: [&str; 6] = [
 pub const MAX_PRICE_CENTS: u64 = 100_000_000;
 
 pub fn money(cents: u64, currency: &str) -> String {
-    format!("{currency} {}.{:02}", cents / 100, cents % 100)
+    foundation::text::money(cents, currency)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,12 +83,13 @@ impl BundleDepthEntry {
         if self.owned_items.len() as u64 > self.total_items {
             return Err("bundle depth owned items exceed the bundle total; refusing".into());
         }
-        for (i, item) in self.owned_items.iter().enumerate() {
+        // Folded seen-set instead of rescanning prior items
+        // per item; validation-before-duplicate order and
+        // the first-duplicate error are unchanged.
+        let mut seen_items: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for item in &self.owned_items {
             valid_text(item, "bundle depth owned item", 96)?;
-            if self.owned_items[..i]
-                .iter()
-                .any(|o| o.eq_ignore_ascii_case(item))
-            {
+            if !seen_items.insert(item.to_ascii_lowercase()) {
                 return Err(format!(
                     "bundle depth owned item {item:?} is recorded twice; refusing"
                 ));
@@ -249,12 +226,10 @@ impl BundleDepthBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} bundles; refusing"));
         }
-        for (i, entry) in self.entries.iter().enumerate() {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for entry in &self.entries {
             entry.validate()?;
-            if self.entries[..i]
-                .iter()
-                .any(|e| e.bundle_id.eq_ignore_ascii_case(&entry.bundle_id))
-            {
+            if !seen.insert(entry.bundle_id.to_ascii_lowercase()) {
                 return Err(format!(
                     "bundle depth {:?} is recorded twice; refusing",
                     entry.bundle_id
@@ -409,12 +384,22 @@ impl BundleDepthBook {
                     entry.bundle_id, entry.state
                 ));
             }
+            // Checked before any mutation: a hand-built
+            // paid=u64::MAX wrapped to 0 in release and passed
+            // the post-mutation cap validation, silently
+            // zeroing the paid amount; refusing after pushing
+            // the owned item would still mutate the book.
+            let paid = entry
+                .paid_cents
+                .checked_add(entry.pending_cents)
+                .filter(|total| *total <= MAX_PRICE_CENTS)
+                .ok_or("bundle depth price out of range; refusing")?;
             let added = entry.pending.clone();
             entry.owned_items.push(added.clone());
             if (entry.owned_items.len() as u64) > entry.total_items {
                 entry.total_items = entry.owned_items.len() as u64;
             }
-            entry.paid_cents += entry.pending_cents;
+            entry.paid_cents = paid;
             entry.state = "updated".into();
             entry.pending = "-".into();
             entry.pending_cents = 0;
@@ -661,6 +646,14 @@ impl BundleDepthBook {
         out
     }
     pub fn decode(text: &str) -> Result<BundleDepthBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("bundle-depth file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-bundle-depth v1") {
             return Err("bundle-depth file has an unknown header".into());
@@ -720,6 +713,26 @@ pub fn load_bundle_depth(dir: &Path) -> Result<Option<BundleDepthBook>, String> 
 }
 pub fn save_bundle_depth(dir: &Path, book: &BundleDepthBook) -> Result<PathBuf, String> {
     book.validate()?;
+    // Round-trip guard: validate() caps counts/fields, not
+    // encoded length, and spec-encoded fields containing
+    // '|' pass validate but fail decode. Never replace a
+    // good file with one the loader would refuse.
+    // Equality alone can be semantic (a version spelled
+    // 1.2 vs 1.2.0), so also require the byte fixed
+    // point, and write this checked `encoded` binding
+    // exactly rather than re-encoding at write time.
+    let encoded = book.encode();
+    if encoded.len() > MAX_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_BYTES}-byte load cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
+    match BundleDepthBook::decode(&encoded) {
+        Ok(round_trip) if round_trip == *book && round_trip.encode() == encoded => {}
+        Ok(_) => return Err("book does not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("book is invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = bundle_depth_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -746,8 +759,7 @@ pub fn save_bundle_depth(dir: &Path, book: &BundleDepthBook) -> Result<PathBuf, 
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -775,6 +787,40 @@ mod tests {
         assert!(findings.contains("update-pending: bundle"), "{findings}");
         assert!(!book.plan().is_empty());
         assert!(book.lines(50).join("\n").contains("model only"));
+    }
+    #[test]
+    fn chief1111_apply_update_paid_wrap_refused() {
+        let entry = |paid: u64, pending: u64| BundleDepthEntry {
+            bundle_id: "pack".into(),
+            title: "Pack".into(),
+            currency: "USD".into(),
+            paid_cents: paid,
+            owned_items: vec!["a".into()],
+            total_items: 2,
+            state: "update-pending".into(),
+            pending: "b".into(),
+            pending_cents: pending,
+        };
+        let mut book = BundleDepthBook {
+            library: "L".into(),
+            entries: vec![entry(u64::MAX, 1)],
+        };
+        assert!(book.apply_record("apply-update:pack").is_err());
+        assert_eq!(book.entries[0].paid_cents, u64::MAX, "book unchanged");
+        assert_eq!(book.entries[0].owned_items, vec!["a".to_string()]);
+        assert_eq!(book.entries[0].state, "update-pending");
+        // Boundary: exactly at cap succeeds, cap+1 refuses.
+        let mut book = BundleDepthBook {
+            library: "L".into(),
+            entries: vec![entry(MAX_PRICE_CENTS - 1, 1)],
+        };
+        book.apply_record("apply-update:pack").unwrap();
+        assert_eq!(book.entries[0].paid_cents, MAX_PRICE_CENTS);
+        let mut book = BundleDepthBook {
+            library: "L".into(),
+            entries: vec![entry(MAX_PRICE_CENTS, 1)],
+        };
+        assert!(book.apply_record("apply-update:pack").is_err());
     }
     #[test]
     fn bounds_duplicates_and_secrets_refuse() {
@@ -840,5 +886,46 @@ mod tests {
             assert!(save_bundle_depth(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        // One byte over the loader bound: refused by name
+        // before any header/record scanning, however the
+        // payload is framed.
+        let over = "x".repeat(MAX_BYTES + 1);
+        assert_eq!(
+            BundleDepthBook::decode(&over).unwrap_err(),
+            "bundle-depth file is too large"
+        );
+        // Exactly at the bound is not a size refusal (it
+        // still fails as malformed content).
+        let at = "x".repeat(MAX_BYTES);
+        assert_ne!(
+            BundleDepthBook::decode(&at).unwrap_err(),
+            "bundle-depth file is too large"
+        );
+    }
+    #[test]
+    fn chief1441_validate_first_duplicate_and_case_fold() {
+        // Case-variant duplicate bundle id refuses with the
+        // second record's spelling, as the prior scan did.
+        let mut book = BundleDepthBook::demo();
+        let mut dup = book.entries[0].clone();
+        dup.bundle_id = dup.bundle_id.to_ascii_uppercase();
+        let spelling = dup.bundle_id.clone();
+        book.entries.push(dup);
+        assert_eq!(
+            book.validate().unwrap_err(),
+            format!("bundle depth {spelling:?} is recorded twice; refusing")
+        );
+        // Case-variant duplicate owned item likewise.
+        let mut book = BundleDepthBook::demo();
+        let item = book.entries[0].owned_items[0].clone();
+        book.entries[0].owned_items.push(item.to_ascii_uppercase());
+        book.entries[0].total_items = 20;
+        assert!(book
+            .validate()
+            .unwrap_err()
+            .contains("is recorded twice; refusing"));
     }
 }

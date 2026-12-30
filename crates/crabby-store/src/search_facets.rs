@@ -42,8 +42,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    crate::parse_canonical_u64(text)
-        .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
+    foundation::text::parse_canonical_u64_field(text, what)
 }
 pub const SEARCH_FACETS_FILE: &str = "search-facets.txt";
 
@@ -98,18 +97,25 @@ impl FacetEntry {
                 self.app_id
             ));
         }
+        // Membership for every platform first, duplicate
+        // second (an invalid platform anywhere outranks a
+        // repeat), tracked as a bitmask instead of cloning
+        // and sorting the list on every validation.
+        let mut seen_mask = 0u8;
+        let mut repeated = false;
         for platform in &self.platforms {
-            if !PLATFORMS.contains(&platform.as_str()) {
+            let Some(i) = PLATFORMS.iter().position(|p| p == platform) else {
                 return Err(format!(
                     "facet platform {platform:?} wants {}; refusing",
                     PLATFORMS.join("|")
                 ));
+            };
+            if seen_mask & (1 << i) != 0 {
+                repeated = true;
             }
+            seen_mask |= 1 << i;
         }
-        let mut seen = self.platforms.clone();
-        seen.sort();
-        seen.dedup();
-        if seen.len() != self.platforms.len() {
+        if repeated {
             return Err(format!(
                 "facet app {:?} repeats a platform; refusing",
                 self.app_id
@@ -289,9 +295,14 @@ impl SearchFacetsBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} facet entries; refusing"));
         }
-        for (i, entry) in self.entries.iter().enumerate() {
+        // Seen-set instead of rescanning every earlier
+        // entry per entry; per-entry validation still
+        // precedes that entry's duplicate check, so the
+        // first error in entry order is unchanged.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for entry in &self.entries {
             entry.validate()?;
-            if self.entries[..i].iter().any(|e| e.app_id == entry.app_id) {
+            if !seen.insert(entry.app_id.as_str()) {
                 return Err(format!(
                     "facet app {:?} is recorded twice; refusing",
                     entry.app_id
@@ -345,34 +356,57 @@ impl SearchFacetsBook {
     }
     /// Facet counts over the filtered set.
     pub fn facet_counts(&self, filter: &FacetFilter) -> Vec<String> {
-        let hits = self.filtered(filter);
+        self.facet_counts_for(&self.filtered(filter), filter)
+    }
+    /// Single counting pass over already-filtered hits:
+    /// categories were rescanned once per distinct
+    /// category, platforms/ages/free once each, over a
+    /// hand-built book that need not respect the entry
+    /// cap. Output order and exact-match semantics are
+    /// unchanged: categories sorted (case-sensitive),
+    /// platforms and ages in their declared order, an app
+    /// counted once per platform even if a hand-built
+    /// entry repeats it, unknown platform/age spellings
+    /// counted nowhere.
+    fn facet_counts_for(&self, hits: &[&FacetEntry], filter: &FacetFilter) -> Vec<String> {
         let mut lines = vec![format!(
             "Facets over {} matching app(s) (filter: {})",
             hits.len(),
             filter.describe()
         )];
-        let mut categories: Vec<&str> = hits.iter().map(|e| e.category.as_str()).collect();
-        categories.sort();
-        categories.dedup();
-        for category in categories {
-            lines.push(format!(
-                "  category {category}: {}",
-                hits.iter().filter(|e| e.category == category).count()
-            ));
+        let mut categories: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        let mut platform_counts = [0usize; PLATFORMS.len()];
+        let mut age_counts = [0usize; AGE_RATINGS.len()];
+        let mut free = 0usize;
+        for entry in hits {
+            *categories.entry(entry.category.as_str()).or_insert(0) += 1;
+            let mut counted_mask = 0u8;
+            for platform in &entry.platforms {
+                if let Some(i) = PLATFORMS.iter().position(|p| p == platform) {
+                    if counted_mask & (1 << i) == 0 {
+                        counted_mask |= 1 << i;
+                        platform_counts[i] += 1;
+                    }
+                }
+            }
+            if let Some(i) = AGE_RATINGS.iter().position(|a| *a == entry.age_rating) {
+                age_counts[i] += 1;
+            }
+            if entry.price_cents == 0 {
+                free += 1;
+            }
         }
-        for platform in PLATFORMS {
-            let n = hits
-                .iter()
-                .filter(|e| e.platforms.iter().any(|p| p == platform))
-                .count();
+        for (category, n) in categories {
+            lines.push(format!("  category {category}: {n}"));
+        }
+        for (platform, n) in PLATFORMS.iter().zip(platform_counts) {
             if n > 0 {
                 lines.push(format!("  platform {platform}: {n}"));
             }
         }
-        let free = hits.iter().filter(|e| e.price_cents == 0).count();
         lines.push(format!("  price free: {free}, paid: {}", hits.len() - free));
-        for age in AGE_RATINGS {
-            let n = hits.iter().filter(|e| e.age_rating == age).count();
+        for (age, n) in AGE_RATINGS.iter().zip(age_counts) {
             if n > 0 {
                 lines.push(format!("  age {age}: {n}"));
             }
@@ -380,24 +414,24 @@ impl SearchFacetsBook {
         lines
     }
     pub fn findings(&self, filter: &FacetFilter) -> Vec<String> {
-        let mut lines = Vec::new();
+        self.findings_for(self.filtered(filter).len(), filter)
+    }
+    fn findings_for(&self, matching: usize, filter: &FacetFilter) -> Vec<String> {
         if self.entries.is_empty() {
-            lines.push("empty: no facet entries recorded".into());
-        } else if self.filtered(filter).is_empty() {
-            lines.push(format!(
+            vec!["empty: no facet entries recorded".into()]
+        } else if matching == 0 {
+            vec![format!(
                 "no-results: filter ({}) matches none of {} recorded app(s)",
                 filter.describe(),
                 self.entries.len()
-            ));
-        }
-        if lines.is_empty() {
-            lines.push(format!(
+            )]
+        } else {
+            vec![format!(
                 "Search model healthy: {} of {} recorded app(s) match.",
-                self.filtered(filter).len(),
+                matching,
                 self.entries.len()
-            ));
+            )]
         }
-        lines
     }
     pub fn summary(&self) -> String {
         format!(
@@ -410,15 +444,14 @@ impl SearchFacetsBook {
         self.lines_filtered(&FacetFilter::default(), max)
     }
     pub fn lines_filtered(&self, filter: &FacetFilter, max: usize) -> Vec<String> {
+        // One filtered pass feeds rows, counts, and
+        // findings; this used to filter (and sort) up to
+        // four times per call.
+        let hits = self.filtered(filter);
         let mut lines = vec![self.summary()];
-        lines.extend(
-            self.filtered(filter)
-                .iter()
-                .take(max)
-                .map(|e| format!("  {}", e.line())),
-        );
-        lines.extend(self.facet_counts(filter).into_iter().take(max));
-        lines.extend(self.findings(filter).into_iter().take(max));
+        lines.extend(hits.iter().take(max).map(|e| format!("  {}", e.line())));
+        lines.extend(self.facet_counts_for(&hits, filter).into_iter().take(max));
+        lines.extend(self.findings_for(hits.len(), filter).into_iter().take(max));
         lines.push(
             "Recorded catalog model only: no server was searched and prices are recorded facts."
                 .into(),
@@ -447,6 +480,14 @@ impl SearchFacetsBook {
         out
     }
     pub fn decode(text: &str) -> Result<SearchFacetsBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("search-facets file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-search-facets v1") {
             return Err("search facets file has an unknown header".into());
@@ -479,11 +520,7 @@ impl SearchFacetsBook {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace(',', "%2C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_comma_field(text)
 }
 fn unesc(text: &str) -> Result<String, String> {
     crate::unesc_canonical(text, true)
@@ -522,6 +559,26 @@ pub fn load_search_facets(dir: &Path) -> Result<Option<SearchFacetsBook>, String
 }
 pub fn save_search_facets(dir: &Path, book: &SearchFacetsBook) -> Result<PathBuf, String> {
     book.validate()?;
+    // Round-trip guard: validate() caps counts/fields, not
+    // encoded length, and spec-encoded fields containing
+    // '|' pass validate but fail decode. Never replace a
+    // good file with one the loader would refuse.
+    // Equality alone can be semantic (a version spelled
+    // 1.2 vs 1.2.0), so also require the byte fixed
+    // point, and write this checked `encoded` binding
+    // exactly rather than re-encoding at write time.
+    let encoded = book.encode();
+    if encoded.len() > MAX_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_BYTES}-byte load cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
+    match SearchFacetsBook::decode(&encoded) {
+        Ok(round_trip) if round_trip == *book && round_trip.encode() == encoded => {}
+        Ok(_) => return Err("book does not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("book is invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = search_facets_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -548,8 +605,7 @@ pub fn save_search_facets(dir: &Path, book: &SearchFacetsBook) -> Result<PathBuf
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -613,6 +669,118 @@ mod tests {
         assert_eq!(book.entries.len(), 5);
     }
     #[test]
+    fn single_pass_counts_lines_and_validate_precedence() {
+        let entry =
+            |app_id: &str, category: &str, price: u64, age: &str, platforms: &[&str]| FacetEntry {
+                app_id: app_id.into(),
+                category: category.into(),
+                rating_x10: 40,
+                price_cents: price,
+                size_mb: 10,
+                age_rating: age.into(),
+                platforms: platforms.iter().map(|p| p.to_string()).collect(),
+            };
+        // Hand-built entries facet_counts never validates:
+        // case-sensitive categories stay separate, a
+        // repeated platform counts once, unknown
+        // platform/age spellings count nowhere.
+        let book = SearchFacetsBook {
+            entries: vec![
+                entry("a", "games", 0, "everyone", &["linux", "linux", "amiga"]),
+                entry("b", "Games", 100, "teen", &["linux", "windows"]),
+                entry("c", "games", 200, "adult", &["windows"]),
+            ],
+        };
+        let counts = book.facet_counts(&FacetFilter::default());
+        assert_eq!(
+            counts[1..],
+            [
+                "  category Games: 1",
+                "  category games: 2",
+                "  platform windows: 2",
+                "  platform linux: 2",
+                "  price free: 1, paid: 2",
+                "  age everyone: 1",
+                "  age teen: 1",
+            ]
+        );
+        // lines_filtered is exactly summary + rows +
+        // counts + findings + footer from one pass.
+        let demo = SearchFacetsBook::demo();
+        let filter = FacetFilter::parse_spec("productivity|free|-|40|linux|everyone").unwrap();
+        let mut expected = vec![demo.summary()];
+        expected.extend(
+            demo.filtered(&filter)
+                .iter()
+                .take(50)
+                .map(|e| format!("  {}", e.line())),
+        );
+        expected.extend(demo.facet_counts(&filter).into_iter().take(50));
+        expected.extend(demo.findings(&filter).into_iter().take(50));
+        expected.push(
+            "Recorded catalog model only: no server was searched and prices are recorded facts."
+                .into(),
+        );
+        assert_eq!(demo.lines_filtered(&filter, 50), expected);
+        assert_eq!(
+            SearchFacetsBook::default().findings(&FacetFilter::default()),
+            ["empty: no facet entries recorded"]
+        );
+        // Validate precedence: entry validity before its
+        // duplicate check; platform membership before the
+        // repeat check.
+        let mut invalid_dup = entry("a", "games", 0, "everyone", &["linux"]);
+        invalid_dup.rating_x10 = 51;
+        let book = SearchFacetsBook {
+            entries: vec![entry("a", "games", 0, "everyone", &["linux"]), invalid_dup],
+        };
+        assert!(book.validate().unwrap_err().contains("over 5.0"));
+        let book = SearchFacetsBook {
+            entries: vec![
+                entry("a", "games", 0, "everyone", &["linux"]),
+                entry("a", "games", 0, "everyone", &["linux"]),
+                entry("b", "games", 0, "everyone", &["amiga"]),
+            ],
+        };
+        assert!(book.validate().unwrap_err().contains("recorded twice"));
+        let repeated_and_invalid = entry("a", "games", 0, "everyone", &["linux", "linux", "amiga"]);
+        assert!(repeated_and_invalid
+            .validate()
+            .unwrap_err()
+            .contains("facet platform"));
+        let repeated = entry("a", "games", 0, "everyone", &["linux", "linux"]);
+        assert!(repeated
+            .validate()
+            .unwrap_err()
+            .contains("repeats a platform"));
+        // Large N: hand-built book past the recorded cap.
+        let book = SearchFacetsBook {
+            entries: (0..20_000)
+                .map(|i| {
+                    entry(
+                        &format!("app{i:05}"),
+                        &format!("cat{}", i % 10),
+                        if i % 2 == 0 { 0 } else { 100 },
+                        "everyone",
+                        &["linux"],
+                    )
+                })
+                .collect(),
+        };
+        let counts = book.facet_counts(&FacetFilter::default()).join("\n");
+        assert!(counts.contains("category cat3: 2000"), "{counts}");
+        assert!(counts.contains("platform linux: 20000"), "{counts}");
+        assert!(
+            counts.contains("price free: 10000, paid: 10000"),
+            "{counts}"
+        );
+        let lines = book.lines_filtered(&FacetFilter::default(), 5);
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("20000 of 20000 recorded app(s) match")));
+    }
+
+    #[test]
     fn encode_decode_corrupt_and_persistence_0600() {
         let book = SearchFacetsBook::demo();
         assert_eq!(SearchFacetsBook::decode(&book.encode()).unwrap(), book);
@@ -644,5 +812,18 @@ mod tests {
             assert!(save_search_facets(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        let over = "x".repeat(MAX_BYTES + 1);
+        assert_eq!(
+            SearchFacetsBook::decode(&over).unwrap_err(),
+            "search-facets file is too large"
+        );
+        let at = "x".repeat(MAX_BYTES);
+        assert_ne!(
+            SearchFacetsBook::decode(&at).unwrap_err(),
+            "search-facets file is too large"
+        );
     }
 }

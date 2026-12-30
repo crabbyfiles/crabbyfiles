@@ -41,8 +41,8 @@ use crate::leap6::ByDay;
 use crate::model::WorldCity;
 use crate::planner::CivilDate;
 use crate::time::{
-    checked_civil_from_unix, days_in_month, is_leap_year, iso_week_date, weeks_in_iso_year, Civil,
-    MAX_OFFSET_MIN, MIN_OFFSET_MIN,
+    checked_civil_from_unix, days_in_month, is_leap_year, iso_week_date, valid_offset_min,
+    weeks_in_iso_year, Civil,
 };
 
 /// Longest RRULE text accepted by [`parse_rrule2`].
@@ -82,7 +82,7 @@ pub const MAX_SERIES_POINTS: usize = 4_096;
 pub const MAX_FORECAST_STEPS: usize = 366;
 
 fn valid_offset(offset_min: i32) -> bool {
-    (MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&offset_min)
+    valid_offset_min(offset_min)
 }
 
 fn finite(v: f64) -> bool {
@@ -97,17 +97,8 @@ fn finite(v: f64) -> bool {
 /// (proof 36). A non-finite total keeps the plain sum's
 /// overflow behaviour instead of poisoning the
 /// compensation with NaN.
-fn compensated_add12((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
-    let total = sum + x;
-    if !total.is_finite() {
-        return (total, 0.0);
-    }
-    let error = if sum.abs() >= x.abs() {
-        (sum - total) + x
-    } else {
-        (x - total) + sum
-    };
-    (total, compensation + error)
+fn compensated_add12(state: (f64, f64), x: f64) -> (f64, f64) {
+    foundation::checksum::compensated_add_finite(state, x)
 }
 
 /// Compensated sum of an iterator of terms (proof 36).

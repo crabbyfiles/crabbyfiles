@@ -1259,15 +1259,15 @@ impl QueueStatus {
 }
 
 fn retry_label(next_attempt_unix: i64, now_unix: i64) -> String {
-    let delta = next_attempt_unix - now_unix;
+    let delta = next_attempt_unix.saturating_sub(now_unix);
     if delta <= 0 {
         "now".into()
     } else if delta < 60 {
         format!("in {delta}s")
     } else if delta < 3600 {
-        format!("in {}m", (delta + 59) / 60)
+        format!("in {}m", delta.saturating_add(59) / 60)
     } else {
-        format!("in {}h", (delta + 3599) / 3600)
+        format!("in {}h", delta.saturating_add(3599) / 3600)
     }
 }
 
@@ -1616,13 +1616,24 @@ pub fn enqueue_pending_appends(
     raw_messages: &[String],
     now_unix: i64,
 ) -> usize {
+    if raw_messages.is_empty() {
+        return 0;
+    }
+    // Message-IDs already pending for this account, indexed
+    // once (and extended as entries queue, so within-batch
+    // duplicates dedupe too): rescanning the pending queue
+    // per raw message was quadratic in queue x batch.
+    let mut seen_ids: std::collections::HashSet<String> = store
+        .pending_appends
+        .iter()
+        .filter(|q| q.account_id == account_id)
+        .filter_map(|q| q.message_id.clone())
+        .collect();
     let mut queued = 0;
     for raw in raw_messages {
         let message_id = message_id_of_raw(raw);
         if let Some(mid) = &message_id {
-            if store.pending_appends.iter().any(|q| {
-                q.account_id == account_id && q.message_id.as_deref() == Some(mid.as_str())
-            }) {
+            if seen_ids.contains(mid) {
                 continue;
             }
         }
@@ -1631,6 +1642,9 @@ pub fn enqueue_pending_appends(
             now_unix,
             store.pending_appends.len() + queued + 1
         );
+        if let Some(mid) = &message_id {
+            seen_ids.insert(mid.clone());
+        }
         store.pending_appends.push(PendingAppend {
             id,
             account_id: account_id.to_string(),
@@ -1729,10 +1743,32 @@ pub fn attempt_pending_appends<T: Transport>(
     };
     let mut filed = 0usize;
     let mut first_warning = None;
+    // First pending position per id, indexed once: a linear
+    // find (and a full-queue retain) per due entry was
+    // quadratic in due x queued. Filed ids retire in one
+    // retain at the end; until then `filed_ids` reproduces
+    // the old immediate retain exactly, including its
+    // remove-every-entry-with-this-id effect on duplicate
+    // ids and a failed entry being found again (and its
+    // attempts bumped again) for a repeated due id.
+    let mut position_by_id: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(store.pending_appends.len());
+    for (position, pending) in store.pending_appends.iter().enumerate() {
+        position_by_id.entry(pending.id.clone()).or_insert(position);
+    }
+    let mut filed_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // First local Sent-copy position per Message-ID, built
+    // lazily on the first filed entry that needs labelling
+    // (messages are not inserted or reordered in the loop).
+    let mut sent_position_by_mid: Option<Option<std::collections::HashMap<String, usize>>> = None;
     for id in due_ids {
-        let Some(entry) = store.pending_appends.iter().find(|q| q.id == id).cloned() else {
+        if filed_ids.contains(&id) {
+            continue;
+        }
+        let Some(&position) = position_by_id.get(id.as_str()) else {
             continue;
         };
+        let entry = store.pending_appends[position].clone();
         // Dedupe on retry: already on the server?
         if entry.attempts > 0 {
             if let Some(mid) = &entry.message_id {
@@ -1745,7 +1781,7 @@ pub fn attempt_pending_appends<T: Transport>(
                         .map(|uids| !uids.is_empty())
                         .unwrap_or(false);
                 if already {
-                    store.pending_appends.retain(|q| q.id != id);
+                    filed_ids.insert(id);
                     filed += 1;
                     continue;
                 }
@@ -1753,7 +1789,7 @@ pub fn attempt_pending_appends<T: Transport>(
         }
         match append_with_trycreate(client, &sent_folder, &flags, entry.raw_message.as_bytes()) {
             Ok(result) => {
-                store.pending_appends.retain(|q| q.id != id);
+                filed_ids.insert(id.clone());
                 filed += 1;
                 // Label the local Sent copy with its server UID
                 // so expunge reconciliation can track it.
@@ -1766,18 +1802,28 @@ pub fn attempt_pending_appends<T: Transport>(
                         status: None,
                     };
                     let label = crate::imap_label(&remote, result.uid_validity, uid);
-                    if let Some(sent_local) = store
-                        .system_folder(account_id, FolderKind::Sent)
-                        .map(|f| f.id.clone())
+                    let sent_index = sent_position_by_mid.get_or_insert_with(|| {
+                        store
+                            .system_folder(account_id, FolderKind::Sent)
+                            .map(|folder| {
+                                let mut by_mid: std::collections::HashMap<String, usize> =
+                                    std::collections::HashMap::new();
+                                for (position, msg) in store.messages.iter().enumerate() {
+                                    if msg.account_id == account_id && msg.folder_id == folder.id {
+                                        if let Some(header) = &msg.message_id_header {
+                                            by_mid.entry(header.clone()).or_insert(position);
+                                        }
+                                    }
+                                }
+                                by_mid
+                            })
+                    });
+                    if let Some(&msg_position) =
+                        sent_index.as_ref().and_then(|by_mid| by_mid.get(mid))
                     {
-                        if let Some(msg) = store.messages.iter_mut().find(|m| {
-                            m.account_id == account_id
-                                && m.folder_id == sent_local
-                                && m.message_id_header.as_deref() == Some(mid.as_str())
-                        }) {
-                            if !msg.labels.contains(&label) {
-                                msg.labels.push(label);
-                            }
+                        let msg = &mut store.messages[msg_position];
+                        if !msg.labels.contains(&label) {
+                            msg.labels.push(label);
                         }
                     }
                 }
@@ -1788,14 +1834,16 @@ pub fn attempt_pending_appends<T: Transport>(
                 if first_warning.is_none() {
                     first_warning = Some(warning.clone());
                 }
-                if let Some(pending) = store.pending_appends.iter_mut().find(|q| q.id == id) {
-                    pending.attempts += 1;
-                    pending.next_attempt_unix =
-                        now_unix + PendingAppend::backoff_secs(pending.attempts);
-                    pending.last_error = Some(warning);
-                }
+                let pending = &mut store.pending_appends[position];
+                pending.attempts += 1;
+                pending.next_attempt_unix =
+                    now_unix + PendingAppend::backoff_secs(pending.attempts);
+                pending.last_error = Some(warning);
             }
         }
+    }
+    if !filed_ids.is_empty() {
+        store.pending_appends.retain(|q| !filed_ids.contains(&q.id));
     }
     (filed, first_warning)
 }
@@ -1837,10 +1885,21 @@ pub fn upload_drafts_with_client<T: Transport>(
     let from = crate::Address::new(Some(&account.display_name), &account.email);
     let mut uploaded = 0usize;
     let mut first_warning = None;
+    // First draft position per id, indexed once: a linear
+    // find per draft (plus a second one to record the
+    // upload) was quadratic in drafts. Drafts are not
+    // inserted, removed, or reordered in the loop, and a
+    // duplicate id keeps resolving to the first draft.
+    let mut position_by_id: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(store.drafts.len());
+    for (position, draft) in store.drafts.iter().enumerate() {
+        position_by_id.entry(draft.id.clone()).or_insert(position);
+    }
     for id in draft_ids {
-        let Some(draft) = store.drafts.iter().find(|d| d.id == id).cloned() else {
+        let Some(&position) = position_by_id.get(id.as_str()) else {
             continue;
         };
+        let draft = store.drafts[position].clone();
         let old_uid = draft.remote_uid;
         // Atomic path: REPLACE names the old message in the
         // selected folder, so select Drafts first. Only when
@@ -1851,13 +1910,12 @@ pub fn upload_drafts_with_client<T: Transport>(
                 match client.replace_draft(old, &drafts_folder, &draft, from.clone(), now_unix) {
                     Ok(result) => {
                         uploaded += 1;
-                        if let Some(stored) = store.drafts.iter_mut().find(|d| d.id == id) {
-                            // No APPENDUID (no UIDPLUS): the new
-                            // UID is unknown, not the old one.
-                            stored.remote_uid = result.uid;
-                            stored.remote_uid_validity = result.uid_validity;
-                            stored.uploaded_revision = Some(draft.revision);
-                        }
+                        let stored = &mut store.drafts[position];
+                        // No APPENDUID (no UIDPLUS): the new
+                        // UID is unknown, not the old one.
+                        stored.remote_uid = result.uid;
+                        stored.remote_uid_validity = result.uid_validity;
+                        stored.uploaded_revision = Some(draft.revision);
                         continue;
                     }
                     Err(e) => {
@@ -1873,11 +1931,10 @@ pub fn upload_drafts_with_client<T: Transport>(
         match client.append_draft(&drafts_folder, &draft, from.clone(), now_unix) {
             Ok(result) => {
                 uploaded += 1;
-                if let Some(stored) = store.drafts.iter_mut().find(|d| d.id == id) {
-                    stored.remote_uid = result.uid;
-                    stored.remote_uid_validity = result.uid_validity;
-                    stored.uploaded_revision = Some(draft.revision);
-                }
+                let stored = &mut store.drafts[position];
+                stored.remote_uid = result.uid;
+                stored.remote_uid_validity = result.uid_validity;
+                stored.uploaded_revision = Some(draft.revision);
                 // Replace: remove the previous server copy.
                 if let Some(old) = old_uid {
                     if Some(old) != result.uid && client.supports_uidplus() {
@@ -2785,7 +2842,7 @@ impl IdleWatch {
         match self.state {
             IdleState::Watching => {
                 let since = self.watching_since_unix.unwrap_or(now_unix);
-                if now_unix - since >= IDLE_WATCH_REISSUE_SECS {
+                if now_unix.saturating_sub(since) >= IDLE_WATCH_REISSUE_SECS {
                     IdleAction::Reissue
                 } else {
                     IdleAction::Wait
@@ -3904,6 +3961,49 @@ mod tests {
     }
 
     #[test]
+    fn pending_append_dedupes_within_batch_but_not_across_accounts() {
+        let (mut store, acc) = configured_store_with_queue();
+        let raw = "Message-ID: <batch-1@example.com>\r\n\r\nbody\r\n".to_string();
+        let other = "Message-ID: <batch-2@example.com>\r\n\r\nbody\r\n".to_string();
+        // The same Message-ID twice in one batch queues once.
+        assert_eq!(
+            enqueue_pending_appends(&mut store, &acc, &[raw.clone(), raw.clone(), other], NOW),
+            2
+        );
+        assert_eq!(store.pending_appends.len(), 2);
+        // The same Message-ID under another account is a
+        // different pending append, not a duplicate.
+        assert_eq!(
+            enqueue_pending_appends(&mut store, "other-account", &[raw], NOW),
+            1
+        );
+        assert_eq!(store.pending_appends.len(), 3);
+    }
+
+    #[test]
+    fn pending_append_batch_files_each_id_once_and_retires_duplicates() {
+        // A batch of due entries files in one pass; two
+        // entries sharing an id retire together with a
+        // single filing, as the old per-entry retain did.
+        let (mut store, acc) = configured_store_with_queue();
+        let raws: Vec<String> = (0..40)
+            .map(|i| format!("Message-ID: <batch-{i}@example.com>\r\n\r\nbody {i}\r\n"))
+            .collect();
+        assert_eq!(enqueue_pending_appends(&mut store, &acc, &raws, NOW), 40);
+        store.pending_appends[1].id = store.pending_appends[0].id.clone();
+        let (imap_port, imap_server) = mock_server(imap_handler(true));
+        let secret = Secret::new(FAKE_PASSWORD);
+        let mut imap = ImapClient::new(connect_mock(imap_port)).unwrap();
+        imap.login("demo@example.com", &secret).unwrap();
+        let (filed, warning) = attempt_pending_appends(&mut store, &acc, &mut imap, NOW);
+        assert_eq!(filed, 39, "{warning:?}");
+        assert!(warning.is_none(), "{warning:?}");
+        assert!(store.pending_appends.is_empty());
+        let _ = imap.logout();
+        imap_server.join().unwrap();
+    }
+
+    #[test]
     fn append_trycreate_creates_folder_and_retries() {
         let (mut store, acc) = configured_store_with_queue();
         enqueue_pending_appends(
@@ -4427,5 +4527,14 @@ mod tests {
         assert_eq!(pop3.server.host, "pop.example.com");
         assert_eq!(pop3.seen_uidls.len(), 2);
         assert!(!pop3.delete_after_download);
+    }
+
+    #[test]
+    fn retry_label_extremes_do_not_overflow() {
+        assert_eq!(
+            retry_label(i64::MAX, i64::MIN),
+            format!("in {}h", i64::MAX / 3600)
+        );
+        assert_eq!(retry_label(i64::MIN, i64::MAX), "now");
     }
 }

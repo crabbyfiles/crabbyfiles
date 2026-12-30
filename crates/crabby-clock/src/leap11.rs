@@ -27,7 +27,6 @@
 //! heuristics, not measurements of any person.
 
 use crate::planner::CivilDate;
-use crate::time::{MAX_OFFSET_MIN, MIN_OFFSET_MIN};
 
 /// Most participants in one fairness plan.
 pub const MAX_FAIRNESS_PARTICIPANTS: usize = 64;
@@ -54,11 +53,11 @@ pub const MAX_MOON_PHASES: usize = 256;
 pub const MAX_ANNOUNCE_CHARS: usize = 256;
 
 fn valid_offset(offset_min: i32) -> bool {
-    (MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&offset_min)
+    crate::time::valid_offset_min(offset_min)
 }
 
 fn finite_in(v: f64, lo: f64, hi: f64) -> bool {
-    v.is_finite() && v >= lo && v <= hi
+    foundation::text::finite_in(v, lo, hi)
 }
 
 /// Bidi/zero-width format characters that must not ride
@@ -111,7 +110,7 @@ fn clean_name(name: &str) -> bool {
 
 /// Proleptic Gregorian leap year (astronomical numbering).
 pub fn gregorian_is_leap(year: i64) -> bool {
-    year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0)
+    foundation::time::days_in_month(year, 2) == 29
 }
 
 /// Julian-calendar leap year (every fourth year).

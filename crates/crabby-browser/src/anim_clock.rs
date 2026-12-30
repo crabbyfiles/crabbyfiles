@@ -63,7 +63,7 @@
 //! animations and CSS transitions, the cascade order.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::css_anim::{
@@ -325,15 +325,24 @@ impl AnimationRuntime {
     /// every tick with the realm's full list, and only new
     /// animations join. Returns how many were adopted.
     pub fn adopt_web_animations(&mut self, animations: &[Rc<RefCell<WebAnimation>>]) -> usize {
+        // Identity set built once: the shell re-offers the full
+        // list before every tick, so a linear ptr scan per
+        // offered animation was quadratic in the adopted count.
+        // A dropped (over-cap) animation is not inserted, so a
+        // duplicate offer later in the same call drops again,
+        // exactly as the scan did.
+        let mut held: HashSet<*const RefCell<WebAnimation>> =
+            self.web.iter().map(Rc::as_ptr).collect();
         let mut adopted = 0;
         for anim in animations {
-            if self.web.iter().any(|held| Rc::ptr_eq(held, anim)) {
+            if held.contains(&Rc::as_ptr(anim)) {
                 continue;
             }
             if self.web.len() >= MAX_ACTIVE_ANIMATIONS {
                 self.dropped += 1;
                 continue;
             }
+            held.insert(Rc::as_ptr(anim));
             self.web.push(anim.clone());
             adopted += 1;
         }
@@ -361,7 +370,29 @@ impl AnimationRuntime {
         }
         let mut events: Vec<AnimEvent> = Vec::new();
         let mut seen_paths: HashSet<Vec<usize>> = HashSet::new();
-        let mut seen_anims: HashSet<(Vec<usize>, usize)> = HashSet::new();
+        // Path -> animation-list indices seen this tick. Keyed
+        // by path alone so membership tests borrow the slice
+        // instead of cloning the path into a tuple key.
+        let mut seen_anims: HashMap<Vec<usize>, Vec<usize>> = HashMap::new();
+        // First-match indexes into the retained vectors, built
+        // once per tick: the per-element linear finds below
+        // made a tick quadratic in animated/snapshotted
+        // elements (20k snapshots x 20k walked elements).
+        // Entries are appended as new animations/snapshots are
+        // pushed; existing entries never move during the walk
+        // (removals happen after it), and a duplicate key keeps
+        // its first position, matching `find`.
+        let mut anim_index: HashMap<Vec<usize>, Vec<(usize, usize)>> = HashMap::new();
+        for (pos, anim) in self.animations.iter().enumerate() {
+            let slots = anim_index.entry(anim.path.clone()).or_default();
+            if !slots.iter().any(|(index, _)| *index == anim.index) {
+                slots.push((anim.index, pos));
+            }
+        }
+        let mut snapshot_index: HashMap<Vec<usize>, usize> = HashMap::new();
+        for (pos, (path, _)) in self.snapshots.iter().enumerate() {
+            snapshot_index.entry(path.clone()).or_insert(pos);
+        }
 
         // Collect the walk first: reconciliation mutates self
         // while the walk borrows the document.
@@ -381,17 +412,29 @@ impl AnimationRuntime {
         });
 
         for (path, anim_specs, trans_specs, values) in walked {
-            seen_paths.insert(path.clone());
+            if !seen_paths.contains(path.as_slice()) {
+                seen_paths.insert(path.clone());
+            }
             // --- animations register / restart / pause ---
             for (index, spec) in anim_specs.iter().enumerate() {
                 if spec.name.is_none() {
                     continue;
                 }
-                seen_anims.insert((path.clone(), index));
-                let existing = self
-                    .animations
-                    .iter_mut()
-                    .find(|a| a.path == path && a.index == index);
+                match seen_anims.get_mut(path.as_slice()) {
+                    Some(seen) => {
+                        if !seen.contains(&index) {
+                            seen.push(index);
+                        }
+                    }
+                    None => {
+                        seen_anims.insert(path.clone(), vec![index]);
+                    }
+                }
+                let existing_pos = anim_index
+                    .get(path.as_slice())
+                    .and_then(|slots| slots.iter().find(|(i, _)| *i == index))
+                    .map(|(_, pos)| *pos);
+                let existing = existing_pos.map(|pos| &mut self.animations[pos]);
                 match existing {
                     Some(active) if spec_same_modulo_pause(&active.spec, spec) => {
                         if spec.paused && active.paused_since.is_none() {
@@ -432,6 +475,10 @@ impl AnimationRuntime {
                             self.dropped += 1;
                             continue;
                         }
+                        anim_index
+                            .entry(path.clone())
+                            .or_default()
+                            .push((index, self.animations.len()));
                         self.animations.push(ActiveAnimation {
                             path: path.clone(),
                             index,
@@ -446,21 +493,21 @@ impl AnimationRuntime {
                 }
             }
             // --- transitions diff against the snapshot ---
-            let previous = self
-                .snapshots
-                .iter()
-                .find(|(p, _)| *p == path)
-                .map(|(_, v)| v.clone());
+            // Borrowed, not cloned: the diff only reads the
+            // previous values (cloning the one old value a new
+            // transition actually starts from), while mutating
+            // the disjoint transitions/dropped fields.
+            let previous = snapshot_index
+                .get(path.as_slice())
+                .map(|pos| &self.snapshots[*pos].1);
             if let Some(previous) = previous {
                 for (property, new_value) in &values {
-                    let Some(old_value) = previous
-                        .iter()
-                        .find(|(n, _)| n == property)
-                        .map(|(_, v)| v.clone())
+                    let Some(old_value) =
+                        previous.iter().find(|(n, _)| n == property).map(|(_, v)| v)
                     else {
                         continue;
                     };
-                    if values_equal(&old_value, new_value) {
+                    if values_equal(old_value, new_value) {
                         continue;
                     }
                     let spec = governing_transition(&trans_specs, property)
@@ -513,7 +560,7 @@ impl AnimationRuntime {
                             let running = RunningTransition::new(
                                 spec,
                                 property,
-                                old_value,
+                                old_value.clone(),
                                 new_value.clone(),
                                 now_ms,
                             );
@@ -550,10 +597,11 @@ impl AnimationRuntime {
                 }
             }
             // Refresh the snapshot (bounded).
-            match self.snapshots.iter_mut().find(|(p, _)| *p == path) {
-                Some(slot) => slot.1 = values,
+            match snapshot_index.get(path.as_slice()) {
+                Some(pos) => self.snapshots[*pos].1 = values,
                 None => {
                     if self.snapshots.len() < MAX_SNAPSHOT_ELEMENTS {
+                        snapshot_index.insert(path.clone(), self.snapshots.len());
                         self.snapshots.push((path.clone(), values));
                     } else {
                         self.dropped += 1;
@@ -565,7 +613,10 @@ impl AnimationRuntime {
         // --- removals: spec gone, element gone, display:none ---
         let mut kept_anims = Vec::with_capacity(self.animations.len());
         for anim in self.animations.drain(..) {
-            if seen_anims.contains(&(anim.path.clone(), anim.index)) {
+            if seen_anims
+                .get(anim.path.as_slice())
+                .is_some_and(|seen| seen.contains(&anim.index))
+            {
                 kept_anims.push(anim);
             } else if anim.started && !anim.ended {
                 events.push(AnimEvent {
@@ -1238,7 +1289,8 @@ mod tests {
         .unwrap();
         let anim = Rc::new(RefCell::new(WebAnimation::new(1, effect, 0.0)));
         let mut rt = AnimationRuntime::new();
-        assert_eq!(rt.adopt_web_animations(&[anim.clone()]), 1);
+        // Duplicate offer within one call adopts once.
+        assert_eq!(rt.adopt_web_animations(&[anim.clone(), anim.clone()]), 1);
         assert_eq!(rt.adopt_web_animations(&[anim.clone()]), 0); // idempotent
         rt.tick(&d, 0.0);
         assert!(rt.has_active(0.0));
@@ -1285,6 +1337,46 @@ mod tests {
                 .any(|(w, _)| (*w - 40.0).abs() < 0.5),
             "auto-removed width: {:?}",
             fill_widths(&layout)
+        );
+    }
+
+    #[test]
+    fn chief1441_indexed_tick_many_elements_and_removal() {
+        // 300 animated elements: registration, a quiet re-tick
+        // (indexed lookup hits), then removal of half of them
+        // cancels exactly those (seen-set membership).
+        let mut html = String::from(
+            "<style>@keyframes fade { from { opacity: 0 } to { opacity: 1 } } \
+             div { animation: fade 10s linear; }</style>",
+        );
+        for _ in 0..300 {
+            html.push_str("<div>x</div>");
+        }
+        let d = doc(&html);
+        let mut rt = AnimationRuntime::new();
+        let events = rt.tick(&d, 0.0);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind.event_type() == "animationstart")
+                .count(),
+            300
+        );
+        assert!(rt.tick(&d, 100.0).is_empty());
+        let mut html2 = String::from(
+            "<style>@keyframes fade { from { opacity: 0 } to { opacity: 1 } } \
+             div { animation: fade 10s linear; }</style>",
+        );
+        for _ in 0..150 {
+            html2.push_str("<div>x</div>");
+        }
+        let events = rt.tick(&doc(&html2), 200.0);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind.event_type() == "animationcancel")
+                .count(),
+            150
         );
     }
 }

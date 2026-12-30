@@ -103,15 +103,11 @@ pub enum Scope {
 }
 
 fn clamp_boundary(text: &str, offset: usize) -> usize {
-    let mut at = offset.min(text.len());
-    while at > 0 && !text.is_char_boundary(at) {
-        at -= 1;
-    }
-    at
+    foundation::text::clamp_boundary(text, offset)
 }
 
 fn is_word_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
+    foundation::text::is_word_char(ch)
 }
 
 /// The byte range of the `kind`/`scope` text object at

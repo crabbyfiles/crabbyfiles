@@ -367,7 +367,9 @@ impl NavUrlFilter {
         ];
         for (name, value) in criteria {
             if let Some(text) = value {
-                if text.chars().count() > MAX_FILTER_CRITERION_CHARS {
+                if text.chars().take(MAX_FILTER_CRITERION_CHARS + 1).count()
+                    > MAX_FILTER_CRITERION_CHARS
+                {
                     return Err(format!(
                         "url filter {name} exceeds the {MAX_FILTER_CRITERION_CHARS}-character subset cap"
                     ));
@@ -577,7 +579,7 @@ fn validate_nav_url(url: &str) -> Result<(), String> {
 }
 
 fn validate_document_id(id: &str) -> Result<(), String> {
-    if id.is_empty() || id.chars().count() > MAX_DOCUMENT_ID_CHARS {
+    if id.is_empty() || id.chars().take(MAX_DOCUMENT_ID_CHARS + 1).count() > MAX_DOCUMENT_ID_CHARS {
         return Err(format!(
             "documentId must be 1..={MAX_DOCUMENT_ID_CHARS} characters"
         ));
@@ -1006,7 +1008,9 @@ impl ExtensionWebNavigation {
         time_ms: u64,
     ) -> Result<Vec<NavEvent>, String> {
         validate_nav_url(url)?;
-        if error.is_empty() || error.chars().count() > MAX_NAV_ERROR_CHARS {
+        if error.is_empty()
+            || error.chars().take(MAX_NAV_ERROR_CHARS + 1).count() > MAX_NAV_ERROR_CHARS
+        {
             return Err(format!(
                 "error must be 1..={MAX_NAV_ERROR_CHARS} characters"
             ));

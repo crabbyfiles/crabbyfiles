@@ -77,6 +77,15 @@ fn local_day_start(now_unix: i64, utc_offset_secs: i64) -> i64 {
     (now_unix + utc_offset_secs).div_euclid(DAY) * DAY - utc_offset_secs
 }
 
+/// Most snoozed messages retained. Deserialising a crafted
+/// store text previously had no cap and re-sorted the whole
+/// queue per line (n^2 log n).
+pub const MAX_SNOOZED_MESSAGES: usize = 100_000;
+
+/// Most bytes in a retained snoozed message id. The count
+/// cap alone retained crafted ids at input size each.
+pub const MAX_SNOOZED_ID_BYTES: usize = 512;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnoozedMessage {
     pub message_id: MessageId,
@@ -96,13 +105,18 @@ impl SnoozeQueue {
     }
 
     pub fn snooze(&mut self, message_id: &str, until_unix: i64) {
+        if message_id.len() > MAX_SNOOZED_ID_BYTES {
+            return;
+        }
         if let Some(item) = self.items.iter_mut().find(|i| i.message_id == message_id) {
             item.until_unix = until_unix;
-        } else {
+        } else if self.items.len() < MAX_SNOOZED_MESSAGES {
             self.items.push(SnoozedMessage {
                 message_id: message_id.to_string(),
                 until_unix,
             });
+        } else {
+            return;
         }
         self.items.sort_by(|a, b| {
             a.until_unix
@@ -160,17 +174,47 @@ impl SnoozeQueue {
     }
 
     pub fn deserialize(text: &str) -> SnoozeQueue {
-        let mut q = SnoozeQueue::new();
+        // Map + one sort, capped: calling snooze() per line
+        // linear-searched and re-sorted the whole queue for
+        // every record in a crafted store text. Last record
+        // for an id wins, as snooze() rescheduling did.
+        let mut by_id: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
         for line in text.lines() {
+            if by_id.len() >= MAX_SNOOZED_MESSAGES {
+                // Still honour reschedules of known ids.
+                if let Some((id, until)) = line.split_once('\t') {
+                    if id.trim().len() > MAX_SNOOZED_ID_BYTES {
+                        continue;
+                    }
+                    if let (Some(slot), Ok(until)) =
+                        (by_id.get_mut(id.trim()), until.trim().parse::<i64>())
+                    {
+                        *slot = until;
+                    }
+                }
+                continue;
+            }
             if let Some((id, until)) = line.split_once('\t') {
                 if let Ok(until) = until.trim().parse::<i64>() {
-                    if !id.trim().is_empty() {
-                        q.snooze(id.trim(), until);
+                    if !id.trim().is_empty() && id.trim().len() <= MAX_SNOOZED_ID_BYTES {
+                        by_id.insert(id.trim().to_string(), until);
                     }
                 }
             }
         }
-        q
+        let mut items: Vec<SnoozedMessage> = by_id
+            .into_iter()
+            .map(|(message_id, until_unix)| SnoozedMessage {
+                message_id,
+                until_unix,
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            a.until_unix
+                .cmp(&b.until_unix)
+                .then(a.message_id.cmp(&b.message_id))
+        });
+        SnoozeQueue { items }
     }
 }
 
@@ -476,6 +520,11 @@ impl ReplyTemplate {
     pub fn render(&self, sender: &str, subject: &str, my_name: &str) -> RenderedTemplate {
         let mut out = String::with_capacity(self.body.len());
         let mut unknown = Vec::new();
+        // Seen-set for unknown placeholders: a template
+        // with many distinct placeholders made the dedupe
+        // scan quadratic; order is first occurrence, as
+        // before.
+        let mut unknown_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut rest = self.body.as_str();
         while let Some(open) = rest.find('{') {
             out.push_str(&rest[..open]);
@@ -491,7 +540,7 @@ impl ReplyTemplate {
                 "my_name" => out.push_str(my_name),
                 other => {
                     out.push_str(&rest[open..=open + close_rel]);
-                    if !unknown.iter().any(|u: &String| u == other) {
+                    if unknown_seen.insert(other) {
                         unknown.push(other.to_string());
                     }
                 }
@@ -546,7 +595,7 @@ impl UndoSendQueue {
     }
 
     pub fn queue(&mut self, draft_id: &str, now_unix: i64) -> i64 {
-        let deadline = now_unix + UNDO_SEND_WINDOW_SECS;
+        let deadline = now_unix.saturating_add(UNDO_SEND_WINDOW_SECS);
         self.items.retain(|i| i.draft_id != draft_id);
         self.items.push(PendingSend {
             draft_id: draft_id.to_string(),
@@ -560,7 +609,7 @@ impl UndoSendQueue {
         self.items
             .iter()
             .find(|i| i.draft_id == draft_id)
-            .map(|i| i.deadline_unix - now_unix)
+            .map(|i| i.deadline_unix.saturating_sub(now_unix))
             .filter(|left| *left > 0)
     }
 
@@ -599,6 +648,31 @@ mod tests {
 
     // 2026-12-16 12:00 UTC is a Wednesday.
     const WED_NOON_UTC: i64 = 1_797_422_400;
+
+    #[test]
+    fn chief1111_snooze_caps_count_and_id_bytes() {
+        // Count cap with reschedule of a known id at cap,
+        // last record wins, overlong ids dropped.
+        let mut text = String::new();
+        for i in 0..(MAX_SNOOZED_MESSAGES + 100) {
+            text.push_str(&format!("m{i}\t{}\n", 1000 + i));
+        }
+        text.push_str("m0\t999999\n");
+        text.push_str(&format!("{}\t123\n", "x".repeat(MAX_SNOOZED_ID_BYTES + 1)));
+        let q = SnoozeQueue::deserialize(&text);
+        assert_eq!(q.len(), MAX_SNOOZED_MESSAGES);
+        assert!(q.is_snoozed("m0", 500_000));
+        assert!(!q.is_snoozed(&"x".repeat(MAX_SNOOZED_ID_BYTES + 1), 0));
+        // snooze() refuses overlong ids and new ids at cap
+        // but still reschedules known ones.
+        let mut q2 = SnoozeQueue::new();
+        q2.snooze(&"y".repeat(MAX_SNOOZED_ID_BYTES + 1), 100);
+        assert!(q2.is_empty());
+        q2.snooze("a", 100);
+        q2.snooze("a", 200);
+        assert_eq!(q2.len(), 1);
+        assert!(q2.is_snoozed("a", 150));
+    }
 
     #[test]
     fn snooze_presets_land_when_promised() {
@@ -682,6 +756,20 @@ mod tests {
     }
 
     #[test]
+    fn chief0741_template_many_unknown_placeholders_first_order() {
+        let mut body = String::new();
+        for i in 0..5_000 {
+            body.push_str(&format!("{{p{i}}} "));
+        }
+        body.push_str("{p0} {sender} {p4999}");
+        let r = ReplyTemplate::new("T", &body).render("Maya", "S", "Ada");
+        assert_eq!(r.unknown_placeholders.len(), 5_000);
+        assert_eq!(r.unknown_placeholders[0], "p0");
+        assert_eq!(r.unknown_placeholders[4_999], "p4999");
+        assert!(r.text.ends_with("{p0} Maya {p4999}"));
+    }
+
+    #[test]
     fn undo_send_window_is_enforced() {
         let mut q = UndoSendQueue::new();
         let deadline = q.queue("draft-1", 1000);
@@ -725,5 +813,12 @@ mod tests {
             let subject = m.subject.to_ascii_lowercase();
             subject.contains("invoice") || subject.contains("receipt")
         }));
+    }
+
+    #[test]
+    fn undo_send_extremes_saturate() {
+        let mut queue = UndoSendQueue::new();
+        assert_eq!(queue.queue("d", i64::MAX), i64::MAX);
+        assert_eq!(queue.seconds_left("d", i64::MIN), Some(i64::MAX));
     }
 }

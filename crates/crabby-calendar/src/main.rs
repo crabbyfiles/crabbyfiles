@@ -44,7 +44,7 @@ use crabby_calendar::demo::{demo_store, DEMO_BADGE};
 use crabby_calendar::views::{agenda_view, day_view, month_view, week_view, year_view, DayColumn};
 use crabby_calendar::*;
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::chrome::{DamagePresenter, PresentDecision};
+use crabby_suite_ui::chrome::{theme_from_str, DamagePresenter, PresentDecision};
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y, Text, CRAB as BRAND};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event as WindowEvent, Key, Modifiers, MouseButton, WindowConfig};
@@ -81,7 +81,8 @@ pub(crate) fn read_import_text_capped(
     label: &str,
 ) -> Result<String, String> {
     use std::io::Read as _;
-    let file = std::fs::File::open(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let file = foundation::fs::open_regular_nonblocking(std::path::Path::new(path), true)
+        .map_err(|e| format!("cannot read {path}: {e}"))?;
     if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
         return Err(format!("{path} is not a regular file"));
     }
@@ -3693,11 +3694,8 @@ impl App {
             return;
         }
         if let Some(name) = id.strip_prefix("theme:") {
-            let kind = match name {
-                "light" => ThemeKind::Light,
-                "dark" => ThemeKind::Dark,
-                "glass" => ThemeKind::Glass,
-                _ => return,
+            let Some(kind) = theme_from_str(name) else {
+                return;
             };
             self.set_theme_kind(kind);
             return;
@@ -12158,14 +12156,15 @@ fn export_ics(app: &App, path: &str) -> Result<(), String> {
         .iter()
         .map(|cal| export_file_stem(path, &cal.id, ".ics"))
         .collect();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for file in &files {
-        if seen.contains(&file.to_ascii_lowercase()) || path_is_store(app, file) {
+        // Fold once per file (was twice) and hash-lookup
+        // instead of a linear scan per calendar.
+        if !seen.insert(file.to_ascii_lowercase()) || path_is_store(app, file) {
             return Err(format!(
                 "calendar ids collide on export file {file}; refusing to overwrite"
             ));
         }
-        seen.push(file.to_ascii_lowercase());
     }
     for (cal, file) in app.store.calendars.iter().zip(&files) {
         write_file_atomic(file, &write_ics(cal, &app.store.events, stamp))?;
@@ -12203,14 +12202,15 @@ fn export_jscalendar(app: &App, path: &str) -> Result<(), String> {
         .iter()
         .map(|cal| export_file_stem(path, &cal.id, ".json"))
         .collect();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for file in &files {
-        if seen.contains(&file.to_ascii_lowercase()) || path_is_store(app, file) {
+        // Fold once per file (was twice) and hash-lookup
+        // instead of a linear scan per calendar.
+        if !seen.insert(file.to_ascii_lowercase()) || path_is_store(app, file) {
             return Err(format!(
                 "calendar ids collide on export file {file}; refusing to overwrite"
             ));
         }
-        seen.push(file.to_ascii_lowercase());
     }
     for (cal, file) in app.store.calendars.iter().zip(&files) {
         let events: Vec<Event> = app

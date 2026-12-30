@@ -93,14 +93,7 @@ fn extend_warnings(warnings: &mut Vec<String>, more: Vec<String>) {
 
 /// Truncate `text` to at most `max` bytes on a char boundary.
 fn truncate_bytes(text: &str, max: usize) -> &str {
-    if text.len() <= max {
-        return text;
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
+    foundation::text::truncate_bytes(text, max)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

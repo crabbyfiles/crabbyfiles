@@ -170,10 +170,10 @@ fn decode_tar_member(bytes: &[u8], compression: &str, cap: u64) -> Result<Vec<u8
     let inner = match compression {
         "none" => bytes.to_vec(),
         "gzip" => crate::tar::gunzip_capped(bytes, limit)?,
-        "bzip2" => crate::bzip2::decode_bzip2(bytes)?,
-        "xz" => crate::xz::decode_xz(bytes)?,
-        "lzma" => crate::lzma::decode_lzma_alone(bytes)?,
-        "zstd" => crate::zstd::decode_zstd(bytes)?,
+        "bzip2" => crate::bzip2::decode_bzip2_capped(bytes, limit)?,
+        "xz" => crate::xz::decode_xz_capped(bytes, limit)?,
+        "lzma" => crate::lzma::decode_lzma_alone_capped(bytes, limit)?,
+        "zstd" => crate::zstd::decode_zstd_capped(bytes, limit)?,
         _ => return Err(ArchiveError::Unsupported("deb member compression")),
     };
     if inner.len() as u64 > cap {
@@ -540,6 +540,11 @@ pub fn verify_deb_md5sums(data: &[u8]) -> Result<Option<DebMd5Report>> {
     };
     let text = std::str::from_utf8(&raw).map_err(|_| invalid("deb md5sums not UTF-8"))?;
     let mut expected: Vec<(String, String)> = Vec::new();
+    // Duplicate detection by set, not a rescan per line: a
+    // hostile md5sums at the 100k-line cap must not make
+    // verification quadratic. The error still fires at the
+    // first duplicate line, after that line's own validation.
+    let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     for line in text.lines() {
         let line = line.trim_end();
         if line.is_empty() {
@@ -569,19 +574,28 @@ pub fn verify_deb_md5sums(data: &[u8]) -> Result<Option<DebMd5Report>> {
         {
             return Err(invalid("deb md5sums path"));
         }
-        if expected.iter().any(|(_, p)| p == path) {
+        if !seen_paths.insert(path.to_string()) {
             return Err(invalid("duplicate deb md5sums path"));
         }
         expected.push((hash.to_ascii_lowercase(), path.to_string()));
     }
     let entries = crate::tar::list_tar(&parsed.payload_tar)?;
+    // First eligible payload entry per normalized path,
+    // indexed once instead of rescanning (and re-trimming)
+    // the whole listing per expected path. `or_insert`
+    // keeps first-eligible-wins, exactly the old `find`.
+    let mut first_file: std::collections::HashMap<&str, &TarEntry> =
+        std::collections::HashMap::new();
+    for entry in &entries {
+        if !entry.is_dir() && entry.kind == crate::tar::TarKind::File {
+            first_file
+                .entry(entry.name.trim_start_matches("./"))
+                .or_insert(entry);
+        }
+    }
     let mut report = DebMd5Report::default();
     for (hash, path) in expected {
-        let found = entries.iter().find(|e| {
-            !e.is_dir()
-                && e.kind == crate::tar::TarKind::File
-                && e.name.trim_start_matches("./") == path
-        });
+        let found = first_file.get(path.as_str()).copied();
         match found {
             Some(entry) => {
                 let bytes = crate::tar::read_tar_entry(&parsed.payload_tar, entry)?;
@@ -817,5 +831,78 @@ mod tests {
         assert_eq!(report.mismatched, ["usr/share/demo/a.txt"]);
         assert_eq!(report.missing, ["usr/share/demo/gone.txt"]);
         assert!(!report.is_clean());
+    }
+
+    #[test]
+    fn md5sums_indexed_lookup_semantics() {
+        // Build a deb whose payload has a symlink and a
+        // duplicate file at the md5sums path: the first
+        // eligible regular file wins, exactly the old find.
+        let build = |md5sums: &[u8]| -> Vec<u8> {
+            let mut cw = crate::tar::TarWriter::new();
+            cw.add_file("./control", CONTROL.as_bytes(), 0o644, 0);
+            cw.add_file("./md5sums", md5sums, 0o644, 0);
+            let control_tar = cw.finish();
+            let mut dw = crate::tar::TarWriter::new();
+            dw.add_symlink("./usr/share/demo/a.txt", "elsewhere", 0);
+            dw.add_file("./usr/share/demo/a.txt", b"alpha", 0o644, 0);
+            dw.add_file("./usr/share/demo/a.txt", b"beta!", 0o644, 0);
+            dw.add_file("./usr/share/demo/b.txt", b"bravo", 0o644, 0);
+            let data_tar = dw.finish();
+            let mut out = b"!<arch>\n".to_vec();
+            for (name, bytes) in [
+                ("debian-binary", &b"2.0\n"[..]),
+                ("control.tar", &control_tar[..]),
+                ("data.tar", &data_tar[..]),
+            ] {
+                out.extend_from_slice(
+                    format!(
+                        "{name:<16}{:<12}{:<6}{:<6}{:<8o}{:<10}`\n",
+                        0,
+                        0,
+                        0,
+                        0o100644,
+                        bytes.len()
+                    )
+                    .as_bytes(),
+                );
+                out.extend_from_slice(bytes);
+                if bytes.len() % 2 == 1 {
+                    out.push(b'\n');
+                }
+            }
+            out
+        };
+        let md5 = |bytes: &[u8]| crate::sha256::to_hex(&crate::smb::md5(bytes));
+        // Order preserved across missing/mismatched; case
+        // variants are distinct paths (A.txt is missing).
+        let sums = format!(
+            "{}  usr/share/demo/gone.txt\n{}  usr/share/demo/b.txt\n{}  usr/share/demo/a.txt\n{}  usr/share/demo/A.txt\n",
+            md5(b"gone"),
+            md5(b"wrong"),
+            md5(b"alpha"),
+            md5(b"alpha"),
+        );
+        let report = verify_deb_md5sums(&build(sums.as_bytes()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.checked, 2);
+        assert_eq!(report.mismatched, ["usr/share/demo/b.txt"]);
+        assert_eq!(
+            report.missing,
+            ["usr/share/demo/gone.txt", "usr/share/demo/A.txt"]
+        );
+        // Duplicate expected path refused, including the
+        // "./"-spelled twin of an earlier line.
+        let dup = format!(
+            "{}  usr/share/demo/a.txt\n{}  ./usr/share/demo/a.txt\n",
+            md5(b"alpha"),
+            md5(b"alpha"),
+        );
+        assert!(verify_deb_md5sums(&build(dup.as_bytes())).is_err());
+        // Empty md5sums verifies clean with nothing checked.
+        let report = verify_deb_md5sums(&build(b"")).unwrap().unwrap();
+        assert_eq!(report.checked, 0);
+        assert!(report.is_clean());
     }
 }

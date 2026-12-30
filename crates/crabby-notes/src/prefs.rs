@@ -220,10 +220,12 @@ impl NotesPrefs {
     /// The saved selection if that note still exists and is in
     /// the resolved view's list; otherwise the first listed note.
     pub fn resolve_selected(&self, store: &Store, view: &View, sort: SortOrder) -> Option<Id> {
-        let ids: Vec<Id> = store.list_sorted(view, sort).iter().map(|n| n.id).collect();
+        // Scan the sorted refs directly; collecting every id
+        // into a second Vec was pure allocation.
+        let listed = store.list_sorted(view, sort);
         match self.selected {
-            Some(Some(id)) if ids.contains(&id) => Some(id),
-            _ => ids.first().copied(),
+            Some(Some(id)) if listed.iter().any(|n| n.id == id) => Some(id),
+            _ => listed.first().map(|n| n.id),
         }
     }
 
@@ -238,12 +240,12 @@ impl NotesPrefs {
         sort: SortOrder,
         selected: Option<Id>,
     ) -> usize {
-        let ids: Vec<Id> = store.list_sorted(view, sort).iter().map(|n| n.id).collect();
-        if ids.is_empty() {
+        let listed = store.list_sorted(view, sort);
+        if listed.is_empty() {
             return 0;
         }
-        let mut scroll = self.list_scroll.unwrap_or(0).min(ids.len() - 1);
-        if let Some(index) = selected.and_then(|id| ids.iter().position(|x| *x == id)) {
+        let mut scroll = self.list_scroll.unwrap_or(0).min(listed.len() - 1);
+        if let Some(index) = selected.and_then(|id| listed.iter().position(|n| n.id == id)) {
             if index < scroll {
                 scroll = index;
             } else if index >= scroll + LIST_PAGE_ROWS {

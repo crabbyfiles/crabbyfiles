@@ -134,15 +134,17 @@ impl Omnibox {
         engine: SearchEngine,
     ) {
         let cleaned = clean_display_text(typed, MAX_OMNIBOX_QUERY_CHARS);
-        let truncated = typed.chars().count() > MAX_OMNIBOX_QUERY_CHARS;
-        self.query = cleaned.clone();
+        let truncated =
+            typed.chars().take(MAX_OMNIBOX_QUERY_CHARS + 1).count() > MAX_OMNIBOX_QUERY_CHARS;
         self.highlighted = None;
         self.rows.clear();
         if cleaned.is_empty() || truncated {
+            self.query = cleaned;
             self.open = false;
             return;
         }
         if self.dismissed_for.as_deref() == Some(cleaned.as_str()) {
+            self.query = cleaned;
             self.open = false;
             return;
         }
@@ -161,7 +163,10 @@ impl Omnibox {
             .rows
             .iter()
             .any(|r| matches!(r, OmniboxRow::Visit(s) if s.url == cleaned));
-        if !exact {
+        if exact {
+            self.query = cleaned;
+        } else {
+            self.query = cleaned.clone();
             self.rows.push(OmniboxRow::Search {
                 query: cleaned,
                 engine,
@@ -252,13 +257,18 @@ impl Omnibox {
         {
             return None;
         }
-        let lower = typed.to_ascii_lowercase();
         for row in &self.rows {
             let OmniboxRow::Visit(s) = row else { continue };
             let host = host_of(&s.url)?;
             let host = host.strip_prefix("www.").unwrap_or(host);
-            if host.len() > lower.len() && host.to_ascii_lowercase().starts_with(&lower) {
-                return Some(host[lower.len()..].to_string());
+            // ASCII-case-insensitive prefix test in place: no
+            // lowercased copy of the typed text or of each host.
+            // A byte-prefix match against the typed `str` keeps
+            // `typed.len()` on a char boundary of `host`.
+            if host.len() > typed.len()
+                && host.as_bytes()[..typed.len()].eq_ignore_ascii_case(typed.as_bytes())
+            {
+                return Some(host[typed.len()..].to_string());
             }
         }
         None
@@ -282,6 +292,14 @@ fn host_of(url: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_completion_folds_host_case() {
+        let omni = open("CRABBYF");
+        assert_eq!(omni.inline_completion().as_deref(), Some("iles.com"));
+        let omni = open("crabbyf");
+        assert_eq!(omni.inline_completion().as_deref(), Some("iles.com"));
+    }
 
     fn stores() -> (History, Bookmarks, ReadingList) {
         let mut history = History::new();

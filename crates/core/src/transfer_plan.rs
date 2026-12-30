@@ -580,11 +580,20 @@ pub struct TransferSummary {
 }
 
 impl TransferSummary {
-    /// A plan may execute only when nothing is blocked, the input
-    /// was complete, and known free space suffices. Skips and
-    /// exclusions never block.
+    /// A plan may execute only when nothing is blocked, the
+    /// input, destination snapshot, and listed output were all
+    /// complete, and known free space suffices. Skips and
+    /// exclusions never block. A truncated snapshot hid
+    /// destinations conflict resolution never saw, and a
+    /// truncated listing hides actionable entries
+    /// `confirmed_entries` cannot release, so either one makes
+    /// the preview incomplete (as in organize_plan).
     pub fn can_execute(&self) -> bool {
-        self.blocked == 0 && !self.input_truncated && self.free_space_ok != Some(false)
+        self.blocked == 0
+            && !self.input_truncated
+            && !self.existing_truncated
+            && !self.output_truncated
+            && self.free_space_ok != Some(false)
     }
 }
 
@@ -621,7 +630,7 @@ impl TransferPlanReport {
             buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             buf.extend_from_slice(bytes);
         };
-        field(self.dest_root.to_string_lossy().as_bytes());
+        field(&crate::unicode_norm::path_identity_bytes(&self.dest_root));
         field(self.conflict.label().as_bytes());
         field(self.verify.label().as_bytes());
         field(self.order.label().as_bytes());
@@ -631,12 +640,12 @@ impl TransferPlanReport {
         field(format!("{:?}", self.lanes).as_bytes());
         field(format!("{:?}", self.summary).as_bytes());
         for entry in &self.entries {
-            field(entry.src.to_string_lossy().as_bytes());
-            field(entry.dest.to_string_lossy().as_bytes());
+            field(&crate::unicode_norm::path_identity_bytes(&entry.src));
+            field(&crate::unicode_norm::path_identity_bytes(&entry.dest));
             field(entry.size.to_le_bytes().as_slice());
             field(entry.bytes_to_write.to_le_bytes().as_slice());
             field(entry.action.label().as_bytes());
-            field(entry.rel.to_string_lossy().as_bytes());
+            field(&crate::unicode_norm::path_identity_bytes(&entry.rel));
             field(format!("{:?}", entry.resume_rejected).as_bytes());
             field(format!("{:?}", entry.sequence).as_bytes());
             field(format!("{:?}", entry.worker).as_bytes());
@@ -652,7 +661,7 @@ impl TransferPlanReport {
             }
         }
         for dir in &self.dirs_to_create {
-            field(dir.to_string_lossy().as_bytes());
+            field(&crate::unicode_norm::path_identity_bytes(dir));
         }
         field(self.summary.actionable.to_le_bytes().as_slice());
         field(self.summary.blocked.to_le_bytes().as_slice());
@@ -693,13 +702,64 @@ impl TransferPlanReport {
     }
 }
 
-/// Case-insensitive destination key (Explorer semantics on every
-/// platform), with `/` separators regardless of host.
+/// Destination identity key (Explorer semantics on every
+/// platform): canonical/case folding and Windows trailing
+/// dot/space trim per component, so NFC and NFD spellings of
+/// one destination -- and an existing `notes. ` beside a
+/// planned `notes` -- collide here instead of on the volume.
+/// Lowercase-only keys missed both.
 fn dest_key(rel: &Path) -> String {
-    rel.components()
-        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-        .collect::<Vec<_>>()
-        .join("/")
+    crate::unicode_norm::path_equivalence_key(rel)
+}
+
+/// A snapshot row is usable for collision purposes even when
+/// its name is not a legal *planned* name: an existing
+/// `notes. ` or `CON.txt` still occupies its Windows-equivalent
+/// name. Only escaping/absolute/over-long rows are dropped.
+/// `.` components and in-root `a/..` pairs are normalized
+/// lexically first: a snapshot spelled `./notes. ` or
+/// `a/../notes` occupies the same destination as `notes`, and
+/// dropping the row let a planned `notes` copy over it. A `..`
+/// that would escape the destination root still drops the row
+/// (it names something outside the snapshot's root).
+fn normalized_existing_rel(rel: &Path) -> Option<PathBuf> {
+    if rel.as_os_str().is_empty() || rel.is_absolute() {
+        return None;
+    }
+    if rel.as_os_str().len() > MAX_TRANSFER_PATH_BYTES {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(name) => out.push(name),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let depth = out.components().count();
+    if depth == 0 || depth > MAX_TRANSFER_DEPTH {
+        return None;
+    }
+    Some(out)
+}
+
+/// Proper-ancestor destination keys of `rel` (every parent
+/// component prefix), for parent-component conflict checks.
+fn ancestor_keys(rel: &Path) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut ancestor = PathBuf::new();
+    let components: Vec<_> = rel.components().collect();
+    for component in &components[..components.len().saturating_sub(1)] {
+        ancestor.push(component.as_os_str());
+        keys.push(dest_key(&ancestor));
+    }
+    keys
 }
 
 /// A relative path is usable only when every component is a normal,
@@ -841,19 +901,25 @@ fn checkpoints(start: u64, size: u64, interval: u64) -> Vec<u64> {
     out
 }
 
-/// `name (n).ext` sibling of `rel`, Explorer style. A leading dot
-/// is a hidden marker, not an extension separator.
-fn rename_suffixed(rel: &Path, n: u32) -> PathBuf {
-    let name = rel
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => (&name[..i], &name[i..]),
-        _ => (name.as_str(), ""),
-    };
-    let suffix = format!(" ({n}){ext}");
-    let budget = 255usize.saturating_sub(suffix.len());
+/// Fitted `(stem, extension)` for a rename-suffix candidate
+/// whose counter ` (n)` is `counter_len` bytes: the extension
+/// (and then the stem) is shortened on a char boundary so the
+/// candidate always fits the 255-byte component limit, never
+/// leaving a trailing dot/space Windows would strip, a leading
+/// space name validation rejects, or an empty stem. The fit
+/// depends only on the counter's digit width, which is what
+/// makes the family key below well-defined per width.
+fn fitted_rename_parts(stem: &str, ext: &str, counter_len: usize) -> (String, String) {
+    let ext_budget = 255usize.saturating_sub(counter_len + 1);
+    let mut ext_fit = ext;
+    while ext_fit.len() > ext_budget {
+        ext_fit = &ext_fit[..ext_fit.len() - 1];
+        while !ext_fit.is_empty() && !ext.is_char_boundary(ext_fit.len()) {
+            ext_fit = &ext_fit[..ext_fit.len() - 1];
+        }
+    }
+    let ext_fit = ext_fit.trim_end_matches(['.', ' ']);
+    let budget = 255usize.saturating_sub(counter_len + ext_fit.len());
     let mut stem_fit = stem;
     while stem_fit.len() > budget {
         stem_fit = &stem_fit[..stem_fit.len() - 1];
@@ -861,7 +927,60 @@ fn rename_suffixed(rel: &Path, n: u32) -> PathBuf {
             stem_fit = &stem_fit[..stem_fit.len() - 1];
         }
     }
-    let renamed = format!("{stem_fit}{suffix}");
+    let mut stem_fit = stem_fit.trim_start_matches(' ');
+    while stem_fit.ends_with(['.', ' ']) {
+        stem_fit = &stem_fit[..stem_fit.len() - 1];
+    }
+    let stem_fit = if stem_fit.is_empty() {
+        &"item"[..budget.min(4)]
+    } else {
+        stem_fit
+    };
+    (stem_fit.to_string(), ext_fit.to_string())
+}
+
+fn rename_stem_ext(rel: &Path) -> (String, String) {
+    let name = rel
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match name.rfind('.') {
+        Some(i) if i > 0 => (name[..i].to_string(), name[i..].to_string()),
+        _ => (name, String::new()),
+    }
+}
+
+/// Rename-suffix hint families for `rel`, one per counter digit
+/// width (index 0 = one digit). Distinct long names whose
+/// stems truncate to the same fitted candidate share a family
+/// even though their original destinations differ; keying the
+/// hint by the original destination restarted probing at
+/// suffix 1 for every such name, which is quadratic in the
+/// batch. Families are per digit width because the fitted
+/// stem shrinks as the counter widens, so names that are
+/// distinct at one width can merge at the next.
+fn rename_family_keys(rel: &Path) -> Vec<String> {
+    let (stem, ext) = rename_stem_ext(rel);
+    let parent_key = rel.parent().map(dest_key).unwrap_or_default();
+    (1..=4usize)
+        .map(|width| {
+            let (stem_fit, ext_fit) = fitted_rename_parts(&stem, &ext, width + 3);
+            format!(
+                "{parent_key}\u{1}{}\u{1}{}",
+                crate::unicode_norm::equivalence_key(&stem_fit),
+                crate::unicode_norm::equivalence_key(&ext_fit)
+            )
+        })
+        .collect()
+}
+
+/// `name (n).ext` sibling of `rel`, Explorer style. A leading dot
+/// is a hidden marker, not an extension separator.
+fn rename_suffixed(rel: &Path, n: u32) -> PathBuf {
+    let (stem, ext) = rename_stem_ext(rel);
+    let counter = format!(" ({n})");
+    let (stem_fit, ext_fit) = fitted_rename_parts(&stem, &ext, counter.len());
+    let renamed = format!("{stem_fit}{counter}{ext_fit}");
     match rel.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(renamed),
         _ => PathBuf::from(renamed),
@@ -896,14 +1015,19 @@ pub fn plan_transfer(
     let mut existing_by_key: HashMap<String, &ExistingDest> = HashMap::new();
     let mut existing_dirs: HashSet<String> = HashSet::new();
     let mut existing_non_dirs: HashSet<String> = HashSet::new();
+    // Proper ancestors of snapshot rows: a file candidate whose
+    // destination is one of these would have to replace a
+    // folder the snapshot proves exists.
+    let mut existing_ancestors: HashSet<String> = HashSet::new();
     for entry in existing {
-        if !valid_rel(&entry.rel) {
+        let Some(normalized) = normalized_existing_rel(&entry.rel) else {
             continue;
-        }
-        let key = dest_key(&entry.rel);
+        };
+        let key = dest_key(&normalized);
         if existing_by_key.contains_key(&key) {
             continue; // first snapshot row wins, wholly
         }
+        existing_ancestors.extend(ancestor_keys(&normalized));
         existing_by_key.insert(key.clone(), entry);
         match entry.kind {
             TransferKind::Dir => {
@@ -927,9 +1051,54 @@ pub fn plan_transfer(
         summary.input_truncated = true;
     }
     summary.candidates = ordered.len();
+    // Entry index = ordered-candidate index (one entry pushed
+    // per candidate, in order); see PriorityThenLargest.
+    let priorities: Vec<i32> = ordered.iter().map(|c| c.priority).collect();
+    // Proper ancestors of every eligible candidate, computed
+    // before the planning loop: a descendant candidate proves
+    // its ancestors must be folders no matter where source
+    // ordering places it relative to a rename-suffix
+    // resolution. Judging only ancestors claimed *so far*
+    // let a colliding file processed first rename onto
+    // `a (1).txt` and then blocked the later `a (1).txt/sub`
+    // descendant, while the reverse source order skipped to
+    // `a (2).txt` and executed. Excluded, invalid, over-long
+    // -source, and source-equals-destination candidates are
+    // never planned and never block, so they prove nothing.
+    let candidate_ancestors: HashSet<String> = ordered
+        .iter()
+        .filter(|candidate| {
+            !candidate.protected
+                && !(candidate.hidden && !options.include_hidden)
+                && matches!(candidate.kind, TransferKind::File | TransferKind::Dir)
+                && valid_rel(&candidate.rel)
+                && (candidate.kind == TransferKind::Dir
+                    || (candidate.src.as_os_str().len() <= MAX_TRANSFER_PATH_BYTES
+                        && options.dest_root.join(&candidate.rel) != candidate.src))
+        })
+        .flat_map(|candidate| ancestor_keys(&candidate.rel))
+        .collect();
 
     let mut entries: Vec<PlannedTransfer> = Vec::new();
     let mut claimed: HashSet<String> = HashSet::new();
+    // Smallest rename suffix not yet known taken, per fitted
+    // candidate family (see `rename_family_keys`).
+    // `claimed`/existing only grow during the plan, so the
+    // smallest free suffix for one family is monotonic;
+    // restarting the scan at 1 for every candidate was
+    // quadratic when many candidates shared a taken name
+    // family -- including distinct long names that only merge
+    // once truncation fits them to the same candidate.
+    let mut rename_hints: HashMap<String, u32> = HashMap::new();
+    let mut claimed_dirs: HashSet<String> = HashSet::new();
+    // File destinations claimed so far (including rename-suffix
+    // resolutions), and proper ancestors of every claimed
+    // destination. A candidate under a claimed file, and a file
+    // candidate over claimed descendants, can never execute:
+    // no folder can be created under a file, and a file copy
+    // cannot land on a folder the plan also creates.
+    let mut claimed_files: HashSet<String> = HashSet::new();
+    let mut claimed_ancestors: HashSet<String> = HashSet::new();
     let mut dirs_needed: BTreeSet<PathBuf> = BTreeSet::new();
 
     for candidate in ordered {
@@ -968,14 +1137,51 @@ pub fn plan_transfer(
             continue;
         }
         if candidate.kind == TransferKind::Dir {
-            if valid_rel(&candidate.rel)
-                && !existing_dirs.contains(&dest_key(&candidate.rel))
-                && !existing_non_dirs.contains(&dest_key(&candidate.rel))
-            {
-                dirs_needed.insert(options.dest_root.join(&candidate.rel));
-            }
-            entry.action = TransferAction::Excluded(TransferExcludeReason::NotAFile);
             summary.dirs += 1;
+            // A directory candidate that cannot be created
+            // (invalid rel, an existing non-directory at its
+            // destination, or a file candidate already claiming
+            // that destination) blocks the plan instead of
+            // silently vanishing from dirs_to_create while
+            // can_execute stayed true. Claiming the destination
+            // also stops a later file candidate planning a copy
+            // onto the folder this plan creates.
+            let key = dest_key(&candidate.rel);
+            if !valid_rel(&candidate.rel) {
+                entry.action = TransferAction::Blocked(TransferBlockReason::InvalidRelativePath);
+                summary.blocked += 1;
+            } else if ancestor_keys(&candidate.rel)
+                .iter()
+                .any(|a| existing_non_dirs.contains(a) || claimed_files.contains(a))
+            {
+                // A parent component is an existing file or a
+                // file this plan already claims: the folder can
+                // never be created under it.
+                entry.action =
+                    TransferAction::Blocked(TransferBlockReason::DestinationParentIsFile);
+                summary.blocked += 1;
+            } else if existing_non_dirs.contains(&key) {
+                entry.action = TransferAction::Blocked(TransferBlockReason::DestinationNotAFile);
+                summary.blocked += 1;
+            } else if !claimed.insert(key.clone()) {
+                // Duplicate directory (or a file got there
+                // first): only a file claim is a conflict; a
+                // repeated folder is already being created.
+                if claimed_dirs.contains(&key) || existing_dirs.contains(&key) {
+                    entry.action = TransferAction::Excluded(TransferExcludeReason::NotAFile);
+                } else {
+                    entry.action =
+                        TransferAction::Blocked(TransferBlockReason::DuplicateDestination);
+                    summary.blocked += 1;
+                }
+            } else {
+                claimed_dirs.insert(key.clone());
+                claimed_ancestors.extend(ancestor_keys(&candidate.rel));
+                if !existing_dirs.contains(&key) {
+                    dirs_needed.insert(options.dest_root.join(&candidate.rel));
+                }
+                entry.action = TransferAction::Excluded(TransferExcludeReason::NotAFile);
+            }
             entries.push(entry);
             continue;
         }
@@ -989,19 +1195,15 @@ pub fn plan_transfer(
             continue;
         }
 
-        // A parent component that is an existing file can never
-        // become a directory: block under every policy.
-        let mut parent_is_file = false;
-        let mut ancestor = PathBuf::new();
-        let components: Vec<_> = candidate.rel.components().collect();
-        for component in &components[..components.len().saturating_sub(1)] {
-            ancestor.push(component.as_os_str());
-            if existing_non_dirs.contains(&dest_key(&ancestor)) {
-                parent_is_file = true;
-                break;
-            }
-        }
-        if parent_is_file {
+        // A parent component that is an existing file, or a
+        // file destination this plan already claimed, can never
+        // become a directory: block under every policy. (A
+        // parent that is a claimed *folder* is the intended
+        // file-under-folder-candidate case and stays ready.)
+        if ancestor_keys(&candidate.rel)
+            .iter()
+            .any(|a| existing_non_dirs.contains(a) || claimed_files.contains(a))
+        {
             entry.action = TransferAction::Blocked(TransferBlockReason::DestinationParentIsFile);
             summary.blocked += 1;
             entries.push(entry);
@@ -1015,6 +1217,15 @@ pub fn plan_transfer(
             continue;
         }
         let key = dest_key(&candidate.rel);
+        if claimed_ancestors.contains(&key) || existing_ancestors.contains(&key) {
+            // Claimed (or existing) descendants prove this
+            // destination has to be a folder; a file copy
+            // cannot land on it.
+            entry.action = TransferAction::Blocked(TransferBlockReason::DestinationNotAFile);
+            summary.blocked += 1;
+            entries.push(entry);
+            continue;
+        }
         if !claimed.insert(key.clone()) {
             entry.action = TransferAction::Blocked(TransferBlockReason::DuplicateDestination);
             summary.blocked += 1;
@@ -1091,17 +1302,55 @@ pub fn plan_transfer(
                         }
                     }
                     TransferConflict::RenameSuffix => {
+                        let families = rename_family_keys(&candidate.rel);
                         let mut resolved: Option<PathBuf> = None;
-                        for n in 1..=MAX_TRANSFER_RENAME_SUFFIX {
+                        let mut n = 1u32;
+                        while n <= MAX_TRANSFER_RENAME_SUFFIX {
+                            let width = n.to_string().len();
+                            if let Some(&hint) = rename_hints.get(&families[width - 1]) {
+                                if hint > n {
+                                    n = hint;
+                                    continue;
+                                }
+                            }
                             let candidate_rel = rename_suffixed(&candidate.rel, n);
                             let candidate_key = dest_key(&candidate_rel);
+                            // The resolved destination must also
+                            // not be a folder the plan or the
+                            // snapshot proves exists: a claimed
+                            // or existing descendant under
+                            // `a (1).txt/` makes `a (1).txt` a
+                            // directory, so landing the renamed
+                            // file there can never execute.
+                            // Skip to the next suffix instead.
+                            // The ancestor sets only grow (the
+                            // candidate set is precomputed whole),
+                            // so a suffix skipped here stays taken
+                            // and the family hint stays sound.
                             if !existing_by_key.contains_key(&candidate_key)
                                 && !claimed.contains(&candidate_key)
+                                && !candidate_ancestors.contains(&candidate_key)
+                                && !claimed_ancestors.contains(&candidate_key)
+                                && !existing_ancestors.contains(&candidate_key)
                             {
-                                claimed.insert(candidate_key);
+                                claimed.insert(candidate_key.clone());
+                                claimed_files.insert(candidate_key);
+                                // Every suffix below the claim in
+                                // each width band was probed taken
+                                // or jumped over a hint proving it
+                                // taken, so record that for the
+                                // next family member instead of
+                                // reprobing the band.
+                                for (i, family) in families.iter().enumerate() {
+                                    let band_end = 10u32.pow(i as u32 + 1);
+                                    let next = band_end.min(n.saturating_add(1));
+                                    let hint = rename_hints.entry(family.clone()).or_insert(1);
+                                    *hint = (*hint).max(next);
+                                }
                                 resolved = Some(candidate_rel);
                                 break;
                             }
+                            n += 1;
                         }
                         match resolved {
                             Some(rel) => {
@@ -1109,6 +1358,14 @@ pub fn plan_transfer(
                                 entry.action = TransferAction::RenameTo { dest: rel };
                             }
                             None => {
+                                // Exhaustion is a family verdict:
+                                // later members jump straight past
+                                // each band instead of rescanning.
+                                for (i, family) in families.iter().enumerate() {
+                                    let band_end = 10u32.pow(i as u32 + 1);
+                                    let hint = rename_hints.entry(family.clone()).or_insert(1);
+                                    *hint = (*hint).max(band_end);
+                                }
                                 entry.action = TransferAction::Blocked(
                                     TransferBlockReason::RenameSuffixExhausted,
                                 );
@@ -1142,6 +1399,15 @@ pub fn plan_transfer(
                 }
             }
         }
+
+        // Only an actionable file claims its destination
+        // against later parent/descendant candidates: a file
+        // blocked because its destination is an existing
+        // folder must not block files under that folder, and
+        // skipped/blocked conflicts are already covered by the
+        // existing-file ancestor check.
+        claimed_files.insert(key.clone());
+        claimed_ancestors.extend(ancestor_keys(&candidate.rel));
 
         let start = resume_from.unwrap_or(0);
         entry.bytes_to_write = candidate.size.saturating_sub(start);
@@ -1202,20 +1468,16 @@ pub fn plan_transfer(
                 .then_with(|| entries[a].src.cmp(&entries[b].src))
         }),
         TransferOrder::PriorityThenLargest => {
-            let priority: HashMap<(PathBuf, PathBuf), i32> = candidates
-                .iter()
-                .map(|c| ((c.src.clone(), c.rel.clone()), c.priority))
-                .collect();
+            // Entries are pushed exactly once per ordered
+            // candidate, in order, so entry index = candidate
+            // index. The old form built a map over *all*
+            // candidates (past the input cap) keyed by cloned
+            // path pairs -- duplicate (src, rel) rows collapsed
+            // to the last priority -- and cloned both paths
+            // again on every sort comparison.
             actionable_idx.sort_by(|&a, &b| {
-                let pa = priority
-                    .get(&(entries[a].src.clone(), entries[a].rel.clone()))
-                    .copied()
-                    .unwrap_or(0);
-                let pb = priority
-                    .get(&(entries[b].src.clone(), entries[b].rel.clone()))
-                    .copied()
-                    .unwrap_or(0);
-                pb.cmp(&pa)
+                priorities[b]
+                    .cmp(&priorities[a])
                     .then_with(|| entries[b].bytes_to_write.cmp(&entries[a].bytes_to_write))
                     .then_with(|| entries[a].src.cmp(&entries[b].src))
             });
@@ -2125,5 +2387,362 @@ mod tests {
             "{:?}",
             report.dirs_to_create
         );
+    }
+}
+
+#[cfg(test)]
+mod chief2211_tests {
+    use super::*;
+    fn cand(rel: &str, size: u64) -> TransferCandidate {
+        TransferCandidate::new(PathBuf::from("/src").join(rel), PathBuf::from(rel), size)
+    }
+    #[test]
+    fn chief2211_normalization_and_trailing_equivalence_collide() {
+        // NFC vs NFD destinations are one name on APFS.
+        let report = plan_transfer(
+            &[cand("caf\u{e9}.txt", 1), cand("cafe\u{301}.txt", 1)],
+            &TransferOptions::new(PathBuf::from("/dest")),
+        );
+        assert_eq!(report.summary.blocked, 1, "{:?}", report.entries);
+        // Existing "notes. " is the same Windows name as "notes".
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.existing = vec![ExistingDest::new(PathBuf::from("notes. "), 1)];
+        let report = plan_transfer(&[cand("notes", 2)], &o);
+        assert_eq!(report.summary.blocked, 1, "{:?}", report.entries);
+    }
+    #[test]
+    fn chief2211_truncated_snapshot_or_output_not_executable() {
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.max_listed = 1;
+        let report = plan_transfer(&[cand("a.bin", 1), cand("b.bin", 1)], &o);
+        assert!(report.summary.output_truncated);
+        assert!(!report.can_execute());
+        let mut summary = TransferSummary::default();
+        summary.existing_truncated = true;
+        assert!(!summary.can_execute());
+    }
+    #[test]
+    fn chief2211_rename_suffix_huge_extension_stays_valid() {
+        let long = format!("a.{}", "e".repeat(253));
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.conflict = TransferConflict::RenameSuffix;
+        o.existing = vec![ExistingDest::new(PathBuf::from(&long), 1)];
+        let report = plan_transfer(&[cand(&long, 2)], &o);
+        match &report.entries[0].action {
+            TransferAction::RenameTo { dest } => {
+                let name = dest.file_name().unwrap().to_string_lossy();
+                assert!(name.len() <= 255, "{name}");
+                assert!(validate_new_name(&name).is_ok(), "{name:?}");
+            }
+            other => panic!("expected rename, got {other:?}"),
+        }
+    }
+    #[test]
+    fn chief2211_dir_candidate_conflicts_block() {
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.existing = vec![ExistingDest::new(PathBuf::from("d"), 1)];
+        let mut d = cand("d", 0);
+        d.kind = TransferKind::Dir;
+        let report = plan_transfer(&[d], &o);
+        assert_eq!(report.summary.blocked, 1, "{:?}", report.entries);
+        assert!(!report.can_execute());
+        // File and folder claiming one destination.
+        let mut d = cand("x", 0);
+        d.kind = TransferKind::Dir;
+        d.src = PathBuf::from("/src2/x");
+        let report = plan_transfer(
+            &[d, cand("x", 1)],
+            &TransferOptions::new(PathBuf::from("/dest")),
+        );
+        assert_eq!(report.summary.blocked, 1, "{:?}", report.entries);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn chief2211_token_binds_non_utf8_identity() {
+        use std::os::unix::ffi::OsStringExt;
+        let mk = |b: u8| {
+            let src = PathBuf::from(std::ffi::OsString::from_vec(vec![
+                b'/', b's', b'/', b'a', b,
+            ]));
+            plan_transfer(
+                &[TransferCandidate::new(src, PathBuf::from("a.txt"), 1)],
+                &TransferOptions::new(PathBuf::from("/dest")),
+            )
+        };
+        assert_ne!(mk(0xff).confirmation_token(), mk(0xfe).confirmation_token());
+    }
+
+    #[test]
+    fn chief2211_truncation_family_flood_resolves() {
+        // Distinct 255-byte names whose stems truncate to one
+        // fitted candidate family, each colliding with an
+        // existing entry. Hinting by the original destination
+        // restarted probing at suffix 1 per name (quadratic:
+        // ~42s at this size in debug); the family hint keeps
+        // resolution linear.
+        let n = 800usize;
+        let name = |i: usize| format!("{}{i:04}.txt", "x".repeat(247));
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.conflict = TransferConflict::RenameSuffix;
+        o.existing = (0..n)
+            .map(|i| ExistingDest::new(PathBuf::from(name(i)), 1))
+            .collect();
+        let candidates: Vec<_> = (0..n).map(|i| cand(&name(i), 2)).collect();
+        let report = plan_transfer(&candidates, &o);
+        assert_eq!(report.summary.rename_to, n, "{:?}", report.summary);
+        assert_eq!(report.summary.blocked, 0);
+        assert!(report.can_execute());
+        let dests: std::collections::HashSet<_> =
+            report.entries.iter().map(|e| e.dest.clone()).collect();
+        assert_eq!(dests.len(), n, "resolved destinations must be distinct");
+        for e in &report.entries {
+            let file = e.dest.file_name().unwrap().to_string_lossy();
+            assert!(file.len() <= 255, "{file}");
+        }
+    }
+    #[test]
+    fn chief2211_parent_component_conflicts_block() {
+        let dir = |src: &str, rel: &str| {
+            let mut d = TransferCandidate::new(PathBuf::from(src), PathBuf::from(rel), 0);
+            d.kind = TransferKind::Dir;
+            d
+        };
+        let file = |src: &str, rel: &str| {
+            TransferCandidate::new(PathBuf::from(src), PathBuf::from(rel), 1)
+        };
+        let opts = || TransferOptions::new(PathBuf::from("/dest"));
+        // (a) Folder candidate under an existing file.
+        let mut o = opts();
+        o.existing = vec![ExistingDest::new(PathBuf::from("d"), 1)];
+        let report = plan_transfer(&[dir("/src/d/sub", "d/sub")], &o);
+        assert_eq!(report.summary.blocked, 1, "{:?}", report.entries);
+        assert!(
+            report.dirs_to_create.is_empty(),
+            "{:?}",
+            report.dirs_to_create
+        );
+        assert!(!report.can_execute());
+        // (b) File candidates x and x/sub, either order.
+        for candidates in [
+            vec![file("/src/x", "x"), file("/src/x/sub", "x/sub")],
+            vec![file("/aaa/x/sub", "x/sub"), file("/src/x", "x")],
+        ] {
+            let report = plan_transfer(&candidates, &opts());
+            assert_eq!(report.summary.blocked, 1, "{:?}", report.entries);
+            assert_eq!(report.summary.actionable, 1);
+            assert!(!report.can_execute());
+        }
+        // (c) File x with folder candidate x/sub, either order.
+        for candidates in [
+            vec![file("/src/x", "x"), dir("/src/x/sub", "x/sub")],
+            vec![dir("/aaa/x/sub", "x/sub"), file("/src/x", "x")],
+        ] {
+            let report = plan_transfer(&candidates, &opts());
+            assert_eq!(report.summary.blocked, 1, "{:?}", report.entries);
+            assert!(!report.can_execute());
+        }
+        // Intended: a file under a folder candidate stays ready.
+        let report = plan_transfer(
+            &[dir("/src/x", "x"), file("/src/x/sub.txt", "x/sub.txt")],
+            &opts(),
+        );
+        assert_eq!(report.summary.blocked, 0, "{:?}", report.entries);
+        assert_eq!(report.summary.actionable, 1);
+        assert!(report.can_execute());
+        assert!(report.dirs_to_create.contains(&PathBuf::from("/dest/x")));
+    }
+    #[test]
+    fn remy_2495_rename_suffix_skips_ancestor_destinations() {
+        // Claimed descendant: `a (1).txt/sub` proves
+        // `a (1).txt` must be a folder, so renaming the
+        // colliding `a.txt` must skip to `a (2).txt` instead
+        // of landing on the folder the plan creates.
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.conflict = TransferConflict::RenameSuffix;
+        o.existing = vec![ExistingDest::new(PathBuf::from("a.txt"), 1)];
+        let report = plan_transfer(&[cand("a (1).txt/sub", 1), cand("a.txt", 2)], &o);
+        assert_eq!(report.summary.blocked, 0, "{:?}", report.entries);
+        assert!(report.can_execute(), "{:?}", report.entries);
+        assert!(
+            report
+                .dirs_to_create
+                .contains(&PathBuf::from("/dest/a (1).txt")),
+            "{:?}",
+            report.dirs_to_create
+        );
+        let renamed = report
+            .entries
+            .iter()
+            .find(|e| e.rel == PathBuf::from("a.txt"))
+            .expect("a.txt entry");
+        assert_eq!(
+            renamed.action,
+            TransferAction::RenameTo {
+                dest: PathBuf::from("a (2).txt")
+            },
+            "{:?}",
+            report.entries
+        );
+        // Reversed source order: the colliding `a.txt` is
+        // planned before the descendant candidate, but the
+        // descendant still proves `a (1).txt` is a folder, so
+        // the rename must skip it exactly as above instead of
+        // landing there and blocking the descendant.
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.conflict = TransferConflict::RenameSuffix;
+        o.existing = vec![ExistingDest::new(PathBuf::from("a.txt"), 1)];
+        let report = plan_transfer(
+            &[
+                TransferCandidate::new(PathBuf::from("/aaa/a.txt"), PathBuf::from("a.txt"), 2),
+                cand("a (1).txt/sub", 1),
+            ],
+            &o,
+        );
+        assert_eq!(report.summary.blocked, 0, "{:?}", report.entries);
+        assert!(report.can_execute(), "{:?}", report.entries);
+        assert!(
+            report
+                .dirs_to_create
+                .contains(&PathBuf::from("/dest/a (1).txt")),
+            "{:?}",
+            report.dirs_to_create
+        );
+        let renamed = report
+            .entries
+            .iter()
+            .find(|e| e.rel == PathBuf::from("a.txt"))
+            .expect("a.txt entry");
+        assert_eq!(
+            renamed.action,
+            TransferAction::RenameTo {
+                dest: PathBuf::from("a (2).txt")
+            },
+            "{:?}",
+            report.entries
+        );
+        // Reversed source order with a folder descendant:
+        // same skip, and the folder candidate still claims
+        // `a (1).txt/sub`.
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.conflict = TransferConflict::RenameSuffix;
+        o.existing = vec![ExistingDest::new(PathBuf::from("a.txt"), 1)];
+        let mut folder = cand("a (1).txt/sub", 0);
+        folder.kind = TransferKind::Dir;
+        let report = plan_transfer(
+            &[
+                TransferCandidate::new(PathBuf::from("/aaa/a.txt"), PathBuf::from("a.txt"), 2),
+                folder,
+            ],
+            &o,
+        );
+        assert_eq!(report.summary.blocked, 0, "{:?}", report.entries);
+        assert!(report.can_execute(), "{:?}", report.entries);
+        let renamed = report
+            .entries
+            .iter()
+            .find(|e| e.rel == PathBuf::from("a.txt"))
+            .expect("a.txt entry");
+        assert_eq!(
+            renamed.action,
+            TransferAction::RenameTo {
+                dest: PathBuf::from("a (2).txt")
+            },
+            "{:?}",
+            report.entries
+        );
+        // An excluded descendant is never planned and never
+        // blocks: it proves no folder, so the rename still
+        // lands on the free `a (1).txt`.
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.conflict = TransferConflict::RenameSuffix;
+        o.existing = vec![ExistingDest::new(PathBuf::from("a.txt"), 1)];
+        let mut excluded = cand("a (1).txt/sub", 1);
+        excluded.protected = true;
+        let report = plan_transfer(&[cand("a.txt", 2), excluded], &o);
+        assert_eq!(report.summary.blocked, 0, "{:?}", report.entries);
+        assert!(report.can_execute(), "{:?}", report.entries);
+        let renamed = report
+            .entries
+            .iter()
+            .find(|e| e.rel == PathBuf::from("a.txt"))
+            .expect("a.txt entry");
+        assert_eq!(
+            renamed.action,
+            TransferAction::RenameTo {
+                dest: PathBuf::from("a (1).txt")
+            },
+            "{:?}",
+            report.entries
+        );
+        // Existing descendant: snapshot rows `a.txt` plus
+        // `a (1).txt/sub` prove the same folder exists.
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.conflict = TransferConflict::RenameSuffix;
+        o.existing = vec![
+            ExistingDest::new(PathBuf::from("a.txt"), 1),
+            ExistingDest::new(PathBuf::from("a (1).txt/sub"), 1),
+        ];
+        let report = plan_transfer(&[cand("a.txt", 2)], &o);
+        assert_eq!(report.summary.blocked, 0, "{:?}", report.entries);
+        assert!(report.can_execute(), "{:?}", report.entries);
+        assert_eq!(
+            report.entries[0].action,
+            TransferAction::RenameTo {
+                dest: PathBuf::from("a (2).txt")
+            },
+            "{:?}",
+            report.entries
+        );
+        // Both suffixes proven folders: skip both.
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.conflict = TransferConflict::RenameSuffix;
+        o.existing = vec![
+            ExistingDest::new(PathBuf::from("a.txt"), 1),
+            ExistingDest::new(PathBuf::from("a (1).txt/sub"), 1),
+            ExistingDest::new(PathBuf::from("a (2).txt/sub"), 1),
+        ];
+        let report = plan_transfer(&[cand("a.txt", 2)], &o);
+        assert_eq!(
+            report.entries[0].action,
+            TransferAction::RenameTo {
+                dest: PathBuf::from("a (3).txt")
+            },
+            "{:?}",
+            report.entries
+        );
+        // Benign: a free `a (1).txt` still resolves there.
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.conflict = TransferConflict::RenameSuffix;
+        o.existing = vec![ExistingDest::new(PathBuf::from("a.txt"), 1)];
+        let report = plan_transfer(&[cand("a.txt", 2)], &o);
+        assert_eq!(
+            report.entries[0].action,
+            TransferAction::RenameTo {
+                dest: PathBuf::from("a (1).txt")
+            },
+            "{:?}",
+            report.entries
+        );
+    }
+    #[test]
+    fn chief2211_snapshot_dot_and_dotdot_spellings_collide() {
+        for spelling in ["./notes. ", "a/../notes", "./a/../notes"] {
+            let mut o = TransferOptions::new(PathBuf::from("/dest"));
+            o.existing = vec![ExistingDest::new(PathBuf::from(spelling), 1)];
+            let report = plan_transfer(&[cand("notes", 2)], &o);
+            assert_eq!(
+                report.summary.blocked, 1,
+                "existing {spelling:?} must occupy notes: {:?}",
+                report.entries
+            );
+            assert!(!report.can_execute());
+        }
+        // An escaping row names something outside the root and
+        // still drops, leaving the planned name free.
+        let mut o = TransferOptions::new(PathBuf::from("/dest"));
+        o.existing = vec![ExistingDest::new(PathBuf::from("../notes"), 1)];
+        let report = plan_transfer(&[cand("notes", 2)], &o);
+        assert_eq!(report.summary.blocked, 0, "{:?}", report.entries);
+        assert!(report.can_execute());
     }
 }

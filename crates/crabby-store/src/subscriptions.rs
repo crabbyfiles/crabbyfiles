@@ -18,52 +18,21 @@ pub const MAX_BYTES: usize = 256 * 1024;
 pub const MAX_ENTRIES: usize = 500;
 
 fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
-    if text.trim().is_empty() || text.trim() != text {
-        return Err(format!("{what} is empty or padded"));
-    }
-    if text.chars().count() > max {
-        return Err(format!("{what} over {max} chars; refusing"));
-    }
-    if text
-        .chars()
-        .any(|c| c.is_control() || crate::is_format_char(c) || c == '|' || c == ';')
-    {
-        return Err(format!("{what} holds control or separator characters"));
-    }
-    let lower = text.to_ascii_lowercase();
-    for marker in ["password=", "token=", "secret=", "api_key=", "private key"] {
-        if lower.contains(marker) {
-            return Err(format!(
-                "{what} carries {marker} material; refusing to store secrets"
-            ));
-        }
-    }
-    Ok(())
+    foundation::text::valid_store_text_short(text, what, max)
 }
 #[allow(dead_code)]
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    crate::parse_canonical_u64(text)
-        .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
+    foundation::text::parse_canonical_u64_field(text, what)
 }
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 fn unesc(text: &str) -> Result<String, String> {
     crate::unesc_canonical(text, false)
 }
 #[allow(dead_code)]
 fn one_of(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
-    if allowed.contains(&value) {
-        Ok(())
-    } else {
-        Err(format!(
-            "{what} {value:?} wants one of {}; refusing",
-            allowed.join("|")
-        ))
-    }
+    foundation::text::one_of_field(value, allowed, what)
 }
 
 pub const PERIODS: [&str; 3] = ["monthly", "yearly", "lifetime"];
@@ -221,12 +190,16 @@ impl SubscriptionsBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} subscriptions; refusing"));
         }
-        for (i, entry) in self.entries.iter().enumerate() {
+        // Folded-pair seen-set instead of rescanning prior
+        // entries per entry; error order/message unchanged.
+        let mut seen: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        for entry in &self.entries {
             entry.validate()?;
-            if self.entries[..i].iter().any(|e| {
-                e.app_id.eq_ignore_ascii_case(&entry.app_id)
-                    && e.plan.eq_ignore_ascii_case(&entry.plan)
-            }) {
+            if !seen.insert((
+                entry.app_id.to_ascii_lowercase(),
+                entry.plan.to_ascii_lowercase(),
+            )) {
                 return Err(format!(
                     "subscription {:?} plan {:?} is recorded twice; refusing duplicate",
                     entry.app_id, entry.plan
@@ -516,6 +489,14 @@ impl SubscriptionsBook {
         out
     }
     pub fn decode(text: &str) -> Result<SubscriptionsBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("subscription file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-subscriptions v1") {
             return Err("subscription file has an unknown header".into());
@@ -575,6 +556,26 @@ pub fn load_subscriptions(dir: &Path) -> Result<Option<SubscriptionsBook>, Strin
 }
 pub fn save_subscriptions(dir: &Path, book: &SubscriptionsBook) -> Result<PathBuf, String> {
     book.validate()?;
+    // Round-trip guard: validate() caps counts/fields, not
+    // encoded length, and spec-encoded fields containing
+    // '|' pass validate but fail decode. Never replace a
+    // good file with one the loader would refuse.
+    // Equality alone can be semantic (a version spelled
+    // 1.2 vs 1.2.0), so also require the byte fixed
+    // point, and write this checked `encoded` binding
+    // exactly rather than re-encoding at write time.
+    let encoded = book.encode();
+    if encoded.len() > MAX_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_BYTES}-byte load cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
+    match SubscriptionsBook::decode(&encoded) {
+        Ok(round_trip) if round_trip == *book && round_trip.encode() == encoded => {}
+        Ok(_) => return Err("book does not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("book is invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = subscriptions_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -601,8 +602,7 @@ pub fn save_subscriptions(dir: &Path, book: &SubscriptionsBook) -> Result<PathBu
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -696,5 +696,36 @@ mod tests {
             assert!(save_subscriptions(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        let over = "x".repeat(MAX_BYTES + 1);
+        assert_eq!(
+            SubscriptionsBook::decode(&over).unwrap_err(),
+            "subscription file is too large"
+        );
+        let at = "x".repeat(MAX_BYTES);
+        assert_ne!(
+            SubscriptionsBook::decode(&at).unwrap_err(),
+            "subscription file is too large"
+        );
+    }
+    #[test]
+    fn chief1441_validate_folded_pair_duplicate() {
+        let mut book = SubscriptionsBook::demo();
+        let mut dup = book.entries[0].clone();
+        dup.app_id = dup.app_id.to_ascii_uppercase();
+        dup.plan = dup.plan.to_ascii_uppercase();
+        book.entries.push(dup);
+        assert!(book
+            .validate()
+            .unwrap_err()
+            .contains("is recorded twice; refusing duplicate"));
+        // Same app, different plan is not a duplicate.
+        let mut book = SubscriptionsBook::demo();
+        let mut other = book.entries[0].clone();
+        other.plan = "chief1441-other-plan".into();
+        book.entries.push(other);
+        book.validate().unwrap();
     }
 }

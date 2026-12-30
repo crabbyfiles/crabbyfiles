@@ -692,7 +692,7 @@ fn rule_instant(year: i64, rule: &Rule, offset_before: i64) -> i64 {
 }
 
 fn is_leap_year(year: i64) -> bool {
-    year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0)
+    foundation::time::days_in_month(year, 2) == 29
 }
 
 /// Weekday of an epoch day, Sunday = 0 (1970-01-01 was Thursday).

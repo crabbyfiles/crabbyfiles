@@ -315,8 +315,14 @@ fn scope_covers(a: &Rule, b: &Rule) -> bool {
 /// (Windows Forward/Limit/Log, Mac Limit/Log/outbound/
 /// remote-scope, Linux app scope, iptables IPv6 remote:
 /// iptables is the IPv4 tool, ip6tables is a different plane
-/// this model does not claim).
+/// this model does not claim). A Forward rule with a remote
+/// scope is likewise unrepresentable in this model: the remote
+/// could be the source or the destination, and cover/effective
+/// claims built on either reading could be wrong.
 pub(crate) fn backend_coherent(r: &Rule) -> bool {
+    if r.direction == Direction::Forward && r.remote.is_some() {
+        return false;
+    }
     match r.backend {
         Backend::None => false,
         Backend::WindowsDefender => {
@@ -327,7 +333,14 @@ pub(crate) fn backend_coherent(r: &Rule) -> bool {
                 && r.direction == Direction::Inbound
                 && r.remote.is_none()
         }
-        Backend::Ufw | Backend::Nftables => r.app.is_none(),
+        // UFW application profiles (OpenSSH, Nginx Full) are a
+        // real app-scoped plane whose port set lives in the
+        // editable profile definition: coherent as app scope
+        // (Possible match, same-profile cover), never guessed
+        // as a port range and never invisible. nftables has
+        // no app scope.
+        Backend::Ufw => true,
+        Backend::Nftables => r.app.is_none(),
         Backend::Iptables => {
             r.app.is_none()
                 && r.remote
@@ -371,7 +384,13 @@ pub fn rule_covers(a: &Rule, b: &Rule) -> bool {
         && a.backend == b.backend
         && a.direction == b.direction
         && profile_covers(a.profile, b.profile)
-        && protocol_covers(a.protocol, b.protocol)
+        // Protocol coverage in packet space, not label space:
+        // a port-scoped Any rule matches exactly TCP+UDP, so a
+        // TCP+UDP rule covers it (and vice versa), which label
+        // coverage (`protocol_covers`) denied in one direction.
+        && proto_mask(a.protocol, a.ports.is_some())
+            & proto_mask(b.protocol, b.ports.is_some())
+            == proto_mask(b.protocol, b.ports.is_some())
         && scope_covers(a, b)
         && remote_contains(a.remote.as_deref(), b.remote.as_deref())
 }
@@ -423,7 +442,7 @@ impl FindingKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RuleFinding {
     pub kind: FindingKind,
     /// Index of the earlier rule.
@@ -431,6 +450,20 @@ pub struct RuleFinding {
     /// Index of the affected later rule.
     pub later: usize,
     pub message: String,
+}
+impl std::fmt::Debug for RuleFinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `message` is a pub field carrying rule names: redact
+        // secrets before capping, never dump it whole.
+        let message =
+            crate::sanitize_untrusted(&crate::bundle::redact_before_cap(&self.message, 256), 256);
+        f.debug_struct("RuleFinding")
+            .field("kind", &self.kind)
+            .field("earlier", &self.earlier)
+            .field("later", &self.later)
+            .field("message", &message)
+            .finish()
+    }
 }
 
 /// Pairwise analysis is inherently O(n^2); cap the work so a hostile
@@ -459,13 +492,16 @@ fn contains_parsed(outer: ParsedRemote, inner: ParsedRemote) -> bool {
     onet.is_ipv4() == inet.is_ipv4() && opfx <= ipfx && mask_ip(inet, opfx) == onet
 }
 
-/// Sanitise a rule name for a finding message: control, bidi/format
-/// and quote characters are escaped (a hostile name must not forge
+/// Sanitise a rule name for a finding message: secrets are
+/// redacted before the cap (a name like `token=...` must not
+/// leak its first 64 chars), control, bidi/format and quote
+/// characters are escaped (a hostile name must not forge
 /// extra finding lines or disguise itself) and the result is capped.
 fn sanitize_name_for_message(name: &str) -> String {
     const MAX: usize = 64;
+    let redacted = crate::bundle::redact_before_cap(name, MAX);
     let mut out = String::new();
-    let mut chars = name.chars();
+    let mut chars = redacted.chars();
     for c in chars.by_ref().take(MAX) {
         if c.is_control() || c == '\'' || c == '\\' || crate::is_identity_format_char(c) {
             out.push_str(&format!("\\u{{{:x}}}", c as u32));
@@ -479,6 +515,214 @@ fn sanitize_name_for_message(name: &str) -> String {
     out
 }
 
+// ------------------------------------------------------------ union cover
+
+/// One cell of a later rule's packet space, for union-coverage
+/// analysis: a rule can be unreachable even when no *single*
+/// earlier rule covers it, if earlier terminal rules jointly
+/// cover it (Allow 80-90 + Allow 91-100 before Block 80-100;
+/// TCP + UDP before TCP+UDP; two /25s before their /24;
+/// Home + Public before All-profiles). Single-cover analysis
+/// reported those as mere order-dependent conflicts, understating
+/// a rule that can never take effect.
+#[derive(Clone, Copy)]
+struct CoverCell {
+    /// Bitmask: Home = 1, Public = 2.
+    profiles: u8,
+    /// Bitmask of concrete protocol atoms: TCP = 1, UDP = 2,
+    /// ICMP = 4, every other IP protocol = 8.
+    protos: u8,
+    ports: (u16, u16),
+    remote: ParsedRemote,
+}
+
+#[derive(Clone, Copy)]
+struct CoverCandidate {
+    idx: usize,
+    cell: CoverCell,
+}
+
+fn profile_mask(p: Profile) -> u8 {
+    match p {
+        Profile::Home => 1,
+        Profile::Public => 2,
+        Profile::All => 3,
+    }
+}
+
+/// Concrete protocol atoms a rule can match. A port-scoped rule
+/// matches only TCP/UDP packets (ICMP and other protocols have
+/// no ports; see `match_state`), so `Any` + ports is TCP+UDP,
+/// while portless `Any` also covers ICMP and other protocols —
+/// TCP + UDP + ICMP therefore never covers portless `Any`.
+fn proto_mask(p: Protocol, has_ports: bool) -> u8 {
+    let mask = match p {
+        Protocol::Tcp => 1,
+        Protocol::Udp => 2,
+        Protocol::TcpUdp => 3,
+        Protocol::Icmp => 4,
+        Protocol::Any => 15,
+    };
+    if has_ports {
+        mask & 3
+    } else {
+        mask
+    }
+}
+
+fn cover_cell(r: &Rule, remote: ParsedRemote) -> CoverCell {
+    CoverCell {
+        profiles: profile_mask(r.profile),
+        protos: proto_mask(r.protocol, r.ports.is_some()),
+        ports: r.ports.unwrap_or((1, u16::MAX)),
+        remote,
+    }
+}
+
+fn cell_covers(cand: &CoverCell, cell: &CoverCell) -> bool {
+    cand.profiles & cell.profiles == cell.profiles
+        && cand.protos & cell.protos == cell.protos
+        && cand.ports.0 <= cell.ports.0
+        && cell.ports.1 <= cand.ports.1
+        && contains_parsed(cand.remote, cell.remote)
+}
+
+fn cell_overlaps(a: &CoverCell, b: &CoverCell) -> bool {
+    a.profiles & b.profiles != 0
+        && a.protos & b.protos != 0
+        && a.ports.0 <= b.ports.1
+        && b.ports.0 <= a.ports.1
+        && (contains_parsed(a.remote, b.remote) || contains_parsed(b.remote, a.remote))
+}
+
+/// Split a remote scope into two halves whose union is the
+/// original. `None` (any address) splits by family; a network
+/// splits into its two subnets. A host route cannot split.
+fn split_remote(remote: ParsedRemote) -> Option<(ParsedRemote, ParsedRemote)> {
+    match remote {
+        None => Some((
+            Some(Some(("0.0.0.0".parse().ok()?, 0))),
+            Some(Some(("::".parse().ok()?, 0))),
+        )),
+        Some(Some((ip, prefix))) => {
+            let max: u8 = if ip.is_ipv4() { 32 } else { 128 };
+            if prefix >= max {
+                return None;
+            }
+            let second = match ip {
+                IpAddr::V4(v4) => IpAddr::V4((u32::from(v4) | (1u32 << (31 - prefix))).into()),
+                IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) | (1u128 << (127 - prefix))).into()),
+            };
+            Some((
+                Some(Some((ip, prefix + 1))),
+                Some(Some((second, prefix + 1))),
+            ))
+        }
+        Some(None) => None,
+    }
+}
+
+/// Exact union-coverage check by recursive cell subdivision:
+/// a cell is covered when one candidate covers it whole, or
+/// both halves of a split along a dimension where some
+/// overlapping candidate is partial are covered. The node
+/// budget bounds the work; exhausting it (or finding an
+/// uncovered sub-cell) means no coverage is claimed — the
+/// check fails closed toward *not* reporting a shadow.
+fn union_covers(
+    cell: CoverCell,
+    cands: &[CoverCandidate],
+    budget: &mut usize,
+    contributors: &mut Vec<usize>,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    if let Some(c) = cands.iter().find(|c| cell_covers(&c.cell, &cell)) {
+        if !contributors.contains(&c.idx) {
+            contributors.push(c.idx);
+        }
+        return true;
+    }
+    let Some(c) = cands.iter().find(|c| cell_overlaps(&c.cell, &cell)) else {
+        return false;
+    };
+    let cand = c.cell;
+    let (mut a, mut b) = (cell, cell);
+    if cand.profiles & cell.profiles != cell.profiles {
+        a.profiles = cell.profiles & cand.profiles;
+        b.profiles = cell.profiles & !cand.profiles;
+    } else if cand.protos & cell.protos != cell.protos {
+        a.protos = cell.protos & cand.protos;
+        b.protos = cell.protos & !cand.protos;
+    } else if cand.ports.0 > cell.ports.0 {
+        // Overlapping but starting inside the cell.
+        a.ports = (cell.ports.0, cand.ports.0 - 1);
+        b.ports = (cand.ports.0, cell.ports.1);
+    } else if cand.ports.1 < cell.ports.1 {
+        a.ports = (cell.ports.0, cand.ports.1);
+        b.ports = (cand.ports.1 + 1, cell.ports.1);
+    } else {
+        // Only the remote scope can still be partial: the
+        // candidate network sits strictly inside the cell's.
+        let Some((r1, r2)) = split_remote(cell.remote) else {
+            return false;
+        };
+        a.remote = r1;
+        b.remote = r2;
+    }
+    union_covers(a, cands, budget, contributors) && union_covers(b, cands, budget, contributors)
+}
+
+/// Candidates considered per later rule and subdivision nodes
+/// per check: both caps only ever *withhold* a union finding,
+/// never mint one, and keep analysis bounded on hostile lists.
+const MAX_UNION_CANDIDATES: usize = 64;
+const MAX_UNION_NODES: usize = 512;
+
+/// If the earlier terminal candidates jointly cover `later`,
+/// return the contributing rule indices (in rule order).
+fn union_contributors(
+    later: &Rule,
+    later_remote: ParsedRemote,
+    cands: &[CoverCandidate],
+) -> Option<Vec<usize>> {
+    let target = cover_cell(later, later_remote);
+    // Cheap necessary conditions first, so the subdivision
+    // only runs when coverage is at least dimensionally
+    // possible: profile/protocol atom unions and the merged
+    // port-interval union must each cover the target's.
+    let profiles = cands.iter().fold(0u8, |m, c| m | c.cell.profiles);
+    let protos = cands.iter().fold(0u8, |m, c| m | c.cell.protos);
+    if profiles & target.profiles != target.profiles || protos & target.protos != target.protos {
+        return None;
+    }
+    let mut intervals: Vec<(u16, u16)> = cands.iter().map(|c| c.cell.ports).collect();
+    intervals.sort_unstable();
+    let mut reach = target.ports.0;
+    for (lo, hi) in intervals {
+        if lo > reach {
+            break;
+        }
+        reach = reach.max(hi.saturating_add(1));
+        if reach > target.ports.1 {
+            break;
+        }
+    }
+    if reach <= target.ports.1 {
+        return None;
+    }
+    let mut budget = MAX_UNION_NODES;
+    let mut contributors = Vec::new();
+    if union_covers(target, cands, &mut budget, &mut contributors) {
+        contributors.sort_unstable();
+        Some(contributors)
+    } else {
+        None
+    }
+}
+
 /// Analyse an ordered rule list. Shadow/conflict findings assume
 /// first-match semantics (ufw/nft/iptables), so they are never
 /// emitted for Windows Defender (block takes precedence over allow
@@ -488,7 +732,13 @@ fn sanitize_name_for_message(name: &str) -> String {
 /// later copy changes nothing. Disabled rules neither shadow nor
 /// are reported. `Log` rules are non-terminal in both positions
 /// (a later Log still logs; it is never "shadowed"), and an earlier
-/// `Limit` covers nothing. At most one finding is reported per
+/// `Limit` covers nothing. On first-match planes a later rule
+/// jointly covered by several earlier terminal rules (split by
+/// port range, protocol, profile, or CIDR) is likewise reported
+/// shadowed/redundant, not merely conflicting; union coverage
+/// is never claimed on Windows/pf, from `Limit`/`Log`
+/// contributors, or past bounded candidate/node caps. At most
+/// one finding is reported per
 /// later rule (the earliest covering rule wins; conflicts are only
 /// reported when nothing fully covers the rule). At most
 /// [`MAX_ANALYZE_RULES`] rules are analysed.
@@ -553,21 +803,44 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
             // (macOS ALF app verdict vs pf port verdict): an
             // app rule between two identical port rules does
             // not make the later copy load-bearing, and vice
-            // versa. Claiming overlap here only suppressed
-            // valid duplicate findings. (No first-match
-            // backend in the model has app scope, so this
-            // cannot mint a false Conflict either.)
-            _ => false,
+            // versa. UFW is the exception: an application
+            // profile IS a port set on the same first-match
+            // plane, so OpenSSH-Allow vs Block-22 overlap is
+            // a real conflict, not silence.
+            _ => a.backend == Backend::Ufw || b.backend == Backend::Ufw,
         }
     };
     let first_match_plane = |b: Backend| !matches!(b, Backend::WindowsDefender | Backend::MacPf);
     let mut findings = Vec::new();
+    // Rules already found fully covered (duplicate / redundant /
+    // shadowed): they never decide a packet, so they must not
+    // be cited as the covering, conflicting, or union rule for
+    // a later rule. A shadowed Allow between a Block and a
+    // later Block otherwise minted a false conflict ("over-
+    // lapping traffic follows the earlier rule") for traffic
+    // the first Block already decides, and a union-redundant
+    // rule was named as the single coverer of a later rule its
+    // own coverers jointly shadow. Skipping them also stops
+    // duplicate copies from exhausting the union candidate cap.
+    let mut unreachable = vec![false; rules.len()];
     for (j, later) in rules.iter().enumerate() {
-        if !later.enabled || !coherent[j] || later.action == Action::Log {
+        if !later.enabled || later.action == Action::Log {
             continue;
         }
+        // Incoherent scope (forward+remote, app+port, invalid
+        // remote) can never be covered or cover, but it can
+        // conflict: skipping it entirely read as "matches
+        // nothing" and minted definite verdicts past it.
         let mut conflict: Option<RuleFinding> = None;
         let mut covered = false;
+        // Earlier terminal rules overlapping `later`, for the
+        // union-coverage check after the single-cover scan.
+        // First-match planes only: on Windows (block precedence)
+        // and pf (last match) joint coverage by earlier rules
+        // does not make a later rule unreachable the same way,
+        // so no union claim is made there. `Limit`/`Log` are
+        // non-terminal and never count toward coverage.
+        let mut union_cands: Vec<CoverCandidate> = Vec::new();
         // Latest intervening opposite-action rule overlapping
         // `later`, computed once per later rule: rescanning
         // i+1..j for every cover candidate made pf analysis
@@ -595,7 +868,7 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
             None
         };
         for (i, earlier) in rules.iter().enumerate().take(j) {
-            if !earlier.enabled || earlier.action == Action::Log || !coherent[i] {
+            if !earlier.enabled || earlier.action == Action::Log || unreachable[i] {
                 continue;
             }
             // A Limit covers nothing (over-rate traffic falls
@@ -611,13 +884,43 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
             // Cover candidate first: the pf intervening scan is
             // O(n) per pair and must not run for pairs that do
             // not even cover (that made analysis cubic).
-            let cover_candidate = earlier.action != Action::Limit
+            let cover_candidate = coherent[i]
+                && coherent[j]
+                && earlier.action != Action::Limit
                 && earlier.backend == later.backend
                 && earlier.direction == later.direction
                 && profile_covers(earlier.profile, later.profile)
-                && protocol_covers(earlier.protocol, later.protocol)
+                // Packet-space protocol coverage, as in
+                // `rule_covers`: TCP+UDP covers Any-with-ports.
+                && proto_mask(earlier.protocol, earlier.ports.is_some())
+                    & proto_mask(later.protocol, later.ports.is_some())
+                    == proto_mask(later.protocol, later.ports.is_some())
                 && scope_covers_id(earlier, i, later, j)
                 && contains_parsed(parsed[i], parsed[j]);
+            // Union cells model ports as a range (portless =
+            // 1-65535): only port-scope vs port-scope or
+            // same-app pairs may enter, or an OpenSSH profile
+            // would union-"shadow" every port rule.
+            if union_cands.len() < MAX_UNION_CANDIDATES
+                && coherent[i]
+                && coherent[j]
+                && ((earlier.app.is_none() && later.app.is_none())
+                    || (earlier.app.is_some() && app_ids[i].is_some() && app_ids[i] == app_ids[j]))
+                && matches!(earlier.action, Action::Allow | Action::Block)
+                && first_match_plane(earlier.backend)
+                && earlier.backend == later.backend
+                && earlier.direction == later.direction
+                && profile_overlaps(earlier.profile, later.profile)
+                && scope_overlaps_id(earlier, i, later, j)
+            {
+                let cand = CoverCandidate {
+                    idx: i,
+                    cell: cover_cell(earlier, parsed[i]),
+                };
+                if cell_overlaps(&cand.cell, &cover_cell(later, parsed[j])) {
+                    union_cands.push(cand);
+                }
+            }
             let pf_intervening_opposite = cover_candidate
                 && earlier.backend == Backend::MacPf
                 && earlier.action == later.action
@@ -657,6 +960,7 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
                     ),
                 });
                 covered = true;
+                unreachable[j] = true;
                 break;
             }
             if conflict.is_none()
@@ -672,7 +976,12 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
                 && profile_overlaps(earlier.profile, later.profile)
                 && protocol_overlaps(earlier.protocol, later.protocol)
                 && scope_overlaps_id(earlier, i, later, j)
-                && (contains_parsed(parsed[i], parsed[j]) || contains_parsed(parsed[j], parsed[i]))
+                && (contains_parsed(parsed[i], parsed[j])
+                    || contains_parsed(parsed[j], parsed[i])
+                    // Forward+remote: the unmodelled other side
+                    // may overlap any remote scope.
+                    || (earlier.direction == Direction::Forward && earlier.remote.is_some())
+                    || (later.direction == Direction::Forward && later.remote.is_some()))
             {
                 conflict = Some(RuleFinding {
                     kind: FindingKind::Conflict,
@@ -687,6 +996,77 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
                         earlier.action.label(),
                     ),
                 });
+            }
+        }
+        if !covered && !union_cands.is_empty() {
+            if let Some(contributors) = union_contributors(later, parsed[j], &union_cands) {
+                // Jointly covered by earlier terminal rules:
+                // the later rule can never take effect. All
+                // contributors sharing its verdict makes it
+                // redundant; any different verdict (including a
+                // later Limit, which no terminal rule shares)
+                // makes it shadowed.
+                let kind = if contributors
+                    .iter()
+                    .all(|&i| rules[i].action == later.action)
+                {
+                    FindingKind::Redundant
+                } else {
+                    FindingKind::Shadowed
+                };
+                let names: Vec<String> = contributors
+                    .iter()
+                    .take(3)
+                    .map(|&i| format!("'{}'", sanitize_name_for_message(&rules[i].name)))
+                    .collect();
+                let mut who = names.join(", ");
+                if contributors.len() > 3 {
+                    who.push_str(&format!(" and {} more", contributors.len() - 3));
+                }
+                let message = if contributors.len() == 1 {
+                    format!(
+                        "'{}' ({}) is {} by earlier rule {} ({}): {}",
+                        sanitize_name_for_message(&later.name),
+                        later.action.label(),
+                        match kind {
+                            FindingKind::Redundant => "already covered",
+                            _ => "shadowed",
+                        },
+                        who,
+                        rules[contributors[0]].action.label(),
+                        match kind {
+                            FindingKind::Shadowed =>
+                                "it can never take effect; move it above or remove it",
+                            _ => "removing it changes nothing",
+                        },
+                    )
+                } else {
+                    format!(
+                        "'{}' ({}) is {} by the combination of {} earlier rules ({}): \
+                         together they match every packet it could match; {}",
+                        sanitize_name_for_message(&later.name),
+                        later.action.label(),
+                        match kind {
+                            FindingKind::Redundant => "already covered",
+                            _ => "shadowed",
+                        },
+                        contributors.len(),
+                        who,
+                        match kind {
+                            FindingKind::Shadowed =>
+                                "it can never take effect; move it above or remove it",
+                            _ => "removing it changes nothing",
+                        },
+                    )
+                };
+                findings.push(RuleFinding {
+                    kind,
+                    earlier: contributors[0],
+                    later: j,
+                    message,
+                });
+                covered = true;
+                unreachable[j] = true;
             }
         }
         if !covered {
@@ -730,7 +1110,6 @@ fn match_state(r: &Rule, packet: &Packet) -> MatchState {
     // Limit leaves the verdict unknown exactly like a possible
     // match (never the deciding rule).
     if !r.enabled
-        || !coherent_rule(r)
         || r.action == Action::Log
         || r.direction != packet.direction
         || !profile_covers(r.profile, packet.profile)
@@ -738,31 +1117,52 @@ fn match_state(r: &Rule, packet: &Packet) -> MatchState {
     {
         return MatchState::No;
     }
-    // Port scope: app rules carry no ports (coherence), port rules
-    // are decided by the known packet port.
+    // Incoherent scope (forward+remote, UFW profile handled as
+    // app scope, app+port, invalid remote, backend-inexpressible
+    // shape) is UNKNOWN scope, not "matches nothing": it can
+    // only ever be a Possible match, so a definite verdict is
+    // never claimed past it. Known-field exclusions that do
+    // not depend on the unmodelled dimension still apply.
+    let coherent = coherent_rule(r);
     if r.app.is_none() {
-        match (r.ports, packet.port) {
-            (Some((a, b)), Some(p)) if !(a <= p && p <= b) => return MatchState::No,
-            (Some(_), None) => return MatchState::No,
-            _ => {}
-        }
-    }
-    let remote_state = match packet.remote {
-        Some(ip) => {
-            if remote_contains_ip(r.remote.as_deref(), ip) {
-                MatchState::Definite
-            } else {
-                MatchState::No
+        let ports_valid = r.ports.is_none_or(|(a, b)| a >= 1 && a <= b);
+        if ports_valid && r.protocol != Protocol::Icmp {
+            match (r.ports, packet.port) {
+                (Some((a, b)), Some(p)) if !(a <= p && p <= b) => return MatchState::No,
+                (Some(_), None) => return MatchState::No,
+                _ => {}
             }
         }
-        // Unknown remote: a remote-scoped rule may or may not match.
-        None if r.remote.is_some() => MatchState::Possible,
-        None => MatchState::Definite,
+    }
+    let remote_unknown_side = r.direction == Direction::Forward && r.remote.is_some();
+    let remote_invalid = r
+        .remote
+        .as_deref()
+        .is_some_and(|remote| !crate::valid_remote(remote));
+    let remote_state = if remote_unknown_side || remote_invalid {
+        MatchState::Possible
+    } else {
+        match packet.remote {
+            Some(ip) => {
+                if remote_contains_ip(r.remote.as_deref(), ip) {
+                    MatchState::Definite
+                } else {
+                    MatchState::No
+                }
+            }
+            // Unknown remote: a remote-scoped rule may or may not match.
+            None if r.remote.is_some() => MatchState::Possible,
+            None => MatchState::Definite,
+        }
     };
     if remote_state == MatchState::No {
         return MatchState::No;
     }
-    if r.app.is_some() || remote_state == MatchState::Possible || r.action == Action::Limit {
+    if r.app.is_some()
+        || remote_state == MatchState::Possible
+        || r.action == Action::Limit
+        || !coherent
+    {
         MatchState::Possible
     } else {
         MatchState::Definite
@@ -823,9 +1223,10 @@ pub fn effective_rule<'a>(rules: &'a [Rule], packet: &Packet) -> Option<&'a Rule
         Backend::WindowsDefender => {
             // Block precedence: a definite Block decides the packet
             // even if an Allow (definite or merely possible) also
-            // matches. Without one, a definite Allow decides only
-            // when no possible rule (app/remote-scoped, possibly a
-            // Block) could also match.
+            // matches. Without one, a definite Allow decides
+            // unless a possible Block could also match; a
+            // possible Allow (app/remote-scoped) does not change
+            // the verdict, exactly as on macOS below.
             if let Some(r) = rules
                 .iter()
                 .zip(&states)
@@ -834,7 +1235,11 @@ pub fn effective_rule<'a>(rules: &'a [Rule], packet: &Packet) -> Option<&'a Rule
             {
                 return Some(r);
             }
-            if states.contains(&MatchState::Possible) {
+            if rules
+                .iter()
+                .zip(&states)
+                .any(|(r, st)| *st == MatchState::Possible && r.action != Action::Allow)
+            {
                 return None;
             }
             rules
@@ -864,12 +1269,23 @@ pub fn effective_rule<'a>(rules: &'a [Rule], packet: &Packet) -> Option<&'a Rule
             Some(&rules[last_definite])
         }
         _ => {
-            // First match wins; a possible match before the first
-            // definite one leaves the verdict unknown.
+            // First match wins; a possible match before the
+            // first definite one leaves the verdict unknown
+            // only when its verdict differs (a possible app
+            // Allow before a definite port Allow is Allow
+            // either way; a possible Limit still blocks the
+            // claim, since its rate-limit effect is unknown).
+            let mut possible: Vec<Action> = Vec::new();
             for (r, st) in rules.iter().zip(&states) {
                 match st {
-                    MatchState::Definite => return Some(r),
-                    MatchState::Possible => return None,
+                    MatchState::Definite => {
+                        return if possible.iter().all(|a| *a == r.action) {
+                            Some(r)
+                        } else {
+                            None
+                        };
+                    }
+                    MatchState::Possible => possible.push(r.action),
                     MatchState::No => {}
                 }
             }
@@ -1050,11 +1466,14 @@ fn backend_from_label(s: &str) -> Option<Backend> {
 }
 
 /// Bounded, escaped excerpt of an untrusted value for an error
-/// message: errors must never echo an unbounded hostile string.
+/// message: errors must never echo an unbounded hostile string,
+/// and secrets are redacted before the cap so an excerpt cannot
+/// leak the first half of a credential that straddles it.
 fn error_excerpt(s: &str) -> String {
     const MAX: usize = 32;
+    let redacted = crate::bundle::redact_before_cap(s, MAX);
     let mut out = String::from("'");
-    let mut chars = s.chars();
+    let mut chars = redacted.chars();
     for c in chars.by_ref().take(MAX) {
         if c.is_control() || c == '\'' || c == '\\' || crate::is_identity_format_char(c) {
             out.push_str(&format!("\\u{{{:x}}}", c as u32));
@@ -1330,11 +1749,12 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
         raw: String::new(),
     };
     rule.validate().map_err(|errs| {
-        // Bounded/sanitised: validate messages must not echo an
-        // unbounded hostile field into the import error.
+        // Bounded/sanitised/redacted: validate messages must
+        // not echo an unbounded or secret-bearing hostile field
+        // into the import error (redaction precedes the cap).
         errs.iter()
             .take(8)
-            .map(|e| crate::sanitize_untrusted(e, 128))
+            .map(|e| crate::sanitize_untrusted(&crate::bundle::redact_before_cap(e, 128), 128))
             .collect::<Vec<_>>()
             .join("; ")
     })?;
@@ -2298,5 +2718,375 @@ mod firewall4_tests {
         icmp.ports = None;
         icmp.app = Some("/usr/bin/ping".into());
         assert!(analyze_rules(&[any_ports, icmp]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod firewall_depth_tests {
+    use super::*;
+
+    fn r(name: &str, action: Action, ports: (u16, u16)) -> Rule {
+        Rule::new_port(
+            name,
+            action,
+            Direction::Inbound,
+            Protocol::Tcp,
+            ports,
+            Profile::All,
+            Backend::Ufw,
+        )
+    }
+
+    fn kinds(rules: &[Rule]) -> Vec<FindingKind> {
+        analyze_rules(rules).iter().map(|f| f.kind).collect()
+    }
+
+    #[test]
+    fn union_port_split_shadows_and_redundant() {
+        // No single earlier rule covers 80-100; jointly they do.
+        let rules = vec![
+            r("a", Action::Allow, (80, 90)),
+            r("b", Action::Allow, (91, 100)),
+            r("late", Action::Block, (80, 100)),
+        ];
+        let f = analyze_rules(&rules);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].kind, FindingKind::Shadowed);
+        assert_eq!(f[0].later, 2);
+        assert!(
+            f[0].message.contains("combination of 2"),
+            "{}",
+            f[0].message
+        );
+        // Same verdict throughout: redundant, not shadowed.
+        let rules = vec![
+            r("a", Action::Allow, (80, 90)),
+            r("b", Action::Allow, (91, 100)),
+            r("late", Action::Allow, (80, 100)),
+        ];
+        assert_eq!(kinds(&rules), vec![FindingKind::Redundant]);
+        // Mixed earlier verdicts still make the later rule
+        // unreachable.
+        let rules = vec![
+            r("a", Action::Allow, (80, 90)),
+            r("b", Action::Block, (91, 100)),
+            r("late", Action::Allow, (80, 100)),
+        ];
+        assert_eq!(kinds(&rules), vec![FindingKind::Shadowed]);
+        // A one-port gap in the union is only a conflict.
+        let rules = vec![
+            r("a", Action::Allow, (80, 89)),
+            r("b", Action::Allow, (91, 100)),
+            r("late", Action::Block, (80, 100)),
+        ];
+        assert_eq!(kinds(&rules), vec![FindingKind::Conflict]);
+    }
+
+    #[test]
+    fn union_protocol_profile_and_cidr_splits() {
+        // TCP + UDP jointly cover TCP+UDP.
+        let mut udp = r("udp", Action::Allow, (53, 53));
+        udp.protocol = Protocol::Udp;
+        let mut both = r("both", Action::Block, (53, 53));
+        both.protocol = Protocol::TcpUdp;
+        let rules = vec![r("tcp", Action::Allow, (53, 53)), udp, both];
+        assert_eq!(kinds(&rules), vec![FindingKind::Shadowed]);
+        // Home + Public jointly cover All profiles.
+        let mut home = r("home", Action::Allow, (22, 22));
+        home.profile = Profile::Home;
+        let mut public = r("public", Action::Allow, (22, 22));
+        public.profile = Profile::Public;
+        let rules = vec![home, public, r("late", Action::Block, (22, 22))];
+        assert_eq!(kinds(&rules), vec![FindingKind::Shadowed]);
+        // Two /25s jointly cover their /24; one /25 does not.
+        let scoped = |name: &str, action: Action, remote: &str| {
+            let mut rule = r(name, action, (22, 22));
+            rule.remote = Some(remote.into());
+            rule
+        };
+        let rules = vec![
+            scoped("lo", Action::Allow, "10.0.0.0/25"),
+            scoped("hi", Action::Allow, "10.0.0.128/25"),
+            scoped("late", Action::Block, "10.0.0.0/24"),
+        ];
+        assert_eq!(kinds(&rules), vec![FindingKind::Shadowed]);
+        let rules = vec![
+            scoped("lo", Action::Allow, "10.0.0.0/25"),
+            scoped("late", Action::Block, "10.0.0.0/24"),
+        ];
+        assert_eq!(kinds(&rules), vec![FindingKind::Conflict]);
+        // Both families' /0 jointly cover "any remote"; the
+        // IPv4 /0 alone leaves IPv6 uncovered.
+        let rules = vec![
+            scoped("v4", Action::Allow, "0.0.0.0/0"),
+            scoped("v6", Action::Allow, "::/0"),
+            r("late", Action::Block, (22, 22)),
+        ];
+        assert_eq!(kinds(&rules), vec![FindingKind::Shadowed]);
+        let rules = vec![
+            scoped("v4", Action::Allow, "0.0.0.0/0"),
+            r("late", Action::Block, (22, 22)),
+        ];
+        assert_eq!(kinds(&rules), vec![FindingKind::Conflict]);
+    }
+
+    #[test]
+    fn union_any_protocol_semantics() {
+        // Any-with-ports matches TCP/UDP only, so a single
+        // TCP+UDP rule covers it (pairwise protocol_covers
+        // cannot express this).
+        let mut tcpudp = r("tcpudp", Action::Allow, (80, 80));
+        tcpudp.protocol = Protocol::TcpUdp;
+        let mut any_ports = r("any", Action::Block, (80, 80));
+        any_ports.protocol = Protocol::Any;
+        assert_eq!(kinds(&[tcpudp, any_ports]), vec![FindingKind::Shadowed]);
+        // Portless Any also covers other IP protocols: TCP +
+        // UDP + ICMP do not jointly cover it.
+        let portless = |name: &str, action: Action, protocol: Protocol| {
+            let mut rule = r(name, action, (80, 80));
+            rule.protocol = protocol;
+            rule.ports = None;
+            rule
+        };
+        let rules = vec![
+            portless("tcp", Action::Allow, Protocol::Tcp),
+            portless("udp", Action::Allow, Protocol::Udp),
+            portless("icmp", Action::Allow, Protocol::Icmp),
+            portless("any", Action::Block, Protocol::Any),
+        ];
+        assert!(
+            !kinds(&rules).contains(&FindingKind::Shadowed),
+            "{:?}",
+            analyze_rules(&rules)
+        );
+    }
+
+    #[test]
+    fn union_never_claimed_from_limit_disabled_or_non_first_match() {
+        // Limit is non-terminal: over-rate traffic falls
+        // through to the later Block, so no shadow.
+        let rules = vec![
+            r("lim", Action::Limit, (80, 90)),
+            r("b", Action::Allow, (91, 100)),
+            r("late", Action::Block, (80, 100)),
+        ];
+        assert!(
+            !kinds(&rules).contains(&FindingKind::Shadowed),
+            "{:?}",
+            analyze_rules(&rules)
+        );
+        // A disabled contributor covers nothing.
+        let mut off = r("off", Action::Allow, (91, 100));
+        off.enabled = false;
+        let rules = vec![
+            r("a", Action::Allow, (80, 90)),
+            off,
+            r("late", Action::Block, (80, 100)),
+        ];
+        assert_eq!(kinds(&rules), vec![FindingKind::Conflict]);
+        // Windows block-precedence: joint earlier Allows do
+        // not shadow a later Block.
+        let win = |name: &str, action: Action, ports: (u16, u16)| {
+            let mut rule = r(name, action, ports);
+            rule.backend = Backend::WindowsDefender;
+            rule
+        };
+        let rules = vec![
+            win("a", Action::Allow, (80, 90)),
+            win("b", Action::Allow, (91, 100)),
+            win("late", Action::Block, (80, 100)),
+        ];
+        assert!(
+            analyze_rules(&rules).is_empty(),
+            "{:?}",
+            analyze_rules(&rules)
+        );
+        // Direction still separates planes.
+        let mut out = r("out", Action::Allow, (91, 100));
+        out.direction = Direction::Outbound;
+        let rules = vec![
+            r("a", Action::Allow, (80, 90)),
+            out,
+            r("late", Action::Block, (80, 100)),
+        ];
+        assert_eq!(kinds(&rules), vec![FindingKind::Conflict]);
+    }
+
+    #[test]
+    fn union_later_limit_is_shadowed_by_terminal_cover() {
+        let rules = vec![
+            r("a", Action::Allow, (80, 90)),
+            r("b", Action::Allow, (91, 100)),
+            r("lim", Action::Limit, (80, 100)),
+        ];
+        assert_eq!(kinds(&rules), vec![FindingKind::Shadowed]);
+    }
+}
+
+#[cfg(test)]
+mod firewall_depth2_tests {
+    use super::*;
+
+    fn r(name: &str, action: Action, ports: (u16, u16)) -> Rule {
+        Rule::new_port(
+            name,
+            action,
+            Direction::Inbound,
+            Protocol::Tcp,
+            ports,
+            Profile::All,
+            Backend::Ufw,
+        )
+    }
+
+    #[test]
+    fn shadowed_rule_mints_no_false_conflict() {
+        // The middle Allow is shadowed by the first Block, so
+        // it cannot conflict with the later Block: overlapping
+        // traffic follows the first Block, not the Allow.
+        let rules = vec![
+            r("block", Action::Block, (80, 90)),
+            r("shadowed-allow", Action::Allow, (80, 90)),
+            r("later-block", Action::Block, (85, 95)),
+        ];
+        let f = analyze_rules(&rules);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].kind, FindingKind::Shadowed);
+        assert_eq!(f[0].later, 1);
+    }
+
+    #[test]
+    fn union_redundant_rule_is_not_named_single_coverer() {
+        // The third Allow is union-redundant; the later Block
+        // is shadowed by the combination of the first two, not
+        // by the unreachable third rule alone.
+        let rules = vec![
+            r("lo", Action::Allow, (80, 90)),
+            r("hi", Action::Allow, (91, 100)),
+            r("union", Action::Allow, (80, 100)),
+            r("late", Action::Block, (80, 100)),
+        ];
+        let f = analyze_rules(&rules);
+        assert_eq!(f.len(), 2, "{f:?}");
+        assert_eq!(f[1].kind, FindingKind::Shadowed);
+        assert!(
+            f[1].message.contains("combination of 2"),
+            "{}",
+            f[1].message
+        );
+    }
+
+    #[test]
+    fn duplicates_do_not_exhaust_union_candidate_cap() {
+        let mut rules = vec![r("lo", Action::Allow, (80, 90))];
+        for i in 0..70 {
+            rules.push(r(&format!("dup{i}"), Action::Allow, (80, 90)));
+        }
+        rules.push(r("hi", Action::Allow, (91, 100)));
+        rules.push(r("late", Action::Block, (80, 100)));
+        let f = analyze_rules(&rules);
+        let last = f.last().unwrap();
+        assert_eq!(last.kind, FindingKind::Shadowed, "{f:?}");
+        assert_eq!(last.later, rules.len() - 1);
+    }
+
+    #[test]
+    fn tcpudp_covers_any_with_ports() {
+        let mut both = r("both", Action::Allow, (53, 53));
+        both.protocol = Protocol::TcpUdp;
+        let mut any = r("any", Action::Block, (53, 53));
+        any.protocol = Protocol::Any;
+        assert!(rule_covers(&both, &any));
+        assert!(rule_covers(&any, &both));
+        let f = analyze_rules(&[both, any]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].kind, FindingKind::Shadowed);
+    }
+
+    #[test]
+    fn forward_remote_is_incoherent_and_not_importable() {
+        let mut fwd = r("fwd", Action::Allow, (80, 80));
+        fwd.direction = Direction::Forward;
+        fwd.remote = Some("10.0.0.0/8".into());
+        fwd.backend = Backend::Nftables;
+        assert!(!rule_covers(&fwd, &fwd.clone()));
+        let text = r#"{"id":"x","name":"x","enabled":true,"action":"Allow","direction":"Forward","protocol":"TCP","ports":[80,80],"app":null,"remote":"10.0.0.0/8","profile":"All profiles","backend":"nftables"}"#;
+        assert!(rule_from_json(text).is_err());
+    }
+
+    #[test]
+    fn same_action_possible_match_keeps_verdict() {
+        let pkt = Packet {
+            direction: Direction::Inbound,
+            protocol: Protocol::Tcp,
+            port: Some(443),
+            remote: Some("203.0.113.9".parse().unwrap()),
+            profile: Profile::Public,
+        };
+        // Windows: possible app Allow + definite port Allow.
+        let mut app = Rule::new_app(
+            "browser",
+            Action::Allow,
+            Direction::Inbound,
+            "/usr/bin/browser",
+            Profile::All,
+            Backend::WindowsDefender,
+        );
+        let mut win_allow = r("allow-https", Action::Allow, (443, 443));
+        win_allow.backend = Backend::WindowsDefender;
+        assert_eq!(
+            effective_rule(&[win_allow, app.clone()], &pkt)
+                .unwrap()
+                .name,
+            "allow-https"
+        );
+        // First-match: possible app Allow before definite Allow.
+        app.backend = Backend::MacPf;
+        let mut mac_allow = r("allow-https", Action::Allow, (443, 443));
+        mac_allow.backend = Backend::MacPf;
+        // (macOS already behaved this way; pin it.)
+        assert!(effective_rule(&[app, mac_allow], &pkt).is_some());
+        // First-match Linux: remote-scoped Allow with unknown
+        // packet remote before a definite Allow.
+        let mut lan = r("lan", Action::Allow, (443, 443));
+        lan.remote = Some("192.168.0.0/16".into());
+        let unknown_remote = Packet {
+            remote: None,
+            ..pkt
+        };
+        assert_eq!(
+            effective_rule(
+                &[lan, r("allow-https", Action::Allow, (443, 443))],
+                &unknown_remote
+            )
+            .unwrap()
+            .name,
+            "allow-https"
+        );
+        // A possible Limit still leaves the outcome unknown.
+        let lim = r("lim", Action::Limit, (443, 443));
+        assert!(
+            effective_rule(&[lim, r("allow-https", Action::Allow, (443, 443))], &pkt).is_none()
+        );
+    }
+
+    #[test]
+    fn finding_names_and_errors_redact_secrets_before_cap() {
+        let secret = "hunter2hunter2hunter2";
+        let rules = vec![
+            r(&format!("token={secret}"), Action::Allow, (1, 65535)),
+            r("block-ssh", Action::Block, (22, 22)),
+        ];
+        let f = analyze_rules(&rules);
+        assert_eq!(f.len(), 1);
+        assert!(!f[0].message.contains(secret), "{}", f[0].message);
+        assert!(f[0].message.contains("[redacted]"), "{}", f[0].message);
+        assert!(!format!("{f:?}").contains(secret));
+        // Unknown import values are excerpted redacted.
+        let bad = format!(
+            "{{\"id\":\"i\",\"name\":\"x\",\"enabled\":true,\"action\":\"token={secret}\",\"direction\":\"Inbound\",\"protocol\":\"TCP\",\"ports\":[80,80],\"app\":null,\"remote\":null,\"profile\":\"Home\",\"backend\":\"ufw\"}}"
+        );
+        let err = rule_from_json(&bad).unwrap_err();
+        assert!(!err.contains(secret), "{err}");
     }
 }

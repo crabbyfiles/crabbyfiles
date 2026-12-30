@@ -801,7 +801,7 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, BusError> {
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    foundation::text::hex_encode(bytes)
 }
 
 fn paths_json(paths: &[PathBuf]) -> Json {
@@ -16139,6 +16139,9 @@ impl BackupApp {
                     // Job management is not wired on the bus yet:
                     // deny by default until a verb maps onto it.
                     can_manage_jobs: false,
+                    // Hook execution is not wired on the bus:
+                    // deny by default.
+                    can_execute_hooks: false,
                     require_confirmation: true,
                 },
             ),

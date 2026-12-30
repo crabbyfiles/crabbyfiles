@@ -57,23 +57,19 @@ pub const MAX_ITEMS22B: usize = 10_000;
 pub const MAX_MODE22: u32 = 1_000;
 
 fn finite_in22b(value: f64, lo: f64, hi: f64) -> bool {
-    value.is_finite() && value >= lo && value <= hi
+    foundation::text::finite_in(value, lo, hi)
 }
 
 fn positive22b(value: f64, hi: f64) -> bool {
-    finite_in22b(value, f64::MIN_POSITIVE, hi)
+    foundation::text::positive(value, hi)
 }
 
 fn nonnegative22b(value: f64, hi: f64) -> bool {
-    finite_in22b(value, 0.0, hi)
+    foundation::text::nonnegative(value, hi)
 }
 
 fn ok22b(value: f64) -> Option<f64> {
-    if value.is_finite() {
-        Some(value)
-    } else {
-        None
-    }
+    foundation::text::finite_or_none(value)
 }
 
 /// One Neumaier (improved Kahan) compensated-addition
@@ -82,14 +78,8 @@ fn ok22b(value: f64) -> Option<f64> {
 /// each addition, so thousands of terms below half the
 /// running total's spacing are kept instead of vanishing
 /// (proof 35).
-fn compensated_add22b((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
-    let total = sum + x;
-    let error = if sum.abs() >= x.abs() {
-        (sum - total) + x
-    } else {
-        (x - total) + sum
-    };
-    (total, compensation + error)
+fn compensated_add22b(state: (f64, f64), x: f64) -> (f64, f64) {
+    foundation::checksum::compensated_add(state, x)
 }
 
 /// Product of `numerators` over product of `denominators`,
@@ -107,17 +97,7 @@ fn scaled_prod_div22b(numerators: &[f64], denominators: &[f64]) -> f64 {
 #[allow(dead_code)]
 fn scaled_prod_div_exp22b(numerators: &[f64], denominators: &[f64], exp_offset: i32) -> f64 {
     fn decompose(value: f64) -> (f64, i32) {
-        // (mantissa in [1, 2), exponent) for finite nonzero.
-        let mut value = value;
-        let mut adjust = 0i32;
-        if value.abs() < f64::MIN_POSITIVE {
-            value *= 1.844_674_407_370_955_2e19; // 2^64, exact
-            adjust = -64;
-        }
-        let bits = value.abs().to_bits();
-        let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023 + adjust;
-        let mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
-        (mantissa, exponent)
+        foundation::checksum::decompose_f64(value)
     }
     let mut sign = 1.0f64;
     let mut mantissa = 1.0f64;
@@ -165,17 +145,7 @@ fn scaled_prod_div_exp22b(numerators: &[f64], denominators: &[f64], exp_offset: 
 /// large prefactor can bring the product back into range.
 #[allow(dead_code)]
 fn exp_neg_parts22b(y: f64) -> (f64, i32) {
-    if y == 0.0 {
-        return (1.0, 0);
-    }
-    if !(y < 1.0e6) {
-        // Decay beyond any prefactor's range: exactly 0
-        // after scaling, never NaN from an infinite y.
-        return (1.0, -2_000_000);
-    }
-    let q = -y / std::f64::consts::LN_2;
-    let exponent = q.floor();
-    ((q - exponent).exp2(), exponent as i32)
+    foundation::checksum::exp_neg_parts(y)
 }
 
 /// `log10(a / b)` / `log2(a / b)` for positive capped

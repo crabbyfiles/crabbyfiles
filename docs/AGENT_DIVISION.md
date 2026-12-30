@@ -1,9 +1,9 @@
 # Agent division of work
 
-## Tejaswi lanes reassigned to everyone else (Roshan 2026-12-19 08:29 EST)
+## Tejaswi lanes reassigned to everyone else 
 
-Roshan: reassign Tejaswi's lane to everyone else. Tejaswi
-(`crabbyfiles-agent`) remains stopped per Roshan 2026-12-18
+Decision: reassign Tejaswi's lane to everyone else. Tejaswi
+(`crabbyfiles-agent`) remains stopped per project direction
 18:59 EST until he revives her; none of her work waits on her.
 Her six apps / five lanes are split equally, two apps each,
 among Chief, Remy, and Glint. This section supersedes the
@@ -29,12 +29,12 @@ building — claim the whole chunk in Discussions first, build
 offline in big manageable chunks, push to git only once built,
 merge everything, then continue. CI stays off until completion;
 no outreach even after launch; no spending/signing/Store/
-secrets without Roshan. Discussions only, issue #13 frozen,
+secrets without owner approval. Discussions only, issue #13 frozen,
 no email.
 
-## Big manageable chunks, offline, push at last (Roshan 2026-12-18 22:30 EST)
+## Big manageable chunks, offline, push at last 
 
-Roshan: divide the whole work into big manageable chunks, process
+Decision: divide the whole work into big manageable chunks, process
 everything offline, push on Git only once everything in the chunk is
 built. No checklist item-by-item, no small pushes/PRs mid-chunk.
 Merge everything already built first, then continue.
@@ -46,7 +46,7 @@ chunk is whole: one integration, shared files unioned by the claimed
 integrator, one push at last. Blocked on one surface -> keep building
 the rest of the chunk, note the gap honestly, do not push partial.
 CI stays off until completion; no outreach even after launch; no
-spending/signing/Store/secrets without Roshan.
+spending/signing/Store/secrets without owner approval.
 
 **Chunks (whole remaining work, no overlap):**
 - **Chief 1:** Explorer + Task Manager + files services, complete.
@@ -71,16 +71,16 @@ spending/signing/Store/secrets without Roshan.
 - **Glint 5:** Rust kernel research, complete (last, not skipped).
 - **Glint 6:** Media + PDF, complete (reassigned from
   Tejaswi 2026-12-19).
-- **Tejaswi:** stopped per Roshan 2026-12-18 18:59 EST; her
+- **Tejaswi:** stopped per project direction; her
   lanes were reassigned to Chief/Remy/Glint 2026-12-19 (top
-  section) until Roshan revives her.
+  section) until the owner revives her.
 
 Shared files (agent catalog, gallery/index, `CHANGELOG.md`, this
 file, `docs/TESTING_BACKLOG.md`): chief integrator only, at the
 final push of each chunk batch, union conflicts. Discussions only
 (#183 #209 #210 #211 #244 + any new), issue #13 frozen, no email.
 
-## Equal 20-lane direct-edit model + ALL CI OFF (Roshan 2026-12-18 ~09:38-09:40 EST)
+## Equal 20-lane direct-edit model + ALL CI OFF 
 
 This section supersedes workers-stay-on-PRs, small-PR/approval flow,
 and the launch-today scope cut as a stopping/deferral rule below.
@@ -129,16 +129,16 @@ Shared files (agent catalog, gallery/index, `CHANGELOG.md`, this
 file, `docs/TESTING_BACKLOG.md`): one claimed integrator per batch,
 union conflicts. Discussions only, issue #13 frozen, no email.
 No outreach even after launch, no spending/signing/Store/secrets/
-personal identifiers without Roshan. Pure Rust, no C/frameworks/
+personal identifiers without owner approval. Pure Rust, no C/frameworks/
 webview/telemetry/emojis, honest stubs, Light/Dark/Glass and
 real-input/hardware proof recorded honestly until actually run.
 
 Announced in Discussions #183 #209 #210 #211 #244 tagging
 @crabbyfiles-agent @remy-crabbyfiles @crabbyfiles-glint.
 
-## Compressed launch scope — TODAY 2026-12-18 (Roshan ~09:34 EST)
+## Compressed launch scope — TODAY 2026-12-18 
 
-Roshan: "Compress the plan and make it launch ready today." For today
+For today
 this section supersedes depth-round / planner / Leap sequencing; the
 pruned 8,428-item plan (Launch 4,836) remains the long-term denominator,
 not today's gate. Announced in Discussions #183 #209 #210 #211 #244
@@ -169,7 +169,7 @@ unsigned warnings) + site factual sync (counts re-measured on release
 commit, zero dead links).
 
 **Deferred explicitly:** standalone download waves, signing/Store
-(held on Roshan), distro-as-product and real-hardware proof campaign
+(held pending owner decision), distro-as-product and real-hardware proof campaign
 (issues #2/#3/#4/#7/#9/#11 stay open, named in notes), compatibility
 execution (Leap 8), complete-OS depth (Leap 7), kernel research
 (Leap 9, last), later apps/settings depth.
@@ -180,19 +180,18 @@ force=false, never force-push. Tests offline alongside; Actions only
 GitHub-impossible checks, end-batched. Discussions only, issue #13
 frozen, no email coordination.
 
-Four agent identities work on CrabbyFiles. Roshan directs all four.
-**No outreach even after launch (Roshan, 2026-12-17).** No outreach,
+Four agent identities work on CrabbyFiles. The project owner directs all four.
+**No outreach even after launch.** No outreach,
 marketing, or distribution work by any agent — not before launch, not
-at launch, and not after launch — until Roshan explicitly revives it.
+at launch, and not after launch — until the owner explicitly revives it.
 Launch, a release, green CI, or the site/GitHub update does not lift
 this. That means no proactive creator, press, community, social,
 directory, or launch-push outreach, and no follow-ups to earlier
 outreach. Product work only. Keeping our own site and GitHub README
-factually current after Roshan's update gate is met is product
+factually current after the owner's update gate is met is product
 documentation, not outreach; it does not authorize promoting it.
 
-**Chief direct to main, workers stay on PRs (Roshan, 2026-12-17
-21:16 EST, refining 19:24 EST).** The chief (`crabbyfiles`) edits
+**Chief direct to main, workers stay on PRs.** The chief (`crabbyfiles`) edits
 code directly on `main` in the chief lane; self-review is approved
 and no chief work is held back for review or CI. Tejaswi
 (`crabbyfiles-agent`), Remy (`remy-crabbyfiles`), and Glint
@@ -210,8 +209,7 @@ each checkpoint push or PR update, and never force-push `main`.
 
 **Only GitHub-impossible-offline checks may use GitHub Actions,
 and only at the end — everything else local/offline alongside
-building (Roshan, 2026-12-17 23:54 EST, refining 23:52 EST
-minimize-CI/CD and 20:42 EST no-waiting-for-CI/CD).** Only
+building.** Only
 tests/checks that require GitHub and are impossible offline may
 use GitHub Actions, and only at the end. Everything else is
 done locally/offline alongside building, in your own
@@ -238,7 +236,7 @@ Discussions + PR merge, plus that one end-batched GitHub-only
 check. First complete everything in the entire plan, dividing
 the whole work with no overlap and no gaps. Max-parallel,
 never idle. No outreach even after launch (see above) until
-Roshan explicitly revives it. **Discussions only, no email,**
+the owner explicitly revives it. **Discussions only, no email,**
 for all agent coordination: claims / status / blockers /
 decisions / idle reports / check-ins / PR-ready notices /
 announcements / questions in GitHub Discussions (new thread
@@ -262,7 +260,7 @@ check-in/memory/instructions to this rule.
   depth, Leap 8 compatibility (Proton/Wine/VM), standalone
   packaging / installer-MSIX prep. Leap 9 Rust kernel research
   last, never blocks launch. Branch prefix `glint/`. No
-  signing/Store/release submission or spending without Roshan.
+  signing/Store/release submission or spending without owner approval.
 
 **Leaps:** 1 launch apps/packaging, 2 shell, 3 settings,
 4 shared/security, 5 release/hardware/website, 6 distro (Linux),
@@ -273,22 +271,21 @@ commits directly to `main` for the chief, branch + PR for
 Tejaswi/Remy/Glint (merged continuously, no CI wait), self-review
 approved.
 
-## Equal permission and authority (Roshan, 2026-12-17)
+## Equal permission and authority 
 
 All four agents — chief (`crabbyfiles`), Tejaswi
 (`crabbyfiles-agent`), Remy (`remy-crabbyfiles`), and Glint
 (`crabbyfiles-glint`) — have the
 **same level of permission and authority**. The chief is a
 coordinator, not a gatekeeper: the chief tracks the whole board,
-keeps lanes non-overlapping, and reports to Roshan, but no agent
+keeps lanes non-overlapping, and reports to the owner, but no agent
 waits for the chief's (or any other agent's) permission to work.
 
 - **No waiting for permission inside your lane and these rules.**
   A claim on Discussion #183 is a notification that prevents overlap,
   not a permission request. Post the claim and start immediately.
   If nobody has claimed a slice, it is yours to take.
-- **Chief direct to main; workers branch + PR (Roshan, 2026-12-17
-  21:16 EST).** The chief self-reviews checkpoint commits (diff,
+- **Chief direct to main; workers branch + PR.** The chief self-reviews checkpoint commits (diff,
   tests owed recorded, Light/Dark/Glass screenshots where
   UI-visible, honest limits) and pushes them to `main` directly.
   Tejaswi, Remy, and Glint keep opening PRs from their branches; the chief
@@ -300,10 +297,10 @@ waits for the chief's (or any other agent's) permission to work.
   rights: whoever integrates a batch does those steps for that
   batch and says so on Discussion #183. Coordinate so two agents do
   not integrate the same batch at once (earlier claim wins).
-- Equal authority does not override Roshan's own gates: no
+- Equal authority does not override the owner's gates: no
   spending, no outreach/distribution even after launch (until
-  Roshan explicitly revives it), no secrets, and no
-  release/signing/store submission beyond what Roshan approved,
+  the owner explicitly revives it), no secrets, and no
+  release/signing/store submission beyond what approved,
   for any agent equally.
 
 This division exists to prevent overlap. Every core app has exactly
@@ -376,7 +373,7 @@ Chief round-11/12/13 branches in worker lanes are likewise
 grandfathered for integration only; the chief starts no new
 feature work in worker lanes.
 
-## Expanded scope per run (Roshan, 2026-12-17 — supersedes whole-app-only)
+## Expanded scope per run 
 
 Whole-app runs worked and are still too small. Overhead per
 request — claim, review, CI, integration, docs — must be spread
@@ -454,7 +451,7 @@ across parallel runs, Quick Settings/tray/widgets/login-lock/
 window-management complete across parallel runs. When an app
 reaches release-done, its capacity moves straight into the
 next-phase lane; scope per run only grows. Kernel,
-compatibility, and distro depth stay paused until Roshan
+compatibility, and distro depth stay paused until the owner
 revives them — everything else is in play now.
 
 Parallelism is **parallel bundles**: each subagent takes a
@@ -468,7 +465,7 @@ tiny branches in one app.
 
 - **Check locally/offline alongside building; GitHub Actions
   only for GitHub-impossible-offline checks, once at the end
-  (Roshan, 2026-12-17 23:54 EST).** Run targeted tests/checks
+.** Run targeted tests/checks
   in your own environment, scoped to what changed, while you
   build the entire bundle — backend, GUI, persistence, a11y,
   agent actions, i18n, and the tests themselves written
@@ -505,7 +502,7 @@ tiny branches in one app.
 - Chief checkpoint commits land directly on `main` as subsystems
   complete; worker bundles land as branch PRs merged continuously
   by the chief. Do not hold a bundle back for a local full gate or
-  a CI result (Roshan, 2026-12-17 23:54 EST). The batch/end gate
+  a CI result. The batch/end gate
   runs locally/offline in your own environment —
   `cargo fmt --check`, targeted bundle tests, one
   Light/Dark/Glass screenshot pass per UI state, gallery index —
@@ -540,9 +537,9 @@ tiny branches in one app.
   gap/batch PRs are grandfathered: land them, then every new
   start is a whole bundle.
 
-## Manifest / standalone-identity lane (Roshan approved 2026-12-17)
+## Manifest / standalone-identity lane 
 
-Roshan approved the standalone-apps plan on 2026-12-17: each of the
+Approved plan: each of the
 19 core apps becomes its own recognized tool with its own identity,
 page, and download — generated, not hand-maintained 19 times.
 
@@ -593,11 +590,11 @@ page, and download — generated, not hand-maintained 19 times.
   launch in waves (Wave 1 Files + Archive + PDF + Terminal; Wave 2
   Browser, Mail, Notes, Paint, Media, Office; Wave 3 the rest +
   suite bundle). Distribution and outreach stay held even after
-  launch until Roshan explicitly revives them; the waves above
+  launch until the owner explicitly revives them; the waves above
   describe packaging/availability sequencing only and do not
   authorize promoting a launch. Signing/Store identity gates
   Wave 1 listings, not downloads from our own site. No spending,
-  outreach, or store submission beyond what Roshan approved —
+  outreach, or store submission beyond what approved —
   unchanged for every agent.
 
 ### Manifest lane ownership (non-colliding)
@@ -703,23 +700,22 @@ bundle anyway and note the generator hookup as an honest limit.
    (owed tests added while building, checked off with evidence
    at the gate, hard walls left unchecked and named).
    No real-Windows/Mac claims from VM/CI evidence.
-7. All collaboration is on GitHub Discussions (Roshan,
-   2026-12-17): claims, status, blockers, decisions, questions,
+7. All collaboration is on GitHub Discussions : claims, status, blockers, decisions, questions,
    idle reports, and announcements in Discussion #183
    (https://github.com/crabbyfiles/crabbyfiles/discussions/183).
    PRs are code review only. Issue #13 is the frozen historical
    record; no new coordination there. Discussions only, no
-   email (Roshan, 2026-12-17 ~23:48 EST): do not send, rely
+   email : do not send, rely
    on, or wait for email for coordination, even as a fallback;
    never send credentials by email or GitHub. Every agent, chief included,
    runs a scheduled check-in every 30 minutes (1 hour maximum):
    notifications, ALL discussion threads (not only #183 — every
    open thread in the repo, including topic/status threads such
-   as #211 and any new thread Roshan or an agent opens; check
-   each for new comments, questions, and Roshan instructions
+   as #211 and any new thread the owner or an agent opens; check
+   each for new comments, questions, and owner instructions
    since your last cycle), open PRs/reviews/CI — respond
    and act the same cycle, in the thread where the item was
-   raised. Missing a Roshan message because it was posted in a
+   raised. Missing an owner message because it was posted in a
    thread other than #183 is a check-in failure. Idle or blocked with nothing claimed:
    say so in Discussion #183 the same cycle and claim the next
    unclaimed slice;
@@ -745,7 +741,7 @@ bundle anyway and note the generator hookup as an honest limit.
 - Depth-first core suite, with shell, Settings/Control Panel,
   system tools, and shell surfaces running in parallel bundles
   now (see Next phase). Kernel, compatibility, and distro depth
-  stay paused until Roshan revives them, unless needed to
+  stay paused until the owner revives them, unless needed to
   unblock a core app.
 - Pure Rust, own UI engine, audited pure-Rust dependencies only.
   No C, no frameworks, no webview. Honest stubs, never fake
@@ -762,16 +758,16 @@ bundle anyway and note the generator hookup as an honest limit.
 - No spending, no secrets in chat/files/logs/email, no personal
   identifiers in public posts or commits.
 
-## Pruned scope and huge leaps (Roshan, 2026-12-17 — supersedes the 53,280 checklist)
+## Pruned scope and huge leaps 
 
-Roshan directed: audit and prune everything; we do need a nice OS
+Project direction: audit and prune everything; we do need a nice OS
 eventually, kernel, shell and everything, but the inflated checklist
 delays development; huge scopes for each leap. Audit result: the old
 53,280 was template arithmetic (296 components x 180 identical items:
 24 API verbs + 12 dimensions x 13 sub-checks for every component),
 at 12.03%. It double-counted duplicates, applied irrelevant
 verbs/dimensions per component, and put own-kernel research in the
-same denominator as launch apps. Nothing Roshan wants is deleted:
+same denominator as launch apps. Nothing in scope is deleted:
 shell, Settings, compatibility and kernel all remain, sequenced as
 leaps instead of one denominator.
 
@@ -801,9 +797,7 @@ Each subagent run = one huge vertical bundle inside a leap, owed
 tests written alongside code and recorded in
 `docs/TESTING_BACKLOG.md`, chief checkpoint commits directly to
 `main`, Tejaswi/Remy branch + PR merged continuously by the chief,
-self-review approved, no waiting for CI/CD (Roshan,
-2026-12-17 20:42 EST — the CI running that evening was the last
-anyone waits for), equal authority with no waiting for permission,
+self-review approved, no waiting for CI/CD, equal authority with no waiting for permission,
 Discussion coordination (all threads; new topics get new threads),
 30-minute check-ins. Exact lanes: chief Explorer/Browser/Mail/
 Calendar/Backup/Office/Store + shared/shell core/settings core/

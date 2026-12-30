@@ -76,7 +76,15 @@ pub fn expand_path_label(label: &str, what: &str, home: Option<&Path>) -> Result
         let rest = label[1..].trim_start_matches('/');
         // `~/../x` would escape the stated home while
         // looking home-relative; refuse rather than resolve.
-        if rest.split('/').any(|part| part == ".." || part == ".") {
+        // Backslash counts as a separator too: labels are
+        // portable across machines, and on Windows
+        // `~/a\..\..\x` traverses exactly like the `/` form,
+        // so both spellings refuse everywhere (the same
+        // cross-platform rule `check_rel_path` applies).
+        if rest
+            .split(['/', '\\'])
+            .any(|part| part == ".." || part == ".")
+        {
             return Err(format!(
                 "{what} label {label:?} holds `.`/`..` segments; refusing"
             ));
@@ -92,7 +100,13 @@ pub fn expand_path_label(label: &str, what: &str, home: Option<&Path>) -> Result
             "{what} label {label:?} uses a `~user` form; refusing (use an absolute path or `~/...`)"
         ));
     }
-    if label.split('/').any(|part| part == ".." || part == ".") {
+    // Both separators, as above: `C:\a\..\b` and a UNC
+    // `\\server\share\..\b` hold a `..` segment on Windows
+    // even though no `/` appears in the label.
+    if label
+        .split(['/', '\\'])
+        .any(|part| part == ".." || part == ".")
+    {
         return Err(format!(
             "{what} label {label:?} holds `.`/`..` segments; refusing"
         ));
@@ -438,6 +452,12 @@ mod tests {
             "~other/Documents",
             "~/../etc",
             "~/./x",
+            // Backslash is a separator on Windows, so these
+            // traverse there even with no `/` segment.
+            r"~/a\..\..\etc",
+            r"C:\a\..\b",
+            r"\\server\share\..\b",
+            r"/srv/a\..\b",
         ] {
             assert!(
                 expand_path_label(bad, "source", Some(home)).is_err(),
@@ -445,6 +465,12 @@ mod tests {
             );
         }
         assert!(expand_path_label("~/Documents", "source", None).is_err());
+        // The backslash forms refuse for the segment, not
+        // merely for being relative on this platform.
+        for bad in [r"~/a\..\..\etc", r"C:\a\..\b", r"/srv/a\..\b"] {
+            let err = expand_path_label(bad, "source", Some(home)).unwrap_err();
+            assert!(err.contains("segments"), "label {bad:?}: {err}");
+        }
     }
 
     #[test]

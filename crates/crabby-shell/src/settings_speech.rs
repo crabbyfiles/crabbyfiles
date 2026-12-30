@@ -266,12 +266,14 @@ impl SpeechSettings {
         if self.profiles.len() > MAX_PROFILES {
             return Err(SpeechError::ProfilesFull);
         }
-        for (i, profile) in self.profiles.iter().enumerate() {
+        // Single pass with a folded-name set (chief0211),
+        // as in FamilySettings::validate: same validation
+        // order, same first duplicate reported, no
+        // O(profiles^2) re-folding.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for profile in &self.profiles {
             profile.validate()?;
-            if self.profiles[..i]
-                .iter()
-                .any(|p| p.name.to_lowercase() == profile.name.to_lowercase())
-            {
+            if !seen.insert(profile.name.to_lowercase()) {
                 return Err(SpeechError::DuplicateProfile(profile.name.clone()));
             }
         }
@@ -291,10 +293,11 @@ impl SpeechSettings {
     /// Profile names are unique case-insensitively.
     pub fn add_profile(&mut self, profile: SpeechProfile) -> Result<(), SpeechError> {
         profile.validate()?;
+        let folded = profile.name.to_lowercase();
         if self
             .profiles
             .iter()
-            .any(|p| p.name.to_lowercase() == profile.name.to_lowercase())
+            .any(|p| p.name.to_lowercase() == folded)
         {
             return Err(SpeechError::DuplicateProfile(profile.name));
         }
@@ -311,19 +314,23 @@ impl SpeechSettings {
     pub fn remove_profile(&mut self, name: &str) -> Result<SpeechProfile, SpeechError> {
         // Lookup matches uniqueness (case-insensitive), as in
         // `profile` below.
+        let folded = name.to_lowercase();
         let idx = self
             .profiles
             .iter()
-            .position(|p| p.name.to_lowercase() == name.to_lowercase())
+            .position(|p| p.name.to_lowercase() == folded)
             .ok_or_else(|| SpeechError::UnknownProfile(name.into()))?;
         let removed = self.profiles.remove(idx);
         // Consume forged case-insensitive twins (proof23).
+        // Fold the removed name once, not per retained
+        // profile (chief0211).
+        let removed_folded = removed.name.to_lowercase();
         self.profiles
-            .retain(|p| p.name.to_lowercase() != removed.name.to_lowercase());
+            .retain(|p| p.name.to_lowercase() != removed_folded);
         if self
             .active_profile
             .as_deref()
-            .is_some_and(|a| a.to_lowercase() == removed.name.to_lowercase())
+            .is_some_and(|a| a.to_lowercase() == removed_folded)
         {
             self.active_profile = None;
             self.enabled = false;
@@ -334,9 +341,10 @@ impl SpeechSettings {
     pub fn profile(&self, name: &str) -> Option<&SpeechProfile> {
         // Names are unique case-insensitively, so lookup is
         // too: "sam" must find the profile stored as "Sam".
+        let folded = name.to_lowercase();
         self.profiles
             .iter()
-            .find(|p| p.name.to_lowercase() == name.to_lowercase())
+            .find(|p| p.name.to_lowercase() == folded)
     }
 
     pub fn active(&self) -> Option<&SpeechProfile> {
@@ -415,13 +423,14 @@ impl SpeechSettings {
         // Only validate-clean, first-copy profiles are
         // written (proof23): a forged language tag must not
         // inject a second profile line.
-        let mut seen_profiles: Vec<String> = Vec::new();
-        for profile in self.profiles.iter().filter(|p| {
-            p.validate().is_ok() && !seen_profiles.contains(&p.name.to_lowercase()) && {
-                seen_profiles.push(p.name.to_lowercase());
-                true
-            }
-        }) {
+        // Hash set + fold-once insert (chief0211): the Vec
+        // contains rescanned per profile and folded twice.
+        let mut seen_profiles: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for profile in self
+            .profiles
+            .iter()
+            .filter(|p| p.validate().is_ok() && seen_profiles.insert(p.name.to_lowercase()))
+        {
             lines.push(format!(
                 "speech.profile={}:{}:{}:{}:{}:{}",
                 esc(&profile.name),
@@ -526,18 +535,11 @@ impl SpeechSettings {
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
-    match s {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
+    foundation::text::parse_bool(s)
 }
 
 fn esc(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace(':', "%3A")
-        .replace('=', "%3D")
-        .replace('\n', "%0A")
+    foundation::text::escape_colon_equals_field(s)
 }
 
 fn unesc(s: &str) -> String {
@@ -1009,5 +1011,30 @@ mod proof25_tests {
                 .unwrap();
         assert!(parsed.push_to_talk);
         assert_eq!(skipped, 2);
+    }
+
+    #[test]
+    fn chief0211_speech_folded_name_semantics() {
+        let mut s = SpeechSettings::default();
+        s.profiles.push(SpeechProfile::new("Sam", "en-US").unwrap());
+        s.profiles.push(SpeechProfile::new("sam", "en-US").unwrap());
+        assert_eq!(
+            s.validate(),
+            Err(SpeechError::DuplicateProfile("sam".into()))
+        );
+        // Removal consumes case-variant twins and clears a
+        // case-variant active selection.
+        s.profiles.push(SpeechProfile::new("Jo", "en-US").unwrap());
+        s.active_profile = Some("SAM".into());
+        s.enabled = true;
+        assert_eq!(s.remove_profile("sAm").unwrap().name, "Sam");
+        assert_eq!(s.profiles.len(), 1);
+        assert_eq!(s.profiles[0].name, "Jo");
+        assert!(s.active_profile.is_none() && !s.enabled);
+        assert_eq!(s.profile("JO").map(|p| p.name.as_str()), Some("Jo"));
+        assert!(matches!(
+            s.add_profile(SpeechProfile::new("jo", "en-US").unwrap()),
+            Err(SpeechError::DuplicateProfile(_))
+        ));
     }
 }

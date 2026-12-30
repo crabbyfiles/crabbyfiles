@@ -49,6 +49,12 @@ pub struct PageState {
     pub console: Vec<String>,
     pub storage: HashMap<String, String>,
     pub session_storage: HashMap<String, String>,
+    /// Running key+value byte totals for the two maps, so
+    /// the quota check on each set is O(1) instead of a
+    /// rescan (quadratic fill) -- and so there is a quota
+    /// at all on this path, matching the own-JS storage.
+    pub storage_bytes: usize,
+    pub session_storage_bytes: usize,
     pub navigation: Option<String>,
     pub cookie: String,
     pub csp: crate::web_security::CspSet,
@@ -313,6 +319,8 @@ pub fn run_page_scripts_boa(doc: &mut Document) -> BoaPageReport {
             console: Vec::new(),
             storage: HashMap::new(),
             session_storage: HashMap::new(),
+            storage_bytes: 0,
+            session_storage_bytes: 0,
             navigation: None,
             cookie: String::new(),
             csp: doc.csp.clone(),
@@ -360,6 +368,13 @@ pub fn run_page_scripts_boa(doc: &mut Document) -> BoaPageReport {
         }
         if !doc.csp.scripts_allowed() {
             report.skipped += 1;
+            continue;
+        }
+        if doc.subresource_budget_exceeded() {
+            report.skipped += 1;
+            report
+                .errors
+                .push("script skipped: subresource time budget exceeded".into());
             continue;
         }
         let code = match src {
@@ -507,6 +522,9 @@ fn fetch_script_code(
     nonce: Option<&str>,
     integrity: Option<&str>,
 ) -> Result<String, String> {
+    if doc.subresource_budget_exceeded() {
+        return Err(format!("script {src}: subresource time budget exceeded"));
+    }
     let url = crate::engine::resolve_url(&doc.base_url, src)
         .ok_or_else(|| format!("script src {src} not loadable"))?;
     let url = crate::engine::hsts_upgraded_url(&url);
@@ -713,6 +731,13 @@ fn drain_dynamic(
             }
             if !doc.csp.scripts_allowed() {
                 report.skipped += 1;
+                continue;
+            }
+            if doc.subresource_budget_exceeded() {
+                report.skipped += 1;
+                report
+                    .errors
+                    .push("dynamic script skipped: subresource time budget exceeded".into());
                 continue;
             }
             let nonce = (!entry.nonce.is_empty()).then_some(entry.nonce.as_str());
@@ -1062,22 +1087,44 @@ mod host {
             }),
             f!("__cb_storage_set", |_, a, c| {
                 let (which, k, v) = (s(a, 0, c), s(a, 1, c), s(a, 2, c));
-                with_page(|p| {
-                    if which == "session" {
-                        p.session_storage.insert(k, v);
+                // Same 5 MiB + entry-count quota as the
+                // own-JS Web Storage; false tells the
+                // prelude to throw QuotaExceededError.
+                let stored = with_page(|p| {
+                    let (map, total) = if which == "session" {
+                        (&mut p.session_storage, &mut p.session_storage_bytes)
                     } else {
-                        p.storage.insert(k, v);
+                        (&mut p.storage, &mut p.storage_bytes)
+                    };
+                    let replaced = map
+                        .get(&k)
+                        .map(|old| k.len() + old.len())
+                        .unwrap_or(0);
+                    let projected = *total - replaced + k.len() + v.len();
+                    if projected > crate::storage::MAX_STORAGE_BYTES_PER_ORIGIN
+                        || (replaced == 0
+                            && !map.contains_key(&k)
+                            && map.len() >= crate::storage::MAX_STORAGE_ENTRIES_TOTAL)
+                    {
+                        return false;
                     }
-                });
-                Ok(JsValue::undefined())
+                    map.insert(k, v);
+                    *total = projected;
+                    true
+                })
+                .unwrap_or(false);
+                Ok(JsValue::from(stored))
             }),
             f!("__cb_storage_remove", |_, a, c| {
                 let (which, k) = (s(a, 0, c), s(a, 1, c));
                 with_page(|p| {
-                    if which == "session" {
-                        p.session_storage.remove(&k);
+                    let (map, total) = if which == "session" {
+                        (&mut p.session_storage, &mut p.session_storage_bytes)
                     } else {
-                        p.storage.remove(&k);
+                        (&mut p.storage, &mut p.storage_bytes)
+                    };
+                    if let Some(old) = map.remove(&k) {
+                        *total = total.saturating_sub(k.len() + old.len());
                     }
                 });
                 Ok(JsValue::undefined())
@@ -1087,8 +1134,10 @@ mod host {
                 with_page(|p| {
                     if which == "session" {
                         p.session_storage.clear();
+                        p.session_storage_bytes = 0;
                     } else {
                         p.storage.clear();
+                        p.storage_bytes = 0;
                     }
                 });
                 Ok(JsValue::undefined())

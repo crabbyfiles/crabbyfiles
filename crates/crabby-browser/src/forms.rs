@@ -211,18 +211,24 @@ const TEXT_LIKE: &[&str] = &[
 ];
 
 fn parse_method(v: Option<&str>) -> FormMethod {
-    match v.unwrap_or("get").to_ascii_lowercase().as_str() {
-        "post" => FormMethod::Post,
-        "dialog" => FormMethod::Dialog,
-        _ => FormMethod::Get,
+    let v = v.unwrap_or("get");
+    if v.eq_ignore_ascii_case("post") {
+        FormMethod::Post
+    } else if v.eq_ignore_ascii_case("dialog") {
+        FormMethod::Dialog
+    } else {
+        FormMethod::Get
     }
 }
 
 fn parse_enctype(v: Option<&str>) -> Enctype {
-    match v.unwrap_or("").to_ascii_lowercase().as_str() {
-        "multipart/form-data" => Enctype::Multipart,
-        "text/plain" => Enctype::TextPlain,
-        _ => Enctype::UrlEncoded,
+    let v = v.unwrap_or("");
+    if v.eq_ignore_ascii_case("multipart/form-data") {
+        Enctype::Multipart
+    } else if v.eq_ignore_ascii_case("text/plain") {
+        Enctype::TextPlain
+    } else {
+        Enctype::UrlEncoded
     }
 }
 
@@ -263,9 +269,9 @@ fn constraint_fields(
 }
 
 fn effective_dir(el: &Element, inherited: &str) -> String {
-    match el.attr("dir").map(|v| v.to_ascii_lowercase()).as_deref() {
-        Some("rtl") => "rtl".into(),
-        Some("ltr") => "ltr".into(),
+    match el.attr("dir") {
+        Some(v) if v.eq_ignore_ascii_case("rtl") => "rtl".into(),
+        Some(v) if v.eq_ignore_ascii_case("ltr") => "ltr".into(),
         // dir=auto resolves from content bidi in browsers; we
         // inherit (honest approximation, noted in module docs).
         _ => inherited.to_string(),
@@ -1482,7 +1488,62 @@ pub fn encode_text_plain(entries: &[FormEntry]) -> String {
     out
 }
 
+fn valid_boundary(b: &str) -> bool {
+    !b.is_empty()
+        && b.len() <= 70
+        && b.bytes().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    b'\''
+                        | b'('
+                        | b')'
+                        | b'+'
+                        | b'_'
+                        | b','
+                        | b'-'
+                        | b'.'
+                        | b'/'
+                        | b':'
+                        | b'='
+                        | b'?'
+                        | b' '
+                )
+        })
+}
+
+/// chief1111: a part Content-Type is interpolated into a
+/// header line; anything but a bare `token/token` (no
+/// parameters, CR/LF, or quotes) falls back to
+/// application/octet-stream instead of injecting headers.
+fn safe_content_type(raw: &str) -> &str {
+    let token = |t: &str| {
+        !t.is_empty()
+            && t.bytes().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(
+                        c,
+                        b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
+                    )
+            })
+    };
+    match raw.split_once('/') {
+        Some((a, b)) if token(a) && token(b) => raw,
+        _ => "application/octet-stream",
+    }
+}
+
 pub fn encode_multipart(entries: &[FormEntry], boundary: &str) -> Vec<u8> {
+    // chief1111: direct callers get the same boundary guard
+    // build_submission applies; an invalid boundary is
+    // replaced, never interpolated into part headers.
+    let generated;
+    let boundary = if valid_boundary(boundary) {
+        boundary
+    } else {
+        generated = generate_boundary();
+        &generated
+    };
     let mut out = Vec::new();
     for e in entries {
         // Names cannot contain CR/LF/quote unescaped in the
@@ -1498,6 +1559,7 @@ pub fn encode_multipart(entries: &[FormEntry], boundary: &str) -> Vec<u8> {
                     .replace('\r', "%0D")
                     .replace('\n', "%0A")
                     .replace('"', "%22");
+                let content_type = safe_content_type(content_type);
                 out.extend_from_slice(
                     format!(
                         "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
@@ -1911,6 +1973,28 @@ fn default_temporal_base(ty: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_multipart_header_injection_neutralized() {
+        let entries = vec![FormEntry {
+            name: "f".into(),
+            value: "x".into(),
+            file: Some((
+                "a.txt".into(),
+                "text/plain\r\nInjected: 1".into(),
+                b"hi".to_vec(),
+            )),
+        }];
+        let body = String::from_utf8(encode_multipart(&entries, "bad\r\nboundary")).unwrap();
+        assert!(!body.contains("Injected"), "{body}");
+        assert!(
+            body.contains("Content-Type: application/octet-stream"),
+            "{body}"
+        );
+        assert!(!body.contains("bad\r\nboundary"), "{body}");
+        let ok = String::from_utf8(encode_multipart(&entries, "----ok")).unwrap();
+        assert!(ok.starts_with("------ok\r\n"), "{ok}");
+    }
     use crate::engine::parse_html;
 
     const PAGE: &str = r#"<html><body>

@@ -76,6 +76,10 @@ pub const MAX_PIVOT_COLS: usize = 256;
 pub const MAX_PIVOT_RENDER_CELLS: u64 = 4_000_000;
 /// Most total label/key bytes the renderings will embed.
 pub const MAX_PIVOT_RENDER_LABEL_BYTES: u64 = 64 * 1024 * 1024;
+/// Most bytes one CSV render may produce. Cell/label caps
+/// alone do not bound it: millions of cells formatting to
+/// hundreds of digits each amplify past them.
+pub const MAX_PIVOT_RENDER_BYTES: u64 = 256 * 1024 * 1024;
 /// Label for blank group keys, as in Excel.
 pub const BLANK_LABEL: &str = "(blank)";
 /// Label for the folded remainder under top-N.
@@ -433,28 +437,102 @@ impl PivotTable {
         }
         head
     }
-    fn row_cells(&self, row: &PivotRow) -> Vec<String> {
-        let mut cells = row.key.clone();
-        for (i, cell) in row.cells.iter().enumerate() {
-            cells.push(match cell {
-                Some(v) if self.percent_of_total => match self.percent_of_grand(
-                    self.rows
-                        .iter()
-                        .position(|r| std::ptr::eq(r, row))
-                        .unwrap_or(0),
-                    i,
-                ) {
-                    Some(p) => format!("{:.1}%", p * 100.0),
-                    None => format_number(*v),
-                },
-                Some(v) => format_number(*v),
-                None => String::new(),
-            });
+    /// Visit every rendered row cell by cell (`None` ends
+    /// a row), borrowing labels and formatting numbers
+    /// only when the visitor asks for their text. The
+    /// renderers use this instead of materialising a
+    /// `Vec<String>` per row: one ragged row inside the
+    /// cell cap can hold millions of cells formatting to
+    /// hundreds of digits each, so building the row (then
+    /// a joined copy) before consulting the byte cap
+    /// allocated gigabytes on the way to a refusal.
+    fn visit_render_rows(
+        &self,
+        visit: &mut impl FnMut(Option<RenderCell<'_>>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for name in &self.row_field_names {
+            visit(Some(RenderCell::Text(name)))?;
         }
-        if !self.col_labels.is_empty() && self.show_grand_total {
-            cells.push(row.total.map(format_number).unwrap_or_default());
+        if self.col_labels.is_empty() {
+            visit(Some(RenderCell::Owned(match &self.calculated_name {
+                Some(name) => name.clone(),
+                None => format!("{} of {}", self.agg.label(), self.value_field_name),
+            })))?;
+        } else {
+            for label in &self.col_labels {
+                visit(Some(RenderCell::Text(label)))?;
+            }
+            if self.show_grand_total {
+                visit(Some(RenderCell::Text("Grand Total")))?;
+            }
         }
-        cells
+        visit(None)?;
+        for (index, row) in self.rows.iter().enumerate() {
+            for key in &row.key {
+                visit(Some(RenderCell::Text(key)))?;
+            }
+            for (i, cell) in row.cells.iter().enumerate() {
+                visit(Some(match cell {
+                    // Callers pass the row index: recovering
+                    // it with a pointer scan per cell was
+                    // quadratic in rows x cells for
+                    // percent-of-total tables.
+                    Some(v) => RenderCell::Number {
+                        value: *v,
+                        percent: if self.percent_of_total {
+                            self.percent_of_grand(index, i)
+                        } else {
+                            None
+                        },
+                    },
+                    None => RenderCell::Text(""),
+                }))?;
+            }
+            if !self.col_labels.is_empty() && self.show_grand_total {
+                visit(Some(match row.total {
+                    Some(v) => RenderCell::Number {
+                        value: v,
+                        percent: None,
+                    },
+                    None => RenderCell::Text(""),
+                }))?;
+            }
+            visit(None)?;
+        }
+        if self.show_grand_total {
+            visit(Some(RenderCell::Text("Grand Total")))?;
+            for _ in 1..self.row_field_names.len() {
+                visit(Some(RenderCell::Text("")))?;
+            }
+            if self.col_labels.is_empty() {
+                visit(Some(match self.grand_total {
+                    Some(v) => RenderCell::Number {
+                        value: v,
+                        percent: None,
+                    },
+                    None => RenderCell::Text(""),
+                }))?;
+            } else {
+                for cell in &self.col_totals {
+                    visit(Some(match cell {
+                        Some(v) => RenderCell::Number {
+                            value: *v,
+                            percent: None,
+                        },
+                        None => RenderCell::Text(""),
+                    }))?;
+                }
+                visit(Some(match self.grand_total {
+                    Some(v) => RenderCell::Number {
+                        value: v,
+                        percent: None,
+                    },
+                    None => RenderCell::Text(""),
+                }))?;
+            }
+            visit(None)?;
+        }
+        Ok(())
     }
     /// Refuse by name, building nothing, when this table's
     /// rendered size exceeds the render caps. Checked from
@@ -509,96 +587,279 @@ impl PivotTable {
         Ok(())
     }
     /// Aligned plain-text table for CLI/inspector display.
-    /// Refuses by name past [`MAX_PIVOT_RENDER_CELLS`].
+    /// Refuses by name past [`MAX_PIVOT_RENDER_CELLS`] and
+    /// when column padding would amplify the table past
+    /// [`MAX_PIVOT_RENDER_LABEL_BYTES`]: one very wide label
+    /// otherwise pads every row to its width, so a table
+    /// inside the cell/label caps could render to gigabytes.
+    /// The refusal is decided from a lower-bound width
+    /// pass (label widths exact, number widths from their
+    /// exponent) before any number is formatted, so a
+    /// refused table never pays gigabytes of formatting;
+    /// the exact width pass then formats one cell at a
+    /// time, bounded by the lower bound it just passed.
     pub fn render_text(&self) -> Result<String, String> {
         self.check_renderable()?;
-        let mut table: Vec<Vec<String>> = vec![self.header_cells()];
-        for row in &self.rows {
-            table.push(self.row_cells(row));
-        }
-        if self.show_grand_total {
-            let mut total = vec!["Grand Total".to_string()];
-            total.extend(std::iter::repeat_n(
-                String::new(),
-                self.row_field_names.len().saturating_sub(1),
-            ));
-            if self.col_labels.is_empty() {
-                total.push(self.grand_total.map(format_number).unwrap_or_default());
-            } else {
-                total.extend(
-                    self.col_totals
-                        .iter()
-                        .map(|c| c.map(format_number).unwrap_or_default()),
-                );
-                total.push(self.grand_total.map(format_number).unwrap_or_default());
+        let mut widths: Vec<usize> = Vec::new();
+        let mut table_rows = 0u64;
+        let mut col = 0usize;
+        self.visit_render_rows(&mut |cell| {
+            match cell {
+                Some(cell) => {
+                    if col == widths.len() {
+                        widths.push(0);
+                    }
+                    widths[col] = widths[col].max(cell.width_lower());
+                    col += 1;
+                }
+                None => {
+                    table_rows += 1;
+                    col = 0;
+                }
             }
-            table.push(total);
+            Ok(())
+        })?;
+        let padded_lower = padded_bytes(table_rows, &widths);
+        if padded_lower > MAX_PIVOT_RENDER_LABEL_BYTES {
+            return Err(format!(
+                "pivot render refused: padded text would be about {padded_lower} bytes, over the {MAX_PIVOT_RENDER_LABEL_BYTES}-byte render cap; narrow the pivot or export CSV"
+            ));
         }
-        // Ragged hand-built rows may be wider than the
-        // header; size widths to the widest row and never
-        // index past them.
-        let widest = table.iter().map(Vec::len).max().unwrap_or(0);
-        let widths: Vec<usize> = (0..widest)
-            .map(|c| {
-                table
-                    .iter()
-                    .map(|r| r.get(c).map(|s| s.chars().count()).unwrap_or(0))
-                    .max()
-                    .unwrap_or(0)
-            })
-            .collect();
+        // Exact widths, one formatted cell at a time (no
+        // row of cloned strings is ever built).
+        widths.iter_mut().for_each(|w| *w = 0);
+        col = 0;
+        self.visit_render_rows(&mut |cell| {
+            match cell {
+                Some(cell) => {
+                    if col == widths.len() {
+                        widths.push(0);
+                    }
+                    widths[col] = widths[col].max(cell.text().chars().count());
+                    col += 1;
+                }
+                None => col = 0,
+            }
+            Ok(())
+        })?;
+        let padded = padded_bytes(table_rows, &widths);
+        if padded > MAX_PIVOT_RENDER_LABEL_BYTES {
+            return Err(format!(
+                "pivot render refused: padded text would be about {padded} bytes, over the {MAX_PIVOT_RENDER_LABEL_BYTES}-byte render cap; narrow the pivot or export CSV"
+            ));
+        }
         let mut out = String::new();
-        for row in &table {
-            let line: Vec<String> = row
-                .iter()
-                .enumerate()
-                .map(|(c, s)| format!("{s:<width$}", width = widths.get(c).copied().unwrap_or(0)))
-                .collect();
-            out.push_str(line.join(" | ").trim_end());
-            out.push('\n');
-        }
+        let mut line = String::new();
+        col = 0;
+        self.visit_render_rows(&mut |cell| {
+            match cell {
+                Some(cell) => {
+                    if col > 0 {
+                        line.push_str(" | ");
+                    }
+                    let text = cell.text();
+                    let chars = text.chars().count();
+                    line.push_str(&text);
+                    let width = widths.get(col).copied().unwrap_or(0);
+                    for _ in chars..width {
+                        line.push(' ');
+                    }
+                    col += 1;
+                }
+                None => {
+                    out.push_str(line.trim_end());
+                    out.push('\n');
+                    line.clear();
+                    col = 0;
+                }
+            }
+            Ok(())
+        })?;
         Ok(out)
     }
     /// CSV with RFC-4180-style quoting where needed.
-    /// Refuses by name past [`MAX_PIVOT_RENDER_CELLS`],
-    /// checked before any field is materialised.
+    /// Refuses by name past [`MAX_PIVOT_RENDER_CELLS`]
+    /// before any field is materialised, and past
+    /// [`MAX_PIVOT_RENDER_BYTES`] from a lower-bound size
+    /// estimate (exact escaped label lengths plus number
+    /// digit lower bounds) before formatting; the exact
+    /// cap is then checked within each row, before each
+    /// cell is appended, never after a whole row (or the
+    /// whole table) has been built.
     pub fn to_csv(&self) -> Result<String, String> {
         self.check_renderable()?;
-        fn esc(s: &str) -> String {
-            if s.contains([',', '"', '\n', '\r']) {
-                format!("\"{}\"", s.replace('"', "\"\""))
-            } else {
-                s.to_string()
+        let mut lower: u64 = 0;
+        let mut col = 0usize;
+        self.visit_render_rows(&mut |cell| {
+            match cell {
+                Some(cell) => {
+                    lower = lower
+                        .saturating_add(u64::from(col > 0))
+                        .saturating_add(cell.csv_len_lower() as u64);
+                    col += 1;
+                }
+                None => {
+                    lower = lower.saturating_add(1);
+                    col = 0;
+                }
             }
+            Ok(())
+        })?;
+        if lower > MAX_PIVOT_RENDER_BYTES {
+            return Err(format!(
+                "pivot render refused: CSV over the {MAX_PIVOT_RENDER_BYTES}-byte render cap; narrow the pivot"
+            ));
         }
         let mut out = String::new();
-        let mut push = |cells: Vec<String>| {
-            out.push_str(&cells.iter().map(|c| esc(c)).collect::<Vec<_>>().join(","));
-            out.push('\n');
-        };
-        push(self.header_cells());
-        for row in &self.rows {
-            push(self.row_cells(row));
-        }
-        if self.show_grand_total {
-            let mut total = vec!["Grand Total".to_string()];
-            total.extend(std::iter::repeat_n(
-                String::new(),
-                self.row_field_names.len().saturating_sub(1),
-            ));
-            if self.col_labels.is_empty() {
-                total.push(self.grand_total.map(format_number).unwrap_or_default());
-            } else {
-                total.extend(
-                    self.col_totals
-                        .iter()
-                        .map(|c| c.map(format_number).unwrap_or_default()),
-                );
-                total.push(self.grand_total.map(format_number).unwrap_or_default());
+        col = 0;
+        self.visit_render_rows(&mut |cell| {
+            match cell {
+                Some(cell) => {
+                    let text = cell.text();
+                    let needed = usize::from(col > 0) + csv_escaped_len(&text);
+                    if out.len().saturating_add(needed) as u64 > MAX_PIVOT_RENDER_BYTES {
+                        return Err(format!(
+                            "pivot render refused: CSV over the {MAX_PIVOT_RENDER_BYTES}-byte render cap; narrow the pivot"
+                        ));
+                    }
+                    if col > 0 {
+                        out.push(',');
+                    }
+                    push_csv_escaped(&mut out, &text);
+                    col += 1;
+                }
+                None => {
+                    if out.len().saturating_add(1) as u64 > MAX_PIVOT_RENDER_BYTES {
+                        return Err(format!(
+                            "pivot render refused: CSV over the {MAX_PIVOT_RENDER_BYTES}-byte render cap; narrow the pivot"
+                        ));
+                    }
+                    out.push('\n');
+                    col = 0;
+                }
             }
-            push(total);
-        }
+            Ok(())
+        })?;
         Ok(out)
+    }
+}
+
+/// One cell of a rendered pivot row, borrowed where the
+/// table already holds the text.
+enum RenderCell<'a> {
+    Text(&'a str),
+    Owned(String),
+    Number { value: f64, percent: Option<f64> },
+}
+
+impl RenderCell<'_> {
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            RenderCell::Text(s) => std::borrow::Cow::Borrowed(s),
+            RenderCell::Owned(s) => std::borrow::Cow::Borrowed(s),
+            RenderCell::Number {
+                percent: Some(p), ..
+            } => std::borrow::Cow::Owned(format!("{:.1}%", p * 100.0)),
+            RenderCell::Number {
+                value,
+                percent: None,
+            } => std::borrow::Cow::Owned(format_number(*value)),
+        }
+    }
+    /// Lower bound on the formatted character width,
+    /// computed without formatting: labels are exact,
+    /// numbers contribute their integer-digit count (sign
+    /// and fraction only add width). A refusal decided
+    /// from lower bounds never refuses a table that
+    /// would have fitted.
+    fn width_lower(&self) -> usize {
+        match self {
+            RenderCell::Text(s) => s.chars().count(),
+            RenderCell::Owned(s) => s.chars().count(),
+            RenderCell::Number {
+                percent: Some(p), ..
+            } => {
+                let x = p * 100.0;
+                if x.is_finite() {
+                    integer_digits_lower(x) + 3 // ".d%"
+                } else {
+                    4 // "inf%" / "NaN%"
+                }
+            }
+            RenderCell::Number {
+                value,
+                percent: None,
+            } => {
+                if value.is_finite() {
+                    integer_digits_lower(*value)
+                } else {
+                    5 // "#NUM!"
+                }
+            }
+        }
+    }
+    /// Lower bound on the CSV byte length: exact escaped
+    /// length for labels, digit lower bound for numbers
+    /// (their formatted text holds no CSV specials).
+    fn csv_len_lower(&self) -> usize {
+        match self {
+            RenderCell::Text(s) => csv_escaped_len(s),
+            RenderCell::Owned(s) => csv_escaped_len(s),
+            RenderCell::Number { .. } => self.width_lower(),
+        }
+    }
+}
+
+/// Lower bound on the integer digits `format_number` /
+/// `{:.1}` emit for `n`: from the binary exponent, so a
+/// 1e308 cell contributes ~309 without being formatted.
+/// Rounding in the formatter can only add digits.
+fn integer_digits_lower(n: f64) -> usize {
+    let a = n.abs();
+    if !(a >= 1.0) {
+        return 1;
+    }
+    let exponent = ((a.to_bits() >> 52) & 0x7ff) as i64 - 1023;
+    if exponent <= 0 {
+        return 1;
+    }
+    ((exponent as f64 * std::f64::consts::LOG10_2 - 1e-6).floor() as usize).saturating_add(1)
+}
+
+fn padded_bytes(table_rows: u64, widths: &[usize]) -> u64 {
+    table_rows.saturating_mul(
+        widths
+            .iter()
+            .map(|w| *w as u64 + 3)
+            .fold(0u64, u64::saturating_add),
+    )
+}
+
+/// Exact RFC-4180 escaped byte length, without building
+/// the escaped string.
+fn csv_escaped_len(s: &str) -> usize {
+    let quotes = s.bytes().filter(|b| *b == b'"').count();
+    if quotes > 0 || s.contains([',', '\n', '\r']) {
+        s.len() + 2 + quotes
+    } else {
+        s.len()
+    }
+}
+
+fn push_csv_escaped(out: &mut String, s: &str) {
+    if s.contains([',', '"', '\n', '\r']) {
+        out.push('"');
+        let mut first = true;
+        for part in s.split('"') {
+            if !first {
+                out.push_str("\"\"");
+            }
+            first = false;
+            out.push_str(part);
+        }
+        out.push('"');
+    } else {
+        out.push_str(s);
     }
 }
 
@@ -738,28 +999,13 @@ impl Bucket {
 /// Days from civil date (Howard Hinnant's algorithm);
 /// 1970-01-01 = 0. Valid for the full pivot date range.
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
-    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    foundation::time::days_from_civil(y, m, d)
 }
 
 /// Civil date from days since 1970-01-01 (inverse of
 /// [`days_from_civil`]).
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
+    foundation::time::civil_from_days(z)
 }
 
 fn days_in_month(y: i64, m: u32) -> u32 {
@@ -2431,6 +2677,33 @@ mod tests {
     }
 
     #[test]
+    fn chief0741_percent_rows_render_by_index() {
+        // Each row's percent comes from its own index, in
+        // both renderers, not a per-cell pointer scan.
+        let mut spec = PivotSpec::new(vec![0], 3, PivotAgg::Sum);
+        spec.sort = PivotSort::ValueDesc;
+        spec.percent_of_total = true;
+        let table = build_pivot(&headers(), &sample(), &spec).unwrap();
+        // Swap-proof (Remy #2340 note): each row's own
+        // line carries its own percent -- East 450/750,
+        // West 300/750 -- in both renderers, so swapped
+        // row percents cannot pass.
+        for rendered in [table.render_text().unwrap(), table.to_csv().unwrap()] {
+            let line = |key: &str| {
+                rendered
+                    .lines()
+                    .find(|l| l.contains(key))
+                    .unwrap_or_else(|| panic!("no {key} line in {rendered}"))
+                    .to_string()
+            };
+            let east = line("East");
+            assert!(east.contains("60.0%") && !east.contains("40.0%"), "{east}");
+            let west = line("West");
+            assert!(west.contains("40.0%") && !west.contains("60.0%"), "{west}");
+        }
+    }
+
+    #[test]
     fn spec_errors_are_named() {
         assert_eq!(
             build_pivot(
@@ -2899,5 +3172,95 @@ mod tests {
         let mut sheet = Sheet::new("Pivot");
         write_pivot_to_sheet(&table, &mut sheet, CellAddr::new(0, 0)).unwrap();
         assert_eq!(sheet.display(CellAddr::new(1, 1)), "60.0%");
+    }
+
+    #[test]
+    fn chief2211_render_text_padding_amplification_refuses() {
+        // Inside cell/label caps, but one 1MB key pads all
+        // 2,000 rows: render_text refuses, CSV still works.
+        let mut table = build_pivot(
+            &headers(),
+            &sample(),
+            &parse_pivot_spec(&headers(), "rows:Region values:sum:Sales").unwrap(),
+        )
+        .unwrap();
+        table.col_labels = (0..999).map(|i| format!("c{i}")).collect();
+        table.rows = (0..2000)
+            .map(|i| PivotRow {
+                key: vec![if i == 0 {
+                    "x".repeat(1_000_000)
+                } else {
+                    format!("r{i}")
+                }],
+                cells: vec![Some(1.0); 999],
+                total: Some(999.0),
+                source_rows: 1,
+            })
+            .collect();
+        table.col_totals = vec![Some(2000.0); 999];
+        let err = table.render_text().unwrap_err();
+        assert!(err.contains("padded"), "{err}");
+        assert!(table.to_csv().is_ok());
+    }
+
+    #[test]
+    fn remy_2532_render_caps_refuse_from_lower_bounds() {
+        // Inside the cell/label caps, but every numeric
+        // cell formats to ~309 digits: padded text and CSV
+        // both refuse from digit lower bounds, before
+        // formatting millions of cells into gigabytes.
+        let mut table = build_pivot(
+            &headers(),
+            &sample(),
+            &parse_pivot_spec(&headers(), "rows:Region values:sum:Sales").unwrap(),
+        )
+        .unwrap();
+        table.col_labels = (0..999).map(|i| format!("c{i}")).collect();
+        table.rows = (0..3000)
+            .map(|i| PivotRow {
+                key: vec![format!("r{i}")],
+                cells: vec![Some(1e308); 999],
+                total: Some(1e308),
+                source_rows: 1,
+            })
+            .collect();
+        table.col_totals = vec![Some(1e308); 999];
+        table.grand_total = Some(1e308);
+        let err = table.render_text().unwrap_err();
+        assert!(err.contains("padded"), "{err}");
+        let err = table.to_csv().unwrap_err();
+        assert!(err.contains("CSV over"), "{err}");
+        // Digit lower bound never exceeds the real width,
+        // so lower-bound refusal cannot refuse a fit.
+        for v in [0.0, 0.5, 9.9, 10.0, 999.0, 1e15, -12345.0, 1e308] {
+            assert!(
+                integer_digits_lower(v) <= format_number(v).len(),
+                "{v}: {} > {}",
+                integer_digits_lower(v),
+                format_number(v).len()
+            );
+        }
+        assert!(integer_digits_lower(1e308) >= 308);
+        for e in (0..1024).step_by(37) {
+            let v = 2f64.powi(e);
+            assert!(integer_digits_lower(v) <= format_number(v).len(), "2^{e}");
+        }
+        assert_eq!(csv_escaped_len("plain"), 5);
+        assert_eq!(csv_escaped_len("a\"b,c"), 8);
+        // Small tables still render exactly, quoting included.
+        table.col_labels.clear();
+        table.rows = vec![PivotRow {
+            key: vec!["East, \"North\"".into()],
+            cells: vec![Some(3.0)],
+            total: Some(3.0),
+            source_rows: 1,
+        }];
+        table.col_totals.clear();
+        table.grand_total = Some(3.0);
+        assert_eq!(
+            table.to_csv().unwrap(),
+            "Region,Sum of Sales\n\"East, \"\"North\"\"\",3\nGrand Total,3\n"
+        );
+        assert!(table.render_text().unwrap().contains("East, \"North\""));
     }
 }

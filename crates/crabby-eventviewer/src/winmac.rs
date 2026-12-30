@@ -40,18 +40,14 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
         }
     };
     let d = d.clamp(1, dim);
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
-    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
+    foundation::time::days_from_civil(y, m, d)
 }
 
 /// Parse an ISO-8601-ish timestamp ("2026-12-15T21:33:33.1234567Z",
-/// "2026-12-15 21:33:33.123456-0800") to epoch seconds (UTC offset
-/// applied when present; naive values treated as UTC for sorting).
+/// "2026-12-15 21:33:33.123456-0800") to epoch seconds. An explicit
+/// offset is required: a naive value (or `-00:00`, ISO's "offset
+/// unknown" spelling) has no known epoch and is never dressed up
+/// as UTC. Pre-1970 / post-9999 epochs are likewise `None`.
 pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
     // No trim repair: padded values are not exporter output.
     if s.len() < 19 || s.len() > 64 || !s.is_ascii() {
@@ -132,8 +128,10 @@ pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
     }
     let oh: i64 = oh.parse().ok()?;
     let om: i64 = om.parse().ok()?;
-    // Real UTC offsets run -12:00..=+14:00.
-    if om > 59
+    // Real UTC offsets run -12:00..=+14:00; -00:00 means the
+    // offset is unknown, not that it is zero.
+    if (sign == "-" && oh == 0 && om == 0)
+        || om > 59
         || (sign == "+" && (oh > 14 || (oh == 14 && om > 0)))
         || (sign == "-" && (oh > 12 || (oh == 12 && om > 0)))
     {
@@ -270,6 +268,23 @@ fn cap_sanitize_marker(text: &str, max_chars: usize, single_line: bool, marker: 
     out
 }
 
+/// Identity text (provider/channel/field name) exactly as a real
+/// exporter writes it: unpadded, with at least one visible char,
+/// and no control/format/replacement chars. A format-only or
+/// newline-bearing value must not be laundered by sanitizing into
+/// a plausible-looking identity (`\u{200b}` -> `\u{fffd}`,
+/// `"Real\nSpoof"` -> `"Real Spoof"`); it is unknown instead.
+/// Only the plain space may appear as whitespace.
+fn clean_identity(v: &str) -> bool {
+    !v.is_empty()
+        && v.trim() == v
+        && v.chars().any(|c| c != ' ')
+        && v.chars().all(|c| {
+            c == ' '
+                || (!c.is_whitespace() && !c.is_control() && !xml_bad_char(c) && c != '\u{fffd}')
+        })
+}
+
 /// One element found by the structural XML scanner below.
 struct XmlElem {
     name: String,
@@ -331,10 +346,20 @@ fn scan_xml(xml: &str) -> Option<Vec<XmlElem>> {
             if stack.is_empty() && !xml[start..i].trim().is_empty() {
                 return None;
             }
+            // "]]>" is only legal as a CDATA terminator.
+            if xml[start..i].contains("]]>") {
+                return None;
+            }
             continue;
         }
         if xml[i..].starts_with("<!--") {
             let end = xml[i + 4..].find("-->")? + i + 4;
+            // "--" inside a comment (or a trailing "-") is not
+            // well-formed XML, however the terminator is spelled.
+            let body = &xml[i + 4..end];
+            if body.contains("--") || body.ends_with('-') {
+                return None;
+            }
             i = end + 3;
             continue;
         }
@@ -380,6 +405,7 @@ fn scan_xml(xml: &str) -> Option<Vec<XmlElem>> {
             j += 1;
         }
         if j == name_start
+            || j - name_start > 256
             || !(bytes[name_start].is_ascii_alphabetic() || bytes[name_start] == b'_')
         {
             return None;
@@ -388,9 +414,11 @@ fn scan_xml(xml: &str) -> Option<Vec<XmlElem>> {
         let mut attrs: Vec<(String, String)> = Vec::new();
         let self_closing;
         loop {
+            let ws_start = j;
             while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r') {
                 j += 1;
             }
+            let had_ws = j > ws_start;
             if j >= bytes.len() {
                 return None;
             }
@@ -407,11 +435,19 @@ fn scan_xml(xml: &str) -> Option<Vec<XmlElem>> {
             // Attribute: name = quoted value, tokenized so an
             // XName= never supplies Name= and a quoted '>' or
             // '<Provider>' inside the value is not markup.
+            // Attributes are whitespace-separated and start like
+            // element names: `Name='A'Guid='x'` / `1Name=` are
+            // not exporter output, not a tag to repair.
+            if !had_ws {
+                return None;
+            }
             let attr_start = j;
             while j < bytes.len() && name_ok(bytes[j]) {
                 j += 1;
             }
-            if j == attr_start {
+            if j == attr_start
+                || !(bytes[attr_start].is_ascii_alphabetic() || bytes[attr_start] == b'_')
+            {
                 return None;
             }
             let attr_name = xml[attr_start..j].to_string();
@@ -515,40 +551,46 @@ fn xml_elem_text(xml: &str, elem: &XmlElem, has_children: bool) -> Option<String
     }
     let inner = &xml[elem.inner.0..elem.inner.1];
     let mut out = String::with_capacity(inner.len());
-    let mut rest = inner;
-    loop {
-        if let Some(at) = rest.find("<![CDATA[") {
-            let before = &rest[..at];
-            out.push_str(&xml_unescape(&strip_xml_comments(before)?));
-            let after = &rest[at + 9..];
-            let end = after.find("]]>")?;
+    // Single linear scan: searching for both `<!--` and
+    // `<![CDATA[` from the current position on every segment
+    // rescanned the tail each time, so comment-dense text
+    // (no CDATA anywhere) was quadratic. Whichever opener
+    // comes first still owns its content: a `<![CDATA[`
+    // spelled inside a comment is comment data, and a
+    // `<!--` inside CDATA is literal text.
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    let mut text_start = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if inner[i..].starts_with("<!--") {
+            out.push_str(&xml_unescape(&inner[text_start..i]));
+            let after = i + 4;
+            let end = inner[after..].find("-->")? + after;
+            i = end + 3;
+            text_start = i;
+        } else if inner[i..].starts_with("<![CDATA[") {
+            out.push_str(&xml_unescape(&inner[text_start..i]));
+            let after = i + 9;
+            let end = inner[after..].find("]]>")? + after;
             // CDATA is literal text: entities are NOT decoded
             // (that falsified the message); only bad chars are
             // sanitized.
             out.extend(
-                after[..end]
+                inner[after..end]
                     .chars()
                     .map(|c| if xml_bad_char(c) { '\u{fffd}' } else { c }),
             );
-            rest = &after[end + 3..];
+            i = end + 3;
+            text_start = i;
         } else {
-            out.push_str(&xml_unescape(&strip_xml_comments(rest)?));
-            break;
+            i += 1;
         }
     }
-    Some(out)
-}
-
-fn strip_xml_comments(text: &str) -> Option<String> {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("<!--") {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + 4..];
-        let end = after.find("-->")?;
-        rest = &after[end + 3..];
-    }
-    out.push_str(rest);
+    out.push_str(&xml_unescape(&inner[text_start..]));
     Some(out)
 }
 
@@ -622,9 +664,8 @@ pub fn parse_windows_event_xml(xml: &str, source_id: &str, id: u64) -> Option<Ev
 
     let provider = sys_child("Provider")
         .and_then(|(_, e)| literal_attr(e, "Name"))
-        .filter(|v| !v.is_empty() && v.trim() == v)
+        .filter(|v| clean_identity(v))
         .map(|v| cap_sanitize(&v, 256, true))
-        .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| "Windows (unknown provider)".into());
     // EventID/Level are canonical numerals exactly as written:
     // padded, signed, leading-zero or oversized spellings mint no id.
@@ -650,10 +691,11 @@ pub fn parse_windows_event_xml(xml: &str, source_id: &str, id: u64) -> Option<Ev
     let pid = sys_child("Execution")
         .and_then(|(_, e)| literal_attr(e, "ProcessID"))
         .and_then(|v| crate::canonical_pid(&v));
+    // No trim repair: a padded/control-bearing channel is not
+    // canonical exporter output and mints no channel identity.
     let channel = sys_child("Channel")
         .and_then(|(idx, e)| literal_of(idx, e))
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
+        .filter(|v| clean_identity(v))
         .map(|v| cap_sanitize(&v, 256, true))
         .unwrap_or_default();
 
@@ -669,6 +711,13 @@ pub fn parse_windows_event_xml(xml: &str, source_id: &str, id: u64) -> Option<Ev
         || container_count > 1
         || xml_singleton(&elems, 0, "RenderingInfo")
             .is_some_and(|(ri, _)| xml_children(&elems, ri, "Message").len() > 1);
+    // A present-but-unusable Message (nested markup / empty) that
+    // falls back to EventData is disclosed, not silently swapped.
+    let rendering_unusable = !ambiguous
+        && xml_singleton(&elems, 0, "RenderingInfo").is_some_and(|(ri, _)| {
+            xml_singleton(&elems, ri, "Message")
+                .is_some_and(|(idx, e)| text_of(idx, e).is_none_or(|m| m.trim().is_empty()))
+        });
     let rendering_message = if ambiguous {
         Some("\u{2026}(ambiguous duplicate RenderingInfo/EventData/UserData refused)".to_string())
     } else {
@@ -734,7 +783,7 @@ pub fn parse_windows_event_xml(xml: &str, source_id: &str, id: u64) -> Option<Ev
                         .replace('\t', "\\t");
                     let name = data
                         .attr("Name")
-                        .filter(|n| !n.is_empty() && n.trim() == n)
+                        .filter(|n| clean_identity(n))
                         .map(|n| cap_sanitize(&n, 128, true));
                     fields.push(match name {
                         Some(n)
@@ -752,28 +801,67 @@ pub fn parse_windows_event_xml(xml: &str, source_id: &str, id: u64) -> Option<Ev
                     });
                 }
             }
+            if rendering_unusable {
+                fields.push("\u{2026}(RenderingInfo Message unrendered)".into());
+            }
             if nested > 0 {
                 fields.push(format!(
                     "\u{2026}({nested} nested Data value(s) unrendered)"
                 ));
             }
-            // Provider-defined UserData schema (non-Data
-            // children) is disclosed, not silently lost.
-            let custom: Vec<String> = elems
-                .iter()
-                .filter(|e| {
-                    e.parent.is_some_and(|pi| {
-                        elems[pi].parent == Some(0) && elems[pi].name == "UserData"
-                    }) && e.name != "Data"
-                })
-                .take(8)
-                .map(|e| cap_sanitize(&e.name, 64, true))
-                .collect();
-            if !custom.is_empty() {
-                fields.push(format!(
-                    "\u{2026}(unrendered UserData payload: {})",
-                    custom.join(", ")
-                ));
+            // Provider-defined payloads are disclosed, not
+            // silently lost: non-Data UserData/EventData children
+            // and unknown root payload elements (DebugData &c.).
+            // Names past the first 8 are counted, not dropped.
+            let disclose = |label: &str, names: Vec<String>, total: usize| {
+                if total == 0 {
+                    None
+                } else if total > names.len() {
+                    Some(format!(
+                        "\u{2026}(unrendered {label} payload: {}, +{} more)",
+                        names.join(", "),
+                        total - names.len()
+                    ))
+                } else {
+                    Some(format!(
+                        "\u{2026}(unrendered {label} payload: {})",
+                        names.join(", ")
+                    ))
+                }
+            };
+            for (label, pred) in [("UserData", 0u8), ("EventData", 1u8), ("root", 2u8)] {
+                let mut names: Vec<String> = Vec::new();
+                let mut total = 0usize;
+                for e in &elems {
+                    let hit = match pred {
+                        0 => {
+                            e.parent.is_some_and(|pi| {
+                                elems[pi].parent == Some(0) && elems[pi].name == "UserData"
+                            }) && e.name != "Data"
+                        }
+                        1 => {
+                            e.parent.is_some_and(|pi| {
+                                elems[pi].parent == Some(0) && elems[pi].name == "EventData"
+                            }) && e.name != "Data"
+                        }
+                        _ => {
+                            e.parent == Some(0)
+                                && !matches!(
+                                    e.name.as_str(),
+                                    "System" | "RenderingInfo" | "EventData" | "UserData"
+                                )
+                        }
+                    };
+                    if hit {
+                        total += 1;
+                        if names.len() < 8 {
+                            names.push(cap_sanitize(&e.name, 64, true));
+                        }
+                    }
+                }
+                if let Some(note) = disclose(label, names, total) {
+                    fields.push(note);
+                }
             }
             if omitted > 0 {
                 fields.push(format!("…(+{omitted} more fields)"));
@@ -840,7 +928,7 @@ pub fn parse_mac_log_ndjson(text: &str, source_id: &str) -> Vec<Event> {
 
 /// Mac parse result with dropped-data accounting: callers can
 /// distinguish a complete parse from a truncated one.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct MacParseReport {
     pub events: Vec<Event>,
     pub malformed_lines: usize,
@@ -850,13 +938,35 @@ pub struct MacParseReport {
     pub input_truncated: bool,
 }
 
+/// Debug must not echo log content: events carry message/raw
+/// text (which may hold secrets), so only counts are shown.
+impl std::fmt::Debug for MacParseReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacParseReport")
+            .field("events", &format_args!("<{} events>", self.events.len()))
+            .field("malformed_lines", &self.malformed_lines)
+            .field("oversized_lines", &self.oversized_lines)
+            .field("empty_message_lines", &self.empty_message_lines)
+            .field("ring_dropped", &self.ring_dropped)
+            .field("input_truncated", &self.input_truncated)
+            .finish()
+    }
+}
+
 pub fn parse_mac_log_ndjson_report(text: &str, source_id: &str) -> MacParseReport {
     const MAX_MAC_EVENTS: usize = 20_000;
     const MAX_MAC_LINES: usize = 1_000_000;
     let mut report = MacParseReport::default();
     let mut out: std::collections::VecDeque<Event> =
         std::collections::VecDeque::with_capacity(MAX_MAC_EVENTS.min(1024));
-    for (line_no, line) in text.lines().enumerate() {
+    // split, not lines(): lines() strips a trailing CR and would
+    // repair CRLF input into canonical ndjson `log show` never
+    // emits; a CR-terminated line is malformed, counted below.
+    for (line_no, line) in text.split('\n').enumerate() {
+        if line.is_empty() {
+            // Includes the split artifact after a final newline.
+            continue;
+        }
         if line_no >= MAX_MAC_LINES {
             report.input_truncated = true;
             break;
@@ -865,10 +975,7 @@ pub fn parse_mac_log_ndjson_report(text: &str, source_id: &str) -> MacParseRepor
             report.oversized_lines += 1;
             continue;
         }
-        if line.is_empty() {
-            continue;
-        }
-        if !line.starts_with('{') || !line.ends_with('}') || line.ends_with("\r}") {
+        if !line.starts_with('{') || !line.ends_with('}') {
             report.malformed_lines += 1;
             continue;
         }
@@ -920,9 +1027,12 @@ pub fn parse_mac_log_ndjson_report(text: &str, source_id: &str) -> MacParseRepor
             .next()
             .flatten()
             .and_then(|(v, is_str)| is_str.then_some(v));
+        // Padded / format-bearing subsystem or process mints no
+        // provider identity (JSON decoding already turned format
+        // chars into U+FFFD, which clean_identity rejects).
         let provider = subsystem
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| process.filter(|s| !s.trim().is_empty()))
+            .filter(|s| clean_identity(s))
+            .or_else(|| process.filter(|s| clean_identity(s)))
             .unwrap_or_else(|| "macOS (unknown provider)".into());
         let pid = fields
             .next()
@@ -941,7 +1051,7 @@ pub fn parse_mac_log_ndjson_report(text: &str, source_id: &str) -> MacParseRepor
             sort_key: epoch.unwrap_or(-1),
             level: mac_log_level(&message_type),
             source: cap_sanitize(source_id, 256, true),
-            provider: cap_sanitize(provider.trim(), 256, true),
+            provider: cap_sanitize(&provider, 256, true),
             pid,
             message,
             raw: cap_sanitize_marker(
@@ -989,7 +1099,26 @@ pub(crate) fn load_mac_unified(limit: usize) -> Result<Vec<Event>, String> {
             format!("log show: {err}")
         });
     }
-    let mut events = parse_mac_log_ndjson(&String::from_utf8_lossy(&out.stdout), "mac:unified");
+    // Lossy UTF-8 would mint events from corrupted bytes; and a
+    // parse with malformed/oversized/truncated lines is a partial
+    // log, refused like the Windows partial scan, never shown as
+    // a complete-but-shorter list.
+    let text = std::str::from_utf8(&out.stdout)
+        .map_err(|_| "log show output was not valid UTF-8; refusing partial log".to_string())?;
+    let report = parse_mac_log_ndjson_report(text, "mac:unified");
+    if report.malformed_lines > 0 || report.oversized_lines > 0 || report.input_truncated {
+        return Err(format!(
+            "log show output incomplete ({} malformed, {} oversized{}); refusing partial log",
+            report.malformed_lines,
+            report.oversized_lines,
+            if report.input_truncated {
+                ", input truncated"
+            } else {
+                ""
+            }
+        ));
+    }
+    let mut events = report.events;
     if events.len() > limit {
         events.drain(..events.len() - limit);
         for (i, e) in events.iter_mut().enumerate() {
@@ -1092,12 +1221,25 @@ fn render_event_xml(event: ffi::EvtHandle) -> Option<String> {
     if ok == 0 {
         return None;
     }
-    let wide: Vec<u16> = buf[..(used as usize).min(buf.len())]
+    // The second render must fit the buffer it was sized for,
+    // be whole UTF-16 units, and hold at most one trailing NUL:
+    // truncating at an interior NUL or lossy-replacing unpaired
+    // surrogates would mint an event from corrupted bytes.
+    if used as usize > buf.len() || used % 2 != 0 {
+        return None;
+    }
+    let wide: Vec<u16> = buf[..used as usize]
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
-    let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
-    Some(String::from_utf16_lossy(&wide[..len]))
+    let wide = match wide.split_last() {
+        Some((&0, rest)) => rest,
+        _ => &wide[..],
+    };
+    if wide.contains(&0) {
+        return None;
+    }
+    String::from_utf16(wide).ok()
 }
 
 /// Read the newest `limit` events from a channel, oldest first.
@@ -1198,7 +1340,13 @@ pub(crate) fn load_windows_channel(channel: &str, limit: usize) -> Result<Vec<Ev
                 None => incomplete = true,
             }
         }
-        if returned == 0 || incomplete {
+        if returned == 0 {
+            // Success with zero handles is not ERROR_NO_MORE_ITEMS;
+            // treating it as end-of-channel would present a
+            // partial scan as complete.
+            incomplete = true;
+        }
+        if incomplete {
             break;
         }
     }
@@ -1545,7 +1693,8 @@ mod proof132_tests {
         let fmt = "{\"eventMessage\":\"a\\u202eb\",\"messageType\":\"Info\",\"subsystem\":\"com\\u034f.example\"}";
         let ev = &parse_mac_log_ndjson(fmt, "s")[0];
         assert_eq!(ev.message, "a\u{fffd}b");
-        assert_eq!(ev.provider, "com\u{fffd}.example");
+        // Format-bearing provider mints no identity (depth-2).
+        assert_eq!(ev.provider, "macOS (unknown provider)");
     }
 }
 
@@ -1668,5 +1817,175 @@ mod audit_fix_tests {
         assert!(!ev[0].provider.contains('\n') && !ev[0].provider.contains('\u{1b}'));
         assert!(!ev[0].time.contains('\n'));
         assert_eq!(ev[0].sort_key, -1);
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    #[test]
+    fn depth2_comment_cdata_ownership_and_xml_grammar() {
+        // CDATA spelled inside a comment is comment data: it mints
+        // no message text and leaks no comment tail.
+        let xml = "<Event><System><Provider Name='A'/><EventID>1</EventID><Level>4</Level></System><RenderingInfo><Message>real<!-- <![CDATA[spoof]]> tail --></Message></RenderingInfo></Event>";
+        let ev = parse_windows_event_xml(xml, "s", 0).unwrap();
+        assert!(ev.message.contains("real"), "{}", ev.message);
+        assert!(!ev.message.contains("spoof"), "{}", ev.message);
+        assert!(!ev.message.contains("tail"), "{}", ev.message);
+        // Comment spelled inside CDATA is literal text.
+        let xml = "<Event><System><Provider Name='A'/><EventID>1</EventID><Level>4</Level></System><RenderingInfo><Message><![CDATA[a<!--b-->c]]></Message></RenderingInfo></Event>";
+        assert!(parse_windows_event_xml(xml, "s", 0)
+            .unwrap()
+            .message
+            .contains("a<!--b-->c"));
+        for bad in [
+            // "--" inside a comment / trailing "-".
+            "<Event><System/><!-- a -- b --></Event>",
+            "<Event><System/><!-- a ---></Event>",
+            // "]]>" outside CDATA.
+            "<Event><System/><EventData><Data>x]]>y</Data></EventData></Event>",
+            // Attributes need whitespace separation and a name start.
+            "<Event><System><Provider Name='A'Guid='x'/></System></Event>",
+            "<Event><System><Provider 1Name='A'/></System></Event>",
+            "<Event><System><Provider -Name='A'/></System></Event>",
+        ] {
+            assert!(parse_windows_event_xml(bad, "s", 0).is_none(), "{bad}");
+        }
+        // Oversized element name is capped like attribute names.
+        let long = "A".repeat(300);
+        let xml = format!("<Event><System/><{long}/></Event>");
+        assert!(parse_windows_event_xml(&xml, "s", 0).is_none());
+    }
+
+    #[test]
+    fn depth2_identity_not_laundered_by_sanitizing() {
+        for provider in ["\u{200b}", "\u{202e}", "Real\nSpoof", "Real\tSpoof", " "] {
+            let xml = format!(
+                "<Event><System><Provider Name='{provider}'/><EventID>1</EventID><Level>4</Level></System></Event>"
+            );
+            assert_eq!(
+                parse_windows_event_xml(&xml, "s", 0).unwrap().provider,
+                "Windows (unknown provider)",
+                "{provider:?}"
+            );
+        }
+        // Padded / format channel mints no channel in the summary.
+        for channel in [" System ", "\u{200b}", "Sys\ntem"] {
+            let xml = format!(
+                "<Event><System><Provider Name='A'/><EventID>1</EventID><Level>4</Level><Channel>{channel}</Channel></System></Event>"
+            );
+            let ev = parse_windows_event_xml(&xml, "s", 0).unwrap();
+            assert!(!ev.message.contains('('), "{channel:?} {}", ev.message);
+        }
+        // Format-bearing Data name is unnamed, value still quoted.
+        let xml = "<Event><System><Provider Name='A'/><EventID>1</EventID><Level>4</Level></System><EventData><Data Name='a\u{200b}b'>v</Data></EventData></Event>";
+        let ev = parse_windows_event_xml(xml, "s", 0).unwrap();
+        assert!(ev.message.contains("\"v\""), "{}", ev.message);
+        assert!(!ev.message.contains('\u{fffd}'), "{}", ev.message);
+        // Mac: padded/format subsystem falls back to process, then
+        // to unknown; neither is trim/sanitize-repaired.
+        let line =
+            "{\"eventMessage\":\"hi\",\"subsystem\":\" com.example \",\"process\":\"realproc\"}";
+        assert_eq!(parse_mac_log_ndjson(line, "s")[0].provider, "realproc");
+        let line = "{\"eventMessage\":\"hi\",\"subsystem\":\"\\u200b\",\"process\":\"a\\nb\"}";
+        assert_eq!(
+            parse_mac_log_ndjson(line, "s")[0].provider,
+            "macOS (unknown provider)"
+        );
+    }
+
+    #[test]
+    fn depth2_payload_disclosure_counts() {
+        // Unknown root payload + non-Data EventData children are
+        // disclosed; names past 8 are counted.
+        let mut user = String::new();
+        for i in 0..10 {
+            user.push_str(&format!("<F{i}>v</F{i}>"));
+        }
+        let xml = format!(
+            "<Event><System><Provider Name='A'/><EventID>1</EventID><Level>4</Level></System><DebugData><Line>x</Line></DebugData><UserData>{user}</UserData></Event>"
+        );
+        let ev = parse_windows_event_xml(&xml, "s", 0).unwrap();
+        assert!(
+            ev.message.contains("unrendered root payload: DebugData"),
+            "{}",
+            ev.message
+        );
+        assert!(ev.message.contains("+2 more"), "{}", ev.message);
+        let xml = "<Event><System><Provider Name='A'/><EventID>1</EventID><Level>4</Level></System><EventData><Data Name='x'>1</Data><Extra>y</Extra></EventData></Event>";
+        let ev = parse_windows_event_xml(xml, "s", 0).unwrap();
+        assert!(
+            ev.message.contains("unrendered EventData payload: Extra"),
+            "{}",
+            ev.message
+        );
+        // Present-but-nested RenderingInfo Message falling back to
+        // EventData is disclosed.
+        let xml = "<Event><System><Provider Name='A'/><EventID>1</EventID><Level>4</Level></System><RenderingInfo><Message><b>nested</b></Message></RenderingInfo><EventData><Data Name='x'>1</Data></EventData></Event>";
+        let ev = parse_windows_event_xml(xml, "s", 0).unwrap();
+        assert!(ev.message.contains("x=\"1\""), "{}", ev.message);
+        assert!(
+            ev.message.contains("RenderingInfo Message unrendered"),
+            "{}",
+            ev.message
+        );
+    }
+
+    #[test]
+    fn depth2_mac_crlf_malformed_and_report_debug_redacted() {
+        let good = "{\"eventMessage\":\"secret-token-value\",\"messageType\":\"Info\"}";
+        let report = parse_mac_log_ndjson_report(&format!("{good}\r\n{good}\n"), "s");
+        assert_eq!(report.events.len(), 1);
+        assert_eq!(report.malformed_lines, 1);
+        let dbg = format!("{report:?}");
+        assert!(!dbg.contains("secret-token-value"), "{dbg}");
+        assert!(dbg.contains("<1 events>"), "{dbg}");
+        assert!(dbg.contains("malformed_lines: 1"), "{dbg}");
+    }
+
+    #[test]
+    fn depth2_iso_unknown_offset_not_utc() {
+        assert_eq!(parse_iso8601_epoch("2026-12-15T21:33:33-00:00"), None);
+        assert_eq!(parse_iso8601_epoch("2026-12-15T21:33:33-0000"), None);
+        assert!(parse_iso8601_epoch("2026-12-15T21:33:33+00:00").is_some());
+        assert_eq!(parse_iso8601_epoch("2026-12-15T21:33:33"), None);
+    }
+}
+
+#[cfg(test)]
+mod mustfix_tests {
+    use super::*;
+
+    fn text(inner: &str) -> Option<String> {
+        let xml = format!("<Data>{inner}</Data>");
+        let elem = XmlElem {
+            name: "Data".into(),
+            attrs: Vec::new(),
+            parent: None,
+            inner: (6, 6 + inner.len()),
+            self_closing: false,
+        };
+        xml_elem_text(&xml, &elem, false)
+    }
+
+    #[test]
+    fn xml_elem_text_comment_cdata_ownership_linear_scan() {
+        // CDATA spelled inside a comment is comment data.
+        assert_eq!(text("a<!-- <![CDATA[secret]]> -->b").as_deref(), Some("ab"));
+        // Comment spelled inside CDATA is literal text.
+        assert_eq!(
+            text("a<![CDATA[<!--x-->]]>b").as_deref(),
+            Some("a<!--x-->b")
+        );
+        // Comment-dense text with no CDATA anywhere (the old
+        // two-search loop rescanned the tail per comment).
+        let dense = "<!--x-->y".repeat(20_000);
+        assert_eq!(text(&dense).as_deref(), Some("y".repeat(20_000).as_str()));
+        // Unterminated comment/CDATA still refuse.
+        assert_eq!(text("a<!-- never closed"), None);
+        assert_eq!(text("a<![CDATA[never closed"), None);
+        // Stray '<' is literal text, entities still decode.
+        assert_eq!(text("a &lt; b < c").as_deref(), Some("a < b < c"));
     }
 }

@@ -12,6 +12,7 @@
 //! atomic owner-only (0600); symlink / corrupt / oversized
 //! files are refused and bounds refuse rather than clamp.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -234,7 +235,7 @@ impl ConsolidationBook {
         if self.sources().len() > MAX_SOURCES {
             return Err(format!("already {MAX_SOURCES} sources; refusing"));
         }
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for row in &self.rows {
             row.validate()?;
             let key = format!(
@@ -242,10 +243,9 @@ impl ConsolidationBook {
                 row.source.to_ascii_lowercase(),
                 row.label.to_ascii_lowercase()
             );
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!("consolidation row {:?}/{:?} repeats; refusing a duplicate (combine it in the source first)", row.source, row.label));
             }
-            seen.push(key);
         }
         Ok(())
     }
@@ -273,9 +273,13 @@ impl ConsolidationBook {
     }
 
     pub fn sources(&self) -> Vec<String> {
+        // First-seen order and first spelling win, as
+        // before; the folded set replaces the linear
+        // case-insensitive rescan per row.
         let mut out: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for row in &self.rows {
-            if !out.iter().any(|s| s.eq_ignore_ascii_case(&row.source)) {
+            if seen.insert(row.source.to_ascii_lowercase()) {
                 out.push(row.source.clone());
             }
         }
@@ -306,11 +310,9 @@ impl ConsolidationBook {
                 row.source, row.label
             ));
         }
-        if !self
-            .sources()
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(&row.source))
-            && self.sources().len() >= MAX_SOURCES
+        let sources = self.sources();
+        if !sources.iter().any(|s| s.eq_ignore_ascii_case(&row.source))
+            && sources.len() >= MAX_SOURCES
         {
             return Err(format!("already {MAX_SOURCES} sources; refusing"));
         }
@@ -344,21 +346,31 @@ impl ConsolidationBook {
     /// Consolidated (label, sources present, value) in
     /// first-appearance label order.
     pub fn consolidated(&self) -> Vec<(String, usize, f64)> {
+        // One pass grouping values by ASCII-folded label:
+        // first-appearance label order and first spelling
+        // win, and each label's values stay in row order,
+        // exactly as the old label rescan + per-label row
+        // rescan produced (quadratic at the row cap).
         let mut labels: Vec<String> = Vec::new();
+        let mut values_by_label: Vec<Vec<f64>> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
         for row in &self.rows {
-            if !labels.iter().any(|l| l.eq_ignore_ascii_case(&row.label)) {
-                labels.push(row.label.clone());
-            }
+            let at = match index.get(&row.label.to_ascii_lowercase()) {
+                Some(&at) => at,
+                None => {
+                    let at = labels.len();
+                    index.insert(row.label.to_ascii_lowercase(), at);
+                    labels.push(row.label.clone());
+                    values_by_label.push(Vec::new());
+                    at
+                }
+            };
+            values_by_label[at].push(row.value);
         }
         labels
             .into_iter()
-            .map(|label| {
-                let values: Vec<f64> = self
-                    .rows
-                    .iter()
-                    .filter(|r| r.label.eq_ignore_ascii_case(&label))
-                    .map(|r| r.value)
-                    .collect();
+            .zip(values_by_label)
+            .map(|(label, values)| {
                 let n = values.len();
                 (label, n, self.function.apply(&values))
             })
@@ -368,16 +380,24 @@ impl ConsolidationBook {
     /// Labels missing from at least one source.
     pub fn coverage_lines(&self) -> Vec<String> {
         let sources = self.sources();
+        // Folded (source, label) presence set built once:
+        // probing every row per (label, source) pair was
+        // cubic at the row/source caps. Membership is the
+        // same ASCII-case-insensitive pair test.
+        let present_pairs: HashSet<(String, String)> = self
+            .rows
+            .iter()
+            .map(|r| (r.source.to_ascii_lowercase(), r.label.to_ascii_lowercase()))
+            .collect();
         let mut lines = Vec::new();
         for (label, present, _) in self.consolidated() {
             if present < sources.len() {
+                let folded_label = label.to_ascii_lowercase();
                 let missing: Vec<&str> = sources
                     .iter()
                     .map(|s| s.as_str())
                     .filter(|s| {
-                        !self.rows.iter().any(|r| {
-                            r.source.eq_ignore_ascii_case(s) && r.label.eq_ignore_ascii_case(&label)
-                        })
+                        !present_pairs.contains(&(s.to_ascii_lowercase(), folded_label.clone()))
                     })
                     .collect();
                 lines.push(format!(
@@ -476,6 +496,14 @@ impl ConsolidationBook {
     }
 
     pub fn decode(text: &str) -> Result<ConsolidationBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_CONSOLIDATION_BYTES {
+            return Err("consolidation file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-consolidation v1") {
             return Err("consolidation file has an unknown header".into());
@@ -529,11 +557,7 @@ pub fn fmt_num(value: f64) -> String {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace(',', "%2C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_comma_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -596,6 +620,18 @@ pub fn load_consolidation(dir: &Path) -> Result<Option<ConsolidationBook>, Strin
 
 pub fn save_consolidation(dir: &Path, book: &ConsolidationBook) -> Result<PathBuf, String> {
     book.validate()?;
+    // Encode and size-check before touching disk: a
+    // cap-legal book can encode past the load cap
+    // (escape expansion / multibyte text), and saving it
+    // would brick the sidecar -- load would refuse the
+    // file save just wrote.
+    let encoded = book.encode();
+    if encoded.len() > MAX_CONSOLIDATION_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_CONSOLIDATION_BYTES}-byte file cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = consolidation_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -622,8 +658,7 @@ pub fn save_consolidation(dir: &Path, book: &ConsolidationBook) -> Result<PathBu
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -643,6 +678,12 @@ pub fn save_consolidation(dir: &Path, book: &ConsolidationBook) -> Result<PathBu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = ConsolidationBook::decode(&"x".repeat(MAX_CONSOLIDATION_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]
@@ -662,6 +703,48 @@ mod tests {
         assert!(plan.contains("Plan only"), "{plan}");
         let avg = ConsolidationBook::parse_spec("T", "average", "A|X|10;B|X|20").unwrap();
         assert_eq!(avg.consolidated()[0].2, 15.0);
+    }
+
+    #[test]
+    fn consolidated_groups_case_variants_under_first_spelling() {
+        // Pinning for the one-pass grouping: ASCII case
+        // variants of a label fold together under the first
+        // spelling, in first-appearance order, and coverage
+        // names the missing source by its first spelling.
+        let book = ConsolidationBook::parse_spec(
+            "T",
+            "sum",
+            "North|Revenue|10;south|REVENUE|20;NORTH|Costs|5",
+        )
+        .unwrap();
+        assert_eq!(
+            book.consolidated(),
+            vec![
+                ("Revenue".to_string(), 2, 30.0),
+                ("Costs".to_string(), 1, 5.0),
+            ]
+        );
+        let coverage = book.coverage_lines().join("\n");
+        assert!(
+            coverage.contains("partial: Costs present in 1/2 source(s), missing from south"),
+            "{coverage}"
+        );
+        assert!(!coverage.contains("partial: Revenue"), "{coverage}");
+    }
+
+    #[test]
+    fn consolidated_non_ascii_variants_stay_separate() {
+        // Remy #2219 note pin: grouping folds ASCII case only,
+        // so labels differing in a non-ASCII letter's case
+        // (É vs é) stay separate groups, while their ASCII
+        // letters still fold (CAFÉ groups with cafÉ).
+        let book =
+            ConsolidationBook::parse_spec("T", "sum", "North|CAFÉ|10;south|cafÉ|20;East|café|5")
+                .unwrap();
+        assert_eq!(
+            book.consolidated(),
+            vec![("CAFÉ".to_string(), 2, 30.0), ("café".to_string(), 1, 5.0),]
+        );
     }
 
     #[test]
@@ -795,5 +878,18 @@ mod tests {
             book.target = bad.into();
             assert!(book.validate().is_err(), "{bad:?} must refuse");
         }
+    }
+}
+
+#[cfg(test)]
+mod lane3_pinning_tests {
+    use super::*;
+
+    #[test]
+    fn sources_keep_first_spelling_and_order() {
+        let book =
+            ConsolidationBook::parse_spec("target", "sum", "Sales|a|1;sales|b|2;OPS|c|3;Sales|d|4")
+                .unwrap();
+        assert_eq!(book.sources(), vec!["Sales", "OPS"]);
     }
 }

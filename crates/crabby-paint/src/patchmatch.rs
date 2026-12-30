@@ -114,16 +114,11 @@ impl Rng {
         Self(seed.max(1) ^ 0x9e37_79b9_7f4a_7c15)
     }
     fn next(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
+        foundation::checksum::xorshift64_next(&mut self.0)
     }
     /// Uniform in `0..n` (n > 0).
     fn below(&mut self, n: u32) -> u32 {
-        (self.next() % n.max(1) as u64) as u32
+        foundation::checksum::xorshift64_below(&mut self.0, n.max(1) as u64) as u32
     }
     /// Uniform in `-range..=range`.
     fn signed(&mut self, range: i32) -> i32 {

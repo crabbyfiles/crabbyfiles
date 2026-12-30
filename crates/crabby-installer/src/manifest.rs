@@ -430,10 +430,19 @@ impl InstallManifest {
     }
 }
 
+/// Hard cap on a rendered manifest presented for
+/// verification (matching the 1 MiB read cap callers
+/// apply): a sealed manifest is a few KiB, and hashing an
+/// unbounded presented text is a CPU/memory sink.
+pub const MAX_RENDERED_MANIFEST_BYTES: usize = 1_048_576;
+
 /// Re-verify a rendered manifest: the digest line must be the
 /// SHA-256 of everything before it. Any edit, truncation or
 /// extra line fails.
 pub fn verify_rendered(text: &str) -> bool {
+    if text.len() > MAX_RENDERED_MANIFEST_BYTES {
+        return false;
+    }
     // Strict shape, not just a matching hash somewhere: the
     // digest line is the final line, LF-terminated exactly
     // once, at a line boundary, lowercase hex, and there is
@@ -983,5 +992,20 @@ mod tests {
         assert_eq!(m.short_digest(), "\u{20ac}\u{20ac}\u{20ac}\u{20ac}");
         m.digest_hex = "a\u{20ac}".repeat(10);
         assert!(m.short_digest().len() <= 12);
+    }
+
+    #[test]
+    fn chief1241_verify_rendered_refuses_oversize_before_hashing() {
+        // A correctly sealed but oversize rendering refuses:
+        // the cap binds before the digest comparison.
+        let body = format!("key={}\n", "x".repeat(MAX_RENDERED_MANIFEST_BYTES));
+        let sealed = format!("{body}digest_sha256={}\n", sha256_hex(body.as_bytes()));
+        assert!(sealed.len() > MAX_RENDERED_MANIFEST_BYTES);
+        assert!(!verify_rendered(&sealed));
+        assert_eq!(rendered_digest(&sealed), None);
+        // Ordinary sealed text still verifies.
+        let body = "key=value\n";
+        let sealed = format!("{body}digest_sha256={}\n", sha256_hex(body.as_bytes()));
+        assert!(verify_rendered(&sealed));
     }
 }

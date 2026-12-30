@@ -45,11 +45,7 @@ pub const MAX_WARP_PIXELS: u64 = 16_777_216;
 pub const MAX_MESH_TEXT_BYTES: usize = 262_144;
 
 fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        fallback
-    }
+    foundation::text::finite_clamp(v, lo, hi, fallback)
 }
 
 fn sane_disp(v: f32) -> f32 {

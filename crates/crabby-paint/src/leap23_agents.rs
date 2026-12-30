@@ -89,16 +89,11 @@ impl Rng {
         })
     }
     fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        foundation::checksum::xorshift64star_next(&mut self.0)
     }
     /// Uniform in [0, 1).
     fn unit(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+        foundation::checksum::unit_f64(self.next_u64())
     }
 }
 
@@ -460,12 +455,8 @@ pub fn flock_metrics(flock: &BoidFlock, cluster_radius: f64) -> Option<FlockMetr
     // Pairwise nearest neighbours + union-find clusters.
     let mut nearest = vec![f64::INFINITY; n];
     let mut parent: Vec<usize> = (0..n).collect();
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
+    fn find(parent: &mut [usize], x: usize) -> usize {
+        foundation::checksum::union_find(parent, x)
     }
     for i in 0..n {
         for j in (i + 1)..n {

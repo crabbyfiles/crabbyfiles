@@ -18,7 +18,7 @@ proposal; the icon background does not match it yet.
 Associations are proposed only (`inode/directory`,
 `x-scheme-handler/file`, matching `packaging/linux/crabbyfiles.desktop`);
 `default_for` is empty — Crabby Files claims no default-handler
-role until Roshan decides per platform.
+role until the owner decides per platform.
 
 Agent surface: `files.*` verbs in `crates/crabby-agent` over the
 `crabby_core::agent` policy (granted roots, deny-by-default,

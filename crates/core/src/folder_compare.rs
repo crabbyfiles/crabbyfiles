@@ -355,7 +355,7 @@ fn mtime_secs(meta: &fs::Metadata) -> Option<i64> {
 }
 
 fn hash_file_cancellable(path: &Path, cancel: &AtomicBool) -> io::Result<String> {
-    let mut file = fs::File::open(path)?;
+    let mut file = foundation::fs::open_regular_nonblocking(path, true)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -608,7 +608,7 @@ fn scan_side(
             }
         };
         let mut children: Vec<_> = read.collect();
-        children.sort_by_key(|c| c.as_ref().map(|e| e.file_name()).unwrap_or_default());
+        children.sort_by_cached_key(|c| c.as_ref().map(|e| e.file_name()).unwrap_or_default());
         for child in children {
             if cancel.load(Ordering::SeqCst) {
                 out.cancelled = true;
@@ -776,23 +776,24 @@ fn cross_name_collisions(
     r: &BTreeMap<String, FolderSideInfo>,
     kind: FolderNameCollisionKind,
 ) -> Vec<FolderNameCollision> {
-    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Set per group: a hostile tree with thousands of
+    // case-variants of one name made the Vec `contains`
+    // dedup quadratic in the group size. BTreeSet iteration
+    // is the sorted order the Vec version produced.
+    let mut groups: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
     for rel in l.keys().chain(r.keys()) {
-        let group = groups.entry(rel_equivalence_key(rel, kind)).or_default();
-        if !group.contains(rel) {
-            group.push(rel.clone());
-        }
+        groups
+            .entry(rel_equivalence_key(rel, kind))
+            .or_default()
+            .insert(rel.clone());
     }
     groups
         .into_values()
         .filter(|v| v.len() > 1)
-        .map(|mut paths| {
-            paths.sort();
-            FolderNameCollision {
-                kind,
-                side: "both",
-                paths,
-            }
+        .map(|paths| FolderNameCollision {
+            kind,
+            side: "both",
+            paths: paths.into_iter().collect(),
         })
         .collect()
 }
@@ -811,8 +812,14 @@ fn all_name_collisions(
     ] {
         let mut groups = name_collisions_in("left", l, kind);
         groups.extend(name_collisions_in("right", r, kind));
+        // Hash the already-covered path sets once: comparing
+        // every cross group against every within-tree group
+        // (each comparison walking both path lists) is
+        // quadratic in collision groups on a hostile tree.
+        let mut covered: std::collections::HashSet<Vec<String>> =
+            groups.iter().map(|g| g.paths.clone()).collect();
         for group in cross_name_collisions(l, r, kind) {
-            if !groups.iter().any(|existing| existing.paths == group.paths) {
+            if covered.insert(group.paths.clone()) {
                 groups.push(group);
             }
         }
@@ -1554,22 +1561,19 @@ pub fn plan_folder_sync(report: &FolderCompareReport, mode: FolderSyncMode) -> F
     // Deterministic execution-friendly order: copies shallow
     // first (parents before children), deletes deepest first,
     // then conflicts/skips. Stable within a depth by rel path.
-    let depth = |rel: &str| rel.matches('/').count();
-    actions.sort_by(|a, b| {
-        let rank = |k: FolderSyncActionKind| match k {
+    // Cached key: depth (a full '/' scan of rel) was
+    // recomputed for both sides of every comparison.
+    actions.sort_by_cached_key(|a| {
+        let rank = match a.kind {
             FolderSyncActionKind::CopyLeftToRight | FolderSyncActionKind::CopyRightToLeft => 0,
             FolderSyncActionKind::DeleteLeft | FolderSyncActionKind::DeleteRight => 1,
             FolderSyncActionKind::Conflict => 2,
             FolderSyncActionKind::Skip => 3,
         };
-        let (ra, rb) = (rank(a.kind), rank(b.kind));
-        ra.cmp(&rb).then_with(|| {
-            if ra == 1 {
-                depth(&b.rel).cmp(&depth(&a.rel)).then(a.rel.cmp(&b.rel))
-            } else {
-                depth(&a.rel).cmp(&depth(&b.rel)).then(a.rel.cmp(&b.rel))
-            }
-        })
+        let depth = a.rel.matches('/').count() as i64;
+        // Deletes deepest-first, everything else shallow-first.
+        let depth_key = if rank == 1 { -depth } else { depth };
+        (rank, depth_key, a.rel.clone())
     });
 
     FolderSyncPlan {
@@ -2151,6 +2155,61 @@ mod tests {
         r.write("changed.txt", b"right");
         l.write("sub/nested.txt", b"nested");
         (l, r)
+    }
+
+    #[test]
+    fn collision_groups_dedup_at_scale() {
+        // Many case-variants of one name across both trees,
+        // plus an identical within/cross group that must be
+        // reported once, not once per source.
+        let info = || FolderSideInfo {
+            kind: FolderCompareKind::File,
+            size: 1,
+            mtime_secs: None,
+            sha256_hex: None,
+            link_target: None,
+        };
+        let mut l: BTreeMap<String, FolderSideInfo> = BTreeMap::new();
+        let mut r: BTreeMap<String, FolderSideInfo> = BTreeMap::new();
+        // 2^7 case spellings of "abcdefg.txt" split across sides.
+        for n in 0..128usize {
+            let name: String = "abcdefg"
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if n & (1 << i) != 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let rel = format!("{name}.txt");
+            if n % 2 == 0 {
+                l.insert(rel, info());
+            } else {
+                r.insert(rel, info());
+            }
+        }
+        l.insert("same.txt".into(), info());
+        r.insert("same.txt".into(), info());
+        let groups = all_name_collisions(&l, &r);
+        let case_groups: Vec<_> = groups
+            .iter()
+            .filter(|g| g.kind == FolderNameCollisionKind::Case)
+            .collect();
+        // One within-left, one within-right, one cross ("both")
+        // group holding all 128 spellings, sorted, no dupes.
+        assert_eq!(case_groups.len(), 3, "{case_groups:?}");
+        let both = case_groups.iter().find(|g| g.side == "both").unwrap();
+        assert_eq!(both.paths.len(), 128);
+        let mut sorted = both.paths.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(both.paths, sorted);
+        assert!(groups
+            .iter()
+            .all(|g| !g.paths.contains(&"same.txt".to_string())));
     }
 
     #[test]
@@ -2895,12 +2954,7 @@ mod chief1641_model_tests {
     impl Rng {
         fn next(&mut self) -> u64 {
             // xorshift64*, seeded: deterministic, no wall clock.
-            let mut x = self.0;
-            x ^= x >> 12;
-            x ^= x << 25;
-            x ^= x >> 27;
-            self.0 = x;
-            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            foundation::checksum::xorshift64star_next(&mut self.0)
         }
         fn below(&mut self, n: u64) -> u64 {
             self.next() % n
@@ -3539,12 +3593,7 @@ mod chief2341_tests {
         struct Rng(u64);
         impl Rng {
             fn next(&mut self) -> u64 {
-                let mut x = self.0;
-                x ^= x >> 12;
-                x ^= x << 25;
-                x ^= x >> 27;
-                self.0 = x;
-                x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+                foundation::checksum::xorshift64star_next(&mut self.0)
             }
         }
         let mut rng = Rng(0x2341_0826);
@@ -3968,12 +4017,7 @@ mod chief0941_tests {
         struct Rng(u64);
         impl Rng {
             fn next(&mut self) -> u64 {
-                let mut x = self.0;
-                x ^= x >> 12;
-                x ^= x << 25;
-                x ^= x >> 27;
-                self.0 = x;
-                x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+                foundation::checksum::xorshift64star_next(&mut self.0)
             }
         }
         // Spellings chosen so several equivalence classes form

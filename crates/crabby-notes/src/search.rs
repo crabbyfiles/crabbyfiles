@@ -211,10 +211,58 @@ pub(crate) fn fold_case(text: &str) -> String {
 
 /// Normalise a notebook name for `notebook:` matching.
 pub fn normalize_notebook_name(name: &str) -> String {
-    fold_case(name.trim())
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("-")
+    let folded = fold_case(name.trim());
+    let mut out = String::with_capacity(folded.len());
+    for part in folded.split_whitespace() {
+        if !out.is_empty() {
+            out.push('-');
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+/// Exactly `normalize_notebook_name(name) == want`, streamed
+/// with no allocation: field filters run per note, and the
+/// previous form folded+joined the notebook name (two
+/// allocations) for every note judged.
+fn notebook_name_matches(name: &str, want: &str) -> bool {
+    let mut want_chars = want.chars();
+    let mut pending_dash = false;
+    let mut emitted = false;
+    let mut folded = String::new();
+    for ch in name.trim().chars() {
+        folded.clear();
+        push_folded(&mut folded, ch);
+        for folded_ch in folded.chars() {
+            if folded_ch.is_whitespace() {
+                if emitted {
+                    pending_dash = true;
+                }
+                continue;
+            }
+            if pending_dash {
+                if want_chars.next() != Some('-') {
+                    return false;
+                }
+                pending_dash = false;
+            }
+            if want_chars.next() != Some(folded_ch) {
+                return false;
+            }
+            emitted = true;
+        }
+    }
+    want_chars.next().is_none()
+}
+
+/// Exactly `id.to_string() == want`, with no allocation
+/// (canonical decimal only: no sign, no leading zeros).
+fn id_matches(id: Id, want: &str) -> bool {
+    !want.is_empty()
+        && want.bytes().all(|b| b.is_ascii_digit())
+        && (want.len() == 1 || !want.starts_with('0'))
+        && want.parse::<Id>() == Ok(id)
 }
 
 impl FieldFilter {
@@ -242,10 +290,10 @@ impl FieldFilter {
             FieldFilter::CreatedBefore(t) => ctx.created_at < *t,
             FieldFilter::CreatedAfter(t) => ctx.created_at >= *t,
             FieldFilter::Notebook(want) => {
-                ctx.notebook_id.is_some_and(|id| id.to_string() == *want)
+                ctx.notebook_id.is_some_and(|id| id_matches(id, want))
                     || ctx
                         .notebook_name
-                        .is_some_and(|name| normalize_notebook_name(name) == *want)
+                        .is_some_and(|name| notebook_name_matches(name, want))
             }
             FieldFilter::Words(cmp) => match cmp {
                 WordCmp::Gt(n) => ctx.word_count > *n,
@@ -284,13 +332,7 @@ fn parse_day(s: &str) -> Option<i64> {
     if !(1970..=9999).contains(&y) || !(1..=days_in_month).contains(&day) {
         return None;
     }
-    let y_adj = if m <= 2 { y - 1 } else { y };
-    let era = y_adj.div_euclid(400);
-    let yoe = y_adj - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some((era * 146_097 + doe - 719_468) * 86_400)
+    Some(foundation::time::days_from_civil(y, m as u32, day as u32) * 86_400)
 }
 
 fn parse_field_filter(raw: &str) -> Option<FieldFilter> {
@@ -373,6 +415,32 @@ impl ParsedQuery {
 pub const MAX_QUERY_BYTES: usize = 8 * 1024;
 pub const MAX_QUERY_CLAUSES: usize = 128;
 const MAX_PHRASE_TOKENS: usize = 32;
+
+/// First-occurrence dedupe with multiplicity, for query
+/// clauses: a query may repeat one clause up to the
+/// 128-clause cap, and re-judging the duplicate per
+/// candidate/token/posting multiplied work by the
+/// repeat count. Multiplicity is kept where it scores
+/// (terms, phrases); pure filters dedupe outright.
+/// Clause count is capped, so the quadratic dedupe
+/// itself is trivial.
+fn dedupe_with_counts<T: PartialEq>(items: &[T]) -> Vec<(&T, usize)> {
+    let mut out: Vec<(&T, usize)> = Vec::new();
+    for item in items {
+        match out.iter_mut().find(|(seen, _)| *seen == item) {
+            Some((_, count)) => *count += 1,
+            None => out.push((item, 1)),
+        }
+    }
+    out
+}
+
+fn dedupe_unique<T: PartialEq>(items: &[T]) -> Vec<&T> {
+    dedupe_with_counts(items)
+        .into_iter()
+        .map(|(item, _)| item)
+        .collect()
+}
 
 fn clause_count(p: &ParsedQuery) -> usize {
     p.terms.len()
@@ -520,9 +588,20 @@ pub fn phrase_occurrences(tokens: &[String], phrase: &[String]) -> usize {
     count
 }
 
+/// Most body tokens retained per note in the index. A
+/// 16 MiB body of `a a a ...` is ~8M tokens; retaining a
+/// String per occurrence made the index many times the
+/// store size. Past the cap, later body text is not
+/// phrase-searchable (title/tags still are).
+pub const MAX_SEARCH_TOKENS_PER_NOTE: usize = 131_072;
+
 /// Case-folded alphanumeric tokens (Unicode-aware, see
 /// [`push_folded`]); `#tag` in body text tokenises to `tag`.
 pub fn tokenize(text: &str) -> Vec<String> {
+    tokenize_capped(text, usize::MAX)
+}
+
+fn tokenize_capped(text: &str, cap: usize) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     for ch in text.chars() {
@@ -530,9 +609,12 @@ pub fn tokenize(text: &str) -> Vec<String> {
             push_folded(&mut cur, ch);
         } else if !cur.is_empty() {
             tokens.push(std::mem::take(&mut cur));
+            if tokens.len() >= cap {
+                return tokens;
+            }
         }
     }
-    if !cur.is_empty() {
+    if !cur.is_empty() && tokens.len() < cap {
         tokens.push(cur);
     }
     tokens
@@ -541,15 +623,19 @@ pub fn tokenize(text: &str) -> Vec<String> {
 impl SearchIndex {
     pub fn build(store: &Store) -> Self {
         let mut index = Self::default();
+        // First notebook name per id, indexed once:
+        // `store.notebook()` per note was notes x notebooks.
+        let notebook_names = store.notebook_name_index();
         for note in &store.notes {
             index.upsert(note);
             // upsert alone cannot know the notebook's name;
             // build fills it so notebook:<name> filters work.
-            if let (Some(meta), Some(nb)) = (
+            if let (Some(meta), Some(name)) = (
                 index.meta.get_mut(&note.id),
-                note.notebook_id.and_then(|id| store.notebook(id)),
+                note.notebook_id
+                    .and_then(|id| notebook_names.get(&id).copied()),
             ) {
-                meta.notebook_name = Some(nb.name.clone());
+                meta.notebook_name = Some(name.to_string());
             }
         }
         index
@@ -573,33 +659,41 @@ impl SearchIndex {
         }
         let body_plain = markdown::plain_text(&note.body);
         let title_tokens = tokenize(&note.title);
-        let body_tokens = tokenize(&body_plain);
+        let body_tokens = tokenize_capped(&body_plain, MAX_SEARCH_TOKENS_PER_NOTE);
+        // Clone-on-miss only: `entry(token.clone())`
+        // cloned every token occurrence (millions for a
+        // repetitive body) even when the posting list
+        // already existed.
+        fn counts<'a>(
+            postings: &'a mut BTreeMap<String, HashMap<Id, FieldCounts>>,
+            token: &str,
+            id: Id,
+        ) -> &'a mut FieldCounts {
+            if !postings.contains_key(token) {
+                postings.insert(token.to_string(), HashMap::new());
+            }
+            postings
+                .get_mut(token)
+                .expect("posting list present")
+                .entry(id)
+                .or_default()
+        }
         for token in &title_tokens {
-            self.postings
-                .entry(token.clone())
-                .or_default()
-                .entry(note.id)
-                .or_default()
-                .title += 1;
+            counts(&mut self.postings, token, note.id).title += 1;
         }
         for tag in &note.tags {
             for token in tokenize(tag) {
-                self.postings
-                    .entry(token)
-                    .or_default()
-                    .entry(note.id)
-                    .or_default()
-                    .tags += 1;
+                counts(&mut self.postings, &token, note.id).tags += 1;
             }
         }
         for token in &body_tokens {
-            self.postings
-                .entry(token.clone())
-                .or_default()
-                .entry(note.id)
-                .or_default()
-                .body += 1;
+            counts(&mut self.postings, token, note.id).body += 1;
         }
+        let (checklist_done, checklist_total) = note.checklist_progress();
+        // Sorted for binary-search tag-filter checks per
+        // candidate (a crafted store's tags need not be).
+        let mut sorted_tags = note.tags.clone();
+        sorted_tags.sort();
         self.meta.insert(
             note.id,
             Meta {
@@ -608,11 +702,8 @@ impl SearchIndex {
                 notebook_id: note.notebook_id,
                 has_attachment: !note.attachments.is_empty(),
                 has_image: note.attachments.iter().any(|a| a.is_image()),
-                has_checklist: note.checklist_progress().1 > 0,
-                has_incomplete_checklist: {
-                    let (done, total) = note.checklist_progress();
-                    total > 0 && done < total
-                },
+                has_checklist: checklist_total > 0,
+                has_incomplete_checklist: checklist_total > 0 && checklist_done < checklist_total,
                 has_link: !crate::links::parse_wiki_links(&note.body).is_empty(),
                 created_at: note.created_at,
                 updated_at: note.updated_at,
@@ -622,7 +713,7 @@ impl SearchIndex {
                 reminder_repeating: note.reminder.is_some_and(|r| r.is_repeating()),
                 notebook_name: kept_notebook_name,
                 body_plain,
-                tags: note.tags.clone(),
+                tags: sorted_tags,
                 title_tokens,
                 body_tokens,
             },
@@ -662,7 +753,7 @@ impl SearchIndex {
         term: &'a str,
     ) -> impl Iterator<Item = (&'a String, &'a HashMap<Id, FieldCounts>)> + 'a {
         self.postings
-            .range(term.to_string()..)
+            .range::<str, _>((std::ops::Bound::Included(term), std::ops::Bound::Unbounded))
             .take_while(move |(token, _)| token.starts_with(term))
     }
 
@@ -684,14 +775,22 @@ impl SearchIndex {
             return Vec::new();
         }
         let terms = &parsed.terms;
+        let term_counts = dedupe_with_counts(terms);
+        let phrase_counts = dedupe_with_counts(&parsed.phrases);
+        let excluded_terms = dedupe_unique(&parsed.excluded_terms);
+        let excluded_phrases = dedupe_unique(&parsed.excluded_phrases);
+        let tag_filters = dedupe_unique(&parsed.tag_filters);
+        let excluded_tags = dedupe_unique(&parsed.excluded_tags);
+        let field_filters = dedupe_unique(&parsed.field_filters);
+        let excluded_field_filters = dedupe_unique(&parsed.excluded_field_filters);
 
         // Score every candidate, requiring all terms to match (AND).
         let mut scores: HashMap<Id, f64> = HashMap::new();
         let mut matched_terms: HashMap<Id, usize> = HashMap::new();
-        for term in terms {
+        for (term, count) in &term_counts {
             let mut per_note: HashMap<Id, f64> = HashMap::new();
             for (token, notes) in self.prefix_postings(term) {
-                let exact = token == term;
+                let exact = token == *term;
                 // Prefix matches count for less than exact ones.
                 let factor = if exact { 1.0 } else { 0.5 };
                 for (id, counts) in notes {
@@ -702,15 +801,15 @@ impl SearchIndex {
                 }
             }
             for (id, score) in per_note {
-                *scores.entry(id).or_default() += score;
-                *matched_terms.entry(id).or_default() += 1;
+                *scores.entry(id).or_default() += score * *count as f64;
+                *matched_terms.entry(id).or_default() += count;
             }
         }
 
         // Notes an excluded term touches (exact or prefix, any
         // field) are out, however well they otherwise score.
         let mut excluded_ids: HashSet<Id> = Default::default();
-        for term in &parsed.excluded_terms {
+        for term in &excluded_terms {
             for (_, notes) in self.prefix_postings(term) {
                 excluded_ids.extend(notes.keys().copied());
             }
@@ -755,8 +854,15 @@ impl SearchIndex {
         };
 
         // Snippet centres on a plain term, else a phrase's head.
-        let mut snippet_terms: Vec<String> = terms.clone();
-        snippet_terms.extend(parsed.phrases.iter().filter_map(|p| p.first().cloned()));
+        let mut snippet_terms: Vec<String> = term_counts
+            .iter()
+            .map(|(term, _)| (*term).clone())
+            .collect();
+        snippet_terms.extend(
+            phrase_counts
+                .iter()
+                .filter_map(|(phrase, _)| phrase.first().cloned()),
+        );
 
         let mut hits: Vec<Hit> = candidates
             .into_iter()
@@ -765,10 +871,16 @@ impl SearchIndex {
                     return None;
                 }
                 let meta = self.meta.get(&id)?;
-                if !parsed.tag_filters.iter().all(|t| meta.tags.contains(t)) {
+                if !tag_filters
+                    .iter()
+                    .all(|t| meta.tags.binary_search(t).is_ok())
+                {
                     return None;
                 }
-                if parsed.excluded_tags.iter().any(|t| meta.tags.contains(t)) {
+                if excluded_tags
+                    .iter()
+                    .any(|t| meta.tags.binary_search(t).is_ok())
+                {
                     return None;
                 }
                 let ctx = FilterContext {
@@ -789,23 +901,24 @@ impl SearchIndex {
                     reminder_repeating: meta.reminder_repeating,
                 };
                 let field_ok = |f: &FieldFilter| f.matches(&ctx);
-                if !parsed.field_filters.iter().all(&field_ok)
-                    || parsed.excluded_field_filters.iter().any(&field_ok)
+                if !field_filters.iter().all(|f| field_ok(f))
+                    || excluded_field_filters.iter().any(|f| field_ok(f))
                 {
                     return None;
                 }
                 // Every phrase must occur adjacently in title or
                 // body; no excluded phrase may occur at all.
                 let mut phrase_score = 0.0;
-                for phrase in &parsed.phrases {
+                for (phrase, count) in &phrase_counts {
                     let in_title = phrase_occurrences(&meta.title_tokens, phrase);
                     let in_body = phrase_occurrences(&meta.body_tokens, phrase);
                     if in_title + in_body == 0 {
                         return None;
                     }
-                    phrase_score += in_title as f64 * 10.0 + (in_body as f64).min(4.0) * 3.0;
+                    phrase_score +=
+                        (in_title as f64 * 10.0 + (in_body as f64).min(4.0) * 3.0) * *count as f64;
                 }
-                for phrase in &parsed.excluded_phrases {
+                for phrase in &excluded_phrases {
                     if phrase_occurrences(&meta.title_tokens, phrase)
                         + phrase_occurrences(&meta.body_tokens, phrase)
                         > 0
@@ -940,6 +1053,43 @@ mod tests {
         // Multibyte input straddling the byte cap must not panic.
         let q = "\u{1f980}".repeat(4_000);
         let _ = parse_query(&q);
+    }
+
+    #[test]
+    fn chief1011_duplicate_clauses_score_by_multiplicity_once() {
+        // Duplicate clauses are judged once with their
+        // multiplicity as the score weight: identical hit
+        // sets, term/phrase scores scaled exactly, pure
+        // filters unchanged.
+        let mut store = Store::new();
+        let a = store.create_note("Alpha", "alpha beta gamma alpha", None, 100);
+        let b = store.create_note("Beta", "alpha delta", None, 200);
+        store.add_tag(a, "docs", 100);
+        store.add_tag(b, "docs", 200);
+        // Unsorted crafted tags still filter correctly
+        // (meta tags are sorted at upsert).
+        store.notes[0].tags = vec!["zeta".into(), "docs".into(), "alpha-tag".into()];
+        let index = SearchIndex::build(&store);
+
+        let single = index.search("alpha");
+        let doubled = index.search(&"alpha ".repeat(64));
+        assert_eq!(single.len(), doubled.len());
+        for (one, many) in single.iter().zip(&doubled) {
+            assert_eq!(one.note_id, many.note_id);
+            assert_eq!(many.score, one.score * 64.0);
+        }
+        let phrase = index.search("\"beta gamma\"");
+        let phrase_many = index.search(&"\"beta gamma\" ".repeat(32));
+        assert_eq!(phrase.len(), 1);
+        assert_eq!(phrase_many.len(), 1);
+        assert_eq!(phrase_many[0].score, 1.0 + (phrase[0].score - 1.0) * 32.0);
+        let tagged = index.search("#docs #zeta");
+        assert_eq!(tagged.len(), 1);
+        assert_eq!(tagged[0].note_id, a);
+        let tagged_many = index.search(&"#docs ".repeat(64));
+        assert_eq!(tagged_many.len(), 2);
+        let excluded = index.search("alpha -delta -delta -\"beta gamma\" -\"beta gamma\"");
+        assert!(excluded.is_empty(), "{excluded:?}");
     }
 
     #[test]
@@ -1088,6 +1238,24 @@ mod tests {
         assert!(parse_query("before:2023-2-3").field_filters.is_empty());
         assert!(!parse_query("after:2024-02-29").field_filters.is_empty());
     }
+    #[test]
+    fn chief0741_search_build_duplicate_notebook_id_first_name() {
+        // Notebook-name index is first-wins on duplicate
+        // ids, exactly as the per-note linear find was.
+        let mut s = Store::new();
+        let nb = s.create_notebook("First Name", 1);
+        s.create_notebook("Second Name", 2);
+        s.notebooks[1].id = nb;
+        for i in 0..200 {
+            s.create_notebook(&format!("Filler {i}"), 3);
+        }
+        let a = s.create_note("Plan", "body", Some(nb), 1_700_000_000);
+        let idx = SearchIndex::build(&s);
+        let ids = |q: &str| idx.search(q).iter().map(|h| h.note_id).collect::<Vec<_>>();
+        assert_eq!(ids("notebook:first-name"), vec![a]);
+        assert!(ids("notebook:second-name").is_empty());
+    }
+
     #[test]
     fn leap2_field_filters() {
         let mut s = Store::new();
@@ -1425,5 +1593,44 @@ mod tests {
         let mut sorted = ids.clone();
         sorted.sort_unstable();
         assert_eq!(ids, sorted);
+    }
+
+    #[test]
+    fn notebook_name_matches_streaming_equivalence() {
+        for (name, want) in [
+            ("My Notes", "my-notes"),
+            ("  My   Café  Notes ", "my-café-notes"),
+            ("STRASSE", "strasse"),
+            ("Straße", "strasse"),
+            ("ΟΣ", "οσ"),
+            ("", ""),
+            ("   ", ""),
+            ("a", "a"),
+            ("a b", "a-b"),
+            ("a\tb\nc", "a-b-c"),
+        ] {
+            assert_eq!(
+                notebook_name_matches(name, want),
+                normalize_notebook_name(name) == want,
+                "{name:?} vs {want:?}"
+            );
+            assert!(notebook_name_matches(name, &normalize_notebook_name(name)));
+        }
+        for (id, want) in [
+            (0, "0"),
+            (7, "7"),
+            (7, "07"),
+            (7, "+7"),
+            (7, " 7"),
+            (7, ""),
+            (u64::MAX, "18446744073709551615"),
+            (7, "18446744073709551616"),
+        ] {
+            assert_eq!(
+                id_matches(id, want),
+                id.to_string() == want,
+                "{id} vs {want:?}"
+            );
+        }
     }
 }

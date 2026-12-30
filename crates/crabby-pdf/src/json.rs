@@ -160,19 +160,7 @@ impl Json {
 }
 
 fn write_string(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    foundation::text::write_json_string(out, s)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,11 +189,7 @@ impl Parser<'_> {
         JsonError(format!("{msg} at byte {}", self.pos))
     }
     fn ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
-        {
-            self.pos += 1;
-        }
+        self.pos = foundation::text::skip_ws(self.bytes, self.pos);
     }
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
@@ -440,15 +424,7 @@ impl Parser<'_> {
 }
 
 fn utf8_len(first: u8) -> usize {
-    if first < 0x80 {
-        1
-    } else if first >> 5 == 0b110 {
-        2
-    } else if first >> 4 == 0b1110 {
-        3
-    } else {
-        4
-    }
+    foundation::text::utf8_len(first)
 }
 
 #[cfg(test)]

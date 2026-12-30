@@ -22,75 +22,22 @@ pub const MAX_BYTES: usize = 256 * 1024;
 pub const MAX_ENTRIES: usize = 500;
 
 fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
-    if text.trim().is_empty() || text.trim() != text {
-        return Err(format!("{what} is empty or padded"));
-    }
-    if text.chars().count() > max {
-        return Err(format!("{what} over {max} chars; refusing"));
-    }
-    if text
-        .chars()
-        .any(|c| c.is_control() || crate::is_format_char(c) || c == '|' || c == ';')
-    {
-        return Err(format!("{what} holds control or separator characters"));
-    }
-    let lower = text.to_ascii_lowercase();
-    for marker in [
-        "password=",
-        "password:",
-        "token=",
-        "secret=",
-        "api_key=",
-        "apikey=",
-        "private key",
-        "bearer ",
-    ] {
-        if lower.contains(marker) {
-            return Err(format!(
-                "{what} carries credential-shaped material; refusing to store secrets"
-            ));
-        }
-    }
-    if let Some(pos) = lower.find("://") {
-        let rest = &lower[pos + 3..];
-        let authority = rest.split('/').next().unwrap_or("");
-        if authority.contains('@') {
-            return Err(format!(
-                "{what} carries URL credentials; refusing to store secrets"
-            ));
-        }
-    }
-    Ok(())
+    foundation::text::valid_store_text(text, what, max)
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    crate::parse_canonical_u64(text)
-        .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
+    foundation::text::parse_canonical_u64_field(text, what)
 }
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 fn unesc(text: &str) -> Result<String, String> {
     crate::unesc_canonical(text, false)
 }
 fn one_of(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
-    if allowed.contains(&value) {
-        Ok(())
-    } else {
-        Err(format!(
-            "{what} {value:?} wants one of {}; refusing",
-            allowed.join("|")
-        ))
-    }
+    foundation::text::one_of_field(value, allowed, what)
 }
 fn bounded(value: u64, max: u64, what: &str) -> Result<(), String> {
-    if value > max {
-        Err(format!("{what} {value} over {max}; refusing"))
-    } else {
-        Ok(())
-    }
+    foundation::text::bounded_field(value, max, what)
 }
 
 pub const CHECKS: [&str; 6] = ["identity", "tax", "payout", "signing", "support", "privacy"];
@@ -184,9 +131,10 @@ impl DeveloperVerificationBook {
                 "already {MAX_ENTRIES} developer_verification entries; refusing"
             ));
         }
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for e in &self.entries {
             e.validate()?;
-            if self.entries[..i].iter().any(|x| x.check == e.check) {
+            if !seen.insert(e.check.as_str()) {
                 return Err(format!(
                     "verification check {0} is recorded twice; refusing duplicate",
                     e.check
@@ -504,6 +452,14 @@ impl DeveloperVerificationBook {
         out
     }
     pub fn decode(text: &str) -> Result<DeveloperVerificationBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("developer_verification file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-developer-verification v1") {
             return Err("developer_verification file has an unknown header".into());
@@ -577,6 +533,26 @@ pub fn save_developer_verification(
     book: &DeveloperVerificationBook,
 ) -> Result<PathBuf, String> {
     book.validate()?;
+    // Round-trip guard: validate() caps counts/fields, not
+    // encoded length, and spec-encoded fields containing
+    // '|' pass validate but fail decode. Never replace a
+    // good file with one the loader would refuse.
+    // Equality alone can be semantic (a version spelled
+    // 1.2 vs 1.2.0), so also require the byte fixed
+    // point, and write this checked `encoded` binding
+    // exactly rather than re-encoding at write time.
+    let encoded = book.encode();
+    if encoded.len() > MAX_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_BYTES}-byte load cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
+    match DeveloperVerificationBook::decode(&encoded) {
+        Ok(round_trip) if round_trip == *book && round_trip.encode() == encoded => {}
+        Ok(_) => return Err("book does not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("book is invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = developer_verification_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -600,8 +576,7 @@ pub fn save_developer_verification(
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -709,5 +684,30 @@ mod tests {
             assert!(save_developer_verification(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        // One byte over the loader bound: refused by name
+        // before any header/record scanning, however the
+        // payload is framed.
+        let over = "x".repeat(MAX_BYTES + 1);
+        assert_eq!(
+            DeveloperVerificationBook::decode(&over).unwrap_err(),
+            "developer_verification file is too large"
+        );
+        // Exactly at the bound is not a size refusal (it
+        // still fails as malformed content).
+        let at = "x".repeat(MAX_BYTES);
+        assert_ne!(
+            DeveloperVerificationBook::decode(&at).unwrap_err(),
+            "developer_verification file is too large"
+        );
+    }
+    #[test]
+    fn chief1441_validate_duplicate_entry_refuses() {
+        let mut book = DeveloperVerificationBook::demo();
+        let dup = book.entries[0].clone();
+        book.entries.push(dup);
+        assert!(book.validate().unwrap_err().contains("recorded twice"));
     }
 }

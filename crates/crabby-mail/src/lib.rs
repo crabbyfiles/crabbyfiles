@@ -48,10 +48,7 @@
 /// Current unix time (seconds). Queue timestamps only;
 /// never used for ordering server state.
 pub fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    foundation::time::now_unix()
 }
 
 pub mod charset_mb;
@@ -78,7 +75,7 @@ pub mod pop3;
 pub use pop3::{
     plan_pop3_download, Pop3AuthMethod, Pop3Capabilities, Pop3Client, Pop3Downloaded,
     Pop3FetchOptions, Pop3FetchReport, Pop3Listing, Pop3State, Pop3Uid, MAX_POP3_LISTING,
-    MAX_POP3_MESSAGE_BYTES,
+    MAX_POP3_MESSAGE_BYTES, MAX_POP3_TOTAL_BYTES,
 };
 pub mod protocol;
 pub mod send_options;
@@ -108,7 +105,7 @@ pub mod productivity;
 pub use productivity::{
     snooze_until, PendingSend, RenderedTemplate, ReplyTemplate, SavedSearch, Signature,
     SnoozePreset, SnoozeQueue, SnoozedMessage, UndoSendQueue, MAX_SAVED_SEARCHES,
-    UNDO_SEND_WINDOW_SECS,
+    MAX_SNOOZED_ID_BYTES, MAX_SNOOZED_MESSAGES, UNDO_SEND_WINDOW_SECS,
 };
 
 pub mod wiring;
@@ -488,8 +485,8 @@ pub use threading::{
 pub use i18n::{folder_label, tr, Locale};
 pub use interop::{
     message_invite, message_to_eml, messages_to_mbox, parse_calendar_invite, parse_mbox,
-    rfc2822_date, rsvp_draft, unsubscribe_actions, CalendarInvite, ImportReport, Rsvp,
-    UnsubscribeAction, MAX_IMPORT_BYTES, MAX_IMPORT_MESSAGES,
+    parse_mbox_capped, rfc2822_date, rsvp_draft, unsubscribe_actions, CalendarInvite, ImportReport,
+    Rsvp, UnsubscribeAction, MAX_IMPORT_BYTES, MAX_IMPORT_MESSAGES,
 };
 
 pub use agent::{
@@ -500,6 +497,8 @@ pub use agent::{
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+use crabby_suite_ui::png::BitWriter;
 
 pub type AccountId = String;
 pub type FolderId = String;
@@ -597,6 +596,80 @@ fn encoded_word_len(chars: &[char]) -> Option<usize> {
     payload_ok.then_some(j + 2)
 }
 
+/// Unfold RFC 5322 folding whitespace in an address field
+/// value: a CRLF (or bare CR/LF, the spellings the header
+/// layer splits on) immediately followed by space/tab is
+/// folding whitespace and reads as one space, exactly as
+/// `parse_headers` rejoins a folded line, so a value that
+/// reaches the address parser still folded -- pasted
+/// compose input, a caller that did not unfold -- keeps
+/// every entry instead of dropping everything after the
+/// fold. A CR/LF *not* followed by space/tab is a header
+/// boundary, never field data: it is replaced by a NUL,
+/// which every phrase, group-label, and mailbox reading
+/// already refuses, so the entry carrying it is dropped
+/// whole and text after it can never be reinterpreted as
+/// more of this field (`maya@example.com,\r\nBcc:
+/// evil@example.com` must not extract the injected
+/// address as a group member). The same poison applies
+/// to a folding sequence escaped by a backslash inside a
+/// quoted-string or comment: a quoted-pair is backslash
+/// plus VCHAR/WSP, never a line break. Inside a comment
+/// the NUL is caught by the comment readers
+/// (`strip_address_comments`, the list scanner), which
+/// refuse a comment carrying any raw control but tab.
+fn unfold_address_folding(raw: &str) -> String {
+    if !raw.contains(['\r', '\n']) {
+        return raw.to_string();
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut in_quotes = false;
+    let mut comment_depth = 0i32;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\r' || ch == '\n' {
+            // One line break: CRLF counts once.
+            i += if ch == '\r' && chars.get(i + 1) == Some(&'\n') {
+                2
+            } else {
+                1
+            };
+            if !escaped && matches!(chars.get(i), Some(' ') | Some('\t')) {
+                out.push(' ');
+            } else {
+                out.push('\0');
+            }
+            escaped = false;
+            continue;
+        }
+        i += 1;
+        out.push(ch);
+        if comment_depth > 0 {
+            match ch {
+                '\\' if !escaped => escaped = true,
+                '(' if !escaped => comment_depth += 1,
+                ')' if !escaped => comment_depth -= 1,
+                _ => escaped = false,
+            }
+            if ch != '\\' {
+                escaped = false;
+            }
+        } else if escaped {
+            escaped = false;
+        } else if ch == '\\' && in_quotes {
+            escaped = true;
+        } else if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && ch == '(' {
+            comment_depth = 1;
+        }
+    }
+    out
+}
+
 /// Strip RFC 5322 comments (CFWS) outside quoted strings,
 /// replacing each with one space so tokens never join across a
 /// comment. `None` on an unterminated comment/quote: the tail
@@ -623,6 +696,14 @@ fn strip_address_comments(raw: &str) -> Option<String> {
             }
         }
         if comment_depth > 0 {
+            // Comment text is ctext: printable ASCII plus
+            // folding space/tab. A raw control (including
+            // the NUL `unfold_address_folding` leaves for a
+            // bare line break inside the comment) is not
+            // comment data another reader would agree on.
+            if ch.is_control() && ch != '\t' {
+                return None;
+            }
             match ch {
                 '\\' if !escaped => escaped = true,
                 '(' if !escaped => comment_depth += 1,
@@ -704,10 +785,14 @@ fn strip_address_comments(raw: &str) -> Option<String> {
 /// the control to a space would read
 /// `"Maya\r\nBcc: evil@example.com" <maya@example.com>`
 /// as one named mailbox where other readers see a
-/// header boundary. Tab stays phrase whitespace. A
-/// group label is stricter still, as before: no control
-/// characters at all, and brackets must balance (a stray
-/// `]` or an unclosed tag is not a label). A quoted word
+/// header boundary. Tab stays phrase whitespace, in a
+/// group label as in a display name: it is folding
+/// whitespace, so a label folded with a tab continuation
+/// (`Team\r\n\tOps:`) reads as the same label as the
+/// space-folded spelling once unfolded. A group label
+/// is stricter still in one way, as before: brackets
+/// must balance (a stray `]` or an unclosed tag is not
+/// a label). A quoted word
 /// must be a whole word:
 /// material glued to its closing quote is not a phrase
 /// another reader would agree on.
@@ -721,14 +806,10 @@ fn strip_address_comments(raw: &str) -> Option<String> {
 /// quoted-string, so the caller decodes atom words only
 /// and a quoted `"=?UTF-8?Q?Maya?="` stays literal.
 fn parse_display_phrase(raw: &str, group_label: bool) -> Option<Vec<(String, bool)>> {
-    // Raw controls are not phrase syntax (see above): a
-    // display name refuses every control but tab, which
-    // is phrase whitespace; a group label keeps its
-    // stricter refusal of tab as well.
-    if raw
-        .chars()
-        .any(|c| c.is_control() && (group_label || c != '\t'))
-    {
+    // Raw controls are not phrase syntax (see above):
+    // every control but tab, which is phrase whitespace
+    // in a group label as in a display name.
+    if raw.chars().any(|c| c.is_control() && c != '\t') {
         return None;
     }
     let chars: Vec<char> = raw.chars().collect();
@@ -942,6 +1023,11 @@ impl Address {
     /// Parse `Display Name <user@example.com>`, `"Quoted, Name"
     /// <user@example.com>` or a bare `user@example.com`.
     pub fn parse(raw: &str) -> Option<Address> {
+        // Folding whitespace unfolds; a bare line break is
+        // a header boundary and poisons the entry (see
+        // `unfold_address_folding`).
+        let unfolded = unfold_address_folding(raw);
+        let raw = unfolded.as_str();
         // Comments are CFWS: `alice@example.com (Alice)` and
         // `Alice (the boss) <alice@example.com>` are one
         // mailbox. A comment after the closing '>' stays
@@ -1229,6 +1315,13 @@ pub fn is_valid_email(email: &str) -> bool {
 
 /// Split an address list on commas that are not inside quotes or
 /// angle brackets, then parse each entry (invalid ones are skipped).
+/// Folding whitespace (CRLF/CR/LF followed by space/tab) unfolds
+/// to a space wherever it appears; a bare line break is a header
+/// boundary and refuses its entry whole, so injected header text
+/// after it is never read as more of this field. A raw control
+/// other than tab anywhere in an entry -- display name, quoted
+/// string, comment, group label, or mailbox -- likewise refuses
+/// that entry; neighbours survive.
 /// Groups (`Team: a@x, b@y;`) may nest; the label is discarded and
 /// members are flattened. An unterminated `<` or domain literal
 /// (`@[...`) drops that entry and resyncs at the next
@@ -1259,7 +1352,12 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
 fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
     // Bound the scan itself: a header value is already capped,
     // but this is also called on typed compose input.
-    let raw: String = raw.chars().take(64 * 1024).collect();
+    // Folding whitespace unfolds and a bare line break
+    // poisons its entry, as in `Address::parse` (see
+    // `unfold_address_folding`); resync tails below are
+    // substrings of this unfolded text, so the recursive
+    // calls re-unfolding them is a no-op.
+    let raw: String = unfold_address_folding(&raw.chars().take(64 * 1024).collect::<String>());
     let mut parts: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
@@ -1335,6 +1433,14 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
     // comment-close arm) instead of the CFWS reading a
     // whitespace-separated comment now gets.
     let mut comment_after_at = false;
+    // The open comment carries a raw control other than
+    // tab (including the NUL left for a bare line break
+    // inside it): comment text is ctext, so the entry is
+    // refused whole when the comment closes, exactly as
+    // `strip_address_comments` refuses it on the
+    // single-address path. Neighbours still split and
+    // parse as usual.
+    let mut comment_poisoned = false;
     let mut escaped = false;
     // Inside an RFC 5322 group (`Team: a@x, b@y;`): the label
     // before ':' is not an address, ';' closes the group. A
@@ -2227,6 +2333,9 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
             // across it into a mailbox no other reader agrees
             // on (`maya@exam(comment)ple.com` is not
             // `maya@example.com`).
+            if ch.is_control() && ch != '\t' {
+                comment_poisoned = true;
+            }
             match ch {
                 '\\' if !escaped => escaped = true,
                 '(' if !escaped => comment_depth += 1,
@@ -2250,7 +2359,10 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                         // parse as usual. (The single-address
                         // path checks the raw spelling for
                         // the same glue.)
-                        if comment_after_at || chars.get(idx) == Some(&'@') {
+                        if comment_after_at || comment_poisoned || chars.get(idx) == Some(&'@') {
+                            // The ':' marker refuses the entry
+                            // (see above); a poisoned comment
+                            // earns the same marker.
                             cur.push(':');
                         } else {
                             // The space seals the token before
@@ -2268,6 +2380,7 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                             cur.push(' ');
                         }
                         comment_after_at = false;
+                        comment_poisoned = false;
                         // Closed: its separators were data.
                         resync = None;
                     }
@@ -2501,8 +2614,14 @@ fn parse_address_list_inner(raw: &str, resync_depth: u32) -> Vec<Address> {
                 // Once one colon in this entry was data, the
                 // rest are too (see `group_label_dead`), so
                 // the phrase scan runs at most once per entry.
-                let plausible =
-                    !group_label_dead && parse_display_phrase(cur.trim(), true).is_some();
+                // Space/tab trim only: a Unicode trim would
+                // also strip VT/FF/NEL and other whitespace
+                // controls off the label's edge and read
+                // `\u{b}Bcc:` as a clean group label, where
+                // the phrase check refuses controls in a
+                // label anywhere, edge included.
+                let plausible = !group_label_dead
+                    && parse_display_phrase(cur.trim_matches([' ', '\t']), true).is_some();
                 if plausible {
                     cur.clear();
                     angle_closed = false;
@@ -2895,11 +3014,21 @@ impl JmapVacation {
         } else {
             "vacation reply off".to_string()
         }];
+        // Dates arrive from the server: truncate to the date
+        // part on a char boundary so a multibyte char
+        // straddling byte 10 cannot panic the summary.
+        let date_part: fn(&str) -> &str = |value| {
+            let mut cut = value.len().min(10);
+            while !value.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            &value[..cut]
+        };
         if let Some(from) = &self.from_date {
-            parts.push(format!("from {}", &from[..from.len().min(10)]));
+            parts.push(format!("from {}", date_part(from)));
         }
         if let Some(to) = &self.to_date {
-            parts.push(format!("until {}", &to[..to.len().min(10)]));
+            parts.push(format!("until {}", date_part(to)));
         }
         if let Some(subject) = &self.subject {
             if !subject.is_empty() {
@@ -3471,6 +3600,31 @@ pub fn parse_imap_label_identity(label: &str) -> Option<(String, Option<u64>, u6
 /// single MIME part (see `protocol::refetch_attachment_with_client`)
 /// and saved without ever entering the local store.
 pub const MAX_STORED_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+/// Largest *claimed* attachment size accepted at ingest from
+/// untrusted metadata (JMAP `size`, store-file JSON, TNEF
+/// `PR_ATTACH_SIZE`). This matches the largest message this
+/// client handles on any path (`interop::MAX_IMPORT_BYTES`,
+/// `outbox_planner::MAX_OUTBOX_MESSAGE_BYTES`, both 256 MiB;
+/// fetched/refetched mail is capped far lower at 64 MiB), so a
+/// larger claim cannot describe an attachment this client
+/// could ever import, fetch, or save: it is hostile or corrupt
+/// metadata. Such claims are clamped, not refused, matching
+/// the store loader's existing style (invalid MIME sections
+/// dropped, oversized bodies demoted to metadata-only, content
+/// types truncated): the message still loads, but the stored
+/// size that display, audit, retention, quota, search, and
+/// sieve decisions read is bounded. Sizes measured from bytes
+/// actually in hand (MIME decode, re-fetch) are not claims and
+/// are not clamped here. Downstream totals still saturate as
+/// defense in depth against directly constructed values.
+pub const MAX_CLAIMED_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Clamp an untrusted claimed attachment size to
+/// [`MAX_CLAIMED_ATTACHMENT_BYTES`]; normal sizes pass through
+/// untouched.
+pub fn cap_claimed_attachment_bytes(claimed: u64) -> u64 {
+    claimed.min(MAX_CLAIMED_ATTACHMENT_BYTES)
+}
 /// Leap-2 hostile-input bounds. A single imported/synced message
 /// must never be able to force unbounded allocation, however it
 /// is nested or however many parts/headers it claims.
@@ -3509,7 +3663,10 @@ fn is_invisible_format(c: char) -> bool {
 }
 
 pub fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(
+        raw.len()
+            .min(max_chars.saturating_mul(4).saturating_add(max_chars)),
+    );
     let mut kept = 0usize;
     let mut last_space = true; // also trims leading space
     for c in raw.chars() {
@@ -3529,8 +3686,17 @@ pub fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
         out.push(c);
         kept += 1;
         last_space = false;
+        if kept >= max_chars {
+            // The cap is reached: anything left could only
+            // add a trailing space (trimmed below) or break
+            // on the next kept character, so a hostile tail
+            // of invisible/space characters is never scanned.
+            break;
+        }
     }
-    out.trim_end().to_string()
+    let end = out.trim_end().len();
+    out.truncate(end);
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4032,7 +4198,15 @@ pub fn html_to_safe_text(html: &str) -> String {
         } else if bytes[i] == b'&' {
             // Entity: &name; / &#123; / &#x1f600;
             let rest = &html[i..];
-            let semi = rest.find(';').filter(|&n| n <= 12);
+            // Search only the entity window: an unbounded
+            // find(';') rescanned the whole remaining body
+            // for every '&' with no ';' after it (quadratic
+            // on a body of bare ampersands). Search bytes,
+            // not a &str slice: byte 13 can fall inside a
+            // multibyte char (`&a` + six `é` + `;`), and
+            // slicing there panicked.
+            let window = &rest.as_bytes()[..rest.len().min(13)];
+            let semi = window.iter().position(|&b| b == b';');
             match semi {
                 Some(n) => {
                     let entity = &rest[1..n];
@@ -4102,15 +4276,7 @@ pub fn html_to_safe_text(html: &str) -> String {
 }
 
 fn utf8_len(first: u8) -> usize {
-    if first < 0x80 {
-        1
-    } else if first >> 5 == 0b110 {
-        2
-    } else if first >> 4 == 0b1110 {
-        3
-    } else {
-        4
-    }
+    foundation::text::utf8_len(first)
 }
 
 /// Strip `Re:` / `Fwd:` / `Fw:` prefixes and `[list]` tags,
@@ -4563,21 +4729,45 @@ impl MailStore {
     /// copy to re-apply; the pull guard in `jmap_sync`
     /// keeps a pending-destroy email from resurrecting.
     pub fn reapply_pending_jmap_edits(&mut self) {
-        for edit in self.pending_jmap_edits.clone() {
-            if edit.destroy {
-                continue;
+        if !self.pending_jmap_edits.iter().any(|e| !e.destroy) {
+            return;
+        }
+        // First message per (account, JMAP email id), indexed
+        // once: scanning every message (and re-parsing its
+        // labels) per pending edit was edits x messages, and
+        // the whole queue was cloned to do it. Edits mutate
+        // only flags/folder, never account/labels, so the
+        // index stays valid; duplicate identities still
+        // resolve to the first message, and edits for one
+        // message still apply in queue order.
+        let mut first_by_identity: std::collections::HashMap<(String, String), usize> =
+            std::collections::HashMap::new();
+        for (i, m) in self.messages.iter().enumerate() {
+            if let Some(email_id) = jmap_email_id_from_labels(&m.labels) {
+                first_by_identity
+                    .entry((m.account_id.clone(), email_id.to_string()))
+                    .or_insert(i);
             }
-            let Some(msg) = self.messages.iter_mut().find(|m| {
-                m.account_id == edit.account_id
-                    && jmap_email_id_from_labels(&m.labels) == Some(edit.email_id.as_str())
-            }) else {
-                continue;
+        }
+        for edit_idx in 0..self.pending_jmap_edits.len() {
+            let (msg_idx, add, remove, dest) = {
+                let edit = &self.pending_jmap_edits[edit_idx];
+                if edit.destroy {
+                    continue;
+                }
+                let Some(&msg_idx) =
+                    first_by_identity.get(&(edit.account_id.clone(), edit.email_id.clone()))
+                else {
+                    continue;
+                };
+                let (add, _) = crate::jmap::flags_from_keywords(&edit.add_keywords);
+                let (remove, _) = crate::jmap::flags_from_keywords(&edit.remove_keywords);
+                (msg_idx, add, remove, edit.move_to_folder_id.clone())
             };
-            let (add, _) = crate::jmap::flags_from_keywords(&edit.add_keywords);
-            let (remove, _) = crate::jmap::flags_from_keywords(&edit.remove_keywords);
+            let msg = &mut self.messages[msg_idx];
             msg.flags.apply_delta(add, remove);
-            if let Some(dest) = &edit.move_to_folder_id {
-                msg.folder_id = dest.clone();
+            if let Some(dest) = dest {
+                msg.folder_id = dest;
             }
         }
     }
@@ -4641,18 +4831,18 @@ impl MailStore {
         account_id: &str,
         now_unix: i64,
     ) -> crate::sieve::VacationTriggerReport {
-        let inbox_ids: Vec<String> = self
+        let inbox_ids: std::collections::HashSet<&str> = self
             .folders
             .iter()
             .filter(|f| f.account_id == account_id && f.kind == FolderKind::Inbox)
-            .map(|f| f.id.clone())
+            .map(|f| f.id.as_str())
             .collect();
         // Newest first, so the bounded batch spends itself on
         // fresh arrivals rather than old Inbox backlog.
         let mut messages: Vec<Message> = self
             .messages
             .iter()
-            .filter(|m| m.account_id == account_id && inbox_ids.contains(&m.folder_id))
+            .filter(|m| m.account_id == account_id && inbox_ids.contains(m.folder_id.as_str()))
             .cloned()
             .collect();
         messages.sort_by(|a, b| b.date_unix.cmp(&a.date_unix));
@@ -4661,11 +4851,11 @@ impl MailStore {
         let config = self.vacation.clone();
         let mut ledger = std::mem::take(&mut self.vacation_replies);
         let mut next = 0usize;
-        let existing: Vec<String> = self
+        let existing: std::collections::HashSet<&str> = self
             .drafts
             .iter()
-            .map(|d| d.id.clone())
-            .chain(self.outbox_queue.iter().map(|q| q.draft_id.clone()))
+            .map(|d| d.id.as_str())
+            .chain(self.outbox_queue.iter().map(|q| q.draft_id.as_str()))
             .collect();
         let (drafts, mut report) = crate::sieve::run_vacation_trigger(
             &config,
@@ -4677,7 +4867,7 @@ impl MailStore {
             || loop {
                 next += 1;
                 let id = format!("vacation-{now_unix}-{next}");
-                if !existing.contains(&id) {
+                if !existing.contains(id.as_str()) {
                     break id;
                 }
             },
@@ -4993,12 +5183,8 @@ impl Thread {
 pub fn group_threads(messages: &[&Message]) -> Vec<Thread> {
     let n = messages.len();
     let mut parent: Vec<usize> = (0..n).collect();
-    fn find(parent: &mut [usize], mut i: usize) -> usize {
-        while parent[i] != i {
-            parent[i] = parent[parent[i]];
-            i = parent[i];
-        }
-        i
+    fn find(parent: &mut [usize], i: usize) -> usize {
+        foundation::checksum::union_find(parent, i)
     }
     fn union(parent: &mut [usize], a: usize, b: usize) {
         let (ra, rb) = (find(parent, a), find(parent, b));
@@ -5054,10 +5240,15 @@ pub fn group_threads(messages: &[&Message]) -> Vec<Thread> {
                     .cmp(&messages[b].date_unix)
                     .then_with(|| messages[a].id.cmp(&messages[b].id))
             });
+            // First-appearance order in the Vec; mirror set
+            // so a huge thread does not rescan participants
+            // per message.
             let mut participants: Vec<String> = Vec::new();
+            let mut seen_participants: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for &i in &idxs {
                 let name = messages[i].from.display();
-                if !participants.contains(&name) {
+                if seen_participants.insert(name.clone()) {
                     participants.push(name);
                 }
             }
@@ -5087,27 +5278,12 @@ pub fn group_threads(messages: &[&Message]) -> Vec<Thread> {
 /// Days since 1970-01-01 for a civil date (Howard Hinnant's
 /// algorithm), valid for negative years too.
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
-    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    foundation::time::days_from_civil(y, m, d)
 }
 
 /// Inverse of [`days_from_civil`]: (year, month, day).
 pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
+    foundation::time::civil_from_days(z)
 }
 
 const MONTHS: [&str; 12] = [
@@ -5325,6 +5501,15 @@ pub struct Header {
     pub value: String,
 }
 
+/// The first `n` chars of `s` as a slice (never splitting
+/// a scalar), without collecting into a new String.
+fn take_chars(s: &str, n: usize) -> &str {
+    match s.char_indices().nth(n) {
+        Some((index, _)) => &s[..index],
+        None => s,
+    }
+}
+
 /// Split a raw message/part into unfolded headers and body.
 /// Continuation lines (starting with space/tab) fold into the
 /// previous header. Header names are lowercased.
@@ -5362,13 +5547,8 @@ pub fn parse_headers(raw: &str) -> (Vec<Header>, &str) {
             if last.value.len() < 64 * 1024 {
                 last.value.push(' ');
                 let room = 64 * 1024 - last.value.len();
-                last.value.push_str(
-                    &line
-                        .trim_matches([' ', '\t'])
-                        .chars()
-                        .take(room)
-                        .collect::<String>(),
-                );
+                last.value
+                    .push_str(take_chars(line.trim_matches([' ', '\t']), room));
             }
         } else if let Some(colon) = line.find(':') {
             // No whitespace before the colon: `Subject : x`
@@ -5388,11 +5568,8 @@ pub fn parse_headers(raw: &str) -> (Vec<Header>, &str) {
             }
             headers.push(Header {
                 name: name.to_ascii_lowercase(),
-                value: line[colon + 1..]
-                    .trim_matches([' ', '\t'])
-                    .chars()
-                    .take(64 * 1024)
-                    .collect(),
+                value: take_chars(line[colon + 1..].trim_matches([' ', '\t']), 64 * 1024)
+                    .to_string(),
             });
         } else {
             // Not a header line: treat the remainder as body.
@@ -5436,14 +5613,33 @@ pub fn get_header<'a>(headers: &'a [Header], name: &str) -> Option<&'a str> {
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+fn base64_value(ch: char) -> Option<u8> {
+    match ch {
+        'A'..='Z' => Some(ch as u8 - b'A'),
+        'a'..='z' => Some(ch as u8 - b'a' + 26),
+        '0'..='9' => Some(ch as u8 - b'0' + 52),
+        '+' => Some(62),
+        '/' => Some(63),
+        _ => None,
+    }
+}
+
 pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     // Strict shape: padding only as a 1-2 char tail, total
     // length (sans whitespace) a multiple of 4 or an unpadded
     // 2/3-char tail, never a lone trailing char, and no data
     // after padding. Import callers fall back to raw bytes on
     // None; the strict re-fetch path surfaces it as an error.
-    let mut vals: Vec<u8> = Vec::new();
+    // Decoded streaming in 4-symbol groups: no intermediate
+    // symbol vector (which reached 96 MiB on a maximal body)
+    // and no linear alphabet scan per character. A late
+    // refusal discards the partial output, as before.
+    let mut out: Vec<u8> = Vec::new();
+    let mut group = [0u8; 4];
+    let mut group_len = 0usize;
+    let mut symbols = 0usize;
     let mut padding = 0usize;
+    let mut last_val = 0u8;
     for ch in input.chars() {
         if matches!(ch, ' ' | '\t' | '\r' | '\n') {
             continue;
@@ -5458,42 +5654,49 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
         if padding > 0 {
             return None;
         }
-        let v = B64.iter().position(|&b| b as char == ch)? as u8;
-        vals.push(v);
-        if vals.len() > 96 * 1024 * 1024 {
+        let v = base64_value(ch)?;
+        symbols += 1;
+        if symbols > 96 * 1024 * 1024 {
             return None;
         }
+        last_val = v;
+        group[group_len] = v;
+        group_len += 1;
+        if group_len == 4 {
+            let n = group.iter().fold(0u32, |acc, &v| (acc << 6) | v as u32);
+            out.push((n >> 16) as u8);
+            out.push((n >> 8) as u8);
+            out.push(n as u8);
+            group_len = 0;
+        }
     }
-    if vals.len() % 4 == 1 {
+    if symbols % 4 == 1 {
         return None;
     }
-    if padding > 0 && (vals.len() + padding) % 4 != 0 {
+    if padding > 0 && (symbols + padding) % 4 != 0 {
         return None;
     }
     // Canonical trailing bits: the unused low bits of the last
     // symbol must be zero, else two encodings claim one payload.
-    if let Some(&last) = vals.last() {
-        let unused_mask = match (vals.len() % 4, padding) {
-            (2, _) => 0x0f,
-            (3, _) => 0x03,
+    if symbols > 0 {
+        let unused_mask = match symbols % 4 {
+            2 => 0x0f,
+            3 => 0x03,
             _ => 0,
         };
-        if last & unused_mask != 0 {
+        if last_val & unused_mask != 0 {
             return None;
         }
     }
-    let mut out = Vec::with_capacity(vals.len() * 3 / 4 + 3);
-    for chunk in vals.chunks(4) {
-        if chunk.len() < 2 {
-            return None;
-        }
-        let n = chunk.iter().fold(0u32, |acc, &v| (acc << 6) | v as u32) << (6 * (4 - chunk.len()));
+    if group_len > 0 {
+        // 2 or 3 symbols (1 is refused above).
+        let n = group[..group_len]
+            .iter()
+            .fold(0u32, |acc, &v| (acc << 6) | v as u32)
+            << (6 * (4 - group_len));
         out.push((n >> 16) as u8);
-        if chunk.len() > 2 {
+        if group_len > 2 {
             out.push((n >> 8) as u8);
-        }
-        if chunk.len() > 3 {
-            out.push(n as u8);
         }
     }
     Some(out)
@@ -5524,7 +5727,7 @@ pub fn base64_decoded_len(input: &str) -> Option<u64> {
         if padding > 0 {
             return None;
         }
-        last_val = Some(B64.iter().position(|&b| b as char == ch)? as u8);
+        last_val = Some(base64_value(ch)?);
         chars += 1;
     }
     if chars % 4 == 1 || (padding > 0 && (chars + padding) % 4 != 0) {
@@ -5544,7 +5747,7 @@ pub fn base64_decoded_len(input: &str) -> Option<u64> {
 }
 
 pub fn base64_encode(data: &[u8]) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let n = chunk.iter().fold(0u32, |acc, &b| (acc << 8) | b as u32) << (8 * (3 - chunk.len()));
         for i in 0..4 {
@@ -5579,6 +5782,12 @@ pub fn decode_quoted_printable(input: &str, header_q: bool) -> Vec<u8> {
                 i = j;
                 continue;
             }
+            // Not padding: the whole run is data. Emit it at
+            // once instead of rescanning the run from every
+            // space in it (quadratic on a long space run).
+            out.extend_from_slice(&bytes[i..j]);
+            i = j;
+            continue;
         }
         match bytes[i] {
             b'=' => {
@@ -5600,8 +5809,25 @@ pub fn decode_quoted_printable(input: &str, header_q: bool) -> Vec<u8> {
                 {
                     i = j + 2;
                 } else if i + 2 < bytes.len() {
-                    let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-                    if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    // Same acceptance as the previous
+                    // `u8::from_str_radix` on the pair,
+                    // including its optional leading `+`
+                    // (`=+f` decodes to 0x0f), without the
+                    // UTF-8/parse round-trip per escape.
+                    let hex_val = |b: u8| match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    };
+                    let decoded = match (bytes[i + 1], bytes[i + 2]) {
+                        (b'+', lo) => hex_val(lo),
+                        (hi, lo) => match (hex_val(hi), hex_val(lo)) {
+                            (Some(hi), Some(lo)) => Some(hi * 16 + lo),
+                            _ => None,
+                        },
+                    };
+                    if let Some(v) = decoded {
                         out.push(v);
                         i += 3;
                     } else {
@@ -6305,7 +6531,10 @@ pub fn decode_charset(bytes: &[u8], charset: &str) -> String {
 /// fall back to lossy UTF-8 / Latin-1 mapping; adjacent encoded
 /// words separated only by whitespace join without the space.
 pub fn decode_header_value(value: &str) -> String {
-    let mut out = String::new();
+    if !value.contains("=?") {
+        return take_chars(value, 64 * 1024).to_string();
+    }
+    let mut out = String::with_capacity(value.len().min(64 * 1024));
     let mut rest = value;
     let mut last_was_encoded = false;
     let mut encoded_words = 0usize;
@@ -6325,13 +6554,28 @@ pub fn decode_header_value(value: &str) -> String {
         }
         let after = &rest[start + 2..];
         let parsed = (|| -> Option<(String, usize)> {
-            let q1 = after.find('?')?;
+            // Bounded searches: a charset over 64 bytes, an
+            // encoding other than one byte, or a payload over
+            // 4096 bytes is refused below anyway, so scanning
+            // past those bounds for the delimiter only lets a
+            // value full of unterminated `=?a?B?` prefixes
+            // rescan the whole tail per prefix (quadratic).
+            let q1 = after.as_bytes()[..after.len().min(65)]
+                .iter()
+                .position(|&b| b == b'?')?;
             let charset = &after[..q1];
             let after = &after[q1 + 1..];
-            let q2 = after.find('?')?;
+            if after.as_bytes().get(1) != Some(&b'?') {
+                return None;
+            }
+            let q2 = 1usize;
             let encoding = &after[..q2];
             let after = &after[q2 + 1..];
-            let end = after.find("?=")?;
+            let end = after
+                .as_bytes()
+                .windows(2)
+                .take(4097)
+                .position(|w| w == b"?=")?;
             let payload = &after[..end];
             // RFC 2047: charset is a token (optional *language),
             // encoding one letter, payload has no spaces and an
@@ -6406,10 +6650,16 @@ pub fn decode_header_value(value: &str) -> String {
             break;
         }
     }
-    out.chars().take(64 * 1024).collect()
+    let end = take_chars(&out, 64 * 1024).len();
+    out.truncate(end);
+    out
 }
 
 fn strip_angle_id(raw: &str) -> Option<String> {
+    strip_angle_id_ref(raw).map(str::to_string)
+}
+
+fn strip_angle_id_ref(raw: &str) -> Option<&str> {
     let raw = raw.trim();
     // Message-IDs can appear amid comments / extra text; take
     // the first <...> when present.
@@ -6424,7 +6674,7 @@ fn strip_angle_id(raw: &str) -> Option<String> {
     {
         None
     } else {
-        Some(inner.to_string())
+        Some(inner)
     }
 }
 
@@ -6432,11 +6682,20 @@ fn parse_id_list(raw: &str) -> Vec<String> {
     // References can be long; keep the most recent
     // MAX_REFERENCES (the tail is the nearest ancestors,
     // which threading needs most).
-    let mut ids: Vec<String> = raw.split_whitespace().filter_map(strip_angle_id).collect();
-    if ids.len() > MAX_REFERENCES {
-        ids.drain(..ids.len() - MAX_REFERENCES);
+    // Keep only the tail in a bounded ring of slices:
+    // a hostile References value naming thousands of ids
+    // allocates only for the MAX_REFERENCES kept.
+    let mut kept: std::collections::VecDeque<&str> =
+        std::collections::VecDeque::with_capacity(MAX_REFERENCES);
+    for token in raw.split_whitespace() {
+        if let Some(id) = strip_angle_id_ref(token) {
+            if kept.len() == MAX_REFERENCES {
+                kept.pop_front();
+            }
+            kept.push_back(id);
+        }
     }
-    ids
+    kept.into_iter().map(str::to_string).collect()
 }
 
 /// `text/plain; charset="utf-8"; boundary=abc` ->
@@ -6498,7 +6757,7 @@ fn strip_mime_comments(raw: &str) -> String {
 }
 
 fn parse_content_type(raw: &str) -> (String, Vec<(String, String)>) {
-    let raw = strip_mime_comments(&raw.chars().take(16 * 1024).collect::<String>());
+    let raw = strip_mime_comments(take_chars(raw, 16 * 1024));
     let raw = raw.as_str();
     // Split on ';' outside quotes.
     let mut segments: Vec<String> = Vec::new();
@@ -6772,22 +7031,27 @@ fn split_multipart<'a>(body: &'a str, boundary: &str) -> Vec<&'a str> {
     // Lines end CRLF, LF, or bare CR (the same agreement as
     // the header block, so a delimiter cannot hide from one
     // reader and split for another).
-    let mut lines: Vec<&str> = Vec::new();
+    // Stream lines instead of pre-collecting them: a body
+    // of bare newlines made the line vector ~16x the body
+    // size before MAX_MIME_PARTS was ever consulted.
     let mut rest = body;
-    while !rest.is_empty() {
-        match rest.find(['\r', '\n']) {
+    loop {
+        if rest.is_empty() {
+            break;
+        }
+        let line = match rest.find(['\r', '\n']) {
             Some(i) => {
                 let nl = if rest[i..].starts_with("\r\n") { 2 } else { 1 };
-                lines.push(&rest[..i + nl]);
-                rest = &rest[i + nl..];
+                let (line, tail) = rest.split_at(i + nl);
+                rest = tail;
+                line
             }
             None => {
-                lines.push(rest);
-                break;
+                let line = rest;
+                rest = "";
+                line
             }
-        }
-    }
-    for line in lines {
+        };
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if let Some(rest) = trimmed.strip_prefix(&marker) {
             let rest_trim = rest.trim_end_matches([' ', '\t']);
@@ -7145,10 +7409,16 @@ fn collect_parts(
                             budget.stored_attachment_bytes += att.data.len();
                             Attachment::with_data(&name, &att.content_type, att.data)
                         } else {
+                            // declared_size may be a bare
+                            // PR_ATTACH_SIZE claim with no data
+                            // behind it: cap it at ingest like
+                            // other claimed sizes.
                             Attachment::metadata(
                                 &name,
                                 &att.content_type,
-                                att.declared_size.max(att.data.len() as u64),
+                                cap_claimed_attachment_bytes(
+                                    att.declared_size.max(att.data.len() as u64),
+                                ),
                             )
                         };
                         attachments.push(stored);
@@ -8545,19 +8815,7 @@ impl Json {
 }
 
 fn write_json_string(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    foundation::text::write_json_string(out, s)
 }
 
 pub fn parse_json(input: &str) -> Result<Json, String> {
@@ -8575,9 +8833,7 @@ pub fn parse_json(input: &str) -> Result<Json, String> {
 }
 
 fn skip_ws(bytes: &[u8], pos: &mut usize) {
-    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\n' | b'\r') {
-        *pos += 1;
-    }
+    *pos = foundation::text::skip_ws(bytes, *pos);
 }
 
 fn parse_json_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Json, String> {
@@ -8800,7 +9056,12 @@ fn attachment_from_json(a: &Json) -> Attachment {
             .take(128)
             .filter(|c| !c.is_control())
             .collect(),
-        size_bytes: a.get("size_bytes").and_then(Json::as_u64).unwrap_or(0),
+        // Claimed size is untrusted metadata, capped at
+        // ingest like the section/encoding re-validation
+        // above; see MAX_CLAIMED_ATTACHMENT_BYTES.
+        size_bytes: cap_claimed_attachment_bytes(
+            a.get("size_bytes").and_then(Json::as_u64).unwrap_or(0),
+        ),
         data: a
             .get("data_b64")
             .and_then(Json::as_str)
@@ -10472,8 +10733,8 @@ const MAX_MAILBOX_STORE_BYTES: u64 = 512 * 1024 * 1024;
 /// refused and the text must be strict UTF-8.
 fn read_mailbox_text_capped(path: &Path, cap: u64) -> Result<String, String> {
     use std::io::Read;
-    let file =
-        std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let file = foundation::fs::open_regular_nonblocking(path, true)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -10980,41 +11241,15 @@ server as a single MIME part (BODY.PEEK) when clicked.
 // ---------- PNG writer (fixed-Huffman DEFLATE, no dependencies) ----------
 
 fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
+    foundation::checksum::crc32(data)
 }
 
 fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for chunk in data.chunks(5552) {
-        for &x in chunk {
-            a += x as u32;
-            b += a;
-        }
-        a %= 65_521;
-        b %= 65_521;
-    }
-    (b << 16) | a
+    foundation::checksum::adler32_chunked(data)
 }
 
 fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(kind);
-    out.extend_from_slice(data);
-    let mut crc_data = Vec::with_capacity(4 + data.len());
-    crc_data.extend_from_slice(kind);
-    crc_data.extend_from_slice(data);
-    out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+    foundation::checksum::png_chunk(out, kind, data)
 }
 
 /// Encode an ARGB framebuffer (`0xAARRGGBB`) as an RGB PNG with
@@ -11065,40 +11300,8 @@ pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
     png
 }
 
-struct BitWriter {
-    out: Vec<u8>,
-    acc: u32,
-    nbits: u32,
-}
-
-impl BitWriter {
-    fn bits(&mut self, value: u32, n: u32) {
-        self.acc |= value << self.nbits;
-        self.nbits += n;
-        while self.nbits >= 8 {
-            self.out.push((self.acc & 0xff) as u8);
-            self.acc >>= 8;
-            self.nbits -= 8;
-        }
-    }
-    fn code(&mut self, code: u32, n: u32) {
-        self.bits(code.reverse_bits() >> (32 - n), n);
-    }
-    fn finish(mut self) -> Vec<u8> {
-        if self.nbits > 0 {
-            self.out.push((self.acc & 0xff) as u8);
-        }
-        self.out
-    }
-}
-
 fn lit_code(sym: u16) -> (u32, u32) {
-    match sym {
-        0..=143 => (0x30 + sym as u32, 8),
-        144..=255 => (0x190 + (sym as u32 - 144), 9),
-        256..=279 => (sym as u32 - 256, 7),
-        _ => (0xc0 + (sym as u32 - 280), 8),
-    }
+    foundation::checksum::lit_code(sym)
 }
 
 const LEN_BASE: [u16; 29] = [
@@ -11335,6 +11538,37 @@ mod tests {
     }
 
     #[test]
+    fn thread_participants_dedup_first_appearance_order() {
+        let mut store = MailStore::new();
+        let acc = store.add_account("D", "d@example.com");
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        for (from, at) in [
+            ("Maya", NOW),
+            ("Alex", NOW + 1),
+            ("Maya", NOW + 2),
+            ("Alex", NOW + 3),
+        ] {
+            store.add_message(demo_msg(
+                &acc,
+                &inbox,
+                (from, "x@example.com"),
+                &[],
+                "Re: Hello",
+                at,
+                "body",
+                Flags::default(),
+            ));
+        }
+        let threads = store.threads_in_folder(&inbox);
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].participants, vec!["Maya", "Alex"]);
+    }
+
+    #[test]
     fn search_filters() {
         let store = demo_mailbox(NOW);
         let acc = store.accounts[0].id.clone();
@@ -11405,6 +11639,64 @@ mod tests {
         assert_eq!(
             parsed.date_unix,
             Some(days_from_civil(2026, 12, 15) * 86_400 + 21 * 3600 + 33 * 60 + 57)
+        );
+    }
+
+    #[test]
+    fn html_bare_ampersands_and_multipart_bare_newlines_bounded() {
+        // Entity scan: '&' with no ';' anywhere used to
+        // rescan the whole remaining body per ampersand.
+        let html = "&".repeat(200_000);
+        assert_eq!(html_to_safe_text(&html).len(), 200_000);
+        assert_eq!(
+            html_to_safe_text("a &amp; b &unknown; c"),
+            "a & b &unknown; c"
+        );
+        // Multipart split streams lines: a body of bare
+        // newlines yields no parts and no line vector.
+        let body = "\n".repeat(1_000_000);
+        assert!(split_multipart(&body, "x").is_empty());
+        let body = "--x\r\nhello\r\n--x--\r\n";
+        assert_eq!(split_multipart(body, "x"), vec!["hello"]);
+    }
+
+    #[test]
+    fn remy_2543_html_entity_multibyte_crossing_bare_flood_and_benign() {
+        // The entity window is 13 bytes; `&a` + six `é`
+        // (2 bytes each) + `;` puts byte 13 inside an `é`.
+        // Slicing the &str there panicked; the unknown
+        // entity must simply stand as written.
+        let crossing = format!("&a{};", "é".repeat(6));
+        assert_eq!(html_to_safe_text(&crossing), crossing);
+        // Every multibyte width crossing the window edge,
+        // at every repeat count, with a benign entity after.
+        for ch in ['é', '€', '😀'] {
+            for n in 1..=8usize {
+                let input = format!("&x{}; tail &amp; ok", ch.to_string().repeat(n));
+                assert_eq!(
+                    html_to_safe_text(&input),
+                    format!("&x{}; tail & ok", ch.to_string().repeat(n)),
+                    "crossing {ch:?} x{n}"
+                );
+            }
+        }
+        // Bare-ampersand floods stay linear and intact,
+        // including multibyte neighbours.
+        let flood = "&".repeat(100_000);
+        assert_eq!(html_to_safe_text(&flood).len(), 100_000);
+        let flood = "&é".repeat(20_000);
+        assert_eq!(html_to_safe_text(&flood), flood);
+        let flood = "&aé;".repeat(20_000);
+        assert_eq!(html_to_safe_text(&flood), flood);
+        // Benign entities still decode; unknown/bare forms
+        // stand.
+        assert_eq!(
+            html_to_safe_text("&amp; &lt; &gt; &quot; &apos; &hellip; &#65; &#x42;"),
+            "& < > \" ' ... A B"
+        );
+        assert_eq!(
+            html_to_safe_text("a &unknown; b &amp c &; d"),
+            "a &unknown; b &amp c &; d"
         );
     }
 
@@ -11926,6 +12218,20 @@ mod tests {
     }
 
     #[test]
+    fn vacation_summary_multibyte_dates_never_panic() {
+        let vacation = JmapVacation {
+            enabled: true,
+            // 9 ASCII bytes + a 2-byte char straddling byte 10.
+            from_date: Some("2026-12-2éT00:00:00Z".into()),
+            to_date: Some("2027-01-05T00:00:00Z".into()),
+            ..Default::default()
+        };
+        let summary = vacation.summary();
+        assert!(summary.contains("from 2026-12-2"), "{summary}");
+        assert!(summary.contains("until 2027-01-05"), "{summary}");
+    }
+
+    #[test]
     fn pending_jmap_edits_and_vacation_round_trip() {
         let mut store = demo_mailbox(NOW);
         let acc = store.accounts[0].id.clone();
@@ -11968,6 +12274,37 @@ mod tests {
         assert!(store.pending_jmap_edits[0].destroy);
         let back = MailStore::deserialize(&store.serialize()).unwrap();
         assert_eq!(back.pending_jmap_edits, store.pending_jmap_edits);
+    }
+
+    #[test]
+    fn reapply_pending_jmap_edits_first_duplicate_identity_wins() {
+        let mut store = demo_mailbox(NOW);
+        let acc = store.accounts[0].id.clone();
+        // Two local copies share one (account, jmap id)
+        // identity; the edit must land on the first only, as
+        // the old linear find did. A destroy edit for the
+        // same identity is skipped, and a later edit in
+        // queue order still applies on top.
+        for msg in store.messages.iter_mut().take(2) {
+            msg.labels.push("jmap:dup-1".into());
+            msg.flags = Flags::default();
+        }
+        let mut destroy = PendingJmapEdit::new(&acc, "dup-1", None, NOW);
+        destroy.destroy = true;
+        destroy.add_keywords = vec!["$answered".into()];
+        let mut flag = PendingJmapEdit::new(&acc, "dup-1", None, NOW);
+        flag.add_keywords = vec!["$seen".into(), "$flagged".into()];
+        flag.move_to_folder_id = Some("folder-x".into());
+        let mut unflag = PendingJmapEdit::new(&acc, "dup-1", None, NOW);
+        unflag.remove_keywords = vec!["$flagged".into()];
+        store.pending_jmap_edits = vec![destroy, flag, unflag];
+        store.reapply_pending_jmap_edits();
+        assert!(store.messages[0].flags.read);
+        assert!(!store.messages[0].flags.flagged);
+        assert!(!store.messages[0].flags.answered);
+        assert_eq!(store.messages[0].folder_id, "folder-x");
+        assert_eq!(store.messages[1].flags, Flags::default());
+        assert_ne!(store.messages[1].folder_id, "folder-x");
     }
 
     #[test]
@@ -12353,6 +12690,35 @@ mod tests {
         assert_eq!(att.mime_section.as_deref(), Some("2.1"));
         assert_eq!(att.transfer_encoding.as_deref(), Some("base64"));
         assert!(!att.has_data(), "oversized body stays metadata only");
+    }
+
+    #[test]
+    fn hostile_store_attachment_size_is_capped_at_ingest() {
+        // A store file's claimed size_bytes is untrusted
+        // metadata: a multi-terabyte claim must not be stored
+        // verbatim to poison display/audit/retention totals,
+        // while normal and exactly-at-cap sizes pass through.
+        let att = |size: f64| {
+            attachment_from_json(&Json::Obj(vec![
+                ("filename".into(), Json::Str("big.pdf".into())),
+                ("content_type".into(), Json::Str("application/pdf".into())),
+                ("size_bytes".into(), Json::Num(size)),
+            ]))
+        };
+        assert_eq!(att(12_345.0).size_bytes, 12_345);
+        assert_eq!(
+            att(MAX_CLAIMED_ATTACHMENT_BYTES as f64).size_bytes,
+            MAX_CLAIMED_ATTACHMENT_BYTES
+        );
+        assert_eq!(
+            att(9_000_000_000_000.0).size_bytes,
+            MAX_CLAIMED_ATTACHMENT_BYTES
+        );
+        assert_eq!(
+            cap_claimed_attachment_bytes(u64::MAX),
+            MAX_CLAIMED_ATTACHMENT_BYTES
+        );
+        assert_eq!(cap_claimed_attachment_bytes(0), 0);
     }
 
     #[test]
@@ -13310,12 +13676,7 @@ mod address_list_corpus_912_tests {
             'x',
         ];
         let mut state: u64 = 0x9120_2026_1224;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut next = move || foundation::checksum::xorshift64_next(&mut state);
         for _ in 0..2_000 {
             let len = (next() % 96) as usize;
             let raw: String = (0..len)
@@ -13412,12 +13773,7 @@ mod address_list_corpus_912_tests {
         // Seeded nesting depth: 1..=16 group levels around one
         // member, closed by that many semicolons.
         let mut state: u64 = 0x9120_2026_1341;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut next = move || foundation::checksum::xorshift64_next(&mut state);
         for _ in 0..64 {
             let depth = 1 + (next() % 16) as usize;
             let mut raw = String::new();
@@ -14165,12 +14521,7 @@ mod address_list_corpus_912_tests {
         // precede it, the entries after the separator inside
         // the unterminated comment survive.
         let mut state: u64 = 0x9120_2026_1811;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut next = move || foundation::checksum::xorshift64_next(&mut state);
         for _ in 0..64 {
             let before = (next() % 5) as usize;
             let after = 1 + (next() % 5) as usize;
@@ -14295,12 +14646,7 @@ mod address_list_corpus_912_tests {
         // survive and the broken entry stays refused.
         let trailing = ["[EXTERNAL]", "\"tag\"", "[EXTERNAL] \"tag\""];
         let mut state: u64 = 0x9120_2026_1841;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut next = move || foundation::checksum::xorshift64_next(&mut state);
         for _ in 0..64 {
             let before = (next() % 5) as usize;
             let after = 1 + (next() % 5) as usize;
@@ -14394,12 +14740,7 @@ mod address_list_corpus_912_tests {
         // and the broken entry stays refused.
         let trailing = ["[Ops \"x]y\"]", "[Ops (x]y)]", r"[Ops \] Team]"];
         let mut state: u64 = 0x9120_2026_1911;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut next = move || foundation::checksum::xorshift64_next(&mut state);
         for _ in 0..64 {
             let before = (next() % 5) as usize;
             let after = 1 + (next() % 5) as usize;
@@ -14513,12 +14854,7 @@ mod address_list_corpus_912_tests {
         // and the broken entry stays refused.
         let trailing = ["[Ops, Team]", "[Ops; Team]", "[Ops, [Team, Core]]"];
         let mut state: u64 = 0x9120_2026_2041;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut next = move || foundation::checksum::xorshift64_next(&mut state);
         for _ in 0..64 {
             let before = (next() % 5) as usize;
             let after = 1 + (next() % 5) as usize;
@@ -16990,5 +17326,446 @@ mod address_list_corpus_912_tests {
             assert_eq!(parsed.body_text, "hello", "header {header:?}");
             assert!(parsed.attachments.is_empty(), "header {header:?}");
         }
+    }
+
+    /// Issue #912 follow-up: folding whitespace and bare
+    /// line breaks in an address list. The header layer
+    /// unfolds a folded `To:` before the list parser sees
+    /// it, but the list parser is also called on typed /
+    /// pasted compose input and by callers that did not
+    /// unfold, and there a proper fold (CRLF/CR/LF plus
+    /// space/tab) dropped every entry after it -- a whole
+    /// folded group read as no recipients at all. Worse,
+    /// a *bare* line break after a comma was read as
+    /// ordinary entry text, so `maya@example.com,\r\nBcc:
+    /// evil@example.com` extracted the injected address
+    /// as a group member: the header-injection shape the
+    /// corpus already refuses without the comma, one
+    /// spelling over. Folding now unfolds to a space
+    /// wherever it appears (entry separator, display
+    /// name atom or quoted-string, group label or
+    /// member, comment, angle-addr CFWS, quoted local
+    /// part), a bare break refuses its entry whole and
+    /// extracts nothing after it as part of this field,
+    /// and an escaped folding sequence (a quoted-pair is
+    /// backslash plus VCHAR/WSP, never a line break)
+    /// refuses likewise. Neighbours of a refused entry
+    /// survive.
+    #[test]
+    fn issue912_folding_unfolds_bare_line_break_refuses() {
+        let cases: &[(&str, &[&str])] = &[
+            // Proper folds: CRLF, LF, and CR spellings,
+            // space and tab continuations, fold before or
+            // after the separator.
+            (
+                "maya@example.com,\r\n sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "maya@example.com,\n\tsam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "maya@example.com,\r sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "maya@example.com ,\r\n sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "maya@example.com; \r\n sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            ("\r\n maya@example.com", &["maya@example.com"]),
+            ("maya@example.com\r\n ", &["maya@example.com"]),
+            // Folded display names, group labels and
+            // members, comments, angle CFWS, quoted
+            // local parts.
+            (
+                "Maya\r\n Chen <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "\"Chen,\r\n Maya\" <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            ("Team:\r\n a@x.com,\r\n b@y.com;", &["a@x.com", "b@y.com"]),
+            ("Team\r\n Ops: a@x.com;", &["a@x.com"]),
+            ("Team\r\n\tOps: a@x.com;", &["a@x.com"]),
+            (
+                "Team: a@x.com;\r\n sam@example.com",
+                &["a@x.com", "sam@example.com"],
+            ),
+            (
+                "(note\r\n more) maya@example.com, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "Maya <maya@\r\n example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "Maya <\r\n maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"],
+            ),
+            (
+                "\"a\r\n b\"@example.com, sam@example.com",
+                &["\"a  b\"@example.com", "sam@example.com"],
+            ),
+            (
+                "maya@[127.0.0.1],\r\n sam@example.com",
+                &["maya@[127.0.0.1]", "sam@example.com"],
+            ),
+            // Bare line breaks: a header boundary, never
+            // field data. The injected address after one
+            // is not extracted in any spelling, and a
+            // blank line ends the field the same way.
+            (
+                "maya@example.com,\r\nBcc: evil@x.com",
+                &["maya@example.com"],
+            ),
+            ("maya@example.com,\nBcc: evil@x.com", &["maya@example.com"]),
+            ("maya@example.com,\rBcc: evil@x.com", &["maya@example.com"]),
+            (
+                "maya@example.com,\r\n\r\n sam@example.com",
+                &["maya@example.com"],
+            ),
+            (
+                "maya@example.com,\n\n sam@example.com",
+                &["maya@example.com"],
+            ),
+            ("maya@example.com\r\nBcc: evil@x.com", &[]),
+            ("maya@example.com\r\n", &[]),
+            ("Maya <maya@example.com>\r\n", &[]),
+            ("Team: a@x.com\r\n;, sam@example.com", &["sam@example.com"]),
+            (
+                "(note\nmore) maya@example.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // An escaped fold is not a quoted-pair.
+            (
+                "\"Maya\\\r\n Chen\" <maya@example.com>, sam@example.com",
+                &["sam@example.com"],
+            ),
+            (
+                "(note\\\r\n more) maya@example.com, sam@example.com",
+                &["sam@example.com"],
+            ),
+            // A bare break after the final separator
+            // drops only the empty tail entry.
+            ("maya@example.com,\r\n", &["maya@example.com"]),
+        ];
+        assert!(cases.len() >= 30, "corpus shrank: {}", cases.len());
+        for (raw, expected) in cases {
+            assert_eq!(emails(raw), *expected, "input {raw:?}");
+        }
+        // Folded names read as the unfolded name.
+        let list = parse_address_list(
+            "Maya\r\n Chen <maya@example.com>, \"Chen,\r\n Maya\" <chen@example.com>",
+        );
+        assert_eq!(list[0].name.as_deref(), Some("Maya Chen"));
+        assert_eq!(list[1].name.as_deref(), Some("Chen, Maya"));
+        // Single-address path agrees in both directions.
+        let folded =
+            Address::parse("Maya\r\n Chen <maya@example.com>").expect("folded display name parses");
+        assert_eq!(folded.name.as_deref(), Some("Maya Chen"));
+        assert_eq!(
+            Address::parse("maya@\r\n example.com")
+                .expect("folded CFWS beside @ parses")
+                .email,
+            "maya@example.com"
+        );
+        assert!(Address::parse("maya@example.com\r\nBcc: evil@x.com").is_none());
+        assert!(Address::parse("\"Maya\\\r\n Chen\" <maya@example.com>").is_none());
+        // The folded-header pipeline still reads whole:
+        // parse_headers unfolds, the list parser agrees.
+        let parsed = parse_mime_message(
+            "From: a@example.com\r\nTo: maya@example.com,\r\n sam@example.com\r\n\
+             Subject: hi\r\n\r\nbody",
+        );
+        assert_eq!(
+            parsed
+                .to
+                .iter()
+                .map(|a| a.email.as_str())
+                .collect::<Vec<_>>(),
+            ["maya@example.com", "sam@example.com"]
+        );
+    }
+
+    /// Issue #912 follow-up: every raw control character
+    /// (C0 except tab, plus DEL) in every position an
+    /// address list offers -- display-name atom,
+    /// quoted-string, comment, group label and its edge,
+    /// before/inside/after a mailbox -- refuses that
+    /// entry cleanly, never panics, and never reaches a
+    /// stored name or email; the neighbour survives.
+    /// Comment text was the gap: a control inside a
+    /// comment was silently dropped with the comment and
+    /// the entry parsed, where the single-address path
+    /// and every other position already refused. A
+    /// whitespace control (VT/FF/NEL) at a group label's
+    /// edge likewise read as a clean label through a
+    /// Unicode trim. Tab stays legitimate phrase /
+    /// comment whitespace everywhere.
+    #[test]
+    fn issue912_control_chars_refuse_every_position() {
+        let controls: Vec<char> = (0u8..=0x1f)
+            .map(char::from)
+            .chain(std::iter::once('\u{7f}'))
+            .filter(|c| *c != '\t')
+            .collect();
+        for c in controls {
+            let refused: Vec<String> = [
+                format!("Maya{c}Chen <maya@example.com>, sam@example.com"),
+                format!("\"Maya{c}Chen\" <maya@example.com>, sam@example.com"),
+                format!("(note{c}) maya@example.com, sam@example.com"),
+                format!("maya@example.com (note{c}), sam@example.com"),
+                format!("Maya (note{c}) <maya@example.com>, sam@example.com"),
+                format!("Te{c}am: maya@example.com, sam@example.com;"),
+                format!("{c}Bcc: evil@x.com, sam@example.com"),
+                format!("{c}maya@example.com, sam@example.com"),
+                format!("maya{c}@example.com, sam@example.com"),
+                format!("maya@exam{c}ple.com, sam@example.com"),
+                format!("maya@example.com{c}, sam@example.com"),
+            ]
+            .into_iter()
+            .collect();
+            for raw in &refused {
+                let parsed = parse_address_list(raw);
+                assert_eq!(
+                    parsed.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(),
+                    ["sam@example.com"],
+                    "control {c:?} in {raw:?}"
+                );
+                assert!(
+                    parsed.iter().all(|a| !a.email.contains(c)
+                        && a.name.as_deref().is_none_or(|n| !n.contains(c))),
+                    "control {c:?} stored from {raw:?}"
+                );
+            }
+            // Single-address path agrees for the comment
+            // and name positions.
+            assert!(
+                Address::parse(&format!("(note{c}) maya@example.com")).is_none(),
+                "control {c:?} in comment"
+            );
+            assert!(
+                Address::parse(&format!("Maya{c}Chen <maya@example.com>")).is_none(),
+                "control {c:?} in display name"
+            );
+        }
+        // Tab pins: phrase whitespace, quoted-string
+        // whitespace, comment whitespace, group-label
+        // whitespace.
+        for (raw, expected) in [
+            (
+                "Maya\tChen <maya@example.com>, sam@example.com",
+                &["maya@example.com", "sam@example.com"][..],
+            ),
+            (
+                "(note\tmore) maya@example.com, sam@example.com",
+                &["maya@example.com", "sam@example.com"][..],
+            ),
+            ("Team\tOps: a@x.com;", &["a@x.com"][..]),
+        ] {
+            assert_eq!(emails(raw), expected, "input {raw:?}");
+        }
+    }
+
+    /// Issue #912 follow-up: oversized and deeply nested
+    /// shapes refuse or truncate cleanly at the
+    /// documented bounds, never panic or hang, and a
+    /// completed neighbour is never swallowed by the
+    /// oversized tail. The scan bound is 64Ki chars and
+    /// the field cap is `MAX_ADDRESSES_PER_FIELD`;
+    /// group nesting is capped at 32 labels (deeper
+    /// labels are data, so the member is refused and
+    /// the neighbour after the group survives), and a
+    /// display name is stored sanitized to the existing
+    /// 200-non-space-char cap.
+    #[test]
+    fn issue912_oversized_and_deep_nesting_refuse_cleanly() {
+        // A neighbour before an oversized hostile tail
+        // survives; nothing is extracted from past the
+        // scan bound.
+        let tail = format!("maya@example.com, {}", "x".repeat(200_000));
+        assert_eq!(emails(&tail), ["maya@example.com"]);
+        let buried = format!("{}, sam@example.com", "x".repeat(200_000));
+        assert!(emails(&buried).is_empty());
+        // Oversized quoted name / comment / group label
+        // inside the bound still parse whole; the stored
+        // name is capped and carries no control.
+        let long_quoted = format!(
+            "\"{}\" <maya@example.com>, sam@example.com",
+            "Chen, ".repeat(2_000)
+        );
+        let parsed = parse_address_list(&long_quoted);
+        assert_eq!(
+            parsed.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(),
+            ["maya@example.com", "sam@example.com"]
+        );
+        let name = parsed[0].name.as_deref().expect("long quoted name stored");
+        assert!(name.chars().filter(|c| *c != ' ').count() <= 200);
+        assert!(!name.chars().any(|c| c.is_control()));
+        let long_comment = format!(
+            "({}) maya@example.com, sam@example.com",
+            "note, ".repeat(2_000)
+        );
+        assert_eq!(
+            emails(&long_comment),
+            ["maya@example.com", "sam@example.com"]
+        );
+        // An address inside deep comment nesting is
+        // comment text, never extracted; the neighbour
+        // after the closed comment survives. Past the
+        // scan bound the neighbour is past the bound
+        // too, so the field reads empty rather than
+        // fabricating either address.
+        let deep = format!(
+            "{}maya@example.com{}, sam@example.com",
+            "(".repeat(1_000),
+            ")".repeat(1_000)
+        );
+        assert_eq!(emails(&deep), ["sam@example.com"]);
+        let too_deep = format!(
+            "{}maya@example.com{}, sam@example.com",
+            "(".repeat(40_000),
+            ")".repeat(40_000)
+        );
+        assert!(emails(&too_deep).is_empty());
+        // Group nesting: 32 labels parse, deeper labels
+        // are data and the member refuses cleanly.
+        for depth in [1usize, 16, 32] {
+            let raw = format!(
+                "{}a@x.com{}, b@y.com",
+                "G: ".repeat(depth),
+                ";".repeat(depth)
+            );
+            assert_eq!(emails(&raw), ["a@x.com", "b@y.com"], "depth {depth}");
+        }
+        for depth in [33usize, 500] {
+            let raw = format!(
+                "{}a@x.com{}, b@y.com",
+                "G: ".repeat(depth),
+                ";".repeat(depth)
+            );
+            assert_eq!(emails(&raw), ["b@y.com"], "depth {depth}");
+        }
+        // A field of nothing but separators, controls,
+        // and folds is empty, not a hang.
+        assert!(emails(&",;\r\n ".repeat(10_000)).is_empty());
+        assert!(emails(&"\u{0},".repeat(10_000)).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod chief1441_tests {
+    use super::*;
+
+    #[test]
+    fn chief1441_base64_streaming_exact() {
+        for (input, expected) in [
+            ("", &b""[..]),
+            ("QQ==", b"A"),
+            ("QUE=", b"AA"),
+            ("QUFB", b"AAA"),
+            ("QQ", b"A"),
+            ("QUE", b"AA"),
+            (" Q U\nF B\r\n", b"AAA"),
+            ("+/+/", &[0xfb, 0xff, 0xbf]),
+        ] {
+            assert_eq!(base64_decode(input).unwrap(), expected, "{input:?}");
+            assert_eq!(
+                base64_decoded_len(input),
+                Some(expected.len() as u64),
+                "{input:?}"
+            );
+        }
+        // Padding shape, data after padding, lone tail,
+        // non-canonical trailing bits, non-alphabet bytes.
+        for bad in [
+            "Q", "QQ=Q", "QQ===", "QQ==QQ", "QR==", "QUF=", "QUFB=", "Q*==", "éé==",
+        ] {
+            assert!(base64_decode(bad).is_none(), "{bad:?}");
+            assert_eq!(base64_decoded_len(bad), None, "{bad:?}");
+        }
+        // Round-trip across group boundaries.
+        let data: Vec<u8> = (0..=255u8).collect();
+        assert_eq!(base64_decode(&base64_encode(&data)).unwrap(), data);
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"A"), "QQ==");
+    }
+
+    #[test]
+    fn chief1441_quoted_printable_runs_and_escapes_exact() {
+        // Long space run before data is data, emitted whole.
+        let run = format!("{}x", " ".repeat(10_000));
+        assert_eq!(decode_quoted_printable(&run, false), run.as_bytes());
+        // Transport padding before a break / at end is dropped.
+        assert_eq!(
+            decode_quoted_printable("a   \nb  ", false),
+            b"a\nb".to_vec()
+        );
+        assert_eq!(
+            decode_quoted_printable("a\t\t\r\nb", false),
+            b"a\r\nb".to_vec()
+        );
+        // Escapes: hex both cases, the historical `=+f`
+        // acceptance, and literal fallbacks.
+        assert_eq!(decode_quoted_printable("=41=4a=4A", false), b"AJJ".to_vec());
+        assert_eq!(decode_quoted_printable("=+f", false), vec![0x0f]);
+        assert_eq!(decode_quoted_printable("=ZZ", false), b"=ZZ".to_vec());
+        assert_eq!(decode_quoted_printable("=4", false), b"=4".to_vec());
+        assert_eq!(decode_quoted_printable("a_b", true), b"a b".to_vec());
+        assert_eq!(decode_quoted_printable("a_b", false), b"a_b".to_vec());
+    }
+
+    #[test]
+    fn chief1441_encoded_word_bounds_exact() {
+        assert_eq!(decode_header_value("=?utf-8?B?SGVsbG8=?="), "Hello");
+        assert_eq!(decode_header_value("=?utf-8?Q?caf=C3=A9?="), "café");
+        // Unterminated prefixes stay literal and do not
+        // swallow a later valid word.
+        let hostile = format!("{}=?utf-8?Q?ok?=", "=?a?B?".repeat(2_000));
+        let decoded = decode_header_value(&hostile);
+        assert!(
+            decoded.ends_with("ok"),
+            "{}",
+            &decoded[decoded.len() - 20..]
+        );
+        assert!(decoded.starts_with("=?a?B?"));
+        // Oversized charset / payload stay literal.
+        let big_charset = format!("=?{}?Q?x?=", "a".repeat(65));
+        assert_eq!(decode_header_value(&big_charset), big_charset);
+        let big_payload = format!("=?utf-8?Q?{}?=", "a".repeat(4_097));
+        assert_eq!(decode_header_value(&big_payload), big_payload);
+        // No encoded word: capped at 64K chars, scalar-safe.
+        let plain = "é".repeat(70_000);
+        assert_eq!(decode_header_value(&plain).chars().count(), 64 * 1024);
+    }
+
+    #[test]
+    fn chief1441_references_tail_and_header_caps_exact() {
+        let raw: Vec<String> = (0..500).map(|i| format!("<r{i}@example.com>")).collect();
+        let ids = parse_id_list(&raw.join(" "));
+        assert_eq!(ids.len(), MAX_REFERENCES);
+        assert_eq!(ids.first().unwrap(), "r436@example.com");
+        assert_eq!(ids.last().unwrap(), "r499@example.com");
+        // Invalid tokens do not consume ring slots.
+        let ids = parse_id_list("<a@example.com> ju\u{1}nk <b@example.com>");
+        assert_eq!(ids, ["a@example.com", "b@example.com"]);
+        // Folded header value cap counts chars, as before:
+        // multibyte folding is kept whole up to the char cap.
+        let folded = format!("Subject: x\r\n {}\r\n\r\nbody", "é".repeat(70_000));
+        let (headers, _) = parse_headers(&folded);
+        assert_eq!(headers[0].value.chars().count(), 64 * 1024);
+        // Sanitize cap: invisible tail after the cap is
+        // not scanned into the output, spaces collapse.
+        assert_eq!(sanitize_display_text("a  b\u{200b}c", 10), "a bc");
+        let capped = format!("{}{}", "x".repeat(10), "\u{200b}".repeat(100_000));
+        assert_eq!(sanitize_display_text(&capped, 10), "x".repeat(10));
+        assert_eq!(sanitize_display_text("hello world", 0), "");
     }
 }

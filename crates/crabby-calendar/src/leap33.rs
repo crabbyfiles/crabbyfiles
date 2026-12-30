@@ -25,6 +25,7 @@ use crate::jscalendar::{parse_json, JVal};
 use crate::leap32::{ResourceBook, SharingBook};
 use crate::model::{CalendarStore, Event, EventStatus};
 use crate::sharing::SharePermission;
+use crate::textfold::AsciiLowercaseNeedle;
 
 pub const MAX_ATTACHMENTS_PER_EVENT: usize = 32;
 pub const MAX_INLINE_ATTACHMENT_BYTES: usize = 256 * 1024;
@@ -34,29 +35,11 @@ pub const MAX_ESCALATIONS: usize = 4096;
 pub const MAX_LEAP33_JSON_BYTES: usize = 512 * 1024;
 
 fn clean(s: &str, max: usize) -> String {
-    s.chars()
-        .filter(|c| !c.is_control())
-        .take(max)
-        .collect::<String>()
-        .trim()
-        .to_string()
+    foundation::text::clean_line(s, max)
 }
 
 fn q(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    foundation::text::json_quote(s)
 }
 
 pub fn valid_email(s: &str) -> bool {
@@ -520,53 +503,24 @@ impl EventFilter {
             && !self.only_busy
     }
     pub fn matches(&self, event: &Event) -> bool {
-        if !self.include_cancelled && event.status == EventStatus::Cancelled {
-            return false;
-        }
-        if self.only_busy && !event.busy {
-            return false;
-        }
-        let contains = |hay: &str, needle: &str| {
-            needle.trim().is_empty()
-                || hay
-                    .to_ascii_lowercase()
-                    .contains(&needle.trim().to_ascii_lowercase())
+        self.prepare().matches(event)
+    }
+
+    /// Fold each needle once so a whole-store search does not
+    /// re-trim/re-fold needles (and allocate a lowercased
+    /// copy of every haystack field) per event.
+    fn prepare(&self) -> PreparedEventFilter<'_> {
+        let needle = |raw: &str| {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| AsciiLowercaseNeedle::new(&trimmed.to_ascii_lowercase()))
         };
-        if !self.text.trim().is_empty()
-            && !contains(&event.title, &self.text)
-            && !contains(&event.description, &self.text)
-            && !contains(&event.location, &self.text)
-            && !contains(&event.organizer, &self.text)
-        {
-            return false;
+        PreparedEventFilter {
+            filter: self,
+            text: needle(&self.text),
+            attendee: needle(&self.attendee),
+            location: needle(&self.location),
+            category: needle(&self.category),
         }
-        if !self.attendee.trim().is_empty()
-            && !event.attendees.iter().any(|a| contains(a, &self.attendee))
-        {
-            return false;
-        }
-        if !contains(&event.location, &self.location) {
-            return false;
-        }
-        if !self.category.trim().is_empty()
-            && !event.categories.iter().any(|c| contains(c, &self.category))
-        {
-            return false;
-        }
-        if !self.calendar_id.trim().is_empty() && event.calendar_id != self.calendar_id {
-            return false;
-        }
-        if let Some(from) = self.from {
-            if event.end.date < from {
-                return false;
-            }
-        }
-        if let Some(to) = self.to {
-            if event.start.date > to {
-                return false;
-            }
-        }
-        true
     }
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
@@ -599,12 +553,78 @@ impl EventFilter {
     }
 }
 
+/// [`EventFilter`] with needles pre-folded (see
+/// `EventFilter::prepare`); matching semantics are identical
+/// to the per-event `matches` expression it replaces.
+struct PreparedEventFilter<'a> {
+    filter: &'a EventFilter,
+    text: Option<AsciiLowercaseNeedle>,
+    attendee: Option<AsciiLowercaseNeedle>,
+    location: Option<AsciiLowercaseNeedle>,
+    category: Option<AsciiLowercaseNeedle>,
+}
+
+impl PreparedEventFilter<'_> {
+    fn matches(&self, event: &Event) -> bool {
+        let filter = self.filter;
+        if !filter.include_cancelled && event.status == EventStatus::Cancelled {
+            return false;
+        }
+        if filter.only_busy && !event.busy {
+            return false;
+        }
+        if let Some(text) = &self.text {
+            if !text.matches(&event.title)
+                && !text.matches(&event.description)
+                && !text.matches(&event.location)
+                && !text.matches(&event.organizer)
+            {
+                return false;
+            }
+        }
+        if let Some(attendee) = &self.attendee {
+            if !event.attendees.iter().any(|a| attendee.matches(a)) {
+                return false;
+            }
+        }
+        if let Some(location) = &self.location {
+            if !location.matches(&event.location) {
+                return false;
+            }
+        }
+        if let Some(category) = &self.category {
+            if !event.categories.iter().any(|c| category.matches(c)) {
+                return false;
+            }
+        }
+        if !filter.calendar_id.trim().is_empty() && event.calendar_id != filter.calendar_id {
+            return false;
+        }
+        if let Some(from) = filter.from {
+            if event.end.date < from {
+                return false;
+            }
+        }
+        if let Some(to) = filter.to {
+            if event.start.date > to {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 pub fn search_events_filtered<'a>(
     store: &'a CalendarStore,
     filter: &EventFilter,
     limit: usize,
 ) -> Vec<&'a Event> {
-    let mut rows: Vec<&Event> = store.events.iter().filter(|e| filter.matches(e)).collect();
+    let prepared = filter.prepare();
+    let mut rows: Vec<&Event> = store
+        .events
+        .iter()
+        .filter(|e| prepared.matches(e))
+        .collect();
     rows.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.title.cmp(&b.title)));
     rows.truncate(limit.max(1));
     rows
@@ -1154,6 +1174,14 @@ pub fn reminder_escalations(
     horizon_days: i64,
     states: &EscalationBook,
 ) -> Vec<ReminderEscalation> {
+    // First entry per key, indexed once: a linear find per
+    // reminder made events x escalation entries quadratic.
+    // Duplicate keys keep resolving to the first entry.
+    let mut first_by_key: std::collections::HashMap<&str, &EscalationEntry> =
+        std::collections::HashMap::with_capacity(states.entries.len());
+    for entry in &states.entries {
+        first_by_key.entry(entry.key.as_str()).or_insert(entry);
+    }
     let mut rows = Vec::new();
     for event in &store.events {
         if event.status == EventStatus::Cancelled {
@@ -1168,7 +1196,7 @@ pub fn reminder_escalations(
             };
             let trigger = event.start.add_minutes(-minutes_before);
             let key = EscalationBook::key(&event.id, minutes_before);
-            let (state, snooze_until, level) = match states.entries.iter().find(|e| e.key == key) {
+            let (state, snooze_until, level) = match first_by_key.get(key.as_str()).copied() {
                 Some(entry) if entry.dismissed => (EscalationState::Dismissed, None, entry.level),
                 Some(entry) if entry.snooze_until.is_some_and(|until| until > now) => {
                     (EscalationState::Snoozed, entry.snooze_until, entry.level)
@@ -1306,14 +1334,20 @@ impl EscalationBook {
             _ => return Err("expected {\"escalations\":[...]}".into()),
         };
         let mut added = 0;
+        // Existing keys indexed once (and extended as rows
+        // land): a linear scan per imported row was
+        // quadratic in rows x entries.
+        let mut known_keys: std::collections::HashSet<String> =
+            self.entries.iter().map(|e| e.key.clone()).collect();
         for row in rows.iter().take(MAX_ESCALATIONS) {
             let key = match row.get("key") {
                 Some(JVal::Str(s)) => s.clone(),
                 _ => continue,
             };
-            if key.is_empty() || self.entries.iter().any(|e| e.key == key) {
+            if key.is_empty() || known_keys.contains(&key) {
                 continue;
             }
+            known_keys.insert(key.clone());
             self.entries.push(EscalationEntry {
                 key,
                 dismissed: matches!(row.get("dismissed"), Some(JVal::Bool(true))),
@@ -1631,6 +1665,28 @@ mod tests {
     }
 
     #[test]
+    fn escalation_import_skips_duplicate_keys() {
+        // Duplicate keys within the file and against the
+        // existing book are skipped; first row wins.
+        let mut book = EscalationBook::default();
+        let json = r#"{"escalations":[
+            {"key":"a|15","dismissed":true,"level":1},
+            {"key":"a|15","dismissed":false,"level":9},
+            {"key":"","level":1},
+            {"key":"b|30","level":2}
+        ]}"#;
+        let (added, warnings) = book.import_json(json).unwrap();
+        assert_eq!(added, 2);
+        assert!(warnings.is_empty());
+        assert_eq!(book.entries.len(), 2);
+        assert!(book.entries[0].dismissed);
+        assert_eq!(book.entries[0].level, 1);
+        let (added, _) = book.import_json(json).unwrap();
+        assert_eq!(added, 0);
+        assert_eq!(book.entries.len(), 2);
+    }
+
+    #[test]
     fn escalation_snooze_dismiss_overdue() {
         let mut store = demo_store(focus());
         let now = DateTime::at(focus(), 12, 0);
@@ -1655,6 +1711,22 @@ mod tests {
         let mine: Vec<_> = rows.iter().filter(|r| r.event_id == "esc-1").collect();
         assert!(mine.iter().any(|r| r.state == EscalationState::Snoozed));
         assert!(mine.iter().any(|r| r.state == EscalationState::Dismissed));
+        // A duplicate key later in the book never shadows
+        // the first entry (dismissed above at level 0).
+        book.entries.push(EscalationEntry {
+            key: EscalationBook::key("esc-1", 15),
+            dismissed: false,
+            snooze_until: None,
+            level: 9,
+        });
+        let rows = reminder_escalations(&store, now, 7, &book);
+        let dismissed: Vec<_> = rows
+            .iter()
+            .filter(|r| r.event_id == "esc-1" && r.state == EscalationState::Dismissed)
+            .collect();
+        assert_eq!(dismissed.len(), 1, "{rows:?}");
+        assert_eq!(dismissed[0].level, 0);
+        book.entries.pop();
         let state = Leap33State {
             escalations: book,
             ..Leap33State::default()

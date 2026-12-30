@@ -14,10 +14,44 @@ pub enum Locale {
 
 impl Locale {
     pub fn parse(s: &str) -> Option<Locale> {
-        if s.len() > 16 {
-            return None; // bounded: never lowercase hostile input whole
+        // Bounded prefix scan only: a valid long BCP-47/POSIX
+        // tag (`fr-FR-u-ca-buddhist`, `fr_FR.UTF-8`) parses by
+        // its primary subtag, while a hostile megabyte value is
+        // never trimmed, lowercased, or scanned whole. Only the
+        // first 64 bytes are examined; surrounding ASCII
+        // whitespace (an env-value slip) is tolerated inside
+        // that window, and the examined suffix must be plain
+        // tag characters, so `fr-\u{202e}...` cannot smuggle a
+        // bidi/control payload past as a French tag.
+        let head = &s.as_bytes()[..s.len().min(64)];
+        let head = std::str::from_utf8(head).unwrap_or("");
+        let head = head.trim_matches(|c: char| matches!(c, ' ' | '\t'));
+        let mut primary_end = head.len();
+        for (i, c) in head.char_indices() {
+            if matches!(c, '-' | '_' | '.') {
+                primary_end = i;
+                break;
+            }
+            if !c.is_ascii_alphabetic() {
+                return None;
+            }
         }
-        match s.to_ascii_lowercase().split(['-', '_']).next()? {
+        if primary_end == head.len() && s.len() > 64 {
+            // No separator inside the window: the primary
+            // subtag itself is over-long, not a language.
+            return None;
+        }
+        if !head[primary_end..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return None;
+        }
+        let primary = &head[..primary_end];
+        if primary.len() != 2 {
+            return None;
+        }
+        match primary.to_ascii_lowercase().as_str() {
             "en" => Some(Locale::En),
             "fr" => Some(Locale::Fr),
             "de" => Some(Locale::De),
@@ -42,9 +76,11 @@ impl Locale {
             Locale::Es => ["Bandeja", "Historial", "Aplicaciones", "Plataforma"],
         }
     }
-    /// Translate a chrome key. Unknown keys surface verbatim
-    /// (never a wrong known string, never leaked): known
-    /// strings are borrowed, the unknown key is copied.
+    /// Translate a chrome key. Unknown keys surface sanitized
+    /// (never a wrong known string): control/bidi/invisible
+    /// characters are stripped and the copy is capped, so a
+    /// hostile key cannot forge a chrome line. Known strings
+    /// are borrowed, the unknown key is copied.
     pub fn t(self, key: &str) -> std::borrow::Cow<'static, str> {
         let (en, fr, de, es) = match key {
             "notifications" => (
@@ -123,7 +159,7 @@ impl Locale {
                 "Benachrichtigung ohne Titel",
                 "Notificación sin título",
             ),
-            _ => return std::borrow::Cow::Owned(key.chars().take(64).collect::<String>()),
+            _ => return std::borrow::Cow::Owned(crate::model::sanitize_text(key, 64, false)),
         };
         std::borrow::Cow::Borrowed(match self {
             Locale::En => en,
@@ -157,5 +193,38 @@ mod tests {
             assert_eq!(loc.t(""), "");
             assert_eq!(loc.t("Focus Mode"), "Focus Mode");
         }
+    }
+
+    #[test]
+    fn parse_is_bounded_and_unknown_keys_cannot_spoof_chrome() {
+        // Long valid tags parse by primary subtag; env slips
+        // (whitespace, POSIX suffix) are tolerated.
+        assert_eq!(
+            Locale::parse("fr-FR-u-ca-buddhist-x-private"),
+            Some(Locale::Fr)
+        );
+        assert_eq!(Locale::parse(" fr_FR.UTF-8 "), Some(Locale::Fr));
+        assert_eq!(Locale::parse("DE"), Some(Locale::De));
+        assert_eq!(
+            Locale::parse(&format!("es-{}", "x".repeat(10_000))),
+            Some(Locale::Es)
+        );
+        // Over-long primary subtag, digits, controls, and bidi
+        // in the examined suffix all refuse; hostile length is
+        // never scanned whole.
+        assert_eq!(Locale::parse(&"fr".repeat(10_000)), None);
+        assert_eq!(Locale::parse("f1"), None);
+        assert_eq!(Locale::parse("fra"), None);
+        assert_eq!(Locale::parse("fr-\u{202e}evil"), None);
+        assert_eq!(Locale::parse("fr\n"), None);
+        assert_eq!(Locale::parse(""), None);
+        assert_eq!(Locale::parse("C"), None);
+        // Unknown keys are sanitized and capped, never a
+        // forged multi-line/bidi chrome string.
+        let forged = Locale::En.t("window: Notifications\nswitch: Focus\u{202e}");
+        assert!(!forged.contains('\n'), "{forged}");
+        assert!(!forged.contains('\u{202e}'), "{forged}");
+        assert!(Locale::En.t(&"k".repeat(10_000)).chars().count() <= 64);
+        assert_eq!(Locale::En.t("dismiss\u{200b}"), "dismiss");
     }
 }

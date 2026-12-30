@@ -22,7 +22,7 @@
 //!   proof a person is free, and request-status failures are
 //!   named per recipient instead of collapsed into success.
 
-use crate::caldav::{parse_multistatus, CalDavRequest, ServerUrl};
+use crate::caldav::{element_chunks, element_texts, parse_multistatus, CalDavRequest, ServerUrl};
 use crate::caldav_sync::CalDavTransport;
 use crate::datetime::DateTime;
 use crate::scheduling::{parse_freebusy, BusyPeriod};
@@ -70,99 +70,6 @@ fn xml_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
-}
-
-/// Text of every element with this local name (namespace
-/// prefix ignored), entities decoded, CDATA unwrapped.
-/// Deliberately the same tolerant scanner style as caldav.rs.
-fn element_texts(xml: &str, want: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = xml;
-    loop {
-        let Some(lt) = rest.find('<') else { break };
-        let tail = &rest[lt..];
-        if tail.starts_with("<!--") {
-            match tail.find("-->") {
-                Some(end) => rest = &tail[end + 3..],
-                None => break,
-            }
-            continue;
-        }
-        let Some(gt) = tail.find('>') else { break };
-        let inner = tail[1..gt].trim();
-        let self_closing = inner.ends_with('/');
-        let name = inner
-            .trim_end_matches('/')
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .rsplit(':')
-            .next()
-            .unwrap_or("");
-        if name == want && !inner.starts_with('/') && !self_closing {
-            let after = &tail[gt + 1..];
-            // Find the matching close tag (same local name).
-            let mut depth = 1usize;
-            let mut scan = after;
-            let mut content_end = None;
-            loop {
-                let Some(clt) = scan.find('<') else { break };
-                let ctail = &scan[clt..];
-                let Some(cgt) = ctail.find('>') else { break };
-                let cinner = ctail[1..cgt].trim();
-                let cname = cinner
-                    .trim_start_matches('/')
-                    .trim_end_matches('/')
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .rsplit(':')
-                    .next()
-                    .unwrap_or("");
-                if cname == want {
-                    if cinner.starts_with('/') {
-                        depth -= 1;
-                        if depth == 0 {
-                            content_end = Some(after.len() - scan.len() + clt);
-                            break;
-                        }
-                    } else if !cinner.ends_with('/') {
-                        depth += 1;
-                    }
-                }
-                scan = &scan[clt + cgt + 1..];
-            }
-            if let Some(end) = content_end {
-                out.push(decode_xml_text(&after[..end]));
-                rest = &after[end..];
-                continue;
-            }
-            // Unclosed element: scanning again from the next
-            // nested open would repeat the to-EOF scan per
-            // tag (quadratic on hostile input). The document
-            // is malformed; keep what was found.
-            break;
-        }
-        rest = &tail[gt + 1..];
-    }
-    out
-}
-
-fn decode_xml_text(raw: &str) -> String {
-    let mut text = raw.trim().to_string();
-    if let Some(stripped) = text
-        .strip_prefix("<![CDATA[")
-        .and_then(|t| t.strip_suffix("]]>"))
-    {
-        text = stripped.to_string();
-    }
-    text.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#13;", "\r")
-        .replace("&#10;", "\n")
-        .replace("&amp;", "&")
 }
 
 /// PROPFIND on the principal for the RFC 6638 scheduling
@@ -240,12 +147,14 @@ pub fn parse_schedule_discovery(
     discovery.inbox_url = resolve(&mut discovery, "schedule-inbox-URL");
     discovery.outbox_url = resolve(&mut discovery, "schedule-outbox-URL");
     discovery.default_calendar_url = resolve(&mut discovery, "schedule-default-calendar-URL");
+    let mut seen_addresses: std::collections::HashSet<String> =
+        discovery.user_addresses.iter().cloned().collect();
     for chunk in element_chunks(xml, "calendar-user-address-set") {
         for href in element_texts(&chunk, "href") {
             let href = href.trim().to_string();
             if !href.is_empty()
                 && discovery.user_addresses.len() < MAX_SCHEDULE_RECIPIENTS
-                && !discovery.user_addresses.contains(&href)
+                && seen_addresses.insert(href.clone())
             {
                 discovery.user_addresses.push(href);
             }
@@ -259,75 +168,14 @@ pub fn parse_schedule_discovery(
     discovery
 }
 
-/// Raw XML chunks for each element with this local name
-/// (including nested markup), for href extraction.
-fn element_chunks(xml: &str, want: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = xml;
-    loop {
-        let Some(lt) = rest.find('<') else { break };
-        let tail = &rest[lt..];
-        let Some(gt) = tail.find('>') else { break };
-        let inner = tail[1..gt].trim();
-        let name = inner
-            .trim_end_matches('/')
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .rsplit(':')
-            .next()
-            .unwrap_or("");
-        if name == want && !inner.starts_with('/') && !inner.ends_with('/') {
-            // Find matching close by depth on the same name.
-            let after = &tail[gt + 1..];
-            let mut depth = 1usize;
-            let mut scan = after;
-            let mut end = None;
-            loop {
-                let Some(clt) = scan.find('<') else { break };
-                let ctail = &scan[clt..];
-                let Some(cgt) = ctail.find('>') else { break };
-                let cinner = ctail[1..cgt].trim();
-                let cname = cinner
-                    .trim_start_matches('/')
-                    .trim_end_matches('/')
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .rsplit(':')
-                    .next()
-                    .unwrap_or("");
-                if cname == want {
-                    if cinner.starts_with('/') {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = Some(after.len() - scan.len() + clt);
-                            break;
-                        }
-                    } else if !cinner.ends_with('/') {
-                        depth += 1;
-                    }
-                }
-                scan = &scan[clt + cgt + 1..];
-            }
-            if let Some(end) = end {
-                out.push(after[..end].to_string());
-                rest = &after[end..];
-                continue;
-            }
-            // Unclosed element: see element_texts — break
-            // instead of rescanning to EOF per nested open.
-            break;
-        }
-        rest = &tail[gt + 1..];
-    }
-    out
-}
-
 fn ics_utc(dt: DateTime) -> String {
-    format!(
-        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
-        dt.date.year, dt.date.month, dt.date.day, dt.time.hour, dt.time.minute, dt.time.second
+    foundation::time::utc_stamp(
+        dt.date.year,
+        dt.date.month,
+        dt.date.day,
+        dt.time.hour,
+        dt.time.minute,
+        dt.time.second,
     )
 }
 
@@ -505,25 +353,13 @@ pub fn parse_schedule_response(xml: &str) -> ScheduleResponse {
                 .push("recipient count cap reached; extras ignored".into());
             break;
         }
-        let recipient = element_texts(&chunk, "recipient")
-            .into_iter()
-            .next()
-            .map(|t| {
-                // <C:recipient><D:href>mailto:..</D:href></C:recipient>
-                let hrefs = element_texts(&t, "href");
-                hrefs.into_iter().next().unwrap_or(t).trim().to_string()
-            })
+        // <C:recipient><D:href>mailto:..</D:href></C:recipient>,
+        // or a bare text recipient from a tolerant server.
+        let recipient = element_chunks(&chunk, "recipient")
+            .first()
+            .and_then(|c| element_texts(c, "href").into_iter().next())
+            .or_else(|| element_texts(&chunk, "recipient").into_iter().next())
             .unwrap_or_default();
-        // recipient text may itself contain markup when the
-        // href was nested; recover from the raw chunk.
-        let recipient = if recipient.contains('<') {
-            element_chunks(&chunk, "recipient")
-                .first()
-                .and_then(|c| element_texts(c, "href").into_iter().next())
-                .unwrap_or(recipient)
-        } else {
-            recipient
-        };
         let request_status = element_texts(&chunk, "request-status")
             .into_iter()
             .next()
@@ -531,10 +367,10 @@ pub fn parse_schedule_response(xml: &str) -> ScheduleResponse {
             .trim()
             .to_string();
         let success = request_status.starts_with("2.");
-        let calendar_data = element_chunks(&chunk, "calendar-data")
-            .first()
-            .map(|c| decode_xml_text(c))
-            .filter(|t| !t.is_empty());
+        let calendar_data = element_texts(&chunk, "calendar-data")
+            .into_iter()
+            .next()
+            .filter(|t| !t.trim().is_empty());
         let mut busy_periods = Vec::new();
         let mut detail = String::new();
         if let Some(data) = &calendar_data {
@@ -934,5 +770,40 @@ mod tests {
         assert_eq!(items[0].method.as_deref(), Some("REQUEST"));
         assert_eq!(items[0].uid.as_deref(), Some("inv-1"));
         assert_eq!(items[0].organizer.as_deref(), Some("bob@example.com"));
+    }
+    #[test]
+    fn remy_2543_schedule_response_cdata_content() {
+        // The shared caldav scanner: whitespace before
+        // CDATA, a fake calendar-data/response close
+        // inside it, and a PI carrying a fake recipient
+        // must not truncate or spoof the reply.
+        let xml = r#"<?xml version="1.0"?>
+<?render <C:recipient><D:href>mailto:evil@example.com</D:href></C:recipient>?>
+<C:schedule-response xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <C:response>
+    <C:recipient><D:href>mailto:bob@example.com</D:href></C:recipient>
+    <C:request-status>2.0;Success</C:request-status>
+    <C:calendar-data>
+      <![CDATA[BEGIN:VCALENDAR
+VERSION:2.0
+METHOD:REPLY
+X-FAKE:x</C:calendar-data></C:response>
+BEGIN:VFREEBUSY
+DTSTAMP:20261220T120000Z
+ATTENDEE:mailto:bob@example.com
+FREEBUSY;FBTYPE=BUSY:20261221T140000Z/20261221T150000Z
+END:VFREEBUSY
+END:VCALENDAR]]>
+    </C:calendar-data>
+  </C:response>
+</C:schedule-response>"#;
+        let parsed = parse_schedule_response(xml);
+        assert_eq!(parsed.recipients.len(), 1, "{parsed:?}");
+        assert_eq!(parsed.recipients[0].recipient, "bob@example.com");
+        assert!(parsed.recipients[0].success);
+        assert_eq!(parsed.recipients[0].busy_periods.len(), 1);
+        let data = parsed.recipients[0].calendar_data.as_deref().unwrap();
+        assert!(data.starts_with("BEGIN:VCALENDAR"), "{data}");
+        assert!(data.ends_with("END:VCALENDAR"), "{data}");
     }
 }

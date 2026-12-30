@@ -620,6 +620,17 @@ fn fold_for_sensitivity(text: &str) -> String {
                     | '\u{fe20}'..='\u{fe2f}'
                     | '\u{180e}' | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
                     | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e00ff}'
+                    // Rest of the display sanitiser's strip
+                    // set (lock8): musical combining marks,
+                    // the Egyptian format joiner and
+                    // private-use planes render blank/tofu
+                    // and are stripped for display, so they
+                    // must not split a keyword here either
+                    // ("s<PUA>e<PUA>c<PUA>ret" displays as
+                    // the plain secret).
+                    | '\u{13440}' | '\u{1d17b}'..='\u{1d182}'
+                    | '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}'
+                    | '\u{100000}'..='\u{10fffd}'
             )
         {
             continue;
@@ -793,17 +804,24 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
     // deleting one char from a doubled run yields the term.
     if words.iter().any(|w| {
         let chars: Vec<char> = w.chars().collect();
-        (1..chars.len()).any(|i| {
-            chars[i] == chars[i - 1] && {
-                let variant: String = chars
-                    .iter()
-                    .enumerate()
-                    .filter(|(j, _)| *j != i)
-                    .map(|(_, c)| *c)
-                    .collect();
-                WORD_TERMS.contains(&variant.as_str())
-            }
-        })
+        // Bounded (lock8): deleting one char can only
+        // yield a term when the word is one char longer
+        // than a term (3..=14 chars). Without this, a
+        // 4096-char doubled-letter word built a fresh
+        // variant string per position — quadratic
+        // allocation on every preview of a hostile title.
+        (4..=15).contains(&chars.len())
+            && (1..chars.len()).any(|i| {
+                chars[i] == chars[i - 1] && {
+                    let variant: String = chars
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, _)| *j != i)
+                        .map(|(_, c)| *c)
+                        .collect();
+                    WORD_TERMS.contains(&variant.as_str())
+                }
+            })
     }) {
         return true;
     }
@@ -1027,7 +1045,10 @@ pub fn preview_notification(
 ) -> NotificationPreview {
     // Every rendered field is sanitised and capped: app/title/
     // body are attacker-influenced strings on a lock screen.
-    let clean = |s: &str, max: usize| crate::shell::sanitize_display_text(s, max);
+    // Redact-before-cap (residuals): plain sanitising left
+    // `Bearer …`/`Cookie: …`/userinfo shapes (no classifier
+    // keyword) in app/title/body at every privacy level.
+    let clean = |s: &str, max: usize| crate::shell::sanitize_redacted(s, max);
     // Defense in depth: never trust the stored flag alone —
     // a directly-constructed or misclassified notification
     // with a code in its content is sensitive here too.
@@ -1035,14 +1056,15 @@ pub fn preview_notification(
     // rendered as well as the raw ones: two-sided padding
     // can push a code out of the raw fold window while
     // sanitising collapses the padding and reveals it.
+    // Sanitise once (lock8): the exact strings classified
+    // are the exact strings rendered, and a hostile field
+    // is not re-scanned for every privacy branch.
+    let clean_app = clean(&n.app, 64);
+    let clean_title = clean(&n.title, 120);
+    let clean_body = clean(&n.body, 240);
     let sensitive = n.sensitive
         || notification_is_sensitive(&n.app, &n.title, &n.body, "")
-        || notification_is_sensitive(
-            &clean(&n.app, 64),
-            &clean(&n.title, 120),
-            &clean(&n.body, 240),
-            "",
-        );
+        || notification_is_sensitive(&clean_app, &clean_title, &clean_body, "");
     match privacy {
         NotificationPrivacy::HideAll => NotificationPreview {
             id: n.id,
@@ -1056,31 +1078,19 @@ pub fn preview_notification(
             // The app field is attacker-chosen too: a spoofed
             // app name can itself carry the secret, so it is
             // hidden for sensitive notifications.
-            app: if sensitive {
-                None
-            } else {
-                Some(clean(&n.app, 64))
-            },
+            app: if sensitive { None } else { Some(clean_app) },
             // A sensitive title can itself carry the secret
             // ("Your code is 123456"), so it is hidden too
             // unless the user opted into ShowAll.
-            title: if sensitive {
-                None
-            } else {
-                Some(clean(&n.title, 120))
-            },
+            title: if sensitive { None } else { Some(clean_title) },
             body: None,
             at_unix: n.at_unix,
         },
         NotificationPrivacy::ShowAll => NotificationPreview {
             id: n.id,
-            app: Some(clean(&n.app, 64)),
-            title: Some(clean(&n.title, 120)),
-            body: if sensitive {
-                None
-            } else {
-                Some(clean(&n.body, 240))
-            },
+            app: Some(clean_app),
+            title: Some(clean_title),
+            body: if sensitive { None } else { Some(clean_body) },
             at_unix: n.at_unix,
         },
     }
@@ -1382,7 +1392,7 @@ impl NetworkStatus {
                 // SSIDs are broadcast by strangers: sanitise and
                 // cap before they reach the lock screen.
                 Some(ssid) => {
-                    let clean = crate::shell::sanitize_display_text(ssid, 32);
+                    let clean = crate::shell::sanitize_redacted(ssid, 32);
                     if clean.is_empty() {
                         "Wi-Fi".into()
                     } else {
@@ -1430,6 +1440,45 @@ fn wipe_spare(bytes: &mut Vec<u8>) {
     std::hint::black_box(bytes);
 }
 
+/// One character class rule for every credential collection
+/// path (typed, pasted, secure buffer): a paste must not be
+/// able to mint a credential containing a character typing
+/// would have refused, or vice versa.
+fn credential_char_ok(kind: CredentialKind, c: char) -> bool {
+    match kind {
+        CredentialKind::Pin => c.is_ascii_digit(),
+        // Parity with login SecureEntry / CredentialEntry:
+        // one shared format-spoof set, not a narrower
+        // hand list a lock-only password could slip past.
+        // crabby_auth::is_format_spoof is a superset of
+        // proof16's invisible-char list (soft hyphen, ALM,
+        // MVS, variation selectors, CGJ, Khmer inherent,
+        // tags), so this keeps both contracts.
+        CredentialKind::Password => {
+            !c.is_control()
+                && !crabby_auth::is_format_spoof(c)
+                // Tag chars past the shared set's U+E007F end
+                // (proof23 explicit list) stay refused too.
+                && !matches!(c, '\u{1d17b}'..='\u{1d182}' | '\u{e0080}'..='\u{e00ff}')
+                // Depth-2: the rest of the display sanitiser's
+                // strip set (lock8) is refused here too. A
+                // private-use / noncharacter / Egyptian-joiner
+                // character renders blank or as tofu, so a
+                // pasted password containing one is a different
+                // credential from the one the user can see or
+                // retype; the masked dots must not hide that.
+                && !matches!(
+                    c,
+                    '\u{13440}'
+                        | '\u{fdd0}'..='\u{fdef}'
+                        | '\u{e000}'..='\u{f8ff}'
+                        | '\u{f0000}'..='\u{ffffd}'
+                        | '\u{100000}'..='\u{10fffd}'
+                )
+        }
+    }
+}
+
 /// Capped credential buffer used ONLY when a real backend is
 /// explicitly enabled (`--auth=unix-chkpwd`). In every other mode
 /// the controller never constructs one and typed characters are
@@ -1465,24 +1514,7 @@ impl SecureEntry {
     /// the length-only entry. Returns false (storing nothing) for
     /// a wrong class or a full field.
     pub fn push(&mut self, kind: CredentialKind, c: char) -> bool {
-        let ok = match kind {
-            CredentialKind::Pin => c.is_ascii_digit(),
-            // Parity with login SecureEntry / CredentialEntry:
-            // one shared format-spoof set, not a narrower
-            // hand list a lock-only password could slip past.
-            // crabby_auth::is_format_spoof is a superset of
-            // proof16's invisible-char list (soft hyphen, ALM,
-            // MVS, variation selectors, CGJ, Khmer inherent,
-            // tags), so this keeps both contracts.
-            CredentialKind::Password => {
-                !c.is_control()
-                    && !crabby_auth::is_format_spoof(c)
-                    // Tag chars past the shared set's U+E007F end
-                    // (proof23 explicit list) stay refused too.
-                    && !matches!(c, '\u{1d17b}'..='\u{1d182}' | '\u{e0080}'..='\u{e00ff}')
-            }
-        };
-        if !ok || self.chars >= kind.max_len() {
+        if !credential_char_ok(kind, c) || self.chars >= kind.max_len() {
             return false;
         }
         let mut buf = [0u8; 4];
@@ -1492,6 +1524,34 @@ impl SecureEntry {
         // outlive the extend into the wiped-on-clear buffer.
         wipe_bytes(&mut buf);
         self.chars += 1;
+        true
+    }
+    /// Accept a pasted string atomically: either every
+    /// character is stored or none is. A paste that is
+    /// overlong (past the remaining cap) or contains a
+    /// character typing would refuse stores nothing and
+    /// leaves any existing entry untouched — it is never
+    /// truncated into a different, submittable credential.
+    /// The scan stops at the first character past the cap,
+    /// so a multi-megabyte paste is not walked whole.
+    pub fn push_str(&mut self, kind: CredentialKind, text: &str) -> bool {
+        let remaining = kind.max_len().saturating_sub(self.chars);
+        let mut count = 0usize;
+        for c in text.chars() {
+            count += 1;
+            if count > remaining || !credential_char_ok(kind, c) {
+                return false;
+            }
+        }
+        if count == 0 {
+            return false;
+        }
+        // Pre-validated above: every push succeeds, so the
+        // buffer never holds a partial paste.
+        for c in text.chars() {
+            let stored = self.push(kind, c);
+            debug_assert!(stored);
+        }
         true
     }
     pub fn backspace(&mut self) -> bool {
@@ -1648,10 +1708,16 @@ impl ConfiguredMethods {
         // a real method past the cap.
         let mut budget = 64 * 1024usize;
         for token in tokens {
-            budget = budget.saturating_sub(token.len().saturating_add(1));
-            if budget == 0 {
+            // A token that exactly fills the budget is
+            // still consumed (lock8): subtracting first
+            // and breaking on zero dropped a configured
+            // method whose padded token landed exactly on
+            // the cap. Only a token past the budget, or
+            // any token once it is spent, stops the scan.
+            if budget == 0 || token.len() > budget {
                 break;
             }
+            budget = budget.saturating_sub(token.len().saturating_add(1));
             let token = token.trim();
             if token.is_empty() {
                 continue;
@@ -1892,6 +1958,30 @@ impl LockController {
         self.configured_methods
     }
 
+    /// Install a lockout policy (depth-2). Parity with the
+    /// other policy setters: any entry in progress is wiped
+    /// and the phase relocks, so an unlock or a parked
+    /// secret granted under the old throttling never stands
+    /// under the new one. The stored policy is the sanitised
+    /// form `LockoutPolicy::delay_after` would enforce
+    /// anyway (free allowance capped, delay floor/cap
+    /// clamped), so a hostile or buggy policy value cannot
+    /// be read back as if it were the enforced one. Existing
+    /// per-user lockout state is preserved: installing a
+    /// policy never shortens a lockout already running or
+    /// resets a failure count.
+    pub fn set_lockout_policy(&mut self, policy: LockoutPolicy) {
+        self.entry_clear();
+        self.phase = LockPhase::Locked;
+        let cap = policy.max_secs.clamp(5, 86_400);
+        self.policy = LockoutPolicy {
+            free_attempts: policy.free_attempts.min(20),
+            base_secs: policy.base_secs.clamp(5, cap),
+            max_secs: cap,
+        };
+        self.announcement = self.locked_announcement();
+    }
+
     /// Is `kind` collectable under the installed methods?
     /// Unrestricted (demo/preview) controllers allow both.
     pub fn method_allowed(&self, kind: CredentialKind) -> bool {
@@ -1939,6 +2029,18 @@ impl LockController {
         if matches!(self.configured_methods, Some(m) if !m.any_collectable()) {
             return self.locked_announcement();
         }
+        // Over-cap list (lock8, see identity_within_caps):
+        // the disambiguation scan is linear in the list
+        // and each label, so announce no identity at all
+        // rather than scanning hostile rows.
+        if self.users.len() > 512
+            || self
+                .users
+                .iter()
+                .any(|u| u.display_name.chars().take(513).count() > 512)
+        {
+            return "Locked.".into();
+        }
         match self.current_user() {
             Some(_) => format!(
                 "Locked. Signing in as {}.",
@@ -1957,7 +2059,6 @@ impl LockController {
     /// into real-auth mode also relocks: a demo (or earlier
     /// verified) unlock must not stand under the new mode.
     pub fn enable_secure_entry(&mut self) {
-        let was_unlocked = self.phase != LockPhase::Locked;
         self.entry_clear();
         self.phase = LockPhase::Locked;
         self.secure_entry = Some(SecureEntry::new());
@@ -1970,12 +2071,27 @@ impl LockController {
         {
             self.entry.set_kind(CredentialKind::Password);
         }
-        if was_unlocked || self.entry.kind() == CredentialKind::Pin {
-            self.announcement = self.locked_announcement();
-        }
+        // Mode change always resets the announcement
+        // (lock8, parity with the policy/gate setters): a
+        // stale wrong-attempt line must not stand under
+        // the real backend.
+        self.announcement = self.locked_announcement();
     }
     pub fn secure_entry_enabled(&self) -> bool {
         self.secure_entry.is_some()
+    }
+
+    /// The `cap_users` bounds, re-checked at use sites
+    /// (lock8): `users` is a public field, so a caller can
+    /// push rows or inflate the selected row past the caps
+    /// after construction, making every keystroke/submit
+    /// duplicate scan and binding clone linear in hostile
+    /// input. Over-cap identity collects and submits
+    /// nothing, exactly as a duplicate id does.
+    fn identity_within_caps(users_len: usize, user: &UserAccount) -> bool {
+        users_len <= 512
+            && user.id.chars().take(257).count() <= 256
+            && user.display_name.chars().take(513).count() <= 512
     }
     /// Route one typed character. Without secure mode it is
     /// counted and discarded; with it, it enters the secure
@@ -2000,6 +2116,46 @@ impl LockController {
     /// next person at the screen submit it.
     pub fn entry_push_at(&mut self, c: char, now_unix: i64) -> bool {
         self.entry_push_inner(c, Some(now_unix))
+    }
+
+    /// Route a pasted string atomically (depth-2): either
+    /// the whole paste is collected under exactly the gates
+    /// and character rules typing uses, or nothing is and
+    /// any entry already typed is wiped. A paste looped
+    /// through `entry_push_at` by a caller that ignores a
+    /// `false` would otherwise submit the truncated prefix
+    /// as if it were the pasted credential — a different
+    /// credential minted by the cap. Overlong pastes are
+    /// refused after scanning at most the remaining cap
+    /// plus one character, never walked whole. An empty
+    /// paste is a no-op returning `false` and does not
+    /// clear an entry in progress.
+    pub fn entry_push_str_at(&mut self, text: &str, now_unix: i64) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let kind = self.entry.kind();
+        let remaining = kind.max_len().saturating_sub(self.entry.len());
+        let mut count = 0usize;
+        for c in text.chars() {
+            count += 1;
+            if count > remaining || !credential_char_ok(kind, c) {
+                self.entry_clear();
+                return false;
+            }
+        }
+        // Pre-validated for class and cap; the per-character
+        // path re-runs every collection gate (lockout,
+        // family block, identity, method). Any refusal
+        // mid-paste wipes the partial paste whole rather
+        // than leaving a truncated credential submittable.
+        for c in text.chars() {
+            if !self.entry_push_inner(c, Some(now_unix)) {
+                self.entry_clear();
+                return false;
+            }
+        }
+        true
     }
 
     fn entry_push_inner(&mut self, c: char, now_unix: Option<i64>) -> bool {
@@ -2030,6 +2186,10 @@ impl LockController {
             return false;
         };
         if self.phase != LockPhase::Locked {
+            self.entry_clear();
+            return false;
+        }
+        if !Self::identity_within_caps(self.users.len(), user) {
             self.entry_clear();
             return false;
         }
@@ -2113,6 +2273,71 @@ impl LockController {
         }
     }
     pub fn entry_backspace(&mut self) -> bool {
+        self.entry_backspace_inner(None)
+    }
+
+    /// `entry_backspace` with the current time: a parked
+    /// entry is wiped whole, not merely shortened, when a
+    /// lockout or family block has begun since it was typed
+    /// (depth-2). Without `now` those two gates cannot run,
+    /// exactly as with `entry_push`; callers in secure mode
+    /// should use this form so backspacing during a block
+    /// cannot keep a shortened secret parked for whoever is
+    /// at the screen when the block lifts.
+    pub fn entry_backspace_at(&mut self, now_unix: i64) -> bool {
+        self.entry_backspace_inner(Some(now_unix))
+    }
+
+    fn entry_backspace_inner(&mut self, now_unix: Option<i64>) -> bool {
+        // Fail closed on desync/drift (lock8), as push and
+        // submit do: editing a secret whose mirror was
+        // cleared directly left the residue unbound, and
+        // editing after a direct selection swap mutated a
+        // secret typed for another identity. Wipe both.
+        if let Some(secure) = &self.secure_entry {
+            if secure.char_len() != self.entry.len() {
+                self.entry_clear();
+                return false;
+            }
+        }
+        if self.entry_binding.is_some() && !self.entry_binding_matches() {
+            self.entry_clear();
+            return false;
+        }
+        // Depth-2: every state in which collection/submit
+        // would wipe the entry also wipes on backspace
+        // instead of editing the parked secret in place —
+        // unlocked, nobody/ambiguous/over-cap identity, a
+        // secure entry for a sample/signed-out/PIN field, an
+        // untrackable lockout identity, or an unconfigured
+        // method. An empty entry has nothing to wipe and
+        // simply reports no removal, so ordinary backspace
+        // on an empty field stays a quiet no-op.
+        if !self.entry.is_empty() {
+            let refused = match self.current_user() {
+                None => true,
+                Some(user) => {
+                    self.phase != LockPhase::Locked
+                        || !Self::identity_within_caps(self.users.len(), user)
+                        || user.id.is_empty()
+                        || self.users.iter().filter(|u| u.id == user.id).count() > 1
+                        || (self.secure_entry.is_some()
+                            && (user.sample
+                                || !user.signed_in
+                                || self.entry.kind() == CredentialKind::Pin))
+                        || !self.lockout_trackable(&user.id)
+                        || !self.method_allowed(self.entry.kind())
+                        || now_unix.is_some_and(|now| {
+                            self.lockout_state(&user.id).remaining_secs(now) > 0
+                                || self.family_blocked_reason(now).is_some()
+                        })
+                }
+            };
+            if refused {
+                self.entry_clear();
+                return false;
+            }
+        }
         if let Some(secure) = &mut self.secure_entry {
             secure.backspace();
         }
@@ -2157,6 +2382,10 @@ impl LockController {
             return;
         }
         self.entry.set_kind(kind);
+        // A successful switch clears any stale refusal
+        // announcement (lock8): "PIN entry is not
+        // available" must not stand over a password field.
+        self.announcement = self.locked_announcement();
     }
 
     /// Install (or clear) the family-limits gate. `offset_min`
@@ -2204,7 +2433,7 @@ impl LockController {
             // Bounded, sanitised retention (lock6): a
             // corrupt-file error embedding file content is
             // not kept verbatim for the controller's life.
-            self.family_gate_error = Some(crate::shell::sanitize_display_text(&error, 256));
+            self.family_gate_error = Some(crate::shell::sanitize_redacted(&error, 256));
         }
         self.announcement = self.locked_announcement();
         // Clamp to real timezone offsets (-12h..=+14h): an
@@ -2304,10 +2533,22 @@ impl LockController {
     /// selected identity changed.
     pub fn reconcile_users(&mut self, users: Vec<UserAccount>) -> bool {
         let users = cap_users(users);
-        let selected_id = self.current_user().map(|u| u.id.clone());
-        let selected_flags = self
+        // Bounded clones (lock8): the outgoing row may
+        // have been inflated past the caps through the
+        // public field; an over-cap id/label can never
+        // match a capped refreshed row, so it is an
+        // identity change without cloning it whole.
+        let selected_id = self
             .current_user()
-            .map(|u| (u.sample, u.signed_in, u.display_name.clone()));
+            .filter(|u| u.id.chars().take(257).count() <= 256)
+            .map(|u| u.id.clone());
+        let selected_flags = self.current_user().map(|u| {
+            (
+                u.sample,
+                u.signed_in,
+                (u.display_name.chars().take(513).count() <= 512).then(|| u.display_name.clone()),
+            )
+        });
         let selected_index = self.selected;
         // Duplicate ids make every row's identity ambiguous:
         // a first-match lookup could silently bind the
@@ -2335,7 +2576,9 @@ impl LockController {
                     && selected_flags.as_ref().map(|f| f.1) == Some(u.signed_in)
                     // Rename-only refresh is an identity
                     // change (lock7, see entry binding).
-                    && selected_flags.as_ref().map(|f| f.2.as_str())
+                    && selected_flags
+                        .as_ref()
+                        .and_then(|f| f.2.as_deref())
                         == Some(u.display_name.as_str())
             }
             _ => false,
@@ -2495,6 +2738,16 @@ impl LockController {
             self.entry_clear();
             return SubmitResult::NoUserSelected;
         };
+        // Over-cap identity refuses before the id is cloned
+        // (depth-2, parity with submit_with): `users` is a
+        // public field, so the selected id may have been
+        // inflated to megabytes after construction and a
+        // clone-first submit would copy it on every call.
+        if !Self::identity_within_caps(self.users.len(), user) {
+            self.entry_clear();
+            self.announcement = "Unlock unavailable: the account list is inconsistent.".into();
+            return SubmitResult::BackendUnavailable;
+        }
         let (user_id, sample, signed_in) = (user.id.clone(), user.sample, user.signed_in);
         if self.phase != LockPhase::Locked {
             self.entry_clear();
@@ -2560,6 +2813,16 @@ impl LockController {
                 remaining_secs: remaining,
             };
         }
+        // Trackable parity with submit_with (lock8): an
+        // identity the lockout cap cannot track can never
+        // submit, so its short entry is wiped here rather
+        // than retained as "keep typing" past the
+        // too-short check below.
+        if !self.lockout_trackable(&user_id) {
+            self.entry_clear();
+            self.announcement = "Unlock unavailable: too many tracked lockout identities.".into();
+            return SubmitResult::BackendUnavailable;
+        }
         // Mirror/secure desync must fail closed: never hand the
         // backend a secret whose length disagrees with the
         // submittable entry the context claims.
@@ -2593,11 +2856,19 @@ impl LockController {
         real_backend: bool,
         verify: F,
     ) -> SubmitResult {
-        let Some(user_id) = self.current_user().map(|u| u.id.clone()) else {
+        let Some(user) = self.current_user() else {
             // Nothing may stay entered with nobody to submit to.
             self.entry_clear();
             return SubmitResult::NoUserSelected;
         };
+        // Over-cap identity (lock8) refuses before the id
+        // is cloned or the duplicate scan runs.
+        if !Self::identity_within_caps(self.users.len(), user) {
+            self.entry_clear();
+            self.announcement = "Unlock unavailable: the account list is inconsistent.".into();
+            return SubmitResult::BackendUnavailable;
+        }
+        let user_id = user.id.clone();
         if self.phase != LockPhase::Locked {
             self.entry_clear();
             return SubmitResult::AlreadyUnlockedDemo;
@@ -5559,5 +5830,452 @@ mod lock6_tests {
         let m = ConfiguredMethods::from_tokens(junk.iter().map(String::as_str).chain(["password"]));
         assert!(m.password, "junk padding cannot hide password");
         assert!(!ConfiguredMethods::from_tokens([""]).other);
+    }
+}
+
+#[cfg(test)]
+mod lock8_tests {
+    use super::*;
+
+    struct NeverSecure;
+    impl SecureAuthenticator for NeverSecure {
+        fn verify_secure(&mut self, _ctx: &AuthContext<'_>, _s: &[u8]) -> AuthOutcome {
+            panic!("refused submit must not reach backend")
+        }
+        fn backend_label(&self) -> &'static str {
+            "never"
+        }
+    }
+    struct RejectAuth;
+    impl Authenticator for RejectAuth {
+        fn verify(&mut self, _ctx: &AuthContext<'_>) -> AuthOutcome {
+            AuthOutcome::Rejected
+        }
+        fn backend_label(&self) -> &'static str {
+            "test reject"
+        }
+    }
+    fn real(id: &str, name: &str) -> UserAccount {
+        UserAccount::new(id, name, "Signed in", true)
+    }
+    fn secure_len(c: &LockController) -> usize {
+        c.secure_entry.as_ref().map(|e| e.char_len()).unwrap_or(0)
+    }
+
+    #[test]
+    fn lock8_display_stripped_marks_do_not_split_secret() {
+        // Marks the display sanitiser strips must not
+        // split a keyword past the raw classifier either:
+        // each title renders as the plain secret/token.
+        for title in [
+            "s\u{1d17b}e\u{1d17b}c\u{1d17b}ret: 4829",
+            "s\u{e000}e\u{e000}c\u{e000}ret: 4829",
+            "s\u{13440}e\u{13440}c\u{13440}ret: 4829",
+            "t\u{f0000}o\u{f0000}k\u{f0000}en: 4829",
+        ] {
+            assert!(
+                notification_is_sensitive("Mail", title, "", ""),
+                "{title:?} must be sensitive"
+            );
+        }
+        // Elongated check stays correct inside its bound
+        // and a long doubled-letter word stays clean.
+        assert!(notification_is_sensitive("Mail", "passsword: 4829", "", ""));
+        assert!(!notification_is_sensitive(
+            "Mail",
+            "aaaaaaaaaaaaaaaaaaaaaaaa",
+            "hello",
+            ""
+        ));
+    }
+
+    #[test]
+    fn lock8_configured_methods_exact_budget_token() {
+        // A padded token landing exactly on the byte
+        // budget is still the configured method.
+        let padded = format!("{}password", " ".repeat(64 * 1024 - 8));
+        let m = ConfiguredMethods::from_tokens([padded.as_str()]);
+        assert!(m.password && !m.other, "{m:?}");
+        // Past the budget still fails closed.
+        let over = format!("{}password", " ".repeat(64 * 1024));
+        let m = ConfiguredMethods::from_tokens([over.as_str()]);
+        assert!(!m.password && !m.other, "{m:?}");
+    }
+
+    #[test]
+    fn lock8_backspace_desync_or_drift_wipes() {
+        let mut c = LockController::new(
+            vec![real("alice", "Alice"), real("bob", "Bob")],
+            CredentialKind::Password,
+        );
+        c.enable_secure_entry();
+        for ch in "hunter2".chars() {
+            assert!(c.entry_push_at(ch, 0));
+        }
+        // Mirror cleared directly: backspace must wipe
+        // the residue, not edit it into an unbound secret.
+        c.entry.clear();
+        assert!(!c.entry_backspace());
+        assert_eq!(secure_len(&c), 0);
+        // Selection swapped directly: backspace must not
+        // mutate a secret typed for another identity.
+        for ch in "hunter2".chars() {
+            assert!(c.entry_push_at(ch, 0));
+        }
+        c.selected = 1;
+        assert!(!c.entry_backspace());
+        assert_eq!(c.entry.len(), 0);
+        assert_eq!(secure_len(&c), 0);
+        // Ordinary backspace still edits.
+        c.selected = 0;
+        for ch in "hunter2".chars() {
+            assert!(c.entry_push_at(ch, 0));
+        }
+        assert!(c.entry_backspace());
+        assert_eq!(c.entry.len(), 6);
+        assert_eq!(secure_len(&c), 6);
+    }
+
+    #[test]
+    fn lock8_submit_secure_trackable_before_too_short() {
+        // Fill the lockout cap with failure-bearing
+        // identities, then a newcomer's secure submit is
+        // the trackable refusal, not a retained too-short.
+        let users: Vec<UserAccount> = (0..129)
+            .map(|i| real(&format!("user{i}"), "User"))
+            .collect();
+        let mut c = LockController::new(users, CredentialKind::Pin);
+        for i in 0..128 {
+            if i > 0 {
+                assert!(c.select_user(i));
+            }
+            for ch in "1234".chars() {
+                assert!(c.entry_push(ch));
+            }
+            assert!(matches!(
+                c.submit(&mut RejectAuth, 0),
+                SubmitResult::Rejected { .. }
+            ));
+        }
+        assert!(c.select_user(128));
+        c.enable_secure_entry();
+        assert!(!c.entry_push_at('x', 0), "untrackable collects nothing");
+        assert_eq!(
+            c.submit_secure(&mut NeverSecure, 0),
+            SubmitResult::BackendUnavailable
+        );
+        assert!(
+            c.announcement.contains("too many tracked"),
+            "{}",
+            c.announcement
+        );
+    }
+
+    #[test]
+    fn lock8_over_cap_user_list_refuses_collection_and_submit() {
+        // Rows pushed past the cap through the public
+        // field: collection refuses and wipes.
+        let mut c = LockController::new(
+            vec![real("alice", "Alice"), real("bob", "Bob")],
+            CredentialKind::Password,
+        );
+        c.enable_secure_entry();
+        for ch in "hunter2".chars() {
+            assert!(c.entry_push_at(ch, 0));
+        }
+        while c.users.len() <= 512 {
+            c.users.push(real("bob", "Bob"));
+        }
+        assert!(!c.entry_push_at('x', 0));
+        assert_eq!(c.entry.len(), 0);
+        assert_eq!(secure_len(&c), 0);
+        // Submit refuses before the backend, too.
+        let mut c = LockController::new(
+            vec![real("alice", "Alice"), real("bob", "Bob")],
+            CredentialKind::Password,
+        );
+        c.enable_secure_entry();
+        for ch in "hunter2".chars() {
+            assert!(c.entry_push_at(ch, 0));
+        }
+        while c.users.len() <= 512 {
+            c.users.push(real("bob", "Bob"));
+        }
+        assert_eq!(
+            c.submit_secure(&mut NeverSecure, 0),
+            SubmitResult::BackendUnavailable
+        );
+        assert_eq!(secure_len(&c), 0);
+        // Selection over an over-cap list announces no
+        // identity instead of scanning hostile rows.
+        assert!(c.select_user(1));
+        assert_eq!(c.announcement, "Locked.");
+        // An inflated selected row collects nothing.
+        let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
+        c.users[0].id = "a".repeat(10_000);
+        c.enable_secure_entry();
+        assert!(!c.entry_push_at('x', 0));
+        let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
+        c.users[0].display_name = "A".repeat(10_000);
+        c.enable_secure_entry();
+        assert!(!c.entry_push_at('x', 0));
+    }
+
+    #[test]
+    fn lock8_mode_and_kind_switch_reset_announcement() {
+        let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
+        c.announcement = "Incorrect password. Try again.".into();
+        c.enable_secure_entry();
+        assert!(c.announcement.starts_with("Locked."), "{}", c.announcement);
+        c.entry_set_kind(CredentialKind::Pin);
+        assert!(
+            c.announcement.contains("not available"),
+            "{}",
+            c.announcement
+        );
+        c.entry_set_kind(CredentialKind::Password);
+        assert!(
+            !c.announcement.contains("not available"),
+            "{}",
+            c.announcement
+        );
+        assert!(c.announcement.starts_with("Locked."), "{}", c.announcement);
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    fn real(id: &str, name: &str) -> UserAccount {
+        UserAccount::new(id, name, "Signed in", true)
+    }
+    fn secure_len(c: &LockController) -> usize {
+        c.secure_entry.as_ref().map(|e| e.char_len()).unwrap_or(0)
+    }
+    struct RejectSecure;
+    impl SecureAuthenticator for RejectSecure {
+        fn verify_secure(&mut self, _ctx: &AuthContext<'_>, _secret: &[u8]) -> AuthOutcome {
+            AuthOutcome::Rejected
+        }
+        fn backend_label(&self) -> &'static str {
+            "depth2 reject"
+        }
+    }
+
+    #[test]
+    fn depth2_paste_is_atomic_never_truncated() {
+        let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
+        c.enable_secure_entry();
+        // Exactly at the cap collects whole.
+        assert!(c.entry_push_str_at(&"x".repeat(128), 0));
+        assert_eq!(secure_len(&c), 128);
+        assert_eq!(c.entry.len(), 128);
+        c.entry_clear();
+        // Typed prefix + overlong paste: refused whole and
+        // wiped, never truncated into a submittable prefix.
+        for ch in "abc".chars() {
+            assert!(c.entry_push_at(ch, 0));
+        }
+        assert!(!c.entry_push_str_at(&"y".repeat(126), 0));
+        assert_eq!(secure_len(&c), 0);
+        assert_eq!(c.entry.len(), 0);
+        // An invalid character mid-paste refuses whole.
+        assert!(c.entry_push_at('a', 0));
+        assert!(!c.entry_push_str_at("ok\u{202e}no", 0));
+        assert_eq!(secure_len(&c), 0);
+        // Empty paste is a no-op and keeps the entry.
+        assert!(c.entry_push_at('a', 0));
+        assert!(!c.entry_push_str_at("", 0));
+        assert_eq!(secure_len(&c), 1);
+        // PIN paste with a letter refuses whole (length-only).
+        let mut pin = LockController::new(vec![real("alice", "Alice")], CredentialKind::Pin);
+        assert!(!pin.entry_push_str_at("12a4", 0));
+        assert_eq!(pin.entry.len(), 0);
+        assert!(pin.entry_push_str_at("1234", 0));
+        assert_eq!(pin.entry.len(), 4);
+        assert!(!pin.entry_push_str_at("567890123", 0), "past PIN cap");
+        assert_eq!(pin.entry.len(), 0, "overlong paste wiped, not truncated");
+    }
+
+    #[test]
+    fn depth2_secure_entry_push_str_and_invisible_refusals() {
+        let mut e = SecureEntry::new();
+        assert!(e.push_str(CredentialKind::Password, "hunter2"));
+        assert_eq!(e.char_len(), 7);
+        // Refusals store nothing and keep the existing entry.
+        assert!(!e.push_str(CredentialKind::Password, &"y".repeat(122)));
+        assert!(!e.push_str(CredentialKind::Password, "bad\u{200b}paste"));
+        assert!(!e.push_str(CredentialKind::Password, ""));
+        assert_eq!(e.char_len(), 7);
+        // Display-stripped invisibles typing must refuse too:
+        // private-use planes, noncharacters, Egyptian joiner.
+        for c in [
+            '\u{e000}',
+            '\u{f8ff}',
+            '\u{fdd0}',
+            '\u{13440}',
+            '\u{10fffd}',
+        ] {
+            let mut e = SecureEntry::new();
+            assert!(!e.push(CredentialKind::Password, c), "{c:?} accepted");
+            assert_eq!(e.char_len(), 0);
+        }
+        // Debug is identical empty or full: no length, no content.
+        let empty = format!("{:?}", SecureEntry::new());
+        let mut full = SecureEntry::new();
+        assert!(full.push_str(CredentialKind::Password, "hunter2"));
+        assert_eq!(empty, format!("{full:?}"));
+        assert!(!empty.contains("hunter2"));
+    }
+
+    #[test]
+    fn depth2_backspace_gates_wipe_parked_secret() {
+        let typed = || {
+            let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
+            c.enable_secure_entry();
+            for ch in "hunter2".chars() {
+                assert!(c.entry_push_at(ch, 0));
+            }
+            c
+        };
+        // Ordinary backspace still edits.
+        let mut c = typed();
+        assert!(c.entry_backspace_at(0));
+        assert_eq!(secure_len(&c), 6);
+        // Phase flipped directly: wipe, do not edit.
+        let mut c = typed();
+        c.phase = LockPhase::UnlockedVerified;
+        assert!(!c.entry_backspace());
+        assert_eq!(secure_len(&c), 0);
+        // Row flipped to sample: wipe, do not edit.
+        let mut c = typed();
+        c.users[0].sample = true;
+        assert!(!c.entry_backspace());
+        assert_eq!(secure_len(&c), 0);
+        // Duplicate identity appeared: wipe, do not edit.
+        let mut c = typed();
+        c.users.push(real("alice", "Alice Two"));
+        assert!(!c.entry_backspace());
+        assert_eq!(secure_len(&c), 0);
+        // Nobody selected any more: wipe, do not edit.
+        let mut c = typed();
+        c.users.clear();
+        assert!(!c.entry_backspace());
+        assert_eq!(secure_len(&c), 0);
+        // Lockout window re-entered by a backwards clock
+        // step: backspace_at wipes whole instead of keeping
+        // a shortened secret parked through the block.
+        let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
+        c.enable_secure_entry();
+        for _ in 0..4 {
+            assert!(c.entry_push_at('x', 0));
+            assert!(matches!(
+                c.submit_secure(&mut RejectSecure, 0),
+                SubmitResult::Rejected { .. }
+            ));
+        }
+        assert!(c.current_lockout().remaining_secs(0) > 0);
+        // Paste during the lockout collects nothing.
+        assert!(!c.entry_push_str_at("hunter2", 0));
+        assert_eq!(secure_len(&c), 0);
+        // After expiry a secret can be typed; stepping the
+        // clock back into the window wipes it on backspace.
+        for ch in "hunter2".chars() {
+            assert!(c.entry_push_at(ch, 10_000));
+        }
+        assert!(!c.entry_backspace_at(0));
+        assert_eq!(secure_len(&c), 0);
+        assert_eq!(c.entry.len(), 0);
+    }
+
+    #[test]
+    fn depth2_set_lockout_policy_sanitises_and_preserves_state() {
+        let mut c = LockController::new(vec![real("alice", "Alice")], CredentialKind::Password);
+        c.enable_secure_entry();
+        assert!(c.entry_push_at('x', 0));
+        assert!(matches!(
+            c.submit_secure(&mut RejectSecure, 0),
+            SubmitResult::Rejected { failures: 1, .. }
+        ));
+        assert!(c.entry_push_at('y', 0));
+        c.set_lockout_policy(LockoutPolicy {
+            free_attempts: u32::MAX,
+            base_secs: -5,
+            max_secs: 1,
+        });
+        // Entry wiped, phase locked, stored policy is the
+        // enforced (clamped) form, failure count preserved.
+        assert_eq!(secure_len(&c), 0);
+        assert_eq!(c.phase, LockPhase::Locked);
+        assert_eq!(c.policy.free_attempts, 20);
+        assert_eq!(c.policy.base_secs, 5);
+        assert_eq!(c.policy.max_secs, 5);
+        assert_eq!(c.current_lockout().consecutive_failures(), 1);
+    }
+}
+
+#[cfg(test)]
+mod residuals_tests {
+    use super::*;
+
+    #[test]
+    fn preview_redacts_secret_shapes_at_every_privacy() {
+        let n = LockNotification {
+            id: 1,
+            app: "x-api-key=abcdef123456".into(),
+            title: "Bearer abcdef123456".into(),
+            body: "Cookie: session=abcdef123456".into(),
+            at_unix: 0,
+            sensitive: false,
+        };
+        for privacy in [NotificationPrivacy::HideBody, NotificationPrivacy::ShowAll] {
+            let p = preview_notification(&n, privacy);
+            for field in [&p.app, &p.title, &p.body].into_iter().flatten() {
+                assert!(!field.contains("abcdef123456"), "{field}");
+            }
+        }
+        // Ordinary notification text survives untouched.
+        let plain = LockNotification {
+            app: "Mail".into(),
+            title: "Blue Track".into(),
+            body: "Meeting at noon".into(),
+            ..n.clone()
+        };
+        let p = preview_notification(&plain, NotificationPrivacy::ShowAll);
+        assert_eq!(p.title.as_deref(), Some("Blue Track"));
+        assert_eq!(p.body.as_deref(), Some("Meeting at noon"));
+    }
+
+    #[test]
+    fn family_gate_error_and_ssid_redacted_before_cap() {
+        let mut c = LockController::new(
+            vec![UserAccount::new("alice", "Alice", "", true)],
+            CredentialKind::Password,
+        );
+        c.set_family_gate_load_error(
+            Some(format!(
+                "{} db_password=hunter2pw Cookie: session=abcdef123456",
+                "x ".repeat(100)
+            )),
+            0,
+        );
+        let err = c.family_gate_error().unwrap_or("");
+        assert!(!err.contains("hunter2pw"), "{err}");
+        assert!(!err.contains("abcdef123456"), "{err}");
+        assert!(err.chars().count() <= 256, "{err}");
+
+        let net = NetworkStatus {
+            kind: NetworkKind::Wifi,
+            ssid: Some("password=hunter2pw".into()),
+            signal_bars: 3,
+            vpn_active: false,
+        };
+        assert!(!net.label().contains("hunter2pw"), "{}", net.label());
+        let plain = NetworkStatus {
+            ssid: Some("HomeNet".into()),
+            ..net
+        };
+        assert_eq!(plain.label(), "Wi-Fi · HomeNet");
     }
 }

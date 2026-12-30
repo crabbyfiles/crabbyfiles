@@ -52,12 +52,7 @@ fn sanitize_error(error: &str) -> String {
 /// caller-controlled environment.
 #[cfg(unix)]
 fn effective_uid() -> u32 {
-    extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: geteuid is a plain libc getter with no
-    // preconditions and cannot fail.
-    unsafe { geteuid() }
+    foundation::fs::effective_uid()
 }
 
 /// Root or the effective user: the only owners whose files and
@@ -515,10 +510,22 @@ fn check_from_ssh_key_perms_detailed(
             "~/.ssh permission bits".to_string(), None,
         );
     }
+    if private_keys.len() > 4096 {
+        return Check::new(
+            "ssh-keys", cat, "SSH keys", Status::Unknown,
+            "More SSH key entries were supplied than the bounded probe verifies, so SSH key permissions are not verified.",
+            "~/.ssh permission bits".to_string(), None,
+        );
+    }
     let loose_dir = dir_mode & 0o077 != 0;
-    let loose_keys: Vec<String> = private_keys
+    let loose_total = private_keys
         .iter()
         .filter(|(_, mode)| mode & 0o077 != 0)
+        .count();
+    let mut loose_keys: Vec<String> = private_keys
+        .iter()
+        .filter(|(_, mode)| mode & 0o077 != 0)
+        .take(8)
         .map(|(name, mode)| {
             format!(
                 "{} (mode {:o})",
@@ -527,6 +534,9 @@ fn check_from_ssh_key_perms_detailed(
             )
         })
         .collect();
+    if loose_total > loose_keys.len() {
+        loose_keys.push(format!("and {} more", loose_total - loose_keys.len()));
+    }
     if loose_dir || !loose_keys.is_empty() || !loose_reasons.is_empty() {
         let mut parts = Vec::new();
         if loose_dir {
@@ -538,7 +548,10 @@ fn check_from_ssh_key_perms_detailed(
                 loose_keys.join(", ")
             ));
         }
-        parts.extend(loose_reasons.iter().cloned());
+        parts.extend(loose_reasons.iter().take(8).cloned());
+        if loose_reasons.len() > 8 {
+            parts.push(format!("and {} more problem(s)", loose_reasons.len() - 8));
+        }
         return Check::new(
             "ssh-keys", cat, "SSH keys", Status::AtRisk,
             format!("SSH key material or login-deciding files are exposed to other local users ({}). A copied private key signs in as you wherever it is accepted, and a writable authorized_keys/config decides who may sign in.", parts.join("; ")),
@@ -549,7 +562,7 @@ fn check_from_ssh_key_perms_detailed(
     Check::new(
         "ssh-keys", cat, "SSH keys", Status::Protected,
         format!(
-            "~/.ssh is private (mode {:o}) and {} private key file(s) are owner-only under trusted-owned, non-writable ancestors. Key passphrases were not checked.",
+            "~/.ssh is private (mode {:o}) and {} private key file(s) are owner-only, with no ownership or ancestor problem observed. Key passphrases were not checked.",
             dir_mode & 0o777,
             private_keys.len()
         ),
@@ -1155,9 +1168,22 @@ pub fn check_from_sudoers(text: &str, evidence: &str) -> Check {
 /// approximated per principal/host/command).
 fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved: bool) -> Check {
     let cat = Category::Account;
-    let total_len: usize = texts.iter().map(|t| t.len()).sum();
-    let total_lines: usize = texts.iter().map(|t| t.lines().count()).sum();
-    if total_len > 4 * 1024 * 1024 || total_lines > 100_000 {
+    let total_len: usize = texts
+        .iter()
+        .map(|t| t.len())
+        .fold(0usize, usize::saturating_add);
+    if total_len > 4 * 1024 * 1024 {
+        return Check::new(
+            "sudo-nopasswd", cat, "Passwordless sudo", Status::Unknown,
+            "The sudoers text exceeds the bounded parse limit, so passwordless grants past the cap are not verified.",
+            sanitize_evidence(evidence), None,
+        );
+    }
+    let total_lines: usize = texts
+        .iter()
+        .map(|t| t.lines().count())
+        .fold(0usize, usize::saturating_add);
+    if total_lines > 100_000 {
         return Check::new(
             "sudo-nopasswd", cat, "Passwordless sudo", Status::Unknown,
             "The sudoers text exceeds the bounded parse limit, so passwordless grants past the cap are not verified.",
@@ -1536,13 +1562,27 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
                 .collect();
             who.sort();
             who.dedup();
+            let who_total = who.len();
+            who.truncate(8);
+            if who_total > who.len() {
+                who.push(format!("and {} more", who_total - who.len()));
+            }
             parts.push(format!(
                 "passwordless sudo is granted to: {} (any process running as that user can become root without a password prompt)",
                 who.join(", ")
             ));
         }
         if !dangerous.is_empty() {
-            parts.push(format!("dangerous sudo Defaults: {}", dangerous.join("; ")));
+            let shown: Vec<&str> = dangerous.iter().take(8).map(|d| d.as_str()).collect();
+            let suffix = if dangerous.len() > shown.len() {
+                format!("; and {} more", dangerous.len() - shown.len())
+            } else {
+                String::new()
+            };
+            parts.push(format!(
+                "dangerous sudo Defaults: {}{suffix}",
+                shown.join("; ")
+            ));
         }
         Check::new(
             "sudo-nopasswd", cat, "Passwordless sudo", Status::Attention,
@@ -1867,7 +1907,13 @@ fn check_from_path_entries_detailed(
     extra_bad: &[String],
 ) -> Check {
     let cat = Category::AppPermissions;
-    let mut bad: Vec<String> = extra_bad.to_vec();
+    let mut bad: Vec<String> = Vec::new();
+    let mut seen_bad = std::collections::HashSet::new();
+    for reason in extra_bad {
+        if seen_bad.insert(reason.as_str()) {
+            bad.push(crate::sanitize_display(reason, 256));
+        }
+    }
     let mut unknown = Vec::new();
     if entries.is_empty() {
         unknown.push("PATH is empty".to_string());
@@ -1880,7 +1926,9 @@ fn check_from_path_entries_detailed(
     }
     for (entry, mode) in entries.iter().take(256) {
         let shown = crate::sanitize_display(entry, 128);
-        if entry.is_empty() || entry == "." {
+        if entry.len() > 4096 {
+            bad.push("oversized PATH entry (past the verification cap)".to_string());
+        } else if entry.is_empty() || entry == "." {
             bad.push(format!("{shown:?} (current directory)"));
         } else if !entry.starts_with('/')
             || entry.starts_with("//")
@@ -1909,12 +1957,24 @@ fn check_from_path_entries_detailed(
             unknown.push(format!("{shown} (does not exist)"));
         }
     }
+    let cap_list = |items: &[String]| -> String {
+        let shown: Vec<&str> = items.iter().take(8).map(|i| i.as_str()).collect();
+        if items.len() > shown.len() {
+            format!(
+                "{}, and {} more",
+                shown.join(", "),
+                items.len() - shown.len()
+            )
+        } else {
+            shown.join(", ")
+        }
+    };
     if bad.is_empty() && !unknown.is_empty() {
         Check::new(
             "path-writable", cat, "Command search path", Status::Attention,
             format!(
                 "Some PATH entries could not be verified: {}. A directory created there later would be searched for commands.",
-                unknown.join(", ")
+                cap_list(&unknown)
             ),
             "PATH entries + directory permission bits".to_string(),
             Some("Remove nonexistent or non-directory PATH entries.".into()),
@@ -1923,7 +1983,7 @@ fn check_from_path_entries_detailed(
         Check::new(
             "path-writable", cat, "Command search path", Status::Protected,
             format!(
-                "All {} PATH entries are absolute trusted-owned directories under non-writable ancestors, and none is group/world-writable, so other local users cannot plant commands ahead of system ones.",
+                "All {} PATH entries are absolute directories, none is group/world-writable in the observed modes, and no ownership or ancestor problem was observed, so other local users cannot plant commands ahead of system ones through these entries.",
                 entries.len()
             ),
             "PATH entries + directory permission bits".to_string(), None,
@@ -1934,7 +1994,7 @@ fn check_from_path_entries_detailed(
             format!(
                 "Unsafe PATH entr{}: {}. A planted executable there runs with your rights when you type its name.",
                 if bad.len() == 1 { "y" } else { "ies" },
-                bad.join(", ")
+                cap_list(&bad)
             ),
             "PATH entries + directory permission bits".to_string(),
             Some("Remove relative/current-directory PATH entries and chmod o-w world-writable PATH directories.".into()),
@@ -2048,8 +2108,14 @@ pub fn state_dir() -> Option<PathBuf> {
     // Only clean absolute paths: a relative state dir would put
     // security state wherever the process happened to start.
     fn clean(p: PathBuf) -> Option<PathBuf> {
-        (p.is_absolute() && !p.components().any(|c| c == std::path::Component::ParentDir))
-            .then_some(p)
+        // Absolute, no traversal, and never a system tree or
+        // the filesystem root itself: an env var pointing at
+        // /etc must not turn state saving into writing there.
+        (p.is_absolute()
+            && p.parent().is_some()
+            && !crate::is_system_path(&p)
+            && !p.components().any(|c| c == std::path::Component::ParentDir))
+        .then_some(p)
     }
     if let Some(dir) = std::env::var_os("CRABBY_SECURITY_HOME") {
         if !dir.is_empty() {
@@ -2085,7 +2151,7 @@ pub fn state_dir() -> Option<PathBuf> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PersistedState {
     pub privacy: PrivacySettings,
     pub policy: AgentPolicy,
@@ -2102,6 +2168,24 @@ pub struct PersistedState {
     /// `..Default::default()` (or preserve a loaded fingerprint)
     /// for this field.
     pub loaded_fingerprint: Option<String>,
+}
+
+impl std::fmt::Debug for PersistedState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Counts only: grants, quarantine paths, audit
+        // targets and the generation fingerprint do not
+        // belong in a Debug log line.
+        f.debug_struct("PersistedState")
+            .field(
+                "privacy_toggles_on",
+                &self.privacy.toggles().iter().filter(|t| t.enabled).count(),
+            )
+            .field("agent_scopes_granted", &self.policy.granted_count())
+            .field("quarantine_entries", &self.quarantine.entries.len())
+            .field("audit_entries", &self.audit.entries().len())
+            .field("loaded_fingerprint_set", &self.loaded_fingerprint.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for PersistedState {
@@ -2124,7 +2208,7 @@ impl Default for PersistedState {
 const MAX_PRIVACY_BYTES: u64 = 64 * 1024;
 const MAX_POLICY_BYTES: u64 = 64 * 1024;
 const MAX_QUARANTINE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_AUDIT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_AUDIT_BYTES: u64 = crate::MAX_AUDIT_SERIALIZED_BYTES as u64;
 
 fn read_state_text(dir: &Path, name: &str, cap: u64) -> Result<Option<String>, String> {
     // A state file another user owns is planted evidence, even
@@ -2880,30 +2964,31 @@ impl PersistedState {
         // Rename order: policy/privacy/quarantine/audit/head,
         // manifest last, so an interrupted save is a mixed
         // generation the old manifest exposes on next load.
+        let [privacy_text, policy_text, quarantine_text, audit_text, head_text] = serialized;
         let files: [(PathBuf, String, u64); 6] = [
             (
                 dir.join("agent-policy.txt"),
-                serialized[1].clone().unwrap_or_default(),
+                policy_text.unwrap_or_default(),
                 MAX_POLICY_BYTES,
             ),
             (
                 dir.join("privacy.txt"),
-                serialized[0].clone().unwrap_or_default(),
+                privacy_text.unwrap_or_default(),
                 MAX_PRIVACY_BYTES,
             ),
             (
                 dir.join("quarantine.txt"),
-                serialized[2].clone().unwrap_or_default(),
+                quarantine_text.unwrap_or_default(),
                 MAX_QUARANTINE_BYTES,
             ),
             (
                 dir.join("audit.txt"),
-                serialized[3].clone().unwrap_or_default(),
+                audit_text.unwrap_or_default(),
                 MAX_AUDIT_BYTES,
             ),
             (
                 dir.join("audit-head.txt"),
-                serialized[4].clone().unwrap_or_default(),
+                head_text.unwrap_or_default(),
                 4096,
             ),
             (dir.join(MANIFEST_NAME), manifest, MAX_MANIFEST_BYTES),
@@ -3060,9 +3145,9 @@ mod tests {
             .policy
             .set_granted(AgentScope::ReadStatus, true)
             .unwrap();
-        state
+        assert!(state
             .audit
-            .append_local("security.test", "target", "detail");
+            .append_local("security.test", "target", "detail"));
         state.save(&dir).unwrap();
 
         let loaded = PersistedState::load(&dir).unwrap();
@@ -3369,11 +3454,11 @@ mod hostile_tests {
             std::env::temp_dir().join(format!("crabby-proof26-clobber-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut first = PersistedState::default();
-        first.audit.append_local("act", "t", "one");
+        assert!(first.audit.append_local("act", "t", "one"));
         first.save(&dir).unwrap();
         let mut stale = PersistedState::load(&dir).unwrap();
         let mut newer = PersistedState::load(&dir).unwrap();
-        newer.audit.append_local("act", "t", "two");
+        assert!(newer.audit.append_local("act", "t", "two"));
         newer.save(&dir).unwrap();
         // The stale writer must not roll the audit back to one
         // entry (or resurrect the grants/privacy it loaded).
@@ -3399,7 +3484,7 @@ mod hostile_tests {
             std::env::temp_dir().join(format!("crabby-depth-anchor-del-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut state = PersistedState::default();
-        state.audit.append_local("act", "t", "ok");
+        assert!(state.audit.append_local("act", "t", "ok"));
         state.save(&dir).unwrap();
         std::fs::remove_file(dir.join("audit-head.txt")).unwrap();
         assert!(PersistedState::load(&dir).is_err());
@@ -3420,7 +3505,7 @@ mod hostile_tests {
         // not steal/remove the other writer's lock.
         std::fs::write(dir.join(".save.lock"), "pid 999999\n").unwrap();
         let mut state = PersistedState::default();
-        state.audit.append_local("act", "t", "one");
+        assert!(state.audit.append_local("act", "t", "one"));
         assert!(state.save(&dir).is_err(), "locked save must refuse");
         assert!(!dir.join("audit.txt").exists(), "nothing written");
         assert_eq!(
@@ -4054,7 +4139,7 @@ mod security3_tests {
     fn generation_manifest_mixed_tampered_and_legacy() {
         let dir = temp_dir("manifest").join("crabby-security");
         let mut state = PersistedState::default();
-        state.audit.append_local("act", "t", "one");
+        assert!(state.audit.append_local("act", "t", "one"));
         state.save(&dir).unwrap();
         assert!(dir.join(MANIFEST_NAME).exists());
         assert!(PersistedState::load(&dir).is_ok());
@@ -4312,5 +4397,45 @@ mod security7_tests {
             check_from_sudoers("alice ALL=(root)GARBAGE:/bin/ls\n", "sudoers").status,
             Status::Unknown
         );
+    }
+}
+
+#[cfg(test)]
+mod security_depth_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn persisted_state_debug_is_counts_only() {
+        let mut state = PersistedState::default();
+        assert!(state
+            .audit
+            .append_local("act", "/tmp/password=hunter2", "token=hunter2"));
+        state.loaded_fingerprint = Some("fingerprint-hunter2".into());
+        let debug = format!("{state:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(debug.contains("audit_entries"));
+    }
+
+    #[test]
+    fn parser_lists_capped_with_honest_counts() {
+        let keys: Vec<(String, u32)> = (0..20).map(|i| (format!("key{i}"), 0o644)).collect();
+        let check = check_from_ssh_key_perms(Some(0o700), &keys);
+        assert_eq!(check.status, Status::AtRisk);
+        assert!(check.detail.contains("and 12 more"), "{}", check.detail);
+        let many: Vec<(String, u32)> = (0..5000).map(|i| (format!("key{i}"), 0o600)).collect();
+        assert_eq!(
+            check_from_ssh_key_perms(Some(0o700), &many).status,
+            Status::Unknown
+        );
+        let sudoers: String = (0..20)
+            .map(|i| format!("user{i} ALL=(root) NOPASSWD: /bin/ls\n"))
+            .collect();
+        let check = check_from_sudoers(&sudoers, "sudoers");
+        assert!(check.detail.contains("and 12 more"), "{}", check.detail);
+        let entries: Vec<(String, Option<u32>)> = (0..20)
+            .map(|i| (format!("/nonexistent-{i}"), None))
+            .collect();
+        let check = check_from_path_entries(&entries);
+        assert!(check.detail.contains("and 12 more"), "{}", check.detail);
     }
 }

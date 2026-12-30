@@ -77,6 +77,15 @@ pub const MAX_DYNAMIC_CONTENT_SCRIPTS: usize = 100;
 pub const MAX_FRAMES_PER_TAB: usize = 512;
 /// Cap on steps in one produced plan.
 pub const MAX_PLAN_STEPS: usize = 8192;
+/// Cap on candidate + skipped records materialized while
+/// planning, checked from entry/frame/file counts before
+/// any record is built. The step cap alone bound only the
+/// output: candidates and skipped records were collected
+/// unbounded first (extensions x entries x frames x files),
+/// so a hostile frame tree / source set allocated far past
+/// the plan it could ever produce. Past this bound the
+/// plan refuses whole (no partial injection records).
+pub const MAX_PLAN_CANDIDATES: usize = 4 * MAX_PLAN_STEPS;
 /// Cap on persisted dynamic-registration state.
 pub const MAX_DYNAMIC_STATE_BYTES: usize = 1 << 20;
 /// Cap on one registration ID, in chars.
@@ -406,7 +415,7 @@ fn validate_registration_id(id: &str) -> Result<(), String> {
     if id.is_empty() {
         return Err("content script registration id is empty".into());
     }
-    if id.chars().count() > MAX_REGISTRATION_ID_CHARS {
+    if id.chars().take(MAX_REGISTRATION_ID_CHARS + 1).count() > MAX_REGISTRATION_ID_CHARS {
         return Err(format!(
             "content script registration id past the cap of {MAX_REGISTRATION_ID_CHARS} chars"
         ));
@@ -438,11 +447,14 @@ fn validate_script_file(path: &str, css: bool) -> Result<String, String> {
             "content script {kind} file \"{path}\" is not a contained package-relative path"
         ));
     }
-    let lower = clean.to_ascii_lowercase();
+    let has_ext_ci = |ext: &str| {
+        clean.len() >= ext.len()
+            && clean.as_bytes()[clean.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
+    };
     let ext_ok = if css {
-        lower.ends_with(".css")
+        has_ext_ci(".css")
     } else {
-        lower.ends_with(".js") || lower.ends_with(".mjs")
+        has_ext_ci(".js") || has_ext_ci(".mjs")
     };
     if !ext_ok {
         return Err(format!(
@@ -854,6 +866,46 @@ impl ContentScriptEngine {
         }
         let mut ordered_frames: Vec<&FrameNode> = frames.iter().collect();
         ordered_frames.sort_by_key(|f| (depths[&f.frame_id], f.frame_id));
+
+        if frames.is_empty() {
+            return Ok(InjectionPlan::default());
+        }
+        // Materialization bound, computed from counts only
+        // (no entry clones yet): per entry and frame the
+        // planner emits either one skipped record or one
+        // candidate per file, so frames * max(1, files) is
+        // an exact upper bound per entry.
+        let mut materialized: usize = 0;
+        for source in sources {
+            let mut entry_shapes: Vec<(RunAt, usize)> = source
+                .static_scripts
+                .iter()
+                .filter_map(|entry| {
+                    RunAt::parse(&entry.run_at)
+                        .map(|run_at| (run_at, entry.css.len() + entry.js.len()))
+                })
+                .collect();
+            if let Some(slot) = self.dynamic.get(&source.extension_id) {
+                entry_shapes.extend(slot.values().map(|entry| {
+                    (
+                        entry.script.run_at,
+                        entry.script.css.len() + entry.script.js.len(),
+                    )
+                }));
+            }
+            for (run_at, files) in entry_shapes {
+                if phase.is_some_and(|p| p != run_at) {
+                    continue;
+                }
+                materialized =
+                    materialized.saturating_add(frames.len().saturating_mul(files.max(1)));
+                if materialized > MAX_PLAN_CANDIDATES {
+                    return Err(format!(
+                        "injection plan past the candidate cap of {MAX_PLAN_CANDIDATES} records"
+                    ));
+                }
+            }
+        }
 
         let mut ordered_sources: Vec<&ExtensionScriptSource> = sources.iter().collect();
         ordered_sources.sort_by(|a, b| a.extension_id.cmp(&b.extension_id));
@@ -1841,5 +1893,43 @@ mod tests {
         assert_eq!(plan.steps[0].world, ScriptWorld::Main);
         let stats = engine.stats();
         assert_eq!(stats.recorded_injections, 1);
+    }
+
+    #[test]
+    fn chief1011_plan_materialization_bounded_before_generation() {
+        // Entries x frames x files past the candidate cap
+        // refuse whole instead of materializing unbounded
+        // candidate/skipped records under an 8,192-step cap.
+        let mut engine = ContentScriptEngine::new();
+        let frames: Vec<FrameNode> = (0..MAX_FRAMES_PER_TAB as u64)
+            .map(|i| {
+                if i == 0 {
+                    FrameNode::top(0, "https://example.com/")
+                } else {
+                    FrameNode::child(i, 0, "https://example.com/frame")
+                }
+            })
+            .collect();
+        let files: Vec<String> = (0..64).map(|i| format!("f{i}.js")).collect();
+        let mut entry = static_entry(
+            "https://example.com/*",
+            &files.iter().map(String::as_str).collect::<Vec<_>>(),
+            "document_idle",
+        );
+        entry.all_frames = true;
+        // 512 frames x 64 files = MAX_PLAN_CANDIDATES exactly
+        // for one entry: allowed (steps still cap).
+        let plan = engine
+            .plan_tab(1, &frames, &[source("exta", vec![entry.clone()])])
+            .unwrap();
+        assert_eq!(plan.steps.len(), MAX_PLAN_STEPS);
+        // A second such entry doubles materialization past
+        // the bound: refused, and nothing was recorded.
+        let mut engine = ContentScriptEngine::new();
+        let err = engine
+            .plan_tab(1, &frames, &[source("exta", vec![entry.clone(), entry])])
+            .unwrap_err();
+        assert!(err.contains("candidate cap"), "{err}");
+        assert_eq!(engine.stats().recorded_injections, 0);
     }
 }

@@ -1102,7 +1102,7 @@ integrator, and §10.3's checklist applies per module.
 
 ---
 
-## 13. Open decisions (integrator / Roshan)
+## 13. Open decisions (integrator / owner)
 
 1. Canonical settings directory/file split (§6.2 recommendation:
    `~/.config/crabbyfiles/` + `shell-settings.toml`).

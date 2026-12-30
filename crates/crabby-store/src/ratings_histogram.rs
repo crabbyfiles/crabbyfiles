@@ -45,7 +45,7 @@ fn valid_text(t: &str, w: &str, m: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(t: &str, w: &str) -> Result<u64, String> {
-    crate::parse_canonical_u64(t).ok_or_else(|| format!("{w} wants a canonical number, got {t:?}"))
+    foundation::text::parse_canonical_u64_field(t, w)
 }
 #[allow(dead_code)]
 fn inum(t: &str, w: &str) -> Result<i64, String> {
@@ -53,35 +53,20 @@ fn inum(t: &str, w: &str) -> Result<i64, String> {
         .ok_or_else(|| format!("{w} wants a canonical whole number, got {t:?}"))
 }
 fn esc(t: &str) -> String {
-    t.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(t)
 }
 fn unesc(t: &str) -> Result<String, String> {
     crate::unesc_canonical(t, false)
 }
 fn one_of(v: &str, a: &[&str], w: &str) -> Result<(), String> {
-    if a.contains(&v) {
-        Ok(())
-    } else {
-        Err(format!("{w} {v:?} wants one of {}; refusing", a.join("|")))
-    }
+    foundation::text::one_of_field(v, a, w)
 }
 fn bounded(v: u64, m: u64, w: &str) -> Result<(), String> {
-    if v > m {
-        Err(format!("{w} {v} over {m}; refusing"))
-    } else {
-        Ok(())
-    }
+    foundation::text::bounded_field(v, m, w)
 }
 #[allow(dead_code)]
 fn yes_no(v: &str, w: &str) -> Result<bool, String> {
-    match v {
-        "yes" => Ok(true),
-        "no" => Ok(false),
-        _ => Err(format!("{w} {v:?} wants yes|no; refusing")),
-    }
+    foundation::text::yes_no_field(v, w)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,14 +131,28 @@ impl RatingsHistogram {
         )
     }
     pub fn total(&self) -> u64 {
-        self.one + self.two + self.three + self.four + self.five
+        // Pub buckets may bypass validate()'s bound; saturate
+        // rather than panic/wrap in display math.
+        [self.one, self.two, self.three, self.four, self.five]
+            .into_iter()
+            .fold(0u64, u64::saturating_add)
     }
     pub fn avg100(&self) -> u64 {
-        if self.total() == 0 {
+        // u128 keeps the weighted average exact even for
+        // unvalidated u64::MAX buckets.
+        let total: u128 = [self.one, self.two, self.three, self.four, self.five]
+            .into_iter()
+            .map(u128::from)
+            .sum();
+        if total == 0 {
             0
         } else {
-            (self.one + 2 * self.two + 3 * self.three + 4 * self.four + 5 * self.five) * 100
-                / self.total()
+            let weighted: u128 = u128::from(self.one)
+                + 2 * u128::from(self.two)
+                + 3 * u128::from(self.three)
+                + 4 * u128::from(self.four)
+                + 5 * u128::from(self.five);
+            (weighted * 100 / total) as u64
         }
     }
 }
@@ -179,9 +178,10 @@ impl RatingsHistogramBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err("too many entries; refusing".into());
         }
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for e in &self.entries {
             e.validate()?;
-            if self.entries[..i].iter().any(|x| x.app == e.app) {
+            if !seen.insert(e.app.as_str()) {
                 return Err(format!(
                     "ratings_histogram {} recorded twice; refusing duplicate",
                     e.app
@@ -286,7 +286,11 @@ impl RatingsHistogramBook {
                     self.header
                 ))
             }
-            if e.total() > 0 && e.one * 2 > e.total() {
+            // u128: unvalidated pub buckets can hold
+            // u64::MAX / 1<<63, where e.one * 2 panics
+            // in debug and wraps (suppressing the
+            // skewed finding) in release.
+            if e.total() > 0 && (e.one as u128) * 2 > e.total() as u128 {
                 l.push(format!(
                     "skewed: over half of {} ratings are one star",
                     e.app
@@ -356,6 +360,14 @@ impl RatingsHistogramBook {
         o
     }
     pub fn decode(text: &str) -> Result<Self, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("ratings_histogram file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-ratings_histogram v1") {
             return Err("ratings_histogram file has an unknown header".into());
@@ -474,6 +486,47 @@ mod tests {
         assert!(b.apply_record(&b.entries[0].spec()).is_err());
     }
     #[test]
+    fn unvalidated_pub_buckets_do_not_overflow() {
+        // Pub fields can be set without validate(); display
+        // math must saturate, never panic/wrap.
+        let h = RatingsHistogram {
+            app: "x".into(),
+            one: u64::MAX,
+            two: u64::MAX,
+            three: u64::MAX,
+            four: u64::MAX,
+            five: u64::MAX,
+            state: "current".into(),
+        };
+        assert_eq!(h.total(), u64::MAX);
+        assert_eq!(h.avg100(), 300);
+        assert!(h.line().contains("average 3.00"));
+    }
+    #[test]
+    fn skewed_finding_survives_extreme_one_star() {
+        // findings()/lines() must report skewed for
+        // all-MAX and 1<<63 one-star buckets instead
+        // of panicking or wrapping the comparison.
+        for one in [u64::MAX, 1u64 << 63] {
+            let book = RatingsHistogramBook {
+                owner: "store".into(),
+                header: 0,
+                entries: vec![RatingsHistogram {
+                    app: "x".into(),
+                    one,
+                    two: 0,
+                    three: 0,
+                    four: 0,
+                    five: 0,
+                    state: "current".into(),
+                }],
+            };
+            let f = book.findings().join("\n");
+            assert!(f.contains("skewed: over half of x"), "{one}: {f}");
+            assert!(book.lines(10).join("\n").contains("skewed"), "{one}");
+        }
+    }
+    #[test]
     fn bounds_refuse() {
         assert!(RatingsHistogramBook::parse_spec("S", "0", "x|99999999|0|0|0|0|current").is_err());
         assert!(RatingsHistogramBook::parse_spec("password=x", "", "").is_err());
@@ -505,6 +558,26 @@ mod tests {
             assert!(save(&dir, &RatingsHistogramBook::demo()).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        let over = "x".repeat(MAX_BYTES + 1);
+        assert_eq!(
+            RatingsHistogramBook::decode(&over).unwrap_err(),
+            "ratings_histogram file is too large"
+        );
+        let at = "x".repeat(MAX_BYTES);
+        assert_ne!(
+            RatingsHistogramBook::decode(&at).unwrap_err(),
+            "ratings_histogram file is too large"
+        );
+    }
+    #[test]
+    fn chief1441_validate_duplicate_entry_refuses() {
+        let mut book = RatingsHistogramBook::demo();
+        let dup = book.entries[0].clone();
+        book.entries.push(dup);
+        assert!(book.validate().unwrap_err().contains("recorded twice"));
     }
 }
 

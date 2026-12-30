@@ -52,7 +52,9 @@
 //! are unverified against real Excel (testing backlog).
 
 use crate::sheet::CellValue;
-use crate::spill::ArrayGrid;
+use crate::spill::{ArrayGrid, MAX_SPILL_CELLS};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 /// An eta-reduced aggregator usable as the `function`
 /// argument of GROUPBY/PIVOTBY.
@@ -241,13 +243,37 @@ pub fn aggregate(agg: Agg, vals: &[CellValue], percent_base: &[CellValue]) -> Ce
         }
         Agg::ModeSngl => {
             // Most frequent; ties keep the first encountered,
-            // as Excel's MODE.SNGL does.
+            // as Excel's MODE.SNGL does. One counting pass:
+            // recounting the whole column per value was
+            // quadratic on large ranges. Keys are the float
+            // bits with -0.0 folded onto 0.0 (they compare
+            // equal); NaN never equals anything, not even
+            // itself, so it is skipped and can never be the
+            // mode, exactly as the recount behaved. First
+            // spelling and first-appearance order are kept,
+            // so a -0.0-first mode still returns -0.0.
+            let mut counts: std::collections::HashMap<u64, usize> =
+                std::collections::HashMap::new();
+            let mut order: Vec<f64> = Vec::new();
+            for n in &ns {
+                if n.is_nan() {
+                    continue;
+                }
+                let key = if *n == 0.0 { 0 } else { n.to_bits() };
+                match counts.get_mut(&key) {
+                    Some(count) => *count += 1,
+                    None => {
+                        counts.insert(key, 1);
+                        order.push(*n);
+                    }
+                }
+            }
             let mut best: Option<(f64, usize)> = None;
-            for (i, n) in ns.iter().enumerate() {
-                let count = ns.iter().filter(|m| *m == n).count();
+            for n in order {
+                let key = if n == 0.0 { 0 } else { n.to_bits() };
+                let count = counts[&key];
                 if count > 1 && best.is_none_or(|(_, c)| count > c) {
-                    let _ = i;
-                    best = Some((*n, count));
+                    best = Some((n, count));
                 }
             }
             match best {
@@ -345,9 +371,17 @@ fn cmp_value(a: &CellValue, b: &CellValue, descending: bool) -> std::cmp::Orderi
     }
 }
 
+type KeyId = (u8, String);
+
 struct Record {
     row_key: Vec<CellValue>,
     col_key: Vec<CellValue>,
+    // Group-key identities computed once in `prepare`:
+    // recomputing them (lowercasing text keys) inside every
+    // select/comparison made grouping quadratic with an
+    // allocation per comparison on hostile key sets.
+    row_ids: Vec<KeyId>,
+    col_ids: Vec<KeyId>,
     values: Vec<CellValue>,
 }
 
@@ -370,6 +404,21 @@ fn prepare(
     multiple_aggregations: bool,
     filter: Option<&ArrayGrid>,
 ) -> Result<Prepared, String> {
+    // Hand-built grids (pub rows) may be ragged or empty;
+    // every indexing below assumes the rectangular
+    // invariant ArrayGrid::new enforces.
+    let rectangular = |g: &ArrayGrid| {
+        !g.rows.is_empty()
+            && !g.rows[0].is_empty()
+            && g.rows.iter().all(|r| r.len() == g.rows[0].len())
+    };
+    if !rectangular(row_fields)
+        || !rectangular(values)
+        || col_fields.is_some_and(|c| !rectangular(c))
+        || filter.is_some_and(|f| !rectangular(f))
+    {
+        return Err("#VALUE!".into());
+    }
     let height = row_fields.height();
     if values.height() != height || col_fields.is_some_and(|c| c.height() != height) {
         return Err("#VALUE!".into());
@@ -443,9 +492,13 @@ fn prepare(
         if !keep[i] {
             continue;
         }
+        let row_key = row_fields.rows[r].clone();
+        let col_key = col_fields.map_or_else(Vec::new, |c| c.rows[r].clone());
         records.push(Record {
-            row_key: row_fields.rows[r].clone(),
-            col_key: col_fields.map_or_else(Vec::new, |c| c.rows[r].clone()),
+            row_ids: row_key.iter().map(key_id).collect(),
+            col_ids: col_key.iter().map(key_id).collect(),
+            row_key,
+            col_key,
             values: values.rows[r].clone(),
         });
     }
@@ -461,59 +514,217 @@ fn prepare(
     })
 }
 
+/// One distinct leaf group: display key plus its
+/// identity, precomputed once from the record that first
+/// produced it. Sorting, subtotal runs and selection all
+/// pass these ids through; rebuilding them (lowercasing
+/// text keys) inside comparators or per output cell made
+/// grouping quadratic with an allocation per comparison.
+struct Leaf {
+    key: Vec<CellValue>,
+    ids: Vec<KeyId>,
+}
+
 /// Distinct leaf groups in first-seen order.
-fn leaf_groups(records: &[Record], col: bool) -> Vec<Vec<CellValue>> {
-    let mut groups: Vec<Vec<CellValue>> = Vec::new();
-    let mut seen: Vec<Vec<(u8, String)>> = Vec::new();
+fn leaf_groups(records: &[Record], col: bool) -> Vec<Leaf> {
+    let mut groups: Vec<Leaf> = Vec::new();
+    let mut seen: HashSet<&[KeyId]> = HashSet::new();
     for rec in records {
-        let key = if col { &rec.col_key } else { &rec.row_key };
-        let id: Vec<(u8, String)> = key.iter().map(key_id).collect();
-        if !seen.contains(&id) {
-            seen.push(id);
-            groups.push(key.iter().map(key_display).collect());
+        let (key, id) = if col {
+            (&rec.col_key, rec.col_ids.as_slice())
+        } else {
+            (&rec.row_key, rec.row_ids.as_slice())
+        };
+        if seen.insert(id) {
+            groups.push(Leaf {
+                key: key.iter().map(key_display).collect(),
+                ids: id.to_vec(),
+            });
         }
     }
     groups
 }
 
-fn key_matches(key: &[CellValue], prefix: &[CellValue]) -> bool {
-    prefix.len() <= key.len()
-        && prefix
-            .iter()
-            .zip(key.iter())
-            .all(|(a, b)| key_id(a) == key_id(b))
+/// Record indices sorted by row-key identity and by
+/// column-key identity. A prefix's records form one
+/// contiguous range in the matching order (truncating a
+/// lexicographically sorted key sequence stays sorted), so
+/// selecting a group is a binary search plus a scan of the
+/// smaller axis range instead of a full record scan per
+/// output cell -- the old select-per-cell was quadratic in
+/// distinct keys x records, with a lowercasing allocation
+/// per key comparison.
+struct RecordIndex {
+    by_row: Vec<usize>,
+    by_col: Vec<usize>,
 }
 
-/// Records whose row/col key starts with the given prefixes
-/// (empty prefix = all records).
-fn select<'a>(
+fn build_index(records: &[Record]) -> RecordIndex {
+    let mut by_row: Vec<usize> = (0..records.len()).collect();
+    by_row.sort_by(|&a, &b| {
+        records[a]
+            .row_ids
+            .cmp(&records[b].row_ids)
+            .then_with(|| a.cmp(&b))
+    });
+    let mut by_col: Vec<usize> = (0..records.len()).collect();
+    by_col.sort_by(|&a, &b| {
+        records[a]
+            .col_ids
+            .cmp(&records[b].col_ids)
+            .then_with(|| a.cmp(&b))
+    });
+    RecordIndex { by_row, by_col }
+}
+
+fn prefix_range<'a>(
+    sorted: &'a [usize],
+    records: &[Record],
+    col: bool,
+    prefix: &[KeyId],
+) -> &'a [usize] {
+    let ids = |i: usize| -> &[KeyId] {
+        if col {
+            &records[i].col_ids
+        } else {
+            &records[i].row_ids
+        }
+    };
+    let plen = prefix.len();
+    let trunc = |i: usize| &ids(i)[..plen.min(ids(i).len())];
+    let lo = sorted.partition_point(|&i| trunc(i) < prefix);
+    let hi = sorted.partition_point(|&i| trunc(i) <= prefix);
+    &sorted[lo..hi]
+}
+
+/// Indices of records whose row/col key starts with the
+/// given prefixes (empty prefix = all records), restored to
+/// original record order so aggregation order (float sums,
+/// MODE ties) is unchanged.
+fn select_idx(
+    records: &[Record],
+    index: &RecordIndex,
+    row_prefix: &[KeyId],
+    col_prefix: &[KeyId],
+) -> Vec<usize> {
+    let row_range = prefix_range(&index.by_row, records, false, row_prefix);
+    let col_range = prefix_range(&index.by_col, records, true, col_prefix);
+    // Scan the smaller range and filter on the other axis:
+    // a grand-total row against many column leaves (or the
+    // reverse) then costs the leaf sizes, not records x
+    // entries.
+    let mut out: Vec<usize> = if row_range.len() <= col_range.len() {
+        row_range
+            .iter()
+            .copied()
+            .filter(|&i| records[i].col_ids.starts_with(col_prefix))
+            .collect()
+    } else {
+        col_range
+            .iter()
+            .copied()
+            .filter(|&i| records[i].row_ids.starts_with(row_prefix))
+            .collect()
+    };
+    out.sort_unstable();
+    out
+}
+
+fn select_refs<'a>(
     records: &'a [Record],
-    row_prefix: &[CellValue],
-    col_prefix: &[CellValue],
+    index: &RecordIndex,
+    row_prefix: &[KeyId],
+    col_prefix: &[KeyId],
 ) -> Vec<&'a Record> {
-    records
-        .iter()
-        .filter(|r| key_matches(&r.row_key, row_prefix) && key_matches(&r.col_key, col_prefix))
+    select_idx(records, index, row_prefix, col_prefix)
+        .into_iter()
+        .map(|i| &records[i])
         .collect()
 }
 
+/// PERCENTOF denominator for one value column over a base
+/// set, computed once per distinct base instead of cloning
+/// and re-summing the whole base for every output cell.
+/// `Err` carries the first base error code, matching
+/// `aggregate`'s propagation.
+fn percent_denom(base: &[&Record], vc: usize) -> Result<f64, String> {
+    let vals: Vec<CellValue> = base.iter().map(|r| r.values[vc].clone()).collect();
+    Ok(numbers(&vals)?.iter().sum())
+}
+
 /// Aggregate every (value column x function) cell for a
-/// record set. `base` is the PERCENTOF denominator set.
+/// record set. `percent` holds the precomputed PERCENTOF
+/// denominator per value column when a PercentOf function
+/// is present; other aggregators never touch the base set.
 fn agg_cells(
     set: &[&Record],
-    base: &[&Record],
+    percent: Option<&[Result<f64, String>]>,
     value_cols: usize,
     funcs: &[Agg],
 ) -> Vec<CellValue> {
     let mut out = Vec::with_capacity(value_cols * funcs.len());
     for vc in 0..value_cols {
         let vals: Vec<CellValue> = set.iter().map(|r| r.values[vc].clone()).collect();
-        let base_vals: Vec<CellValue> = base.iter().map(|r| r.values[vc].clone()).collect();
         for f in funcs {
-            out.push(aggregate(*f, &vals, &base_vals));
+            if *f == Agg::PercentOf {
+                // Same precedence as `aggregate`: a value
+                // error wins over a base error.
+                let cell = match numbers(&vals) {
+                    Err(e) => err(&e),
+                    Ok(ns) => match percent.and_then(|p| p.get(vc)) {
+                        Some(Err(e)) => err(e),
+                        Some(Ok(denom)) if *denom != 0.0 => num(ns.iter().sum::<f64>() / denom),
+                        _ => err("#DIV/0!"),
+                    },
+                };
+                out.push(cell);
+            } else {
+                out.push(aggregate(*f, &vals, &[]));
+            }
         }
     }
     out
+}
+
+/// Refuse an output past the spill cap from its dimensions
+/// alone, before any row is materialised: each input grid
+/// is individually capped, but their product (distinct row
+/// keys x distinct column keys x value columns x
+/// aggregators) is not, so a cap-legal PIVOTBY could
+/// otherwise allocate billions of cells before
+/// `ArrayGrid::new` refused it.
+fn check_output(rows: usize, cols: usize) -> Result<(), String> {
+    if rows.saturating_mul(cols) > MAX_SPILL_CELLS {
+        return Err("#VALUE!".into());
+    }
+    Ok(())
+}
+
+/// Value-sort aggregate for one leaf, computed from its
+/// precomputed ids. Memoisation lives in
+/// `leaf_comparator` (the only caller, with one fixed
+/// value column), keyed by borrowed id slice so a cache
+/// hit clones nothing.
+fn make_value_key<'a>(
+    records: &'a [Record],
+    index: &'a RecordIndex,
+    func: Agg,
+    col_axis: bool,
+) -> impl Fn(&[KeyId], usize) -> CellValue + 'a {
+    move |id: &[KeyId], vc: usize| {
+        let set = if col_axis {
+            select_refs(records, index, &[], id)
+        } else {
+            select_refs(records, index, id, &[])
+        };
+        let vals: Vec<CellValue> = set.iter().map(|r| r.values[vc].clone()).collect();
+        // A PercentOf sort key divides by the grand total,
+        // as the old select-with-empty-base did not: it
+        // passed an empty base and always sorted by #DIV/0!.
+        // Keep that observable behaviour rather than
+        // silently changing sort order in a bounds fix.
+        aggregate(func, &vals, &[])
+    }
 }
 
 /// Resolve a total_depth argument against the level count.
@@ -540,10 +751,13 @@ fn resolve_depth(
 }
 
 /// One output row/column entry: a leaf group, a subtotal
-/// prefix, or the grand total (empty prefix).
+/// prefix, or the grand total (empty prefix). `ids` is
+/// the prefix identity, carried from the leaf so
+/// selection and percent-base lookups never rebuild it.
 #[derive(Clone)]
 struct Entry {
     prefix: Vec<CellValue>,
+    ids: Vec<KeyId>,
     kind: EntryKind,
 }
 
@@ -554,44 +768,67 @@ enum EntryKind {
     Grand,
 }
 
-/// Order leaf groups, then interleave subtotal/grand
-/// entries per the resolved depth. `sort_keys` supplies the
-/// comparison for two leaf keys (already resolved by the
-/// caller, which knows field vs value sorting).
-fn build_entries(
-    mut leaves: Vec<Vec<CellValue>>,
-    depth: usize,
-    totals_first: bool,
-    mut cmp_leaves: impl FnMut(&[CellValue], &[CellValue]) -> std::cmp::Ordering,
-) -> Vec<Entry> {
-    leaves.sort_by(|a, b| cmp_leaves(a, b));
-    let levels = leaves.first().map_or(0, |l| l.len());
+/// Subtotal prefix lengths in play, outermost first.
+fn sub_levels(depth: usize, levels: usize) -> std::ops::Range<usize> {
+    if depth >= 2 {
+        1..depth.min(levels)
+    } else {
+        1..1
+    }
+}
+
+/// Exact number of entries `build_entries` will produce
+/// for sorted leaves: leaves + grand total + one
+/// subtotal per prefix run at each subtotal level.
+/// Arithmetically bounded by leaves x levels, but counted
+/// exactly from adjacent sorted ids (no entry, prefix or
+/// id is materialised), so the output-size check refuses
+/// before subtotal entries are built without refusing
+/// outputs whose shared prefixes keep them inside the
+/// cap.
+fn entry_count(leaves: &[Leaf], depth: usize) -> usize {
+    let levels = leaves.first().map_or(0, |l| l.key.len());
+    let mut count = leaves.len().saturating_add(usize::from(depth >= 1));
+    for lvl in sub_levels(depth, levels) {
+        if leaves.is_empty() {
+            break;
+        }
+        let runs = 1 + leaves
+            .windows(2)
+            .filter(|pair| pair[0].ids[..lvl] != pair[1].ids[..lvl])
+            .count();
+        count = count.saturating_add(runs);
+    }
+    count
+}
+
+/// Interleave subtotal/grand entries into sorted leaves
+/// per the resolved depth.
+fn build_entries(leaves: Vec<Leaf>, depth: usize, totals_first: bool) -> Vec<Entry> {
+    let levels = leaves.first().map_or(0, |l| l.key.len());
     let mut out: Vec<Entry> = Vec::new();
     let grand = Entry {
         prefix: Vec::new(),
+        ids: Vec::new(),
         kind: EntryKind::Grand,
     };
     if depth >= 1 && totals_first {
         out.push(grand.clone());
     }
-    // Subtotal prefix lengths in play, outermost first.
-    let sub_levels: Vec<usize> = if depth >= 2 {
-        (1..depth.min(levels)).collect()
-    } else {
-        Vec::new()
-    };
-    let mut prev: Option<Vec<CellValue>> = None;
-    for leaf in &leaves {
-        if let Some(prev) = &prev {
+    let sub_levels: Vec<usize> = sub_levels(depth, levels).collect();
+    for (i, leaf) in leaves.iter().enumerate() {
+        let prev = i.checked_sub(1).map(|j| &leaves[j]);
+        if let Some(prev) = prev {
             // Close subtotal runs that end before this leaf
             // (innermost first when totals follow the group,
             // outermost first when they precede it -- the
             // opening side is handled below).
             if !totals_first {
                 for &lvl in sub_levels.iter().rev() {
-                    if !key_matches(leaf, &prev[..lvl]) {
+                    if !leaf.ids.starts_with(&prev.ids[..lvl]) {
                         out.push(Entry {
-                            prefix: prev[..lvl].to_vec(),
+                            prefix: prev.key[..lvl].to_vec(),
+                            ids: prev.ids[..lvl].to_vec(),
                             kind: EntryKind::Subtotal,
                         });
                     }
@@ -600,29 +837,31 @@ fn build_entries(
         }
         if totals_first {
             for &lvl in &sub_levels {
-                let opening = match &prev {
+                let opening = match prev {
                     None => true,
-                    Some(prev) => !key_matches(leaf, &prev[..lvl]),
+                    Some(prev) => !leaf.ids.starts_with(&prev.ids[..lvl]),
                 };
                 if opening {
                     out.push(Entry {
-                        prefix: leaf[..lvl].to_vec(),
+                        prefix: leaf.key[..lvl].to_vec(),
+                        ids: leaf.ids[..lvl].to_vec(),
                         kind: EntryKind::Subtotal,
                     });
                 }
             }
         }
         out.push(Entry {
-            prefix: leaf.clone(),
+            prefix: leaf.key.clone(),
+            ids: leaf.ids.clone(),
             kind: EntryKind::Leaf,
         });
-        prev = Some(leaf.clone());
     }
     if !totals_first {
-        if let Some(prev) = &prev {
+        if let Some(prev) = leaves.last() {
             for &lvl in sub_levels.iter().rev() {
                 out.push(Entry {
-                    prefix: prev[..lvl].to_vec(),
+                    prefix: prev.key[..lvl].to_vec(),
+                    ids: prev.ids[..lvl].to_vec(),
                     kind: EntryKind::Subtotal,
                 });
             }
@@ -671,16 +910,21 @@ fn entry_label(entry: &Entry, levels: usize, subtotals_present: bool) -> Vec<Cel
 /// Validate a sort specification and turn it into a leaf
 /// comparator. `value_key` aggregates a leaf (over all
 /// records for that leaf on this axis) for value-column
-/// sorts; it is only consulted for a scalar value index.
+/// sorts; it is only consulted for a scalar value index,
+/// and memoised here by borrowed leaf ids: the comparator
+/// asks for the same leaf's aggregate on every
+/// comparison, and re-selecting/re-aggregating (or
+/// rebuilding/cloning its ids) each time made
+/// value-sorted grouping quadratic.
 fn leaf_comparator<'a>(
     sort_order: &Option<Vec<i64>>,
     sort_is_vector: bool,
     field_cols: usize,
     value_cols: usize,
-    value_key: impl Fn(&[CellValue], usize) -> CellValue + 'a,
-) -> Result<Box<dyn Fn(&[CellValue], &[CellValue]) -> std::cmp::Ordering + 'a>, String> {
-    let default_cmp = |a: &[CellValue], b: &[CellValue]| {
-        for (x, y) in a.iter().zip(b.iter()) {
+    value_key: impl Fn(&[KeyId], usize) -> CellValue + 'a,
+) -> Result<Box<dyn Fn(&Leaf, &Leaf) -> std::cmp::Ordering + 'a>, String> {
+    let default_cmp = |a: &Leaf, b: &Leaf| {
+        for (x, y) in a.key.iter().zip(b.key.iter()) {
             let ord = cmp_value(x, y, false);
             if ord != std::cmp::Ordering::Equal {
                 return ord;
@@ -699,10 +943,10 @@ fn leaf_comparator<'a>(
             return Err("#VALUE!".into());
         }
         let spec = spec.clone();
-        return Ok(Box::new(move |a, b| {
+        return Ok(Box::new(move |a: &Leaf, b: &Leaf| {
             for s in &spec {
                 let idx = s.unsigned_abs() as usize - 1;
-                let ord = cmp_value(&a[idx], &b[idx], *s < 0);
+                let ord = cmp_value(&a.key[idx], &b.key[idx], *s < 0);
                 if ord != std::cmp::Ordering::Equal {
                     return ord;
                 }
@@ -719,23 +963,32 @@ fn leaf_comparator<'a>(
         return Err("#VALUE!".into());
     }
     if idx <= field_cols {
-        return Ok(Box::new(move |a, b| {
-            cmp_value(&a[idx - 1], &b[idx - 1], s < 0).then_with(|| default_cmp(a, b))
+        return Ok(Box::new(move |a: &Leaf, b: &Leaf| {
+            cmp_value(&a.key[idx - 1], &b.key[idx - 1], s < 0).then_with(|| default_cmp(a, b))
         }));
     }
     let vc = idx - field_cols - 1;
-    Ok(Box::new(move |a, b| {
+    let cache: RefCell<HashMap<Vec<KeyId>, CellValue>> = RefCell::new(HashMap::new());
+    Ok(Box::new(move |a: &Leaf, b: &Leaf| {
         // Hierarchy is preserved: parents stay in ascending
         // order and the value sort applies within the deepest
         // parent, so subtotal runs stay contiguous.
-        let parents = a.len().saturating_sub(1);
+        let parents = a.key.len().saturating_sub(1);
         for i in 0..parents {
-            let ord = cmp_value(&a[i], &b[i], false);
+            let ord = cmp_value(&a.key[i], &b.key[i], false);
             if ord != std::cmp::Ordering::Equal {
                 return ord;
             }
         }
-        cmp_value(&value_key(a, vc), &value_key(b, vc), s < 0).then_with(|| default_cmp(a, b))
+        let key_of = |leaf: &Leaf| -> CellValue {
+            if let Some(hit) = cache.borrow().get(leaf.ids.as_slice()) {
+                return hit.clone();
+            }
+            let value = value_key(&leaf.ids, vc);
+            cache.borrow_mut().insert(leaf.ids.clone(), value.clone());
+            value
+        };
+        cmp_value(&key_of(a), &key_of(b), s < 0).then_with(|| default_cmp(a, b))
     }))
 }
 
@@ -780,19 +1033,42 @@ pub fn groupby(
     let (depth, totals_first) =
         resolve_depth(opts.total_depth, levels, opts.field_relationship == 0)?;
     let records = &prep.records;
-    let all: Vec<&Record> = records.iter().collect();
+    let index = build_index(records);
+    let mut leaves = leaf_groups(records, false);
+    let agg_cols = values.width().saturating_mul(funcs.len());
+    let header_rows = usize::from(prep.show_headers || funcs.len() > 1);
+    // Lower-bound output size (leaves + grand total; subtotal
+    // entries only add rows) refused before sorting or
+    // materialising anything.
+    check_output(
+        header_rows + leaves.len() + usize::from(depth >= 1),
+        levels + agg_cols,
+    )?;
     let cmp = leaf_comparator(
         &opts.sort_order,
         opts.sort_is_vector,
         levels,
         values.width(),
-        |leaf, vc| {
-            let set = select(records, leaf, &[]);
-            let vals: Vec<CellValue> = set.iter().map(|r| r.values[vc].clone()).collect();
-            aggregate(funcs[0], &vals, &[])
-        },
+        make_value_key(records, &index, funcs[0], false),
     )?;
-    let entries = build_entries(leaf_groups(records, false), depth, totals_first, cmp);
+    leaves.sort_by(|a, b| cmp(a, b));
+    // Exact entry count (subtotal runs included, bounded
+    // by leaves x levels) refused before any subtotal
+    // entry is materialised.
+    check_output(header_rows + entry_count(&leaves, depth), levels + agg_cols)?;
+    let entries = build_entries(leaves, depth, totals_first);
+    // PERCENTOF in GROUPBY divides by the grand total;
+    // denominator once, not per entry.
+    let percent: Option<Vec<Result<f64, String>>> = if funcs.contains(&Agg::PercentOf) {
+        let all: Vec<&Record> = records.iter().collect();
+        Some(
+            (0..values.width())
+                .map(|vc| percent_denom(&all, vc))
+                .collect(),
+        )
+    } else {
+        None
+    };
     let subtotals_present = entries.iter().any(|e| e.kind == EntryKind::Subtotal);
     let mut rows: Vec<Vec<CellValue>> = Vec::new();
     // Header row: shown field headers, or the function-name
@@ -817,9 +1093,9 @@ pub fn groupby(
         rows.push(header);
     }
     for entry in &entries {
-        let set = select(records, &entry.prefix, &[]);
+        let set = select_refs(records, &index, &entry.ids, &[]);
         let mut row = entry_label(entry, levels, subtotals_present);
-        row.extend(agg_cells(&set, &all, values.width(), funcs));
+        row.extend(agg_cells(&set, percent.as_deref(), values.width(), funcs));
         rows.push(row);
     }
     ArrayGrid::new(rows)
@@ -864,33 +1140,54 @@ pub fn pivotby(
     let (row_depth, row_first) = resolve_depth(opts.row_total_depth, row_levels, true)?;
     let (col_depth, col_first) = resolve_depth(opts.col_total_depth, col_levels, true)?;
     let records = &prep.records;
-    let all: Vec<&Record> = records.iter().collect();
+    let index = build_index(records);
+    let agg_cols = values.width().saturating_mul(funcs.len());
+    let mut row_leaves = leaf_groups(records, false);
+    let mut col_leaves = leaf_groups(records, true);
+    let header_rows = usize::from(prep.show_headers) + 1 + usize::from(agg_cols > 1);
+    // Lower-bound output size refused before sorting or
+    // materialising: diagonal records make row leaves x
+    // column leaves x agg_cols arbitrarily larger than any
+    // single capped input grid.
+    check_output(
+        header_rows + row_leaves.len() + usize::from(row_depth >= 1),
+        row_levels + col_leaves.len().saturating_mul(agg_cols),
+    )?;
     let row_cmp = leaf_comparator(
         &opts.row_sort_order,
         opts.row_sort_is_vector,
         row_levels,
         values.width(),
-        |leaf, vc| {
-            let set = select(records, leaf, &[]);
-            let vals: Vec<CellValue> = set.iter().map(|r| r.values[vc].clone()).collect();
-            aggregate(funcs[0], &vals, &[])
-        },
+        make_value_key(records, &index, funcs[0], false),
     )?;
     let col_cmp = leaf_comparator(
         &opts.col_sort_order,
         opts.col_sort_is_vector,
         col_levels,
         values.width(),
-        |leaf, vc| {
-            let set = select(records, &[], leaf);
-            let vals: Vec<CellValue> = set.iter().map(|r| r.values[vc].clone()).collect();
-            aggregate(funcs[0], &vals, &[])
-        },
+        make_value_key(records, &index, funcs[0], true),
     )?;
-    let row_entries = build_entries(leaf_groups(records, false), row_depth, row_first, row_cmp);
-    let col_entries = build_entries(leaf_groups(records, true), col_depth, col_first, col_cmp);
+    row_leaves.sort_by(|a, b| row_cmp(a, b));
+    col_leaves.sort_by(|a, b| col_cmp(a, b));
+    // Exact entry counts on both axes (subtotal runs
+    // included, each bounded by leaves x levels) refused
+    // before any subtotal entry is materialised.
+    check_output(
+        header_rows + entry_count(&row_leaves, row_depth),
+        row_levels + entry_count(&col_leaves, col_depth).saturating_mul(agg_cols),
+    )?;
+    let row_entries = build_entries(row_leaves, row_depth, row_first);
+    let col_entries = build_entries(col_leaves, col_depth, col_first);
     let row_subtotals = row_entries.iter().any(|e| e.kind == EntryKind::Subtotal);
-    let agg_cols = values.width() * funcs.len();
+    // PERCENTOF denominators memoised per distinct base
+    // prefix pair; other aggregators never select a base.
+    // Nested maps keyed by each axis's ids so a lookup
+    // borrows both slices: cloning the base key per
+    // output cell made percent tables quadratic in key
+    // size. Keys are cloned only on a miss (once per
+    // distinct base).
+    let mut percent_cache: HashMap<Vec<KeyId>, HashMap<Vec<KeyId>, Vec<Result<f64, String>>>> =
+        HashMap::new();
 
     let mut rows: Vec<Vec<CellValue>> = Vec::new();
     // Field-header row (only when headers are shown): row
@@ -968,7 +1265,7 @@ pub fn pivotby(
     for row_entry in &row_entries {
         let mut row = entry_label(row_entry, row_levels, row_subtotals);
         for col_entry in &col_entries {
-            let set = select(records, &row_entry.prefix, &col_entry.prefix);
+            let set = select_refs(records, &index, &row_entry.ids, &col_entry.ids);
             if set.is_empty()
                 && row_entry.kind == EntryKind::Leaf
                 && col_entry.kind == EntryKind::Leaf
@@ -977,34 +1274,54 @@ pub fn pivotby(
                 row.resize(row.len() + agg_cols, CellValue::Empty);
                 continue;
             }
-            let base: Vec<&Record> = match opts.relative_to {
-                1 => select(records, &row_entry.prefix, &[]),
-                2 => all.clone(),
-                3 => {
-                    let parent = parent_prefix(&col_entry.prefix);
-                    select(records, &row_entry.prefix, &parent)
+            let percent: Option<&[Result<f64, String>]> = if funcs.contains(&Agg::PercentOf) {
+                let empty: &[KeyId] = &[];
+                let base: (&[KeyId], &[KeyId]) = match opts.relative_to {
+                    1 => (&row_entry.ids, empty),
+                    2 => (empty, empty),
+                    3 => (&row_entry.ids, parent_ids(&col_entry.ids)),
+                    4 => (parent_ids(&row_entry.ids), &col_entry.ids),
+                    _ => (empty, &col_entry.ids),
+                };
+                if !percent_cache
+                    .get(base.0)
+                    .is_some_and(|by_col| by_col.contains_key(base.1))
+                {
+                    let base_set = select_refs(records, &index, base.0, base.1);
+                    let denoms: Vec<Result<f64, String>> = (0..values.width())
+                        .map(|vc| percent_denom(&base_set, vc))
+                        .collect();
+                    percent_cache
+                        .entry(base.0.to_vec())
+                        .or_default()
+                        .insert(base.1.to_vec(), denoms);
                 }
-                4 => {
-                    let parent = parent_prefix(&row_entry.prefix);
-                    select(records, &parent, &col_entry.prefix)
-                }
-                _ => select(records, &[], &col_entry.prefix),
+                Some(
+                    percent_cache
+                        .get(base.0)
+                        .and_then(|by_col| by_col.get(base.1))
+                        .expect("just inserted")
+                        .as_slice(),
+                )
+            } else {
+                None
             };
-            row.extend(agg_cells(&set, &base, values.width(), funcs));
+            row.extend(agg_cells(&set, percent, values.width(), funcs));
         }
         rows.push(row);
     }
     ArrayGrid::new(rows)
 }
 
-/// Parent prefix for PERCENTOF relative_to 3/4: drop the
-/// deepest level; a single-level or grand prefix's parent is
-/// the grand total (empty prefix).
-fn parent_prefix(prefix: &[CellValue]) -> Vec<CellValue> {
-    if prefix.len() <= 1 {
-        Vec::new()
+/// Parent ids for PERCENTOF relative_to 3/4: drop the
+/// deepest level; a single-level or grand prefix's parent
+/// is the grand total (empty prefix). Borrowed slice of
+/// the entry's precomputed ids, never rebuilt.
+fn parent_ids(ids: &[KeyId]) -> &[KeyId] {
+    if ids.len() <= 1 {
+        &[]
     } else {
-        prefix[..prefix.len() - 1].to_vec()
+        &ids[..ids.len() - 1]
     }
 }
 
@@ -1298,6 +1615,37 @@ mod tests {
     }
 
     #[test]
+    fn mode_sngl_counting_keeps_ties_zero_sign_and_nan() {
+        // Pinning for the one-pass count: ties keep the first
+        // encountered value, -0.0 and 0.0 are one value (first
+        // spelling returned), and NaN never counts.
+        assert_eq!(
+            aggregate(Agg::ModeSngl, &[n(2.0), n(1.0), n(1.0), n(2.0)], &[]),
+            n(2.0),
+            "tie keeps first encountered"
+        );
+        match aggregate(Agg::ModeSngl, &[n(-0.0), n(0.0), n(1.0)], &[]) {
+            CellValue::Number(v) => {
+                assert_eq!(v, 0.0);
+                assert!(v.is_sign_negative(), "first spelling -0.0 kept");
+            }
+            other => panic!("expected number, got {other:?}"),
+        }
+        assert_eq!(
+            aggregate(
+                Agg::ModeSngl,
+                &[n(f64::NAN), n(f64::NAN), n(5.0), n(5.0)],
+                &[]
+            ),
+            n(5.0)
+        );
+        assert_eq!(
+            aggregate(Agg::ModeSngl, &[n(f64::NAN), n(f64::NAN)], &[]),
+            err("#N/A")
+        );
+    }
+
+    #[test]
     fn mismatched_heights_and_bad_options_refuse() {
         let (region, _, amount) = sales();
         let short = grid(vec![vec![n(1.0)]]);
@@ -1321,5 +1669,126 @@ mod tests {
             groupby(&region, &amount, &[Agg::Sum], &opts).unwrap_err(),
             "#VALUE!"
         );
+    }
+
+    #[test]
+    fn chief2211_pivotby_product_refuses_before_materialising() {
+        // Diagonal records: 1,000 row keys x 1,000 column
+        // keys, values 1,000x100, 32 aggregators. Every input
+        // grid is cap-legal; the output product is billions
+        // of cells and must refuse from dimensions alone.
+        let rows = grid((0..1000).map(|i| vec![n(i as f64)]).collect());
+        let cols = grid((0..1000).map(|i| vec![n(i as f64)]).collect());
+        let values = grid(
+            (0..1000)
+                .map(|_| (0..100).map(|_| n(1.0)).collect())
+                .collect(),
+        );
+        let funcs = vec![Agg::Sum; 32];
+        assert_eq!(
+            pivotby(
+                &rows,
+                Some(&cols),
+                &values,
+                &funcs,
+                &PivotOptions::default()
+            )
+            .unwrap_err(),
+            "#VALUE!"
+        );
+        // GROUPBY with 50k distinct keys: output rows alone
+        // pass the spill cap, refused before per-entry scans.
+        let rows = grid((0..50_000).map(|i| vec![n(i as f64)]).collect());
+        let values = grid((0..50_000).map(|_| vec![n(1.0)]).collect());
+        assert_eq!(
+            groupby(&rows, &values, &[Agg::Sum], &GroupOptions::default()).unwrap_err(),
+            "#VALUE!"
+        );
+        // Value-sorted GROUPBY still orders by aggregate.
+        let rows = grid(vec![vec![t("a")], vec![t("b")], vec![t("a")], vec![t("b")]]);
+        let values = grid(vec![
+            vec![n(1.0)],
+            vec![n(10.0)],
+            vec![n(1.0)],
+            vec![n(10.0)],
+        ]);
+        let opts = GroupOptions {
+            sort_order: Some(vec![-2]),
+            total_depth: Some(0),
+            ..Default::default()
+        };
+        let out = groupby(&rows, &values, &[Agg::Sum], &opts).unwrap();
+        assert_eq!(displays(&out)[0][0], "b");
+    }
+
+    #[test]
+    fn remy_2532_exact_subtotal_count_and_parent_percent_bases() {
+        // 24,000 leaves sharing both subtotal prefixes:
+        // exact entries are leaves + 2 subtotals + grand
+        // (24,003 rows x 4 cols, inside the spill cap),
+        // even though the leaves x levels upper bound
+        // would refuse. The exact count is checked before
+        // entries are built, without over-refusing.
+        let fields = grid(
+            (0..24_000)
+                .map(|i| vec![t("A"), t("B"), n(i as f64)])
+                .collect(),
+        );
+        let values = grid((0..24_000).map(|_| vec![n(1.0)]).collect());
+        let opts = GroupOptions {
+            field_headers: Some(0),
+            total_depth: Some(3),
+            ..Default::default()
+        };
+        let out = groupby(&fields, &values, &[Agg::Sum], &opts).unwrap();
+        assert_eq!(out.height(), 24_003);
+        let d = displays(&out);
+        assert_eq!(d[24_000], vec!["A", "B Total", "", "24000"]);
+        assert_eq!(d[24_001], vec!["A Total", "", "", "24000"]);
+        assert_eq!(d[24_002], vec!["Grand Total", "", "", "24000"]);
+
+        // PERCENTOF parent bases (relative_to 3/4) over
+        // multi-level keys, via borrowed parent id slices.
+        let rows = grid(vec![
+            vec![t("North"), t("Pen")],
+            vec![t("North"), t("Book")],
+            vec![t("South"), t("Pen")],
+            vec![t("North"), t("Pen")],
+        ]);
+        let cols = grid(vec![
+            vec![t("2025"), t("Q1")],
+            vec![t("2025"), t("Q2")],
+            vec![t("2025"), t("Q1")],
+            vec![t("2025"), t("Q2")],
+        ]);
+        let vals = grid(vec![
+            vec![n(10.0)],
+            vec![n(30.0)],
+            vec![n(20.0)],
+            vec![n(10.0)],
+        ]);
+        let base = PivotOptions {
+            field_headers: Some(0),
+            row_total_depth: Some(0),
+            col_total_depth: Some(0),
+            ..Default::default()
+        };
+        // 3: parent column (2025) within the row leaf:
+        // North/Pen Q1 is 10 of North/Pen's 2025 total 20.
+        let opts = PivotOptions {
+            relative_to: 3,
+            ..base.clone()
+        };
+        let out = pivotby(&rows, Some(&cols), &vals, &[Agg::PercentOf], &opts).unwrap();
+        assert_eq!(displays(&out)[2], vec!["North", "Pen", "0.5", "0.5"]);
+        // 4: parent row (North) within the column leaf:
+        // North/Book Q2 is 30 of North Q2's 40.
+        let opts = PivotOptions {
+            relative_to: 4,
+            ..base
+        };
+        let out = pivotby(&rows, Some(&cols), &vals, &[Agg::PercentOf], &opts).unwrap();
+        assert_eq!(displays(&out)[1], vec!["North", "Book", "", "0.75"]);
+        assert_eq!(displays(&out)[2], vec!["North", "Pen", "1", "0.25"]);
     }
 }

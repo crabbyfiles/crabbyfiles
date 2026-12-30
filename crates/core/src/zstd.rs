@@ -790,6 +790,7 @@ fn decode_compressed_block(
     state: &mut FrameState,
     out: &mut Vec<u8>,
     frame_start: usize,
+    max_output: usize,
 ) -> Result<()> {
     let block_start_len = out.len();
     let (literals, literals_len) = decode_literals(block, state)?;
@@ -954,7 +955,7 @@ fn decode_compressed_block(
         if offset > out.len() - frame_start {
             return Err(invalid("zstd offset beyond decoded data"));
         }
-        if out.len() + match_length > MAX_OUTPUT {
+        if out.len() + match_length > max_output {
             return Err(invalid("zstd output too large"));
         }
         // Byte-by-byte copy handles overlapping matches.
@@ -990,7 +991,7 @@ fn check_block_size(size: usize, state: &FrameState) -> Result<()> {
 
 // ---------- frames ----------
 
-fn decode_frame(data: &[u8], out: &mut Vec<u8>) -> Result<usize> {
+fn decode_frame(data: &[u8], out: &mut Vec<u8>, max_output: usize) -> Result<usize> {
     // Caller verified the magic.
     let mut pos = 4usize;
     let descriptor = *data
@@ -1061,7 +1062,7 @@ fn decode_frame(data: &[u8], out: &mut Vec<u8>) -> Result<usize> {
         window_size = content_size.unwrap_or(0);
     }
     if let Some(size) = content_size {
-        if size > MAX_OUTPUT as u64 {
+        if size > max_output.saturating_sub(out.len()) as u64 {
             return Err(invalid("zstd content too large"));
         }
     }
@@ -1118,12 +1119,13 @@ fn decode_frame(data: &[u8], out: &mut Vec<u8>) -> Result<usize> {
                     &mut state,
                     out,
                     frame_start,
+                    max_output,
                 )?;
                 pos += block_size;
             }
             _ => return Err(invalid("zstd reserved block type")),
         }
-        if out.len() > MAX_OUTPUT {
+        if out.len() > max_output {
             return Err(invalid("zstd output too large"));
         }
         if last {
@@ -1155,9 +1157,17 @@ fn decode_frame(data: &[u8], out: &mut Vec<u8>) -> Result<usize> {
 /// Decode a complete zstd stream, including concatenated and skippable
 /// frames. Trailing garbage is an error.
 pub fn decode_zstd(data: &[u8]) -> Result<Vec<u8>> {
+    decode_zstd_capped(data, MAX_OUTPUT as u64)
+}
+
+/// [`decode_zstd`] with the cumulative output cap enforced
+/// during decoding (declared frame sizes past the remaining
+/// cap refuse before their blocks decode).
+pub fn decode_zstd_capped(data: &[u8], max_output: u64) -> Result<Vec<u8>> {
     if data.is_empty() {
         return Err(invalid("zstd empty input"));
     }
+    let max_output = usize::try_from(max_output.min(MAX_OUTPUT as u64)).unwrap_or(MAX_OUTPUT);
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < data.len() {
@@ -1175,7 +1185,7 @@ pub fn decode_zstd(data: &[u8]) -> Result<Vec<u8>> {
             }
             pos += 8 + size;
         } else if magic == MAGIC {
-            pos += decode_frame(&data[pos..], &mut out)?;
+            pos += decode_frame(&data[pos..], &mut out, max_output)?;
         } else {
             return Err(invalid("zstd frame magic"));
         }
@@ -1352,5 +1362,12 @@ mod tests {
             m[i] ^= (state >> 24) as u8 | 1;
             let _ = decode_zstd(&m);
         }
+    }
+
+    #[test]
+    fn chief1011_zstd_capped() {
+        let data = fixture(include_str!("zstd_fixture_text.hex"));
+        assert!(decode_zstd_capped(&data, 16).is_err());
+        assert_eq!(decode_zstd_capped(&data, 1 << 20).unwrap(), text());
     }
 }

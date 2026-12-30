@@ -55,7 +55,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::url::parse_absolute;
+use crate::url::{parse_absolute, ParsedUrl};
 
 /// Secure context for service workers: https anywhere, http
 /// only on localhost / loopback. `file:`/`data:`/`crabby:`
@@ -125,13 +125,54 @@ fn directory_of(path: &str) -> &str {
     }
 }
 
+/// Resolve a `Service-Worker-Allowed` header value against
+/// the script URL, returning the maximum scope path. The
+/// spec parses the value as a URL with the script URL as
+/// base, so absolute paths (`/app`, `/`), relative paths
+/// (`../`, `./`, `sub`) and same-origin absolute URLs are
+/// all legal. `None` (header ignored, script directory
+/// stays the maximum) for the empty value and for anything
+/// unsafe to honour: a cross-origin target (absolute or
+/// protocol-relative), query/fragment, backslash, whitespace or
+/// control characters. Dot segments are normalized by the
+/// URL parser, so `../` from `/app/sw.js` is `/` and
+/// `%2e%2e/` cannot smuggle a different path past the
+/// prefix test.
+fn resolve_allowed_scope(allowed: &str, script: &ParsedUrl, script_dir: &str) -> Option<String> {
+    let allowed = allowed.trim();
+    if allowed.is_empty()
+        || allowed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '?' | '#'))
+    {
+        return None;
+    }
+    let candidate = if allowed.contains("://") {
+        allowed.to_string()
+    } else if let Some(rest) = allowed.strip_prefix("//") {
+        format!("{}://{}", script.scheme, rest)
+    } else if allowed.starts_with('/') {
+        format!("{}{}", script.origin(), allowed)
+    } else {
+        format!("{}{}{}", script.origin(), script_dir, allowed)
+    };
+    let resolved = parse_absolute(&candidate)?;
+    if resolved.origin() != script.origin()
+        || resolved.query.is_some()
+        || resolved.fragment.is_some()
+    {
+        return None;
+    }
+    Some(resolved.path)
+}
+
 /// Validate a `navigator.serviceWorker.register(script, {scope})`
 /// call the way the spec's Register algorithm does, minus the
 /// fetch itself: secure context, same-origin script, default
 /// scope = script directory, explicit scope must be
 /// same-origin and no wider than the script directory unless
-/// `service_worker_allowed` (the response header value, a
-/// path) widens the maximum scope.
+/// `service_worker_allowed` (the response header value,
+/// resolved against the script URL) moves the maximum scope.
 pub fn validate_registration(
     page_url: &str,
     script_url: &str,
@@ -150,14 +191,32 @@ pub fn validate_registration(
         return Err(SwError::CrossOriginScript);
     }
     // Maximum scope path: script directory, or the
-    // Service-Worker-Allowed path when it is a prefix of it.
+    // Service-Worker-Allowed value resolved against the
+    // script URL the way the spec parses it. That makes
+    // "/app" (no trailing slash; scope matching is a path
+    // prefix test) and "../" (relative to the script
+    // directory) legal widenings, as they are in other
+    // browsers. chief1111's guard stays for the unsafe
+    // spellings: an empty value must not widen scope to
+    // root (every path starts with ""), and a value that
+    // resolves cross-origin, or carries a query, fragment,
+    // backslash, whitespace or controls, is ignored rather
+    // than honoured -- the script directory remains the
+    // maximum, so a wider explicit scope still fails.
     let script_dir = directory_of(&script.path).to_string();
-    let max_scope_path = match service_worker_allowed {
-        Some(allowed) if script_dir.starts_with(allowed) => allowed.to_string(),
-        _ => script_dir.clone(),
-    };
+    let max_scope_path = service_worker_allowed
+        .and_then(|allowed| resolve_allowed_scope(allowed, &script, &script_dir))
+        .unwrap_or_else(|| script_dir.clone());
     let scope_path = match scope {
-        None => script_dir,
+        None => {
+            // A valid header can also narrow the maximum
+            // below the script directory; the default scope
+            // is then wider than allowed, as in the spec.
+            if !script_dir.starts_with(&max_scope_path) {
+                return Err(SwError::ScopeTooWide);
+            }
+            script_dir
+        }
         Some(scope_url) => {
             let scope =
                 parse_absolute(scope_url).ok_or_else(|| SwError::BadUrl(scope_url.into()))?;
@@ -718,6 +777,21 @@ pub const MAX_SYNC_TAGS: usize = 64;
 pub const MAX_SYNC_TAG_CHARS: usize = 256;
 pub const SERVICE_WORKERS_FILE: &str = "service-workers.txt";
 const MAX_SW_FILE_BYTES: u64 = 96 * 1024 * 1024;
+/// Aggregate serialized budget across ALL origins and worker
+/// scripts. Per-origin caps alone cannot bound the file: one
+/// origin at the 64 MiB body cap hex-encodes to 128 MiB, over
+/// the 96 MiB load bound, so `save()` could write a file
+/// `open_service_workers` then refuses whole (every
+/// registration and cache lost). Mutations that would push
+/// the estimated serialized size past this budget are refused
+/// (cache_put / register) or skipped (load), keeping save and
+/// load symmetric. Margin covers line framing not estimated.
+pub const MAX_SW_SERIALIZED_BYTES: usize = 92 * 1024 * 1024;
+/// Aggregate cache entries across all origins (per-origin cap
+/// times unbounded origins was likewise unbounded).
+pub const MAX_CACHE_ENTRIES_TOTAL: usize = 16_384;
+/// Origins holding Cache Storage (empty storages included).
+pub const MAX_CACHE_ORIGINS: usize = 512;
 
 // ------------------------------------------------------------------
 // Process-wide store: registrations + Cache Storage + claimed
@@ -806,13 +880,80 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    // chief1111: byte-wise; slicing &text[i..i+2] panicked
+    // on non-ASCII crafted state at a UTF-8 boundary.
+    let bytes = text.as_bytes();
+    if bytes.len() % 2 != 0 {
         return None;
     }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    bytes
+        .chunks_exact(2)
+        .map(|pair| Some(digit(pair[0])? * 16 + digit(pair[1])?))
         .collect()
+}
+
+/// Length of `escape_field(s)` without building it.
+fn escaped_len(s: &str) -> usize {
+    s.len()
+        + s.bytes()
+            .filter(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r'))
+            .count()
+}
+
+/// Estimated serialized size of one cache entry line: origin,
+/// cache name and URL escaped, headers escaped, body hex
+/// (2 chars/byte), plus framing.
+fn entry_serialized_len(origin: &str, name: &str, url: &str, resp: &CachedResponse) -> usize {
+    escaped_len(origin)
+        + escaped_len(name)
+        + escaped_len(url)
+        + resp
+            .headers
+            .iter()
+            .map(|(n, v)| escaped_len(n) + escaped_len(v) + 2)
+            .sum::<usize>()
+        + resp.body.len() * 2
+        + 32
+}
+
+impl SwStore {
+    /// Estimated bytes `save()` would write for registrations,
+    /// claims, preload/sync lines and every origin's caches.
+    fn serialized_estimate(&self) -> usize {
+        let mut total = 0usize;
+        for reg in self.registry.registrations() {
+            for worker in [&reg.installing, &reg.waiting, &reg.active]
+                .into_iter()
+                .flatten()
+            {
+                total += escaped_len(&reg.scope)
+                    + escaped_len(&worker.script_url)
+                    + escaped_len(&worker.script_source)
+                    + 64;
+            }
+            total += escaped_len(&reg.scope) + escaped_len(&reg.navigation_preload_header) + 32;
+            for tag in &reg.sync_tags {
+                total += escaped_len(&reg.scope) + escaped_len(tag) + 16;
+            }
+        }
+        for scope in &self.claimed {
+            total += escaped_len(scope) + 16;
+        }
+        for (origin, storage) in &self.caches {
+            for cache in storage.caches_snapshot() {
+                total += escaped_len(origin) + escaped_len(&cache.name) + 16;
+                for (url, resp) in cache.entries_snapshot() {
+                    total += entry_serialized_len(origin, &cache.name, &url, &resp);
+                }
+            }
+        }
+        total
+    }
+
+    fn total_cache_entries(&self) -> usize {
+        self.caches.values().map(|s| s.entry_count()).sum()
+    }
 }
 
 fn state_name(state: WorkerState) -> &'static str {
@@ -905,6 +1046,13 @@ impl SwStore {
                 }
             }
         }
+        if text.len() as u64 > MAX_SW_FILE_BYTES {
+            // Should be unreachable given the aggregate budget
+            // enforced on mutation/load; if some path slipped
+            // past, keeping the previous loadable file beats
+            // replacing it with one load refuses whole.
+            return;
+        }
         let tmp = dir.join("service-workers.txt.tmp");
         let target = dir.join(SERVICE_WORKERS_FILE);
         let write = (|| -> std::io::Result<()> {
@@ -942,7 +1090,8 @@ pub fn open_service_workers(dir: &std::path::Path) -> std::io::Result<()> {
     };
     let read = (|| -> std::io::Result<String> {
         use std::io::Read as _;
-        let file = std::fs::File::open(dir.join(SERVICE_WORKERS_FILE))?;
+        let file =
+            foundation::fs::open_regular_nonblocking(&dir.join(SERVICE_WORKERS_FILE), false)?;
         let mut buf = Vec::new();
         file.take(MAX_SW_FILE_BYTES + 1).read_to_end(&mut buf)?;
         if buf.len() as u64 > MAX_SW_FILE_BYTES {
@@ -978,6 +1127,11 @@ pub fn open_service_workers(dir: &std::path::Path) -> std::io::Result<()> {
                         };
                         let source = unescape_field(fields[6]);
                         if source.len() > MAX_WORKER_SCRIPT_BYTES || !is_secure_context(&scope) {
+                            continue;
+                        }
+                        if loaded.serialized_estimate() + escaped_len(&source) + escaped_len(&scope)
+                            > MAX_SW_SERIALIZED_BYTES
+                        {
                             continue;
                         }
                         loaded.registry.next_id += 1;
@@ -1047,7 +1201,8 @@ pub fn open_service_workers(dir: &std::path::Path) -> std::io::Result<()> {
                             .iter_mut()
                             .find(|r| r.scope == scope)
                         {
-                            if tag.chars().count() <= MAX_SYNC_TAG_CHARS
+                            if tag.chars().take(MAX_SYNC_TAG_CHARS + 1).count()
+                                <= MAX_SYNC_TAG_CHARS
                                 && reg.sync_tags.len() < MAX_SYNC_TAGS
                                 && !reg.sync_tags.contains(&tag)
                             {
@@ -1058,7 +1213,11 @@ pub fn open_service_workers(dir: &std::path::Path) -> std::io::Result<()> {
                     Some("CACHE") if fields.len() == 3 => {
                         let origin = unescape_field(fields[1]);
                         let name = unescape_field(fields[2]);
-                        let _ = loaded.caches.entry(origin).or_default().open(&name);
+                        if loaded.caches.contains_key(&origin)
+                            || loaded.caches.len() < MAX_CACHE_ORIGINS
+                        {
+                            let _ = loaded.caches.entry(origin).or_default().open(&name);
+                        }
                     }
                     Some("ENTRY") if fields.len() == 7 => {
                         let origin = unescape_field(fields[1]);
@@ -1081,6 +1240,25 @@ pub fn open_service_workers(dir: &std::path::Path) -> std::io::Result<()> {
                         let Some(body) = hex_decode(fields[6]) else {
                             continue;
                         };
+                        if !loaded.caches.contains_key(&origin)
+                            && loaded.caches.len() >= MAX_CACHE_ORIGINS
+                        {
+                            continue;
+                        }
+                        if loaded.total_cache_entries() >= MAX_CACHE_ENTRIES_TOTAL {
+                            continue;
+                        }
+                        let candidate = CachedResponse {
+                            status,
+                            headers: headers.clone(),
+                            body: body.clone(),
+                        };
+                        if loaded.serialized_estimate()
+                            + entry_serialized_len(&origin, &name, &url, &candidate)
+                            > MAX_SW_SERIALIZED_BYTES
+                        {
+                            continue;
+                        }
                         let storage = loaded.caches.entry(origin).or_default();
                         if storage.bytes() + body.len() > MAX_CACHE_BYTES_PER_ORIGIN
                             || storage.entry_count() >= MAX_CACHE_ENTRIES_PER_ORIGIN
@@ -1127,6 +1305,11 @@ pub fn sw_register(
         return Err(format!(
             "service worker registration limit reached ({MAX_REGISTRATIONS})"
         ));
+    }
+    if store.serialized_estimate() + escaped_len(&script_source) + escaped_len(&request.scope)
+        > MAX_SW_SERIALIZED_BYTES
+    {
+        return Err("service worker storage budget exceeded (aggregate)".into());
     }
     let hash = hash_script(script_source.as_bytes());
     let outcome = store
@@ -1301,6 +1484,11 @@ pub fn clear_service_workers_for_origin(origin: &str) -> (usize, usize) {
 
 pub fn cache_storage_open(origin: &str, name: &str) -> Result<(), String> {
     let mut store = lock_sw();
+    if !store.caches.contains_key(origin) && store.caches.len() >= MAX_CACHE_ORIGINS {
+        return Err(format!(
+            "Cache Storage quota exceeded ({MAX_CACHE_ORIGINS} origins)"
+        ));
+    }
     store
         .caches
         .entry(origin.to_string())
@@ -1381,11 +1569,16 @@ pub fn cache_put(
     response: CachedResponse,
 ) -> Result<(), String> {
     let mut store = lock_sw();
-    let storage = store.caches.entry(origin.to_string()).or_default();
-    let replaced = storage
-        .get(name)
-        .and_then(|c| c.match_url(url, false))
-        .map(|old| url.len() + old.body.len())
+    let replaced = store
+        .caches
+        .get(origin)
+        .map(|storage| {
+            storage
+                .get(name)
+                .and_then(|c| c.match_url(url, false))
+                .map(|old| url.len() + old.body.len())
+        })
+        .flatten()
         .unwrap_or(0);
     let added = url.len()
         + response.body.len()
@@ -1394,14 +1587,50 @@ pub fn cache_put(
             .iter()
             .map(|(n, v)| n.len() + v.len())
             .sum::<usize>();
-    if storage.bytes() - replaced.min(storage.bytes()) + added > MAX_CACHE_BYTES_PER_ORIGIN {
+    let origin_bytes = store.caches.get(origin).map(|s| s.bytes()).unwrap_or(0);
+    if origin_bytes - replaced.min(origin_bytes) + added > MAX_CACHE_BYTES_PER_ORIGIN {
         return Err("Cache Storage quota exceeded (64 MiB per origin)".into());
     }
-    if replaced == 0 && storage.entry_count() >= MAX_CACHE_ENTRIES_PER_ORIGIN {
+    if replaced == 0
+        && store
+            .caches
+            .get(origin)
+            .map(|s| s.entry_count())
+            .unwrap_or(0)
+            >= MAX_CACHE_ENTRIES_PER_ORIGIN
+    {
         return Err(format!(
             "Cache Storage quota exceeded ({MAX_CACHE_ENTRIES_PER_ORIGIN} entries per origin)"
         ));
     }
+    // Aggregate bounds across origins: total entries, origin
+    // count, and the serialized-file budget (hex bodies make
+    // the per-origin byte cap alone exceed the load bound).
+    if !store.caches.contains_key(origin) && store.caches.len() >= MAX_CACHE_ORIGINS {
+        return Err(format!(
+            "Cache Storage quota exceeded ({MAX_CACHE_ORIGINS} origins)"
+        ));
+    }
+    if replaced == 0 && store.total_cache_entries() >= MAX_CACHE_ENTRIES_TOTAL {
+        return Err(format!(
+            "Cache Storage quota exceeded ({MAX_CACHE_ENTRIES_TOTAL} entries total)"
+        ));
+    }
+    let replaced_serialized = store
+        .caches
+        .get(origin)
+        .and_then(|s| s.get(name))
+        .and_then(|c| c.match_url(url, false))
+        .map(|old| entry_serialized_len(origin, name, url, old))
+        .unwrap_or(0);
+    let added_serialized = entry_serialized_len(origin, name, url, &response);
+    if store.serialized_estimate() - replaced_serialized.min(store.serialized_estimate())
+        + added_serialized
+        > MAX_SW_SERIALIZED_BYTES
+    {
+        return Err("Cache Storage quota exceeded (aggregate storage budget)".into());
+    }
+    let storage = store.caches.entry(origin.to_string()).or_default();
     storage.open(name)?.put(method, url, response)?;
     store.save();
     Ok(())
@@ -1637,7 +1866,7 @@ pub fn sw_registration_by_scope(scope: &str) -> Option<Registration> {
 /// Background sync: register a tag (de-duplicated). Err on an
 /// unknown scope, an over-long tag, or the tag cap.
 pub fn sw_sync_register(scope: &str, tag: &str) -> Result<(), String> {
-    if tag.chars().count() > MAX_SYNC_TAG_CHARS {
+    if tag.chars().take(MAX_SYNC_TAG_CHARS + 1).count() > MAX_SYNC_TAG_CHARS {
         return Err("background sync tag is too long".into());
     }
     let mut store = lock_sw();
@@ -1768,6 +1997,82 @@ pub(crate) static SW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(())
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_empty_allowed_scope_and_hex_decode() {
+        assert_eq!(hex_decode("00ff"), Some(vec![0, 255]));
+        assert_eq!(hex_decode("\u{e9}\u{e9}"), None);
+        let req = validate_registration(
+            "https://e.com/app/page",
+            "https://e.com/app/sw.js",
+            Some("https://e.com/"),
+            Some(""),
+        );
+        assert!(req.is_err(), "{req:?}");
+    }
+
+    #[test]
+    fn chief2211_allowed_scope_spec_legal_values() {
+        let page = "https://e.com/app/page";
+        let script = "https://e.com/app/sw.js";
+        // "/app" without a trailing slash is spec-legal:
+        // scope matching is a path prefix test, so it also
+        // covers the "/apple/" prefix neighbour, exactly as
+        // in other browsers.
+        for scope in ["https://e.com/app/", "https://e.com/apple/"] {
+            let ok = validate_registration(page, script, Some(scope), Some("/app")).unwrap();
+            assert_eq!(ok.scope, scope);
+        }
+        assert_eq!(
+            validate_registration(page, script, Some("https://e.com/"), Some("/app")),
+            Err(SwError::ScopeTooWide)
+        );
+        // Relative values resolve against the script URL.
+        for allowed in ["../", "..", "../..", "%2e%2e/"] {
+            let ok =
+                validate_registration(page, script, Some("https://e.com/"), Some(allowed)).unwrap();
+            assert_eq!(ok.scope, "https://e.com/", "{allowed}");
+        }
+        // Same-origin absolute and protocol-relative values.
+        for allowed in ["https://e.com/", "//e.com/"] {
+            assert!(
+                validate_registration(page, script, Some("https://e.com/"), Some(allowed)).is_ok(),
+                "{allowed}"
+            );
+        }
+        // A valid header can narrow the maximum: the default
+        // scope is then too wide, a narrower one is fine.
+        assert_eq!(
+            validate_registration(page, script, None, Some("sub/")),
+            Err(SwError::ScopeTooWide)
+        );
+        assert!(
+            validate_registration(page, script, Some("https://e.com/app/sub/"), Some("sub/"))
+                .is_ok()
+        );
+        // Empty/unsafe values are ignored, never honoured:
+        // root scope stays refused, default scope still works.
+        for allowed in [
+            "",
+            "   ",
+            "https://evil.example/",
+            "//evil.example/",
+            "/?x=1",
+            "/#frag",
+            "\\",
+            "/ app/",
+        ] {
+            assert_eq!(
+                validate_registration(page, script, Some("https://e.com/"), Some(allowed)),
+                Err(SwError::ScopeTooWide),
+                "{allowed:?}"
+            );
+            assert!(
+                validate_registration(page, script, None, Some(allowed)).is_ok(),
+                "{allowed:?}"
+            );
+        }
+    }
 
     fn req(scope: &str, script: &str) -> RegistrationRequest {
         RegistrationRequest {
@@ -2194,5 +2499,45 @@ mod tests {
         let (clients, queued, tags) = sw_live_counts();
         assert_eq!((clients, queued, tags), (0, 0, 1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1711_aggregate_serialized_budget_covers_hex_bodies() {
+        // One origin at the per-origin body cap hex-encodes
+        // past the whole-file load bound: the aggregate budget
+        // must catch what the per-origin cap cannot.
+        let big = CachedResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: vec![0u8; MAX_CACHE_BYTES_PER_ORIGIN],
+        };
+        let len = entry_serialized_len("https://a.example", "c", "https://a.example/x", &big);
+        assert!(len > MAX_SW_SERIALIZED_BYTES);
+        assert!(MAX_SW_SERIALIZED_BYTES < MAX_SW_FILE_BYTES as usize);
+        // Estimate sums across origins, not per origin.
+        let mut store = SwStore::default();
+        for origin in ["https://a.example", "https://b.example"] {
+            let storage = store.caches.entry(origin.into()).or_default();
+            storage
+                .open("c")
+                .unwrap()
+                .put(
+                    "GET",
+                    "https://x.example/",
+                    CachedResponse {
+                        status: 200,
+                        headers: vec![("x-a".into(), "b".into())],
+                        body: vec![1u8; 1000],
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(store.total_cache_entries(), 2);
+        assert!(store.serialized_estimate() > 4000);
+        assert!(store.serialized_estimate() < MAX_SW_SERIALIZED_BYTES);
+        // Escaped-length estimate matches the real escaper.
+        for text in ["plain", "a\\tb", "x\ty\nz\rw", "\\\\"] {
+            assert_eq!(escaped_len(text), escape_field(text).len(), "{text:?}");
+        }
     }
 }

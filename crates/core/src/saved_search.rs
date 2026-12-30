@@ -38,6 +38,47 @@ use crate::library::Collection;
 use crate::search::SearchIndex;
 use crate::xattr::bplist;
 
+/// Input cap for every saved-search/library parser entry point.
+/// These files are small XML/plist documents; the app already
+/// bounds its read at the same size, and the parsers enforce it
+/// themselves so no caller can hand them an unbounded buffer to
+/// lossy-decode, scan, and retain as element text.
+const MAX_SAVED_SEARCH_BYTES: usize = 16 * 1024 * 1024;
+
+fn check_input_len(data: &[u8]) -> Result<(), String> {
+    if data.len() > MAX_SAVED_SEARCH_BYTES {
+        return Err("saved search file too large".into());
+    }
+    Ok(())
+}
+
+/// Bounded echo of hostile text for error messages and
+/// `unsupported` diagnostics: both are shown in the UI warning
+/// and may be logged, so a megabyte-long element/attribute/key
+/// name or clause value must not be copied into them whole (nor
+/// its control/bidi characters raw). Every diagnostic that
+/// names hostile input goes through here at construction;
+/// query/scope data itself is not truncated. Short names pass
+/// through unchanged.
+fn echo(s: &str) -> String {
+    const MAX_ECHO_CHARS: usize = 80;
+    let mut out: String = s
+        .chars()
+        .take(MAX_ECHO_CHARS)
+        .map(|c| {
+            if c.is_control() || crate::dup_detect::is_hostile_char(c) {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > MAX_ECHO_CHARS {
+        out.push_str("...");
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SavedSearchFormat {
     WindowsSearchMs,
@@ -114,6 +155,7 @@ impl SavedSearch {
 /// (saved searches carry their display name in the file name on
 /// both platforms).
 pub fn parse_saved_search(name_hint: &str, data: &[u8]) -> Result<SavedSearch, String> {
+    check_input_len(data)?;
     let lower = name_hint.to_ascii_lowercase();
     if lower.ends_with(".search-ms") || data.windows(14).any(|w| w == b"persistedQuery") {
         parse_search_ms(strip_ext(name_hint), data)
@@ -227,7 +269,7 @@ pub fn aqs_to_query(aqs: &str) -> (String, Vec<String>) {
         match key.as_str() {
             "kind" | "type" => match kind_to_query(value) {
                 Some(t) => terms.push(t.to_string()),
-                None => unsupported.push(format!("kind:{value}")),
+                None => unsupported.push(format!("kind:{}", echo(value))),
             },
             "ext" | "fileextension" | "extension" => {
                 let exts: Vec<&str> = value
@@ -236,18 +278,18 @@ pub fn aqs_to_query(aqs: &str) -> (String, Vec<String>) {
                     .filter(|e| !e.is_empty())
                     .collect();
                 if exts.is_empty() {
-                    unsupported.push(token.clone());
+                    unsupported.push(echo(token));
                 } else {
                     terms.push(format!("ext:{}", exts.join(";")));
                 }
             }
             "size" => match aqs_size_to_query(value) {
                 Some(t) => terms.push(t),
-                None => unsupported.push(token.clone()),
+                None => unsupported.push(echo(token)),
             },
             "datemodified" | "modified" | "date" => match aqs_date_to_query(value) {
                 Some(t) => terms.push(t),
-                None => unsupported.push(token.clone()),
+                None => unsupported.push(echo(token)),
             },
             "name" | "filename" => terms.push(format!("name:{}", q(value))),
             "folder" | "path" => terms.push(format!("path:{}", q(value))),
@@ -256,13 +298,18 @@ pub fn aqs_to_query(aqs: &str) -> (String, Vec<String>) {
                 // Core name index has no tag operator; tag filtering
                 // is a library concern. Name it, don't drop it.
                 unsupported.push(format!(
-                    "tag:{value} (tag filtering is not in the name index)"
+                    "tag:{} (tag filtering is not in the name index)",
+                    echo(value)
                 ));
             }
             "author" | "artist" | "album" | "title" | "subject" | "from" | "to" => {
-                unsupported.push(format!("{key}:{value} (metadata property)"));
+                unsupported.push(format!(
+                    "{}:{} (metadata property)",
+                    echo(&key),
+                    echo(value)
+                ));
             }
-            _ => unsupported.push(token.clone()),
+            _ => unsupported.push(echo(token)),
         }
     }
     (terms.join(" "), unsupported)
@@ -397,7 +444,7 @@ pub fn query_to_aqs(query: &str) -> (String, Vec<String>) {
         } else if let Some(rest) = token.strip_prefix("content:") {
             out.push(rest.to_string());
         } else if token.contains(':') || token.starts_with('!') {
-            unsupported.push(token);
+            unsupported.push(echo(&token));
         } else {
             out.push(token);
         }
@@ -469,7 +516,7 @@ fn split_spotlight_clauses(raw: &str) -> Vec<String> {
 
 fn translate_spotlight_clause(clause: &str) -> Result<Option<String>, String> {
     if let Some(rest) = clause.strip_prefix("||") {
-        return Err(format!("OR clause not expressible: {}", rest.trim()));
+        return Err(format!("OR clause not expressible: {}", echo(rest.trim())));
     }
     // key op value[flags]
     let ops = ["==", "!=", ">=", "<=", ">", "<"];
@@ -481,7 +528,7 @@ fn translate_spotlight_clause(clause: &str) -> Result<Option<String>, String> {
         }
     }
     let Some((at, op)) = split else {
-        return Err(format!("unrecognized Spotlight clause: {clause}"));
+        return Err(format!("unrecognized Spotlight clause: {}", echo(clause)));
     };
     let key = clause[..at].trim();
     let raw_value = clause[at + op.len()..].trim();
@@ -509,14 +556,16 @@ fn translate_spotlight_clause(clause: &str) -> Result<Option<String>, String> {
         "kMDItemTextContent" => Ok(Some(format!("content:{}", q(value.trim_matches('*'))))),
         "kMDItemContentTypeTree" | "kMDItemContentType" => match uti_to_query(&value) {
             Some(t) => Ok(Some(t.to_string())),
-            None => Err(format!("content type {value}")),
+            None => Err(format!("content type {}", echo(&value))),
         },
         "kMDItemKind" => match kind_to_query(&value) {
             Some(t) => Ok(Some(t.to_string())),
-            None => Err(format!("kind {value}")),
+            None => Err(format!("kind {}", echo(&value))),
         },
         "kMDItemFSSize" => {
-            let n: u64 = value.parse().map_err(|_| format!("size value {value:?}"))?;
+            let n: u64 = value
+                .parse()
+                .map_err(|_| format!("size value {:?}", echo(&value)))?;
             let core_op = match op {
                 "==" => "=",
                 "!=" => return Err(format!("size != {n}")),
@@ -527,15 +576,16 @@ fn translate_spotlight_clause(clause: &str) -> Result<Option<String>, String> {
         "kMDItemContentModificationDate" | "kMDItemFSCreationDate" => {
             spotlight_date_to_query(op, &value)
                 .map(Some)
-                .ok_or_else(|| format!("date clause {clause}"))
+                .ok_or_else(|| format!("date clause {}", echo(clause)))
         }
         "kMDItemUserTags" => Err(format!(
-            "tag:{value} (tag filtering is not in the name index)"
+            "tag:{} (tag filtering is not in the name index)",
+            echo(&value)
         )),
         "kMDItemAuthors" | "kMDItemTitle" | "kMDItemSubject" => {
-            Err(format!("{key} metadata clause"))
+            Err(format!("{} metadata clause", echo(key)))
         }
-        _ => Err(format!("Spotlight key {key}")),
+        _ => Err(format!("Spotlight key {}", echo(key))),
     }
 }
 
@@ -560,8 +610,13 @@ fn spotlight_date_to_query(op: &str, value: &str) -> Option<String> {
         };
     }
     // ISO date prefix YYYY-MM-DD.
-    if value.len() >= 10 && value.as_bytes().get(4) == Some(&b'-') {
-        let day = &value[..10];
+    if let Some(day) = value.get(..10).filter(|d| {
+        d.as_bytes().get(4) == Some(&b'-')
+            && d.bytes()
+                .enumerate()
+                .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+            && d.as_bytes().get(7) == Some(&b'-')
+    }) {
         return Some(match op {
             ">" | ">=" => format!("dm:>{day}"),
             "<" | "<=" => format!("dm:<{day}"),
@@ -574,6 +629,7 @@ fn spotlight_date_to_query(op: &str, value: &str) -> Option<String> {
 // ---- Bounded mini-XML ------------------------------------------------
 
 pub mod xml {
+    use super::echo;
     use std::collections::BTreeMap;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -623,9 +679,25 @@ pub mod xml {
         }
         let mut out = String::with_capacity(s.len());
         let mut rest = s;
+        // Cache the next ';' position (relative to `rest`):
+        // searching for it afresh per '&' is quadratic on
+        // text like "&&&&...;" (every search rescans to the
+        // one semicolon). `rest` only advances, so a cached
+        // semicolon stays valid until consumed/passed.
+        // Semantics are byte-identical to the rescan version,
+        // including unknown entities kept verbatim.
+        let mut next_semi: Option<Option<usize>> = None;
         while let Some(at) = rest.find('&') {
             out.push_str(&rest[..at]);
-            let Some(end) = rest[at..].find(';') else {
+            let semi = match next_semi {
+                // Cached semicolon at/after this '&': reuse.
+                // One before it (a stray ';' between entities)
+                // is stale; search afresh from here.
+                Some(Some(pos)) if pos >= at => Some(pos - at),
+                Some(None) => None,
+                _ => rest[at..].find(';'),
+            };
+            let Some(end) = semi else {
                 out.push_str(&rest[at..]);
                 return out;
             };
@@ -650,23 +722,58 @@ pub mod xml {
                     }
                 }
             }
-            rest = &rest[at + end + 1..];
+            let advance = at + end + 1;
+            next_semi = Some(rest[advance..].find(';').map(|pos| pos + advance));
+            // Rebase the cache onto the new `rest` below.
+            if let Some(Some(pos)) = next_semi {
+                next_semi = Some(Some(pos - advance));
+            }
+            rest = &rest[advance..];
         }
         out.push_str(rest);
         out
     }
 
     pub fn escape(s: &str) -> String {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
+        // One pass instead of four chained `replace` scans
+        // (each allocating a fresh string). Output identical:
+        // '&' is escaped in the same pass, so the '&' of an
+        // emitted "&lt;" is never re-escaped.
+        if !s.contains(['&', '<', '>', '"']) {
+            return s.to_string();
+        }
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                _ => out.push(c),
+            }
+        }
+        out
     }
 
     /// Parse one XML document. Comments, processing instructions,
     /// DOCTYPE (skipped wholesale — no entity expansion), and CDATA
     /// are handled; namespaces are kept as literal `prefix:name`.
+    /// The same input cap as every other parser entry point is
+    /// enforced here, so a direct caller cannot hand this public
+    /// parser an unbounded document.
     pub fn parse(input: &str) -> Result<Element, String> {
+        if input.len() > super::MAX_SAVED_SEARCH_BYTES {
+            return Err("saved search file too large".into());
+        }
+        parse_unchecked(input)
+    }
+
+    /// Parse without the input cap. Only for callers that already
+    /// enforced the byte cap on the original file bytes: a UTF-16
+    /// file inside the byte cap can decode to a longer UTF-8
+    /// string (CJK expands 2→3 bytes/char), and re-refusing the
+    /// decoded form would make the cap depend on encoding.
+    pub(crate) fn parse_unchecked(input: &str) -> Result<Element, String> {
         let mut parser = Parser {
             s: input,
             pos: 0,
@@ -756,7 +863,7 @@ pub mod xml {
                     .chars()
                     .any(|c| matches!(c, '/' | '=' | '<' | '>' | '"' | '\'') || c.is_control())
             {
-                return Err(format!("invalid element name {name:?}"));
+                return Err(format!("invalid element name {:?}", echo(&name)));
             }
             let attrs = parse_attrs(parts.next().unwrap_or(""))?;
             self.bump(tag_end + 1);
@@ -772,15 +879,16 @@ pub mod xml {
             loop {
                 let rest = self.rest();
                 if rest.is_empty() {
-                    return Err(format!("unterminated element <{}>", element.name));
+                    return Err(format!("unterminated element <{}>", echo(&element.name)));
                 }
                 if let Some(stripped) = rest.strip_prefix("</") {
                     let end = stripped.find('>').ok_or("unterminated closing tag")?;
                     let closing = stripped[..end].trim_end();
                     if closing != element.name {
                         return Err(format!(
-                            "mismatched closing tag </{closing}> for <{}>",
-                            element.name
+                            "mismatched closing tag </{}> for <{}>",
+                            echo(closing),
+                            echo(&element.name)
                         ));
                     }
                     self.bump(2 + end + 1);
@@ -847,7 +955,7 @@ pub mod xml {
             first = false;
             rest = trimmed;
             let Some(eq) = rest.find('=') else {
-                return Err(format!("malformed attribute near {rest:?}"));
+                return Err(format!("malformed attribute near {:?}", echo(rest)));
             };
             let name = rest[..eq].trim_end();
             if name.is_empty()
@@ -855,21 +963,21 @@ pub mod xml {
                     .chars()
                     .any(|c| c.is_whitespace() || matches!(c, '/' | '<' | '>' | '"' | '\''))
             {
-                return Err(format!("invalid attribute name {name:?}"));
+                return Err(format!("invalid attribute name {:?}", echo(name)));
             }
             rest = rest[eq + 1..].trim_start();
             let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') else {
-                return Err(format!("attribute {name} value must be quoted"));
+                return Err(format!("attribute {} value must be quoted", echo(name)));
             };
             rest = &rest[1..];
             let Some(end) = rest.find(quote) else {
-                return Err(format!("unterminated attribute {name}"));
+                return Err(format!("unterminated attribute {}", echo(name)));
             };
             if attrs
                 .insert(name.to_string(), decode_entities(&rest[..end]))
                 .is_some()
             {
-                return Err(format!("duplicate attribute {name}"));
+                return Err(format!("duplicate attribute {}", echo(name)));
             }
             rest = &rest[end + 1..];
         }
@@ -910,12 +1018,13 @@ fn valid_iso_date(value: &str) -> bool {
 
 /// Parse a `.search-ms` persistedQuery document.
 pub fn parse_search_ms(name: &str, data: &[u8]) -> Result<SavedSearch, String> {
+    check_input_len(data)?;
     let text = decode_xml_text(data);
-    let root = xml::parse(&text)?;
+    let root = xml::parse_unchecked(&text)?;
     if root.name != "persistedQuery" {
         return Err(format!(
             "root element is <{}>, not <persistedQuery>",
-            root.name
+            echo(&root.name)
         ));
     }
     let mut scopes = Vec::new();
@@ -965,12 +1074,17 @@ pub fn parse_search_ms(name: &str, data: &[u8]) -> Result<SavedSearch, String> {
                 {
                     terms.push(format!("ext:{}", ext.to_ascii_lowercase()));
                 } else {
-                    unsupported.push(format!("{property} {operator} {value}"));
+                    unsupported.push(format!(
+                        "{} {} {}",
+                        echo(property),
+                        echo(operator),
+                        echo(&value)
+                    ));
                 }
             }
             "System.Kind" | "System.KindText" => match kind_to_query(&value) {
                 Some(t) => terms.push(t.to_string()),
-                None => unsupported.push(format!("kind:{value}")),
+                None => unsupported.push(format!("kind:{}", echo(&value))),
             },
             "System.Size" => {
                 // Unknown operators refuse (never default to
@@ -991,7 +1105,9 @@ pub fn parse_search_ms(name: &str, data: &[u8]) -> Result<SavedSearch, String> {
                     canonical.then(|| value.parse::<u64>().ok()).flatten(),
                 ) {
                     (Some(core_op), Some(n)) => terms.push(format!("size:{core_op}{n}")),
-                    _ => unsupported.push(format!("System.Size {operator} {value}")),
+                    _ => {
+                        unsupported.push(format!("System.Size {} {}", echo(operator), echo(&value)))
+                    }
                 }
             }
             "System.DateModified" | "System.DateCreated" => {
@@ -1013,15 +1129,30 @@ pub fn parse_search_ms(name: &str, data: &[u8]) -> Result<SavedSearch, String> {
                         (Some(core_op), true) => {
                             terms.push(format!("dm:{core_op}{value}"));
                         }
-                        _ => unsupported.push(format!("{property} {operator} {value}")),
+                        _ => unsupported.push(format!(
+                            "{} {} {}",
+                            echo(property),
+                            echo(operator),
+                            echo(&value)
+                        )),
                     }
                 } else if operator == "equal" {
                     match aqs_date_to_query(&value) {
                         Some(t) => terms.push(t),
-                        None => unsupported.push(format!("{property} {operator} {value}")),
+                        None => unsupported.push(format!(
+                            "{} {} {}",
+                            echo(property),
+                            echo(operator),
+                            echo(&value)
+                        )),
                     }
                 } else {
-                    unsupported.push(format!("{property} {operator} {value}"));
+                    unsupported.push(format!(
+                        "{} {} {}",
+                        echo(property),
+                        echo(operator),
+                        echo(&value)
+                    ));
                 }
             }
             "System.FileName" | "System.ItemNameDisplay" => {
@@ -1029,7 +1160,12 @@ pub fn parse_search_ms(name: &str, data: &[u8]) -> Result<SavedSearch, String> {
                     terms.push(format!("name:{}", q(value.trim_matches('*'))));
                 }
             }
-            other => unsupported.push(format!("{other} {operator} {value}")),
+            other => unsupported.push(format!(
+                "{} {} {}",
+                echo(other),
+                echo(operator),
+                echo(&value)
+            )),
         }
     }
     Ok(SavedSearch {
@@ -1093,8 +1229,17 @@ fn decode_xml_text(data: &[u8]) -> String {
 // ---- macOS .savedSearch (plist) --------------------------------------
 
 /// Parse an XML plist into the shared [`bplist::Value`] model.
+/// The cap applies to this text input as given; byte-entry
+/// callers that already capped the file bytes use the unchecked
+/// path so a UTF-16 file inside the byte cap is not re-refused
+/// for its longer decoded form.
 pub fn parse_plist_xml(text: &str) -> Result<bplist::Value, String> {
-    let root = xml::parse(text)?;
+    check_input_len(text.as_bytes())?;
+    parse_plist_xml_unchecked(text)
+}
+
+fn parse_plist_xml_unchecked(text: &str) -> Result<bplist::Value, String> {
+    let root = xml::parse_unchecked(text)?;
     let dict = if root.name == "plist" {
         root.children.first().ok_or("empty plist")?
     } else {
@@ -1113,7 +1258,10 @@ fn plist_value(el: &xml::Element, depth: usize) -> Result<bplist::Value, String>
             let mut children = el.children.iter();
             while let Some(key) = children.next() {
                 if key.name != "key" {
-                    return Err(format!("expected <key> in dict, found <{}>", key.name));
+                    return Err(format!(
+                        "expected <key> in dict, found <{}>",
+                        echo(&key.name)
+                    ));
                 }
                 let value = children.next().ok_or("dict key without value")?;
                 // Duplicate keys poison the dict: last-wins would
@@ -1122,7 +1270,7 @@ fn plist_value(el: &xml::Element, depth: usize) -> Result<bplist::Value, String>
                     .insert(key.text.clone(), plist_value(value, depth + 1)?)
                     .is_some()
                 {
-                    return Err(format!("duplicate plist key {:?}", key.text));
+                    return Err(format!("duplicate plist key {:?}", echo(&key.text)));
                 }
             }
             bplist::Value::Dict(map)
@@ -1143,7 +1291,7 @@ fn plist_value(el: &xml::Element, depth: usize) -> Result<bplist::Value, String>
             let cleaned: String = el.text.chars().filter(|c| !c.is_whitespace()).collect();
             bplist::Value::Data(base64_decode(&cleaned).ok_or("bad base64 data")?)
         }
-        other => return Err(format!("unknown plist element <{other}>")),
+        other => return Err(format!("unknown plist element <{}>", echo(other))),
     })
 }
 
@@ -1156,10 +1304,10 @@ fn parse_plist_integer(text: &str) -> Result<i64, String> {
         || (digits.len() > 1 && digits.starts_with('0'))
         || text == "-0"
     {
-        return Err(format!("bad plist integer {text:?}"));
+        return Err(format!("bad plist integer {:?}", echo(text)));
     }
     text.parse()
-        .map_err(|_| format!("bad plist integer {text:?}"))
+        .map_err(|_| format!("bad plist integer {:?}", echo(text)))
 }
 
 /// Canonical plist real: a finite decimal, or Apple's exact
@@ -1190,12 +1338,12 @@ fn parse_plist_real(text: &str) -> Result<f64, String> {
             !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit())
         });
     if !canonical {
-        return Err(format!("bad plist real {text:?}"));
+        return Err(format!("bad plist real {:?}", echo(text)));
     }
     text.parse::<f64>()
         .ok()
         .filter(|v| v.is_finite())
-        .ok_or_else(|| format!("bad plist real {text:?}"))
+        .ok_or_else(|| format!("bad plist real {:?}", echo(text)))
 }
 
 fn base64_decode(s: &str) -> Option<Vec<u8>> {
@@ -1247,31 +1395,45 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Serialize the shared value model as an XML plist (Finder form).
-pub fn write_plist_xml(root: &bplist::Value) -> String {
+/// Serialize the shared value model as an XML plist (Finder
+/// form). Refuses, by name, values XML plist cannot represent
+/// faithfully: nesting past the parser's own depth cap (the
+/// written file would be one this crate cannot read back) and
+/// `Null`/`Uid` (no XML form). Nothing is silently replaced
+/// with an empty string or dropped subtree; on `Err` no usable
+/// document is returned.
+pub fn write_plist_xml(root: &bplist::Value) -> Result<String, String> {
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n",
     );
-    plist_write(root, 0, &mut out);
+    plist_write(root, 0, &mut out)?;
     out.push_str("</plist>\n");
-    out
+    Ok(out)
 }
 
-fn plist_write(v: &bplist::Value, depth: usize, out: &mut String) {
+fn plist_write(v: &bplist::Value, depth: usize, out: &mut String) -> Result<(), String> {
+    // A programmatically built (or foreign-parsed) value nested
+    // arbitrarily deep must not overflow the stack or emit
+    // quadratic indentation; past the parser's own depth cap
+    // the write is refused instead of silently truncating the
+    // subtree to a usable-looking empty string.
+    if depth > 64 {
+        return Err("plist nested too deep to write".into());
+    }
     let pad = "\t".repeat(depth);
     match v {
         bplist::Value::Dict(map) => {
             out.push_str(&format!("{pad}<dict>\n"));
             for (k, val) in map {
                 out.push_str(&format!("{pad}\t<key>{}</key>\n", xml::escape(k)));
-                plist_write(val, depth + 1, out);
+                plist_write(val, depth + 1, out)?;
             }
             out.push_str(&format!("{pad}</dict>\n"));
         }
         bplist::Value::Array(items) => {
             out.push_str(&format!("{pad}<array>\n"));
             for item in items {
-                plist_write(item, depth + 1, out);
+                plist_write(item, depth + 1, out)?;
             }
             out.push_str(&format!("{pad}</array>\n"));
         }
@@ -1286,10 +1448,12 @@ fn plist_write(v: &bplist::Value, depth: usize, out: &mut String) {
         bplist::Value::Data(d) => {
             out.push_str(&format!("{pad}<data>{}</data>\n", base64_encode(d)))
         }
-        bplist::Value::Null | bplist::Value::Uid(_) => {
-            out.push_str(&format!("{pad}<string></string>\n"))
-        }
+        // No XML plist form: refuse rather than silently
+        // substituting an empty string for real data.
+        bplist::Value::Null => return Err("plist null has no XML form".into()),
+        bplist::Value::Uid(_) => return Err("plist uid has no XML form".into()),
     }
+    Ok(())
 }
 
 fn base64_encode(data: &[u8]) -> String {
@@ -1320,10 +1484,14 @@ fn base64_encode(data: &[u8]) -> String {
 
 /// Parse a `.savedSearch` (XML plist or bplist).
 pub fn parse_saved_search_plist(name: &str, data: &[u8]) -> Result<SavedSearch, String> {
+    check_input_len(data)?;
     let root = if data.starts_with(b"bplist00") {
         bplist::parse(data)?
     } else {
-        parse_plist_xml(&decode_xml_text(data))?
+        // Byte cap already enforced above; do not re-check the
+        // decoded text (UTF-16 CJK expands past the byte cap
+        // when decoded, uniformly with search-ms/library-ms).
+        parse_plist_xml_unchecked(&decode_xml_text(data))?
     };
     let dict = root.as_dict().ok_or("savedSearch root is not a dict")?;
     let mut scopes = Vec::new();
@@ -1385,10 +1553,10 @@ pub fn write_saved_search(search: &SavedSearch) -> (String, Vec<String>) {
             if num.chars().all(|c| c.is_ascii_digit()) && !num.is_empty() {
                 predicates.push(format!("(kMDItemFSSize {op} {num})"));
             } else {
-                unsupported.push(token.clone());
+                unsupported.push(echo(&token));
             }
         } else if token.contains(':') || token.starts_with('!') {
-            unsupported.push(token);
+            unsupported.push(echo(&token));
         } else {
             predicates.push(format!(
                 "(kMDItemDisplayName == '*{}*'cd)",
@@ -1420,7 +1588,17 @@ pub fn write_saved_search(search: &SavedSearch) -> (String, Vec<String>) {
     );
     root.insert("RawQuery".into(), bplist::Value::Str(raw_query));
     root.insert("SearchCriteria".into(), bplist::Value::Dict(criteria));
-    (write_plist_xml(&bplist::Value::Dict(root)), unsupported)
+    // The dict built above is shallow with no Null/Uid, so this
+    // cannot refuse today; if it ever does, surface the refusal
+    // in `unsupported` with an empty body instead of writing a
+    // silently truncated file.
+    match write_plist_xml(&bplist::Value::Dict(root)) {
+        Ok(body) => (body, unsupported),
+        Err(why) => {
+            unsupported.push(why);
+            (String::new(), unsupported)
+        }
+    }
 }
 
 fn split_op(s: &str) -> (&str, &str) {
@@ -1485,12 +1663,13 @@ pub fn known_folder_name(guid: &str) -> Option<&'static str> {
 }
 
 pub fn parse_library_ms(name: &str, data: &[u8]) -> Result<WindowsLibrary, String> {
+    check_input_len(data)?;
     let text = decode_xml_text(data);
-    let root = xml::parse(&text)?;
+    let root = xml::parse_unchecked(&text)?;
     if root.name != "libraryDescription" {
         return Err(format!(
             "root element is <{}>, not <libraryDescription>",
-            root.name
+            echo(&root.name)
         ));
     }
     let lib_name = root
@@ -1780,6 +1959,68 @@ mod tests {
     }
 
     #[test]
+    fn chief0641_decode_entities_matches_reference_on_hostile_ampersands() {
+        fn reference(s: &str) -> String {
+            // The old rescan-per-'&' algorithm, verbatim shape.
+            let mut out = String::new();
+            let mut rest = s;
+            while let Some(at) = rest.find('&') {
+                out.push_str(&rest[..at]);
+                let Some(end) = rest[at..].find(';') else {
+                    out.push_str(&rest[at..]);
+                    return out;
+                };
+                let entity = &rest[at + 1..at + end];
+                match entity {
+                    "amp" => out.push('&'),
+                    "lt" => out.push('<'),
+                    "gt" => out.push('>'),
+                    "quot" => out.push('"'),
+                    "apos" => out.push('\''),
+                    _ => {
+                        let decoded = entity
+                            .strip_prefix("#x")
+                            .and_then(|h| u32::from_str_radix(h, 16).ok())
+                            .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
+                            .and_then(char::from_u32);
+                        match decoded {
+                            Some(c) => out.push(c),
+                            None => out.push_str(&rest[at..=at + end]),
+                        }
+                    }
+                }
+                rest = &rest[at + end + 1..];
+            }
+            out.push_str(rest);
+            out
+        }
+        let mut cases: Vec<String> = [
+            "",
+            "plain",
+            "&amp;",
+            "&amp;; &lt;",
+            "; &amp;",
+            "&x &amp;;",
+            "&unknown; &amp; &#65; &#x42; &#xZZ;",
+            "a & b; c &amp d",
+            "&&&&;",
+            "&amp",
+            "trailing &",
+            "&; &amp;",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        cases.push("&".repeat(50_000) + ";");
+        cases.push("&amp;;".repeat(5_000));
+        for case in &cases {
+            assert_eq!(xml::decode_entities(case), reference(case), "{case:.40}");
+        }
+        assert_eq!(xml::escape("a<&>\"b"), "a&lt;&amp;&gt;&quot;b");
+        assert_eq!(xml::escape("plain"), "plain");
+    }
+
+    #[test]
     fn xml_parser_entities_cdata_and_hostile() {
         let doc = xml::parse(
             "<root a=\"x &amp; y\"><child><![CDATA[<not>markup</not>]]></child><empty/></root>",
@@ -1984,5 +2225,157 @@ mod tests {
             format: SavedSearchFormat::CrabbyCollection,
         };
         assert_eq!(s.execute_in(&index), [PathBuf::from("/docs/report.pdf")]);
+    }
+
+    #[test]
+    fn chief1011_spotlight_date_boundary() {
+        // Multibyte char crossing byte 10: unsupported, not a panic.
+        assert!(spotlight_date_to_query(">", "2026-01-0é").is_none());
+        assert_eq!(
+            spotlight_date_to_query(">", "2026-01-02").as_deref(),
+            Some("dm:>2026-01-02")
+        );
+    }
+}
+
+#[cfg(test)]
+mod chief1511_tests {
+    use super::*;
+
+    #[test]
+    fn oversize_input_refused_at_every_entry_point() {
+        let big = vec![b'x'; MAX_SAVED_SEARCH_BYTES + 1];
+        assert!(parse_saved_search("x.search-ms", &big).is_err());
+        assert!(parse_search_ms("x", &big).is_err());
+        assert!(parse_saved_search_plist("x", &big).is_err());
+        assert!(parse_library_ms("x", &big).is_err());
+        let big_text = "x".repeat(MAX_SAVED_SEARCH_BYTES + 1);
+        assert!(parse_plist_xml(&big_text).is_err());
+        // The public XML parser caps its own input too.
+        let big_doc = format!("<root>{}</root>", "x".repeat(MAX_SAVED_SEARCH_BYTES));
+        assert!(xml::parse(&big_doc).is_err());
+    }
+
+    #[test]
+    fn utf16_non_ascii_inside_byte_cap_accepted_on_both_paths() {
+        // CJK: 2 bytes/char in UTF-16, 3 in UTF-8. This many
+        // chars is inside the 16 MiB byte cap as UTF-16 but
+        // decodes past it; the cap is enforced once, on the
+        // file bytes, uniformly for plist and search-ms.
+        let filler = "\u{6c49}".repeat(5_700_000);
+        assert!(filler.len() > MAX_SAVED_SEARCH_BYTES);
+        let encode = |text: &str| -> Vec<u8> {
+            let mut bytes = vec![0xFF, 0xFE];
+            for unit in text.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            assert!(bytes.len() <= MAX_SAVED_SEARCH_BYTES, "{}", bytes.len());
+            bytes
+        };
+        let plist = format!(
+            "<plist><dict><key>Note</key><string>{filler}</string>\
+             <key>RawQuery</key><string>(kMDItemDisplayName == '*x*'cd)</string></dict></plist>"
+        );
+        let parsed =
+            parse_saved_search_plist("x", &encode(&plist)).expect("UTF-16 plist inside byte cap");
+        assert!(parsed.query.contains('x'), "{:?}", parsed.query);
+        let search_ms = format!("<persistedQuery><note>{filler}</note></persistedQuery>");
+        parse_search_ms("x", &encode(&search_ms)).expect("UTF-16 search-ms inside byte cap");
+        let library = format!("<libraryDescription><name>{filler}</name></libraryDescription>");
+        parse_library_ms("x", &encode(&library)).expect("UTF-16 library-ms inside byte cap");
+    }
+
+    #[test]
+    fn echo_strips_bidi_and_format_characters() {
+        let echoed = echo("a\u{202e}b\u{200b}c\u{2066}d");
+        assert!(!echoed.contains('\u{202e}'), "{echoed:?}");
+        assert!(!echoed.contains('\u{200b}'), "{echoed:?}");
+        assert!(!echoed.contains('\u{2066}'), "{echoed:?}");
+        // And through a real error path naming a hostile root.
+        let err = parse_search_ms("x", "<a\u{202e}b/>".as_bytes()).unwrap_err();
+        assert!(!err.contains('\u{202e}'), "{err:?}");
+    }
+
+    #[test]
+    fn hostile_names_bounded_in_errors() {
+        let long = "a".repeat(100_000);
+        let xml = format!("<{long} attr=\"1\" attr=\"2\"/>");
+        // Duplicate-attribute error names the attribute, not the tag;
+        // use an invalid element name for the long echo instead.
+        let xml2 = format!("<{}=bad/>", long);
+        for doc in [xml, xml2] {
+            let err = parse_plist_xml(&doc).unwrap_err();
+            assert!(err.len() < 300, "{} bytes: {err:.80}", err.len());
+        }
+        let err = parse_search_ms("x", format!("<{long}/>").as_bytes()).unwrap_err();
+        assert!(err.len() < 300, "{} bytes", err.len());
+        assert_eq!(echo("short"), "short");
+    }
+
+    #[test]
+    fn deeply_nested_value_writes_without_recursing_forever() {
+        let mut v = bplist::Value::Str("leaf".into());
+        for _ in 0..10_000 {
+            v = bplist::Value::Array(vec![v]);
+        }
+        // Refused by name, promptly, not silently truncated.
+        assert!(write_plist_xml(&v).is_err());
+        // Dropping the deep value is the caller's concern; leak it
+        // here so the test does not exercise recursive Drop.
+        std::mem::forget(v);
+    }
+
+    #[test]
+    fn remy_2613_diagnostic_echoes_bounded_and_sanitized() {
+        let hostile = format!("\u{202e}{}", "a".repeat(100_000));
+        let check = |unsupported: &[String], what: &str| {
+            assert!(!unsupported.is_empty(), "{what}: no diagnostic");
+            for entry in unsupported {
+                assert!(entry.len() < 300, "{what}: {} bytes retained", entry.len());
+                assert!(!entry.contains('\u{202e}'), "{what}: bidi retained raw");
+            }
+        };
+        // search-ms unknown-property condition, 1 MB-class value.
+        let doc = format!(
+            "<persistedQuery><query><conditions>\
+             <condition property=\"System.Bogus\" operator=\"equal\">\
+             <value>{hostile}</value></condition>\
+             </conditions></query></persistedQuery>"
+        );
+        let parsed = parse_search_ms("x", doc.as_bytes()).expect("search-ms parses");
+        check(&parsed.unsupported, "search-ms");
+        // Spotlight tag clause with a long hostile value.
+        let raw = format!("(kMDItemUserTags == '{hostile}'cd)");
+        let (_, unsupported) = spotlight_to_query(&raw);
+        check(&unsupported, "spotlight");
+        // AQS author value.
+        let (_, unsupported) = aqs_to_query(&format!("author:{hostile}"));
+        check(&unsupported, "aqs");
+        // Query data itself is not truncated by the diagnostic bound.
+        let (query, _) = aqs_to_query(&format!("name:{hostile}"));
+        assert!(query.len() > 100_000, "query data retained whole");
+    }
+
+    #[test]
+    fn remy_2613_plist_write_refuses_instead_of_truncating() {
+        // 100-deep nested array with a leaf: signal, no silent drop.
+        let mut v = bplist::Value::Str("leaf".into());
+        for _ in 0..100 {
+            v = bplist::Value::Array(vec![v]);
+        }
+        let err = write_plist_xml(&v).unwrap_err();
+        assert!(err.contains("too deep"), "{err}");
+        std::mem::forget(v);
+        // Null/Uid arms refuse too, including nested.
+        assert!(write_plist_xml(&bplist::Value::Null).is_err());
+        assert!(write_plist_xml(&bplist::Value::Uid(7)).is_err());
+        let nested =
+            bplist::Value::Array(vec![bplist::Value::Str("x".into()), bplist::Value::Null]);
+        assert!(write_plist_xml(&nested).is_err());
+        // Ordinary values still write and re-parse.
+        let mut map = BTreeMap::new();
+        map.insert("k".to_string(), bplist::Value::Str("v".into()));
+        let out = write_plist_xml(&bplist::Value::Dict(map)).expect("ordinary write");
+        assert!(parse_plist_xml(&out).is_ok());
     }
 }

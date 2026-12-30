@@ -706,6 +706,17 @@ pub fn search(
         },
         now_unix,
     );
+    // Index plan ranks once: plan_rank ran inside the sort
+    // comparator, allocating a fed_id String and linearly
+    // scanning the plan on every comparison. First position
+    // per (source, id) wins, exactly like `position`.
+    let mut plan_ranks: std::collections::HashMap<
+        (crate::start_search_federation::Source, &str),
+        usize,
+    > = std::collections::HashMap::new();
+    for (i, p) in plan.flat.iter().enumerate() {
+        plan_ranks.entry((p.source, p.id.as_str())).or_insert(i);
+    }
     let plan_rank = |r: &SearchResult| -> usize {
         let source = match r.kind {
             ResultKind::App => crate::start_search_federation::Source::Apps,
@@ -714,15 +725,18 @@ pub fn search(
             ResultKind::Recent => crate::start_search_federation::Source::Recent,
         };
         // Overlay action ids are bare; federation prefixes them.
-        let fed_id = if r.kind == ResultKind::Action && !r.id.starts_with("panel:") {
-            format!("action:{}", r.id)
+        if r.kind == ResultKind::Action && !r.id.starts_with("panel:") {
+            let fed_id = format!("action:{}", r.id);
+            plan_ranks
+                .get(&(source, fed_id.as_str()))
+                .copied()
+                .unwrap_or(usize::MAX)
         } else {
-            r.id.clone()
-        };
-        plan.flat
-            .iter()
-            .position(|p| p.source == source && p.id == fed_id)
-            .unwrap_or(usize::MAX)
+            plan_ranks
+                .get(&(source, r.id.as_str()))
+                .copied()
+                .unwrap_or(usize::MAX)
+        }
     };
     // Cross-source dedup: a recent that is the same app as an
     // app result collapses into the app row (merged source),
@@ -964,6 +978,12 @@ impl SearchHistory {
             return SearchHistory::new();
         }
         let mut history = SearchHistory::new();
+        // Folded forms of accepted entries, maintained once:
+        // checking duplicates by refolding every entry per
+        // candidate line made a duplicate-heavy planted file
+        // (up to the 100k-line scan bound) refold the same
+        // entries 100k times. First occurrence still wins.
+        let mut seen_folded: std::collections::HashSet<String> = std::collections::HashSet::new();
         for line in lines.take(100_000) {
             if history.entries.len() >= MAX_HISTORY {
                 break;
@@ -979,7 +999,7 @@ impl SearchHistory {
                 continue;
             };
             let folded = fold(&q);
-            if history.entries.iter().any(|e| fold(e) == folded) {
+            if !seen_folded.insert(folded) {
                 continue;
             }
             history.entries.push(q);
@@ -1365,6 +1385,29 @@ mod tests {
             .iter()
             .flat_map(|g| &g.results)
             .any(|r| matches!(r.intent, Intent::SettingsJournal { undo: false })));
+    }
+
+    #[test]
+    fn chief0041_plan_rank_index_keeps_ordering() {
+        // Repeated searches are byte-identical and the app
+        // hit still leads its group (rank index, not scan).
+        let c = corpus();
+        let a = search(&c, "firefox", SearchFilter::All, 0);
+        let b = search(&c, "firefox", SearchFilter::All, 0);
+        let ids = |gs: &[ResultGroup]| {
+            gs.iter()
+                .flat_map(|g| g.results.iter().map(|r| r.id.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&a), ids(&b));
+        assert_eq!(ids(&a).first().map(String::as_str), Some("firefox"));
+        // Bare action ids still resolve through the
+        // federation "action:" prefix in the rank index.
+        let groups = search(&c, "undo settings", SearchFilter::All, 0);
+        assert!(groups
+            .iter()
+            .flat_map(|g| &g.results)
+            .all(|r| r.kind != ResultKind::Action || !r.id.starts_with("action:")));
     }
 
     #[test]
@@ -2115,5 +2158,41 @@ mod federation_bounds_tests {
         assert!(tokens(&"x".repeat(1_000_000)).is_empty());
         assert!(!valid_row_id(&"x".repeat(1_000_000)));
         assert!(valid_row_id("display.brightness"));
+    }
+}
+
+#[cfg(test)]
+mod chief0741_tests {
+    use super::*;
+
+    #[test]
+    fn chief0741_history_parse_duplicate_heavy() {
+        // Duplicate-heavy planted history: first occurrence
+        // (original casing) wins, later distinct entries
+        // still land in file order, cap still applies.
+        let mut text = String::from("# crabby search history v1\nReport\n");
+        for _ in 0..20_000 {
+            text.push_str("report\nREPORT\n");
+        }
+        text.push_str("Budget\nreport\n");
+        let h = SearchHistory::parse(&text);
+        assert_eq!(h.entries(), ["Report", "Budget"]);
+        // Cap asserted, not just claimed: more distinct valid
+        // entries than MAX_HISTORY stop at the cap, in file
+        // order, and duplicates before them consume no slot.
+        let mut text = String::from("# crabby search history v1\n");
+        for _ in 0..1_000 {
+            text.push_str("dup\nDUP\n");
+        }
+        for i in 0..MAX_HISTORY + 10 {
+            text.push_str(&format!("q{i}\n"));
+        }
+        let h = SearchHistory::parse(&text);
+        assert_eq!(h.entries().len(), MAX_HISTORY);
+        assert_eq!(h.entries()[0], "dup");
+        assert_eq!(
+            h.entries()[MAX_HISTORY - 1],
+            format!("q{}", MAX_HISTORY - 2)
+        );
     }
 }

@@ -337,6 +337,12 @@ pub fn validate_placements(placements: &[Placement], columns: usize) -> Vec<Stri
 /// packing is order-sensitive, so this is a heuristic, not an
 /// optimiser; it never suggests a worse layout.
 pub fn compaction_suggestion(board: &Board, columns: usize) -> Option<Vec<u64>> {
+    // Forged over-cap board: cloning/sorting its whole
+    // widget vec for a suggestion is unbounded work for a
+    // board layout itself caps at MAX_WIDGETS placements.
+    if board.widgets.len() > 256 {
+        return None;
+    }
     let current_rows = board.layout_rows(columns);
     if current_rows <= 1 || board.widgets.len() < 2 {
         return None;
@@ -384,8 +390,12 @@ pub struct BoardHealth {
 }
 
 pub fn board_health(board: &Board) -> BoardHealth {
-    let mut titles: Vec<String> = board
-        .widgets
+    // `widgets` is a public field: a forged over-cap board
+    // must not make health sort/count unbounded entries (the
+    // layout cap philosophy). Legit boards hold <= MAX_WIDGETS.
+    const MAX_HEALTH_WIDGETS: usize = 4096;
+    let examined = &board.widgets[..board.widgets.len().min(MAX_HEALTH_WIDGETS)];
+    let mut titles: Vec<String> = examined
         .iter()
         .map(|w| w.display_title().to_string())
         .collect();
@@ -397,8 +407,8 @@ pub fn board_health(board: &Board) -> BoardHealth {
         }
     }
     let (mut done, mut total) = (0usize, 0usize);
-    for w in &board.widgets {
-        for t in &w.config.todos {
+    for w in examined {
+        for t in w.config.todos.iter().take(crate::model::MAX_TODOS) {
             total += 1;
             if t.done {
                 done += 1;
@@ -409,14 +419,12 @@ pub fn board_health(board: &Board) -> BoardHealth {
         widget_count: board.widgets.len(),
         capacity: MAX_WIDGETS,
         is_full: board.widgets.len() >= MAX_WIDGETS,
-        providerless_ids: board
-            .widgets
+        providerless_ids: examined
             .iter()
             .filter(|w| w.kind.refresh_interval_secs().is_none())
             .map(|w| w.id)
             .collect(),
-        empty_notes_ids: board
-            .widgets
+        empty_notes_ids: examined
             .iter()
             .filter(|w| {
                 w.kind == WidgetKind::Notes
@@ -429,12 +437,12 @@ pub fn board_health(board: &Board) -> BoardHealth {
         kinds_present: WidgetKind::ALL
             .iter()
             .copied()
-            .filter(|k| board.count_kind(*k) > 0)
+            .filter(|k| examined.iter().any(|w| w.kind == *k))
             .collect(),
         kinds_missing: WidgetKind::ALL
             .iter()
             .copied()
-            .filter(|k| board.count_kind(*k) == 0)
+            .filter(|k| !examined.iter().any(|w| w.kind == *k))
             .collect(),
         todo_progress: (done, total),
     }
@@ -455,7 +463,18 @@ pub fn scroll_offset_for_row(
     viewport_h: f32,
     current_scroll: f32,
 ) -> f32 {
-    if row_h <= 0.0 || viewport_h <= 0.0 || total_rows == 0 {
+    // Non-finite geometry is hostile input, not a scroll
+    // position: NaN slipped past `<= 0.0` guards and panicked
+    // in `f32::clamp` (NaN bounds), infinity produced
+    // infinite offsets.
+    if !row_h.is_finite()
+        || !gap.is_finite()
+        || !viewport_h.is_finite()
+        || !current_scroll.is_finite()
+        || row_h <= 0.0
+        || viewport_h <= 0.0
+        || total_rows == 0
+    {
         return 0.0;
     }
     let pitch = row_h + gap.max(0.0);
@@ -932,5 +951,24 @@ mod proof18_tests {
         };
         assert!(report.utilisation_percent() <= 100);
         assert!(!report.is_compact() || report.holes.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof1711_tests {
+    use super::*;
+
+    #[test]
+    fn proof1711_scroll_non_finite_geometry() {
+        // NaN used to panic in f32::clamp; infinity produced
+        // infinite offsets. Both are refused as 0.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(scroll_offset_for_row(1, 1, 10, bad, 8.0, 200.0, 0.0), 0.0);
+            assert_eq!(scroll_offset_for_row(1, 1, 10, 50.0, bad, 200.0, 0.0), 0.0);
+            assert_eq!(scroll_offset_for_row(1, 1, 10, 50.0, 8.0, bad, 0.0), 0.0);
+            assert_eq!(scroll_offset_for_row(1, 1, 10, 50.0, 8.0, 200.0, bad), 0.0);
+        }
+        // Ordinary geometry still scrolls.
+        assert!(scroll_offset_for_row(9, 1, 10, 50.0, 8.0, 200.0, 0.0) > 0.0);
     }
 }

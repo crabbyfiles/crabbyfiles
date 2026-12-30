@@ -11,7 +11,7 @@
 //!
 //! Time honesty: every time-based analysis uses `Event::sort_key`
 //! as epoch seconds and only for events with a plausible
-//! epoch `sort_key` (positive, before 2100; see `known_time`).
+//! epoch `sort_key` (after 1971-04, before 2100; see `known_time`).
 //! Events without a known time are excluded from window math and
 //! counted in the report (`excluded_unknown_time`), never silently
 //! treated as happening "now" or at the epoch. Callers supply
@@ -32,27 +32,65 @@ use crate::{Event, Level};
 /// anonymous events to each other. One canonical form means
 /// `SSHD`, ` sshd ` and `sshd` are the same provider in bursts,
 /// pairing, escalation and health alike.
-pub(crate) fn provider_key(provider: &str) -> Option<String> {
-    // Bounded: collapse/sanitize only a prefix; hash the full
-    // raw bytes streaming so providers differing past the cap
-    // (or only by invisible format chars) do not merge, without
-    // collecting/joining a multi-MiB provider per event.
+/// Streaming hash of the canonical provider form (whitespace
+/// runs collapsed, trimmed, Unicode-lowercased, control/format
+/// chars kept as position-sensitive markers). Hashing the raw
+/// spelling instead split one long provider by case/whitespace
+/// (`AAAA…` vs `aaaa…` past the cap were different providers),
+/// and hashing only the invisible chars merged providers whose
+/// invisible chars sat in different places.
+fn canonical_provider_hash(provider: &str) -> (u64, bool, usize) {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut invisible_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    let mut started = false;
+    let mut pending_space = false;
     let mut has_invisible = false;
+    let mut trimmed_chars = 0usize;
+    let mut seen_non_ws = false;
+    let mut trailing_ws = 0usize;
     for c in provider.chars() {
-        if crate::is_format_spoof_char(c) || (c.is_control() && !c.is_whitespace()) {
+        if c.is_whitespace() {
+            if seen_non_ws {
+                trailing_ws += 1;
+            }
+            if started {
+                pending_space = true;
+            }
+            continue;
+        }
+        seen_non_ws = true;
+        trimmed_chars += trailing_ws + 1;
+        trailing_ws = 0;
+        if pending_space {
+            mix(b" ");
+            pending_space = false;
+        }
+        started = true;
+        if crate::is_format_spoof_char(c) || c.is_control() {
             has_invisible = true;
-            for b in c.to_string().bytes() {
-                invisible_hash ^= b as u64;
-                invisible_hash = invisible_hash.wrapping_mul(0x0000_0100_0000_01b3);
+            mix(&[0xff]);
+            mix(&(c as u32).to_le_bytes());
+        } else {
+            let mut buf = [0u8; 4];
+            for lower in c.to_lowercase() {
+                mix(lower.encode_utf8(&mut buf).as_bytes());
             }
         }
     }
-    for b in provider.trim().bytes() {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    (hash, has_invisible, trimmed_chars)
+}
+
+pub(crate) fn provider_key(provider: &str) -> Option<String> {
+    // Bounded: collapse/sanitize only a prefix; hash the full
+    // canonical form streaming so providers differing past the
+    // cap (or only by invisible format chars) do not merge,
+    // without collecting a multi-MiB provider per event.
+    let (hash, has_invisible, trimmed_chars) = canonical_provider_hash(provider);
     let prefix: String = provider.chars().take(2048).collect();
     let joined_raw = prefix.split_whitespace().collect::<Vec<_>>().join(" ");
     let cleaned = crate::sanitize_log_text(&joined_raw, 1024);
@@ -61,11 +99,8 @@ pub(crate) fn provider_key(provider: &str) -> Option<String> {
         None
     } else {
         let mut key = joined.to_lowercase();
-        if provider.trim().chars().count() > 1024 {
+        if trimmed_chars > 1024 || has_invisible {
             key.push_str(&format!("#{hash:016x}"));
-        }
-        if has_invisible {
-            key.push_str(&format!("~{invisible_hash:016x}"));
         }
         Some(key)
     }
@@ -77,27 +112,79 @@ pub(crate) fn provider_group_key(provider: &str) -> String {
 }
 
 /// Display name for a provider: sanitized, whitespace-collapsed,
-/// credential-redacted, capped.
+/// credential-redacted, capped. The cap suffix hashes the
+/// canonical form, so case/whitespace spellings of one long
+/// provider display identically.
 pub(crate) fn provider_display(provider: &str) -> String {
-    let prefix: String = provider.chars().take(1024).collect();
-    let joined_raw = prefix.split_whitespace().collect::<Vec<_>>().join(" ");
-    let redacted = crate::correlation::redact_display(&joined_raw);
-    let cleaned = crate::sanitize_log_text(&redacted, 256);
-    let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Redact before cap over a scan window past the cap:
+    // prefixing at 1024 chars and joining whitespace first
+    // could split a quoted credential at the prefix edge.
+    let redacted = crate::correlation::redact_capped(provider, 256);
+    let joined = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     if joined.is_empty() {
         "(unknown)".to_string()
-    } else if provider.trim().chars().count() > 256 {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in provider.trim().bytes() {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        format!("{joined}#{hash:016x}")
-    } else if joined == "(unknown)" {
-        "(unknown) (named provider)".to_string()
     } else {
-        joined
+        let (hash, _, trimmed_chars) = canonical_provider_hash(provider);
+        if trimmed_chars > 256 {
+            format!("{joined}#{hash:016x}")
+        } else if joined == "(unknown)" {
+            "(unknown) (named provider)".to_string()
+        } else {
+            joined
+        }
     }
+}
+
+/// Distinct canonical keys can share one display string after
+/// redaction/sanitising (`password=a` and `password=b` both
+/// display as `password=<redacted>`). Append a key hash to
+/// every colliding display so report rows stay distinguishable
+/// instead of presenting two providers under one name.
+pub(crate) fn disambiguate_display(key: &str, display: &str, colliding: bool) -> String {
+    if !colliding {
+        return display.to_string();
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{display}#{hash:016x}")
+}
+
+/// Track which display names are shared by more than one
+/// canonical key, for [`disambiguate_display`]. Only the first
+/// key per display plus a collision flag are kept: collecting
+/// every key in a `Vec` and membership-scanning it per row was
+/// quadratic when many distinct providers redact to one display
+/// (`password=<redacted>` for every secret), which a crafted log
+/// reaches well inside the 200k-event analysis cap.
+pub(crate) type DisplayCollisions = BTreeMap<String, (String, bool)>;
+
+pub(crate) fn note_display_key(map: &mut DisplayCollisions, display: &str, key: &str) {
+    match map.get_mut(display) {
+        None => {
+            map.insert(display.to_string(), (key.to_string(), false));
+        }
+        Some((first, colliding)) => {
+            if first != key {
+                *colliding = true;
+            }
+        }
+    }
+}
+
+pub(crate) fn display_collides(map: &DisplayCollisions, display: &str) -> bool {
+    map.get(display).is_some_and(|(_, colliding)| *colliding)
+}
+
+/// Text safe for `Debug`/summary sinks: credential-redacted,
+/// control/bidi-neutralised, capped. Public structs carry
+/// public text fields, so a crafted value must not leak through
+/// a derived `Debug` or a summary just because the producing
+/// analysis would have redacted it.
+pub(crate) fn debug_text(s: &str) -> String {
+    crate::correlation::redact_capped(s, 256)
 }
 
 /// Cap slice helper: last 200k in input order, same policy
@@ -107,8 +194,8 @@ fn capped(events: &[Event]) -> (&[Event], usize) {
     (&events[dropped..], dropped)
 }
 
-/// Plausible-epoch check for `sort_key`: positive and before
-/// 2100-01-01. The `<= 0` unknown-time sentinel and absurd
+/// Plausible-epoch check for `sort_key`: after 1971-04 and
+/// before 2100-01-01. The `<= 0` unknown-time sentinel and absurd
 /// far-future/monotonic-nanosecond keys are excluded from
 /// window math and counted, never treated as real instants.
 fn known_time(sort_key: i64) -> bool {
@@ -164,7 +251,7 @@ impl BurstConfig {
 
 /// One merged burst incident: a maximal run of overlapping hot
 /// windows (see [`detect_incidents`]).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct BurstIncident {
     pub start_key: i64,
     pub end_key: i64,
@@ -184,6 +271,34 @@ pub struct BurstIncident {
     pub provider_counts: Vec<(String, usize)>,
     /// Ids of the eligible events, oldest first.
     pub event_ids: Vec<u64>,
+}
+
+impl fmt::Debug for BurstIncident {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let providers: Vec<(String, usize)> = self
+            .provider_counts
+            .iter()
+            .take(20)
+            .map(|(p, n)| (debug_text(p), *n))
+            .collect();
+        f.debug_struct("BurstIncident")
+            .field("start_key", &self.start_key)
+            .field("end_key", &self.end_key)
+            .field("event_count", &self.event_count)
+            .field("error_count", &self.error_count)
+            .field("critical_count", &self.critical_count)
+            .field("peak_level", &self.peak_level)
+            .field("peak_window_count", &self.peak_window_count)
+            .field("peak_rate_per_min", &self.peak_rate_per_min)
+            .field("provider_counts", &providers)
+            .field("provider_counts_len", &self.provider_counts.len())
+            .field(
+                "event_ids",
+                &&self.event_ids[..self.event_ids.len().min(20)],
+            )
+            .field("event_ids_len", &self.event_ids.len())
+            .finish()
+    }
 }
 
 impl BurstIncident {
@@ -211,7 +326,7 @@ impl BurstIncident {
                     .providers()
                     .iter()
                     .take(10)
-                    .map(|p| crate::sanitize_log_text(p, 256))
+                    .map(|p| debug_text(p))
                     .collect();
                 let mut text = shown.join(", ");
                 if self.provider_counts.len() > 10 {
@@ -226,7 +341,7 @@ impl BurstIncident {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct BurstReport {
     pub incidents: Vec<BurstIncident>,
     /// Events at/above `min_level` with a known time: the pool the
@@ -239,6 +354,26 @@ pub struct BurstReport {
     /// Set when the config was invalid and nothing ran.
     pub config_error: Option<String>,
     pub dropped_events: usize,
+}
+
+impl fmt::Debug for BurstReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BurstReport")
+            .field(
+                "incidents",
+                &&self.incidents[..self.incidents.len().min(20)],
+            )
+            .field("incidents_len", &self.incidents.len())
+            .field("considered", &self.considered)
+            .field("excluded_unknown_time", &self.excluded_unknown_time)
+            .field("excluded_below_level", &self.excluded_below_level)
+            .field(
+                "config_error",
+                &self.config_error.as_deref().map(debug_text),
+            )
+            .field("dropped_events", &self.dropped_events)
+            .finish()
+    }
 }
 
 /// Detect burst incidents with a sliding window over `sort_key`.
@@ -256,10 +391,11 @@ pub fn detect_incidents(events: &[Event], config: &BurstConfig) -> BurstReport {
         dropped_events,
         ..Default::default()
     };
-    if let Some(err) = config.validate() {
-        report.config_error = Some(err);
-        return report;
-    }
+    // Classify and count even when the config is invalid: an
+    // early return left considered+excluded+dropped short of
+    // the input size, so the report did not account for every
+    // event it was handed. No incidents run on a bad config.
+    report.config_error = config.validate();
     let mut points: Vec<&Event> = Vec::new();
     for e in events {
         if e.level < config.min_level {
@@ -270,9 +406,11 @@ pub fn detect_incidents(events: &[Event], config: &BurstConfig) -> BurstReport {
             points.push(e);
         }
     }
-    points.sort_by(|a, b| a.sort_key.cmp(&b.sort_key).then_with(|| a.id.cmp(&b.id)));
     report.considered = points.len();
-    report.incidents = incidents_from_points(&points, config);
+    if report.config_error.is_none() {
+        points.sort_by(|a, b| a.sort_key.cmp(&b.sort_key).then_with(|| a.id.cmp(&b.id)));
+        report.incidents = incidents_from_points(&points, config);
+    }
     report
 }
 
@@ -341,7 +479,23 @@ fn incidents_from_points_keyed(
                 .iter()
                 .map(|(k, (_, n))| (k.clone(), *n))
                 .collect();
-            let mut provider_counts: Vec<(String, usize)> = providers.into_values().collect();
+            let mut display_freq: BTreeMap<&str, usize> = BTreeMap::new();
+            for (display, _) in providers.values() {
+                *display_freq.entry(display.as_str()).or_default() += 1;
+            }
+            let mut provider_counts: Vec<(String, usize)> = providers
+                .iter()
+                .map(|(k, (display, n))| {
+                    (
+                        disambiguate_display(
+                            k,
+                            display,
+                            display_freq.get(display.as_str()).copied().unwrap_or(0) > 1,
+                        ),
+                        *n,
+                    )
+                })
+                .collect();
             provider_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             (
                 BurstIncident {
@@ -370,7 +524,7 @@ fn incidents_from_points_keyed(
 
 /// An Error/Critical paired with the first later Info from the same
 /// provider inside the horizon.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RecoveryPair {
     pub provider: String,
     pub error_id: u64,
@@ -382,7 +536,7 @@ pub struct RecoveryPair {
 }
 
 /// An Error/Critical no same-provider Info recovered in time.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct UnrecoveredError {
     pub provider: String,
     pub event_id: u64,
@@ -391,7 +545,7 @@ pub struct UnrecoveredError {
     pub message: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
     pub recovered: Vec<RecoveryPair>,
     pub unrecovered: Vec<UnrecoveredError>,
@@ -407,6 +561,58 @@ pub struct RecoveryReport {
     /// like a genuine no-recovery result.
     pub config_error: Option<String>,
     pub dropped_events: usize,
+}
+
+impl fmt::Debug for RecoveryPair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecoveryPair")
+            .field("provider", &debug_text(&self.provider))
+            .field("error_id", &self.error_id)
+            .field("recovery_id", &self.recovery_id)
+            .field("error_key", &self.error_key)
+            .field("recovery_key", &self.recovery_key)
+            .field("duration_secs", &self.duration_secs)
+            .field("error_level", &self.error_level)
+            .finish()
+    }
+}
+
+impl fmt::Debug for UnrecoveredError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnrecoveredError")
+            .field("provider", &debug_text(&self.provider))
+            .field("event_id", &self.event_id)
+            .field("key", &self.key)
+            .field("level", &self.level)
+            .field("message", &debug_text(&self.message))
+            .finish()
+    }
+}
+
+impl fmt::Debug for RecoveryReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecoveryReport")
+            .field(
+                "recovered",
+                &&self.recovered[..self.recovered.len().min(20)],
+            )
+            .field("recovered_len", &self.recovered.len())
+            .field(
+                "unrecovered",
+                &&self.unrecovered[..self.unrecovered.len().min(20)],
+            )
+            .field("unrecovered_len", &self.unrecovered.len())
+            .field("errors_considered", &self.errors_considered)
+            .field("infos_considered", &self.infos_considered)
+            .field("excluded_unknown_time", &self.excluded_unknown_time)
+            .field("excluded_no_provider", &self.excluded_no_provider)
+            .field(
+                "config_error",
+                &self.config_error.as_deref().map(debug_text),
+            )
+            .field("dropped_events", &self.dropped_events)
+            .finish()
+    }
 }
 
 impl RecoveryReport {
@@ -447,17 +653,24 @@ pub fn pair_recoveries(events: &[Event], horizon_secs: i64) -> RecoveryReport {
         ..Default::default()
     };
     let mut queues: BTreeMap<String, VecDeque<&Event>> = BTreeMap::new();
-    let mut unrecovered: Vec<UnrecoveredError> = Vec::new();
-    let push_unrecovered = |list: &mut Vec<UnrecoveredError>, e: &Event| {
-        list.push(UnrecoveredError {
-            provider: provider_display(&e.provider),
-            event_id: e.id,
-            key: e.sort_key,
-            level: e.level,
-            // Capped, sanitized, redacted fingerprint: the raw
-            // message may carry secrets/ESC and unbounded length.
-            message: crate::sanitize_log_text(&crate::correlation::fingerprint(&e.message), 300),
-        });
+    let mut recovered: Vec<(String, RecoveryPair)> = Vec::new();
+    let mut unrecovered: Vec<(String, UnrecoveredError)> = Vec::new();
+    let push_unrecovered = |list: &mut Vec<(String, UnrecoveredError)>, e: &Event| {
+        list.push((
+            provider_group_key(&e.provider),
+            UnrecoveredError {
+                provider: provider_display(&e.provider),
+                event_id: e.id,
+                key: e.sort_key,
+                level: e.level,
+                // Capped, sanitized, redacted fingerprint: the raw
+                // message may carry secrets/ESC and unbounded length.
+                message: crate::sanitize_log_text(
+                    &crate::correlation::fingerprint(&e.message),
+                    300,
+                ),
+            },
+        ));
     };
     for e in sorted_refs(events) {
         let relevant = e.level >= Level::Error || e.level == Level::Info;
@@ -496,15 +709,18 @@ pub fn pair_recoveries(events: &[Event], horizon_secs: i64) -> RecoveryReport {
             if queue.front().is_some_and(|e0| e0.sort_key >= e.sort_key) {
                 // Same-timestamp order is ambiguous: do not pair.
             } else if let Some(error) = queue.pop_front() {
-                report.recovered.push(RecoveryPair {
-                    provider: provider_display(&error.provider),
-                    error_id: error.id,
-                    recovery_id: e.id,
-                    error_key: error.sort_key,
-                    recovery_key: e.sort_key,
-                    duration_secs: e.sort_key.saturating_sub(error.sort_key),
-                    error_level: error.level,
-                });
+                recovered.push((
+                    key.clone(),
+                    RecoveryPair {
+                        provider: provider_display(&error.provider),
+                        error_id: error.id,
+                        recovery_id: e.id,
+                        error_key: error.sort_key,
+                        recovery_key: e.sort_key,
+                        duration_secs: e.sort_key.saturating_sub(error.sort_key),
+                        error_level: error.level,
+                    },
+                ));
             }
         }
     }
@@ -513,13 +729,36 @@ pub fn pair_recoveries(events: &[Event], horizon_secs: i64) -> RecoveryReport {
             push_unrecovered(&mut unrecovered, e);
         }
     }
-    report.recovered.sort_by(|a, b| {
-        a.error_key
-            .cmp(&b.error_key)
-            .then(a.error_id.cmp(&b.error_id))
+    recovered.sort_by(|a, b| {
+        a.1.error_key
+            .cmp(&b.1.error_key)
+            .then(a.1.error_id.cmp(&b.1.error_id))
     });
-    unrecovered.sort_by(|a, b| a.key.cmp(&b.key).then(a.event_id.cmp(&b.event_id)));
-    report.unrecovered = unrecovered;
+    unrecovered.sort_by(|a, b| a.1.key.cmp(&b.1.key).then(a.1.event_id.cmp(&b.1.event_id)));
+    // One display name must not stand for two providers.
+    let mut display_keys = DisplayCollisions::new();
+    for (key, display) in recovered
+        .iter()
+        .map(|(k, r)| (k, &r.provider))
+        .chain(unrecovered.iter().map(|(k, r)| (k, &r.provider)))
+    {
+        note_display_key(&mut display_keys, display, key);
+    }
+    let colliding = |display: &str| display_collides(&display_keys, display);
+    report.recovered = recovered
+        .into_iter()
+        .map(|(key, mut row)| {
+            row.provider = disambiguate_display(&key, &row.provider, colliding(&row.provider));
+            row
+        })
+        .collect();
+    report.unrecovered = unrecovered
+        .into_iter()
+        .map(|(key, mut row)| {
+            row.provider = disambiguate_display(&key, &row.provider, colliding(&row.provider));
+            row
+        })
+        .collect();
     report
 }
 
@@ -527,7 +766,7 @@ pub fn pair_recoveries(events: &[Event], horizon_secs: i64) -> RecoveryReport {
 
 /// A Warn followed by an Error/Critical from the same provider
 /// inside the window: the warning was a precursor, not noise.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Escalation {
     pub provider: String,
     pub warn_id: u64,
@@ -541,7 +780,7 @@ pub struct Escalation {
     pub warns_in_window: usize,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct EscalationReport {
     pub escalations: Vec<Escalation>,
     pub warns_considered: usize,
@@ -551,6 +790,42 @@ pub struct EscalationReport {
     /// Set when the window was invalid (non-positive).
     pub config_error: Option<String>,
     pub dropped_events: usize,
+}
+
+impl fmt::Debug for Escalation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Escalation")
+            .field("provider", &debug_text(&self.provider))
+            .field("warn_id", &self.warn_id)
+            .field("error_id", &self.error_id)
+            .field("warn_key", &self.warn_key)
+            .field("error_key", &self.error_key)
+            .field("gap_secs", &self.gap_secs)
+            .field("error_level", &self.error_level)
+            .field("warns_in_window", &self.warns_in_window)
+            .finish()
+    }
+}
+
+impl fmt::Debug for EscalationReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EscalationReport")
+            .field(
+                "escalations",
+                &&self.escalations[..self.escalations.len().min(20)],
+            )
+            .field("escalations_len", &self.escalations.len())
+            .field("warns_considered", &self.warns_considered)
+            .field("errors_considered", &self.errors_considered)
+            .field("excluded_unknown_time", &self.excluded_unknown_time)
+            .field("excluded_no_provider", &self.excluded_no_provider)
+            .field(
+                "config_error",
+                &self.config_error.as_deref().map(debug_text),
+            )
+            .field("dropped_events", &self.dropped_events)
+            .finish()
+    }
 }
 
 /// Find warn-escalation chains. Each Error/Critical pairs with the
@@ -571,6 +846,7 @@ pub fn find_escalations(events: &[Event], window_secs: i64) -> EscalationReport 
     // A Vec with drain(..expired) shifted the whole list on
     // every error — quadratic when warns expire gradually.
     let mut warns: BTreeMap<String, VecDeque<&Event>> = BTreeMap::new();
+    let mut escalations: Vec<(String, Escalation)> = Vec::new();
     for e in sorted_refs(events) {
         let relevant = e.level == Level::Warn || e.level >= Level::Error;
         if !relevant {
@@ -602,27 +878,55 @@ pub fn find_escalations(events: &[Event], window_secs: i64) -> EscalationReport 
                     break;
                 }
             }
-            if list.back().is_some_and(|w| w.sort_key >= e.sort_key) {
-                // Same-timestamp: ambiguous, no escalation.
-            } else if let Some(warn) = list.pop_back() {
-                report.escalations.push(Escalation {
-                    provider: provider_display(&e.provider),
-                    warn_id: warn.id,
-                    error_id: e.id,
-                    warn_key: warn.sort_key,
-                    error_key: e.sort_key,
-                    gap_secs: e.sort_key.saturating_sub(warn.sort_key),
-                    error_level: e.level,
-                    warns_in_window: list.len() + 1,
-                });
+            // Same-timestamp warns are ambiguous for this error
+            // and stay queued for a later one; they must not
+            // block pairing with an unambiguous earlier warn
+            // (the old back-of-queue check did exactly that).
+            let mut same_time: Vec<&Event> = Vec::new();
+            while list.back().is_some_and(|w| w.sort_key >= e.sort_key) {
+                same_time.push(list.pop_back().expect("back checked"));
+            }
+            let paired = list.pop_back();
+            // Strictly-before warns only: same-time warns are
+            // not counted as precursors of this error.
+            let warns_in_window = list.len() + 1;
+            for warn in same_time.into_iter().rev() {
+                list.push_back(warn);
+            }
+            if let Some(warn) = paired {
+                escalations.push((
+                    key.clone(),
+                    Escalation {
+                        provider: provider_display(&e.provider),
+                        warn_id: warn.id,
+                        error_id: e.id,
+                        warn_key: warn.sort_key,
+                        error_key: e.sort_key,
+                        gap_secs: e.sort_key.saturating_sub(warn.sort_key),
+                        error_level: e.level,
+                        warns_in_window,
+                    },
+                ));
             }
         }
     }
-    report.escalations.sort_by(|a, b| {
-        a.error_key
-            .cmp(&b.error_key)
-            .then(a.error_id.cmp(&b.error_id))
+    escalations.sort_by(|a, b| {
+        a.1.error_key
+            .cmp(&b.1.error_key)
+            .then(a.1.error_id.cmp(&b.1.error_id))
     });
+    let mut display_keys = DisplayCollisions::new();
+    for (key, row) in &escalations {
+        note_display_key(&mut display_keys, &row.provider, key);
+    }
+    report.escalations = escalations
+        .into_iter()
+        .map(|(key, mut row)| {
+            let colliding = display_collides(&display_keys, &row.provider);
+            row.provider = disambiguate_display(&key, &row.provider, colliding);
+            row
+        })
+        .collect();
     report
 }
 
@@ -668,7 +972,11 @@ impl HealthGrade {
     /// for the formula): 90+ Excellent, 75+ Good, 55+ Fair,
     /// 35+ Poor, below that Critical.
     pub fn from_score(score: f64) -> HealthGrade {
-        if score >= 90.0 {
+        // NaN is not a score: it grades Critical rather than
+        // falling through the bands by accident.
+        if score.is_nan() {
+            HealthGrade::Critical
+        } else if score >= 90.0 {
             HealthGrade::Excellent
         } else if score >= 75.0 {
             HealthGrade::Good
@@ -684,7 +992,7 @@ impl HealthGrade {
 
 /// One provider's health over the scoring window. Every input to
 /// the score is exposed as a field; there is no hidden term.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ProviderHealth {
     pub provider: String,
     pub total: usize,
@@ -711,11 +1019,34 @@ pub struct ProviderHealth {
     pub grade: HealthGrade,
 }
 
+impl fmt::Debug for ProviderHealth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderHealth")
+            .field("provider", &debug_text(&self.provider))
+            .field("total", &self.total)
+            .field("infos", &self.infos)
+            .field("warnings", &self.warnings)
+            .field("errors", &self.errors)
+            .field("criticals", &self.criticals)
+            .field("error_ratio", &self.error_ratio)
+            .field("burst_count", &self.burst_count)
+            .field("last_error_key", &self.last_error_key)
+            .field("last_error_age_secs", &self.last_error_age_secs)
+            .field("ratio_penalty", &self.ratio_penalty)
+            .field("critical_penalty", &self.critical_penalty)
+            .field("burst_penalty", &self.burst_penalty)
+            .field("recency_penalty", &self.recency_penalty)
+            .field("score", &self.score)
+            .field("grade", &self.grade)
+            .finish()
+    }
+}
+
 impl ProviderHealth {
     pub fn summary(&self) -> String {
         format!(
             "{}: {} ({:.0}/100), {}/{} errors ({:.0}%), {} bursts, last error {}",
-            crate::sanitize_log_text(&self.provider, 256),
+            debug_text(&self.provider),
             self.grade.label(),
             self.score,
             self.errors,
@@ -730,7 +1061,7 @@ impl ProviderHealth {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct ProviderHealthReport {
     /// Worst score first (errors, then name, break ties): triage
     /// order, not alphabetical.
@@ -747,6 +1078,27 @@ pub struct ProviderHealthReport {
     /// scores must be read with that caveat, stated here.
     pub config_error: Option<String>,
     pub dropped_events: usize,
+}
+
+impl fmt::Debug for ProviderHealthReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderHealthReport")
+            .field(
+                "providers",
+                &&self.providers[..self.providers.len().min(20)],
+            )
+            .field("providers_len", &self.providers.len())
+            .field("now_key", &self.now_key)
+            .field("window_secs", &self.window_secs)
+            .field("excluded_unknown_time", &self.excluded_unknown_time)
+            .field("excluded_outside_window", &self.excluded_outside_window)
+            .field(
+                "config_error",
+                &self.config_error.as_deref().map(debug_text),
+            )
+            .field("dropped_events", &self.dropped_events)
+            .finish()
+    }
 }
 
 /// Score every provider over `(now_key - window_secs, now_key]`.
@@ -867,7 +1219,7 @@ pub fn provider_health(
             acc.last_error_key = Some(acc.last_error_key.map_or(e.sort_key, |k| k.max(e.sort_key)));
         }
     }
-    let mut providers: Vec<ProviderHealth> = accs
+    let keyed_providers: Vec<(String, ProviderHealth)> = accs
         .into_iter()
         .map(|(key, acc)| {
             let error_ratio = if acc.total == 0 {
@@ -889,24 +1241,39 @@ pub fn provider_health(
             let score =
                 (100.0 - ratio_penalty - critical_penalty - burst_penalty - recency_penalty)
                     .clamp(0.0, 100.0);
-            ProviderHealth {
-                provider: acc.display,
-                total: acc.total,
-                infos: acc.infos,
-                warnings: acc.warnings,
-                errors: acc.errors,
-                criticals: acc.criticals,
-                error_ratio,
-                burst_count,
-                last_error_key: acc.last_error_key,
-                last_error_age_secs,
-                ratio_penalty,
-                critical_penalty,
-                burst_penalty,
-                recency_penalty,
-                score,
-                grade: HealthGrade::from_score(score),
-            }
+            (
+                key,
+                ProviderHealth {
+                    provider: acc.display,
+                    total: acc.total,
+                    infos: acc.infos,
+                    warnings: acc.warnings,
+                    errors: acc.errors,
+                    criticals: acc.criticals,
+                    error_ratio,
+                    burst_count,
+                    last_error_key: acc.last_error_key,
+                    last_error_age_secs,
+                    ratio_penalty,
+                    critical_penalty,
+                    burst_penalty,
+                    recency_penalty,
+                    score,
+                    grade: HealthGrade::from_score(score),
+                },
+            )
+        })
+        .collect();
+    let mut display_keys = DisplayCollisions::new();
+    for (key, row) in &keyed_providers {
+        note_display_key(&mut display_keys, &row.provider, key);
+    }
+    let mut providers: Vec<ProviderHealth> = keyed_providers
+        .into_iter()
+        .map(|(key, mut row)| {
+            let colliding = display_collides(&display_keys, &row.provider);
+            row.provider = disambiguate_display(&key, &row.provider, colliding);
+            row
         })
         .collect();
     providers.sort_by(|a, b| {
@@ -994,6 +1361,21 @@ pub enum TextOp {
     Contains,
 }
 
+/// A text needle with no visible content (empty, whitespace,
+/// control or format chars only). Blank terms are invalid, not
+/// merely false: `provider!=""` / `provider~=""` /
+/// `contains=""` otherwise match (nearly) every event, and a
+/// plain `false` under `NOT` (or `NOT (blank AND x)`) inverts
+/// into match-all. So a blank term poisons any expression
+/// containing it -- the whole view matches nothing, like the
+/// too-deep guard. The parser rejects blank values too; this
+/// guards direct construction, which the public enum allows.
+pub(crate) fn blank_needle(value: &str) -> bool {
+    value
+        .chars()
+        .all(|c| c.is_whitespace() || c.is_control() || crate::is_format_spoof_char(c))
+}
+
 impl TextOp {
     pub fn label(self) -> &'static str {
         match self {
@@ -1004,6 +1386,9 @@ impl TextOp {
     }
 
     fn matches(self, haystack: &str, needle: &str) -> bool {
+        if blank_needle(needle) {
+            return false;
+        }
         match self {
             // Canonical identity: padded / whitespace-collapsed /
             // Unicode-folded spellings match the grouped provider.
@@ -1101,7 +1486,7 @@ pub(crate) fn ascii_ci_contains(haystack: &str, needle: &str) -> bool {
 }
 
 /// One leaf predicate of a view query.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ViewTerm {
     Provider {
         op: TextOp,
@@ -1111,8 +1496,9 @@ pub enum ViewTerm {
         op: TextOp,
         value: String,
     },
-    /// Case-insensitive substring over message, provider and
-    /// source. `negated` is the `contains!=` form.
+    /// ASCII case-insensitive substring over message, provider
+    /// and source (non-ASCII compares exactly). `negated` is
+    /// the `contains!=` form.
     Contains {
         value: String,
         negated: bool,
@@ -1134,12 +1520,64 @@ pub enum ViewTerm {
     },
 }
 
+/// Query text values are user secrets as often as not
+/// (`contains=hunter2`): `Debug` redacts them. `explain()` and
+/// `source_text` retain the exact query by design;
+/// `explain_redacted()` is the shareable rendering.
+impl fmt::Debug for ViewTerm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ViewTerm::Provider { op, .. } => f
+                .debug_struct("Provider")
+                .field("op", op)
+                .field("value", &"<redacted>")
+                .finish(),
+            ViewTerm::Source { op, .. } => f
+                .debug_struct("Source")
+                .field("op", op)
+                .field("value", &"<redacted>")
+                .finish(),
+            ViewTerm::Contains { negated, .. } => f
+                .debug_struct("Contains")
+                .field("value", &"<redacted>")
+                .field("negated", negated)
+                .finish(),
+            ViewTerm::Level { op, level } => f
+                .debug_struct("Level")
+                .field("op", op)
+                .field("level", level)
+                .finish(),
+            ViewTerm::Pid { op, value } => f
+                .debug_struct("Pid")
+                .field("op", op)
+                .field("value", value)
+                .finish(),
+            ViewTerm::Last { secs } => f.debug_struct("Last").field("secs", secs).finish(),
+        }
+    }
+}
+
 impl ViewTerm {
+    /// Invalid blank text needle (see `blank_needle`): poisons
+    /// any containing expression rather than evaluating false,
+    /// which `NOT` would invert into match-all.
+    fn is_blank(&self) -> bool {
+        match self {
+            ViewTerm::Provider { value, .. }
+            | ViewTerm::Source { value, .. }
+            | ViewTerm::Contains { value, .. } => blank_needle(value),
+            _ => false,
+        }
+    }
+
     pub fn matches(&self, event: &Event, now_key: i64) -> bool {
         match self {
             ViewTerm::Provider { op, value } => op.matches(&event.provider, value),
             ViewTerm::Source { op, value } => op.matches(&event.source, value),
             ViewTerm::Contains { value, negated } => {
+                if blank_needle(value) {
+                    return false;
+                }
                 let hit = ascii_ci_contains(&event.message, value)
                     || ascii_ci_contains(&event.provider, value)
                     || ascii_ci_contains(&event.source, value);
@@ -1224,12 +1662,45 @@ pub fn format_duration(secs: i64) -> String {
 
 /// Parsed view-query AST. `AND` binds tighter than `OR`; `NOT`
 /// tightest; parentheses override.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ViewExpr {
     Term(ViewTerm),
     And(Box<ViewExpr>, Box<ViewExpr>),
     Or(Box<ViewExpr>, Box<ViewExpr>),
     Not(Box<ViewExpr>),
+}
+
+impl fmt::Debug for ViewExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn go(e: &ViewExpr, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+            if depth > MAX_EVAL_DEPTH {
+                return f.write_str("<too deep>");
+            }
+            match e {
+                ViewExpr::Term(t) => write!(f, "Term({t:?})"),
+                ViewExpr::And(a, b) => {
+                    f.write_str("And(")?;
+                    go(a, f, depth + 1)?;
+                    f.write_str(", ")?;
+                    go(b, f, depth + 1)?;
+                    f.write_str(")")
+                }
+                ViewExpr::Or(a, b) => {
+                    f.write_str("Or(")?;
+                    go(a, f, depth + 1)?;
+                    f.write_str(", ")?;
+                    go(b, f, depth + 1)?;
+                    f.write_str(")")
+                }
+                ViewExpr::Not(i) => {
+                    f.write_str("Not(")?;
+                    go(i, f, depth + 1)?;
+                    f.write_str(")")
+                }
+            }
+        }
+        go(self, f, 0)
+    }
 }
 
 impl ViewExpr {
@@ -1239,17 +1710,29 @@ impl ViewExpr {
                 return None;
             }
             match e {
+                // Blank is invalid (None), not false: NOT must
+                // not invert it into match-all.
+                ViewExpr::Term(t) if t.is_blank() => None,
                 ViewExpr::Term(t) => Some(t.matches(event, now)),
+                // Both sides always evaluate: short-circuiting
+                // would let `matching OR blank` (or a too-deep
+                // branch) slip past the poison depending on
+                // operand order.
                 ViewExpr::And(a, b) => {
-                    Some(go(a, event, now, depth + 1)? && go(b, event, now, depth + 1)?)
+                    let a = go(a, event, now, depth + 1)?;
+                    let b = go(b, event, now, depth + 1)?;
+                    Some(a && b)
                 }
                 ViewExpr::Or(a, b) => {
-                    Some(go(a, event, now, depth + 1)? || go(b, event, now, depth + 1)?)
+                    let a = go(a, event, now, depth + 1)?;
+                    let b = go(b, event, now, depth + 1)?;
+                    Some(a || b)
                 }
                 ViewExpr::Not(i) => Some(!go(i, event, now, depth + 1)?),
             }
         }
-        // Too-deep is false at the root, never negated into true.
+        // Too-deep / blank-containing is false at the root,
+        // never negated into true.
         go(self, event, now_key, 0).unwrap_or(false)
     }
 
@@ -1278,15 +1761,31 @@ impl ViewExpr {
 /// A precise parse failure: byte `position` into the query text
 /// plus the reason. Unknown fields/operators are always errors,
 /// never silently ignored.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct QueryParseError {
     pub position: usize,
     pub message: String,
 }
 
+impl fmt::Debug for QueryParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueryParseError")
+            .field("position", &self.position)
+            .field("message", &debug_text(&self.message))
+            .finish()
+    }
+}
+
 impl fmt::Display for QueryParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "query error at byte {}: {}", self.position, self.message)
+        // The message is a public field: a crafted one must not
+        // drive a terminal or leak through an error sink.
+        write!(
+            f,
+            "query error at byte {}: {}",
+            self.position,
+            debug_text(&self.message)
+        )
     }
 }
 
@@ -1559,14 +2058,12 @@ impl Parser {
             unreachable!("parse_term only called on a word");
         };
         let field = field_raw.to_ascii_lowercase();
+        let _ = &field_raw;
         const FIELDS: [&str; 6] = ["provider", "source", "contains", "level", "pid", "last"];
         if !FIELDS.contains(&field.as_str()) {
             return Err(parse_err(
                 field_tok.pos,
-                format!(
-                    "unknown field {field_raw:?} (known fields: {})",
-                    FIELDS.join(", ")
-                ),
+                format!("unknown field (known fields: {})", FIELDS.join(", ")),
             ));
         }
         let op_tok = match self.bump() {
@@ -1627,7 +2124,13 @@ impl Parser {
                     "~=" => TextOp::Contains,
                     _ => return Err(bad_op("=, !=, ~=")),
                 };
-                if value.is_empty() {
+                // A value of only whitespace/control/format
+                // chars canonicalises to a replacement glyph,
+                // not to nothing, so check the raw value too.
+                let blank = value
+                    .chars()
+                    .all(|c| c.is_whitespace() || c.is_control() || crate::is_format_spoof_char(c));
+                if value.is_empty() || blank {
                     return Err(parse_err(
                         value_pos,
                         format!("{field} value must not be empty"),
@@ -1645,7 +2148,7 @@ impl Parser {
                     "!=" => true,
                     _ => return Err(bad_op("=, !=")),
                 };
-                if value.is_empty() {
+                if blank_needle(&value) {
                     return Err(parse_err(value_pos, "contains value must not be empty"));
                 }
                 Ok(ViewTerm::Contains { value, negated })
@@ -1704,7 +2207,7 @@ fn parse_duration(value: &str, pos: usize) -> Result<i64, QueryParseError> {
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(value.len());
     let (number, unit) = value.split_at(split);
-    let unit_secs: i64 = match unit {
+    let unit_secs: i64 = match unit.to_ascii_lowercase().as_str() {
         "s" => 1,
         "m" => 60,
         "h" => 3_600,
@@ -1748,11 +2251,47 @@ fn parse_duration(value: &str, pos: usize) -> Result<i64, QueryParseError> {
 
 /// A parsed query bound to the `now_key` its `last=` terms resolve
 /// against: the compiled predicate plus its source for display.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CompiledView {
     pub expr: ViewExpr,
     pub now_key: i64,
     pub source_text: String,
+}
+
+impl fmt::Debug for CompiledView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // source_text is the exact user query and may carry a
+        // secret term value; Debug shows the redacted explain.
+        f.debug_struct("CompiledView")
+            .field("expr", &self.expr)
+            .field("now_key", &self.now_key)
+            .field("source_text", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Result of [`CompiledView::evaluate_report`]: matches plus
+/// the analysis-cap accounting `evaluate` cannot express.
+pub struct QueryEvaluation<'a> {
+    pub matches: Vec<&'a Event>,
+    /// Events actually evaluated (at most 200,000).
+    pub considered: usize,
+    /// Events dropped by the cap (the earliest in input order).
+    pub dropped_events: usize,
+    pub truncated: bool,
+}
+
+impl fmt::Debug for QueryEvaluation<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never Debug the matched events themselves: their
+        // messages/raw lines may carry secrets.
+        f.debug_struct("QueryEvaluation")
+            .field("matches_len", &self.matches.len())
+            .field("considered", &self.considered)
+            .field("dropped_events", &self.dropped_events)
+            .field("truncated", &self.truncated)
+            .finish()
+    }
 }
 
 impl CompiledView {
@@ -1761,16 +2300,29 @@ impl CompiledView {
     }
 
     /// Matching events in input order (callers sort for display,
-    /// e.g. with `analytics::sort_events`). Needles are
-    /// lowercased once for the whole evaluation; per event the
-    /// search is allocation-free ASCII case-insensitive compare.
+    /// e.g. with `analytics::sort_events`). At most the last
+    /// 200,000 events in input order are evaluated; use
+    /// [`CompiledView::evaluate_report`] when the caller must
+    /// know whether the cap dropped anything.
     pub fn evaluate<'a>(&self, events: &'a [Event]) -> Vec<&'a Event> {
-        let compiled = CompiledExpr::compile(&self.expr);
-        let (events, _) = capped(events);
-        events
+        self.evaluate_report(events).matches
+    }
+
+    /// [`CompiledView::evaluate`] with cap accounting: the
+    /// 200,000-event analysis cap is reported, never silent.
+    pub fn evaluate_report<'a>(&self, events: &'a [Event]) -> QueryEvaluation<'a> {
+        let (compiled, contains_terms) = CompiledExpr::compile(&self.expr);
+        let (events, dropped_events) = capped(events);
+        let matches = events
             .iter()
-            .filter(|e| compiled.matches(e, self.now_key))
-            .collect()
+            .filter(|e| compiled.matches(e, self.now_key, contains_terms))
+            .collect();
+        QueryEvaluation {
+            matches,
+            considered: events.len(),
+            dropped_events,
+            truncated: dropped_events > 0,
+        }
     }
 
     pub fn explain(&self) -> String {
@@ -1811,8 +2363,12 @@ impl CompiledView {
     }
 }
 
-/// Predicate tree with text needles pre-lowercased once, for
-/// bulk evaluation without per-event allocation.
+/// Predicate tree with text needles canonicalised once, for
+/// bulk evaluation. The old form lowercased the needle with
+/// ASCII-only folding and then recomputed both provider keys
+/// (full-string scans plus allocations) for every event and
+/// every term, and `provider~=` with a non-ASCII needle
+/// disagreed between `evaluate` and `matches`.
 enum CompiledExpr {
     Term(CompiledTerm),
     And(Box<CompiledExpr>, Box<CompiledExpr>),
@@ -1823,18 +2379,28 @@ enum CompiledExpr {
 enum CompiledTerm {
     Provider {
         op: TextOp,
-        needle: String,
+        needle_key: Option<String>,
+        needle_contains: String,
     },
     Source {
         op: TextOp,
-        needle: String,
+        needle_key: Option<String>,
+        needle_contains: String,
     },
     Contains {
+        /// Index into the per-event result cache: a query that
+        /// repeats one contains term 128 times scans each
+        /// message once, not 128 times.
+        id: usize,
         needle: String,
         lps: Vec<usize>,
         negated: bool,
     },
     TooDeep,
+    /// Blank text needle: invalid, poisons the whole
+    /// expression (None) so `NOT` cannot invert it into
+    /// match-all.
+    Blank,
     Level {
         op: CmpOp,
         level: Level,
@@ -1848,28 +2414,109 @@ enum CompiledTerm {
     },
 }
 
-impl CompiledExpr {
-    fn compile(expr: &ViewExpr) -> CompiledExpr {
-        Self::compile_depth(expr, 0)
+/// Per-event lazily computed provider/source identity, shared
+/// by every term of one evaluation instead of recomputed (and
+/// re-allocated) per term.
+#[derive(Default)]
+struct EvalContext {
+    provider_key: Option<Option<String>>,
+    source_key: Option<Option<String>>,
+    provider_display_lower: Option<String>,
+    source_display_lower: Option<String>,
+    contains_cache: Vec<Option<bool>>,
+}
+
+impl EvalContext {
+    fn text_matches(
+        &mut self,
+        provider: bool,
+        event: &Event,
+        op: TextOp,
+        needle_key: &Option<String>,
+        needle_contains: &str,
+    ) -> bool {
+        match op {
+            TextOp::Eq | TextOp::Ne => {
+                let slot = if provider {
+                    &mut self.provider_key
+                } else {
+                    &mut self.source_key
+                };
+                let key = slot.get_or_insert_with(|| {
+                    provider_key(if provider {
+                        &event.provider
+                    } else {
+                        &event.source
+                    })
+                });
+                if op == TextOp::Eq {
+                    key == needle_key
+                } else {
+                    key != needle_key
+                }
+            }
+            TextOp::Contains => {
+                let slot = if provider {
+                    &mut self.provider_display_lower
+                } else {
+                    &mut self.source_display_lower
+                };
+                let display = slot.get_or_insert_with(|| {
+                    provider_display(if provider {
+                        &event.provider
+                    } else {
+                        &event.source
+                    })
+                    .to_lowercase()
+                });
+                display.contains(needle_contains)
+            }
+        }
     }
-    fn compile_depth(expr: &ViewExpr, depth: usize) -> CompiledExpr {
+}
+
+impl CompiledExpr {
+    /// Returns the tree and the number of contains terms (the
+    /// per-event cache size).
+    fn compile(expr: &ViewExpr) -> (CompiledExpr, usize) {
+        // Identical needles share one cache slot.
+        let mut contains_ids: BTreeMap<String, usize> = BTreeMap::new();
+        let compiled = Self::compile_depth(expr, 0, &mut contains_ids);
+        (compiled, contains_ids.len())
+    }
+    fn compile_depth(
+        expr: &ViewExpr,
+        depth: usize,
+        contains_ids: &mut BTreeMap<String, usize>,
+    ) -> CompiledExpr {
         if depth > MAX_EVAL_DEPTH {
             return CompiledExpr::Term(CompiledTerm::TooDeep);
         }
         match expr {
             ViewExpr::Term(term) => CompiledExpr::Term(match term {
+                ViewTerm::Provider { value, .. } | ViewTerm::Source { value, .. }
+                    if blank_needle(value) =>
+                {
+                    CompiledTerm::Blank
+                }
+                ViewTerm::Contains { value, .. } if blank_needle(value) => CompiledTerm::Blank,
                 ViewTerm::Provider { op, value } => CompiledTerm::Provider {
                     op: *op,
-                    needle: value.to_ascii_lowercase(),
+                    needle_key: provider_key(value),
+                    needle_contains: value.trim().to_lowercase(),
                 },
                 ViewTerm::Source { op, value } => CompiledTerm::Source {
                     op: *op,
-                    needle: value.to_ascii_lowercase(),
+                    needle_key: provider_key(value),
+                    needle_contains: value.trim().to_lowercase(),
                 },
                 ViewTerm::Contains { value, negated } => {
                     let needle = value.to_ascii_lowercase();
                     let lps = kmp_table(&needle);
+                    let next_id = contains_ids.len();
+                    let id = *contains_ids.entry(needle.clone()).or_insert(next_id);
                     CompiledTerm::Contains {
+                        id,
                         needle,
                         lps,
                         negated: *negated,
@@ -1886,39 +2533,63 @@ impl CompiledExpr {
                 ViewTerm::Last { secs } => CompiledTerm::Last { secs: *secs },
             }),
             ViewExpr::And(a, b) => CompiledExpr::And(
-                Box::new(CompiledExpr::compile_depth(a, depth + 1)),
-                Box::new(CompiledExpr::compile_depth(b, depth + 1)),
+                Box::new(CompiledExpr::compile_depth(a, depth + 1, contains_ids)),
+                Box::new(CompiledExpr::compile_depth(b, depth + 1, contains_ids)),
             ),
             ViewExpr::Or(a, b) => CompiledExpr::Or(
-                Box::new(CompiledExpr::compile_depth(a, depth + 1)),
-                Box::new(CompiledExpr::compile_depth(b, depth + 1)),
+                Box::new(CompiledExpr::compile_depth(a, depth + 1, contains_ids)),
+                Box::new(CompiledExpr::compile_depth(b, depth + 1, contains_ids)),
             ),
-            ViewExpr::Not(inner) => {
-                CompiledExpr::Not(Box::new(CompiledExpr::compile_depth(inner, depth + 1)))
-            }
+            ViewExpr::Not(inner) => CompiledExpr::Not(Box::new(CompiledExpr::compile_depth(
+                inner,
+                depth + 1,
+                contains_ids,
+            ))),
         }
     }
 
-    fn matches(&self, event: &Event, now_key: i64) -> bool {
-        self.matches_opt(event, now_key).unwrap_or(false)
+    fn matches(&self, event: &Event, now_key: i64, contains_terms: usize) -> bool {
+        let mut ctx = EvalContext {
+            contains_cache: vec![None; contains_terms],
+            ..Default::default()
+        };
+        self.matches_opt(event, now_key, &mut ctx).unwrap_or(false)
     }
 
-    fn matches_opt(&self, event: &Event, now_key: i64) -> Option<bool> {
+    fn matches_opt(&self, event: &Event, now_key: i64, ctx: &mut EvalContext) -> Option<bool> {
         match self {
             CompiledExpr::Term(term) => Some(match term {
-                CompiledTerm::Provider { op, needle } => op.matches(&event.provider, needle),
-                CompiledTerm::Source { op, needle } => op.matches(&event.source, needle),
+                CompiledTerm::Provider {
+                    op,
+                    needle_key,
+                    needle_contains,
+                } => ctx.text_matches(true, event, *op, needle_key, needle_contains),
+                CompiledTerm::Source {
+                    op,
+                    needle_key,
+                    needle_contains,
+                } => ctx.text_matches(false, event, *op, needle_key, needle_contains),
                 CompiledTerm::Contains {
+                    id,
                     needle,
                     lps,
                     negated,
                 } => {
-                    let hit = ascii_ci_contains_lps(&event.message, needle, lps)
-                        || ascii_ci_contains_lps(&event.provider, needle, lps)
-                        || ascii_ci_contains_lps(&event.source, needle, lps);
+                    let hit = match ctx.contains_cache.get(*id).copied().flatten() {
+                        Some(hit) => hit,
+                        None => {
+                            let hit = ascii_ci_contains_lps(&event.message, needle, lps)
+                                || ascii_ci_contains_lps(&event.provider, needle, lps)
+                                || ascii_ci_contains_lps(&event.source, needle, lps);
+                            if let Some(slot) = ctx.contains_cache.get_mut(*id) {
+                                *slot = Some(hit);
+                            }
+                            hit
+                        }
+                    };
                     hit != *negated
                 }
-                CompiledTerm::TooDeep => return None,
+                CompiledTerm::TooDeep | CompiledTerm::Blank => return None,
                 CompiledTerm::Level { op, level } => op.apply(event.level, *level),
                 CompiledTerm::Pid { op, value } => {
                     event.pid.is_some_and(|pid| op.apply(pid, *value))
@@ -1929,13 +2600,20 @@ impl CompiledExpr {
                         && event.sort_key <= now_key
                 }
             }),
+            // Both sides always evaluate (see ViewExpr::matches):
+            // a blank/too-deep branch poisons regardless of
+            // operand order or a deciding sibling.
             CompiledExpr::And(a, b) => {
-                Some(a.matches_opt(event, now_key)? && b.matches_opt(event, now_key)?)
+                let a = a.matches_opt(event, now_key, ctx)?;
+                let b = b.matches_opt(event, now_key, ctx)?;
+                Some(a && b)
             }
             CompiledExpr::Or(a, b) => {
-                Some(a.matches_opt(event, now_key)? || b.matches_opt(event, now_key)?)
+                let a = a.matches_opt(event, now_key, ctx)?;
+                let b = b.matches_opt(event, now_key, ctx)?;
+                Some(a || b)
             }
-            CompiledExpr::Not(inner) => Some(!inner.matches_opt(event, now_key)?),
+            CompiledExpr::Not(inner) => Some(!inner.matches_opt(event, now_key, ctx)?),
         }
     }
 }
@@ -2070,7 +2748,7 @@ impl CorrelationConfig {
 
 /// Everything the correlation planner found, in one deterministic
 /// bundle for a triage pane or agent summary.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct CorrelationPlan {
     pub considered: usize,
     pub dropped_events: usize,
@@ -2078,6 +2756,19 @@ pub struct CorrelationPlan {
     pub recoveries: RecoveryReport,
     pub escalations: EscalationReport,
     pub health: ProviderHealthReport,
+}
+
+impl fmt::Debug for CorrelationPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CorrelationPlan")
+            .field("considered", &self.considered)
+            .field("dropped_events", &self.dropped_events)
+            .field("bursts", &self.bursts)
+            .field("recoveries", &self.recoveries)
+            .field("escalations", &self.escalations)
+            .field("health", &self.health)
+            .finish()
+    }
 }
 
 impl CorrelationPlan {
@@ -2091,6 +2782,7 @@ impl CorrelationPlan {
             self.recoveries.unrecovered.len(),
             self.escalations.escalations.len(),
         );
+        let mut seen_errors: Vec<String> = Vec::new();
         for err in [
             self.bursts.config_error.as_deref(),
             self.recoveries.config_error.as_deref(),
@@ -2100,7 +2792,14 @@ impl CorrelationPlan {
         .into_iter()
         .flatten()
         {
-            out.push_str(&format!("config error: {err}\n"));
+            // The same invalid burst config can surface via
+            // both the burst and health sub-reports; print it
+            // once, redacted/sanitised like every summary sink.
+            let err = debug_text(err);
+            if !seen_errors.contains(&err) {
+                seen_errors.push(err.clone());
+                out.push_str(&format!("config error: {err}\n"));
+            }
         }
         for incident in self.bursts.incidents.iter().take(100) {
             out.push_str(&format!("- {}\n", incident.summary()));
@@ -2143,13 +2842,24 @@ pub fn plan_correlation(
     // over unbounded input.
     let dropped_events = events.len().saturating_sub(200_000);
     let events = &events[dropped_events..];
+    let mut bursts = detect_incidents(events, &config.burst);
+    let mut recoveries = pair_recoveries(events, config.recovery_horizon_secs);
+    let mut escalations = find_escalations(events, config.escalation_window_secs);
+    let mut health = provider_health(events, now_key, &config.health);
+    // Sub-reports ran on the pre-capped slice and would each
+    // report dropped_events == 0; propagate the plan-level
+    // drop so a sub-report read on its own is not dishonest.
+    bursts.dropped_events += dropped_events;
+    recoveries.dropped_events += dropped_events;
+    escalations.dropped_events += dropped_events;
+    health.dropped_events += dropped_events;
     CorrelationPlan {
         considered: events.len(),
         dropped_events,
-        bursts: detect_incidents(events, &config.burst),
-        recoveries: pair_recoveries(events, config.recovery_horizon_secs),
-        escalations: find_escalations(events, config.escalation_window_secs),
-        health: provider_health(events, now_key, &config.health),
+        bursts,
+        recoveries,
+        escalations,
+        health,
     }
 }
 
@@ -2929,5 +3639,394 @@ mod audit_fix_tests {
         // explain() output parses back to the same query.
         let reparsed = parse_view_query(&explained, 2_000).unwrap();
         assert_eq!(reparsed.expr, view.expr);
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    fn ev(id: u64, key: i64, level: Level, provider: &str, message: &str) -> Event {
+        Event {
+            id,
+            time: String::new(),
+            sort_key: if key > 0 && key < 40_000_000 {
+                key + 100_000_000
+            } else {
+                key
+            },
+            level,
+            source: "journal".into(),
+            provider: provider.into(),
+            pid: None,
+            message: message.into(),
+            raw: message.into(),
+        }
+    }
+
+    #[test]
+    fn escalation_same_time_warn_does_not_block_earlier_warn() {
+        // Warns at t-100 and at the error's own timestamp: the
+        // same-time warn is ambiguous, the earlier one is not.
+        let events = vec![
+            ev(1, 1_000, Level::Warn, "svc", "slow"),
+            ev(2, 1_100, Level::Warn, "svc", "slower"),
+            ev(3, 1_100, Level::Error, "svc", "boom"),
+            ev(4, 1_150, Level::Error, "svc", "boom again"),
+        ];
+        let report = find_escalations(&events, 300);
+        assert_eq!(report.escalations.len(), 2, "{report:?}");
+        assert_eq!(report.escalations[0].warn_id, 1);
+        assert_eq!(report.escalations[0].gap_secs, 100);
+        assert_eq!(report.escalations[0].warns_in_window, 1);
+        // The same-time warn remains for the later error.
+        assert_eq!(report.escalations[1].warn_id, 2);
+        assert_eq!(report.escalations[1].gap_secs, 50);
+    }
+
+    #[test]
+    fn burst_invalid_config_still_accounts_for_every_event() {
+        let events = vec![
+            ev(1, 1_000, Level::Error, "svc", "boom"),
+            ev(2, 0, Level::Error, "svc", "timeless"),
+            ev(3, 1_000, Level::Info, "svc", "ok"),
+        ];
+        let report = detect_incidents(
+            &events,
+            &BurstConfig {
+                window_secs: 0,
+                ..BurstConfig::default()
+            },
+        );
+        assert!(report.config_error.is_some());
+        assert!(report.incidents.is_empty());
+        assert_eq!(
+            report.considered
+                + report.excluded_unknown_time
+                + report.excluded_below_level
+                + report.dropped_events,
+            events.len()
+        );
+    }
+
+    #[test]
+    fn long_provider_case_and_whitespace_spellings_are_one_provider() {
+        let a = format!("{} tail", "A".repeat(1_100));
+        let b = format!("{}  tail", "a".repeat(1_100));
+        assert_eq!(provider_key(&a), provider_key(&b));
+        assert_eq!(provider_display(&a).len(), provider_display(&b).len());
+        // Invisible-char placement still distinguishes.
+        assert_ne!(provider_key("a\u{200b}bc"), provider_key("ab\u{200b}c"));
+    }
+
+    #[test]
+    fn colliding_provider_displays_are_disambiguated() {
+        // Both redact to `password=<redacted>`; rows must not
+        // present two providers under one name.
+        let now = 101_000_000;
+        let events = vec![
+            ev(1, now - 10, Level::Error, "password=alpha", "boom"),
+            ev(2, now - 9, Level::Error, "password=bravo", "boom"),
+            ev(3, now - 8, Level::Error, "password=alpha", "boom"),
+            ev(4, now - 7, Level::Error, "password=bravo", "boom"),
+            ev(5, now - 6, Level::Error, "password=alpha", "boom"),
+        ];
+        let bursts = detect_incidents(&events, &BurstConfig::default());
+        let names: Vec<&str> = bursts.incidents[0].providers();
+        assert_eq!(names.len(), 2);
+        assert_ne!(names[0], names[1], "{names:?}");
+        assert!(names
+            .iter()
+            .all(|n| !n.contains("alpha") && !n.contains("bravo")));
+        let health = provider_health(&events, now, &HealthConfig::default());
+        assert_eq!(health.providers.len(), 2);
+        assert_ne!(health.providers[0].provider, health.providers[1].provider);
+        let recovery = pair_recoveries(&events, 3_600);
+        let mut providers: Vec<&str> = recovery
+            .unrecovered
+            .iter()
+            .map(|r| r.provider.as_str())
+            .collect();
+        providers.sort_unstable();
+        providers.dedup();
+        assert_eq!(providers.len(), 2, "{providers:?}");
+    }
+
+    #[test]
+    fn query_blank_provider_value_is_an_error_not_match_all() {
+        assert!(parse_view_query("provider~=\"   \"", 1_800_000_000).is_err());
+        assert!(parse_view_query("provider=\"   \"", 1_800_000_000).is_err());
+        assert!(parse_view_query("source!=\"\u{200b}\"", 1_800_000_000).is_err());
+        // Unknown-field errors do not echo the field text.
+        let err = parse_view_query("hunter2secret=x", 1_800_000_000).unwrap_err();
+        assert!(!err.message.contains("hunter2secret"), "{err}");
+        assert!(!format!("{err:?}").contains("hunter2secret"));
+    }
+
+    #[test]
+    fn query_unicode_contains_agrees_between_evaluate_and_matches() {
+        let events = vec![ev(1, 1_000, Level::Info, "Ärger", "boom")];
+        let view = parse_view_query("provider~=ÄRG", 1_800_000_000).unwrap();
+        assert!(view.matches(&events[0]));
+        assert_eq!(view.evaluate(&events).len(), 1);
+        let view = parse_view_query("last=24H", 1_800_000_000).unwrap();
+        assert_eq!(view.explain(), view.explain());
+    }
+
+    #[test]
+    fn debug_never_prints_query_or_provider_secrets() {
+        let view = parse_view_query("contains=hunter2secret", 1_800_000_000).unwrap();
+        let dbg = format!("{view:?} {:?} {:?}", view.expr, view.expr.clone());
+        assert!(!dbg.contains("hunter2secret"), "{dbg}");
+        let events = vec![ev(1, 1_000, Level::Error, "password=hunter2secret", "boom")];
+        let plan = plan_correlation(&events, 100_002_000, &CorrelationConfig::default());
+        let dbg = format!("{plan:?}");
+        assert!(!dbg.contains("hunter2secret"), "{dbg}");
+        assert!(!plan.summary_text().contains("hunter2secret"));
+    }
+
+    #[test]
+    fn evaluate_report_discloses_the_cap() {
+        let events: Vec<Event> = (0..200_001u64)
+            .map(|i| ev(i, 1_000, Level::Info, "svc", "ok"))
+            .collect();
+        let view = parse_view_query("provider=svc", 1_800_000_000).unwrap();
+        let report = view.evaluate_report(&events);
+        assert_eq!(report.considered, 200_000);
+        assert_eq!(report.dropped_events, 1);
+        assert!(report.truncated);
+        assert_eq!(report.matches.len(), 200_000);
+        assert!(!format!("{report:?}").contains("svc"));
+    }
+
+    #[test]
+    fn plan_propagates_cap_drop_to_sub_reports() {
+        let events: Vec<Event> = (0..200_001u64)
+            .map(|i| ev(i, 1_000, Level::Error, "svc", "boom"))
+            .collect();
+        let plan = plan_correlation(&events, 100_002_000, &CorrelationConfig::default());
+        assert_eq!(plan.dropped_events, 1);
+        assert_eq!(plan.bursts.dropped_events, 1);
+        assert_eq!(plan.recoveries.dropped_events, 1);
+        assert_eq!(plan.escalations.dropped_events, 1);
+        assert_eq!(plan.health.dropped_events, 1);
+    }
+
+    #[test]
+    fn health_grade_nan_is_critical() {
+        assert_eq!(HealthGrade::from_score(f64::NAN), HealthGrade::Critical);
+    }
+}
+
+#[cfg(test)]
+mod mustfix_tests {
+    use super::*;
+
+    fn ev() -> Event {
+        Event {
+            id: 1,
+            time: String::new(),
+            sort_key: 100_000_000,
+            level: Level::Info,
+            source: "journal".into(),
+            provider: "sshd".into(),
+            pid: None,
+            message: "hello world".into(),
+            raw: "hello world".into(),
+        }
+    }
+
+    #[test]
+    fn blank_view_terms_fail_closed() {
+        let e = ev();
+        for value in ["", " ", "  \t ", "\u{200b}", "\u{1b}"] {
+            for op in [TextOp::Eq, TextOp::Ne, TextOp::Contains] {
+                assert!(
+                    !ViewTerm::Provider {
+                        op,
+                        value: value.into()
+                    }
+                    .matches(&e, 100_000_000),
+                    "provider {op:?} {value:?}"
+                );
+                assert!(
+                    !ViewTerm::Source {
+                        op,
+                        value: value.into()
+                    }
+                    .matches(&e, 100_000_000),
+                    "source {op:?} {value:?}"
+                );
+            }
+            for negated in [false, true] {
+                assert!(
+                    !ViewTerm::Contains {
+                        value: value.into(),
+                        negated
+                    }
+                    .matches(&e, 100_000_000),
+                    "contains negated={negated} {value:?}"
+                );
+            }
+            // Compiled evaluation (evaluate_report) agrees.
+            let view = CompiledView {
+                expr: ViewExpr::Term(ViewTerm::Contains {
+                    value: value.into(),
+                    negated: true,
+                }),
+                now_key: 100_000_000,
+                source_text: String::new(),
+            };
+            assert!(view.evaluate(std::slice::from_ref(&e)).is_empty());
+            let view = CompiledView {
+                expr: ViewExpr::Term(ViewTerm::Provider {
+                    op: TextOp::Ne,
+                    value: value.into(),
+                }),
+                now_key: 100_000_000,
+                source_text: String::new(),
+            };
+            assert!(view.evaluate(std::slice::from_ref(&e)).is_empty());
+        }
+        // Parser rejects blank contains like blank provider.
+        assert!(parse_view_query("contains=\" \"", 100_000_000).is_err());
+        assert!(parse_view_query("contains!=\"\"", 100_000_000).is_err());
+        // Non-blank terms still match.
+        assert!(ViewTerm::Contains {
+            value: "hello".into(),
+            negated: false
+        }
+        .matches(&e, 100_000_000));
+    }
+
+    #[test]
+    fn blank_term_not_composition_never_match_all() {
+        // A blank term is invalid, not false: NOT (and any
+        // composition that would invert or bypass it) must not
+        // widen the view to match-all. The whole expression
+        // containing a blank term matches nothing.
+        let e = ev();
+        let blank = || {
+            ViewExpr::Term(ViewTerm::Contains {
+                value: " ".into(),
+                negated: false,
+            })
+        };
+        let blank_provider_ne = || {
+            ViewExpr::Term(ViewTerm::Provider {
+                op: TextOp::Ne,
+                value: String::new(),
+            })
+        };
+        let matching = || {
+            ViewExpr::Term(ViewTerm::Contains {
+                value: "hello".into(),
+                negated: false,
+            })
+        };
+        let absent = || {
+            ViewExpr::Term(ViewTerm::Contains {
+                value: "absent".into(),
+                negated: false,
+            })
+        };
+        let not = |x: ViewExpr| ViewExpr::Not(Box::new(x));
+        let and = |a: ViewExpr, b: ViewExpr| ViewExpr::And(Box::new(a), Box::new(b));
+        let or = |a: ViewExpr, b: ViewExpr| ViewExpr::Or(Box::new(a), Box::new(b));
+        for (label, expr) in [
+            ("NOT blank", not(blank())),
+            ("NOT blank provider!=", not(blank_provider_ne())),
+            ("NOT NOT blank", not(not(blank()))),
+            ("NOT (blank AND matching)", not(and(blank(), matching()))),
+            ("NOT (matching AND blank)", not(and(matching(), blank()))),
+            ("NOT (blank OR absent)", not(or(blank(), absent()))),
+            ("matching OR NOT blank", or(matching(), not(blank()))),
+            ("NOT blank OR matching", or(not(blank()), matching())),
+            ("matching AND NOT blank", and(matching(), not(blank()))),
+            // Poison regardless of a deciding sibling / order.
+            ("matching OR blank", or(matching(), blank())),
+            ("blank OR matching", or(blank(), matching())),
+        ] {
+            assert!(!expr.matches(&e, 100_000_000), "{label} must not match");
+            let view = CompiledView {
+                expr,
+                now_key: 100_000_000,
+                source_text: String::new(),
+            };
+            assert!(
+                view.evaluate(std::slice::from_ref(&e)).is_empty(),
+                "compiled {label} must not match"
+            );
+        }
+        // Non-blank composition is unaffected.
+        assert!(not(absent()).matches(&e, 100_000_000));
+        assert!(or(matching(), absent()).matches(&e, 100_000_000));
+        assert!(and(matching(), not(absent())).matches(&e, 100_000_000));
+        assert!(!not(matching()).matches(&e, 100_000_000));
+    }
+}
+
+#[cfg(test)]
+mod overnight1228_tests {
+    use super::*;
+
+    fn ev(id: u64, key: i64, level: Level, provider: String) -> Event {
+        Event {
+            id,
+            time: String::new(),
+            sort_key: key + 100_000_000,
+            level,
+            source: "journal".into(),
+            provider,
+            pid: None,
+            message: "boom".into(),
+            raw: String::new(),
+        }
+    }
+
+    #[test]
+    fn display_collision_tracking_first_key_and_flag() {
+        let mut map = DisplayCollisions::new();
+        note_display_key(&mut map, "svc", "svc");
+        note_display_key(&mut map, "svc", "svc");
+        assert!(!display_collides(&map, "svc"));
+        note_display_key(&mut map, "svc", "other");
+        assert!(display_collides(&map, "svc"));
+        assert!(!display_collides(&map, "absent"));
+        // Only first key + flag are retained, however many follow.
+        for i in 0..10_000 {
+            note_display_key(&mut map, "svc", &format!("k{i}"));
+        }
+        assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn many_redacted_colliding_providers_stay_distinct() {
+        // Every provider redacts to the same display; the
+        // collision bookkeeping must not scan all prior keys
+        // per row, and rows must stay distinguishable.
+        let n = 20_000u64;
+        let events: Vec<Event> = (0..n)
+            .map(|i| {
+                ev(
+                    i,
+                    1_000 + i as i64,
+                    Level::Error,
+                    format!("password=secret{i}"),
+                )
+            })
+            .collect();
+        let report = pair_recoveries(&events, 3_600);
+        assert_eq!(report.unrecovered.len(), n as usize);
+        let mut displays: Vec<&str> = report
+            .unrecovered
+            .iter()
+            .map(|r| r.provider.as_str())
+            .collect();
+        assert!(displays.iter().all(|d| d.starts_with("password=")));
+        assert!(displays.iter().all(|d| !d.contains("secret")));
+        displays.sort_unstable();
+        displays.dedup();
+        assert_eq!(displays.len(), n as usize);
     }
 }

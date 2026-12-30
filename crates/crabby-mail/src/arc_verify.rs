@@ -105,10 +105,14 @@ pub(crate) fn split_message(raw: &[u8]) -> Result<(Vec<RawHeader>, Vec<u8>), Str
             continue;
         }
         let Some((name, value)) = line.split_once(':') else {
-            return Err(format!(
-                "malformed header line: {}",
-                &line[..line.len().min(60)]
-            ));
+            // Truncate on a char boundary: a multibyte char
+            // straddling byte 60 must not panic the verifier
+            // on hostile input.
+            let mut cut = line.len().min(60);
+            while !line.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            return Err(format!("malformed header line: {}", &line[..cut]));
         };
         let name = name.trim().to_string();
         if name.is_empty() || name.chars().any(|c| c.is_control() || c == ' ') {
@@ -791,6 +795,17 @@ mod tests {
         format!(
             "{aar_line}\r\n{ams_line}\r\nARC-Seal:{seal_value}{seal_sig}\r\nFrom: Alice <alice@example.com>\r\nSubject: Hello  world\r\n\r\n{body}"
         )
+    }
+
+    #[test]
+    fn malformed_header_multibyte_truncation_never_panics() {
+        // No colon, and a 2-byte char straddles byte 60: the
+        // error preview must truncate on a char boundary.
+        let line = format!("{}é-no-colon-here", "a".repeat(59));
+        let raw = format!("{line}\r\n\r\nbody");
+        let err = split_message(raw.as_bytes()).unwrap_err();
+        assert!(err.starts_with("malformed header line: "), "{err}");
+        assert!(err.contains(&"a".repeat(59)), "{err}");
     }
 
     #[test]

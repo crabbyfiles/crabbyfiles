@@ -111,7 +111,7 @@ fn valid_price(cents: u64, what: &str) -> Result<(), String> {
 }
 
 pub fn money(cents: u64, currency: &str) -> String {
-    format!("{currency} {}.{:02}", cents / 100, cents % 100)
+    foundation::text::money(cents, currency)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -378,25 +378,70 @@ impl PriceHistory {
         if self.observations.is_empty() && self.alerts.is_empty() {
             lines.push("No price observations or alerts recorded yet.".into());
         }
-        // Latest observation per app, then alerts.
-        let mut apps: Vec<&str> = Vec::new();
-        for observation in &self.observations {
-            if !apps.contains(&observation.app_id.as_str()) {
-                apps.push(&observation.app_id);
-            }
+        // Latest observation per app, then alerts. One
+        // aggregate pass instead of a dedup rescan plus
+        // latest/lowest/highest rescans per shown app
+        // (quadratic in a hand-built book past the entry
+        // cap). Semantics unchanged: apps in first-seen
+        // order, only the first `max` shown, latest is
+        // the last observation at the greatest
+        // `observed_unix` (`max_by_key` tie rule), and
+        // low/high span only the latest currency.
+        struct AppPrices<'a> {
+            latest: &'a PriceObservation,
+            // (low, high) per currency seen; keyed map so a
+            // hand-built book with many distinct currencies
+            // stays linear (ranges order is never output).
+            ranges: std::collections::HashMap<&'a str, (u64, u64)>,
         }
-        for app_id in apps.iter().take(max) {
-            if let Some(latest) = self.latest(app_id) {
-                let low = self.lowest(app_id, &latest.currency).unwrap_or(0);
-                let high = self.highest(app_id, &latest.currency).unwrap_or(0);
-                lines.push(format!(
-                    "{}: current {}, lowest {}, highest {}",
-                    app_id,
-                    money(latest.price_cents, &latest.currency),
-                    money(low, &latest.currency),
-                    money(high, &latest.currency)
-                ));
+        let mut apps: Vec<(&str, AppPrices<'_>)> = Vec::new();
+        let mut app_index: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        for observation in &self.observations {
+            let i = match app_index.get(observation.app_id.as_str()) {
+                Some(&i) => i,
+                None => {
+                    if apps.len() >= max {
+                        // Past the shown apps: their rows
+                        // never print, so aggregate nothing.
+                        continue;
+                    }
+                    app_index.insert(observation.app_id.as_str(), apps.len());
+                    apps.push((
+                        observation.app_id.as_str(),
+                        AppPrices {
+                            latest: observation,
+                            ranges: std::collections::HashMap::new(),
+                        },
+                    ));
+                    apps.len() - 1
+                }
+            };
+            let entry = &mut apps[i].1;
+            if observation.observed_unix >= entry.latest.observed_unix {
+                entry.latest = observation;
             }
+            let range = entry
+                .ranges
+                .entry(observation.currency.as_str())
+                .or_insert((observation.price_cents, observation.price_cents));
+            range.0 = range.0.min(observation.price_cents);
+            range.1 = range.1.max(observation.price_cents);
+        }
+        for (app_id, entry) in &apps {
+            let latest = entry.latest;
+            let (low, high) = entry
+                .ranges
+                .get(latest.currency.as_str())
+                .copied()
+                .unwrap_or((0, 0));
+            lines.push(format!(
+                "{}: current {}, lowest {}, highest {}",
+                app_id,
+                money(latest.price_cents, &latest.currency),
+                money(low, &latest.currency),
+                money(high, &latest.currency)
+            ));
         }
         for alert in self.alerts.iter().take(max) {
             lines.push(alert.line());
@@ -479,6 +524,14 @@ impl PriceHistory {
     }
 
     pub fn decode(text: &str) -> Result<PriceHistory, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_PRICE_HISTORY_BYTES {
+            return Err("price history file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-price-history v1") {
             return Err("price history file has an unknown header".into());
@@ -555,10 +608,7 @@ impl PriceHistory {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -675,6 +725,49 @@ mod tests {
     }
 
     #[test]
+    fn lines_first_seen_order_latest_tie_and_max_cutoff() {
+        // Hand-built book: first-seen app order, a latest
+        // tie won by the later observation, low/high in
+        // the latest currency only, and aggregates for a
+        // shown app still counting observations recorded
+        // after an unshown app first appeared.
+        let obs = |app: &str, currency: &str, cents: u64, at: u64| PriceObservation {
+            app_id: app.into(),
+            currency: currency.into(),
+            price_cents: cents,
+            source: "recorded".into(),
+            observed_unix: at,
+        };
+        let history = PriceHistory {
+            observations: vec![
+                obs("com.example.b", "USD", 1000, 10),
+                obs("com.example.a", "EUR", 300, 10),
+                obs("com.example.b", "EUR", 2000, 20),
+                // Tie at the greatest time: this later
+                // observation is the latest, so the range
+                // is USD-only (500..=1000), not EUR.
+                obs("com.example.b", "USD", 500, 20),
+                obs("com.example.a", "EUR", 900, 30),
+            ],
+            alerts: Vec::new(),
+        };
+        let lines = history.lines(10);
+        assert_eq!(
+            lines[1],
+            "com.example.b: current USD 5.00, lowest USD 5.00, highest USD 10.00"
+        );
+        assert_eq!(
+            lines[2],
+            "com.example.a: current EUR 9.00, lowest EUR 3.00, highest EUR 9.00"
+        );
+        // max cuts by first-seen order, not by recency.
+        let lines = history.lines(1);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[1].starts_with("com.example.b:"), "{lines:?}");
+        assert_eq!(history.lines(0).len(), 2);
+    }
+
+    #[test]
     fn transitions_expiry_and_bounds_refuse() {
         let mut history = PriceHistory::demo();
         // Triggered is terminal.
@@ -765,5 +858,23 @@ mod tests {
             assert!(save_price_history(&dir, &history).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        // One byte over the loader bound: refused by name
+        // before any header/record scanning, however the
+        // payload is framed.
+        let over = "x".repeat(MAX_PRICE_HISTORY_BYTES + 1);
+        assert_eq!(
+            PriceHistory::decode(&over).unwrap_err(),
+            "price history file is too large"
+        );
+        // Exactly at the bound is not a size refusal (it
+        // still fails as malformed content).
+        let at = "x".repeat(MAX_PRICE_HISTORY_BYTES);
+        assert_ne!(
+            PriceHistory::decode(&at).unwrap_err(),
+            "price history file is too large"
+        );
     }
 }

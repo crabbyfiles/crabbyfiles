@@ -21,37 +21,13 @@ pub const MAX_BYTES: usize = 256 * 1024;
 pub const MAX_ENTRIES: usize = 500;
 
 fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
-    if text.trim().is_empty() || text.trim() != text {
-        return Err(format!("{what} is empty or padded"));
-    }
-    if text.chars().count() > max {
-        return Err(format!("{what} over {max} chars; refusing"));
-    }
-    if text
-        .chars()
-        .any(|c| c.is_control() || crate::is_format_char(c) || c == '|' || c == ';')
-    {
-        return Err(format!("{what} holds control or separator characters"));
-    }
-    let lower = text.to_ascii_lowercase();
-    for marker in ["password=", "token=", "secret=", "api_key=", "private key"] {
-        if lower.contains(marker) {
-            return Err(format!(
-                "{what} carries {marker} material; refusing to store secrets"
-            ));
-        }
-    }
-    Ok(())
+    foundation::text::valid_store_text_short(text, what, max)
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    crate::parse_canonical_u64(text)
-        .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
+    foundation::text::parse_canonical_u64_field(text, what)
 }
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 fn unesc(text: &str) -> Result<String, String> {
     crate::unesc_canonical(text, false)
@@ -61,7 +37,7 @@ pub const MAX_PRICE_CENTS: u64 = 100_000_000;
 pub const MAX_RATE_MILLI: u64 = 10_000_000;
 
 pub fn money(cents: u64, currency: &str) -> String {
-    format!("{currency} {}.{:02}", cents / 100, cents % 100)
+    foundation::text::money(cents, currency)
 }
 fn valid_code(text: &str, len: usize, what: &str) -> Result<(), String> {
     if text.len() != len || !text.chars().all(|c| c.is_ascii_uppercase()) {
@@ -135,9 +111,12 @@ impl RegionPrice {
         }
         Ok(())
     }
-    /// Converted estimate in base-currency cents.
+    /// Converted estimate in base-currency cents. Pub
+    /// fields may bypass `validate`'s bounds, so saturate
+    /// instead of wrapping a huge hand-built price/rate
+    /// back to a small estimate.
     pub fn converted_cents(&self) -> u64 {
-        (self.price_cents as u128 * self.rate_milli as u128 / 1000) as u64
+        u64::try_from(self.price_cents as u128 * self.rate_milli as u128 / 1000).unwrap_or(u64::MAX)
     }
     /// Spec: `app-id|region|currency|price-cents|tax(yes/no)|available(yes/no)|rate-milli`.
     pub fn parse_spec(spec: &str) -> Result<RegionPrice, String> {
@@ -221,12 +200,10 @@ impl RegionPricingBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} prices; refusing"));
         }
-        for (i, entry) in self.entries.iter().enumerate() {
+        let mut seen: std::collections::HashSet<(String, &str)> = std::collections::HashSet::new();
+        for entry in &self.entries {
             entry.validate()?;
-            if self.entries[..i]
-                .iter()
-                .any(|e| e.app_id.eq_ignore_ascii_case(&entry.app_id) && e.region == entry.region)
-            {
+            if !seen.insert((entry.app_id.to_ascii_lowercase(), entry.region.as_str())) {
                 return Err(format!(
                     "region price {:?} in {} is recorded twice; refusing",
                     entry.app_id, entry.region
@@ -359,10 +336,19 @@ impl RegionPricingBook {
         if self.entries.is_empty() {
             lines.push("empty: no region prices recorded".into());
         }
-        let mut apps: Vec<&str> = Vec::new();
+        // Group by folded app id once (first-seen spelling
+        // and order kept) instead of a dedup rescan plus a
+        // full filter rescan per app; output is unchanged.
+        let mut apps: Vec<(&str, Vec<&RegionPrice>)> = Vec::new();
+        let mut app_index: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
         for entry in &self.entries {
-            if !apps.iter().any(|a| a.eq_ignore_ascii_case(&entry.app_id)) {
-                apps.push(&entry.app_id);
+            match app_index.get(&entry.app_id.to_ascii_lowercase()) {
+                Some(&i) => apps[i].1.push(entry),
+                None => {
+                    app_index.insert(entry.app_id.to_ascii_lowercase(), apps.len());
+                    apps.push((&entry.app_id, vec![entry]));
+                }
             }
             if !entry.available && entry.price_cents > 0 {
                 lines.push(format!(
@@ -379,12 +365,7 @@ impl RegionPricingBook {
                 ));
             }
         }
-        for app in apps {
-            let mine: Vec<&RegionPrice> = self
-                .entries
-                .iter()
-                .filter(|e| e.app_id.eq_ignore_ascii_case(app))
-                .collect();
+        for (app, mine) in apps {
             if mine.len() < 2 {
                 lines.push(format!(
                     "thin-coverage: {app:?} is priced in only {} region(s)",
@@ -398,7 +379,11 @@ impl RegionPricingBook {
             }
             let converted: Vec<u64> = mine.iter().map(|e| e.converted_cents()).collect();
             if let (Some(min), Some(max)) = (converted.iter().min(), converted.iter().max()) {
-                if *min > 0 && *max > min * 6 / 5 {
+                // `max > min * 6 / 5` in u128: the u64 form
+                // overflowed for hand-built huge estimates.
+                // Exact equivalence: max > floor(6*min/5)
+                // iff 5*max > 6*min for integers.
+                if *min > 0 && *max as u128 * 5 > *min as u128 * 6 {
                     lines.push(format!(
                         "variance: {app:?} converted estimates span {} to {} (over 20 percent)",
                         money(*min, &self.base_currency),
@@ -492,6 +477,14 @@ impl RegionPricingBook {
         out
     }
     pub fn decode(text: &str) -> Result<RegionPricingBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("region-pricing file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-region-pricing v1") {
             return Err("region-pricing file has an unknown header".into());
@@ -556,6 +549,26 @@ pub fn load_region_pricing(dir: &Path) -> Result<Option<RegionPricingBook>, Stri
 }
 pub fn save_region_pricing(dir: &Path, book: &RegionPricingBook) -> Result<PathBuf, String> {
     book.validate()?;
+    // Round-trip guard: validate() caps counts/fields, not
+    // encoded length, and spec-encoded fields containing
+    // '|' pass validate but fail decode. Never replace a
+    // good file with one the loader would refuse.
+    // Equality alone can be semantic (a version spelled
+    // 1.2 vs 1.2.0), so also require the byte fixed
+    // point, and write this checked `encoded` binding
+    // exactly rather than re-encoding at write time.
+    let encoded = book.encode();
+    if encoded.len() > MAX_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_BYTES}-byte load cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
+    match RegionPricingBook::decode(&encoded) {
+        Ok(round_trip) if round_trip == *book && round_trip.encode() == encoded => {}
+        Ok(_) => return Err("book does not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("book is invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = region_pricing_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -582,8 +595,7 @@ pub fn save_region_pricing(dir: &Path, book: &RegionPricingBook) -> Result<PathB
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -704,5 +716,122 @@ mod tests {
             assert!(save_region_pricing(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        let over = "x".repeat(MAX_BYTES + 1);
+        assert_eq!(
+            RegionPricingBook::decode(&over).unwrap_err(),
+            "region-pricing file is too large"
+        );
+        let at = "x".repeat(MAX_BYTES);
+        assert_ne!(
+            RegionPricingBook::decode(&at).unwrap_err(),
+            "region-pricing file is too large"
+        );
+    }
+    #[test]
+    fn chief1441_findings_grouping_and_duplicate() {
+        // Demo findings keep first-seen app order/spelling:
+        // starforge (3 regions, tax-mixed, variance) before
+        // notes (thin coverage).
+        let book = RegionPricingBook::demo();
+        let f = book.findings();
+        let pos = |needle: &str| f.iter().position(|l| l.contains(needle)).unwrap();
+        assert!(
+            pos("tax-mixed: \"com.example.starforge\"")
+                < pos("thin-coverage: \"com.example.notes\"")
+        );
+        // Case-variant app + same region is a duplicate;
+        // same app in a new region is not.
+        let mut book = RegionPricingBook::demo();
+        let mut dup = book.entries[0].clone();
+        dup.app_id = dup.app_id.to_ascii_uppercase();
+        book.entries.push(dup);
+        assert!(book.validate().unwrap_err().contains("is recorded twice"));
+        let mut book = RegionPricingBook::demo();
+        let mut other = book.entries[0].clone();
+        other.region = "FR".into();
+        book.entries.push(other);
+        book.validate().unwrap();
+    }
+    #[test]
+    fn chief0741_converted_cents_saturates_and_variance_exact() {
+        let price = |cents: u64, rate_milli: u64| RegionPrice {
+            app_id: "com.example.app".into(),
+            region: "US".into(),
+            currency: "USD".into(),
+            price_cents: cents,
+            tax_inclusive: false,
+            available: true,
+            rate_milli,
+        };
+        assert_eq!(price(1999, 1080).converted_cents(), 2158);
+        assert_eq!(price(u64::MAX, u64::MAX).converted_cents(), u64::MAX);
+        // Variance boundary unchanged: exactly +20% is not
+        // over, one cent past it is, at huge magnitudes too.
+        let book = |max_cents: u64| RegionPricingBook {
+            entries: vec![
+                price(1_000_000_000_000, 1000),
+                RegionPrice {
+                    region: "DE".into(),
+                    ..price(max_cents, 1000)
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(
+            !book(1_200_000_000_000)
+                .findings()
+                .iter()
+                .any(|l| l.contains("variance")),
+            "{:?}",
+            book(1_200_000_000_000).findings()
+        );
+        assert!(
+            book(1_200_000_000_001)
+                .findings()
+                .iter()
+                .any(|l| l.contains("variance")),
+            "{:?}",
+            book(1_200_000_000_001).findings()
+        );
+    }
+
+    #[test]
+    fn chief1011_variance_boundary_above_old_u64_overflow() {
+        // Remy #2340 note: pin the +20% boundary above
+        // where the old u64 `min * 6 / 5` form overflowed
+        // (min > u64::MAX / 6), not only at 10^12. Exact
+        // +20% is not over; one cent past it is.
+        let price = |cents: u64, region: &str| RegionPrice {
+            app_id: "com.example.app".into(),
+            region: region.into(),
+            currency: "USD".into(),
+            price_cents: cents,
+            tax_inclusive: false,
+            available: true,
+            rate_milli: 1000,
+        };
+        let min = 4_000_000_000_000_000_000u64;
+        assert!(min > u64::MAX / 6);
+        let book = |max_cents: u64| RegionPricingBook {
+            entries: vec![price(min, "US"), price(max_cents, "DE")],
+            ..Default::default()
+        };
+        let exact = min / 5 * 6;
+        assert!(
+            !book(exact).findings().iter().any(|l| l.contains("variance")),
+            "{:?}",
+            book(exact).findings()
+        );
+        assert!(
+            book(exact + 1)
+                .findings()
+                .iter()
+                .any(|l| l.contains("variance")),
+            "{:?}",
+            book(exact + 1).findings()
+        );
     }
 }

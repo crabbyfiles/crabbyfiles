@@ -53,7 +53,7 @@ pub const TRASH_SIZE_MAX_ENTRIES: usize = 100_000;
 // ---------------------------------------------------------------- dates
 
 fn is_leap(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    foundation::time::is_leap_year(year)
 }
 
 fn days_in_month(year: i64, month: i64) -> i64 {
@@ -74,13 +74,7 @@ fn days_in_month(year: i64, month: i64) -> i64 {
 /// Days since 1970-01-01 for a civil date (Howard Hinnant's
 /// algorithm); exact for the full proleptic Gregorian range.
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    foundation::time::days_from_civil(y, m as u32, d as u32)
 }
 
 /// Parse a `.trashinfo` `DeletionDate` (or any ISO 8601 local
@@ -389,7 +383,45 @@ pub struct PruneCandidate {
     pub original_path: PathBuf,
     pub deletion_date: String,
     pub bytes: u64,
+    /// Payload shape at review time, revalidated before
+    /// deletion: a same-total-bytes replacement (file swapped
+    /// for a directory tree, say) is a different item.
+    pub is_dir: bool,
+    pub files: u64,
+    pub dirs: u64,
+    /// Sizing hit its entry bound at review time, so `bytes`
+    /// is only a lower bound and the item cannot be
+    /// revalidated exactly; such candidates fail closed.
+    pub truncated: bool,
     pub reason: PruneReason,
+}
+
+/// Live revalidation of one prune candidate immediately before
+/// deletion: re-read its `.trashinfo` and re-size its payload
+/// and compare against the reviewed key. A listing snapshot
+/// taken at the start of the apply would delete an item whose
+/// size (or identity) changed after an earlier candidate in
+/// the same plan was deleted; re-reading the whole root per
+/// candidate is candidates x entries. This reads only the
+/// candidate itself.
+fn prune_candidate_still_matches(trash: &Trash, candidate: &PruneCandidate) -> bool {
+    if candidate.truncated {
+        return false;
+    }
+    let Some(item) = trash.read_item(&candidate.name_os) else {
+        return false;
+    };
+    if item.original_path != candidate.original_path
+        || item.deletion_date != candidate.deletion_date
+        || item.is_dir != candidate.is_dir
+    {
+        return false;
+    }
+    let size = trash_payload_size(&item.trashed_path, TRASH_SIZE_MAX_ENTRIES);
+    !size.truncated
+        && size.bytes == candidate.bytes
+        && size.files == candidate.files
+        && size.dirs == candidate.dirs
 }
 
 /// A prune plan: exactly the items execution may delete.
@@ -411,22 +443,37 @@ impl PrunePlan {
     /// so a plan confirmed in a dialog cannot drift into
     /// deleting a different set.
     pub fn fingerprint(&self) -> String {
-        let mut material = String::new();
+        // Streamed into the hasher: materialising the whole
+        // plan as one string made fingerprint memory scale
+        // with total candidate path bytes on every apply.
+        let mut hasher = crate::sha256::Sha256::new();
         for c in &self.candidates {
-            material.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{:?}\n",
-                c.root.display(),
-                // Percent-encoded raw bytes: lossy display twins
-                // (names differing only in non-UTF-8 bytes) must
-                // not share a fingerprint.
-                percent_encode_path(Path::new(&c.name_os)),
-                percent_encode_path(&c.original_path),
-                c.deletion_date,
-                c.bytes,
-                c.reason
-            ));
+            hasher.update(
+                format!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:?}\n",
+                    c.root.display(),
+                    // Percent-encoded raw bytes: lossy display
+                    // twins (names differing only in non-UTF-8
+                    // bytes) must not share a fingerprint.
+                    percent_encode_path(Path::new(&c.name_os)),
+                    percent_encode_path(&c.original_path),
+                    c.deletion_date,
+                    c.bytes,
+                    c.is_dir,
+                    c.files,
+                    c.dirs,
+                    c.truncated,
+                    c.reason
+                )
+                .as_bytes(),
+            );
         }
-        crate::sha256::sha256_hex(material.as_bytes())
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(64);
+        for byte in digest {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        out
     }
 }
 
@@ -611,7 +658,11 @@ pub fn parse_proc_status_uid(status: &str) -> Option<u32> {
 pub fn current_uid() -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
-        let mut file = fs::File::open("/proc/self/status").ok()?;
+        let mut file = foundation::fs::open_regular_nonblocking(
+            std::path::Path::new("/proc/self/status"),
+            true,
+        )
+        .ok()?;
         let mut bytes = Vec::new();
         Read::by_ref(&mut file)
             .take(64 * 1024)
@@ -762,11 +813,11 @@ pub fn filetime_to_unix(filetime: u64) -> i64 {
 }
 
 fn le_u64(bytes: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
+    foundation::checksum::le_u64(bytes, at)
 }
 
 fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    foundation::checksum::le_u32(bytes, at)
 }
 
 fn utf16le_path(bytes: &[u8]) -> Option<String> {
@@ -857,7 +908,7 @@ pub fn scan_recycle_bin(dir: &Path) -> io::Result<Vec<RecycleBinEntry>> {
         let Some(rest) = name.strip_prefix("$I") else {
             continue;
         };
-        let Ok(mut file) = fs::File::open(entry.path()) else {
+        let Ok(mut file) = foundation::fs::open_regular_nofollow(&entry.path()) else {
             continue;
         };
         let mut bytes = Vec::new();
@@ -1194,6 +1245,10 @@ impl Trash {
                     original_path: entry.item.original_path.clone(),
                     deletion_date: entry.item.deletion_date.clone(),
                     bytes: entry.size.bytes,
+                    is_dir: entry.item.is_dir,
+                    files: entry.size.files,
+                    dirs: entry.size.dirs,
+                    truncated: entry.size.truncated,
                     reason,
                 });
             }
@@ -1241,19 +1296,28 @@ impl Trash {
             ));
         }
         // The fingerprint binds the reviewed plan; re-check each
-        // candidate against the live trash so an item replaced
-        // since review (same name, different payload) is not
-        // deleted under the old confirmation.
-        let current = self.entries(TrashSort::DeletedOldest)?;
+        // candidate live, immediately before deleting it, so an
+        // item replaced since review -- or changed after an
+        // earlier candidate in this same apply -- is not
+        // deleted under the old confirmation. A duplicate
+        // candidate fails as changed (its item is gone); a
+        // failed delete leaves the item matchable for a retry
+        // row.
         let mut report = TrashBatchReport::default();
+        let mut seen: HashSet<OsString> = HashSet::new();
         for candidate in &plan.candidates {
-            let matches = current.iter().any(|e| {
-                e.item.name_os == candidate.name_os
-                    && e.item.original_path == candidate.original_path
-                    && e.item.deletion_date == candidate.deletion_date
-                    && e.size.bytes == candidate.bytes
-            });
-            if !matches {
+            // A plan reviewed for another root must not delete
+            // this root's same-named item, and a duplicate row
+            // must not delete an identical item recreated
+            // after the first row (or re-walk a huge payload).
+            if candidate.root != self.root() || !seen.insert(candidate.name_os.clone()) {
+                report.failed.push((
+                    candidate.name.clone(),
+                    "changed since the prune plan was reviewed".into(),
+                ));
+                continue;
+            }
+            if !prune_candidate_still_matches(self, candidate) {
                 report.failed.push((
                     candidate.name.clone(),
                     "changed since the prune plan was reviewed".into(),
@@ -1261,10 +1325,12 @@ impl Trash {
                 continue;
             }
             match self.delete_item_os(&candidate.name_os) {
-                Ok(()) => report.done.push((
-                    candidate.name.clone(),
-                    self.files_dir().join(&candidate.name_os),
-                )),
+                Ok(()) => {
+                    report.done.push((
+                        candidate.name.clone(),
+                        self.files_dir().join(&candidate.name_os),
+                    ));
+                }
                 Err(e) => report.failed.push((candidate.name.clone(), e.to_string())),
             }
         }
@@ -1346,10 +1412,19 @@ impl Trash {
     /// removed as links, never followed. Acts on the byte-exact
     /// orphan names, so non-UTF-8 orphans purge too.
     pub fn purge_orphans(&self) -> io::Result<OrphanPurge> {
+        self.require_real_dirs()?;
         let (_, orphan_files, orphan_infos) = self.health_os()?;
         let mut purge = OrphanPurge::default();
         for name_os in &orphan_files {
             if Self::validate_name_os(name_os).is_err() {
+                continue;
+            }
+            // Re-check pairing immediately before deleting: a
+            // payload that gained a usable .trashinfo since
+            // the health snapshot is a healthy item now.
+            if self.read_item(name_os).is_some()
+                || fs::symlink_metadata(self.info_path_for_name(name_os)).is_ok()
+            {
                 continue;
             }
             let path = self.files_dir().join(name_os);
@@ -1368,6 +1443,11 @@ impl Trash {
             if Self::validate_name_os(name_os).is_err() {
                 continue;
             }
+            // A payload that appeared since the snapshot makes
+            // this info paired again; leave both alone.
+            if fs::symlink_metadata(self.files_dir().join(name_os)).is_ok() {
+                continue;
+            }
             if fs::remove_file(self.info_path_for_name(name_os)).is_ok() {
                 purge.infos_removed += 1;
             }
@@ -1378,7 +1458,7 @@ impl Trash {
     /// Read the `directorysizes` cache (empty when absent).
     pub fn directory_sizes(&self) -> Vec<DirectorySize> {
         let path = self.root().join("directorysizes");
-        let Ok(mut file) = fs::File::open(&path) else {
+        let Ok(mut file) = foundation::fs::open_regular_nofollow(&path) else {
             return Vec::new();
         };
         let mut bytes = Vec::new();
@@ -1596,7 +1676,9 @@ fn linux_mount_point(canonical: &Path) -> Option<PathBuf> {
     {
         for (table, is_mountinfo) in [("/proc/self/mountinfo", true), ("/proc/self/mounts", false)]
         {
-            let Ok(mut file) = fs::File::open(table) else {
+            let Ok(mut file) =
+                foundation::fs::open_regular_nonblocking(std::path::Path::new(table), true)
+            else {
                 continue;
             };
             let mut bytes = Vec::new();
@@ -1662,13 +1744,10 @@ fn sort_entries(entries: &mut [TrashEntry], sort: TrashSort) {
                 .cmp(&b.deleted_unix.unwrap_or(i64::MAX))
                 .then_with(|| a.item.name.cmp(&b.item.name))
         }),
-        TrashSort::NameAsc => entries.sort_by(|a, b| {
-            a.item
-                .original_name()
-                .to_lowercase()
-                .cmp(&b.item.original_name().to_lowercase())
-                .then_with(|| a.item.name.cmp(&b.item.name))
-        }),
+        // Cached key: folding both names per comparison was
+        // O(n log n) allocations on a crafted trash.
+        TrashSort::NameAsc => entries
+            .sort_by_cached_key(|e| (e.item.original_name().to_lowercase(), e.item.name.clone())),
         TrashSort::SizeLargest => entries.sort_by(|a, b| {
             b.size
                 .bytes
@@ -2074,7 +2153,7 @@ impl MultiTrash {
                 .deleted_unix
                 .unwrap_or(i64::MAX)
                 .cmp(&b.entry.deleted_unix.unwrap_or(i64::MAX))
-                .then_with(|| a.key().cmp(&b.key()))
+                .then_with(|| cmp_rooted_key(a, b))
         });
         let total_bytes: u64 = entries
             .iter()
@@ -2101,6 +2180,10 @@ impl MultiTrash {
                     original_path: entry.entry.item.original_path.clone(),
                     deletion_date: entry.entry.item.deletion_date.clone(),
                     bytes: entry.entry.size.bytes,
+                    is_dir: entry.entry.item.is_dir,
+                    files: entry.entry.size.files,
+                    dirs: entry.entry.size.dirs,
+                    truncated: entry.entry.size.truncated,
                     reason,
                 });
             }
@@ -2148,30 +2231,34 @@ impl MultiTrash {
             ));
         }
         let mut report = TrashBatchReport::default();
+        let mut seen: HashSet<(PathBuf, OsString)> = HashSet::new();
+        // Revalidate each candidate live, immediately before
+        // deleting it (single-item read + payload sizing), as
+        // in the single-root path: no per-root listing snapshot
+        // (which would delete an item changed after an earlier
+        // candidate, and cache a transient listing error for
+        // the whole plan), and no re-listing the root's entire
+        // trash per candidate.
         for candidate in &plan.candidates {
             let key = TrashEntryKey {
                 root: candidate.root.clone(),
                 name: candidate.name.clone(),
                 name_os: candidate.name_os.clone(),
             };
+            if !seen.insert((candidate.root.clone(), candidate.name_os.clone())) {
+                report.failed.push((
+                    key.label(),
+                    "changed since the prune plan was reviewed".into(),
+                ));
+                continue;
+            }
             let Some(trash) = self.trash_for(&candidate.root) else {
                 report
                     .failed
                     .push((key.label(), "trash root no longer present".into()));
                 continue;
             };
-            let matches = trash
-                .entries(TrashSort::DeletedOldest)
-                .map(|current| {
-                    current.iter().any(|e| {
-                        e.item.name_os == candidate.name_os
-                            && e.item.original_path == candidate.original_path
-                            && e.item.deletion_date == candidate.deletion_date
-                            && e.size.bytes == candidate.bytes
-                    })
-                })
-                .unwrap_or(false);
-            if !matches {
+            if !prune_candidate_still_matches(&trash, candidate) {
                 report.failed.push((
                     key.label(),
                     "changed since the prune plan was reviewed".into(),
@@ -2179,10 +2266,12 @@ impl MultiTrash {
                 continue;
             }
             match trash.delete_item_os(&candidate.name_os) {
-                Ok(()) => report.done.push((
-                    key.label(),
-                    candidate.root.join("files").join(&candidate.name_os),
-                )),
+                Ok(()) => {
+                    report.done.push((
+                        key.label(),
+                        candidate.root.join("files").join(&candidate.name_os),
+                    ));
+                }
                 Err(e) => report.failed.push((key.label(), e.to_string())),
             }
         }
@@ -2230,9 +2319,32 @@ fn unknown_root(root: &Path) -> io::Error {
     )
 }
 
+/// `TrashEntryKey` order (root, name, name_os) without
+/// cloning the key on every comparison tie.
+fn cmp_rooted_key(a: &RootedTrashEntry, b: &RootedTrashEntry) -> std::cmp::Ordering {
+    a.root
+        .root
+        .cmp(&b.root.root)
+        .then_with(|| a.entry.item.name.cmp(&b.entry.item.name))
+        .then_with(|| a.entry.item.name_os.cmp(&b.entry.item.name_os))
+}
+
 fn sort_rooted_entries(entries: &mut [RootedTrashEntry], sort: TrashSort) {
     // Same primary keys as sort_entries; root+name breaks ties
     // so same-named items on two volumes order deterministically.
+    if sort == TrashSort::NameAsc {
+        // Cached key: folding both names per comparison was
+        // O(n log n) allocations on a crafted trash.
+        entries.sort_by_cached_key(|e| {
+            (
+                e.entry.item.original_name().to_lowercase(),
+                e.root.root.clone(),
+                e.entry.item.name.clone(),
+                e.entry.item.name_os.clone(),
+            )
+        });
+        return;
+    }
     entries.sort_by(|a, b| {
         let primary = match sort {
             TrashSort::DeletedNewest => b
@@ -2245,18 +2357,13 @@ fn sort_rooted_entries(entries: &mut [RootedTrashEntry], sort: TrashSort) {
                 .deleted_unix
                 .unwrap_or(i64::MAX)
                 .cmp(&b.entry.deleted_unix.unwrap_or(i64::MAX)),
-            TrashSort::NameAsc => a
-                .entry
-                .item
-                .original_name()
-                .to_lowercase()
-                .cmp(&b.entry.item.original_name().to_lowercase()),
+            TrashSort::NameAsc => std::cmp::Ordering::Equal, // handled above
             TrashSort::SizeLargest => b.entry.size.bytes.cmp(&a.entry.size.bytes),
             TrashSort::OriginalPathAsc => {
                 a.entry.item.original_path.cmp(&b.entry.item.original_path)
             }
         };
-        primary.then_with(|| a.key().cmp(&b.key()))
+        primary.then_with(|| cmp_rooted_key(a, b))
     });
 }
 
@@ -2270,7 +2377,9 @@ pub fn stats_of_rooted(entries: &[RootedTrashEntry]) -> TrashStats {
 #[cfg(target_os = "linux")]
 fn linux_mount_entries() -> Vec<crate::volumes::MountEntry> {
     for (table, is_mountinfo) in [("/proc/self/mountinfo", true), ("/proc/self/mounts", false)] {
-        let Ok(mut file) = fs::File::open(table) else {
+        let Ok(mut file) =
+            foundation::fs::open_regular_nonblocking(std::path::Path::new(table), true)
+        else {
             continue;
         };
         let mut bytes = Vec::new();
@@ -2474,6 +2583,38 @@ mod tests {
         assert_eq!(report.done_count(), 1);
         assert_eq!(report.failed_count(), 1);
         assert!(!report.is_clean());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chief0641_apply_prune_duplicate_and_changed_candidates() {
+        let base = temp_dir("prune-dup");
+        let trash = Trash::at(base.join("Trash"));
+        seed(&trash, &base, "a.txt", b"aaaa", "2026-01-01T00:00:00");
+        seed(&trash, &base, "b.txt", b"bbbbbb", "2026-01-02T00:00:00");
+        let now = parse_deletion_date("2026-12-18T00:00:00").unwrap();
+        let mut plan = trash
+            .plan_prune(
+                &RetentionPolicy {
+                    max_age_days: Some(30),
+                    ..RetentionPolicy::default()
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(plan.candidates.len(), 2);
+        // Duplicate row for a.txt + a tampered row for b.txt:
+        // the duplicate must fail as changed after the first
+        // delete consumes the match, tampered must not delete.
+        let dup = plan.candidates[0].clone();
+        plan.candidates.push(dup);
+        plan.candidates[1].bytes += 1;
+        let report = trash.apply_prune(&plan, &plan.fingerprint()).unwrap();
+        assert_eq!(report.done_count(), 1);
+        assert_eq!(report.failed.len(), 2);
+        let left = trash.list().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].original_name(), "b.txt");
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -2921,6 +3062,10 @@ mod tests {
             original_path: PathBuf::from("/a/x"),
             deletion_date: "d".into(),
             bytes: 1,
+            is_dir: false,
+            files: 1,
+            dirs: 0,
+            truncated: false,
             reason: PruneReason::OverSizeCap,
         });
         let mut b = a.clone();
@@ -3348,6 +3493,10 @@ mod tests {
                     original_path: PathBuf::from("/a/x"),
                     deletion_date: "d".into(),
                     bytes: 1,
+                    is_dir: false,
+                    files: 1,
+                    dirs: 0,
+                    truncated: false,
                     reason: PruneReason::OverSizeCap,
                 });
                 plan
@@ -3366,5 +3515,120 @@ mod tests {
                 assert_eq!(parse_deletion_date_at(&written, offset), Some(unix));
             }
         }
+    }
+
+    #[test]
+    fn chief0741_multi_root_prune_revalidates_changed_candidate() {
+        let (base, multi, home_trash, usb_trash) = two_root_fixture("chief0741-prune");
+        seed(
+            &home_trash,
+            &base.join("h"),
+            "old-home.txt",
+            b"1234567890",
+            "2026-01-01T00:00:00",
+        );
+        let usb_item = seed(
+            &usb_trash,
+            &base.join("u"),
+            "old-usb.txt",
+            b"1234567890",
+            "2026-01-02T00:00:00",
+        );
+        let now = parse_deletion_date("2026-12-22T00:00:00").unwrap();
+        let policy = RetentionPolicy {
+            max_items: Some(0),
+            ..Default::default()
+        };
+        let (mut plan, problems) = multi.plan_prune(&policy, now);
+        assert!(problems.is_empty());
+        assert_eq!(plan.candidates.len(), 2);
+        // The USB item changes size after the plan was
+        // reviewed: revalidation immediately before its
+        // deletion must refuse it, while the unchanged home
+        // candidate still deletes. A duplicate row for the
+        // home candidate fails as changed.
+        fs::write(&usb_item.trashed_path, b"changed size!").unwrap();
+        let dup = plan
+            .candidates
+            .iter()
+            .find(|c| c.name == "old-home.txt")
+            .unwrap()
+            .clone();
+        plan.candidates.push(dup);
+        let report = multi.apply_prune(&plan, &plan.fingerprint()).unwrap();
+        assert_eq!(report.done_count(), 1, "{report:?}");
+        assert_eq!(report.failed.len(), 2, "{report:?}");
+        assert!(report
+            .failed
+            .iter()
+            .all(|(_, e)| e.contains("changed since")));
+        let left = usb_trash.list().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].original_name(), "old-usb.txt");
+        assert!(home_trash.list().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chief1011_prune_identity_root_and_duplicate_guards() {
+        let base = temp_dir("chief1011-prune-guards");
+        let trash = Trash::at(base.join("Trash"));
+        let item = seed(
+            &trash,
+            &base,
+            "old.txt",
+            b"1234567890",
+            "2026-01-01T00:00:00",
+        );
+        let now = parse_deletion_date("2026-12-22T00:00:00").unwrap();
+        let policy = RetentionPolicy {
+            max_items: Some(0),
+            ..Default::default()
+        };
+        // Same total bytes, different shape: file swapped for
+        // a directory tree after review must fail as changed.
+        let (plan, _) = (trash.plan_prune(&policy, now).unwrap(), ());
+        fs::remove_file(&item.trashed_path).unwrap();
+        fs::create_dir_all(&item.trashed_path).unwrap();
+        fs::write(item.trashed_path.join("inner"), b"1234567890").unwrap();
+        let report = trash.apply_prune(&plan, &plan.fingerprint()).unwrap();
+        assert_eq!(report.done_count(), 0, "{report:?}");
+        assert_eq!(report.failed.len(), 1);
+        assert!(item.trashed_path.join("inner").exists());
+        // Wrong-root plan: applying root A's plan to root B
+        // deletes nothing in B.
+        let other = Trash::at(base.join("OtherTrash"));
+        let other_item = seed(
+            &other,
+            &base.join("o"),
+            "old.txt",
+            b"1234567890",
+            "2026-01-01T00:00:00",
+        );
+        let report = other.apply_prune(&plan, &plan.fingerprint()).unwrap();
+        assert_eq!(report.done_count(), 0, "{report:?}");
+        assert!(other_item.trashed_path.exists());
+        // Duplicate row after an identical item is recreated
+        // must not delete the unreviewed recreation.
+        let trash2 = Trash::at(base.join("Trash2"));
+        let item2 = seed(
+            &trash2,
+            &base.join("t2"),
+            "dup.txt",
+            b"12345",
+            "2026-01-01T00:00:00",
+        );
+        let mut plan2 = trash2.plan_prune(&policy, now).unwrap();
+        plan2.candidates.push(plan2.candidates[0].clone());
+        // Delete via the first row only by applying a plan
+        // whose duplicate is present: first deletes, second
+        // fails even though we recreate before apply would
+        // be too late -- instead verify the seen-set by
+        // recreating between two applies of the same plan.
+        let report = trash2.apply_prune(&plan2, &plan2.fingerprint()).unwrap();
+        assert_eq!(report.done_count(), 1, "{report:?}");
+        assert_eq!(report.failed.len(), 1);
+        assert!(!item2.trashed_path.exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

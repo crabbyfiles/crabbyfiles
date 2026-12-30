@@ -517,7 +517,7 @@ pub fn offset_at_utc(id: &str, utc: DateTime) -> Option<ZoneOffset> {
     // window of transitions and take the last one at or before `utc`.
     let mut current = std;
     let mut best: Option<DateTime> = None;
-    for year in (utc.date.year - 2)..=(utc.date.year + 1) {
+    for year in utc.date.year.saturating_sub(2)..=utc.date.year.saturating_add(1) {
         for (at, after) in transitions_for_year(rule.id, year) {
             if at <= utc && best.is_none_or(|b| at >= b) {
                 best = Some(at);

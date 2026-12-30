@@ -18,6 +18,7 @@
 //! future-dated snapshots (clock skew) are never pruned.
 
 use crate::{civil_from_unix, BackupJob, HistoryEntry, HistoryEvent, Schedule};
+use std::collections::HashSet;
 
 /// What to do about runs missed while the machine was off / the app
 /// was closed. `RunEachMissed` is deliberately absent: snapshots
@@ -395,11 +396,12 @@ pub fn gfs_prune_candidates(plan: &[GfsDecision]) -> Vec<String> {
         .map(|d| d.snapshot_id.as_str())
         .collect();
     let mut out: Vec<String> = Vec::new();
+    let mut emitted: HashSet<&str> = HashSet::new();
     for d in plan {
         if !d.keep
             && !d.snapshot_id.is_empty()
             && !kept.contains(d.snapshot_id.as_str())
-            && !out.contains(&d.snapshot_id)
+            && emitted.insert(d.snapshot_id.as_str())
         {
             out.push(d.snapshot_id.clone());
         }
@@ -816,5 +818,33 @@ mod tests {
         ] {
             assert_eq!(bad.next_after(NOW), None, "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod lane3_pinning_tests {
+    use super::*;
+
+    fn decision(id: &str, keep: bool) -> GfsDecision {
+        GfsDecision {
+            snapshot_id: id.to_string(),
+            created_unix: 0,
+            keep,
+            reasons: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn prune_candidates_keep_wins_and_first_order() {
+        let plan = vec![
+            decision("b", false),
+            decision("a", false),
+            decision("b", false),
+            decision("a", true),
+            decision("", false),
+            decision("c", false),
+            decision("c", false),
+        ];
+        assert_eq!(gfs_prune_candidates(&plan), vec!["b", "c"]);
     }
 }

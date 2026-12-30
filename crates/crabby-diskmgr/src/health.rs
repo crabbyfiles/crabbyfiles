@@ -29,10 +29,24 @@ impl HealthVerdict {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HealthAssessment {
     pub verdict: HealthVerdict,
     pub reasons: Vec<String>,
+}
+
+// Manual Debug impls (here and below): derived Debug would print
+// hand-built reasons/names/warnings/notes verbatim, leaking
+// secret-shaped fields into logs. Field names/order match the
+// derives; only string fields are redacted, nested manual
+// Debugs compose.
+impl std::fmt::Debug for HealthAssessment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HealthAssessment")
+            .field("verdict", &self.verdict)
+            .field("reasons", &crate::debug_redacted_list(&self.reasons))
+            .finish()
+    }
 }
 
 fn assess(reasons: Vec<(HealthVerdict, String)>, ok_reason: &str) -> HealthAssessment {
@@ -78,10 +92,17 @@ pub struct NvmeHealth {
     /// log. Bytes 216..232 are thermal-management transition
     /// counters/times, not reserved.
     pub reserved_nonzero: bool,
-    /// Thermal-management transition count/time (bytes 216..232):
-    /// nonzero means the controller throttled itself.
+    /// Thermal-management transitions (bytes 216..232): the log
+    /// carries two levels, each a transition count and a total
+    /// time in seconds (TMT1: 216/220, TMT2: 224/228). Nonzero
+    /// means the controller throttled itself. The aggregate
+    /// fields sum both levels (saturating).
     pub thermal_transition_count: u32,
     pub thermal_transition_seconds: u32,
+    pub thermal_temp1_transition_count: u32,
+    pub thermal_temp1_total_seconds: u32,
+    pub thermal_temp2_transition_count: u32,
+    pub thermal_temp2_total_seconds: u32,
     pub warning_temp_minutes: u32,
     pub critical_temp_minutes: u32,
     pub sensors_c: Vec<Option<i32>>,
@@ -128,8 +149,14 @@ pub fn parse_nvme_health_log(data: &[u8]) -> Result<NvmeHealth, String> {
         error_log_entries: u128_le(&d[176..192]),
         endurance_group_warning: d[6],
         reserved_nonzero: d[7..32].iter().chain(&d[232..512]).any(|b| *b != 0),
-        thermal_transition_count: u32le(216),
-        thermal_transition_seconds: u32le(224),
+        // 216/220 = TMT1 count/total-seconds, 224/228 = TMT2.
+        // (224 is the TMT2 *count*, not a duration.)
+        thermal_transition_count: u32le(216).saturating_add(u32le(224)),
+        thermal_transition_seconds: u32le(220).saturating_add(u32le(228)),
+        thermal_temp1_transition_count: u32le(216),
+        thermal_temp1_total_seconds: u32le(220),
+        thermal_temp2_transition_count: u32le(224),
+        thermal_temp2_total_seconds: u32le(228),
         warning_temp_minutes: u32le(192),
         critical_temp_minutes: u32le(196),
         sensors_c: (0..8).map(|i| kelvin_to_c(u16le(200 + i * 2))).collect(),
@@ -165,12 +192,24 @@ impl NvmeHealth {
                 "reserved NVMe health-log bytes are nonzero; log may be corrupt or from a newer spec".into(),
             ));
         }
-        if self.endurance_group_warning != 0 {
+        if self.endurance_group_warning & 0x3f != 0 {
             reasons.push((
                 HealthVerdict::Critical,
                 format!(
                     "endurance group critical warning summary {:#04x}",
                     self.endurance_group_warning
+                ),
+            ));
+        }
+        if self.endurance_group_warning & 0xc0 != 0 {
+            // Reserved bits alone are corrupt/newer-spec evidence,
+            // not a known critical condition (mirrors the
+            // critical-warning reserved-bit handling below).
+            reasons.push((
+                HealthVerdict::Warning,
+                format!(
+                    "reserved endurance-group warning bits set ({:#04x}); log may be corrupt or from a newer spec",
+                    self.endurance_group_warning & 0xc0
                 ),
             ));
         }
@@ -254,9 +293,40 @@ impl NvmeHealth {
             reasons.push((
                 HealthVerdict::Warning,
                 format!(
-                    "thermal management throttled the controller ({} transitions, {}s)",
+                    "thermal management throttled the controller ({} transitions, {}s total)",
                     self.thermal_transition_count, self.thermal_transition_seconds
                 ),
+            ));
+        }
+        // A throttling duration with no transition that could have
+        // started it, or durations exceeding powered time, are
+        // corrupt counters rather than a thermal history.
+        if (self.thermal_temp1_total_seconds > 0 && self.thermal_temp1_transition_count == 0)
+            || (self.thermal_temp2_total_seconds > 0 && self.thermal_temp2_transition_count == 0)
+        {
+            reasons.push((
+                HealthVerdict::Warning,
+                "thermal-management time recorded with no transition count; log may be corrupt"
+                    .into(),
+            ));
+        }
+        if (self.thermal_transition_seconds as u128) > self.power_on_hours.saturating_mul(3600)
+            || (self.warning_temp_minutes as u128) > self.power_on_hours.saturating_mul(60)
+            || (self.critical_temp_minutes as u128) > self.power_on_hours.saturating_mul(60)
+        {
+            reasons.push((
+                HealthVerdict::Warning,
+                "temperature-exposure time exceeds power-on time; log may be corrupt".into(),
+            ));
+        }
+        // Data transferred with no host command that could have
+        // moved it is likewise impossible evidence.
+        if (self.data_units_read > 0 && self.host_read_commands == 0)
+            || (self.data_units_written > 0 && self.host_write_commands == 0)
+        {
+            reasons.push((
+                HealthVerdict::Warning,
+                "data units transferred with no host commands recorded; log may be corrupt".into(),
             ));
         }
         // Cross-field plausibility: unsafe shutdowns cannot
@@ -312,7 +382,7 @@ impl NvmeHealth {
                 ));
             }
         }
-        for (i, sensor) in self.sensors_c.iter().enumerate() {
+        for (i, sensor) in self.sensors_c.iter().take(8).enumerate() {
             if let Some(t) = sensor {
                 if !(-40..=150).contains(t) {
                     reasons.push((
@@ -341,6 +411,53 @@ impl NvmeHealth {
                 ),
             ));
         }
+        // Cross-field plausibility the counters above do not
+        // cover: powered time with no power cycle, a power-on
+        // span beyond any service life, every shutdown unsafe,
+        // and per-command transfer sizes no controller issues.
+        if self.power_on_hours > 0 && self.power_cycles == 0 {
+            reasons.push((
+                HealthVerdict::Warning,
+                "power-on hours recorded with no power cycles; log may be corrupt".into(),
+            ));
+        }
+        if self.power_on_hours > 2_000_000 {
+            reasons.push((
+                HealthVerdict::Warning,
+                format!(
+                    "implausible power-on hours ({}); log may be corrupt",
+                    self.power_on_hours
+                ),
+            ));
+        }
+        if self.power_cycles > 0 && self.unsafe_shutdowns == self.power_cycles {
+            reasons.push((
+                HealthVerdict::Warning,
+                format!(
+                    "every recorded shutdown was unsafe ({} of {} power cycles)",
+                    self.unsafe_shutdowns, self.power_cycles
+                ),
+            ));
+        }
+        // One host command cannot move ~512 GiB (1M data units);
+        // a larger average is corrupt counters, not throughput.
+        if self.data_units_read > self.host_read_commands.saturating_mul(1_000_000)
+            || self.data_units_written > self.host_write_commands.saturating_mul(1_000_000)
+        {
+            reasons.push((
+                HealthVerdict::Warning,
+                "data units per host command are implausible; log may be corrupt".into(),
+            ));
+        }
+        if self.sensors_c.len() > 8 {
+            reasons.push((
+                HealthVerdict::Warning,
+                format!(
+                    "health log carries {} temperature sensors; the log page defines 8, extras not assessed",
+                    self.sensors_c.len()
+                ),
+            ));
+        }
         assess(
             reasons,
             "no critical-warning bits, spare and endurance within thresholds in this log page",
@@ -350,7 +467,7 @@ impl NvmeHealth {
 
 // ---------- ATA SMART attribute table (512 bytes) ----------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SmartAttribute {
     pub id: u8,
     pub name: &'static str,
@@ -361,8 +478,22 @@ pub struct SmartAttribute {
     pub threshold: Option<u8>,
     pub raw: u64,
 }
+impl std::fmt::Debug for SmartAttribute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmartAttribute")
+            .field("id", &self.id)
+            .field("name", &crate::debug_redacted(self.name))
+            .field("pre_failure", &self.pre_failure)
+            .field("online", &self.online)
+            .field("value", &self.value)
+            .field("worst", &self.worst)
+            .field("threshold", &self.threshold)
+            .field("raw", &self.raw)
+            .finish()
+    }
+}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AtaSmart {
     pub attributes: Vec<SmartAttribute>,
     pub checksum_ok: bool,
@@ -377,6 +508,18 @@ pub struct AtaSmart {
     /// Structural problems (duplicate ids, bad threshold table)
     /// that keep the assessment from ever reading as a clean OK.
     pub warnings: Vec<String>,
+}
+impl std::fmt::Debug for AtaSmart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AtaSmart")
+            .field("attributes", &self.attributes)
+            .field("checksum_ok", &self.checksum_ok)
+            .field("revision", &self.revision)
+            .field("self_test_status", &self.self_test_status)
+            .field("offline_status", &self.offline_status)
+            .field("warnings", &crate::debug_redacted_list(&self.warnings))
+            .finish()
+    }
 }
 
 pub fn smart_attribute_name(id: u8) -> &'static str {
@@ -549,6 +692,11 @@ pub fn parse_ata_smart(data: &[u8], thresholds: Option<&[u8]>) -> Result<AtaSmar
             ));
         }
         let flags = u16::from_le_bytes([e[1], e[2]]);
+        if flags & !0x003f != 0 {
+            warnings.push(format!(
+                "SMART attribute {id} has reserved flag bits set ({flags:#06x})"
+            ));
+        }
         let mut raw = 0u64;
         for (j, byte) in e[5..11].iter().enumerate() {
             raw |= (*byte as u64) << (8 * j);
@@ -587,6 +735,18 @@ pub fn parse_ata_smart(data: &[u8], thresholds: Option<&[u8]>) -> Result<AtaSmar
     })
 }
 
+/// Warnings and attribute names are hand-buildable strings;
+/// formatting them into assessment reasons verbatim would leak
+/// secret-shaped or control/format-bearing text. Sanitise a
+/// scan window, redact it, then cap (equivalent to
+/// `sanitize_untrusted(&redact_display_text(s, 512), 512)`, but
+/// sanitising first also rejoins a format-spliced secret key
+/// before redaction instead of after it). Innocent parser
+/// reasons and attribute names survive unchanged.
+fn clean_reason_text(s: &str) -> String {
+    crate::clean_stored_text(s, 512)
+}
+
 impl AtaSmart {
     pub fn attribute(&self, id: u8) -> Option<&SmartAttribute> {
         self.attributes.iter().find(|a| a.id == id)
@@ -595,15 +755,45 @@ impl AtaSmart {
         if self.attributes.is_empty() {
             let mut reasons =
                 vec!["no SMART attributes in this table; health is unknown, not OK".to_string()];
-            reasons.extend(self.warnings.iter().cloned());
+            // Bounded assembly in every arm (Remy #2523):
+            // the empty-attributes arm must not bypass the
+            // warning cap below.
+            reasons.extend(self.warnings.iter().take(64).map(|w| clean_reason_text(w)));
+            if self.warnings.len() > 64 {
+                reasons.push(format!(
+                    "{} further SMART structural warnings not listed",
+                    self.warnings.len() - 64
+                ));
+            }
             return HealthAssessment {
                 verdict: HealthVerdict::Unknown,
                 reasons,
             };
         }
         let mut reasons: Vec<(HealthVerdict, String)> = Vec::new();
-        for w in &self.warnings {
-            reasons.push((HealthVerdict::Warning, w.clone()));
+        // A hand-built table can carry unbounded warnings /
+        // attributes (the parser caps both); assessment output
+        // must stay bounded and say so rather than flood.
+        for w in self.warnings.iter().take(64) {
+            reasons.push((HealthVerdict::Warning, clean_reason_text(w)));
+        }
+        if self.warnings.len() > 64 {
+            reasons.push((
+                HealthVerdict::Warning,
+                format!(
+                    "{} further SMART structural warnings not listed",
+                    self.warnings.len() - 64
+                ),
+            ));
+        }
+        if self.attributes.len() > 30 {
+            reasons.push((
+                HealthVerdict::Warning,
+                format!(
+                    "SMART table carries {} attributes; the structure defines at most 30, extras not assessed",
+                    self.attributes.len()
+                ),
+            ));
         }
         if !self.checksum_ok {
             reasons.push((
@@ -630,6 +820,15 @@ impl AtaSmart {
                     self.offline_status
                 ),
             )),
+        }
+        if self.self_test_status >> 4 != 15 && self.self_test_status & 0x0f != 0 {
+            reasons.push((
+                HealthVerdict::Warning,
+                format!(
+                    "SMART self-test percent-remaining is nonzero with no test in progress (status {:#04x}); table may be corrupt",
+                    self.self_test_status
+                ),
+            ));
         }
         match self.self_test_status >> 4 {
             0 => {}
@@ -666,7 +865,8 @@ impl AtaSmart {
                 ),
             )),
         }
-        for a in &self.attributes {
+        for a in self.attributes.iter().take(30) {
+            let name = clean_reason_text(a.name);
             // A pre-failure attribute with no usable threshold
             // (table absent, entry missing, threshold 0, or a
             // corrupt table whose thresholds were ignored) cannot
@@ -678,7 +878,7 @@ impl AtaSmart {
                     HealthVerdict::Warning,
                     format!(
                         "pre-failure attribute {} ({}) has no usable threshold; it cannot be checked against its failure threshold",
-                        a.id, a.name
+                        a.id, name
                     ),
                 ));
             }
@@ -688,7 +888,7 @@ impl AtaSmart {
                         HealthVerdict::Warning,
                         format!(
                             "attribute {} ({}) worst {} previously crossed threshold {} (now {})",
-                            a.id, a.name, a.worst, t, a.value
+                            a.id, name, a.worst, t, a.value
                         ),
                     ));
                 }
@@ -701,7 +901,7 @@ impl AtaSmart {
                         },
                         format!(
                             "attribute {} ({}) value {} at/below threshold {}",
-                            a.id, a.name, a.value, t
+                            a.id, name, a.value, t
                         ),
                     ));
                 }
@@ -736,10 +936,13 @@ impl AtaSmart {
             (191, HealthVerdict::Warning, "G-sense errors"),
             (200, HealthVerdict::Warning, "multi-zone errors"),
             (252, HealthVerdict::Warning, "newly added bad flash blocks"),
+            (202, HealthVerdict::Warning, "data address mark errors"),
+            (254, HealthVerdict::Warning, "free-fall (shock) events"),
         ] {
             let raw = self
                 .attributes
                 .iter()
+                .take(30)
                 .filter(|a| a.id == id)
                 .map(|a| a.raw)
                 .max()
@@ -748,15 +951,42 @@ impl AtaSmart {
                 reasons.push((verdict, format!("{}: raw count {}", what, raw)));
             }
         }
+        // Life/spare-remaining attributes whose normalised
+        // value is a remaining-life percentage: near zero is a
+        // worn-out drive even when no threshold table was
+        // supplied and another attribute supplied the evidence
+        // for OK.
+        for a in self.attributes.iter().take(30) {
+            let name = clean_reason_text(a.name);
+            if matches!(a.id, 170 | 180 | 231 | 232 | 233 | 245 | 251) && a.value <= 10 {
+                reasons.push((
+                    HealthVerdict::Warning,
+                    format!(
+                        "attribute {} ({}) remaining-life value is down to {}",
+                        a.id, name, a.value
+                    ),
+                ));
+            }
+        }
         // 194 temperature / 190 airflow: low byte is signed
         // Celsius on many drives (0xff is -1, not 255).
-        if let Some(temp) = self
+        let temps: Vec<i64> = self
             .attributes
             .iter()
+            .take(30)
             .filter(|a| a.id == 194 || a.id == 190)
             .map(|a| (a.raw & 0xff) as u8 as i8 as i64)
-            .max()
-        {
+            .collect();
+        if !temps.is_empty() && temps.iter().all(|t| *t == 0) {
+            // A temperature attribute reporting exactly 0 is an
+            // unreported sensor on most drives, not evidence of
+            // a cool drive.
+            reasons.push((
+                HealthVerdict::Warning,
+                "drive temperature attribute reports 0 C; sensor may be unreported".into(),
+            ));
+        }
+        if let Some(temp) = temps.iter().copied().filter(|t| *t != 0).max() {
             if temp < -20 || temp > 100 {
                 reasons.push((
                     HealthVerdict::Warning,
@@ -776,7 +1006,7 @@ impl AtaSmart {
         }
         // Benign-only tables (e.g. power-on hours alone) are
         // insufficient evidence for OK.
-        let has_evidence = self.attributes.iter().any(|a| {
+        let has_evidence = self.attributes.iter().take(30).any(|a| {
             a.pre_failure
                 || matches!(
                     a.id,
@@ -813,7 +1043,7 @@ pub enum GptRecovery {
     NotGpt,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GptAssessment {
     pub recovery: GptRecovery,
     pub primary: Option<PartitionTable>,
@@ -823,20 +1053,22 @@ pub struct GptAssessment {
     pub sector_size: usize,
     pub notes: Vec<String>,
 }
+impl std::fmt::Debug for GptAssessment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GptAssessment")
+            .field("recovery", &self.recovery)
+            .field("primary", &self.primary)
+            .field("backup_header_ok", &self.backup_header_ok)
+            .field("backup_entries_crc_ok", &self.backup_entries_crc_ok)
+            .field("hybrid_mbr", &self.hybrid_mbr)
+            .field("sector_size", &self.sector_size)
+            .field("notes", &crate::debug_redacted_list(&self.notes))
+            .finish()
+    }
+}
 
 fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
+    foundation::checksum::crc32(data)
 }
 
 /// Structural problems in a GPT entry array (ghost slots, zero
@@ -853,8 +1085,20 @@ fn gpt_entry_structural_problems(
 ) -> Vec<String> {
     let mut problems = Vec::new();
     let mut ranges: Vec<(u32, u64, u64)> = Vec::new();
-    let mut guids: Vec<String> = Vec::new();
+    // Set membership: a Vec scan per entry is quadratic at the
+    // 4,096-entry shape cap.
+    let mut guids: std::collections::HashSet<String> = std::collections::HashSet::new();
     for i in 0..num {
+        if entry_size > 128 {
+            if let Some(tail) = entries.get(i * entry_size + 128..(i + 1) * entry_size) {
+                if tail.iter().any(|&b| b != 0) {
+                    problems.push(format!(
+                        "GPT entry {} reserved tail bytes are nonzero",
+                        i + 1
+                    ));
+                }
+            }
+        }
         let Some(e) = entries.get(i * entry_size..i * entry_size + 128) else {
             problems.push(format!("GPT entry {} is truncated", i + 1));
             break;
@@ -891,6 +1135,14 @@ fn gpt_entry_structural_problems(
             }
         }
         let name_units: Vec<u16> = units.iter().copied().take_while(|&u| u != 0).collect();
+        if char::decode_utf16(name_units.iter().copied())
+            .any(|r| r.is_ok_and(|c| c.is_control() || crate::is_format_spoof(c)))
+        {
+            problems.push(format!(
+                "GPT entry {} name contains control/format characters",
+                i + 1
+            ));
+        }
         if char::decode_utf16(name_units.iter().copied()).any(|r| r.is_err()) {
             problems.push(format!(
                 "GPT entry {} name has unpaired UTF-16 surrogates",
@@ -912,9 +1164,14 @@ fn gpt_entry_structural_problems(
         }
         let guid = crate::table::guid_string(&e[16..32]);
         if guids.contains(&guid) {
-            problems.push(format!("GPT duplicate unique GUID {guid}"));
+            // Do not echo the full GUID into notes/logs; it is a
+            // disk identifier, and the slot is enough to act on.
+            problems.push(format!(
+                "GPT entry {} duplicates an earlier unique GUID",
+                i + 1
+            ));
         } else {
-            guids.push(guid);
+            guids.insert(guid);
         }
         if last_lba >= first_lba {
             ranges.push((i as u32 + 1, first_lba, last_lba));
@@ -938,6 +1195,67 @@ fn gpt_entry_structural_problems(
         }
     }
     problems
+}
+
+/// What the final sector says about a backup GPT header.
+/// `PresentCorrupt` (signature present, header size/CRC does not
+/// verify) and `Unknown` (the final sector cannot even be
+/// located) must never be reported as "no backup GPT": a corrupt
+/// backup is still evidence of a GPT layout, and an unlocatable
+/// one is unverified, not absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackupHeaderProbe {
+    Absent,
+    PresentCrcValid,
+    PresentCorrupt,
+    Unknown,
+}
+
+/// Backup-header probe for images whose primary header is
+/// unreadable or is a plain MBR. A protective-MBR disk with a
+/// destroyed primary header still has a backup; reporting it as
+/// "not GPT" would hide the only recovery source.
+fn backup_header_probe(image: &[u8], sector_size: usize) -> BackupHeaderProbe {
+    if image.len() % sector_size != 0 || image.len() < sector_size * 2 {
+        return BackupHeaderProbe::Unknown;
+    }
+    let off = image.len() - sector_size;
+    if &image[off..off + 8] != b"EFI PART" {
+        return BackupHeaderProbe::Absent;
+    }
+    let header_size = u32::from_le_bytes(image[off + 12..off + 16].try_into().unwrap()) as usize;
+    if !(92..=sector_size).contains(&header_size) {
+        return BackupHeaderProbe::PresentCorrupt;
+    }
+    let mut hdr = image[off..off + header_size].to_vec();
+    let stored = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
+    hdr[16..20].copy_from_slice(&[0; 4]);
+    if crc32(&hdr) == stored {
+        BackupHeaderProbe::PresentCrcValid
+    } else {
+        BackupHeaderProbe::PresentCorrupt
+    }
+}
+
+/// `(protective, legacy)` MBR evidence from the raw first sector:
+/// a 0xee entry marks a GPT disk even when its primary header is
+/// unreadable, and a 0xee entry beside legacy entries is a hybrid
+/// layout. `parse_partition_table` returning `None` must not be
+/// read as "no GPT evidence" when this says otherwise.
+fn mbr_protective_and_legacy(image: &[u8]) -> (bool, bool) {
+    if image.len() < 512 || image[510] != 0x55 || image[511] != 0xaa {
+        return (false, false);
+    }
+    let mut protective = false;
+    let mut legacy = false;
+    for i in 0..4 {
+        match image[446 + i * 16 + 4] {
+            0xee => protective = true,
+            0 => {}
+            _ => legacy = true,
+        }
+    }
+    (protective, legacy)
 }
 
 /// Assess primary vs backup GPT from a full image (or a header+tail
@@ -975,6 +1293,48 @@ pub fn assess_gpt_image(image: &[u8], sector_size: usize) -> GptAssessment {
     let mut notes: Vec<String> = Vec::new();
     let primary = parse_partition_table(image, sector_size);
     let Some(table) = primary.clone() else {
+        // Protective/hybrid MBR with an unreadable primary
+        // header, or no signature at all: a backup header at
+        // the final sector — CRC-valid or corrupt — and equally
+        // a protective MBR on its own, mean this is a damaged
+        // GPT disk needing manual review, never "not GPT" and
+        // never "no backup exists". Only a final sector that
+        // was actually located and carries no signature proves
+        // the backup absent, and even then a protective MBR
+        // says the primary side was GPT.
+        let probe = backup_header_probe(image, sector_size);
+        let (protective, legacy) = mbr_protective_and_legacy(image);
+        let note = match (protective, probe) {
+            (_, BackupHeaderProbe::PresentCrcValid) => {
+                "primary GPT header is unreadable but a CRC-valid backup GPT header is present at the final sector; manual review before any restore"
+            }
+            (_, BackupHeaderProbe::PresentCorrupt) => {
+                "primary GPT header is unreadable and a backup GPT header signature is present at the final sector but its header size/CRC does not verify (present but corrupt, not absent); manual review before any restore"
+            }
+            (true, BackupHeaderProbe::Absent) => {
+                "protective MBR present but the primary GPT header is unreadable and no backup GPT header signature is at the final sector; damaged GPT disk, manual review"
+            }
+            (true, BackupHeaderProbe::Unknown) => {
+                "protective MBR present but the primary GPT header is unreadable and the image is not sector-aligned, so a backup GPT header cannot be located or ruled out; manual review"
+            }
+            (false, _) => "no readable MBR/GPT signature",
+        };
+        if protective
+            || matches!(
+                probe,
+                BackupHeaderProbe::PresentCrcValid | BackupHeaderProbe::PresentCorrupt
+            )
+        {
+            return GptAssessment {
+                recovery: GptRecovery::ManualReview,
+                primary: None,
+                backup_header_ok: probe == BackupHeaderProbe::PresentCrcValid,
+                backup_entries_crc_ok: None,
+                hybrid_mbr: protective && legacy,
+                sector_size,
+                notes: vec![note.into()],
+            };
+        }
         return GptAssessment {
             recovery: GptRecovery::NotGpt,
             primary: None,
@@ -982,18 +1342,69 @@ pub fn assess_gpt_image(image: &[u8], sector_size: usize) -> GptAssessment {
             backup_entries_crc_ok: None,
             hybrid_mbr: false,
             sector_size,
-            notes: vec!["no readable MBR/GPT signature".into()],
+            notes: vec![note.into()],
         };
     };
     if table.kind == "MBR" {
-        return GptAssessment {
-            recovery: GptRecovery::NotGpt,
-            primary,
-            backup_header_ok: false,
-            backup_entries_crc_ok: None,
-            hybrid_mbr: false,
-            sector_size,
-            notes: vec!["plain MBR table; no GPT backup exists".into()],
+        // A backup GPT header behind a plain MBR is a
+        // conflicting layout (converted/spliced disk), not a
+        // clean "no backup exists" — and that holds when the
+        // backup header is present but corrupt: a signature
+        // with a failing header size/CRC is evidence of a GPT
+        // layout, not proof that no backup exists. (A
+        // protective/hybrid MBR cannot reach this branch:
+        // `parse_partition_table` returns `None` for a
+        // protective MBR with no readable GPT header and
+        // kind "hybrid" when one is readable, both handled
+        // elsewhere without claiming the backup absent.)
+        return match backup_header_probe(image, sector_size) {
+            BackupHeaderProbe::PresentCrcValid => GptAssessment {
+                recovery: GptRecovery::ManualReview,
+                primary,
+                backup_header_ok: true,
+                backup_entries_crc_ok: None,
+                hybrid_mbr: false,
+                sector_size,
+                notes: vec![
+                    "MBR primary table but a CRC-valid backup GPT header is present at the final sector; manual review"
+                        .into(),
+                ],
+            },
+            BackupHeaderProbe::PresentCorrupt => GptAssessment {
+                recovery: GptRecovery::ManualReview,
+                primary,
+                backup_header_ok: false,
+                backup_entries_crc_ok: None,
+                hybrid_mbr: false,
+                sector_size,
+                notes: vec![
+                    "MBR primary table but a backup GPT header signature is present at the final sector and its header size/CRC does not verify (present but corrupt, not absent); manual review"
+                        .into(),
+                ],
+            },
+            BackupHeaderProbe::Absent => GptAssessment {
+                recovery: GptRecovery::NotGpt,
+                primary,
+                backup_header_ok: false,
+                backup_entries_crc_ok: None,
+                hybrid_mbr: false,
+                sector_size,
+                notes: vec![
+                    "plain MBR table; no backup GPT header signature at the final sector".into(),
+                ],
+            },
+            BackupHeaderProbe::Unknown => GptAssessment {
+                recovery: GptRecovery::NotGpt,
+                primary,
+                backup_header_ok: false,
+                backup_entries_crc_ok: None,
+                hybrid_mbr: false,
+                sector_size,
+                notes: vec![
+                    "plain MBR table; image is not sector-aligned, so a backup GPT header cannot be located or ruled out"
+                        .into(),
+                ],
+            },
         };
     }
     let hybrid_mbr = table.kind == "hybrid";
@@ -1131,6 +1542,14 @@ pub fn assess_gpt_image(image: &[u8], sector_size: usize) -> GptAssessment {
             if h[20..24].iter().any(|b| *b != 0) {
                 structural.push("backup GPT header reserved bytes are nonzero".into());
             }
+            // Bytes past the declared header size, to the end of
+            // the sector, are reserved and must be zero.
+            if (92..=sector_size).contains(&header_size)
+                && h.get(header_size..sector_size)
+                    .is_some_and(|tail| tail.iter().any(|b| *b != 0))
+            {
+                structural.push("backup GPT header sector tail is nonzero".into());
+            }
             let revision = b_u32(8);
             if revision != 0x0001_0000 {
                 structural.push(format!(
@@ -1213,10 +1632,20 @@ pub fn assess_gpt_image(image: &[u8], sector_size: usize) -> GptAssessment {
                 notes.push(format!("backup structural warning: {p}"));
             }
             backup_structural_ok = structural.is_empty();
-        } else {
+        } else if aligned {
             notes.push(format!(
                 "no backup GPT header signature at LBA {backup_lba} (image may be truncated)"
             ));
+        } else {
+            // The final sector cannot be located in an
+            // unaligned image, so the backup is unverified —
+            // claiming its signature absent at a computed LBA
+            // would state a fact the bytes do not support.
+            notes.push(
+                "backup GPT header cannot be located in a sector-unaligned image; \
+                 its presence is unverified, not absent"
+                    .into(),
+            );
         }
     }
     // Byte-compare the entry arrays when both are present. A
@@ -1344,12 +1773,26 @@ pub fn partition_gaps(
     last_usable: u64,
     sector_size: u64,
 ) -> (Vec<LayoutGap>, Vec<String>) {
-    let align = if sector_size == 0 {
-        2048
-    } else {
-        (1024 * 1024 / sector_size).max(1)
-    };
     let mut warnings = Vec::new();
+    if !matches!(sector_size, 512 | 4096) {
+        warnings.push(format!(
+            "implausible sector size {sector_size}; alignment judged at 512-byte sectors"
+        ));
+    }
+    let align = if matches!(sector_size, 512 | 4096) {
+        1024 * 1024 / sector_size
+    } else {
+        2048
+    };
+    if partitions.len() > 4096 {
+        // Truncating the span list could report occupied space
+        // as free; fail closed with no gaps at all.
+        warnings.push(format!(
+            "{} partitions exceeds the 4096-partition layout cap; no free gaps reported",
+            partitions.len()
+        ));
+        return (Vec::new(), warnings);
+    }
     // Occupied spans, normalised: an inverted partition still
     // claims the span between its endpoints as not-free.
     let mut spans: Vec<(&TablePartition, u64, u64)> = Vec::new();
@@ -1402,24 +1845,30 @@ pub fn partition_gaps(
         return (Vec::new(), warnings);
     }
     let mut gaps = Vec::new();
-    let mut cursor = first_usable;
+    // `None` once a span reaches u64::MAX: saturating_add would
+    // leave the cursor on the partition's own last sector and
+    // mint it as a one-sector free gap.
+    let mut cursor: Option<u64> = Some(first_usable);
     for (_, first, last) in &spans {
-        if *first > cursor {
+        let Some(cur) = cursor else { break };
+        if cur > last_usable {
+            break;
+        }
+        if *first > cur {
             gaps.push(LayoutGap {
-                first_lba: cursor,
+                first_lba: cur,
                 last_lba: (first - 1).min(last_usable),
             });
         }
-        cursor = cursor.max(last.saturating_add(1));
-        if cursor > last_usable {
-            break;
-        }
+        cursor = last.checked_add(1).map(|next| next.max(cur));
     }
-    if cursor <= last_usable {
-        gaps.push(LayoutGap {
-            first_lba: cursor,
-            last_lba: last_usable,
-        });
+    if let Some(cur) = cursor {
+        if cur <= last_usable {
+            gaps.push(LayoutGap {
+                first_lba: cur,
+                last_lba: last_usable,
+            });
+        }
     }
     gaps.retain(|g| g.last_lba >= g.first_lba);
     (gaps, warnings)
@@ -1436,6 +1885,8 @@ mod tests {
         d[4] = 10;
         d[5] = 12;
         d[32..40].copy_from_slice(&1000u64.to_le_bytes());
+        d[64..72].copy_from_slice(&2000u64.to_le_bytes()); // host read commands
+        d[112..120].copy_from_slice(&10u64.to_le_bytes()); // power cycles
         d[128..136].copy_from_slice(&5000u64.to_le_bytes());
         d[200..202].copy_from_slice(&318u16.to_le_bytes());
         d
@@ -2305,6 +2756,466 @@ mod disk7_health_tests {
                 .assessment()
                 .verdict,
             HealthVerdict::Ok
+        );
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    fn clean() -> Vec<u8> {
+        let mut d = vec![0u8; 512];
+        d[1..3].copy_from_slice(&313u16.to_le_bytes());
+        d[3] = 100;
+        d[4] = 10;
+        d[112..120].copy_from_slice(&10u64.to_le_bytes());
+        d[128..136].copy_from_slice(&5000u64.to_le_bytes());
+        d
+    }
+
+    #[test]
+    fn nvme_thermal_levels_parse_counts_and_times() {
+        let mut d = clean();
+        d[216..220].copy_from_slice(&3u32.to_le_bytes()); // TMT1 count
+        d[220..224].copy_from_slice(&40u32.to_le_bytes()); // TMT1 seconds
+        d[224..228].copy_from_slice(&2u32.to_le_bytes()); // TMT2 count
+        d[228..232].copy_from_slice(&7u32.to_le_bytes()); // TMT2 seconds
+        let h = parse_nvme_health_log(&d).unwrap();
+        assert_eq!(h.thermal_temp1_transition_count, 3);
+        assert_eq!(h.thermal_temp1_total_seconds, 40);
+        assert_eq!(h.thermal_temp2_transition_count, 2);
+        assert_eq!(h.thermal_temp2_total_seconds, 7);
+        assert_eq!(h.thermal_transition_count, 5);
+        assert_eq!(h.thermal_transition_seconds, 47);
+        assert_eq!(h.assessment().verdict, HealthVerdict::Warning);
+    }
+
+    #[test]
+    fn nvme_implausible_cross_field_counters_warn() {
+        // Duration with no transition.
+        let mut d = clean();
+        d[220..224].copy_from_slice(&40u32.to_le_bytes());
+        let a = parse_nvme_health_log(&d).unwrap().assessment();
+        assert_eq!(a.verdict, HealthVerdict::Warning);
+        assert!(a.reasons.iter().any(|r| r.contains("no transition")));
+        // Data with no host commands.
+        let mut d = clean();
+        d[48..56].copy_from_slice(&10u64.to_le_bytes());
+        let a = parse_nvme_health_log(&d).unwrap().assessment();
+        assert!(a.reasons.iter().any(|r| r.contains("no host commands")));
+        // Reserved endurance bits alone: warning, not critical.
+        let mut d = clean();
+        d[6] = 0x80;
+        assert_eq!(
+            parse_nvme_health_log(&d).unwrap().assessment().verdict,
+            HealthVerdict::Warning
+        );
+        // Known endurance bit: critical.
+        let mut d = clean();
+        d[6] = 0x01;
+        assert_eq!(
+            parse_nvme_health_log(&d).unwrap().assessment().verdict,
+            HealthVerdict::Critical
+        );
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    fn nvme_clean() -> Vec<u8> {
+        let mut d = vec![0u8; 512];
+        d[1..3].copy_from_slice(&313u16.to_le_bytes());
+        d[3] = 100;
+        d[4] = 10;
+        d[112..120].copy_from_slice(&10u64.to_le_bytes());
+        d[128..136].copy_from_slice(&5000u64.to_le_bytes());
+        d
+    }
+    fn ata(id: u8, flags: u16, value: u8, raw: u64) -> Vec<u8> {
+        let mut d = vec![0u8; 512];
+        d[0] = 0x10;
+        d[2] = id;
+        d[3..5].copy_from_slice(&flags.to_le_bytes());
+        d[5] = value;
+        d[6] = value;
+        d[7..13].copy_from_slice(&raw.to_le_bytes()[..6]);
+        let sum: u8 = d.iter().fold(0u8, |a, b| a.wrapping_add(*b));
+        d[511] = 0u8.wrapping_sub(sum);
+        d
+    }
+    fn fix_checksum(d: &mut [u8]) {
+        d[511] = 0;
+        let sum: u8 = d.iter().fold(0u8, |a, b| a.wrapping_add(*b));
+        d[511] = 0u8.wrapping_sub(sum);
+    }
+
+    #[test]
+    fn nvme_cross_field_plausibility_warns() {
+        assert_eq!(
+            parse_nvme_health_log(&nvme_clean())
+                .unwrap()
+                .assessment()
+                .verdict,
+            HealthVerdict::Ok
+        );
+        // Hours with no cycles; absurd hours; all shutdowns unsafe;
+        // absurd data-per-command.
+        let mut d = nvme_clean();
+        d[112..120].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            parse_nvme_health_log(&d).unwrap().assessment().verdict,
+            HealthVerdict::Warning
+        );
+        let mut d = nvme_clean();
+        d[128..136].copy_from_slice(&9_000_000u64.to_le_bytes());
+        assert_eq!(
+            parse_nvme_health_log(&d).unwrap().assessment().verdict,
+            HealthVerdict::Warning
+        );
+        let mut d = nvme_clean();
+        d[144..152].copy_from_slice(&10u64.to_le_bytes());
+        let a = parse_nvme_health_log(&d).unwrap().assessment();
+        assert!(
+            a.reasons
+                .iter()
+                .any(|r| r.contains("every recorded shutdown")),
+            "{:?}",
+            a.reasons
+        );
+        let mut d = nvme_clean();
+        d[32..40].copy_from_slice(&2_000_000u64.to_le_bytes());
+        d[64..72].copy_from_slice(&1u64.to_le_bytes());
+        let a = parse_nvme_health_log(&d).unwrap().assessment();
+        assert!(
+            a.reasons.iter().any(|r| r.contains("per host command")),
+            "{:?}",
+            a.reasons
+        );
+        // Hand-built sensor flood is capped and warned.
+        let mut h = parse_nvme_health_log(&nvme_clean()).unwrap();
+        h.sensors_c = vec![Some(200); 10_000];
+        let a = h.assessment();
+        assert!(a.reasons.len() < 32, "{}", a.reasons.len());
+        assert!(a.reasons.iter().any(|r| r.contains("extras not assessed")));
+    }
+
+    #[test]
+    fn ata_flags_wear_and_temp_zero() {
+        // Reserved flag bits.
+        let s = parse_ata_smart(&ata(5, 0x8002, 100, 0), None).unwrap();
+        assert!(
+            s.warnings.iter().any(|w| w.contains("reserved flag")),
+            "{:?}",
+            s.warnings
+        );
+        let mut t = vec![0u8; 512];
+        t[2] = 5;
+        t[3] = 10;
+        fix_checksum(&mut t);
+        // Worn-out life attribute beside a clean evidence attribute.
+        let mut d = ata(5, 0x02, 100, 0);
+        d[14] = 233;
+        d[15] = 0x02;
+        d[17] = 2;
+        d[18] = 2;
+        fix_checksum(&mut d);
+        let mut t = vec![0u8; 512];
+        t[0] = 0x10;
+        t[2] = 5;
+        t[3] = 10;
+        fix_checksum(&mut t);
+        let a = parse_ata_smart(&d, Some(&t)).unwrap().assessment();
+        assert_eq!(a.verdict, HealthVerdict::Warning);
+        assert!(
+            a.reasons.iter().any(|r| r.contains("remaining-life")),
+            "{:?}",
+            a.reasons
+        );
+        // Raw defect ids 202/254.
+        for id in [202u8, 254] {
+            assert_eq!(
+                parse_ata_smart(&ata(id, 0x02, 100, 1), None)
+                    .unwrap()
+                    .assessment()
+                    .verdict,
+                HealthVerdict::Warning,
+                "id {id}"
+            );
+        }
+        // Temperature attribute reporting 0 beside clean evidence.
+        let mut d = ata(5, 0x02, 100, 0);
+        d[14] = 194;
+        d[17] = 100;
+        d[18] = 100;
+        fix_checksum(&mut d);
+        let a = parse_ata_smart(&d, Some(&t)).unwrap().assessment();
+        assert!(
+            a.reasons.iter().any(|r| r.contains("reports 0 C")),
+            "{:?}",
+            a.reasons
+        );
+        // Self-test percent with no test in progress.
+        let mut d = ata(5, 0x02, 100, 0);
+        d[363] = 0x05;
+        fix_checksum(&mut d);
+        let a = parse_ata_smart(&d, Some(&t)).unwrap().assessment();
+        assert!(
+            a.reasons.iter().any(|r| r.contains("percent-remaining")),
+            "{:?}",
+            a.reasons
+        );
+        // Hand-built attribute/warning flood stays bounded.
+        let mut s = parse_ata_smart(&ata(5, 0x02, 100, 0), Some(&t)).unwrap();
+        s.attributes = vec![s.attributes[0].clone(); 10_000];
+        s.warnings = vec!["x".to_string(); 10_000];
+        let a = s.assessment();
+        assert!(a.reasons.len() < 128, "{}", a.reasons.len());
+    }
+
+    #[test]
+    fn gpt_backup_only_and_reserved_tails() {
+        // Protective MBR, destroyed primary header, CRC-valid
+        // backup header at the final sector: ManualReview.
+        let sector = 512usize;
+        let total = 200usize;
+        let mut img = vec![0u8; sector * total];
+        img[446 + 4] = 0xee;
+        img[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        img[510] = 0x55;
+        img[511] = 0xaa;
+        let bh = (total - 1) * sector;
+        img[bh..bh + 8].copy_from_slice(b"EFI PART");
+        img[bh + 8..bh + 12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        img[bh + 12..bh + 16].copy_from_slice(&92u32.to_le_bytes());
+        let crc = crc32(&img[bh..bh + 92]);
+        img[bh + 16..bh + 20].copy_from_slice(&crc.to_le_bytes());
+        let a = assess_gpt_image(&img, sector);
+        assert_eq!(a.recovery, GptRecovery::ManualReview, "{:?}", a.notes);
+        assert!(a.backup_header_ok);
+        // Entry reserved tail + control-char name are structural.
+        let mut entries = vec![0u8; 256];
+        entries[0] = 0xaf;
+        entries[16] = 0x22;
+        entries[32..40].copy_from_slice(&2048u64.to_le_bytes());
+        entries[40..48].copy_from_slice(&4095u64.to_le_bytes());
+        entries[56..58].copy_from_slice(&0x0007u16.to_le_bytes()); // BEL in name
+        entries[200] = 1; // reserved tail past 128
+        let problems = gpt_entry_structural_problems(&entries, 1, 256, 34, 10000);
+        assert!(
+            problems.iter().any(|p| p.contains("reserved tail")),
+            "{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("control/format")),
+            "{problems:?}"
+        );
+        // Duplicate GUID note does not echo the GUID.
+        let mut entries = vec![0u8; 256];
+        for slot in 0..2 {
+            let e = slot * 128;
+            entries[e] = 0xaf;
+            entries[e + 16..e + 32].copy_from_slice(&[0x42; 16]);
+            entries[e + 32..e + 40].copy_from_slice(&((2048 + slot * 4096) as u64).to_le_bytes());
+            entries[e + 40..e + 48].copy_from_slice(&((4095 + slot * 4096) as u64).to_le_bytes());
+        }
+        let problems = gpt_entry_structural_problems(&entries, 2, 128, 34, 20000);
+        assert!(
+            problems.iter().any(|p| p.contains("duplicates")),
+            "{problems:?}"
+        );
+        assert!(
+            !problems.iter().any(|p| p.contains("42424242")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn gaps_max_lba_and_caps() {
+        let part = |first: u64, last: u64| TablePartition {
+            index: 1,
+            type_name: "x".into(),
+            raw_type: "0x83".into(),
+            attributes: 0,
+            first_lba: first,
+            last_lba: last,
+            name: String::new(),
+            unique_guid: None,
+            bootable: false,
+        };
+        // Span reaching u64::MAX mints no free sector inside it.
+        let (gaps, _) = partition_gaps(&[part(34, u64::MAX)], 34, u64::MAX, 512);
+        assert!(gaps.is_empty(), "{gaps:?}");
+        // Implausible sector size warns.
+        let (_, w) = partition_gaps(&[part(2048, 4095)], 34, 10000, 1000);
+        assert!(w.iter().any(|x| x.contains("sector size")), "{w:?}");
+        // Over-cap partition list fails closed.
+        let many: Vec<_> = (0..5000)
+            .map(|i| part(2048 + i * 2, 2049 + i * 2))
+            .collect();
+        let (gaps, w) = partition_gaps(&many, 34, 1_000_000, 512);
+        assert!(gaps.is_empty());
+        assert!(w.iter().any(|x| x.contains("cap")), "{w:?}");
+    }
+}
+
+#[cfg(test)]
+mod remy_backup_presence_tests {
+    use super::*;
+
+    const SECTOR: usize = 512;
+    const TOTAL: usize = 200;
+
+    fn mbr_image() -> Vec<u8> {
+        let mut img = vec![0u8; SECTOR * TOTAL];
+        img[440..444].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        img[446] = 0x80;
+        img[446 + 4] = 0x83;
+        img[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&4096u32.to_le_bytes());
+        img[510] = 0x55;
+        img[511] = 0xaa;
+        img
+    }
+
+    fn protective_image(hybrid: bool) -> Vec<u8> {
+        let mut img = vec![0u8; SECTOR * TOTAL];
+        img[446 + 4] = 0xee;
+        img[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&((TOTAL - 1) as u32).to_le_bytes());
+        if hybrid {
+            img[462 + 4] = 0x83;
+            img[462 + 8..462 + 12].copy_from_slice(&2048u32.to_le_bytes());
+            img[462 + 12..462 + 16].copy_from_slice(&4096u32.to_le_bytes());
+        }
+        img[510] = 0x55;
+        img[511] = 0xaa;
+        img
+    }
+
+    /// Plant a backup header at the final sector; `crc_valid`
+    /// decides whether its stored header CRC actually verifies.
+    fn plant_backup(img: &mut [u8], crc_valid: bool) {
+        let bh = (TOTAL - 1) * SECTOR;
+        img[bh..bh + 8].copy_from_slice(b"EFI PART");
+        img[bh + 8..bh + 12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        img[bh + 12..bh + 16].copy_from_slice(&92u32.to_le_bytes());
+        img[bh + 24..bh + 32].copy_from_slice(&((TOTAL - 1) as u64).to_le_bytes());
+        img[bh + 32..bh + 40].copy_from_slice(&1u64.to_le_bytes());
+        let crc = crc32(&img[bh..bh + 92]);
+        let stored = if crc_valid { crc } else { crc ^ 0xffff_ffff };
+        img[bh + 16..bh + 20].copy_from_slice(&stored.to_le_bytes());
+    }
+
+    #[test]
+    fn mbr_with_crc_invalid_backup_is_present_but_corrupt_not_no_backup() {
+        let mut img = mbr_image();
+        plant_backup(&mut img, false);
+        let a = assess_gpt_image(&img, SECTOR);
+        assert_eq!(a.recovery, GptRecovery::ManualReview, "{:?}", a.notes);
+        assert!(!a.backup_header_ok);
+        assert!(
+            a.notes.iter().any(|n| n.contains("present but corrupt")),
+            "{:?}",
+            a.notes
+        );
+        assert!(
+            !a.notes.iter().any(|n| n.contains("no GPT backup exists")),
+            "{:?}",
+            a.notes
+        );
+
+        // Signature with an out-of-range header size is likewise
+        // present-but-corrupt, never absent.
+        let mut img = mbr_image();
+        plant_backup(&mut img, true);
+        let bh = (TOTAL - 1) * SECTOR;
+        img[bh + 12..bh + 16].copy_from_slice(&10u32.to_le_bytes());
+        let a = assess_gpt_image(&img, SECTOR);
+        assert_eq!(a.recovery, GptRecovery::ManualReview, "{:?}", a.notes);
+        assert!(
+            a.notes.iter().any(|n| n.contains("present but corrupt")),
+            "{:?}",
+            a.notes
+        );
+
+        // CRC-valid backup behind MBR stays ManualReview, and a
+        // genuinely absent backup is the only "no signature" case.
+        let mut img = mbr_image();
+        plant_backup(&mut img, true);
+        let a = assess_gpt_image(&img, SECTOR);
+        assert_eq!(a.recovery, GptRecovery::ManualReview, "{:?}", a.notes);
+        assert!(a.backup_header_ok);
+
+        let a = assess_gpt_image(&mbr_image(), SECTOR);
+        assert_eq!(a.recovery, GptRecovery::NotGpt, "{:?}", a.notes);
+        assert!(
+            a.notes
+                .iter()
+                .any(|n| n.contains("no backup GPT header signature")),
+            "{:?}",
+            a.notes
+        );
+    }
+
+    #[test]
+    fn protective_or_hybrid_mbr_never_claims_no_backup() {
+        // Protective MBR, unreadable primary, backup absent:
+        // damaged GPT, not "not GPT".
+        let a = assess_gpt_image(&protective_image(false), SECTOR);
+        assert_eq!(a.recovery, GptRecovery::ManualReview, "{:?}", a.notes);
+        assert!(!a.hybrid_mbr);
+        assert!(
+            a.notes.iter().any(|n| n.contains("protective MBR")),
+            "{:?}",
+            a.notes
+        );
+
+        // Hybrid MBR, unreadable primary, corrupt backup.
+        let mut img = protective_image(true);
+        plant_backup(&mut img, false);
+        let a = assess_gpt_image(&img, SECTOR);
+        assert_eq!(a.recovery, GptRecovery::ManualReview, "{:?}", a.notes);
+        assert!(a.hybrid_mbr);
+        assert!(
+            a.notes.iter().any(|n| n.contains("present but corrupt")),
+            "{:?}",
+            a.notes
+        );
+
+        // Protective MBR in a sector-unaligned image: the backup
+        // cannot be located or ruled out.
+        let mut img = protective_image(false);
+        img.push(0);
+        let a = assess_gpt_image(&img, SECTOR);
+        assert_eq!(a.recovery, GptRecovery::ManualReview, "{:?}", a.notes);
+        assert!(
+            a.notes
+                .iter()
+                .any(|n| n.contains("cannot be located or ruled out")),
+            "{:?}",
+            a.notes
+        );
+
+        // Plain MBR in a sector-unaligned image must not claim
+        // the backup absent either.
+        let mut img = mbr_image();
+        img.push(0);
+        let a = assess_gpt_image(&img, SECTOR);
+        assert!(
+            a.notes
+                .iter()
+                .any(|n| n.contains("cannot be located or ruled out")),
+            "{:?}",
+            a.notes
+        );
+        assert!(
+            !a.notes.iter().any(|n| n.contains("no GPT backup exists")),
+            "{:?}",
+            a.notes
         );
     }
 }

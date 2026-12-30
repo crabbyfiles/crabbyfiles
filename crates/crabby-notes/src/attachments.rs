@@ -15,7 +15,7 @@
 
 use crate::markdown::{parse_markdown, Block};
 use crate::model::{Attachment, Id, Store};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Lowercase hex SHA-256 of `bytes` (foundation's audited
 /// implementation; no new dependency).
@@ -144,23 +144,96 @@ pub fn safe_file_name(raw: &str) -> String {
     }
 }
 
+/// Split `name` into the stem a ` (n)` suffix attaches to and
+/// the extension (dot included) that follows it: `a.tar.gz` ->
+/// (`a.tar`, `.gz`), `README` -> (`README`, ``), `.png` ->
+/// (`.png`, ``). Stem + ext always reconstructs `name`, so the
+/// pair identifies one base name.
+fn split_stem_ext(name: &str) -> (&str, &str) {
+    match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => (stem, &name[stem.len()..]),
+        _ => (name, ""),
+    }
+}
+
 /// `name.png` -> `name.png`, `name (2).png`, `name (3).png`, ...
-/// against the set of names already taken in the folder.
-pub fn dedupe_file_name(name: &str, taken: &[String]) -> String {
-    if !taken.iter().any(|t| t == name) {
+/// against the set of names already taken in the folder. A set,
+/// not a slice: ENEX import checks every resource (up to
+/// 10,000 notes x 256) against every name already in the
+/// attachment folder, and a linear scan per candidate made
+/// that quadratic in the folder size.
+///
+/// One-shot form: probing restarts at ` (2)` on every call, so
+/// allocating k same-name entries this way is O(k^2) probes.
+/// Batch callers use [`FileNameDeduper`], which keeps the
+/// probing position between allocations.
+pub fn dedupe_file_name(name: &str, taken: &HashSet<String>) -> String {
+    if !taken.contains(name) {
         return name.to_string();
     }
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
-        _ => (name.to_string(), String::new()),
-    };
+    let (stem, ext) = split_stem_ext(name);
     for n in 2.. {
         let candidate = format!("{stem} ({n}){ext}");
-        if !taken.iter().any(|t| t == &candidate) {
+        if !taken.contains(&candidate) {
             return candidate;
         }
     }
     unreachable!()
+}
+
+/// Batch form of [`dedupe_file_name`] with identical naming
+/// semantics: the first free name wins, gaps in the suffix
+/// sequence are filled before extending it, and a literal
+/// pre-suffixed name (`a (2).png`) is taken as-is when free.
+///
+/// A per-base next-suffix counter makes allocation amortized
+/// O(1) per name instead of O(k) probes for the k-th same-name
+/// entry: the counter only moves forward, and every suffix
+/// below it was taken when the counter passed it (names are
+/// only ever added), so each candidate is probed at most once
+/// per base across the whole batch — including pre-existing
+/// suffixed names, which are skipped once, not on every call.
+#[derive(Clone, Debug, Default)]
+pub struct FileNameDeduper {
+    taken: HashSet<String>,
+    next_suffix: HashMap<(String, String), usize>,
+}
+
+impl FileNameDeduper {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Seed with names already present (e.g. a folder listing);
+    /// they count as taken exactly as in [`dedupe_file_name`].
+    pub fn from_taken(taken: HashSet<String>) -> Self {
+        Self {
+            taken,
+            next_suffix: HashMap::new(),
+        }
+    }
+
+    /// Allocate the deduped form of `name` and record it as
+    /// taken, so the caller does not insert it separately.
+    pub fn allocate(&mut self, name: &str) -> String {
+        if self.taken.insert(name.to_string()) {
+            return name.to_string();
+        }
+        let (stem, ext) = split_stem_ext(name);
+        let key = (stem.to_string(), ext.to_string());
+        let mut n = self.next_suffix.get(&key).copied().unwrap_or(2);
+        let candidate = loop {
+            let candidate = format!("{stem} ({n}){ext}");
+            if !self.taken.contains(&candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        self.taken.insert(candidate.clone());
+        // Every suffix up to n is now taken for this base.
+        self.next_suffix.insert(key, n + 1);
+        candidate
+    }
 }
 
 /// Markdown link destination for a store-relative path. Paths
@@ -212,13 +285,20 @@ pub fn embed_markdown(att: &Attachment) -> String {
 /// images and links whose target looks like an attachment path).
 pub fn referenced_paths(body: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    // Membership via a set, not a scan of `out`: a hostile or
+    // imported body (well under the 16 MiB cap) can carry tens
+    // of thousands of distinct embeds, and scanning every
+    // collected path per new one made this — and `audit`, which
+    // calls it per note on the Library panel — quadratic.
+    // `out` keeps first-occurrence order.
+    let mut seen: HashSet<String> = HashSet::new();
     let mut push = |src: &str| {
         let src = src.trim();
         if (src.starts_with("attachments/") || !src.contains("://"))
             && !src.starts_with("note:")
             && !src.starts_with('#')
             && !src.is_empty()
-            && !out.iter().any(|p| p == src)
+            && seen.insert(src.to_string())
         {
             out.push(src.to_string());
         }
@@ -257,6 +337,9 @@ pub fn referenced_paths(body: &str) -> Vec<String> {
     out
 }
 
+/// Most missing-reference entries an audit retains.
+pub const MAX_MISSING_REFERENCES: usize = 10_000;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AttachmentReport {
     pub total_attachments: usize,
@@ -268,8 +351,12 @@ pub struct AttachmentReport {
     /// Attachments no note body references (safe-to-review list;
     /// never auto-deleted).
     pub orphans: Vec<Id>,
-    /// `(note_id, path)` body references with no attachment.
+    /// `(note_id, path)` body references with no attachment,
+    /// capped at [`MAX_MISSING_REFERENCES`] retained entries.
     pub missing_references: Vec<(Id, String)>,
+    /// Missing references past the retained cap (counted,
+    /// not retained: a hostile body can mint millions).
+    pub missing_references_truncated: usize,
     /// Attachments without a recorded hash (cannot verify).
     pub unverifiable: Vec<Id>,
 }
@@ -295,29 +382,65 @@ pub fn audit(store: &Store) -> AttachmentReport {
     let mut by_hash: BTreeMap<String, Vec<(Id, u64)>> = BTreeMap::new();
     for note in &store.notes {
         let referenced = referenced_paths(&note.body);
+        // Set lookups both ways: scanning `referenced` per
+        // attachment (and attachments per reference) is
+        // O(refs x attachments) on a hostile body.
+        let referenced_set: HashSet<&str> = referenced.iter().map(String::as_str).collect();
+        let attachment_paths: HashSet<&str> = note
+            .attachments
+            .iter()
+            .map(|a| a.relative_path.as_str())
+            .collect();
         for att in &note.attachments {
             report.total_attachments += 1;
-            report.total_bytes += att.size_bytes;
+            // Saturating: `size_bytes` is a recorded figure a
+            // caller can set past any real file (public
+            // `add_attachment` takes it verbatim), so two huge
+            // records must saturate the total, not overflow.
+            report.total_bytes = report.total_bytes.saturating_add(att.size_bytes);
             match &att.sha256_hex {
-                Some(hash) => by_hash
-                    .entry(hash.to_ascii_lowercase())
-                    .or_default()
-                    .push((att.id, att.size_bytes)),
+                Some(hash) => {
+                    // Clone-on-miss: entry(to_ascii_lowercase)
+                    // cloned every hash even when the group
+                    // already existed.
+                    if hash.bytes().all(|b| !b.is_ascii_uppercase()) {
+                        if !by_hash.contains_key(hash.as_str()) {
+                            by_hash.insert(hash.clone(), Vec::new());
+                        }
+                        by_hash
+                            .get_mut(hash.as_str())
+                            .expect("group present")
+                            .push((att.id, att.size_bytes));
+                    } else {
+                        by_hash
+                            .entry(hash.to_ascii_lowercase())
+                            .or_default()
+                            .push((att.id, att.size_bytes));
+                    }
+                }
                 None => report.unverifiable.push(att.id),
             }
-            if !referenced.iter().any(|p| p == &att.relative_path) {
+            if !referenced_set.contains(att.relative_path.as_str()) {
                 report.orphans.push(att.id);
             }
         }
         for path in referenced {
-            if !note.attachments.iter().any(|a| a.relative_path == path) {
-                report.missing_references.push((note.id, path));
+            if !attachment_paths.contains(path.as_str()) {
+                if report.missing_references.len() < MAX_MISSING_REFERENCES {
+                    report.missing_references.push((note.id, path));
+                } else {
+                    report.missing_references_truncated += 1;
+                }
             }
         }
     }
     for group in by_hash.values() {
         if group.len() > 1 {
-            report.duplicate_bytes += group[1..].iter().map(|(_, size)| size).sum::<u64>();
+            report.duplicate_bytes = group[1..]
+                .iter()
+                .fold(report.duplicate_bytes, |acc, (_, size)| {
+                    acc.saturating_add(*size)
+                });
             report
                 .duplicate_groups
                 .push(group.iter().map(|(id, _)| *id).collect());
@@ -332,7 +455,7 @@ pub fn storage_by_notebook(store: &Store) -> Vec<(Option<Id>, u64, usize)> {
     for note in &store.notes {
         let entry = map.entry(note.notebook_id).or_default();
         for att in &note.attachments {
-            entry.0 += att.size_bytes;
+            entry.0 = entry.0.saturating_add(att.size_bytes);
             entry.1 += 1;
         }
     }
@@ -347,7 +470,19 @@ pub fn storage_by_notebook(store: &Store) -> Vec<(Option<Id>, u64, usize)> {
 pub fn quota_exceeded(store: &Store, quota_bytes: Option<u64>, incoming_bytes: u64) -> bool {
     match quota_bytes {
         None => false,
-        Some(quota) => audit(store).total_bytes + incoming_bytes > quota,
+        // Subtract form: a saturating-add compare would call
+        // total=u64::MAX + 1 "within" a u64::MAX quota.
+        // Direct saturating sum: routing through audit()
+        // parsed every note body to answer a totals
+        // question.
+        Some(quota) => {
+            let total = store
+                .notes
+                .iter()
+                .flat_map(|note| note.attachments.iter())
+                .fold(0u64, |total, att| total.saturating_add(att.size_bytes));
+            incoming_bytes > quota.saturating_sub(total)
+        }
     }
 }
 
@@ -406,10 +541,110 @@ mod tests {
         assert!(long.len() <= 200 && long.ends_with(".png"), "{long}");
         let wide = safe_file_name(&format!("{}.png", "\u{e9}".repeat(200)));
         assert!(wide.len() <= 200 && wide.ends_with(".png"), "{wide}");
-        let taken = vec!["a.png".to_string(), "a (2).png".to_string()];
+        let taken: HashSet<String> = ["a.png".to_string(), "a (2).png".to_string()].into();
         assert_eq!(dedupe_file_name("a.png", &taken), "a (3).png");
         assert_eq!(dedupe_file_name("b.png", &taken), "b.png");
-        assert_eq!(dedupe_file_name("README", &["README".into()]), "README (2)");
+        assert_eq!(
+            dedupe_file_name("README", &["README".to_string()].into()),
+            "README (2)"
+        );
+    }
+
+    #[test]
+    fn deduper_fills_gaps_and_skips_preexisting_suffixes() {
+        // Gaps fill before the sequence extends, pre-existing
+        // suffixed names are skipped, and a literal suffixed
+        // name is taken as-is when free — the exact semantics
+        // of probing from ` (2)` on every call.
+        let taken: HashSet<String> = [
+            "a.png".to_string(),
+            "a (3).png".to_string(),
+            "a (5).png".to_string(),
+            "README".to_string(),
+            "README (2)".to_string(),
+        ]
+        .into();
+        let mut d = FileNameDeduper::from_taken(taken);
+        assert_eq!(d.allocate("a.png"), "a (2).png");
+        assert_eq!(d.allocate("a.png"), "a (4).png");
+        assert_eq!(d.allocate("a.png"), "a (6).png");
+        assert_eq!(d.allocate("a.png"), "a (7).png");
+        assert_eq!(d.allocate("README"), "README (3)");
+        assert_eq!(d.allocate("b (2).png"), "b (2).png");
+        assert_eq!(d.allocate("b.png"), "b.png");
+        assert_eq!(d.allocate("b.png"), "b (3).png");
+        // A taken literal suffixed name suffixes its own stem.
+        assert_eq!(d.allocate("a (3).png"), "a (3) (2).png");
+        assert_eq!(d.allocate("a (3).png"), "a (3) (3).png");
+    }
+
+    #[test]
+    fn deduper_matches_one_shot_probing_on_mixed_sequence() {
+        // Equivalence pin: a deterministic pseudo-random stream
+        // over a small pool (so collisions, gaps, literal
+        // suffixed names, multi-dot and dotfile names all recur)
+        // must allocate exactly what repeated one-shot
+        // `dedupe_file_name` + insert allocates.
+        const POOL: &[&str] = &[
+            "a.png",
+            "a (2).png",
+            "a (3).png",
+            "b.png",
+            "README",
+            "README (2)",
+            ".png",
+            "a.tar.gz",
+            "a.",
+            "map (10).png",
+            "map.png",
+        ];
+        let seed: HashSet<String> = [
+            "a.png".to_string(),
+            "a (4).png".to_string(),
+            "map.png".to_string(),
+        ]
+        .into();
+        let mut deduper = FileNameDeduper::from_taken(seed.clone());
+        let mut taken = seed;
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..2_000 {
+            // xorshift64*: deterministic, no new dependency.
+            let drawn = foundation::checksum::xorshift64star_next(&mut state);
+            let name = POOL[(drawn >> 59) as usize % POOL.len()];
+            let expected = dedupe_file_name(name, &taken);
+            taken.insert(expected.clone());
+            assert_eq!(deduper.allocate(name), expected, "allocating {name:?}");
+        }
+    }
+
+    #[test]
+    fn deduper_many_same_name_stays_linear() {
+        // ENEX import can carry up to 10,000 notes x 256
+        // resources into one folder; a hostile export naming
+        // every resource alike made suffix probing O(k^2)
+        // (~1.25 billion probes at this size). The counter
+        // makes each allocation amortized O(1), so this
+        // completes instantly and names stay sequential.
+        const N: usize = 50_000;
+        let mut d = FileNameDeduper::new();
+        assert_eq!(d.allocate("map.png"), "map.png");
+        let mut last = String::new();
+        for n in 2..=N {
+            last = d.allocate("map.png");
+            if n == 2 || n == 3 || n == N {
+                assert_eq!(last, format!("map ({n}).png"));
+            }
+        }
+        assert_eq!(last, format!("map ({N}).png"));
+        // A folder pre-filled with a long suffixed run is
+        // skipped once, then allocation continues past it.
+        let mut taken: HashSet<String> = ["map.png".to_string()].into();
+        for n in 2..=20_000 {
+            taken.insert(format!("map ({n}).png"));
+        }
+        let mut d = FileNameDeduper::from_taken(taken);
+        assert_eq!(d.allocate("map.png"), "map (20001).png");
+        assert_eq!(d.allocate("map.png"), "map (20002).png");
     }
 
     #[test]
@@ -482,6 +717,60 @@ mod tests {
         assert_eq!(
             embed_markdown(&chart),
             "![chart.png](attachments/chart.png)"
+        );
+    }
+
+    #[test]
+    fn huge_recorded_sizes_saturate_instead_of_overflowing() {
+        // `add_attachment` records `size_bytes` verbatim, so a
+        // caller (or a hand-edited store that bypassed the
+        // persist caps) can hold figures whose sum overflows
+        // u64. Totals must saturate, never panic or wrap.
+        let mut s = Store::new();
+        let n = s.create_note("T", "", None, 100);
+        let hash = sha256_hex(b"same");
+        s.add_attachment(
+            n,
+            "a.bin",
+            u64::MAX,
+            Some(hash.clone()),
+            "attachments/a.bin",
+            100,
+        );
+        s.add_attachment(n, "b.bin", u64::MAX, Some(hash), "attachments/b.bin", 100);
+        let report = audit(&s);
+        assert_eq!(report.total_bytes, u64::MAX);
+        assert_eq!(report.duplicate_bytes, u64::MAX);
+        assert_eq!(storage_by_notebook(&s)[0].1, u64::MAX);
+        assert!(quota_exceeded(&s, Some(u64::MAX), 1));
+        assert_eq!(s.stats().attachment_bytes, u64::MAX);
+    }
+
+    #[test]
+    fn referenced_paths_many_distinct_refs_stays_linear() {
+        // A hostile/imported body well under the 16 MiB body cap
+        // can carry tens of thousands of distinct attachment
+        // embeds. Deduping each new path by scanning every path
+        // already collected made this quadratic (and `audit`,
+        // which calls this per note, runs on the Library panel),
+        // so a ~2.5 MB body hung the audit. First-occurrence
+        // order and dedup must be preserved.
+        const N: usize = 80_000;
+        let mut body = String::new();
+        for i in 0..N {
+            body.push_str(&format!("![x](attachments/a{i}.png)\n\n"));
+        }
+        // Duplicates of the first/last refs add nothing.
+        body.push_str("![x](attachments/a0.png)\n\n![x](attachments/a79999.png)\n");
+        let paths = referenced_paths(&body);
+        assert_eq!(paths.len(), N);
+        assert_eq!(
+            paths.first().map(String::as_str),
+            Some("attachments/a0.png")
+        );
+        assert_eq!(
+            paths.last().map(String::as_str),
+            Some("attachments/a79999.png")
         );
     }
 }

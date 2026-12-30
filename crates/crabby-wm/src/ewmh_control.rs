@@ -355,16 +355,19 @@ pub fn plan(
             // refused rather than sent on a guess. (Sticky
             // moves carry no index and stay allowed.)
             match snap.desktop_count {
-                Some(count) if d < count => {}
-                Some(count) => {
+                // wm9: a count outside the reader's plausible
+                // 1..=64 is corrupt evidence, not a licence
+                // for desktop 1023.
+                Some(count) if (1..=64).contains(&count) && d < count => {}
+                Some(count) if (1..=64).contains(&count) => {
                     return Err(format!(
                         "desktop {} out of range ({count} desktop(s))",
                         d.saturating_add(1)
                     ));
                 }
-                None => {
+                _ => {
                     return Err(
-                        "desktop count is unknown (absent/corrupt                          _NET_NUMBER_OF_DESKTOPS); refusing a numbered-desktop request"
+                        "desktop count is unknown (absent/corrupt _NET_NUMBER_OF_DESKTOPS); refusing a numbered-desktop request"
                             .into(),
                     );
                 }
@@ -497,8 +500,14 @@ pub fn check_supported_atoms(
     // Cap + set-ify before scanning: a forged list must
     // not make each atom check a linear scan, and an atom
     // past the cap is simply not advertised evidence.
-    let advertised: std::collections::HashSet<&str> =
-        names.iter().take(1024).map(String::as_str).collect();
+    // wm9: over-long forged names are never advertised
+    // evidence and are not hashed whole.
+    let advertised: std::collections::HashSet<&str> = names
+        .iter()
+        .take(1024)
+        .map(String::as_str)
+        .filter(|n| n.len() <= 128)
+        .collect();
     let has = |atom: &str| advertised.contains(atom);
     if planned.message_type != "WM_CHANGE_STATE" && !has(planned.message_type) {
         return Err(format!(
@@ -540,6 +549,14 @@ pub fn check_target_identity(
     if fresh_client_ids.len() > MAX_EWMH_WINDOWS {
         return Err("fresh client list exceeds the EWMH window cap; refusing".into());
     }
+    // wm9: WM_CLASS class is capped at 128 chars by the
+    // reader; a longer forged identity is unverifiable and
+    // is not compared (or echoed) whole.
+    if snapshot_app.chars().count() > 128 || fresh_app.chars().count() > 128 {
+        return Err(format!(
+            "window 0x{window:x} identity is implausibly long; refusing"
+        ));
+    }
     if close && snapshot_app.is_empty() && snapshot_pid.is_none() {
         return Err(format!(
             "window 0x{window:x} has no recorded WM_CLASS or _NET_WM_PID to \
@@ -551,19 +568,53 @@ pub fn check_target_identity(
             "window 0x{window:x} is no longer in the EWMH client list; refusing"
         ));
     }
+    // wm9: errors name the window id only; app identity
+    // and pid are not echoed into logs/audit strings.
     if !snapshot_app.is_empty() && fresh_app != snapshot_app {
         return Err(format!(
-            "window 0x{window:x} identity changed (WM_CLASS {snapshot_app:?} ->              {fresh_app:?}); refusing"
+            "window 0x{window:x} identity changed (WM_CLASS mismatch); refusing"
         ));
     }
     if let Some(pid) = snapshot_pid {
         if fresh_pid != Some(pid) {
             return Err(format!(
-                "window 0x{window:x} identity changed (_NET_WM_PID {pid} ->                  {fresh_pid:?}); refusing"
+                "window 0x{window:x} identity changed (_NET_WM_PID mismatch); refusing"
             ));
         }
     }
     Ok(())
+}
+
+/// Fresh client ids for send-time revalidation. wm9: the
+/// plain `_NET_CLIENT_LIST` is the authoritative set; a
+/// stacking-only subset (plain corrupt/absent since the
+/// snapshot) or an over-cap merged list must refuse, not
+/// authorise a message to a window it happens to name.
+pub fn fresh_client_ids(
+    stacking: Option<&[u32]>,
+    plain: Option<&[u32]>,
+) -> Result<Vec<u64>, String> {
+    if !crate::ewmh::client_lists_complete(stacking, plain) {
+        return Err("fresh EWMH client list is incomplete or over cap; refusing".into());
+    }
+    Ok(crate::ewmh::merge_client_lists(stacking, plain))
+}
+
+/// Send-time desktop revalidation. wm9: desktops can
+/// shrink between snapshot and send; a numbered-desktop
+/// request rechecks the fresh count (sticky/`None` needs
+/// no index and stays allowed).
+pub fn check_fresh_desktop(desktop: Option<usize>, fresh_count: Option<u32>) -> Result<(), String> {
+    let Some(d) = desktop else {
+        return Ok(());
+    };
+    match fresh_count {
+        Some(count) if (1..=64).contains(&count) && d < count as usize => Ok(()),
+        _ => Err(format!(
+            "desktop {} is no longer in range; refusing",
+            d.saturating_add(1)
+        )),
+    }
 }
 
 fn parse_window_id(s: &str) -> Result<u64, String> {
@@ -596,15 +647,7 @@ fn parse_window_id(s: &str) -> Result<u64, String> {
 }
 
 fn parse_canon_i32(s: &str) -> Option<i32> {
-    let digits = s.strip_prefix('-').unwrap_or(s);
-    if digits.is_empty()
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-        || (digits.len() > 1 && digits.starts_with('0'))
-        || s == "-0"
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_i32_option(s)
 }
 
 /// Parse the CLI spec (desktops are 1-based here, as users see
@@ -700,6 +743,10 @@ pub fn execute(
     gate: &ControlGate,
     confirmed: bool,
 ) -> Result<String, String> {
+    // wm9: gate/confirmation/shape first — a denied
+    // request must not even connect to (or read every
+    // window title from) the display it was denied for.
+    plan(req, gate, confirmed, None)?;
     // One resolved display, one connection: snapshot,
     // plan, revalidate, and send all happen on it, so
     // the window identity checked is the one messaged.
@@ -713,10 +760,12 @@ pub fn execute(
 #[cfg(not(target_os = "linux"))]
 pub fn execute(
     _display: Option<&str>,
-    _req: &ControlRequest,
-    _gate: &ControlGate,
-    _confirmed: bool,
+    req: &ControlRequest,
+    gate: &ControlGate,
+    confirmed: bool,
 ) -> Result<String, String> {
+    // Denial is reported as denial on every platform.
+    plan(req, gate, confirmed, None)?;
     Err(
         "EWMH control is X11/Linux only; this host needs the Win32 or \
          macOS Accessibility path (not wired)"
@@ -726,9 +775,12 @@ pub fn execute(
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{check_supported_atoms, check_target_identity, ControlRequest, PlannedMessage};
+    use super::{
+        check_fresh_desktop, check_supported_atoms, check_target_identity, fresh_client_ids,
+        ControlRequest, PlannedMessage,
+    };
     use crate::ewmh::linux::{set_error_handler, sync_display, Conn, Display, XErrorEvent, Xid};
-    use crate::ewmh::{merge_client_lists, EwmhSnapshot};
+    use crate::ewmh::EwmhSnapshot;
     use std::ffi::{c_int, c_long, c_ulong};
     use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -814,16 +866,29 @@ mod linux {
                 None => None,
             };
         check_supported_atoms(supported_names.as_deref(), planned)?;
+        // wm9: revalidate a numbered desktop against the
+        // fresh count, not only the snapshot's.
+        let req_desktop = match req {
+            ControlRequest::MoveToDesktop { desktop, .. } => *desktop,
+            ControlRequest::SwitchDesktop { desktop } => Some(*desktop),
+            _ => None,
+        };
+        if req_desktop.is_some() {
+            let fresh_count = conn
+                .cardinals_prop(root, "_NET_NUMBER_OF_DESKTOPS")
+                .and_then(|v| crate::ewmh::single_cardinal(&v));
+            check_fresh_desktop(req_desktop, fresh_count)?;
+        }
         // Target revalidation on the sending connection.
         if let Some(window) = req.window() {
             let stacking = conn.cardinals_prop(root, "_NET_CLIENT_LIST_STACKING");
             let plain = conn.cardinals_prop(root, "_NET_CLIENT_LIST");
-            let fresh_ids = merge_client_lists(stacking.as_deref(), plain.as_deref());
+            let fresh_ids = fresh_client_ids(stacking.as_deref(), plain.as_deref())?;
             let snapshot_window = snap.windows.iter().find(|w| w.id == window);
             let fresh_app = conn.wm_class(window as Xid);
             let fresh_pid = conn
                 .cardinals_prop(window as Xid, "_NET_WM_PID")
-                .and_then(|v| v.first().copied())
+                .and_then(|v| crate::ewmh::single_cardinal(&v))
                 .filter(|p| *p != 0);
             check_target_identity(
                 window,
@@ -1580,5 +1645,120 @@ mod wm3_tests {
         assert!(plan(&req, &gate, false, Some(&flood))
             .unwrap_err()
             .contains("cap"));
+    }
+}
+
+#[cfg(test)]
+mod wm9_tests {
+    use super::*;
+
+    #[test]
+    fn wm9_denied_execute_never_touches_display() {
+        // A display name that would fail validation/open:
+        // the gate denial must win, proving execute checks
+        // the gate before connecting or reading windows.
+        let req = ControlRequest::Close { window: 0x200 };
+        let err = execute(
+            Some("bad display\nforged"),
+            &req,
+            &ControlGate::default(),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("denied"), "{err}");
+        // Unconfirmed close with the capability enabled is
+        // likewise refused before any display access.
+        let gate = ControlGate::parse("close").unwrap();
+        let err = execute(Some("bad display\nforged"), &req, &gate, false).unwrap_err();
+        assert!(err.contains("confirmation"), "{err}");
+    }
+
+    #[test]
+    fn wm9_fresh_client_list_needs_authoritative_plain() {
+        // Stacking-only (plain corrupt/absent since the
+        // snapshot) must not authorise a send.
+        assert!(fresh_client_ids(Some(&[0x200]), None).is_err());
+        assert!(fresh_client_ids(None, None).is_err());
+        assert_eq!(
+            fresh_client_ids(Some(&[0x200]), Some(&[0x200, 0x300])).unwrap(),
+            vec![0x200, 0x300]
+        );
+        assert_eq!(
+            fresh_client_ids(None, Some(&[])).unwrap(),
+            Vec::<u64>::new()
+        );
+        // Over-cap merged list is partial truth.
+        let full: Vec<u32> = (1..=MAX_EWMH_WINDOWS as u32).collect();
+        assert!(fresh_client_ids(Some(&full), Some(&[999_999])).is_err());
+    }
+
+    #[test]
+    fn wm9_fresh_desktop_rechecked_at_send() {
+        assert!(
+            check_fresh_desktop(None, None).is_ok(),
+            "sticky needs no count"
+        );
+        assert!(check_fresh_desktop(Some(1), Some(2)).is_ok());
+        // Shrunk / corrupt / implausible fresh count refuses.
+        assert!(check_fresh_desktop(Some(1), Some(1)).is_err());
+        assert!(check_fresh_desktop(Some(0), None).is_err());
+        assert!(check_fresh_desktop(Some(0), Some(0)).is_err());
+        assert!(check_fresh_desktop(Some(100), Some(1000)).is_err());
+    }
+
+    #[test]
+    fn wm9_identity_errors_redact_app_and_pid() {
+        let err = check_target_identity(
+            0x200,
+            &[0x200],
+            "SecretApp",
+            "OtherApp",
+            Some(4242),
+            Some(4242),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            !err.contains("SecretApp") && !err.contains("OtherApp"),
+            "{err}"
+        );
+        let err =
+            check_target_identity(0x200, &[0x200], "App", "App", Some(4242), Some(9999), true)
+                .unwrap_err();
+        assert!(!err.contains("4242") && !err.contains("9999"), "{err}");
+        // Over-long forged identity refuses, never compares.
+        let long = "x".repeat(129);
+        assert!(check_target_identity(0x200, &[0x200], &long, &long, None, None, false).is_err());
+    }
+
+    #[test]
+    fn wm9_plan_forged_desktop_count_and_supported_names() {
+        let gate = ControlGate::parse("workspace").unwrap();
+        let req = ControlRequest::SwitchDesktop { desktop: 100 };
+        let mut snap = EwmhSnapshot {
+            display: ":0".into(),
+            supported: true,
+            wm_name: None,
+            active_window: None,
+            current_desktop: Some(0),
+            desktop_count: Some(1000),
+            desktop_names: Vec::new(),
+            workareas: Vec::new(),
+            windows: Vec::new(),
+        };
+        assert!(plan(&req, &gate, false, Some(&snap)).is_err());
+        snap.desktop_count = Some(0);
+        let req0 = ControlRequest::SwitchDesktop { desktop: 0 };
+        assert!(plan(&req0, &gate, false, Some(&snap)).is_err());
+        // An over-long forged supported-name is not evidence.
+        let planned = plan(
+            &ControlRequest::Activate { window: 0x200 },
+            &ControlGate::parse("focus").unwrap(),
+            false,
+            None,
+        )
+        .unwrap();
+        let names = vec![format!("_NET_ACTIVE_WINDOW{}", "x".repeat(200))];
+        assert!(check_supported_atoms(Some(&names), &planned).is_err());
     }
 }

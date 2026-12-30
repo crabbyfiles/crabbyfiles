@@ -90,16 +90,21 @@ impl RetentionPolicy {
 
 // ------------------------------------------------------------ aggregates
 
-fn counts_by<'a>(events: &'a [Event], key: impl Fn(&'a Event) -> &'a str) -> Vec<(String, usize)> {
+fn counts_by<'a>(
+    events: &'a [Event],
+    key: impl Fn(&'a Event) -> Option<&'a str>,
+) -> Vec<(String, usize)> {
     // Bounded + sanitized identity: unbounded distinct
     // multi-MiB/control-bearing keys were cloned whole.
+    // `None` is the empty-provider row — a magic sentinel
+    // string let a real provider/source literally named
+    // "\0no-provider" merge into that row.
     let mut map: HashMap<String, usize> = HashMap::new();
     for e in &events[events.len().saturating_sub(200_000)..] {
-        let raw = key(e);
-        if raw == "\u{0}no-provider" {
+        let Some(raw) = key(e) else {
             *map.entry("(no provider)".to_string()).or_default() += 1;
             continue;
-        }
+        };
         // Stream bounded collapsed identity (no collect/join
         // of a multi-MiB key before the cap).
         let mut cleaned = String::new();
@@ -130,10 +135,10 @@ fn counts_by<'a>(events: &'a [Event], key: impl Fn(&'a Event) -> &'a str) -> Vec
                 hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             }
             format!("{cleaned}#{hash:016x}")
-        } else if cleaned == "(no provider)" {
-            "\"(no provider)\"".to_string()
         } else {
-            cleaned
+            // Quote literal names that could render as the
+            // empty-provider row or a generated hash display.
+            crate::analytics::disambiguated_display(cleaned)
         };
         *map.entry(identity).or_default() += 1;
     }
@@ -143,25 +148,34 @@ fn counts_by<'a>(events: &'a [Event], key: impl Fn(&'a Event) -> &'a str) -> Vec
 }
 
 /// Event counts per provider, busiest first (ties alphabetical).
+/// Only the last 200,000 events in input order are considered
+/// (analysis cap, shared with `provider_rollup`).
 pub fn provider_counts(events: &[Event]) -> Vec<(String, usize)> {
     counts_by(events, |e| {
         if e.provider.trim().is_empty() {
-            "\u{0}no-provider"
+            None
         } else {
-            e.provider.trim()
+            Some(e.provider.trim())
         }
     })
 }
 
-/// Event counts per source id, busiest first.
+/// Event counts per source id, busiest first. Same 200,000-event
+/// analysis cap as [`provider_counts`].
 pub fn source_counts(events: &[Event]) -> Vec<(String, usize)> {
-    counts_by(events, |e| &e.source)
+    counts_by(events, |e| Some(&e.source))
 }
 
 /// Histogram of event counts in fixed-width time buckets
 /// (`bucket_secs` in sort-key units), oldest bucket first.
 /// Events without a known time (`sort_key <= 0`) are excluded and
 /// counted in the returned second value so nothing vanishes quietly.
+/// At most 4,096 buckets are returned (the oldest ones); events
+/// in later buckets are likewise counted in the excluded total.
+/// Only the last 200,000 events in input order are examined
+/// (the analysis cap shared with `provider_counts`); events
+/// past the cap are counted in the excluded total, so the
+/// distinct-bucket map cannot grow with an unbounded slice.
 pub fn time_histogram(events: &[Event], bucket_secs: i64) -> (Vec<(i64, usize)>, usize) {
     // A non-positive width has no honest buckets; silently using
     // 1-second buckets would fabricate a histogram. Everything
@@ -171,8 +185,9 @@ pub fn time_histogram(events: &[Event], bucket_secs: i64) -> (Vec<(i64, usize)>,
     }
     let width = bucket_secs;
     let mut map: HashMap<i64, usize> = HashMap::new();
-    let mut untimed = 0usize;
-    for e in events {
+    let dropped = events.len().saturating_sub(200_000);
+    let mut untimed = dropped;
+    for e in &events[dropped..] {
         if e.sort_key <= 0 {
             untimed += 1;
             continue;
@@ -334,8 +349,17 @@ fn parse_csv_rows(text: &str) -> Result<Vec<(usize, Vec<String>)>, String> {
         return Err("unterminated quoted CSV field".into());
     }
     if field_started || !field.is_empty() || !row.is_empty() {
+        // The final unterminated row counts against the same
+        // total-field/row caps as newline-terminated rows.
+        total_fields += 1;
+        if total_fields > MAX_TOTAL_FIELDS || row.len() >= MAX_FIELDS {
+            return Err("CSV import exceeds row/field bounds".into());
+        }
         row.push(field);
         rows.push((row_start, row));
+        if rows.len() > MAX_ROWS {
+            return Err("CSV import exceeds row/field bounds".into());
+        }
     }
     Ok(rows)
 }
@@ -422,9 +446,13 @@ fn json_string_field<'a>(obj: &'a str, key: &str) -> Option<(String, &'a str)> {
     let needle = format!("\"{key}\": \"");
     let rest = obj.strip_prefix(&needle)?;
     let mut out = String::new();
+    // Track the char count incrementally: recounting
+    // `out.chars().count()` per input char made importing a
+    // max-size (65,536-char) field quadratic (~2B char steps).
+    let mut out_chars = 0usize;
     let mut chars = rest.char_indices();
     while let Some((i, c)) = chars.next() {
-        if out.chars().count() > 65_536 {
+        if out_chars > 65_536 {
             return None;
         }
         match c {
@@ -464,6 +492,7 @@ fn json_string_field<'a>(obj: &'a str, key: &str) -> Option<(String, &'a str)> {
             c if c.is_control() => return None,
             _ => out.push(c),
         }
+        out_chars += 1;
     }
     None
 }
@@ -888,5 +917,101 @@ mod hardening_tests {
             let is_last_ok = bad.ends_with(']') && !bad.ends_with("]\n");
             assert_eq!(import_events_json(&bad).is_ok(), is_last_ok, "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod import_depth_tests {
+    use super::*;
+
+    #[test]
+    fn json_import_max_size_field_boundary() {
+        // Exactly at the 65,536-char field cap imports; one char
+        // past it refuses whole. Escaped chars count once each.
+        let wrap = |message: &str| {
+            format!(
+                "[\n  {{\"time\": \"t\", \"level\": \"Info\", \"source\": \"s\", \"provider\": \"p\", \"pid\": 5, \"message\": \"{message}\"}}\n]\n"
+            )
+        };
+        let max = "a".repeat(65_536);
+        let back = import_events_json(&wrap(&max)).unwrap();
+        assert_eq!(back[0].message.len(), 65_536);
+        assert!(import_events_json(&wrap(&format!("{max}a"))).is_err());
+        let escaped = "\\u0061".repeat(65_536);
+        let back = import_events_json(&wrap(&escaped)).unwrap();
+        assert_eq!(back[0].message.len(), 65_536);
+        assert!(import_events_json(&wrap(&format!("{escaped}\\u0061"))).is_err());
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    fn ev(id: u64, provider: &str, source: &str) -> Event {
+        Event {
+            id,
+            time: String::new(),
+            sort_key: id as i64,
+            level: Level::Info,
+            source: source.into(),
+            provider: provider.into(),
+            pid: None,
+            message: "m".into(),
+            raw: String::new(),
+        }
+    }
+
+    #[test]
+    fn sentinel_named_provider_and_source_do_not_merge_with_empty() {
+        let events = vec![
+            ev(1, "", "journal"),
+            ev(2, "\u{0}no-provider", "\u{0}no-provider"),
+            ev(3, "(no provider)", "(no provider)"),
+            ev(4, "\"(no provider)\"", "svc#0123456789abcdef"),
+            ev(5, "svc#0123456789abcdef", "\"svc#0123456789abcdef\""),
+        ];
+        let providers = provider_counts(&events);
+        assert_eq!(providers.len(), 5, "{providers:?}");
+        assert!(providers.contains(&("(no provider)".to_string(), 1)));
+        let sources = source_counts(&events);
+        assert_eq!(sources.len(), 5, "{sources:?}");
+        // No source is the empty-provider row: every source
+        // here is a literal name, so none renders unquoted.
+        assert!(
+            !sources.iter().any(|(name, _)| name == "(no provider)"),
+            "{sources:?}"
+        );
+        let mut displays: Vec<&str> = sources.iter().map(|(n, _)| n.as_str()).collect();
+        displays.sort_unstable();
+        displays.dedup();
+        assert_eq!(displays.len(), 5, "{sources:?}");
+    }
+}
+
+#[cfg(test)]
+mod overnight1228_tests {
+    use super::*;
+
+    #[test]
+    fn histogram_examined_cap_counts_dropped_as_excluded() {
+        let mk = |id: u64, sort_key: i64| Event {
+            id,
+            time: String::new(),
+            sort_key,
+            level: Level::Info,
+            source: "journal".into(),
+            provider: "svc".into(),
+            pid: None,
+            message: String::new(),
+            raw: String::new(),
+        };
+        // 5 events past the cap, all in a bucket no examined
+        // event shares: they must be excluded, not bucketed.
+        let mut events: Vec<Event> = (0..5).map(|i| mk(i, 3_600)).collect();
+        events.extend((0..200_000u64).map(|i| mk(100 + i, 7_200)));
+        let (buckets, excluded) = time_histogram(&events, 3_600);
+        assert_eq!(buckets, [(7_200, 200_000)]);
+        assert_eq!(excluded, 5);
     }
 }

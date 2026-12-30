@@ -588,7 +588,7 @@ impl DuplicateDetectPlan {
                 }
             }
         }
-        out.sort_by(|a, b| path_bytes(a).cmp(&path_bytes(b)));
+        out.sort_by_cached_key(|a| path_bytes(a));
         out.dedup();
         Ok(out)
     }
@@ -634,6 +634,24 @@ fn path_bytes(path: &Path) -> Vec<u8> {
     #[cfg(not(any(unix, windows)))]
     {
         path.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+/// `path_bytes(path).len()` without allocating the bytes.
+fn path_bytes_len(path: &Path) -> usize {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().len()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().count() * 2
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.to_string_lossy().len()
     }
 }
 
@@ -935,6 +953,9 @@ pub fn plan_duplicate_detection(
     // Deterministic consideration order, independent of input
     // order, so caps cut the same candidates every time.
     let mut order: Vec<usize> = (0..candidates.len()).collect();
+    // Path bytes once per candidate, not two fresh Vec<u8>
+    // allocations per sort comparison (200k candidates).
+    let order_path_bytes: Vec<Vec<u8>> = candidates.iter().map(|c| path_bytes(&c.path)).collect();
     // Total order over every field (chief1641): duplicate-path
     // entries that differ only in hash/kind/mtime must resolve
     // identically under any input permutation.
@@ -945,8 +966,8 @@ pub fn plan_duplicate_detection(
             CandidateKind::Symlink => 1,
             CandidateKind::Other => 2,
         };
-        path_bytes(&x.path)
-            .cmp(&path_bytes(&y.path))
+        order_path_bytes[a]
+            .cmp(&order_path_bytes[b])
             .then_with(|| x.size.cmp(&y.size))
             .then_with(|| kind_rank(x).cmp(&kind_rank(y)))
             .then_with(|| x.modified_unix.cmp(&y.modified_unix))
@@ -1107,33 +1128,19 @@ pub fn plan_duplicate_detection(
 
     // Largest confirmed reclaim first, then potential, then a
     // total deterministic tiebreak.
-    groups.sort_by(|a, b| {
-        b.reclaimable_bytes
-            .cmp(&a.reclaimable_bytes)
-            .then_with(|| {
-                b.potential_reclaimable_bytes
-                    .cmp(&a.potential_reclaimable_bytes)
-            })
-            .then_with(|| b.size.cmp(&a.size))
-            .then_with(|| {
-                let ka = a.keeper.as_ref().map(|p| path_bytes(p));
-                let kb = b.keeper.as_ref().map(|p| path_bytes(p));
-                ka.cmp(&kb)
-            })
-            .then_with(|| {
-                let fa = a.members.first().map(|m| path_bytes(&m.path));
-                let fb = b.members.first().map(|m| path_bytes(&m.path));
-                fa.cmp(&fb)
-            })
+    groups.sort_by_cached_key(|g| {
+        (
+            std::cmp::Reverse(g.reclaimable_bytes),
+            std::cmp::Reverse(g.potential_reclaimable_bytes),
+            std::cmp::Reverse(g.size),
+            g.keeper.as_ref().map(|p| path_bytes(p)),
+            g.members.first().map(|m| path_bytes(&m.path)),
+        )
     });
     let omitted_groups = groups.len().saturating_sub(max_groups);
     groups.truncate(max_groups);
 
-    excluded.sort_by(|a, b| {
-        path_bytes(&a.path)
-            .cmp(&path_bytes(&b.path))
-            .then_with(|| a.reason.cmp(&b.reason))
-    });
+    excluded.sort_by_cached_key(|e| (path_bytes(&e.path), e.reason));
 
     let mut summary = DetectSummary {
         input_candidates: candidates.len(),
@@ -1193,7 +1200,7 @@ fn dedupe_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
         if out.len() >= MAX_DETECT_ROOTS {
             break;
         }
-        if path_bytes(root).len() > MAX_DETECT_PATH_BYTES {
+        if path_bytes_len(root) > MAX_DETECT_PATH_BYTES {
             continue;
         }
         if !out.contains(root) {
@@ -1319,13 +1326,8 @@ fn keeper_rank(
         },
         _ => (false, 0),
     };
-    (
-        preferred_tier,
-        retained_tier,
-        time_key,
-        path_bytes(&item.candidate.path).len(),
-        path_bytes(&item.candidate.path),
-    )
+    let bytes = path_bytes(&item.candidate.path);
+    (preferred_tier, retained_tier, time_key, bytes.len(), bytes)
 }
 
 fn build_group(
@@ -1337,9 +1339,9 @@ fn build_group(
     max_members: usize,
 ) -> DetectGroup {
     let mut member_idx = cluster.members.clone();
-    member_idx.sort_by_key(|&idx| path_bytes(&accepted[idx].candidate.path));
+    member_idx.sort_by_cached_key(|&idx| path_bytes(&accepted[idx].candidate.path));
     let mut reference_idx = cluster.references.clone();
-    reference_idx.sort_by_key(|&idx| path_bytes(&accepted[idx].candidate.path));
+    reference_idx.sort_by_cached_key(|&idx| path_bytes(&accepted[idx].candidate.path));
 
     // Two pending copies can still be duplicates unless a known
     // hash proves them distinct (chief1641).
@@ -1401,7 +1403,7 @@ fn build_group(
                         && keeper_inode.as_ref() != Some(&accepted[idx].inode_key())
                 })
                 .collect();
-            eligible.sort_by_key(|&idx| {
+            eligible.sort_by_cached_key(|&idx| {
                 let unhashed = accepted[idx].candidate.full_hash_hex.is_none()
                     && accepted[idx].candidate.partial_hash_hex.is_none();
                 (unhashed, path_bytes(&accepted[idx].candidate.path))
@@ -1584,14 +1586,14 @@ fn build_group(
             Disposition::HardlinkAlias => 5,
             Disposition::Reference => 6,
         };
-        listed.sort_by(|a, b| {
-            priority(a.1).cmp(&priority(b.1)).then_with(|| {
-                path_bytes(&accepted[a.0].candidate.path)
-                    .cmp(&path_bytes(&accepted[b.0].candidate.path))
-            })
+        listed.sort_by_cached_key(|&(idx, disposition)| {
+            (
+                priority(disposition),
+                path_bytes(&accepted[idx].candidate.path),
+            )
         });
         listed.truncate(max_members);
-        listed.sort_by_key(|&(idx, _)| path_bytes(&accepted[idx].candidate.path));
+        listed.sort_by_cached_key(|&(idx, _)| path_bytes(&accepted[idx].candidate.path));
     }
     let members: Vec<DetectMember> = listed
         .iter()
@@ -1724,12 +1726,7 @@ fn escalation_steps(
             }
         }
     }
-    steps.sort_by(|a, b| {
-        a.conditional
-            .cmp(&b.conditional)
-            .then_with(|| path_bytes(&a.path).cmp(&path_bytes(&b.path)))
-            .then_with(|| a.tier.label().cmp(b.tier.label()))
-    });
+    steps.sort_by_cached_key(|s| (s.conditional, path_bytes(&s.path), s.tier.label()));
     steps
 }
 
@@ -1800,6 +1797,49 @@ mod tests {
     }
     fn plan(candidates: &[DetectCandidate]) -> DuplicateDetectPlan {
         plan_duplicate_detection(candidates, &DetectOptions::default())
+    }
+
+    #[test]
+    fn cached_key_sorts_keep_permutation_invariant_order() {
+        // Many same-size confirmed copies + excluded entries:
+        // cached-key sorts must produce the identical plan
+        // under input permutation, members path-sorted.
+        let mut candidates: Vec<DetectCandidate> = (0..120)
+            .map(|n| {
+                let mut c = cand(&format!("/pool/{n:03}/same.bin"), 4096);
+                c.full_hash_hex = Some(hash("a"));
+                c
+            })
+            .collect();
+        candidates.push(cand("/pool/empty.bin", 0));
+        candidates.push(cand("/pool/empty2.bin", 0));
+        let forward = plan(&candidates);
+        candidates.reverse();
+        let reversed = plan(&candidates);
+        assert_eq!(forward.groups.len(), 1);
+        assert_eq!(forward.groups[0].members.len(), 120);
+        let member_paths: Vec<_> = forward.groups[0]
+            .members
+            .iter()
+            .map(|m| m.path.clone())
+            .collect();
+        let mut sorted = member_paths.clone();
+        sorted.sort();
+        assert_eq!(member_paths, sorted);
+        assert_eq!(
+            member_paths,
+            reversed.groups[0]
+                .members
+                .iter()
+                .map(|m| m.path.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(forward.excluded, reversed.excluded);
+        assert_eq!(forward.confirmation_token(), reversed.confirmation_token());
+        // Allocation-free length agrees with the bytes form.
+        for p in ["/a/b.txt", "/", "/pool/001/same.bin"] {
+            assert_eq!(path_bytes_len(Path::new(p)), path_bytes(Path::new(p)).len());
+        }
     }
 
     #[test]
@@ -2399,12 +2439,7 @@ mod chief1641_model_tests {
     struct Rng(u64);
     impl Rng {
         fn next(&mut self) -> u64 {
-            let mut x = self.0;
-            x ^= x >> 12;
-            x ^= x << 25;
-            x ^= x >> 27;
-            self.0 = x;
-            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            foundation::checksum::xorshift64star_next(&mut self.0)
         }
         fn below(&mut self, n: u64) -> u64 {
             self.next() % n

@@ -24,7 +24,12 @@ pub use ui::density::{
 /// Canonical decimal percent for QA env overrides: no sign,
 /// no leading zeros, no padding/format characters.
 fn parse_env_pct(v: &str) -> Option<i64> {
-    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) || (v.len() > 1 && v.starts_with('0'))
+    // Percent values are at most 4 digits before clamping;
+    // refuse longer input in O(1) instead of scanning it.
+    if v.len() > 4
+        || v.is_empty()
+        || !v.bytes().all(|b| b.is_ascii_digit())
+        || (v.len() > 1 && v.starts_with('0'))
     {
         return None;
     }
@@ -37,14 +42,17 @@ pub fn from_config(cfg: &Config) -> UiScaleSettings {
     // fallback (proof156): it is the current setting gone
     // wrong (defaults), not an absent key a stale legacy value
     // may resurrect over.
+    // Length-bound before Density::from_id, which trims +
+    // lowercases a copy of the whole value.
+    let density_id = |v: Option<&str>| {
+        v.filter(|v| v.len() <= 32)
+            .and_then(Density::from_id)
+            .unwrap_or_default()
+    };
     let density = if cfg.contains("appearance.density") {
-        cfg.get_string("appearance.density")
-            .and_then(Density::from_id)
-            .unwrap_or_default()
+        density_id(cfg.get_string("appearance.density"))
     } else {
-        cfg.get_string("personalization.density")
-            .and_then(Density::from_id)
-            .unwrap_or_default()
+        density_id(cfg.get_string("personalization.density"))
     };
     let ui = if cfg.contains("appearance.ui_scale_pct") {
         cfg.get_int("appearance.ui_scale_pct").unwrap_or(100)
@@ -66,26 +74,53 @@ pub fn from_config_str(text: &str) -> UiScaleSettings {
 }
 
 fn clean_absolute_path(p: &str) -> Option<std::path::PathBuf> {
+    // Length first: PathBuf::from copied the whole env
+    // string before the cap was checked.
+    if p.len() > 4096 || p.is_empty() {
+        return None;
+    }
     // Absolute, clean paths only: a relative path makes every
     // suite app read whatever settings.toml the cwd happens
-    // to contain.
-    let path = std::path::PathBuf::from(p);
-    // Canonical absolute paths only: traversal (../, ./),
-    // doubled separators (UNC/network forms) and spoof
-    // characters mean this is not the agreed settings file.
-    if p.len() <= 4096
-        && p != "/"
+    // to contain. Doubled separators of either kind are
+    // UNC/network forms (\\evil\\share, mixed /\\) whose
+    // open can block on the network; `:` outside a drive
+    // prefix is an ADS/device alias, as are trailing
+    // dot/space segments and DOS device names.
+    let bytes = p.as_bytes();
+    let drive_prefix = bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic();
+    let device = |seg: &str| {
+        let stem = seg.split('.').next().unwrap_or(seg);
+        stem.len() <= 4
+            && (stem.eq_ignore_ascii_case("con")
+                || stem.eq_ignore_ascii_case("prn")
+                || stem.eq_ignore_ascii_case("aux")
+                || stem.eq_ignore_ascii_case("nul")
+                || (stem.len() == 4
+                    // Byte-wise: a 4-byte stem need not be
+                    // ASCII (`éé`), so &stem[..3] can split a
+                    // char and panic on a legitimate path.
+                    && (stem.as_bytes()[..3].eq_ignore_ascii_case(b"com")
+                        || stem.as_bytes()[..3].eq_ignore_ascii_case(b"lpt"))
+                    && stem.as_bytes()[3].is_ascii_digit()))
+    };
+    let bad_segment = p.split(['/', '\\']).any(|seg| {
+        seg == "." || seg == ".." || seg.ends_with('.') || seg.ends_with(' ') || device(seg)
+    });
+    if p != "/"
         && !p.ends_with('/')
-        && path.is_absolute()
+        && !p.ends_with('\\')
         && !p.contains("//")
+        && !p.contains("\\\\")
+        && !p.contains("/\\")
+        && !p.contains("\\/")
         && !p.chars().any(crate::chrome::is_spoof_char)
-        // Component iteration normalizes a mid-path `./` away,
-        // so check the raw segments too.
+        && !bad_segment
         && !p
-            .split(['/', '\\'])
-            .any(|seg| seg == "." || seg == "..")
+            .char_indices()
+            .any(|(i, c)| c == ':' && !(drive_prefix && i == 1))
     {
-        Some(path)
+        let path = std::path::PathBuf::from(p);
+        path.is_absolute().then_some(path)
     } else {
         None
     }
@@ -122,7 +157,15 @@ pub fn shared_settings_path() -> std::path::PathBuf {
 pub(crate) fn read_shared_settings_text() -> String {
     use std::io::Read;
     const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
-    let Ok(file) = std::fs::File::open(shared_settings_path()) else {
+    let path = shared_settings_path();
+    // Regular files only: File::open on a planted FIFO
+    // blocks before the capped read ever runs, and a device
+    // symlink (/dev/zero) is not a settings file.
+    match std::fs::metadata(&path) {
+        Ok(md) if md.is_file() => {}
+        _ => return String::new(),
+    }
+    let Ok(file) = std::fs::File::open(&path) else {
         return String::new();
     };
     let mut buf = Vec::new();
@@ -142,7 +185,7 @@ pub(crate) fn read_shared_settings_text() -> String {
 pub fn load_shared() -> UiScaleSettings {
     let mut s = from_config_str(&read_shared_settings_text());
     if let Ok(v) = std::env::var("CRABBY_UI_DENSITY") {
-        if let Some(d) = Density::from_id(&v) {
+        if let Some(d) = (v.len() <= 32).then(|| Density::from_id(&v)).flatten() {
             s.density = d;
         }
     }
@@ -366,7 +409,13 @@ pub struct Metrics {
 impl Metrics {
     /// Fully-rounded chip/pill radius (half the chip height).
     pub fn pill_radius(&self) -> f32 {
-        self.chip_h / 2.0
+        // Forged Metrics (pub fields): never mint a
+        // NaN/inf/negative radius.
+        if self.chip_h.is_finite() && self.chip_h > 0.0 {
+            (self.chip_h / 2.0).min(100_000.0)
+        } else {
+            0.0
+        }
     }
     pub fn from_density(d: UiDensity) -> Self {
         // Clamp here too, not only in UiDensity::metrics: this
@@ -481,7 +530,30 @@ pub fn radius_token_with(m: Metrics, nominal: f32) -> f32 {
     } else {
         (m.radius_sm, 4.0)
     };
-    (token + (nominal - base) * (token / base)).max(0.0)
+    // Forged Metrics (pub fields): fail closed on a
+    // non-finite/negative/astronomical radius token.
+    if !token.is_finite() || !(0.0..=100_000.0).contains(&token) {
+        return 0.0;
+    }
+    let resolved = token + (nominal - base) * (token / base);
+    if resolved.is_finite() && resolved >= 0.0 {
+        resolved
+    } else {
+        0.0
+    }
+}
+
+/// Slider seed from `appearance.density_preset`, else the
+/// Explorer `appearance.density` preset.
+fn preset_seed(cfg: &Config, density: Density) -> UiDensity {
+    cfg.get_string("appearance.density_preset")
+        .filter(|v| v.len() <= 32)
+        .and_then(UiDensity::preset)
+        .unwrap_or_else(|| match density {
+            Density::Compact => UiDensity::preset("compact").unwrap_or_default(),
+            Density::Spacious => UiDensity::preset("spacious").unwrap_or_default(),
+            Density::Comfortable => UiDensity::default(),
+        })
 }
 
 /// Load the full slider set from the shared settings file and
@@ -498,15 +570,39 @@ pub fn load_and_publish() -> UiDensity {
             .map(|v| v.clamp(0, 1000) as u16)
             .unwrap_or(fallback)
     };
-    let base = load_shared();
+    // One snapshot: ui/text/density come from the same cfg
+    // as the sliders (load_shared re-read the file, so a
+    // swapped file mixed generations), with the same env
+    // overrides load_shared applies.
+    let mut base = from_config(&cfg);
+    if let Ok(v) = std::env::var("CRABBY_UI_DENSITY") {
+        if let Some(d) = (v.len() <= 32).then(|| Density::from_id(&v)).flatten() {
+            base.density = d;
+        }
+    }
+    if let Ok(v) = std::env::var("CRABBY_UI_SCALE") {
+        if let Some(pct) = parse_env_pct(&v) {
+            base = base.with_ui_scale_pct(pct);
+        }
+    }
+    if let Ok(v) = std::env::var("CRABBY_TEXT_SCALE") {
+        if let Some(pct) = parse_env_pct(&v) {
+            base = base.with_text_scale_pct(pct);
+        }
+    }
+    // Seed absent sliders from the density preset: Explorer
+    // writes appearance.density (+ density_preset) without
+    // slider keys, and those apps used to get 100/comfortable
+    // chrome regardless. Present slider keys win.
+    let seed = preset_seed(&cfg, base.density);
     let mut d = UiDensity {
         ui_scale_pct: base.ui_scale_pct,
         text_scale_pct: base.text_scale_pct,
-        padding_pct: get("appearance.padding_pct", 100),
-        icon_scale_pct: get("appearance.icon_scale_pct", 100),
-        radius_pct: get("appearance.radius_pct", 100),
-        taskbar_pct: get("appearance.taskbar_pct", 100),
-        sidebar_pct: get("appearance.sidebar_pct", 100),
+        padding_pct: get("appearance.padding_pct", seed.padding_pct),
+        icon_scale_pct: get("appearance.icon_scale_pct", seed.icon_scale_pct),
+        radius_pct: get("appearance.radius_pct", seed.radius_pct),
+        taskbar_pct: get("appearance.taskbar_pct", seed.taskbar_pct),
+        sidebar_pct: get("appearance.sidebar_pct", seed.sidebar_pct),
     }
     .clamped();
     if let Ok(v) = std::env::var("CRABBY_UI_PADDING") {
@@ -524,6 +620,40 @@ pub fn load_and_publish() -> UiDensity {
 #[cfg(test)]
 mod density_tests {
     use super::*;
+
+    #[test]
+    fn proof2211_clean_path_unc_and_aliases() {
+        assert_eq!(clean_absolute_path(r"\\evil\share\settings.toml"), None);
+        assert_eq!(clean_absolute_path("/home/u/settings.toml."), None);
+        assert_eq!(clean_absolute_path("/home/u/settings.toml:x"), None);
+        assert_eq!(clean_absolute_path("/home/u/NUL"), None);
+        // Device names stay refused with an extension.
+        assert_eq!(clean_absolute_path("/home/u/NUL.txt"), None);
+        assert_eq!(clean_absolute_path("/home/u/COM1.txt"), None);
+        assert_eq!(clean_absolute_path("/home/u/lpt9.toml"), None);
+        // Multibyte 4-byte stems are legitimate path
+        // segments, not device names, and must not panic
+        // on a non-char-boundary slice.
+        assert!(clean_absolute_path("/home/éé/settings.toml").is_some());
+        assert!(clean_absolute_path("/home/éab/settings.toml").is_some());
+        assert!(clean_absolute_path("/home/abé/settings.toml").is_some());
+        assert!(clean_absolute_path("/home/u/éé.txt").is_some());
+        assert!(clean_absolute_path("/home/u/.config/crabby/settings.toml").is_some());
+        assert_eq!(clean_absolute_path(&"/".repeat(5000)), None);
+        // Forged metrics pill radius fails closed.
+        let mut m = UiDensity::default().metrics();
+        m.chip_h = f32::NAN;
+        assert_eq!(m.pill_radius(), 0.0);
+        m.chip_h = -10.0;
+        assert_eq!(m.pill_radius(), 0.0);
+        // Explorer density-only file seeds compact sliders.
+        let cfg = Config::parse("[appearance]\ndensity = \"compact\"\n").unwrap();
+        let seed = preset_seed(&cfg, from_config(&cfg).density);
+        assert_eq!(seed.padding_pct, 75);
+        assert_eq!(seed.density_preset(), Density::Compact);
+        let cfg = Config::parse("[appearance]\ndensity_preset = \"large\"\n").unwrap();
+        assert_eq!(preset_seed(&cfg, Density::Comfortable).padding_pct, 125);
+    }
 
     #[test]
     fn presets_clamp_and_metrics() {

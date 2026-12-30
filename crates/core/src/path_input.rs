@@ -61,7 +61,7 @@
 //! text, and is a local sidecar only (no sync, no telemetry).
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -397,7 +397,8 @@ impl std::error::Error for PathInputError {}
 /// UI warns instead of blocking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathIssueKind {
-    /// `CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`.
+    /// `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`/`CONOUT$`/`CLOCK$`,
+    /// `COM0`..`COM9`, `LPT0`..`LPT9` and superscript spellings.
     WindowsReservedName,
     /// One of `< > : " | ? *` inside a component.
     WindowsInvalidChar,
@@ -725,16 +726,24 @@ fn render(flavor: PathFlavor, root: &RootKind, components: &[String]) -> String 
 }
 
 fn is_windows_reserved(component: &str) -> bool {
+    // Same set as rename::validate_new_name / namecheck: the
+    // $-suffixed console/clock devices, COM0/LPT0, and the
+    // superscript spellings COM\u{b9}..COM\u{b3} / LPT\u{b9}..LPT\u{b3}
+    // were missing here, so the address bar called them portable.
     let stem = component
         .split('.')
         .next()
         .unwrap_or(component)
         .trim_end_matches([' ', '.'])
         .to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem[3..].chars().all(|c| ('1'..='9').contains(&c)))
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.len() == 4
+        && stem.as_bytes()[3].is_ascii_digit())
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(&stem[3..], "\u{b9}" | "\u{b2}" | "\u{b3}"))
 }
 
 fn validate_components(flavor: PathFlavor, components: &[String], text: &str) -> Vec<PathIssue> {
@@ -1931,9 +1940,11 @@ impl AddressHistory {
     /// history, never fatal: a corrupt sidecar must not block
     /// the Explorer from opening).
     pub fn load_from(path: &std::path::Path, cap: usize) -> AddressHistory {
-        match fs::read_to_string(path) {
-            Ok(text) => AddressHistory::parse(&text, cap),
-            Err(_) => AddressHistory::new(cap),
+        // Bounded: an over-cap/corrupt sidecar takes the same
+        // empty-history fallback as an unreadable one.
+        match foundation::fs::read_bytes_bounded(path, 4 * 1024 * 1024, true) {
+            Ok(Some(bytes)) => AddressHistory::parse(&String::from_utf8_lossy(&bytes), cap),
+            _ => AddressHistory::new(cap),
         }
     }
 
@@ -1974,9 +1985,17 @@ impl CompletionCycle {
     /// dropped so every stop changes the field.
     pub fn new(original: impl Into<String>, options: Vec<String>) -> CompletionCycle {
         let original = original.into();
+        // First occurrence order is preserved; membership is a
+        // set so completing in a folder with tens of thousands
+        // of candidates is linear, not a scan per candidate.
+        let mut seen: HashSet<String> = HashSet::with_capacity(options.len());
         let mut deduped: Vec<String> = Vec::new();
         for option in options {
-            if option != original && !deduped.contains(&option) {
+            // Contains-then-insert: duplicates (the
+            // repeat-heavy case) allocate nothing; only
+            // first occurrences clone into the set.
+            if option != original && !seen.contains(&option) {
+                seen.insert(option.clone());
                 deduped.push(option);
             }
         }
@@ -2796,6 +2815,44 @@ mod tests {
     }
 
     #[test]
+    fn completion_cycle_dedup_preserves_first_order_at_scale() {
+        // Each candidate repeats later in reverse order, and
+        // the original is interleaved: first occurrence order
+        // is the cycle order, original never appears.
+        let mut options: Vec<String> = (0..2_000).map(|i| format!("/d/f{i}")).collect();
+        options.push("/d".into());
+        options.extend((0..2_000).rev().map(|i| format!("/d/f{i}")));
+        let mut cycle = CompletionCycle::new("/d", options);
+        assert_eq!(cycle.len(), 2_000);
+        assert_eq!(cycle.next(), Some("/d/f0"));
+        assert_eq!(cycle.next(), Some("/d/f1"));
+        assert_eq!(cycle.prev(), Some("/d/f0"));
+    }
+
+    #[test]
+    fn completion_cycle_dedup_case_variants_and_empty() {
+        // Dedup is exact/case-sensitive: A.txt and a.txt are
+        // distinct stops, exact repeats and the original drop.
+        let mut cycle = CompletionCycle::new(
+            "/d/A",
+            vec![
+                "/d/A.txt".into(),
+                "/d/a.txt".into(),
+                "/d/A.txt".into(),
+                "/d/A".into(),
+            ],
+        );
+        assert_eq!(cycle.len(), 2);
+        assert_eq!(cycle.next(), Some("/d/A.txt"));
+        assert_eq!(cycle.next(), Some("/d/a.txt"));
+        // Empty options: empty cycle, no stops either way.
+        let mut empty = CompletionCycle::new("/d", Vec::new());
+        assert!(empty.is_empty());
+        assert_eq!(empty.next(), None);
+        assert_eq!(empty.prev(), None);
+    }
+
+    #[test]
     fn history_save_load_round_trip_on_disk() {
         let root = temp_dir("history");
         let path = root.join("nested").join("address-history.txt");
@@ -2821,5 +2878,64 @@ mod tests {
         assert_eq!(restored.len(), 1);
         assert_eq!(restored.recent(1)[0].path, "/kept");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chief1441_history_over_cap_and_fifo_load_empty() {
+        let root = temp_dir("history-bounded");
+        let path = root.join("address-history.txt");
+        // Over the 4 MiB cap: empty fallback, never slurped.
+        fs::write(&path, vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+        assert!(AddressHistory::load_from(&path, 10).is_empty());
+        #[cfg(unix)]
+        {
+            let fifo = root.join("history.fifo");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if matches!(made, Ok(status) if status.success()) {
+                // Refuses promptly instead of hanging the open.
+                assert!(AddressHistory::load_from(&fifo, 10).is_empty());
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod chief2211_tests {
+    use super::*;
+    #[test]
+    fn chief2211_reserved_names_match_namecheck() {
+        for name in [
+            "CONIN$.txt",
+            "CONOUT$",
+            "CLOCK$.txt",
+            "COM\u{b9}.txt",
+            "LPT\u{b3}",
+            "COM0.txt",
+        ] {
+            let r = resolve_path_input(
+                &format!(r"C:\docs\{name}"),
+                &ResolveOptions::bare(PathFlavor::Windows),
+            )
+            .unwrap();
+            assert!(
+                r.issues
+                    .iter()
+                    .any(|i| i.kind == PathIssueKind::WindowsReservedName),
+                "{name}: {:?}",
+                r.issues
+            );
+            let r = resolve_path_input(
+                &format!("/docs/{name}"),
+                &ResolveOptions::bare(PathFlavor::Posix),
+            )
+            .unwrap();
+            assert!(
+                r.portability_issues()
+                    .iter()
+                    .any(|i| i.kind == PathIssueKind::WindowsReservedName),
+                "{name}"
+            );
+        }
     }
 }

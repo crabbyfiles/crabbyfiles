@@ -977,15 +977,10 @@ mod mutation758_tests {
     struct XorShift(u64);
     impl XorShift {
         fn next(&mut self) -> u64 {
-            let mut x = self.0;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            self.0 = x;
-            x
+            foundation::checksum::xorshift64_next(&mut self.0)
         }
         fn below(&mut self, n: usize) -> usize {
-            (self.next() % n as u64) as usize
+            foundation::checksum::xorshift64_below(&mut self.0, n as u64) as usize
         }
     }
 
@@ -1399,12 +1394,7 @@ mod proof223b_tests {
         out
     }
     fn adler32(data: &[u8]) -> u32 {
-        let (mut a, mut b) = (1u32, 0u32);
-        for &byte in data {
-            a = (a + byte as u32) % 65521;
-            b = (b + a) % 65521;
-        }
-        (b << 16) | a
+        foundation::checksum::adler32(data)
     }
     fn zlib(plain: &[u8]) -> Vec<u8> {
         let mut out = vec![0x78, 0x9C];

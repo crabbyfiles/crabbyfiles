@@ -71,6 +71,18 @@ fn chrome_h() -> f32 {
     tab_bar_h() + toolbar_h() + bookmarks_h()
 }
 
+fn subresource_deadline() -> Option<std::time::Instant> {
+    let ms: u64 = std::env::var("CRABBY_BROWSER_SUBRESOURCE_BUDGET_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(25_000);
+    if ms == 0 {
+        None
+    } else {
+        Some(std::time::Instant::now() + Duration::from_millis(ms))
+    }
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1297,7 +1309,10 @@ impl App {
         self.address = if url == InternalPage::Start.url() {
             String::new()
         } else if url.starts_with("data:") && url.len() > 90 {
-            format!("{}...", &url[..87])
+            // Data URLs are user/remote text: a multi-byte
+            // char may straddle byte 87, so cut on a char
+            // boundary (ASCII keeps the exact 87-byte cut).
+            web_security::truncate_url_display(url, 87)
         } else {
             url.clone()
         };
@@ -1758,6 +1773,15 @@ impl App {
                     // header policies intersect with them.
                     doc.referrer = std::mem::take(&mut self.pending_document_referrer);
                     doc.apply_response_security_headers(&fetched.headers);
+                    // Total subresource budget: serial CSS/font/
+                    // script/image fetches on modern pages can
+                    // otherwise stall first paint for minutes
+                    // (GitHub repo page measured >110s). Past the
+                    // budget the page renders with what arrived
+                    // and failures are named in page notes.
+                    // CRABBY_BROWSER_SUBRESOURCE_BUDGET_MS overrides
+                    // (0 = unlimited, for slow networks).
+                    doc.subresource_deadline = subresource_deadline();
                     // External CSS first (document order), then
                     // webfonts, scripts, then images.
                     doc.load_external_stylesheets();
@@ -3524,23 +3548,21 @@ impl App {
     /// hostile-input-safe `import_html`.
     fn import_reading_list(&mut self, path: &std::path::Path) {
         const MAX_IMPORT_BYTES: u64 = 8 * 1024 * 1024;
-        let bytes = match std::fs::metadata(path) {
-            Ok(meta) if meta.len() > MAX_IMPORT_BYTES => {
+        // Bounded single-open read: a file swapped for a
+        // FIFO/device or grown past the cap between a metadata
+        // check and the read refuses promptly instead of
+        // hanging or loading whole. Symlinks to a regular
+        // bookmark file still import.
+        let bytes = match foundation::fs::read_bytes_bounded(path, MAX_IMPORT_BYTES, true) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
                 self.status = format!(
-                    "{} is {} - reading-list imports are capped at {}",
+                    "{} - reading-list imports are capped at {}",
                     path.file_name().unwrap_or_default().to_string_lossy(),
-                    human_bytes(meta.len()),
                     human_bytes(MAX_IMPORT_BYTES)
                 );
                 return;
             }
-            Ok(_) => match std::fs::read(path) {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    self.status = format!("Could not read that file: {e}");
-                    return;
-                }
-            },
             Err(e) => {
                 self.status = format!("Could not read that file: {e}");
                 return;
@@ -3609,16 +3631,25 @@ impl App {
                 self.stash_scroll();
                 // A new tab from a grouped tab joins its group.
                 let group_id = self.session.active().group_id;
-                let idx = self.session.open_start_tab();
-                if let Some(gid) = group_id {
-                    self.session.add_tab_to_group(idx, gid);
+                match self.session.open_start_tab() {
+                    Some(idx) => {
+                        if let Some(gid) = group_id {
+                            self.session.add_tab_to_group(idx, gid);
+                        }
+                        self.page_scroll = 0.0;
+                        self.page_scroll_x = 0.0;
+                        self.address_focused = true;
+                        self.address.clear();
+                        self.omnibox.close();
+                        self.status = self.tr("new_tab");
+                    }
+                    None => {
+                        self.status = format!(
+                            "Tab limit reached ({}); close a tab first",
+                            crate::session::MAX_TABS
+                        );
+                    }
                 }
-                self.page_scroll = 0.0;
-                self.page_scroll_x = 0.0;
-                self.address_focused = true;
-                self.address.clear();
-                self.omnibox.close();
-                self.status = self.tr("new_tab");
             }
             Action::Back => self.go(-1),
             Action::Forward => self.go(1),
@@ -6624,7 +6655,7 @@ fn draw_command_bar(
         Action::DownloadsPage,
         |p, c, col| icon_download(p, c, 9.0, col),
     );
-    if app.downloads.active_count() > 0 {
+    if app.downloads.has_active() {
         p.circle(
             Point::new(downloads.right() - 6.0, downloads.y() + 6.0),
             5.0,
@@ -7381,9 +7412,11 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         Action::ClearOpen,
     );
     let total = app.history.len();
-    let filtered: Vec<(String, String, u32, u64)> = app
-        .history
-        .search(&app.manager_query.clone())
+    // Windowed: total match count for the header, string
+    // clones only for the at most 12 rows painted below
+    // (max_rows clamps to 12), not every match per frame.
+    let (filtered_len, window) = app.history.search_window(&app.manager_query, 0, 12);
+    let filtered: Vec<(String, String, u32, u64)> = window
         .iter()
         .map(|e| {
             (
@@ -7401,7 +7434,7 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         col,
         y,
         &app.tr("search_history_hint"),
-        filtered.len(),
+        filtered_len,
         total,
     );
     if filtered.is_empty() {
@@ -7489,9 +7522,8 @@ fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rec
     let title = app.tr("bookmarks");
     let mut y = page_title(app, text, p, col, &title, &app.tr("bookmarks_note"));
     let total = app.bookmarks.len();
-    let filtered: Vec<(u64, String, String, String)> = app
-        .bookmarks
-        .search(&app.manager_query.clone())
+    let (filtered_len, window) = app.bookmarks.search_window(&app.manager_query, 0, 12);
+    let filtered: Vec<(u64, String, String, String)> = window
         .iter()
         .map(|b| (b.id, b.title.clone(), b.url.clone(), b.folder.clone()))
         .collect();
@@ -7502,7 +7534,7 @@ fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rec
         col,
         y,
         &app.tr("search_bookmarks_hint"),
-        filtered.len(),
+        filtered_len,
         total,
     );
     if filtered.is_empty() {
@@ -7642,6 +7674,14 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
     let unread = app.reading_list.unread_count();
     // One composed query: search + tag chip + unread toggle +
     // sort order (backend, Leap-15).
+    let (filtered_len, window) = app.reading_list.search_filtered_sorted_window(
+        &app.manager_query,
+        app.reading_tag.as_deref(),
+        app.reading_unread_only,
+        app.reading_sort,
+        0,
+        12,
+    );
     let filtered: Vec<(
         u64,
         String,
@@ -7652,14 +7692,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         Thumbnail,
         Option<usize>,
         Option<render::Image>,
-    )> = app
-        .reading_list
-        .search_filtered_sorted(
-            &app.manager_query.clone(),
-            app.reading_tag.as_deref(),
-            app.reading_unread_only,
-            app.reading_sort,
-        )
+    )> = window
         .iter()
         .map(|i| {
             (
@@ -7682,7 +7715,7 @@ fn draw_reading_list(app: &mut App, text: &Text, p: &mut Painter, content: Rect)
         col,
         y,
         &app.tr("search_reading_hint"),
-        filtered.len(),
+        filtered_len,
         total,
     );
     // Filter bar: sort cycle, unread-only toggle, tag chips
@@ -7943,6 +7976,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         Action::ClearFinishedDownloads,
     );
     let total = app.downloads.len();
+    let (filtered_len, window) = app.downloads.search_window(&app.manager_query, 0, 9);
     let filtered: Vec<(
         u64,
         String,
@@ -7951,9 +7985,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         Option<f32>,
         String,
         Option<String>,
-    )> = app
-        .downloads
-        .search(&app.manager_query.clone())
+    )> = window
         .iter()
         .map(|d| {
             (
@@ -7974,7 +8006,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         col,
         y,
         &app.tr("search_downloads_hint"),
-        filtered.len(),
+        filtered_len,
         total,
     );
     if filtered.is_empty() {
@@ -8511,9 +8543,9 @@ fn draw_permissions(app: &mut App, text: &Text, p: &mut Painter, content: Rect) 
     }
     y += 34.0;
     let total = app.site_permissions.len();
-    let rows = app
-        .site_permissions
-        .site_rows(&app.manager_query.clone(), now_secs());
+    let (rows_len, rows) =
+        app.site_permissions
+            .site_rows_window(&app.manager_query, now_secs(), 0, 8, true);
     y = manager_search(
         app,
         text,
@@ -8521,7 +8553,7 @@ fn draw_permissions(app: &mut App, text: &Text, p: &mut Painter, content: Rect) 
         col,
         y,
         &app.tr("search_permissions_hint"),
-        rows.len(),
+        rows_len,
         total,
     );
     if rows.is_empty() {
@@ -10561,16 +10593,18 @@ impl App {
             return;
         }
         let key = key.clone();
-        match std::fs::metadata(&path) {
-            Ok(meta) if meta.len() > MAX_UPLOAD_BYTES => {
+        // Bounded single-open read (see import_reading_list):
+        // no metadata/read race, no FIFO hang, cap enforced
+        // on the bytes actually read.
+        match foundation::fs::read_bytes_bounded(&path, MAX_UPLOAD_BYTES, true) {
+            Ok(None) => {
                 self.status = format!(
-                    "{} is {} - uploads are capped at {}",
+                    "{} - uploads are capped at {}",
                     path.file_name().unwrap_or_default().to_string_lossy(),
-                    human_bytes(meta.len()),
                     human_bytes(MAX_UPLOAD_BYTES)
                 );
             }
-            Ok(_) => match std::fs::read(&path) {
+            Ok(Some(bytes)) => match Ok::<Vec<u8>, std::io::Error>(bytes) {
                 Ok(bytes) => {
                     let name = path
                         .file_name()
@@ -12244,11 +12278,18 @@ fn main() {
         // Leap-17 tear-off child: read the bounded handoff
         // once, delete it, and open the torn tabs. A missing
         // or hostile file opens a normal window and says so.
-        let plan = std::fs::read(path)
-            .ok()
-            .filter(|bytes| bytes.len() <= MAX_TEAROFF_BYTES)
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .and_then(|text| TearOffPlan::decode(&text));
+        // Bounded single-open read: an oversized or
+        // non-regular handoff is refused without loading it
+        // whole first.
+        let plan = foundation::fs::read_bytes_bounded(
+            std::path::Path::new(path),
+            MAX_TEAROFF_BYTES as u64,
+            true,
+        )
+        .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| TearOffPlan::decode(&text));
         let _ = std::fs::remove_file(path);
         match plan {
             Some(plan) => {

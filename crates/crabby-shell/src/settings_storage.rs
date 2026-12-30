@@ -517,7 +517,12 @@ pub fn summarize_categories(
     }
     let mut entries: Vec<CategoryUsage> = merged.into_values().filter(|e| e.bytes > 0).collect();
     entries.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.category.cmp(&b.category)));
-    let accounted: u64 = entries.iter().map(|e| e.bytes).sum();
+    // Saturating: per-category merges already saturate, and
+    // unvalidated pub byte counts across categories must not
+    // panic the summary (accounted is a display total).
+    let accounted: u64 = entries
+        .iter()
+        .fold(0u64, |acc, e| acc.saturating_add(e.bytes));
     CategoryBreakdown {
         unaccounted_bytes: volume
             .map(|v| v.used_bytes.saturating_sub(accounted))
@@ -1871,7 +1876,8 @@ impl StorageSettings {
             "false" | "no" | "off" => Some(false),
             _ => None,
         };
-        let mut seen_keys: Vec<&str> = Vec::new();
+        // Seen-set: unknown keys inserted too (quadratic Vec).
+        let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -1881,10 +1887,9 @@ impl StorageSettings {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
-            if seen_keys.contains(&k) {
+            if !seen_keys.insert(k) {
                 continue;
             }
-            seen_keys.push(k);
             match k {
                 "storage_sense.enabled" => {
                     if let Some(b) = boolean(v) {
@@ -2427,6 +2432,28 @@ garbage line
         assert!((b.share_pct(&b.entries[0]) - 60.0).abs() < 0.01);
         assert!(UsageCategory::Documents.is_user_content());
         assert!(!UsageCategory::TempAndCache.is_user_content());
+    }
+
+    #[test]
+    fn categories_accounted_saturates_across_categories() {
+        // Per-category merges saturate, but the cross-category
+        // accounted total must too: two unvalidated pub byte
+        // counts near u64::MAX must not panic the summary.
+        let usage = vec![
+            CategoryUsage {
+                category: UsageCategory::Documents,
+                bytes: u64::MAX,
+                file_count: 1,
+            },
+            CategoryUsage {
+                category: UsageCategory::Videos,
+                bytes: u64::MAX,
+                file_count: 1,
+            },
+        ];
+        let b = summarize_categories(&usage, None);
+        assert_eq!(b.accounted_bytes, u64::MAX);
+        assert_eq!(b.unaccounted_bytes, 0);
     }
 
     #[test]

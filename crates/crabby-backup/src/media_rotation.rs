@@ -15,6 +15,7 @@
 //! (0600) beside one job; symlink / corrupt / oversized
 //! files are refused and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -251,14 +252,13 @@ impl MediaRotationBook {
         if self.items.len() > MAX_MEDIA {
             return Err(format!("already {MAX_MEDIA} media items; refusing"));
         }
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for item in &self.items {
             item.validate()?;
             let key = item.id.to_ascii_lowercase();
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!("media {:?} repeats; refusing a duplicate", item.id));
             }
-            seen.push(key);
         }
         Ok(())
     }
@@ -355,7 +355,7 @@ impl MediaRotationBook {
             .iter()
             .filter(|i| i.state != MediaState::Retired)
             .map(|i| i.capacity_gb)
-            .sum();
+            .fold(0u64, u64::saturating_add);
         lines.push(format!(
             "Pool capacity (recorded, retired excluded): {total_gb} GB across {} item(s).",
             self.items.len()
@@ -435,6 +435,14 @@ impl MediaRotationBook {
     }
 
     pub fn decode(text: &str) -> Result<MediaRotationBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_MEDIA_ROTATION_BYTES {
+            return Err("media-rotation file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-backup-media-rotation v1") {
             return Err("media rotation file has an unknown header".into());
@@ -645,7 +653,23 @@ pub fn save_media_rotation(dir: &Path, book: &MediaRotationBook) -> Result<PathB
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = MediaRotationBook::decode(&"x".repeat(MAX_MEDIA_ROTATION_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
+
+    #[test]
+    fn chief1111_extreme_capacities_saturate() {
+        let mut book = MediaRotationBook::demo();
+        for item in &mut book.items {
+            item.capacity_gb = u64::MAX;
+        }
+        let lines = book.next_plan(19_010).join("\n");
+        assert!(lines.contains(&format!("{} GB", u64::MAX)), "{lines}");
+    }
 
     #[test]
     #[cfg(unix)]

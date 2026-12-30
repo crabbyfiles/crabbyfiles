@@ -547,6 +547,77 @@ pub fn equivalence_key(text: &str) -> String {
     decomposed.into_iter().collect()
 }
 
+/// Equivalence key for a whole path, component by component:
+/// canonical/case folding per component plus the trailing
+/// dot/space trim Windows applies to every component, joined
+/// with a unit separator a component key cannot be confused
+/// across. Components are taken from `Path::components`, so a
+/// backslash inside a POSIX file name stays a name character
+/// (the old organize key replaced it with `/`, merging
+/// `a\b.txt` with `a/b.txt`), while Windows separators are
+/// already component boundaries there. A non-UTF-8 component
+/// keys by its raw bytes (hex, marker-prefixed) instead of the
+/// lossy display form, so distinct byte names that display
+/// alike never merge. Conservative in one direction: trimming
+/// trailing dots/spaces before folding also merges `cafe\u{301}.`
+/// with NFC `caf\u{e9}`, which no single filesystem merges --
+/// the safe direction for a planner (namecheck keeps the two
+/// equivalences separate for its advisory audit).
+pub(crate) fn path_equivalence_key(path: &std::path::Path) -> String {
+    use std::path::Component;
+    let mut out = String::new();
+    for component in path.components() {
+        if !out.is_empty() {
+            out.push('\u{1}');
+        }
+        match component {
+            Component::RootDir => out.push('/'),
+            Component::CurDir => out.push('.'),
+            Component::ParentDir => out.push_str(".."),
+            Component::Prefix(prefix) => {
+                out.push_str(&equivalence_key(&prefix.as_os_str().to_string_lossy()));
+            }
+            Component::Normal(name) => match name.to_str() {
+                Some(name) => {
+                    out.push_str(&equivalence_key(name.trim_end_matches(['.', ' '])));
+                }
+                None => {
+                    out.push('\u{2}');
+                    for byte in os_str_bytes(name) {
+                        out.push_str(&format!("{byte:02x}"));
+                    }
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Raw identity bytes of a path for confirmation fingerprints:
+/// exact OS bytes on Unix, UTF-16 code units on Windows, so
+/// two paths that merely display alike (distinct non-UTF-8
+/// byte names, unpaired surrogates) never share a token.
+pub(crate) fn path_identity_bytes(path: &std::path::Path) -> Vec<u8> {
+    os_str_bytes(path.as_os_str())
+}
+
+fn os_str_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        name.as_bytes().to_vec()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        name.encode_wide().flat_map(|u| u.to_le_bytes()).collect()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        name.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

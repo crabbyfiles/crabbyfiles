@@ -67,6 +67,7 @@ use crate::scheduling::{
 use crate::series_split::{plan_series_split, split_series, SeriesSplit, SeriesSplitPlan};
 use crate::sharing::{write_freebusy, ShareGrant, ShareList, SharePermission};
 use crate::tasks::Task;
+use crate::textfold::{char_count_exceeds, lowercase_eq, AsciiLowercaseNeedle, LowercaseNeedle};
 use crate::transition_planner::{
     plan_transitions, transition_events_from_store, TransitionConfig, TransitionPlan,
 };
@@ -642,7 +643,7 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the calendar".into());
         }
-        if query.chars().count() > MAX_SEARCH_QUERY_CHARS {
+        if char_count_exceeds(query, MAX_SEARCH_QUERY_CHARS) {
             self.log(
                 now,
                 "search_events",
@@ -654,31 +655,41 @@ impl AgentApi {
                 "search query too long (max {MAX_SEARCH_QUERY_CHARS} characters)"
             ));
         }
-        let q = query.trim().to_lowercase();
+        let q = LowercaseNeedle::new(query.trim().to_lowercase());
         if q.is_empty() {
             return Ok(Vec::new());
         }
         let details = self.permissions.can_read_details;
+        // Calendar-name lookup by id (first calendar wins, as
+        // `CalendarStore::calendar` finds) instead of a linear
+        // calendar scan per event; haystacks stream through
+        // the prepared needle instead of allocating a
+        // lowercased copy per field per event.
+        let mut calendar_names: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::new();
+        for calendar in &self.store.calendars {
+            calendar_names
+                .entry(calendar.id.as_str())
+                .or_insert(calendar.name.as_str());
+        }
         let mut hits: Vec<&Event> = self
             .store
             .events
             .iter()
             .filter(|e| {
-                e.title.to_lowercase().contains(&q)
-                    || e.location.to_lowercase().contains(&q)
-                    || (details && e.description.to_lowercase().contains(&q))
-                    || self
-                        .store
-                        .calendar(&e.calendar_id)
-                        .is_some_and(|c| c.name.to_lowercase().contains(&q))
+                q.matches(&e.title)
+                    || q.matches(&e.location)
+                    || (details && q.matches(&e.description))
+                    || calendar_names
+                        .get(e.calendar_id.as_str())
+                        .is_some_and(|name| q.matches(name))
             })
             .collect();
-        hits.sort_by(|a, b| {
-            let ka = a.next_occurrence(from).map(|o| o.start);
-            let kb = b.next_occurrence(from).map(|o| o.start);
-            (ka.is_none(), ka)
-                .cmp(&(kb.is_none(), kb))
-                .then_with(|| a.title.cmp(&b.title))
+        // next_occurrence expands recurrence: compute it once
+        // per hit, not once per sort comparison.
+        hits.sort_by_cached_key(|e| {
+            let next = e.next_occurrence(from).map(|o| o.start);
+            (next.is_none(), next, e.title.clone())
         });
         hits.truncate(MAX_RESULTS);
         let out: Vec<EventSummary> = hits.iter().map(|e| Self::summary(e)).collect();
@@ -927,7 +938,7 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the calendar".into());
         }
-        if query.chars().count() > MAX_SEARCH_QUERY_CHARS {
+        if char_count_exceeds(query, MAX_SEARCH_QUERY_CHARS) {
             return Err(format!(
                 "search query too long (max {MAX_SEARCH_QUERY_CHARS} characters)"
             ));
@@ -940,13 +951,10 @@ impl AgentApi {
         } else {
             // Without the details grant, description text is not
             // searched: match summary/categories only.
-            let q = query.trim().to_lowercase();
+            let q = LowercaseNeedle::new(query.trim().to_lowercase());
             sorted_journal(&self.journal, false)
                 .into_iter()
-                .filter(|e| {
-                    e.summary.to_lowercase().contains(&q)
-                        || e.categories.iter().any(|c| c.to_lowercase().contains(&q))
-                })
+                .filter(|e| q.matches(&e.summary) || e.categories.iter().any(|c| q.matches(c)))
                 .collect()
         };
         let out: Vec<JournalSummary> = hits
@@ -3521,17 +3529,15 @@ impl AgentApi {
         } else {
             crate::leap33::search_events_filtered(&self.store, &filter, 50)
         };
-        let text_l = text.trim().to_ascii_lowercase();
+        let text_l = AsciiLowercaseNeedle::new(&text.trim().to_ascii_lowercase());
         let out: Vec<String> = hits
             .iter()
             .filter(|e| {
                 details
                     || text_l.is_empty()
-                    || e.title.to_ascii_lowercase().contains(&text_l)
-                    || e.location.to_ascii_lowercase().contains(&text_l)
-                    || e.categories
-                        .iter()
-                        .any(|c| c.to_ascii_lowercase().contains(&text_l))
+                    || text_l.matches(&e.title)
+                    || text_l.matches(&e.location)
+                    || e.categories.iter().any(|c| text_l.matches(c))
             })
             .map(|e| format!("{} {} {}", e.id, e.start.iso(), e.title))
             .collect();
@@ -4041,10 +4047,10 @@ impl AgentApi {
         if self.store.calendar(calendar_id).is_none() {
             return Err(refuse(self, format!("no calendar with id {calendar_id}")));
         }
-        if summary.trim().is_empty() || summary.chars().count() > MAX_EVENT_TITLE_CHARS {
+        if summary.trim().is_empty() || char_count_exceeds(summary, MAX_EVENT_TITLE_CHARS) {
             return Err(refuse(self, "task summary is empty or too long".into()));
         }
-        if description.chars().count() > MAX_EVENT_DESCRIPTION_CHARS {
+        if char_count_exceeds(description, MAX_EVENT_DESCRIPTION_CHARS) {
             return Err(refuse(self, "task description too long".into()));
         }
         if priority > 9 {
@@ -4089,12 +4095,20 @@ impl AgentApi {
         now: i64,
     ) -> Result<Task, String> {
         self.gate("complete_task", confirmed, now)?;
-        if self.tasks.iter().filter(|t| t.uid == uid).count() > 1 {
-            return Err(format!(
-                "ambiguous task uid {uid}: duplicates exist; refusing to act on the first"
-            ));
+        // One pass for both the ambiguity check and the index
+        // (was a full count scan plus a position scan).
+        let mut index = None;
+        for (i, t) in self.tasks.iter().enumerate() {
+            if t.uid == uid {
+                if index.is_some() {
+                    return Err(format!(
+                        "ambiguous task uid {uid}: duplicates exist; refusing to act on the first"
+                    ));
+                }
+                index = Some(i);
+            }
         }
-        let Some(index) = self.tasks.iter().position(|t| t.uid == uid) else {
+        let Some(index) = index else {
             let msg = format!("no task with uid {uid}");
             self.log(
                 now,
@@ -4136,12 +4150,20 @@ impl AgentApi {
     /// task for undo.
     pub fn delete_task(&mut self, uid: &str, confirmed: bool, now: i64) -> Result<Task, String> {
         self.gate_inner("delete_task", confirmed, now, true)?;
-        if self.tasks.iter().filter(|t| t.uid == uid).count() > 1 {
-            return Err(format!(
-                "ambiguous task uid {uid}: duplicates exist; refusing to act on the first"
-            ));
+        // One pass for both the ambiguity check and the index
+        // (was a full count scan plus a position scan).
+        let mut index = None;
+        for (i, t) in self.tasks.iter().enumerate() {
+            if t.uid == uid {
+                if index.is_some() {
+                    return Err(format!(
+                        "ambiguous task uid {uid}: duplicates exist; refusing to act on the first"
+                    ));
+                }
+                index = Some(i);
+            }
         }
-        let Some(index) = self.tasks.iter().position(|t| t.uid == uid) else {
+        let Some(index) = index else {
             let msg = format!("no task with uid {uid}");
             self.log(
                 now,
@@ -4188,10 +4210,10 @@ impl AgentApi {
         if self.store.calendar(calendar_id).is_none() {
             return Err(refuse(self, format!("no calendar with id {calendar_id}")));
         }
-        if summary.trim().is_empty() || summary.chars().count() > MAX_EVENT_TITLE_CHARS {
+        if summary.trim().is_empty() || char_count_exceeds(summary, MAX_EVENT_TITLE_CHARS) {
             return Err(refuse(self, "journal summary is empty or too long".into()));
         }
-        if body.chars().count() > MAX_EVENT_DESCRIPTION_CHARS {
+        if char_count_exceeds(body, MAX_EVENT_DESCRIPTION_CHARS) {
             return Err(refuse(self, "journal body too long".into()));
         }
         let uid = loop {
@@ -4231,12 +4253,20 @@ impl AgentApi {
         now: i64,
     ) -> Result<JournalEntry, String> {
         self.gate("publish_journal_entry", confirmed, now)?;
-        if self.journal.iter().filter(|e| e.uid == uid).count() > 1 {
-            return Err(format!(
-                "ambiguous journal entry uid {uid}: duplicates exist; refusing to act on the first"
-            ));
+        // One pass for both the ambiguity check and the index
+        // (was a full count scan plus a position scan).
+        let mut index = None;
+        for (i, e) in self.journal.iter().enumerate() {
+            if e.uid == uid {
+                if index.is_some() {
+                    return Err(format!(
+                        "ambiguous journal entry uid {uid}: duplicates exist; refusing to act on the first"
+                    ));
+                }
+                index = Some(i);
+            }
         }
-        let Some(index) = self.journal.iter().position(|e| e.uid == uid) else {
+        let Some(index) = index else {
             let msg = format!("no journal entry with uid {uid}");
             self.log(
                 now,
@@ -4268,12 +4298,20 @@ impl AgentApi {
         now: i64,
     ) -> Result<JournalEntry, String> {
         self.gate_inner("delete_journal_entry", confirmed, now, true)?;
-        if self.journal.iter().filter(|e| e.uid == uid).count() > 1 {
-            return Err(format!(
-                "ambiguous journal entry uid {uid}: duplicates exist; refusing to act on the first"
-            ));
+        // One pass for both the ambiguity check and the index
+        // (was a full count scan plus a position scan).
+        let mut index = None;
+        for (i, e) in self.journal.iter().enumerate() {
+            if e.uid == uid {
+                if index.is_some() {
+                    return Err(format!(
+                        "ambiguous journal entry uid {uid}: duplicates exist; refusing to act on the first"
+                    ));
+                }
+                index = Some(i);
+            }
         }
-        let Some(index) = self.journal.iter().position(|e| e.uid == uid) else {
+        let Some(index) = index else {
             let msg = format!("no journal entry with uid {uid}");
             self.log(
                 now,
@@ -5264,7 +5302,7 @@ impl AgentApi {
                 "calendar name must not be empty".into(),
             ));
         }
-        if name.chars().count() > MAX_CALENDAR_NAME_CHARS {
+        if char_count_exceeds(name, MAX_CALENDAR_NAME_CHARS) {
             return Err(refuse(
                 self,
                 format!(
@@ -5285,7 +5323,7 @@ impl AgentApi {
             .store
             .calendars
             .iter()
-            .any(|c| c.name.trim().to_lowercase() == name.to_lowercase())
+            .any(|c| lowercase_eq(c.name.trim(), name))
         {
             return Err(refuse(
                 self,
@@ -5353,7 +5391,7 @@ impl AgentApi {
             ("description", description, MAX_EVENT_DESCRIPTION_CHARS),
         ] {
             if let Some(value) = value {
-                if value.chars().count() > cap {
+                if char_count_exceeds(value, cap) {
                     return Err(format!("{field} too long (max {cap} characters)"));
                 }
                 if value

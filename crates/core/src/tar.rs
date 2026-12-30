@@ -32,9 +32,18 @@
 //! Gzip uses the DEFLATE codec from [`crate::archive`]; multi-member
 //! streams are concatenated and each member's CRC-32/ISIZE trailer is
 //! verified.
+//!
+//! Writing comes in two forms: [`TarWriter`] collects entries in
+//! memory and finishes to a `Vec<u8>` (handy for `.deb` payloads and
+//! fixtures), while [`TarStreamWriter`] streams each entry from a
+//! reader straight to any [`Write`] sink. [`GzipWriter`] is the
+//! matching streaming gzip sink: it buffers at most 1 MiB and emits
+//! each full buffer as one gzip member, so
+//! `TarStreamWriter<GzipWriter<BufWriter<File>>>` writes a `.tar.gz`
+//! of any size in bounded memory.
 
 use std::fs;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::archive::{
@@ -201,6 +210,59 @@ fn pax_get<'a>(records: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+/// Indexed form of a global (`g`) pax header. A hostile archive can
+/// pair one huge global header with many entries; cloning and
+/// rescanning every record per entry amplifies it quadratically, so
+/// the global records are indexed once (last record wins, matching
+/// `pax_get`) and only the ordered sparse 0.0 pairs are retained.
+#[derive(Default)]
+struct GlobalPax {
+    scalars: std::collections::HashMap<String, String>,
+    sparse_seq: Vec<(String, String)>,
+}
+
+impl GlobalPax {
+    fn from_records(records: Vec<(String, String)>) -> Self {
+        let mut global = GlobalPax::default();
+        for (k, v) in records {
+            if k == "GNU.sparse.offset" || k == "GNU.sparse.numbytes" {
+                global.sparse_seq.push((k.clone(), v.clone()));
+            }
+            global.scalars.insert(k, v);
+        }
+        global
+    }
+}
+
+/// Effective pax view for one entry: per-file records override the
+/// indexed global header, without cloning either.
+struct EffectivePax<'a> {
+    global: &'a GlobalPax,
+    pending: &'a [(String, String)],
+}
+
+impl EffectivePax<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        pax_get(self.pending, key).or_else(|| self.global.scalars.get(key).map(String::as_str))
+    }
+    fn from_global(&self, key: &str) -> bool {
+        pax_get(self.pending, key).is_none() && self.global.scalars.contains_key(key)
+    }
+    fn has_sparse_offset(&self) -> bool {
+        self.global.scalars.contains_key("GNU.sparse.offset")
+            || self.pending.iter().any(|(k, _)| k == "GNU.sparse.offset")
+    }
+    /// Sparse 0.0 offset/numbytes records in effective order:
+    /// global pairs first, then per-file pairs.
+    fn sparse_records(&self) -> impl Iterator<Item = &(String, String)> {
+        self.global.sparse_seq.iter().chain(
+            self.pending
+                .iter()
+                .filter(|(k, _)| k == "GNU.sparse.offset" || k == "GNU.sparse.numbytes"),
+        )
+    }
+}
+
 // ---------- reader ----------
 
 struct Pending {
@@ -212,7 +274,27 @@ struct Pending {
 pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
     let mut entries = Vec::new();
     let mut pos = 0usize;
-    let mut global_pax: Vec<(String, String)> = Vec::new();
+    let mut global_pax = GlobalPax::default();
+    // Cumulative budget for sparse 0.0 offset/numbytes records
+    // examined across the whole listing. A global header's pairs
+    // are re-expanded into every entry's sparse map, so one huge
+    // global header plus many zero-size entries would otherwise
+    // retain entries x pairs tuples (and rescan them) from a
+    // small archive. Per-file records are proportional to the
+    // archive itself (each record is >20 bytes on disk), so
+    // scaling with the input size never refuses them; only
+    // global re-expansion can exhaust this.
+    let mut sparse_records_left = (data.len() / 8).max(65_536);
+    // Same cumulative idea for the other global re-expansions:
+    // a global GNU.sparse.map is reparsed/retained per entry and
+    // global path/linkpath cloned per entry. Charge map numbers
+    // and cloned global name bytes against an input-scaled
+    // budget; per-file values are already proportional.
+    let mut global_expansion_left = data.len().saturating_mul(4).max(1 << 20);
+    // Lazily computed last nonzero offset, so a run of zero blocks
+    // does not rescan the whole tail per block (quadratic on a
+    // hostile mostly-zero archive).
+    let mut last_nonzero: Option<Option<usize>> = None;
     let mut pending = Pending {
         long_name: None,
         long_link: None,
@@ -231,7 +313,8 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
         }
         let block = &data[pos..pos + BLOCK];
         if block.iter().all(|&b| b == 0) {
-            if data[pos..].iter().all(|&b| b == 0) {
+            let last = *last_nonzero.get_or_insert_with(|| data.iter().rposition(|&b| b != 0));
+            if last.map_or(true, |last| last < pos) {
                 break;
             }
             // Lone zero block with more data after it: skip and continue.
@@ -258,7 +341,7 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
                 continue;
             }
             b'g' => {
-                global_pax = parse_pax(&data[data_start..data_end])?;
+                global_pax = GlobalPax::from_records(parse_pax(&data[data_start..data_end])?);
                 pos = next;
                 continue;
             }
@@ -280,9 +363,12 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
             _ => {}
         }
 
-        // Effective pax records: global first, per-file overrides.
-        let mut pax = global_pax.clone();
-        pax.extend(pending.pax.iter().cloned());
+        // Effective pax records: global first, per-file overrides,
+        // viewed without cloning the global header per entry.
+        let pax = EffectivePax {
+            global: &global_pax,
+            pending: &pending.pax,
+        };
 
         let mut name = parse_string(&block[0..100]);
         let magic = &block[257..263];
@@ -295,7 +381,17 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
         if let Some(long) = pending.long_name.take() {
             name = long;
         }
-        if let Some(path) = pax_get(&pax, "path") {
+        if let Some(path) = pax.get("path") {
+            if pax.from_global("path") {
+                global_expansion_left =
+                    global_expansion_left
+                        .checked_sub(path.len())
+                        .ok_or_else(|| {
+                            ArchiveError::LimitExceeded(
+                                "tar global pax expansion budget exceeded".to_string(),
+                            )
+                        })?;
+            }
             name = path.to_string();
         }
 
@@ -310,20 +406,29 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
         if let Some(long) = pending.long_link.take() {
             link_name = Some(long);
         }
-        if let Some(linkpath) = pax_get(&pax, "linkpath") {
+        if let Some(linkpath) = pax.get("linkpath") {
+            if pax.from_global("linkpath") {
+                global_expansion_left = global_expansion_left
+                    .checked_sub(linkpath.len())
+                    .ok_or_else(|| {
+                        ArchiveError::LimitExceeded(
+                            "tar global pax expansion budget exceeded".to_string(),
+                        )
+                    })?;
+            }
             link_name = Some(linkpath.to_string());
         }
 
         let mode = parse_u64(&block[100..108])? as u32;
         let mut mtime = parse_number(&block[136..148])? as i64;
-        if let Some(m) = pax_get(&pax, "mtime") {
+        if let Some(m) = pax.get("mtime") {
             if let Ok(f) = m.parse::<f64>() {
                 mtime = f.trunc() as i64;
             }
         }
 
         let mut size = header_size;
-        if let Some(s) = pax_get(&pax, "size") {
+        if let Some(s) = pax.get("size") {
             size = s
                 .parse()
                 .map_err(|_| ArchiveError::Invalid("pax size not a number"))?;
@@ -385,7 +490,7 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
             }
             entry_data_offset = ext_pos;
             size = real_size;
-            stored_size = map.iter().map(|(_, l)| l).sum();
+            stored_size = sparse_stored_size(&map)?;
             sparse = Some(map);
             entries.push(TarEntry {
                 name,
@@ -404,15 +509,15 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
             continue;
         }
 
-        if let Some(major) = pax_get(&pax, "GNU.sparse.major") {
+        if let Some(major) = pax.get("GNU.sparse.major") {
             match major {
                 "1" => {
                     // Map is text at the start of the data, padded to a
                     // 512 boundary: count, then offset/length lines.
-                    if let Some(n) = pax_get(&pax, "GNU.sparse.name") {
+                    if let Some(n) = pax.get("GNU.sparse.name") {
                         name = n.to_string();
                     }
-                    if let Some(r) = pax_get(&pax, "GNU.sparse.realsize") {
+                    if let Some(r) = pax.get("GNU.sparse.realsize") {
                         size = r
                             .parse()
                             .map_err(|_| ArchiveError::Invalid("sparse realsize"))?;
@@ -420,24 +525,33 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
                     let map = parse_sparse_map_text(&data[data_start..data_end])?;
                     let map_bytes = sparse_map_text_len(&data[data_start..data_end])?;
                     entry_data_offset = data_start + map_bytes.div_ceil(BLOCK) * BLOCK;
-                    stored_size = map.iter().map(|(_, l)| l).sum();
+                    stored_size = sparse_stored_size(&map)?;
                     sparse = Some(map);
                 }
                 _ => {
                     return Err(ArchiveError::Unsupported("GNU.sparse major version"));
                 }
             }
-        } else if pax_get(&pax, "GNU.sparse.map").is_some() {
+        } else if pax.get("GNU.sparse.map").is_some() {
             // 0.1: map in pax header, data is just the chunks.
-            if let Some(n) = pax_get(&pax, "GNU.sparse.name") {
+            if let Some(n) = pax.get("GNU.sparse.name") {
                 name = n.to_string();
             }
-            if let Some(r) = pax_get(&pax, "GNU.sparse.size") {
+            if let Some(r) = pax.get("GNU.sparse.size") {
                 size = r
                     .parse()
                     .map_err(|_| ArchiveError::Invalid("sparse size"))?;
             }
-            let map_str = pax_get(&pax, "GNU.sparse.map").unwrap();
+            let map_str = pax.get("GNU.sparse.map").unwrap();
+            if pax.from_global("GNU.sparse.map") {
+                global_expansion_left = global_expansion_left
+                    .checked_sub(map_str.len())
+                    .ok_or_else(|| {
+                        ArchiveError::LimitExceeded(
+                            "tar global pax expansion budget exceeded".to_string(),
+                        )
+                    })?;
+            }
             let nums: Vec<u64> = map_str
                 .split(',')
                 .map(|s| s.trim().parse())
@@ -447,18 +561,24 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
                 return Err(ArchiveError::Invalid("GNU.sparse.map odd length"));
             }
             let map: Vec<(u64, u64)> = nums.chunks(2).map(|c| (c[0], c[1])).collect();
-            stored_size = map.iter().map(|(_, l)| l).sum();
+            stored_size = sparse_stored_size(&map)?;
             sparse = Some(map);
-        } else if pax.iter().any(|(k, _)| k == "GNU.sparse.offset") {
+        } else if pax.has_sparse_offset() {
             // 0.0: repeated offset/numbytes record pairs.
-            if let Some(r) = pax_get(&pax, "GNU.sparse.size") {
+            if let Some(r) = pax.get("GNU.sparse.size") {
                 size = r
                     .parse()
                     .map_err(|_| ArchiveError::Invalid("sparse size"))?;
             }
             let mut map = Vec::new();
             let mut cur_off: Option<u64> = None;
-            for (k, v) in &pax {
+            for (k, v) in pax.sparse_records() {
+                if sparse_records_left == 0 {
+                    return Err(ArchiveError::LimitExceeded(
+                        "tar sparse 0.0 record expansion budget exceeded".to_string(),
+                    ));
+                }
+                sparse_records_left -= 1;
                 match k.as_str() {
                     "GNU.sparse.offset" => {
                         cur_off = Some(
@@ -480,7 +600,7 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
                     _ => {}
                 }
             }
-            stored_size = map.iter().map(|(_, l)| l).sum();
+            stored_size = sparse_stored_size(&map)?;
             sparse = Some(map);
         }
 
@@ -501,6 +621,16 @@ pub fn list_tar(data: &[u8]) -> Result<Vec<TarEntry>> {
     Ok(entries)
 }
 
+/// Total stored chunk bytes of a sparse map. Chunk lengths
+/// are hostile u64s; a plain sum overflowed at list time
+/// (panic in debug, wrap past the extraction ratio budget
+/// in release).
+fn sparse_stored_size(map: &[(u64, u64)]) -> Result<u64> {
+    map.iter()
+        .try_fold(0u64, |a, &(_, len)| a.checked_add(len))
+        .ok_or(ArchiveError::Invalid("sparse stored size overflow"))
+}
+
 fn sparse_map_text_len(data: &[u8]) -> Result<usize> {
     // Lines: count, then 2*count numbers. Return bytes through the last
     // newline of the map.
@@ -514,7 +644,10 @@ fn sparse_map_text_len(data: &[u8]) -> Result<usize> {
                     .ok()
                     .and_then(|s| s.trim().parse().ok())
                     .ok_or(ArchiveError::Invalid("sparse map count"))?;
-                needed = 1 + count * 2;
+                needed = count
+                    .checked_mul(2)
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or(ArchiveError::Invalid("sparse map count"))?;
             }
             if lines == needed {
                 return Ok(i + 1);
@@ -576,11 +709,14 @@ pub fn read_tar_entry(data: &[u8], entry: &TarEntry) -> Result<Vec<u8>> {
                     .checked_add(len as usize)
                     .filter(|&e| e <= data.len())
                     .ok_or(ArchiveError::Invalid("tar truncated in sparse data"))?;
-                let dst_end = (off + len) as usize;
-                if dst_end > out.len() {
-                    return Err(ArchiveError::Invalid("sparse chunk past end of file"));
-                }
-                out[off as usize..dst_end].copy_from_slice(&data[src..src_end]);
+                let dst_start = usize::try_from(off)
+                    .map_err(|_| ArchiveError::Invalid("sparse chunk past end of file"))?;
+                let dst_end = off
+                    .checked_add(len)
+                    .and_then(|end| usize::try_from(end).ok())
+                    .filter(|&end| end <= out.len())
+                    .ok_or(ArchiveError::Invalid("sparse chunk past end of file"))?;
+                out[dst_start..dst_end].copy_from_slice(&data[src..src_end]);
                 src = src_end;
             }
             Ok(out)
@@ -634,8 +770,7 @@ pub fn extract_tar_progress_with_report(
     let total: u64 = entries
         .iter()
         .filter(|e| e.kind == TarKind::File)
-        .map(|e| e.size)
-        .sum();
+        .fold(0u64, |acc, e| acc.saturating_add(e.size));
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
@@ -670,7 +805,7 @@ pub fn extract_tar_progress_with_report(
                                 .checked_add(len as usize)
                                 .filter(|&e| e <= data.len())
                                 .ok_or(ArchiveError::Invalid("tar truncated in sparse data"))?;
-                            if off + len > entry.size {
+                            if off.checked_add(len).is_none_or(|end| end > entry.size) {
                                 return Err(ArchiveError::Invalid("sparse chunk past end of file"));
                             }
                             file.seek(SeekFrom::Start(off))?;
@@ -694,7 +829,7 @@ pub fn extract_tar_progress_with_report(
                     }
                 }
                 written.push(path);
-                done += entry.size;
+                done = done.saturating_add(entry.size);
             }
             _ => {
                 // Links/devices/fifos: deliberately not created.
@@ -804,6 +939,142 @@ impl TarWriter {
             out.resize(out.len() + (10240 - rem), 0);
         }
         out
+    }
+}
+
+/// Streaming tar writer: each entry is written to the inner sink as
+/// it is added, so file contents are copied from a reader in bounded
+/// chunks instead of being collected in memory (contrast
+/// [`TarWriter`], which stays for in-memory payloads such as `.deb`
+/// members and test fixtures).
+///
+/// Headers are byte-identical to [`TarWriter`]'s (same ustar/pax
+/// rules via `write_header`); [`TarStreamWriter::finish`] appends
+/// the two zero end blocks and pads to the traditional 10240-byte
+/// record size, exactly like [`TarWriter::finish`].
+///
+/// After any error the stream is poisoned — a partial entry may
+/// already be on the sink — so callers should discard the output
+/// (the app compresses to a temp file and renames only on success).
+pub struct TarStreamWriter<W: Write> {
+    inner: W,
+    /// Bytes handed to `inner` so far; drives the record padding in
+    /// `finish`. Only counted after a successful write.
+    written: u64,
+}
+
+impl<W: Write> TarStreamWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self { inner, written: 0 }
+    }
+
+    pub fn get_ref(&self) -> &W {
+        &self.inner
+    }
+
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.inner
+    }
+
+    /// The inner writer, without writing the end blocks or record
+    /// padding (the result is a truncated archive; `finish` is the
+    /// normal way out).
+    pub fn into_inner(self) -> W {
+        self.inner
+    }
+
+    fn write_counted(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.inner.write_all(bytes)?;
+        self.written += bytes.len() as u64;
+        Ok(())
+    }
+
+    fn write_entry_header(
+        &mut self,
+        name: &str,
+        size: u64,
+        typeflag: u8,
+        mode: u32,
+        mtime: i64,
+        link: &str,
+    ) -> std::io::Result<()> {
+        // Bounded: one ustar block plus at most a small pax header.
+        let mut header = Vec::new();
+        write_header(&mut header, name, size, typeflag, mode, mtime, link);
+        self.write_counted(&header)
+    }
+
+    /// Stream one regular file: header for `size` bytes, then exactly
+    /// `size` bytes copied from `reader`, then 512-byte padding.
+    /// Returns the number of content bytes copied (always `size` on
+    /// success). A reader that ends early — the file shrank between
+    /// sizing and reading — is an [`std::io::ErrorKind::InvalidData`]
+    /// error rather than a silently short entry; bytes beyond
+    /// `size` are left unread (the file grew; the header already
+    /// promised `size`).
+    pub fn add_file_reader(
+        &mut self,
+        name: &str,
+        size: u64,
+        reader: &mut dyn Read,
+        mode: u32,
+        mtime: i64,
+    ) -> std::io::Result<u64> {
+        self.write_entry_header(name, size, b'0', mode, mtime, "")?;
+        let copied = std::io::copy(&mut reader.take(size), &mut self.inner)?;
+        self.written += copied;
+        if copied != size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "tar entry {name:?} shrank while reading: header promised {size} bytes, reader gave {copied}"
+                ),
+            ));
+        }
+        let pad = (BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64;
+        if pad > 0 {
+            self.write_counted(&[0u8; BLOCK][..pad as usize])?;
+        }
+        Ok(copied)
+    }
+
+    /// [`TarStreamWriter::add_file_reader`] for an in-memory slice.
+    pub fn add_file(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        mode: u32,
+        mtime: i64,
+    ) -> std::io::Result<()> {
+        let mut slice = data;
+        self.add_file_reader(name, data.len() as u64, &mut slice, mode, mtime)?;
+        Ok(())
+    }
+
+    pub fn add_dir(&mut self, name: &str, mode: u32, mtime: i64) -> std::io::Result<()> {
+        let mut n = name.to_string();
+        if !n.ends_with('/') {
+            n.push('/');
+        }
+        self.write_entry_header(&n, 0, b'5', mode, mtime, "")
+    }
+
+    pub fn add_symlink(&mut self, name: &str, target: &str, mtime: i64) -> std::io::Result<()> {
+        self.write_entry_header(name, 0, b'2', 0o777, mtime, target)
+    }
+
+    /// Write the two zero end blocks, pad to a 10240-byte record,
+    /// flush, and return the inner writer (so a wrapping
+    /// [`GzipWriter`] can then be finished in turn).
+    pub fn finish(mut self) -> std::io::Result<W> {
+        self.write_counted(&[0u8; 2 * BLOCK])?;
+        let rem = self.written % 10240;
+        if rem != 0 {
+            let pad = (10240 - rem) as usize;
+            self.write_counted(&vec![0u8; pad])?;
+        }
+        self.inner.flush()?;
+        Ok(self.inner)
     }
 }
 
@@ -935,12 +1206,17 @@ fn write_ustar_header(
     out.extend_from_slice(&h);
 }
 
+/// Write `files` as a plain tar at `path` (mode `0o644`, mtime 0),
+/// streaming through [`TarStreamWriter`] so the archive itself is
+/// never materialized in memory.
 pub fn write_tar_file(path: &Path, files: &[(&str, &[u8])]) -> Result<()> {
-    let mut writer = TarWriter::new();
+    let file = fs::File::create(path)?;
+    let mut writer = TarStreamWriter::new(std::io::BufWriter::new(file));
     for (name, data) in files {
-        writer.add_file(name, data, 0o644, 0);
+        writer.add_file(name, data, 0o644, 0)?;
     }
-    fs::write(path, writer.finish())?;
+    let mut sink = writer.finish()?;
+    sink.flush()?;
     Ok(())
 }
 
@@ -1117,6 +1393,111 @@ pub fn gzip_level(data: &[u8], mtime: u32, filename: Option<&str>, level: u8) ->
     out
 }
 
+/// Uncompressed bytes buffered per gzip member by [`GzipWriter`].
+/// Each member is compressed with [`gzip_level`], whose DEFLATE
+/// tables scale with the input, so this cap is what bounds the
+/// streaming writer's memory (plus one compressed member).
+const GZIP_MEMBER_BYTES: usize = 1 << 20;
+
+/// Streaming gzip writer: buffers up to 1 MiB of input, then emits
+/// it as one complete gzip member (via [`gzip_level`]) to the inner
+/// sink. Multi-member output is standard gzip — [`gunzip`] and
+/// external tools concatenate members transparently — and the
+/// filename, when given, is stored in the first member only, as
+/// with a single-member stream.
+///
+/// Nothing is written for empty input until
+/// [`GzipWriter::finish`], which emits exactly one empty member;
+/// a stream whose input ends exactly on a member boundary gets no
+/// trailing empty member. [`Write::flush`] only flushes the inner
+/// sink — it never cuts a member short — so member boundaries stay
+/// at 1 MiB regardless of how the caller chunks or flushes.
+pub struct GzipWriter<W: Write> {
+    inner: W,
+    buf: Vec<u8>,
+    mtime: u32,
+    filename: Option<String>,
+    level: u8,
+    wrote_member: bool,
+}
+
+impl<W: Write> GzipWriter<W> {
+    /// Level 6 (the [`gzip`] default).
+    pub fn new(inner: W, mtime: u32, filename: Option<&str>) -> Self {
+        Self::with_level(inner, mtime, filename, 6)
+    }
+
+    pub fn with_level(inner: W, mtime: u32, filename: Option<&str>, level: u8) -> Self {
+        Self {
+            inner,
+            buf: Vec::with_capacity(GZIP_MEMBER_BYTES),
+            mtime,
+            filename: filename.map(str::to_string),
+            level,
+            wrote_member: false,
+        }
+    }
+
+    pub fn get_ref(&self) -> &W {
+        &self.inner
+    }
+
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.inner
+    }
+
+    /// Compress the buffered bytes as one member. Caller guarantees
+    /// the buffer is full, or that this is the final (possibly
+    /// empty, possibly only) member.
+    fn emit_member(&mut self) -> std::io::Result<()> {
+        let filename = if self.wrote_member {
+            None
+        } else {
+            self.filename.as_deref()
+        };
+        let member = gzip_level(&self.buf, self.mtime, filename, self.level);
+        self.inner.write_all(&member)?;
+        self.buf.clear();
+        self.wrote_member = true;
+        Ok(())
+    }
+
+    /// Emit the buffered remainder as the final member (one empty
+    /// member when nothing was ever written), flush, and return the
+    /// inner writer.
+    pub fn finish(mut self) -> std::io::Result<W> {
+        if !self.buf.is_empty() || !self.wrote_member {
+            self.emit_member()?;
+        }
+        self.inner.flush()?;
+        Ok(self.inner)
+    }
+}
+
+impl<W: Write> Write for GzipWriter<W> {
+    fn write(&mut self, mut data: &[u8]) -> std::io::Result<usize> {
+        let total = data.len();
+        // Slice large writes through the fixed buffer so a single
+        // huge `write` never grows it past one member.
+        while !data.is_empty() {
+            let room = GZIP_MEMBER_BYTES - self.buf.len();
+            let take = room.min(data.len());
+            self.buf.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.buf.len() == GZIP_MEMBER_BYTES {
+                self.emit_member()?;
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        // Deliberately does not emit a partial member (see the
+        // type docs); only the inner sink is flushed.
+        self.inner.flush()
+    }
+}
+
 pub fn list_tar_gz(data: &[u8]) -> Result<Vec<TarEntry>> {
     list_tar(&gunzip(data)?)
 }
@@ -1144,12 +1525,19 @@ pub fn extract_tar_gz_progress_with_report(
     extract_tar_progress_with_report(&gunzip(data)?, dest, progress)
 }
 
+/// Write `files` as a `.tar.gz` at `path` (mode `0o644`, mtime 0),
+/// streaming tar bytes through [`GzipWriter`] into the file so
+/// neither the tar nor the gzip output is materialized in memory.
 pub fn write_tar_gz_file(path: &Path, files: &[(&str, &[u8])]) -> Result<()> {
-    let mut writer = TarWriter::new();
+    let file = fs::File::create(path)?;
+    let gzip = GzipWriter::new(std::io::BufWriter::new(file), 0, None);
+    let mut writer = TarStreamWriter::new(gzip);
     for (name, data) in files {
-        writer.add_file(name, data, 0o644, 0);
+        writer.add_file(name, data, 0o644, 0)?;
     }
-    fs::write(path, gzip(&writer.finish(), 0, None))?;
+    let gzip = writer.finish()?;
+    let mut sink = gzip.finish()?;
+    sink.flush()?;
     Ok(())
 }
 
@@ -1203,6 +1591,94 @@ mod tests {
         assert!(entries
             .iter()
             .any(|e| e.is_dir() && e.name.starts_with("dir")));
+    }
+
+    #[test]
+    fn chief0211_global_pax_indexed_and_zero_blocks_skipped() {
+        fn append(out: &mut Vec<u8>, name: &str, typeflag: u8, payload: &[u8]) {
+            write_ustar_header(out, "", name, payload.len() as u64, typeflag, 0o644, 0, "");
+            out.extend_from_slice(payload);
+            let pad = (BLOCK - payload.len() % BLOCK) % BLOCK;
+            out.resize(out.len() + pad, 0);
+        }
+        // Global header: last mtime wins, a large comment record is
+        // indexed once instead of cloned per entry.
+        let mut global = Vec::new();
+        pax_record(&mut global, "mtime", "111");
+        pax_record(&mut global, "comment", &"x".repeat(8192));
+        pax_record(&mut global, "mtime", "112");
+        let mut data = Vec::new();
+        append(&mut data, "global", b'g', &global);
+        append(&mut data, "a.txt", b'0', b"a");
+        // Per-file pax overrides the global value.
+        let mut local = Vec::new();
+        pax_record(&mut local, "mtime", "222");
+        append(&mut data, "pax", b'x', &local);
+        append(&mut data, "b.txt", b'0', b"b");
+        // Lone zero blocks mid-archive are skipped; trailing zero
+        // blocks end the listing (without rescanning the tail).
+        data.resize(data.len() + BLOCK * 3, 0);
+        append(&mut data, "c.txt", b'0', b"c");
+        data.resize(data.len() + BLOCK * 64, 0);
+        let entries = list_tar(&data).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(entries[0].mtime, 112);
+        assert_eq!(entries[1].mtime, 222);
+        assert_eq!(entries[2].mtime, 112);
+    }
+
+    #[test]
+    fn chief0211_global_sparse_pairs_ordered_and_expansion_bounded() {
+        fn append(out: &mut Vec<u8>, name: &str, typeflag: u8, payload: &[u8]) {
+            write_ustar_header(out, "", name, payload.len() as u64, typeflag, 0o644, 0, "");
+            out.extend_from_slice(payload);
+            let pad = (BLOCK - payload.len() % BLOCK) % BLOCK;
+            out.resize(out.len() + pad, 0);
+        }
+        // Small case: global sparse 0.0 pairs keep order, per-file
+        // pairs append after them, and a later entry reuses only
+        // the global pairs.
+        let mut global = Vec::new();
+        pax_record(&mut global, "GNU.sparse.size", "100");
+        pax_record(&mut global, "GNU.sparse.offset", "0");
+        pax_record(&mut global, "GNU.sparse.numbytes", "2");
+        pax_record(&mut global, "GNU.sparse.offset", "10");
+        pax_record(&mut global, "GNU.sparse.numbytes", "3");
+        let mut data = Vec::new();
+        append(&mut data, "global", b'g', &global);
+        let mut local = Vec::new();
+        pax_record(&mut local, "GNU.sparse.offset", "20");
+        pax_record(&mut local, "GNU.sparse.numbytes", "1");
+        append(&mut data, "pax", b'x', &local);
+        append(&mut data, "a.bin", b'0', b"abcdef");
+        append(&mut data, "b.bin", b'0', b"ghijk");
+        let entries = list_tar(&data).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].size, 100);
+        assert_eq!(entries[0].sparse, Some(vec![(0, 2), (10, 3), (20, 1)]));
+        assert_eq!(entries[0].stored_size, 6);
+        assert_eq!(entries[1].sparse, Some(vec![(0, 2), (10, 3)]));
+        assert_eq!(entries[1].stored_size, 5);
+
+        // Hostile case: ~20k zero-length global pairs re-expanded
+        // over 10k zero-size entries must be refused by the
+        // cumulative budget, not retained/scanned per entry.
+        let mut global = Vec::new();
+        pax_record(&mut global, "GNU.sparse.size", "1000000");
+        for _ in 0..20_000 {
+            pax_record(&mut global, "GNU.sparse.offset", "0");
+            pax_record(&mut global, "GNU.sparse.numbytes", "0");
+        }
+        let mut data = Vec::new();
+        append(&mut data, "global", b'g', &global);
+        for i in 0..10_000 {
+            append(&mut data, &format!("f{i}"), b'0', b"");
+        }
+        assert!(matches!(
+            list_tar(&data),
+            Err(ArchiveError::LimitExceeded(_))
+        ));
     }
 
     #[test]
@@ -1340,6 +1816,226 @@ mod tests {
         assert_eq!(list_tar_gz(&packed).unwrap().len(), 6);
     }
 
+    /// Walk a gzip stream member by member: `(filename, uncompressed
+    /// length)` per member, verifying each trailer via the same
+    /// inflate the reader uses.
+    fn gzip_members(data: &[u8]) -> Vec<(Option<String>, usize)> {
+        let mut members = Vec::new();
+        let mut pos = 0;
+        while pos < data.len() {
+            let header = parse_gzip_header(&data[pos..]).unwrap();
+            let body = pos + header.header_len;
+            let (chunk, consumed) = inflate_consumed_capped(&data[body..], u64::MAX).unwrap();
+            members.push((header.filename, chunk.len()));
+            pos = body + consumed + 8; // CRC-32 + ISIZE trailer
+        }
+        members
+    }
+
+    /// Deterministic, compressible payload: a 4 KiB xorshift block
+    /// repeated, so multi-megabyte fixtures deflate quickly.
+    fn chief1611_payload(len: usize) -> Vec<u8> {
+        let mut block = Vec::with_capacity(4096);
+        let mut state: u32 = 0x2545_F491;
+        for _ in 0..4096 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            block.push((state >> 24) as u8);
+        }
+        block.repeat(len.div_ceil(4096))[..len].to_vec()
+    }
+
+    #[test]
+    fn chief1611_tar_stream_roundtrip_matches_tar_writer() {
+        let long = format!("{}/{}/deep.txt", "x".repeat(80), "y".repeat(80));
+        let mut streamed = TarStreamWriter::new(Vec::new());
+        streamed.add_dir("docs", 0o755, 1_700_000_000).unwrap();
+        let readme = b"hello tar ".repeat(30);
+        let mut readme_reader: &[u8] = &readme;
+        assert_eq!(
+            streamed
+                .add_file_reader(
+                    "docs/readme.txt",
+                    readme.len() as u64,
+                    &mut readme_reader,
+                    0o644,
+                    1_700_000_000,
+                )
+                .unwrap(),
+            readme.len() as u64
+        );
+        streamed.add_file(&long, b"long", 0o600, -100).unwrap();
+        streamed.add_file("empty", b"", 0o644, 0).unwrap();
+        streamed.add_symlink("link", "docs/readme.txt", 0).unwrap();
+        let tar = streamed.finish().unwrap();
+        assert_eq!(tar.len() % 10240, 0);
+
+        // Byte-identical to the collecting writer for the same items.
+        let mut collected = TarWriter::new();
+        collected.add_dir("docs", 0o755, 1_700_000_000);
+        collected.add_file("docs/readme.txt", &readme, 0o644, 1_700_000_000);
+        collected.add_file(&long, b"long", 0o600, -100);
+        collected.add_file("empty", b"", 0o644, 0);
+        collected.add_symlink("link", "docs/readme.txt", 0);
+        assert_eq!(tar, collected.finish());
+
+        let entries = list_tar(&tar).unwrap();
+        assert_eq!(entries.len(), 5);
+        let by_name = |n: &str| entries.iter().find(|e| e.name == n).unwrap();
+        assert!(by_name("docs/").is_dir());
+        assert_eq!(
+            read_tar_entry(&tar, by_name("docs/readme.txt")).unwrap(),
+            readme
+        );
+        assert_eq!(by_name("empty").size, 0);
+        assert!(read_tar_entry(&tar, by_name("empty")).unwrap().is_empty());
+        assert_eq!(by_name("link").kind, TarKind::Symlink);
+        assert_eq!(
+            by_name("link").link_name.as_deref(),
+            Some("docs/readme.txt")
+        );
+    }
+
+    #[test]
+    fn chief1611_tar_stream_shrink_mid_read_errors() {
+        // Reader shorter than the declared size: hard error, not a
+        // silently short entry.
+        let mut w = TarStreamWriter::new(Vec::new());
+        let mut short: &[u8] = b"0123456789";
+        let err = w
+            .add_file_reader("shrunk.bin", 100, &mut short, 0o644, 0)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("shrunk"), "{err}");
+
+        // Reader longer than declared: exactly `size` bytes are
+        // taken and the next entry stays intact.
+        let mut w = TarStreamWriter::new(Vec::new());
+        let mut long: &[u8] = b"abcdef";
+        assert_eq!(
+            w.add_file_reader("grew.bin", 3, &mut long, 0o644, 0)
+                .unwrap(),
+            3
+        );
+        w.add_file("next.txt", b"next", 0o644, 0).unwrap();
+        let tar = w.finish().unwrap();
+        let entries = list_tar(&tar).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(read_tar_entry(&tar, &entries[0]).unwrap(), b"abc");
+        assert_eq!(read_tar_entry(&tar, &entries[1]).unwrap(), b"next");
+    }
+
+    #[test]
+    fn chief1611_gzip_writer_empty_large_and_filename() {
+        // Empty input: exactly one empty member.
+        let packed = GzipWriter::new(Vec::new(), 0, Some("empty.tar"))
+            .finish()
+            .unwrap();
+        assert_eq!(gzip_members(&packed), [(Some("empty.tar".to_string()), 0)]);
+        assert!(gunzip(&packed).unwrap().is_empty());
+
+        // One write larger than a member: sliced through the buffer,
+        // filename in the first member only, exact roundtrip.
+        let data = chief1611_payload(GZIP_MEMBER_BYTES + GZIP_MEMBER_BYTES / 2);
+        let mut w = GzipWriter::new(Vec::new(), 1_700_000_000, Some("big.tar"));
+        w.write_all(&data).unwrap();
+        // flush must not cut a member short.
+        w.flush().unwrap();
+        let packed = w.finish().unwrap();
+        assert_eq!(
+            gzip_members(&packed),
+            [
+                (Some("big.tar".to_string()), GZIP_MEMBER_BYTES),
+                (None, GZIP_MEMBER_BYTES / 2),
+            ]
+        );
+        assert_eq!(gunzip(&packed).unwrap(), data);
+        assert_eq!(gzip_filename(&packed).as_deref(), Some("big.tar"));
+
+        // Input ending exactly on a member boundary: no trailing
+        // empty member.
+        let exact = chief1611_payload(GZIP_MEMBER_BYTES);
+        let mut w = GzipWriter::new(Vec::new(), 0, None);
+        w.write_all(&exact).unwrap();
+        let packed = w.finish().unwrap();
+        assert_eq!(gzip_members(&packed), [(None, GZIP_MEMBER_BYTES)]);
+        assert_eq!(gunzip(&packed).unwrap(), exact);
+    }
+
+    #[test]
+    fn chief1611_tar_gz_streaming_multi_member_roundtrip() {
+        // >1 MiB file (plus an empty one) streamed reader -> tar ->
+        // gzip members -> sink, never materializing the archive.
+        let big = chief1611_payload(2 * GZIP_MEMBER_BYTES + 12345);
+        let mut tar = TarStreamWriter::new(GzipWriter::new(Vec::new(), 0, None));
+        tar.add_dir("bundle", 0o755, 1_700_000_000).unwrap();
+        let mut big_reader: &[u8] = &big;
+        assert_eq!(
+            tar.add_file_reader(
+                "bundle/big.bin",
+                big.len() as u64,
+                &mut big_reader,
+                0o640,
+                1_700_000_001,
+            )
+            .unwrap(),
+            big.len() as u64
+        );
+        tar.add_file("bundle/empty", b"", 0o644, 0).unwrap();
+        let packed = tar.finish().unwrap().finish().unwrap();
+
+        // Multi-member, every member but the last exactly 1 MiB of
+        // tar bytes, concatenating to the collecting writer's tar.
+        let mut collected = TarWriter::new();
+        collected.add_dir("bundle", 0o755, 1_700_000_000);
+        collected.add_file("bundle/big.bin", &big, 0o640, 1_700_000_001);
+        collected.add_file("bundle/empty", b"", 0o644, 0);
+        let expected_tar = collected.finish();
+        let members = gzip_members(&packed);
+        assert!(members.len() >= 3, "{members:?}");
+        assert!(members[..members.len() - 1]
+            .iter()
+            .all(|(_, len)| *len == GZIP_MEMBER_BYTES));
+        assert_eq!(
+            members.iter().map(|(_, len)| len).sum::<usize>(),
+            expected_tar.len()
+        );
+        assert_eq!(gunzip(&packed).unwrap(), expected_tar);
+
+        let entries = list_tar_gz(&packed).unwrap();
+        assert_eq!(entries.len(), 3);
+        let dir = tempdir("chief1611-stream");
+        let written = extract_tar_gz(&packed, &dir).unwrap();
+        assert_eq!(written.len(), 2);
+        assert_eq!(fs::read(dir.join("bundle/big.bin")).unwrap(), big);
+        assert!(fs::read(dir.join("bundle/empty")).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1611_write_tar_files_streaming_roundtrip() {
+        let dir = tempdir("chief1611-write-files");
+        let big = chief1611_payload(GZIP_MEMBER_BYTES + 777);
+        let files: [(&str, &[u8]); 3] = [("a.txt", b"alpha"), ("big.bin", &big), ("empty", b"")];
+
+        let tar_path = dir.join("out.tar");
+        write_tar_file(&tar_path, &files).unwrap();
+        let tar = fs::read(&tar_path).unwrap();
+        assert_eq!(tar.len() % 10240, 0);
+        let entries = list_tar(&tar).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(read_tar_entry(&tar, &entries[1]).unwrap(), big);
+
+        let tgz_path = dir.join("out.tar.gz");
+        write_tar_gz_file(&tgz_path, &files).unwrap();
+        let packed = fs::read(&tgz_path).unwrap();
+        assert!(gzip_members(&packed).len() >= 2);
+        assert_eq!(gunzip(&packed).unwrap(), tar);
+        assert_eq!(list_tar_gz(&packed).unwrap().len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn extract_and_slip_safety() {
         let data = fixture(include_str!("tar_fixture_ustar.hex"));
@@ -1471,5 +2167,30 @@ mod tests {
             }
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn chief1011_sparse_overflow_refused() {
+        // Stored-size sum overflow at list time.
+        assert!(sparse_stored_size(&[(0, u64::MAX), (0, 1)]).is_err());
+        assert_eq!(sparse_stored_size(&[(0, 3), (9, 4)]).unwrap(), 7);
+        // Sparse map text count whose 2*count+1 overflows.
+        let text = format!("{}\n0\n1\n", usize::MAX);
+        assert!(sparse_map_text_len(text.as_bytes()).is_err());
+        // Chunk offset+length overflow in read: hand-built
+        // entry with a wrapping chunk must error, not panic
+        // slicing the output.
+        let entry = TarEntry {
+            name: "x".into(),
+            kind: TarKind::File,
+            size: 16,
+            mode: 0o644,
+            mtime: 0,
+            link_name: None,
+            data_offset: 0,
+            stored_size: 2,
+            sparse: Some(vec![(u64::MAX - 1, 2)]),
+        };
+        assert!(read_tar_entry(b"ab", &entry).is_err());
     }
 }

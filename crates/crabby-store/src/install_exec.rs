@@ -140,6 +140,11 @@ impl InstallBatchTxn {
         out
     }
     pub fn decode(text: &str) -> Result<Self, String> {
+        // Refuse oversized input by name before scanning:
+        // the journal loader caps reads at the same bound.
+        if text.len() as u64 > MAX_JOURNAL_BYTES {
+            return Err("install batch journal is too large".into());
+        }
         // Canonical shape only, exactly as encode() writes it
         // (parity with the uninstall journal): LF endings, a
         // trailing newline, no blank lines, and header /
@@ -173,30 +178,45 @@ impl InstallBatchTxn {
             .ok_or("install batch journal missing fingerprint")?
             .to_string();
         let mut items: Vec<BatchInstallItem> = Vec::new();
+        // Folded-id set instead of rescanning every prior
+        // item per line (quadratic on a crafted journal);
+        // first-repeat error and order are unchanged.
+        let mut seen_apps: std::collections::HashSet<String> = std::collections::HashSet::new();
         for line in lines {
-            let fields: Vec<&str> = line.split('\t').collect();
+            // Count cap during the parse, not after retaining
+            // every item a crafted journal names.
+            if items.len() >= MAX_INSTALL_BATCH {
+                return Err("install batch journal item count out of range".into());
+            }
+            // Bounded split: the widest record has 6 fields.
+            // Collecting every field of a tab-filled line
+            // amplifies a cap-legal journal into a slice
+            // vector many times its size before the field
+            // count is checked.
+            let fields: Vec<&str> = line.split('\t').take(7).collect();
             match fields.as_slice() {
                 ["install", app, from, to, sha, size] => {
                     if !valid_app_id(app) {
-                        return Err(format!("install batch journal bad app id {app:?}"));
+                        return Err("install batch journal bad app id".into());
                     }
                     // Case-insensitive: app ids become directory
                     // names, and case variants are one app on
                     // case-insensitive filesystems.
-                    if items.iter().any(|i| i.app_id.eq_ignore_ascii_case(app)) {
-                        return Err(format!("install batch journal repeats {app:?}"));
+                    if !seen_apps.insert(app.to_ascii_lowercase()) {
+                        return Err("install batch journal repeats an app id".into());
                     }
-                    let from_version =
-                        if *from == "-" {
-                            None
-                        } else {
-                            Some(Version::parse(from).filter(|v| v.raw == *from).ok_or_else(
-                                || format!("install batch journal bad version {from:?}"),
-                            )?)
-                        };
+                    let from_version = if *from == "-" {
+                        None
+                    } else {
+                        Some(
+                            Version::parse(from)
+                                .filter(|v| v.raw == *from)
+                                .ok_or("install batch journal bad version")?,
+                        )
+                    };
                     let to_version = Version::parse(to)
                         .filter(|v| v.raw == *to)
-                        .ok_or_else(|| format!("install batch journal bad version {to:?}"))?;
+                        .ok_or("install batch journal bad version")?;
                     if from_version.as_ref() == Some(&to_version) {
                         return Err("install batch journal from == to".into());
                     }
@@ -230,7 +250,7 @@ impl InstallBatchTxn {
                         size_bytes,
                     });
                 }
-                _ => return Err(format!("bad install batch journal line {line:?}")),
+                _ => return Err("bad install batch journal line".into()),
             }
         }
         let txn = Self {
@@ -530,13 +550,19 @@ pub fn execute_install_batch(
             ..Default::default()
         });
     }
-    // Exactly one artifact per app to install.
+    // Exactly one artifact per app to install. The
+    // to-install id set is built once instead of
+    // rescanning the batch per artifact; error order
+    // (duplicate before extra, in artifact order) is
+    // unchanged.
+    let to_install_ids: std::collections::HashSet<&str> =
+        to_install.iter().map(|a| a.app_id.as_str()).collect();
     let mut artifact_map: BTreeMap<&str, &Path> = BTreeMap::new();
     for (app_id, path) in artifacts {
         if artifact_map.insert(app_id.as_str(), path).is_some() {
             return Err(format!("duplicate artifact for {app_id}"));
         }
-        if !to_install.iter().any(|a| &a.app_id == app_id) {
+        if !to_install_ids.contains(app_id.as_str()) {
             return Err(format!(
                 "artifact for {app_id} is not part of this batch (extra artifacts refuse)"
             ));
@@ -544,13 +570,42 @@ pub fn execute_install_batch(
     }
     // Preflight everything before the journal: entries,
     // artifact bytes, target directories, disk space.
+    // Larger batches index the manifest once (first
+    // match per app+version, as the linear `find`
+    // picked) instead of rescanning every entry per
+    // app; small batches keep the direct scan. Version
+    // equality is by parts+prerelease, the index key.
+    let entry_index: Option<
+        std::collections::HashMap<(&str, [u64; 3], &[String]), &ManifestEntry>,
+    > = (to_install.len() > 8).then(|| {
+        let mut index = std::collections::HashMap::with_capacity(manifest.entries.len());
+        for entry in &manifest.entries {
+            index
+                .entry((
+                    entry.app_id.as_str(),
+                    entry.version.parts,
+                    entry.version.prerelease.as_slice(),
+                ))
+                .or_insert(entry);
+        }
+        index
+    });
     let mut entries: Vec<&ManifestEntry> = Vec::new();
     for app in &to_install {
-        let entry = manifest
-            .entries
-            .iter()
-            .find(|e| e.app_id == app.app_id && e.version == app.version)
-            .ok_or_else(|| format!("no signed entry for {} v{}", app.app_id, app.version.raw))?;
+        let entry = match &entry_index {
+            Some(index) => index
+                .get(&(
+                    app.app_id.as_str(),
+                    app.version.parts,
+                    app.version.prerelease.as_slice(),
+                ))
+                .copied(),
+            None => manifest
+                .entries
+                .iter()
+                .find(|e| e.app_id == app.app_id && e.version == app.version),
+        }
+        .ok_or_else(|| format!("no signed entry for {} v{}", app.app_id, app.version.raw))?;
         let path = artifact_map.get(app.app_id.as_str()).ok_or_else(|| {
             format!(
                 "missing artifact for {} v{} (batch refuses whole)",
@@ -629,6 +684,9 @@ pub fn execute_install_batch(
                 .map_err(|e| e.to_string())?;
             stage_artifact_bytes(entry, &bytes, &home.join("stage"), "batch-install")
                 .map_err(|e| e.to_string())?;
+            // install_staged re-reads the staged artifact;
+            // do not hold both 512 MiB copies at once.
+            drop(bytes);
             install_staged(&home.join("stage"), &home.join("install"), entry)
                 .map_err(|e| e.to_string())?;
             Ok(())
@@ -852,6 +910,34 @@ mod tests {
     use super::*;
     use crate::deps::{relations_from_manifest, Dependency};
 
+    #[test]
+    fn journal_decode_bounds_echoes_and_item_count() {
+        let head = format!("{HEADER}\nstarted-unix\t1\nfingerprint\tx\n");
+        // A huge app field is refused without echoing it.
+        let huge_app = "a".repeat(100_000);
+        let text = format!(
+            "{head}install\t{huge_app}\t-\t1.0.0\t{}\t1\n",
+            "0".repeat(64)
+        );
+        let err = InstallBatchTxn::decode(&text).unwrap_err();
+        assert!(err.len() < 100, "{err}");
+        // A tab flood is a bad line, refused without echo.
+        let text = format!("{head}{}\n", "\t".repeat(50_000));
+        let err = InstallBatchTxn::decode(&text).unwrap_err();
+        assert!(err.len() < 100, "{err}");
+        // Item count refuses during the parse: MAX valid
+        // items plus one more never reaches the fingerprint.
+        let mut text = head.clone();
+        for i in 0..=MAX_INSTALL_BATCH {
+            text.push_str(&format!(
+                "install\tapp.{i}\t-\t1.0.0\t{}\t1\n",
+                "0".repeat(64)
+            ));
+        }
+        let err = InstallBatchTxn::decode(&text).unwrap_err();
+        assert!(err.contains("item count"), "{err}");
+    }
+
     fn temp_home(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "crabby-store-install-batch-{tag}-{}-{}",
@@ -1036,6 +1122,65 @@ mod tests {
         let report = run_batch(&home, &root, &["app.c"]).unwrap();
         assert_eq!(report.installed.len(), 1);
         assert_eq!(load_state(&home).unwrap().unwrap().installed.len(), 3);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn large_batch_indexed_entries_and_artifact_error_order() {
+        // More than eight apps: the manifest entry index
+        // path. Every app installs; an extra artifact
+        // and a duplicate artifact refuse in artifact
+        // order, whichever comes first.
+        let root = temp_home("large");
+        let home = root.join("home");
+        let apps: Vec<String> = (0..12).map(|i| format!("app.{i:02}")).collect();
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-18T00:00:00Z".into(),
+            expires_at: None,
+            rollout_percent: None,
+            entries: apps
+                .iter()
+                .map(|app| entry(app, "1.0.0", format!("bytes-{app}").as_bytes(), &[]))
+                .collect(),
+        };
+        let relations = relations_from_manifest(&manifest);
+        let artifacts: Vec<(String, PathBuf)> = apps
+            .iter()
+            .map(|app| {
+                let path = root.join(format!("{app}.bin"));
+                fs::write(&path, format!("bytes-{app}")).unwrap();
+                (app.clone(), path)
+            })
+            .collect();
+        let run = |home: &Path, artifacts: &[(String, PathBuf)]| {
+            execute_install_batch(
+                home,
+                &apps,
+                &manifest,
+                &relations,
+                &[],
+                &OptionalPolicy::new(),
+                artifacts,
+                200,
+            )
+        };
+        // Extra first, duplicate second: extra refuses.
+        let mut bad = vec![("app.extra".to_string(), root.join("app.00.bin"))];
+        bad.extend(artifacts.iter().cloned());
+        bad.push(artifacts[0].clone());
+        let err = run(&home, &bad).unwrap_err();
+        assert!(err.contains("app.extra is not part of this batch"), "{err}");
+        // Duplicate first, extra second: duplicate refuses.
+        let mut bad = artifacts.clone();
+        bad.push(artifacts[0].clone());
+        bad.push(("app.extra".to_string(), root.join("app.00.bin")));
+        let err = run(&home, &bad).unwrap_err();
+        assert_eq!(err, "duplicate artifact for app.00");
+        // The clean batch installs all twelve.
+        let report = run(&home, &artifacts).unwrap();
+        assert_eq!(report.installed.len(), 12);
+        assert_eq!(load_state(&home).unwrap().unwrap().installed.len(), 12);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1472,5 +1617,24 @@ mod tests {
         assert_eq!(fs::read(dir.join("artifact.bin")).unwrap(), b"bytes-a");
         assert!(load_state(&home).unwrap().is_none());
         let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn chief1441_journal_decode_oversized_and_repeat() {
+        let over = "x".repeat(MAX_JOURNAL_BYTES as usize + 1);
+        assert_eq!(
+            InstallBatchTxn::decode(&over).unwrap_err(),
+            "install batch journal is too large"
+        );
+        // Case-variant repeat app id refuses by name.
+        let sha = "a".repeat(64);
+        let text = format!(
+            "{HEADER}\nstarted-unix\t1\nfingerprint\t{}\n\
+             install\tcom.example.a\t-\t1.0.0\t{sha}\t10\n\
+             install\tCOM.EXAMPLE.A\t-\t2.0.0\t{sha}\t10\n",
+            "b".repeat(64)
+        );
+        assert!(InstallBatchTxn::decode(&text)
+            .unwrap_err()
+            .contains("repeats"));
     }
 }

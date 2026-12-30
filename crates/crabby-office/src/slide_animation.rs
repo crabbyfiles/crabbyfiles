@@ -11,6 +11,7 @@
 //! owner-only (0600); symlink / corrupt / oversized files
 //! are refused and bounds refuse rather than clamp.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -19,110 +20,13 @@ pub const MAX_BYTES: usize = 256 * 1024;
 pub const MAX_ENTRIES: usize = 500;
 
 fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
-    if text.trim().is_empty() || text.trim() != text {
-        return Err(format!("{what} is empty or padded"));
-    }
-    if text.chars().count() > max {
-        return Err(format!("{what} over {max} chars; refusing"));
-    }
-    // Canonical invisible/format set (incl. noncharacters):
-    // a recorded identity must not visually impersonate
-    // another or hide credential material from review.
-    let format = |c: char| {
-        (c as u32 & 0xffff) >= 0xfffe
-            || matches!(c,
-                '\u{00ad}' | '\u{034f}' | '\u{061c}'
-                | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
-                | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
-                | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
-                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
-                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-                | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
-    };
-    if text.chars().any(|c| {
-        c.is_control() || c == '|' || c == ';' || format(c) || (c.is_whitespace() && c != ' ')
-    }) {
-        return Err(format!("{what} holds control or format characters"));
-    }
-    // Credential scan on a normalized copy: fullwidth ASCII
-    // folded, lowercased, whitespace removed, so
-    // "password = x" and fullwidth spellings cannot slip a
-    // secret into a recorded model past the plain patterns.
-    let lower: String = text
-        .chars()
-        .map(|c| {
-            let u = c as u32;
-            if (0xff01..=0xff5e).contains(&u) {
-                char::from_u32(u - 0xfee0).unwrap_or(c)
-            } else {
-                c
-            }
-        })
-        .collect::<String>()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    for marker in [
-        "password=",
-        "password:",
-        "passwd=",
-        "passwd:",
-        "pwd=",
-        "pwd:",
-        "token=",
-        "token:",
-        "secret=",
-        "secret:",
-        "api_key=",
-        "api_key:",
-        "apikey=",
-        "apikey:",
-        "api-key=",
-        "api-key:",
-        "access_token",
-        "refresh_token",
-        "client_secret",
-        "authorization:",
-        "cookie:",
-        "privatekey",
-        "private_key",
-        "-----begin",
-        "bearer",
-    ] {
-        if lower.contains(marker) {
-            return Err(format!(
-                "{what} carries credential-shaped material; refusing to store secrets"
-            ));
-        }
-    }
-    // URL credentials, with or without a scheme: an authority
-    // carrying '@' (or an encoded separator) before the path.
-    for marker in ["://", "//"] {
-        if let Some(pos) = lower.find(marker) {
-            let authority = lower[pos + marker.len()..].split('/').next().unwrap_or("");
-            if authority.contains('@') || authority.contains("%40") {
-                return Err(format!(
-                    "{what} carries URL credentials; refusing to store secrets"
-                ));
-            }
-        }
-    }
-    Ok(())
+    foundation::text::valid_record_text(text, what, max)
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    foundation::text::parse_u64_field(text, what)
 }
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 fn unesc(text: &str) -> Result<String, String> {
     let bytes = text.as_bytes();
@@ -284,13 +188,14 @@ impl SlideAnimationBook {
         if self.animations.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} animations; refusing"));
         }
-        for (i, animation) in self.animations.iter().enumerate() {
+        let mut seen_animations: HashSet<(u64, String, u64)> = HashSet::new();
+        for animation in &self.animations {
             animation.validate()?;
-            if self.animations[..i].iter().any(|a| {
-                a.slide == animation.slide
-                    && a.object.eq_ignore_ascii_case(&animation.object)
-                    && a.order == animation.order
-            }) {
+            if !seen_animations.insert((
+                animation.slide,
+                animation.object.to_ascii_lowercase(),
+                animation.order,
+            )) {
                 return Err(format!(
                     "animation {:?} on slide {} order {} is recorded twice; refusing",
                     animation.object, animation.slide, animation.order
@@ -433,6 +338,26 @@ impl SlideAnimationBook {
             lines.push("empty: no slide animations recorded".into());
         }
         let ordered = self.ordered();
+        // Duplicate-order pairs grouped by first index, so
+        // findings emit in the same per-animation order as
+        // the old pairwise scan without rescanning the tail
+        // for every animation.
+        let mut by_slide_order: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
+        for (i, a) in ordered.iter().enumerate() {
+            by_slide_order
+                .entry((a.slide, a.order))
+                .or_default()
+                .push(i);
+        }
+        let mut duplicate_after: HashMap<usize, Vec<usize>> = HashMap::new();
+        for group in by_slide_order.values() {
+            for x in 0..group.len() {
+                for y in (x + 1)..group.len() {
+                    duplicate_after.entry(group[x]).or_default().push(group[y]);
+                }
+            }
+        }
+        let mut seen_slides: HashSet<u64> = HashSet::new();
         for (i, a) in ordered.iter().enumerate() {
             if a.slide > self.slide_count {
                 lines.push(format!(
@@ -440,7 +365,7 @@ impl SlideAnimationBook {
                     a.object, a.slide, self.slide_count
                 ));
             }
-            let first_on_slide = !ordered[..i].iter().any(|b| b.slide == a.slide);
+            let first_on_slide = seen_slides.insert(a.slide);
             if first_on_slide && a.trigger != "on-click" {
                 lines.push(format!(
                     "orphan-trigger: {:?} on slide {} is {} with no previous animation",
@@ -459,8 +384,9 @@ impl SlideAnimationBook {
                     a.object, a.slide, a.duration_ms
                 ));
             }
-            for b in &ordered[i + 1..] {
-                if a.slide == b.slide && a.order == b.order {
+            if let Some(duplicates) = duplicate_after.get(&i) {
+                for &j in duplicates {
+                    let b = ordered[j];
                     lines.push(format!(
                         "duplicate-order: {:?} and {:?} share order {} on slide {}",
                         a.object, b.object, a.order, a.slide
@@ -564,6 +490,14 @@ impl SlideAnimationBook {
         out
     }
     pub fn decode(text: &str) -> Result<SlideAnimationBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("slide-animation file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-slide-animation v1") {
             return Err("slide-animation file has an unknown header".into());
@@ -675,6 +609,12 @@ pub fn save_slide_animation(dir: &Path, book: &SlideAnimationBook) -> Result<Pat
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = SlideAnimationBook::decode(&"x".repeat(MAX_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
     #[test]
     fn demo_audit_and_plan() {
@@ -829,5 +769,39 @@ mod tests {
             book.deck = bad.into();
             assert!(book.validate().is_err(), "{bad:?} must refuse");
         }
+    }
+}
+
+#[cfg(test)]
+mod lane3_pinning_tests {
+    use super::*;
+
+    #[test]
+    fn findings_duplicate_order_pairs_unchanged() {
+        let book = SlideAnimationBook::parse_spec(
+            "deck",
+            "3",
+            "1|a|fade|on-click|0|100|1;1|b|fade|with-previous|0|100|1;1|c|fade|with-previous|0|100|1;2|d|fade|with-previous|0|100|1",
+        )
+        .unwrap();
+        let lines = book.findings();
+        let dups: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("duplicate-order:"))
+            .collect();
+        assert_eq!(dups.len(), 3, "{lines:?}");
+        assert!(dups[0].contains("\"a\" and \"b\""), "{dups:?}");
+        assert!(dups[1].contains("\"a\" and \"c\""), "{dups:?}");
+        assert!(dups[2].contains("\"b\" and \"c\""), "{dups:?}");
+        // First animation on slide 2 is an orphan trigger;
+        // slide 1's first is on-click, so exactly one orphan.
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("orphan-trigger:"))
+                .count(),
+            1,
+            "{lines:?}"
+        );
     }
 }

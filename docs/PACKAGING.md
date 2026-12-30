@@ -58,7 +58,7 @@ No AUR account or AUR SSH key exists yet, and creating one is a
 human step (the AUR requires an account with an SSH public key
 registered at <https://aur.archlinux.org>). AUR registration has
 also been temporarily closed site-wide (checked 2026-12-14; a
-daily watch pings Roshan when it reopens), so this is blocked on
+daily watch pings the owner when it reopens), so this is blocked on
 both registration reopening and the human account step. Once
 that exists:
 

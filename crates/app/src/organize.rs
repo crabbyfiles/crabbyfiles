@@ -232,15 +232,61 @@ impl DragState {
 const SHELF_H: f32 = 168.0;
 
 /// Dedupe-preserving-order shelf insertion (pure, for tests).
+/// A seeded set keeps this linear in shelf + paths instead of
+/// rescanning the shelf per path; pre-existing duplicates in
+/// the shelf, insertion order, and the added count are exactly
+/// as the old `contains` scan left them.
 pub(crate) fn shelf_add(shelf: &mut Vec<PathBuf>, paths: &[PathBuf]) -> usize {
-    let mut added = 0;
-    for p in paths {
-        if !shelf.contains(p) {
-            shelf.push(p.clone());
-            added += 1;
-        }
-    }
+    // Decide first (the set borrows the shelf), then push.
+    let mut seen: HashSet<&Path> = HashSet::with_capacity(shelf.len() + paths.len());
+    seen.extend(shelf.iter().map(|p| p.as_path()));
+    let to_add: Vec<&PathBuf> = paths.iter().filter(|p| seen.insert(p.as_path())).collect();
+    let added = to_add.len();
+    shelf.extend(to_add.into_iter().cloned());
     added
+}
+
+/// Remove every occurrence of `paths` from the shelf and its
+/// selection set, preserving the order of what remains. One
+/// borrowed set replaces a `paths.contains` scan per shelf
+/// entry at both removal sites.
+pub(crate) fn shelf_remove_paths(
+    shelf: &mut Vec<PathBuf>,
+    shelf_sel: &mut HashSet<PathBuf>,
+    paths: &[PathBuf],
+) {
+    let mut remove: HashSet<&Path> = HashSet::with_capacity(paths.len());
+    remove.extend(paths.iter().map(|p| p.as_path()));
+    shelf.retain(|p| !remove.contains(p.as_path()));
+    shelf_sel.retain(|p| !remove.contains(p.as_path()));
+}
+
+/// Tags common to every list, in the first list's order and
+/// casing (duplicates in the first list survive, as the old
+/// `retain` left them). Membership is ASCII-case-insensitive,
+/// exactly `eq_ignore_ascii_case`: each later list becomes one
+/// ASCII-lowercase set instead of a scan per surviving tag,
+/// and the walk stops as soon as nothing is common (later
+/// lists are not even produced by a lazy iterator).
+pub(crate) fn common_tags(
+    first: Vec<String>,
+    rest: impl IntoIterator<Item = Vec<String>>,
+) -> Vec<String> {
+    let mut common: Vec<(String, String)> = first
+        .into_iter()
+        .map(|t| {
+            let lower = t.to_ascii_lowercase();
+            (t, lower)
+        })
+        .collect();
+    let mut rest = rest.into_iter();
+    while !common.is_empty() {
+        let Some(tags) = rest.next() else { break };
+        let mut present: HashSet<String> = HashSet::with_capacity(tags.len());
+        present.extend(tags.iter().map(|t| t.to_ascii_lowercase()));
+        common.retain(|(_, lower)| present.contains(lower));
+    }
+    common.into_iter().map(|(t, _)| t).collect()
 }
 
 /// File name/extension for a pasted clipboard image by MIME + magic.
@@ -677,19 +723,13 @@ impl App {
         }
         // Prefill with tags common to the whole selection; color/rating
         // only when uniform.
-        let mut common: Vec<String> = self
-            .library
-            .meta(&paths[0])
-            .map(|m| m.tags.clone())
-            .unwrap_or_default();
-        for path in &paths[1..] {
-            let tags = self
-                .library
+        let mut tag_lists = paths.iter().map(|path| {
+            self.library
                 .meta(path)
                 .map(|m| m.tags.clone())
-                .unwrap_or_default();
-            common.retain(|t| tags.iter().any(|x| x.eq_ignore_ascii_case(t)));
-        }
+                .unwrap_or_default()
+        });
+        let common = common_tags(tag_lists.next().unwrap_or_default(), tag_lists);
         let color0 = self.library.meta(&paths[0]).and_then(|m| m.color.clone());
         let color = if paths
             .iter()
@@ -1241,8 +1281,7 @@ impl App {
                 }
             }
             self.save_library();
-            self.shelf.retain(|p| !paths.contains(p));
-            self.shelf_sel.retain(|p| !paths.contains(p));
+            shelf_remove_paths(&mut self.shelf, &mut self.shelf_sel, &paths);
         }
         self.reload();
         self.tab().status = if errors.is_empty() {
@@ -1486,8 +1525,7 @@ impl App {
         let paths = drag.paths.clone();
         let status = self.execute_drop_plan(plan);
         if moved_from_shelf {
-            self.shelf.retain(|p| !paths.contains(p));
-            self.shelf_sel.retain(|p| !paths.contains(p));
+            shelf_remove_paths(&mut self.shelf, &mut self.shelf_sel, &paths);
         }
         self.tab().status = status;
     }
@@ -1963,6 +2001,79 @@ mod tests {
         assert_eq!(tag_color("Work"), tag_color("work"));
         assert_eq!(label_color("RED"), Some(Color::rgb(239, 68, 68)));
         assert_eq!(label_color("plaid"), None);
+    }
+
+    #[test]
+    fn chief2141_shelf_add_remove_and_common_tags() {
+        // Pre-existing duplicates stay; only genuinely new
+        // paths append, in input order, counted once each.
+        let mut shelf = vec![PathBuf::from("/a"), PathBuf::from("/a"), PathBuf::from("/b")];
+        assert_eq!(
+            shelf_add(
+                &mut shelf,
+                &[
+                    PathBuf::from("/b"),
+                    PathBuf::from("/c"),
+                    PathBuf::from("/c"),
+                    PathBuf::from("/d"),
+                ],
+            ),
+            2
+        );
+        assert_eq!(
+            shelf,
+            ["/a", "/a", "/b", "/c", "/d"].map(PathBuf::from)
+        );
+        assert_eq!(shelf_add(&mut shelf, &[]), 0);
+        let mut empty: Vec<PathBuf> = Vec::new();
+        assert_eq!(shelf_add(&mut empty, &[PathBuf::from("/x")]), 1);
+
+        // Removal drops every duplicate occurrence, keeps the
+        // remaining order, and prunes the selection too.
+        let mut sel: HashSet<PathBuf> = ["/a", "/c", "/z"].map(PathBuf::from).into();
+        shelf_remove_paths(
+            &mut shelf,
+            &mut sel,
+            &[PathBuf::from("/a"), PathBuf::from("/a"), PathBuf::from("/q")],
+        );
+        assert_eq!(shelf, ["/b", "/c", "/d"].map(PathBuf::from));
+        assert_eq!(sel, ["/c", "/z"].map(PathBuf::from).into());
+        shelf_remove_paths(&mut shelf, &mut sel, &[]);
+        assert_eq!(shelf.len(), 3);
+
+        // Path Hash/Eq normalization: /data//keep is the same
+        // shelf entry as /data/keep for add and remove.
+        let mut shelf = vec![PathBuf::from("/data/keep")];
+        assert_eq!(shelf_add(&mut shelf, &[PathBuf::from("/data//keep")]), 0);
+        assert_eq!(shelf.len(), 1);
+        let mut sel: HashSet<PathBuf> = [PathBuf::from("/data/keep")].into();
+        shelf_remove_paths(&mut shelf, &mut sel, &[PathBuf::from("/data//keep")]);
+        assert!(shelf.is_empty());
+        assert!(sel.is_empty());
+
+        // Common tags: first list's order/casing/duplicates,
+        // ASCII-case-insensitive membership, non-ASCII exact.
+        let tags = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            common_tags(
+                tags(&["Work", "home", "WORK", "Caf\u{e9}", "gone"]),
+                [tags(&["work", "HOME", "caf\u{e9}"]), tags(&["WoRk", "Home", "CAF\u{c9}"])],
+            ),
+            tags(&["Work", "home", "WORK"]),
+            "Caf\u{e9} vs CAF\u{c9} differ outside ASCII, so neither survives"
+        );
+        assert_eq!(common_tags(tags(&["a", "b"]), []), tags(&["a", "b"]));
+        assert!(common_tags(tags(&["a"]), [tags(&[])]).is_empty());
+        assert!(common_tags(Vec::new(), [tags(&["a"])]).is_empty());
+        // Early exit: once nothing is common, later lists are
+        // never produced.
+        let produced = std::cell::Cell::new(0usize);
+        let rest = std::iter::from_fn(|| {
+            produced.set(produced.get() + 1);
+            Some(tags(&["zzz"]))
+        });
+        assert!(common_tags(tags(&["a"]), rest).is_empty());
+        assert_eq!(produced.get(), 1);
     }
 
     #[test]

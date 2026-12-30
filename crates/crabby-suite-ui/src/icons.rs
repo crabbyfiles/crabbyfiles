@@ -403,6 +403,9 @@ pub const SUITE_ICONS: &[SuiteIcon] = &[
 
 /// Draw one glyph centered at `c`, half-size `s`, in `color`.
 pub fn draw_glyph(p: &mut Painter, glyph: IconGlyph, c: Point, s: f32, color: Color) {
+    if !s.is_finite() || s <= 0.0 || !c.x.is_finite() || !c.y.is_finite() {
+        return;
+    }
     let (x, y) = (c.x, c.y);
     let w = (s * 0.16).max(1.6);
     match glyph {
@@ -1118,6 +1121,9 @@ pub fn draw_app_tile_icon(
     center: Point,
     size: f32,
 ) {
+    if !size.is_finite() || size <= 0.0 || !center.x.is_finite() || !center.y.is_finite() {
+        return;
+    }
     let r = Rect::new(center.x - size / 2.0, center.y - size / 2.0, size, size);
     // Layered app-icon tile: soft shadow, gradient tint (lit from
     // above), hairline rim and top sheen — same material language
@@ -1146,9 +1152,8 @@ pub fn draw_app_tile_icon(
         ),
         Color::WHITE.with_alpha(110),
     );
-    match initial {
-        Some(c) => {
-            let s = c.to_uppercase().to_string();
+    match initial.and_then(sanitize_initial) {
+        Some(s) => {
             text.draw_center(
                 p,
                 &s,
@@ -1163,6 +1168,22 @@ pub fn draw_app_tile_icon(
     }
 }
 
+/// Discovered-app initial, sanitized: spoof/control/
+/// whitespace/emoji initials fall back to the glyph (never
+/// a blank or emoji tile), and uppercase expansion is
+/// capped to one char ('ß' -> "SS" overflowed the tile).
+fn sanitize_initial(c: char) -> Option<String> {
+    if crate::chrome::is_spoof_char(c)
+        || c.is_whitespace()
+        || c.is_control()
+        || ('\u{1f000}'..='\u{1faff}').contains(&c)
+        || ('\u{2600}'..='\u{27bf}').contains(&c)
+    {
+        return None;
+    }
+    c.to_uppercase().next().map(|u| u.to_string())
+}
+
 /// Standalone SVG (64x64) of one glyph on its tinted tile, for
 /// installers / `.desktop` Icon= / web use. White line glyph,
 /// same shapes as [`draw_glyph`] simplified to SVG primitives.
@@ -1172,16 +1193,34 @@ pub fn svg_icon(glyph: IconGlyph, tint: u32, title: &str) -> String {
     // control/bidi-format characters that corrupt or spoof the
     // accessible name.
     let mut escaped = String::with_capacity(title.len().min(1024));
-    for c in title.chars().take(256) {
+    // Examine up to 4,096 chars keeping 256: a spoof-char
+    // prefix used to eat the whole budget and lose the real
+    // name; tab/newline map to space (words were fused);
+    // truncation is ellipsis-marked, never silent.
+    let mut kept = 0usize;
+    let mut truncated = false;
+    for c in title.chars().take(4096) {
+        if kept >= 256 {
+            if !crate::chrome::is_spoof_char(c) {
+                truncated = true;
+                break;
+            }
+            continue;
+        }
         match c {
             '&' => escaped.push_str("&amp;"),
             '<' => escaped.push_str("&lt;"),
             '>' => escaped.push_str("&gt;"),
             '"' => escaped.push_str("&quot;"),
             '\'' => escaped.push_str("&apos;"),
-            c if crate::chrome::is_spoof_char(c) => {}
+            '\t' | '\n' | '\r' => escaped.push(' '),
+            c if crate::chrome::is_spoof_char(c) => continue,
             c => escaped.push(c),
         }
+        kept += 1;
+    }
+    if truncated {
+        escaped.push('…');
     }
     // A spoof/whitespace-only title must not ship a blank
     // accessible name (proof175).
@@ -1248,6 +1287,21 @@ mod tests {
     use super::*;
     use render::Framebuffer;
     use std::collections::HashSet;
+
+    #[test]
+    fn proof2211_initial_and_svg_title_sanitized() {
+        assert_eq!(sanitize_initial('\u{202e}'), None);
+        assert_eq!(sanitize_initial(' '), None);
+        assert_eq!(sanitize_initial('\u{1f600}'), None);
+        assert_eq!(sanitize_initial('ß').as_deref(), Some("S"));
+        assert_eq!(sanitize_initial('m').as_deref(), Some("M"));
+        let svg = svg_icon(IconGlyph::Folder, 0x123456, "Mail\tClient");
+        assert!(svg.contains("Mail Client"), "{svg}");
+        let spoof = format!("{}Mail", "\u{202e}".repeat(300));
+        assert!(svg_icon(IconGlyph::Folder, 0, &spoof).contains("Mail"));
+        let long = "a".repeat(300);
+        assert!(svg_icon(IconGlyph::Folder, 0, &long).contains('…'));
+    }
 
     #[test]
     fn glyph_name_roundtrip() {

@@ -45,6 +45,40 @@
 use crate::session::{GroupColor, NavEntry, Session};
 use crate::url::InternalPage;
 
+/// Membership test over a tab-id payload. Small payloads
+/// (the common one-tab drag) scan in place; past 16 ids a
+/// hash set keeps the per-tab filters below linear instead
+/// of tabs x payload. Membership semantics are identical.
+struct IdSet<'a> {
+    ids: &'a [u64],
+    set: Option<std::collections::HashSet<u64>>,
+}
+
+impl<'a> IdSet<'a> {
+    fn new(ids: &'a [u64]) -> Self {
+        let set = (ids.len() > 16).then(|| ids.iter().copied().collect());
+        Self { ids, set }
+    }
+    fn contains(&self, id: u64) -> bool {
+        match &self.set {
+            Some(set) => set.contains(&id),
+            None => self.ids.contains(&id),
+        }
+    }
+}
+
+/// First index of each tab id in the session, for the
+/// payload loops that used to rescan the strip per id.
+/// Group add/remove never reorders tabs, so indices built
+/// before those mutations stay valid through them.
+fn tab_index(session: &Session) -> std::collections::HashMap<u64, usize> {
+    let mut index = std::collections::HashMap::with_capacity(session.tabs().len());
+    for (i, tab) in session.tabs().iter().enumerate() {
+        index.entry(tab.id).or_insert(i);
+    }
+    index
+}
+
 /// Pointer travel (px) before a tab press becomes a drag, so
 /// a plain click still just activates the tab.
 pub const DRAG_THRESHOLD_PX: f32 = 6.0;
@@ -604,12 +638,13 @@ impl TabDrag {
         y: f32,
     ) -> Option<Self> {
         let mut ids: Vec<u64> = Vec::new();
+        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
         for id in payload_ids {
-            if !ids.contains(id) {
+            if seen.insert(*id) {
                 ids.push(*id);
             }
         }
-        if !ids.contains(&tab_id) {
+        if !seen.contains(&tab_id) {
             return None;
         }
         let mut drag = Self::begin(tab_index, tab_id, false, x, y)?;
@@ -863,6 +898,7 @@ fn resolve_block_drop(
 /// strip order. For a group drag the membership is re-read
 /// from the session, never trusted from drag start.
 fn live_payload(session: &Session, drag: &TabDrag) -> Vec<u64> {
+    let payload = IdSet::new(&drag.payload_ids);
     session
         .tabs()
         .iter()
@@ -870,7 +906,7 @@ fn live_payload(session: &Session, drag: &TabDrag) -> Vec<u64> {
             !t.pinned
                 && match drag.group_drag {
                     Some(gid) => t.group_id == Some(gid),
-                    None => drag.payload_ids.contains(&t.id),
+                    None => payload.contains(t.id),
                 }
         })
         .map(|t| t.id)
@@ -894,9 +930,10 @@ fn settle_block_membership(
     if group_drag.is_some() {
         return;
     }
+    let payload_set = IdSet::new(payload);
     let mut groups: Vec<Option<u64>> = Vec::new();
     for tab in session.tabs() {
-        if payload.contains(&tab.id) && !groups.contains(&tab.group_id) {
+        if payload_set.contains(tab.id) && !groups.contains(&tab.group_id) {
             groups.push(tab.group_id);
         }
     }
@@ -906,31 +943,35 @@ fn settle_block_membership(
             if members.len() == payload.len() {
                 true // the whole group, selected tab by tab
             } else {
-                // Remaining member range once the payload is out.
-                let remaining: Vec<usize> = session
-                    .tabs()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, t)| t.group_id == Some(*gid) && !payload.contains(&t.id))
-                    .map(|(i, _)| {
-                        i - session.tabs()[..i]
-                            .iter()
-                            .filter(|t| payload.contains(&t.id))
-                            .count()
-                    })
-                    .collect();
-                remaining
-                    .first()
-                    .zip(remaining.last())
-                    .is_some_and(|(first, last)| insert_at >= *first && insert_at <= last + 1)
+                // Remaining member range once the payload is
+                // out, in one pass with a running payload
+                // prefix count. (The old form rescanned the
+                // strip prefix -- with a linear payload test
+                // per tab -- for every remaining member.)
+                let mut first = None;
+                let mut last = None;
+                let mut payload_before = 0usize;
+                for (i, t) in session.tabs().iter().enumerate() {
+                    if payload_set.contains(t.id) {
+                        payload_before += 1;
+                    } else if t.group_id == Some(*gid) {
+                        let remaining = i - payload_before;
+                        first.get_or_insert(remaining);
+                        last = Some(remaining);
+                    }
+                }
+                first
+                    .zip(last)
+                    .is_some_and(|(first, last)| insert_at >= first && insert_at <= last + 1)
             }
         }
         _ => false,
     };
     if !keep {
+        let index = tab_index(session);
         for id in payload {
-            if let Some(i) = session.tabs().iter().position(|t| t.id == *id) {
-                session.remove_tab_from_group(i);
+            if let Some(i) = index.get(id) {
+                session.remove_tab_from_group(*i);
             }
         }
     }
@@ -952,6 +993,7 @@ pub fn apply_drop(session: &mut Session, drag: &TabDrag) -> DragEffect {
     if payload.is_empty() {
         return DragEffect::NoChange;
     }
+    let payload_set = IdSet::new(&payload);
     let first_unpinned = session.tabs().iter().take_while(|t| t.pinned).count();
     match drag.target {
         DropTarget::TearOff => match plan_tear_off(session, &payload, drag.group_drag) {
@@ -962,20 +1004,19 @@ pub fn apply_drop(session: &mut Session, drag: &TabDrag) -> DragEffect {
             if drag.group_drag.is_some() || session.group(gid).is_none() {
                 return DragEffect::NoChange;
             }
+            let index = tab_index(session);
             // Already entirely inside: nothing to do.
             if payload.iter().all(|id| {
-                session
-                    .tabs()
-                    .iter()
-                    .find(|t| t.id == *id)
-                    .is_some_and(|t| t.group_id == Some(gid))
+                index
+                    .get(id)
+                    .is_some_and(|i| session.tabs()[*i].group_id == Some(gid))
             }) {
                 return DragEffect::NoChange;
             }
             let mut joined = false;
             for id in &payload {
-                if let Some(i) = session.tabs().iter().position(|t| t.id == *id) {
-                    joined |= session.add_tab_to_group(i, gid);
+                if let Some(i) = index.get(id) {
+                    joined |= session.add_tab_to_group(*i, gid);
                 }
             }
             if joined {
@@ -985,17 +1026,16 @@ pub fn apply_drop(session: &mut Session, drag: &TabDrag) -> DragEffect {
             }
         }
         DropTarget::UngroupToEnd => {
+            let index = tab_index(session);
             let was_grouped = payload.iter().any(|id| {
-                session
-                    .tabs()
-                    .iter()
-                    .find(|t| t.id == *id)
-                    .is_some_and(|t| t.group_id.is_some())
+                index
+                    .get(id)
+                    .is_some_and(|i| session.tabs()[*i].group_id.is_some())
             });
             if drag.group_drag.is_none() {
                 for id in &payload {
-                    if let Some(i) = session.tabs().iter().position(|t| t.id == *id) {
-                        session.remove_tab_from_group(i);
+                    if let Some(i) = index.get(id) {
+                        session.remove_tab_from_group(*i);
                     }
                 }
             }
@@ -1015,7 +1055,7 @@ pub fn apply_drop(session: &mut Session, drag: &TabDrag) -> DragEffect {
             }
         }
         DropTarget::Reorder { target, before } => {
-            if target >= session.tabs().len() || payload.contains(&session.tabs()[target].id) {
+            if target >= session.tabs().len() || payload_set.contains(session.tabs()[target].id) {
                 return DragEffect::NoChange;
             }
             // Convert the target edge to remaining-strip
@@ -1023,7 +1063,7 @@ pub fn apply_drop(session: &mut Session, drag: &TabDrag) -> DragEffect {
             let edge = if before { target } else { target + 1 };
             let removed_before = session.tabs()[..edge.min(session.tabs().len())]
                 .iter()
-                .filter(|t| payload.contains(&t.id))
+                .filter(|t| payload_set.contains(t.id))
                 .count();
             let insert_at = edge
                 .saturating_sub(removed_before)
@@ -1037,11 +1077,11 @@ pub fn apply_drop(session: &mut Session, drag: &TabDrag) -> DragEffect {
             let current_start = session
                 .tabs()
                 .iter()
-                .position(|t| payload.contains(&t.id))
+                .position(|t| payload_set.contains(t.id))
                 .unwrap_or(0);
             let contiguous = session.tabs()[current_start..current_start + payload.len()]
                 .iter()
-                .all(|t| payload.contains(&t.id));
+                .all(|t| payload_set.contains(t.id));
             settle_block_membership(session, &payload, drag.group_drag, insert_at);
             match session.move_block(&payload, insert_at) {
                 Some(at) if drag.group_drag.is_some() => {
@@ -1115,6 +1155,7 @@ pub fn move_block_keyboard(
     if delta == 0 {
         return None;
     }
+    let payload_ids_set = IdSet::new(payload_ids);
     let payload: Vec<u64> = session
         .tabs()
         .iter()
@@ -1122,7 +1163,7 @@ pub fn move_block_keyboard(
             !t.pinned
                 && match group_drag {
                     Some(gid) => t.group_id == Some(gid),
-                    None => payload_ids.contains(&t.id),
+                    None => payload_ids_set.contains(t.id),
                 }
         })
         .map(|t| t.id)
@@ -1130,11 +1171,12 @@ pub fn move_block_keyboard(
     if payload.is_empty() {
         return None;
     }
+    let payload_set = IdSet::new(&payload);
     let indices: Vec<usize> = session
         .tabs()
         .iter()
         .enumerate()
-        .filter(|(_, t)| payload.contains(&t.id))
+        .filter(|(_, t)| payload_set.contains(t.id))
         .map(|(i, _)| i)
         .collect();
     let first_unpinned = session.tabs().iter().take_while(|t| t.pinned).count();
@@ -1197,10 +1239,11 @@ impl TabSelection {
 
     /// Selected ids in strip order (the drag payload order).
     pub fn ordered_ids(&self, session: &Session) -> Vec<u64> {
+        let selected = IdSet::new(&self.ids);
         session
             .tabs()
             .iter()
-            .filter(|t| !t.pinned && self.ids.contains(&t.id))
+            .filter(|t| !t.pinned && selected.contains(t.id))
             .map(|t| t.id)
             .collect()
     }
@@ -1275,8 +1318,13 @@ impl TabSelection {
 
     /// Drop ids that no longer exist or became pinned.
     pub fn prune(&mut self, session: &Session) {
-        self.ids
-            .retain(|id| session.tabs().iter().any(|t| t.id == *id && !t.pinned));
+        let live: std::collections::HashSet<u64> = session
+            .tabs()
+            .iter()
+            .filter(|t| !t.pinned)
+            .map(|t| t.id)
+            .collect();
+        self.ids.retain(|id| live.contains(id));
         if self.anchor.is_some_and(|a| !self.ids.contains(&a)) {
             self.anchor = self.ids.first().copied();
         }
@@ -1320,13 +1368,21 @@ pub struct TearOffPlan {
 }
 
 fn torn_url_ok(url: &str) -> bool {
-    if url.is_empty()
-        || url.chars().count() > MAX_TORN_URL_CHARS
-        || url.chars().any(|c| c.is_control() || c == ' ')
-    {
+    // One bounded pass (the old form counted every char,
+    // rescanned for controls, then lowercased the whole URL
+    // to test its prefix). Past the char cap the answer is
+    // false regardless of what follows, so stopping there
+    // is exact.
+    if url.is_empty() {
         return false;
     }
-    let lower = url.to_ascii_lowercase();
+    let mut chars = 0usize;
+    for c in url.chars() {
+        chars += 1;
+        if chars > MAX_TORN_URL_CHARS || c.is_control() || c == ' ' {
+            return false;
+        }
+    }
     [
         "https://",
         "http://",
@@ -1336,7 +1392,10 @@ fn torn_url_ok(url: &str) -> bool {
         "data:text/plain",
     ]
     .iter()
-    .any(|prefix| lower.starts_with(prefix))
+    .any(|prefix| {
+        url.len() >= prefix.len()
+            && url.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    })
 }
 
 fn clean_torn_title(title: &str) -> String {
@@ -1359,6 +1418,7 @@ pub fn plan_tear_off(
     payload_ids: &[u64],
     group_drag: Option<u64>,
 ) -> Option<TearOffPlan> {
+    let payload_ids_set = IdSet::new(payload_ids);
     let payload: Vec<u64> = session
         .tabs()
         .iter()
@@ -1366,7 +1426,7 @@ pub fn plan_tear_off(
             !t.pinned
                 && match group_drag {
                     Some(gid) => t.group_id == Some(gid),
-                    None => payload_ids.contains(&t.id),
+                    None => payload_ids_set.contains(t.id),
                 }
         })
         .map(|t| t.id)
@@ -1376,9 +1436,10 @@ pub fn plan_tear_off(
     }
     let group = {
         let gid = group_drag.or_else(|| {
+            let payload_set = IdSet::new(&payload);
             let mut found: Option<Option<u64>> = None;
             for tab in session.tabs() {
-                if payload.contains(&tab.id) {
+                if payload_set.contains(tab.id) {
                     match found {
                         None => found = Some(tab.group_id),
                         Some(prev) if prev != tab.group_id => return None,
@@ -1409,10 +1470,11 @@ pub fn plan_tear_off(
             .collect()
     };
     let active_id = session.active().id;
+    let payload_set = IdSet::new(&payload);
     let tabs = session
         .tabs()
         .iter()
-        .filter(|t| payload.contains(&t.id))
+        .filter(|t| payload_set.contains(t.id))
         .map(|t| {
             let (url, title) = if torn_url_ok(&t.current.url) {
                 (t.current.url.clone(), clean_torn_title(&t.current.title))
@@ -1625,7 +1687,9 @@ pub fn import_tear_off(session: &mut Session, plan: &TearOffPlan) -> usize {
     for torn in &plan.tabs {
         let last = session.tabs().len() - 1;
         session.activate(last);
-        let idx = session.open_tab(NavEntry::new(&torn.url, &torn.title), false);
+        let Some(idx) = session.open_tab(NavEntry::new(&torn.url, &torn.title), false) else {
+            break; // tab cap: remaining arrivals are refused, count says so
+        };
         session.restore_tab_state(
             idx,
             torn.zoom,
@@ -1652,10 +1716,13 @@ pub fn import_tear_off(session: &mut Session, plan: &TearOffPlan) -> usize {
     if let Some(idx) = indices.get(active_pos) {
         session.activate(*idx);
     }
+    if indices.is_empty() {
+        return 0;
+    }
     if let Some(start_id) = replace_start {
         session.take_tabs(&[start_id]);
     }
-    plan.tabs.len()
+    indices.len()
 }
 
 #[cfg(test)]
@@ -2203,5 +2270,33 @@ mod tests {
         rail(&mut drag);
         drag.move_to(100.0, 540.0, None, 0, false, &cells);
         assert_eq!(drag.target, DropTarget::UngroupToEnd);
+    }
+
+    #[test]
+    fn chief1441_large_payload_block_moves_and_prune() {
+        // Payload past the IdSet hash threshold: block keyboard
+        // move, selection order/prune, tear-off plan, and
+        // begin_multi dedup all keep strip-order semantics.
+        let mut s = session_with_tabs(40);
+        let ids: Vec<u64> = s.tabs().iter().map(|t| t.id).collect();
+        let payload: Vec<u64> = ids[5..30].to_vec();
+        let mut dup = payload.clone();
+        dup.extend(payload.iter().rev());
+        let drag = TabDrag::begin_multi(5, payload[0], &dup, 0.0, 0.0).unwrap();
+        assert_eq!(drag.payload_ids, payload);
+        let at = move_block_keyboard(&mut s, &payload, None, 1).unwrap();
+        assert_eq!(at, 6);
+        assert_eq!(s.tabs()[6].id, payload[0]);
+        let mut sel = TabSelection::new();
+        sel.ids = payload.clone();
+        assert_eq!(sel.ordered_ids(&s), payload);
+        sel.ids.push(u64::MAX);
+        sel.prune(&s);
+        assert_eq!(sel.ordered_ids(&s), payload);
+        let plan = plan_tear_off(&s, &payload, None).unwrap();
+        assert_eq!(plan.tabs.len(), payload.len());
+        assert!(torn_url_ok("HTTPS://example.com/"));
+        assert!(!torn_url_ok("javascript:alert(1)"));
+        assert!(!torn_url_ok(&format!("https://e.com/{}", "a".repeat(9000))));
     }
 }

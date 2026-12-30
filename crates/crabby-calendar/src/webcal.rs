@@ -106,13 +106,10 @@ impl WebCalSubscription {
 
     pub fn parse_all(text: &str) -> Vec<WebCalSubscription> {
         fn canonical(s: &str) -> Option<i64> {
-            if s.is_empty()
-                || !s.bytes().all(|b| b.is_ascii_digit())
-                || (s.len() > 1 && s.starts_with('0'))
-            {
-                return None;
-            }
-            s.parse().ok()
+            // Unsigned canonical spelling only (no sign): the
+            // u64 form plus a range check refuses exactly the
+            // spellings/overflows the i64 parse refused.
+            foundation::text::canonical_u64_option(s).and_then(|v| i64::try_from(v).ok())
         }
         fn escapes_ok(s: &str) -> bool {
             let b = s.as_bytes();
@@ -201,10 +198,7 @@ fn is_invisible(c: char) -> bool {
 }
 
 fn escape_field(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace('\t', "%09")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_percent_field(s)
 }
 
 fn unescape_field(s: &str) -> String {
@@ -941,5 +935,31 @@ mod proof109_tests {
         ] {
             assert!(is_invisible(c), "{c:?}");
         }
+    }
+
+    #[test]
+    fn delegated_canonical_refuses_sign_leading_zero_and_i64_overflow() {
+        let line = |refresh: &str| {
+            format!("cal1\tName\thttps://example.com/feed.ics\t\t\t{refresh}\t\t\t0")
+        };
+        assert_eq!(WebCalSubscription::parse_all(&line("3600")).len(), 1);
+        assert_eq!(WebCalSubscription::parse_all(&line("0")).len(), 1);
+        for bad in [
+            "03600",
+            "+3600",
+            "-3600",
+            "",
+            "9223372036854775808",
+            "18446744073709551615",
+            "18446744073709551616",
+        ] {
+            assert!(
+                WebCalSubscription::parse_all(&line(bad)).is_empty(),
+                "{bad}"
+            );
+        }
+        let max = WebCalSubscription::parse_all(&line("9223372036854775807"));
+        assert_eq!(max.len(), 1);
+        assert_eq!(max[0].refresh_secs, MAX_REFRESH_SECS);
     }
 }

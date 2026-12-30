@@ -180,7 +180,7 @@ pub(crate) fn path_label(path: &Path) -> String {
             out.push(c);
         }
     }
-    if raw.chars().count() > 160 {
+    if raw.chars().nth(160).is_some() {
         out.push('…');
     }
     out
@@ -193,14 +193,23 @@ fn reason_tag(r: &CloseReason) -> String {
         CloseReason::Expired => "expired".into(),
         CloseReason::Cleared => "cleared".into(),
         CloseReason::Replaced => "replaced".into(),
-        CloseReason::ActionInvoked(id) => format!("action:{}", esc(id)),
-        CloseReason::Suppressed(why) => format!("suppressed:{}", esc(why)),
+        // Sanitize like every other serialized field: a
+        // hand-grown reason must not make serialize() allocate
+        // (or write) an unbounded/control-laden row.
+        CloseReason::ActionInvoked(id) => {
+            format!("action:{}", esc(&sanitize_text(id, 64, false)))
+        }
+        CloseReason::Suppressed(why) => {
+            format!("suppressed:{}", esc(&sanitize_text(why, 128, false)))
+        }
     }
 }
 
-/// Split on unescaped `sep` (backslash escapes the next char),
-/// so escaped separators inside a field do not split it.
-fn split_escaped(s: &str, sep: char) -> Vec<&str> {
+/// `split_escaped` with a part cap: `None` as soon as more
+/// than `max_parts` parts exist, so a comma-flooded action
+/// field never materializes thousands of slices just to be
+/// rejected for exceeding `MAX_ACTIONS`.
+fn split_escaped_capped(s: &str, sep: char, max_parts: usize) -> Option<Vec<&str>> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut escaped = false;
@@ -211,19 +220,27 @@ fn split_escaped(s: &str, sep: char) -> Vec<&str> {
             escaped = true;
         } else if c == sep {
             out.push(&s[start..i]);
+            if out.len() >= max_parts {
+                return None;
+            }
             start = i + c.len_utf8();
         }
     }
     out.push(&s[start..]);
-    out
+    Some(out)
 }
 fn split_once_escaped(s: &str, sep: char) -> Option<(&str, &str)> {
-    let parts = split_escaped(s, sep);
-    if parts.len() < 2 {
-        return None;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == sep {
+            return Some((&s[..i], &s[i + c.len_utf8()..]));
+        }
     }
-    let first = parts[0];
-    Some((first, &s[first.len() + sep.len_utf8()..]))
+    None
 }
 
 fn parse_source(s: &str) -> Option<Source> {
@@ -264,6 +281,27 @@ fn parse_reason(s: &str) -> Option<CloseReason> {
             _ => None,
         }
     }
+}
+
+/// Lowercased app ids whose permission row says
+/// `keep_history = false` (any duplicate row saying so wins:
+/// retention is the restrictive direction). One set build
+/// instead of a linear `permission()` scan per row, which
+/// made serialize/validate quadratic in table size.
+fn keep_history_off(center: &Center) -> std::collections::HashSet<String> {
+    center
+        .permissions
+        .iter()
+        .filter(|p| !p.keep_history)
+        .map(|p| p.app_id.to_lowercase())
+        .collect()
+}
+
+/// `history_off.contains(&app_id.to_lowercase())` without
+/// allocating the folded id per row when no app has history
+/// off (the common case): an empty set contains nothing.
+fn history_off_contains(history_off: &std::collections::HashSet<String>, app_id: &str) -> bool {
+    !history_off.is_empty() && history_off.contains(&app_id.to_lowercase())
 }
 
 pub fn serialize(center: &Center) -> String {
@@ -307,6 +345,7 @@ pub fn serialize(center: &Center) -> String {
     // have none and load with the default policy, empty queue.
     // Title-only entries, capped like the loader accepts.
     let policy = center.digest.policy;
+    let history_off = keep_history_off(center);
     out.push_str(&format!(
         "digestcfg\t{}\t{}\t{}\t{}\n",
         u8::from(policy.enabled),
@@ -324,11 +363,7 @@ pub fn serialize(center: &Center) -> String {
         .digest
         .entries()
         .iter()
-        .filter(|e| {
-            center
-                .permission(&e.app_id)
-                .is_none_or(|perm| perm.keep_history)
-        })
+        .filter(|e| !history_off_contains(&history_off, &e.app_id))
         .take(MAX_DIGEST_ENTRIES)
     {
         out.push_str(&format!(
@@ -465,11 +500,7 @@ pub fn serialize(center: &Center) -> String {
     for h in center
         .history()
         .iter()
-        .filter(|h| {
-            center
-                .permission(&h.app_id)
-                .is_none_or(|perm| perm.keep_history)
-        })
+        .filter(|h| !history_off_contains(&history_off, &h.app_id))
         .take(DEFAULT_MAX_HISTORY)
     {
         out.push_str(&format!(
@@ -513,9 +544,21 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     let mut digest_policy = DigestPolicy::default();
     let mut seen_digestcfg = false;
     let mut digest_entries: Vec<DigestEntry> = Vec::new();
-    let mut digest_optouts: Vec<String> = Vec::new();
-    let mut sound_offs: Vec<String> = Vec::new();
+    // Hash indexes for every duplicate/lookup check below:
+    // linear rescans made a 4,096-line hostile store
+    // quadratic inside the store lock. App-keyed sets are
+    // lowercased, matching canonical app identity, so a
+    // case-variant row cannot evade a restrictive merge or
+    // an opt-out/sound-off row.
+    let mut digest_optouts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut sound_offs: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut item_sounds: Vec<(u64, SoundDecision, Option<String>)> = Vec::new();
+    let mut item_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut history_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut digest_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut itemsound_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut permission_index: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     // Legit stores have at most ~2,954 lines (every capped
     // kind full). A 4 MiB file of tiny lines is a CPU/
     // allocation wedge inside the store lock; refuse it
@@ -642,12 +685,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
             Some("digest") if f.len() == 7 => {
                 let parsed = (|| {
                     let id: u64 = parse_canon(f[1])?;
-                    if id == 0
-                        || id > MAX_NOTIFICATION_ID
-                        || digest_entries
-                            .iter()
-                            .any(|e: &DigestEntry| e.notification_id == id)
-                    {
+                    if id == 0 || id > MAX_NOTIFICATION_ID || digest_ids.contains(&id) {
                         return None;
                     }
                     let urgency_byte: u8 = parse_canon(f[5])?;
@@ -670,6 +708,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     })
                 })();
                 if let Some(entry) = parsed {
+                    digest_ids.insert(entry.notification_id);
                     digest_entries.push(entry);
                 }
             }
@@ -681,8 +720,8 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 // collapse. Opting out is restrictive, so a
                 // forged row can only suppress a summary.
                 if let Some(app_id) = clean_exact(f[1], 512, 128) {
-                    if !app_id.is_empty() && !digest_optouts.contains(&app_id) {
-                        digest_optouts.push(app_id);
+                    if !app_id.is_empty() {
+                        digest_optouts.insert(app_id.to_lowercase());
                     }
                 }
             }
@@ -691,8 +730,8 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 // only, duplicates collapse, restrictive only
                 // (a forged row can only silence an app).
                 if let Some(app_id) = clean_exact(f[1], 512, 128) {
-                    if !app_id.is_empty() && !sound_offs.contains(&app_id) {
-                        sound_offs.push(app_id);
+                    if !app_id.is_empty() {
+                        sound_offs.insert(app_id.to_lowercase());
                     }
                 }
             }
@@ -705,10 +744,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 // writer output.
                 let parsed = (|| {
                     let id: u64 = parse_canon(f[1])?;
-                    if id == 0
-                        || id > MAX_NOTIFICATION_ID
-                        || item_sounds.iter().any(|(seen, _, _)| *seen == id)
-                    {
+                    if id == 0 || id > MAX_NOTIFICATION_ID || itemsound_ids.contains(&id) {
                         return None;
                     }
                     // parse_opt already unescapes and bounds
@@ -725,6 +761,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     Some((id, decision, name))
                 })();
                 if let Some(row) = parsed {
+                    itemsound_ids.insert(row.0);
                     item_sounds.push(row);
                 }
             }
@@ -748,12 +785,16 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 // Duplicate rows merge restrictively (AND every
                 // grant): first-row-wins let row order silently
                 // unblock an app.
-                if let Some(existing) = permissions.iter_mut().find(|p| p.app_id == app_id) {
+                // Fold once for both probe and insert.
+                let folded = app_id.to_lowercase();
+                if let Some(&idx) = permission_index.get(&folded) {
+                    let existing = &mut permissions[idx];
                     existing.allowed &= allowed;
                     existing.banners &= banners;
                     existing.allow_in_focus &= allow_in_focus;
                     existing.keep_history &= keep_history;
                 } else {
+                    permission_index.insert(folded, permissions.len());
                     permissions.push(AppPermission {
                         app_id,
                         app_name,
@@ -774,11 +815,14 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 let actions: Option<Vec<NotificationAction>> = if f[9].is_empty() {
                     Some(Vec::new())
                 } else {
-                    let pairs = split_escaped(f[9], ',');
-                    if pairs.len() > MAX_ACTIONS {
+                    let pairs = split_escaped_capped(f[9], ',', MAX_ACTIONS);
+                    if pairs.is_none() {
                         None
                     } else {
+                        let pairs = pairs.unwrap();
                         let mut out: Vec<NotificationAction> = Vec::new();
+                        let mut seen_action_ids: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
                         let mut valid = true;
                         for pair in pairs {
                             let parsed = split_once_escaped(pair, '=').and_then(|(id, label)| {
@@ -788,7 +832,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                                     .then(|| NotificationAction::new(id, label))
                             });
                             match parsed {
-                                Some(a) if !out.iter().any(|x| x.id == a.id) => out.push(a),
+                                Some(a) if seen_action_ids.insert(a.id.clone()) => out.push(a),
                                 _ => {
                                     valid = false;
                                     break;
@@ -800,10 +844,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 };
                 let Some(actions) = actions else { continue };
                 if let Some(id) = parse_canon::<u64>(f[1]) {
-                    if id == 0
-                        || id > MAX_NOTIFICATION_ID
-                        || items.iter().any(|n: &Notification| n.id == id)
-                    {
+                    if id == 0 || id > MAX_NOTIFICATION_ID || item_ids.contains(&id) {
                         continue;
                     }
                     let (
@@ -842,6 +883,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     {
                         continue;
                     }
+                    item_ids.insert(id);
                     items.push(Notification {
                         id,
                         app_id,
@@ -866,10 +908,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
             }
             Some("hist") if f.len() == 11 => {
                 if let Some(id) = parse_canon::<u64>(f[1]) {
-                    if id == 0
-                        || id > MAX_NOTIFICATION_ID
-                        || history.iter().any(|h: &HistoryEntry| h.id == id)
-                    {
+                    if id == 0 || id > MAX_NOTIFICATION_ID || history_ids.contains(&id) {
                         continue;
                     }
                     let (
@@ -904,6 +943,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     {
                         continue;
                     }
+                    history_ids.insert(id);
                     history.push(HistoryEntry {
                         id,
                         app_id,
@@ -928,15 +968,20 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
         return Err("store is truncated (missing focus row); refusing".into());
     }
     for perm in permissions.iter_mut() {
-        if digest_optouts.contains(&perm.app_id) {
+        let key = perm.app_id.to_lowercase();
+        if digest_optouts.contains(&key) {
             perm.digest = false;
         }
-        if sound_offs.contains(&perm.app_id) {
+        if sound_offs.contains(&key) {
             perm.sound = false;
         }
     }
+    let sound_by_id: std::collections::HashMap<u64, (SoundDecision, Option<String>)> = item_sounds
+        .into_iter()
+        .map(|(id, decision, name)| (id, (decision, name)))
+        .collect();
     for item in items.iter_mut() {
-        if let Some((_, decision, name)) = item_sounds.iter().find(|(id, _, _)| *id == item.id) {
+        if let Some((decision, name)) = sound_by_id.get(&item.id) {
             item.sound = decision.clone();
             item.sound_name = name.clone();
         }
@@ -1293,6 +1338,23 @@ pub fn acquire_store_lock_with_timeout(
     }
 }
 
+// Caps judge what serialize actually writes: transient
+// items and `keep_history = false` history are live-only /
+// already-gone and must not make an otherwise saveable
+// center refuse (200 live + 1 transient wedged every save).
+fn exceeds_store_caps(center: &Center) -> bool {
+    let history_off = keep_history_off(center);
+    center.items().iter().filter(|n| !n.transient).count() > DEFAULT_MAX_ITEMS
+        || center
+            .history()
+            .iter()
+            .filter(|h| !history_off_contains(&history_off, &h.app_id))
+            .count()
+            > DEFAULT_MAX_HISTORY
+        || center.permissions.len() > MAX_PERMISSIONS
+        || center.schedules.len() > 16
+}
+
 /// Save under the store lock. Serializes the rename against
 /// cooperating writers; callers doing load-modify-save must
 /// hold [`acquire_store_lock`] across the whole sequence and
@@ -1302,52 +1364,120 @@ pub fn acquire_store_lock_with_timeout(
 pub fn save(center: &Center, path: &Path) -> Result<(), String> {
     // Refuse an unsaveable center before creating the parent
     // directory or lock file as a side effect.
-    if center.items().len() > DEFAULT_MAX_ITEMS
-        || center.history().len() > DEFAULT_MAX_HISTORY
-        || center.permissions.len() > MAX_PERMISSIONS
-        || center.schedules.len() > 16
-    {
+    if exceeds_store_caps(center) {
         return Err(
             "center exceeds store format caps; refusing to save with silent truncation".into(),
         );
     }
+    validate_saveable(center)?;
+    check_existing_store_entry(path)?;
     let _lock = acquire_store_lock(path)?;
     save_locked(center, path)
+}
+
+/// An existing store entry must be the regular, owner-only
+/// file `load` accepts. Rename would silently replace a
+/// planted symlink/fifo/foreign file at the store path
+/// (destroying the link, publishing into a name another
+/// user planted); refuse instead, like `load` does. Absent
+/// is fine (first save). Checked again in `save_locked`
+/// under the lock; the pre-lock check in `save` only avoids
+/// lock-file residue on an already-doomed save.
+fn check_existing_store_entry(path: &Path) -> Result<(), String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("stat {}: {e}", path_label(path))),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "store {} is a symlink or not a regular file; refusing to replace it",
+            path_label(path)
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.permissions().mode() & 0o077 != 0 || meta.uid() != effective_uid() {
+            return Err(format!(
+                "store {} is group/other-accessible or foreign-owned; refusing",
+                path_label(path)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Rows `load` would silently drop must refuse the save
 /// instead: success must imply round-trip.
 fn validate_saveable(center: &Center) -> Result<(), String> {
     use crate::model::{sanitize_text, MAX_NOTIFICATION_ID};
+    let history_off = keep_history_off(center);
+    // Every field serialize sanitizes must already be in
+    // sanitized form: otherwise save would silently rewrite
+    // it (a spoofed permission app_id collapsing onto
+    // another app's row, a truncated body/label/name) and
+    // success would not imply round-trip. Rows serialize
+    // deliberately omits (transient items, keep_history=false
+    // history/digest) are exempt from field checks -- they
+    // are not persisted -- but their ids still share the
+    // center's id space, so uniqueness is judged for all.
+    let exact = |value: &str, max: usize, newlines: bool| {
+        !value.is_empty() && sanitize_text(value, max, newlines) == value
+    };
+    let exact_opt = |value: &Option<String>| value.as_deref().is_none_or(|v| exact(v, 128, false));
     let mut ids = std::collections::HashSet::new();
     for n in center.items() {
         if n.id == 0 || n.id > MAX_NOTIFICATION_ID || !ids.insert(n.id) {
             return Err("center has invalid/duplicate item ids; refusing to save".into());
         }
-        if sanitize_text(&n.app_id, 128, false) != n.app_id
-            || sanitize_text(&n.title, crate::model::MAX_TITLE_CHARS, false) != n.title
-            || sanitize_text(&n.app_id, 128, false).is_empty()
-            || sanitize_text(&n.app_name, 60, false).is_empty()
-            || sanitize_text(&n.title, crate::model::MAX_TITLE_CHARS, false).is_empty()
+        if n.transient {
+            continue;
+        }
+        if !exact(&n.app_id, 128, false)
+            || n.app_id != n.app_id.to_lowercase()
+            || !exact(&n.app_name, 60, false)
+            || !exact(&n.title, crate::model::MAX_TITLE_CHARS, false)
+            || sanitize_text(&n.body, crate::model::MAX_BODY_CHARS, true) != n.body
+            || !exact_opt(&n.category)
+            || !exact_opt(&n.group_key)
+            || !exact_opt(&n.sound_name)
             || n.expires_unix.is_some_and(|exp| exp < n.created_unix)
         {
             return Err("center has an item load would drop; refusing to save".into());
         }
         if n.actions.len() > MAX_ACTIONS
             || n.created_unix != crate::model::clamp_timestamp(n.created_unix)
-            || n.expires_unix
-                .is_some_and(|t| t != crate::model::clamp_timestamp(t))
+            || n.expires_unix.is_some_and(|t| {
+                t != crate::model::clamp_timestamp(t)
+                    || t > n.created_unix.saturating_add(365 * 24 * 3600)
+            })
+            // Snooze deadline past created+7d is legitimate
+            // (snoozing an older item); only the timestamp
+            // ceiling is invariant. The created-relative cap
+            // wedged every save after such a snooze.
             || n.snoozed_until_unix
                 .is_some_and(|t| t != crate::model::clamp_timestamp(t))
-            || matches!(&n.sound, SoundDecision::Play(Some(name)) if Some(name) != n.sound_name.as_ref())
+            // The itemsound row is the only sound record:
+            // Play must name exactly `sound_name`, a Silent
+            // reason must survive verbatim, and the
+            // unrecorded sentinel writes no row at all, so a
+            // sound_name beside it would vanish on reload.
+            || match &n.sound {
+                SoundDecision::Play(name) => name != &n.sound_name,
+                SoundDecision::Silent(why) => {
+                    !exact(why, 128, false)
+                        || (why == "no sound decision recorded" && n.sound_name.is_some())
+                }
+            }
         {
             return Err("center has an item load would alter; refusing to save".into());
         }
         let mut action_ids = std::collections::HashSet::new();
         if n.actions.iter().any(|a| {
-            sanitize_text(&a.id, 64, false) != a.id
-                || sanitize_text(&a.label, 40, false).is_empty()
-                || !action_ids.insert(sanitize_text(&a.id, 64, false))
+            !exact(&a.id, 64, false)
+                || !exact(&a.label, 40, false)
+                || !action_ids.insert(a.id.clone())
         }) {
             return Err("center has duplicate/invalid action ids; refusing to save".into());
         }
@@ -1356,14 +1486,17 @@ fn validate_saveable(center: &Center) -> Result<(), String> {
         if h.id == 0 || h.id > MAX_NOTIFICATION_ID || !ids.insert(h.id) {
             return Err("center has invalid/duplicate history ids; refusing to save".into());
         }
-        if sanitize_text(&h.app_id, 128, false).is_empty()
-            || sanitize_text(&h.app_name, 60, false).is_empty()
-            || sanitize_text(&h.title, crate::model::MAX_TITLE_CHARS, false).is_empty()
+        if history_off_contains(&history_off, &h.app_id) {
+            continue; // serialize omits it; not persisted
+        }
+        if !exact(&h.app_id, 128, false)
+            || h.app_id != h.app_id.to_lowercase()
+            || !exact(&h.app_name, 60, false)
+            || !exact(&h.title, crate::model::MAX_TITLE_CHARS, false)
+            || sanitize_text(&h.body, crate::model::MAX_BODY_CHARS, true) != h.body
             || h.closed_unix < h.created_unix
             || h.created_unix != crate::model::clamp_timestamp(h.created_unix)
             || h.closed_unix != crate::model::clamp_timestamp(h.closed_unix)
-            || sanitize_text(&h.app_id, 128, false) != h.app_id
-            || sanitize_text(&h.title, crate::model::MAX_TITLE_CHARS, false) != h.title
             || match &h.reason {
                 CloseReason::ActionInvoked(id) => {
                     id.is_empty() || sanitize_text(id, 64, false) != *id
@@ -1379,9 +1512,10 @@ fn validate_saveable(center: &Center) -> Result<(), String> {
     }
     let mut perm_ids = std::collections::HashSet::new();
     for perm in &center.permissions {
-        if sanitize_text(&perm.app_id, 128, false).is_empty()
-            || sanitize_text(&perm.app_name, 60, false).is_empty()
-            || !perm_ids.insert(perm.app_id.to_lowercase())
+        if !exact(&perm.app_id, 128, false)
+            || perm.app_id != perm.app_id.to_lowercase()
+            || !exact(&perm.app_name, 60, false)
+            || !perm_ids.insert(perm.app_id.clone())
         {
             return Err(
                 "center has a permission row load would drop/merge; refusing to save".into(),
@@ -1391,6 +1525,7 @@ fn validate_saveable(center: &Center) -> Result<(), String> {
     let mut schedule_keys = std::collections::HashSet::new();
     for schedule in center.schedules.schedules() {
         if schedule.validate().is_err()
+            || sanitize_text(&schedule.name, 60, false) != schedule.name
             || !schedule_keys.insert(crate::schedule::schedule_name_key(&schedule.name))
         {
             return Err("center has an invalid/duplicate schedule; refusing to save".into());
@@ -1401,6 +1536,9 @@ fn validate_saveable(center: &Center) -> Result<(), String> {
         return Err("center digest exceeds store cap; refusing to save".into());
     }
     for entry in center.digest.entries() {
+        if history_off_contains(&history_off, &entry.app_id) {
+            continue; // serialize omits it; not persisted
+        }
         if entry.notification_id == 0
             || entry.notification_id > MAX_NOTIFICATION_ID
             || !digest_ids.insert(entry.notification_id)
@@ -1424,16 +1562,13 @@ pub(crate) fn save_locked(center: &Center, path: &Path) -> Result<(), String> {
     // Never write a store `load` would refuse, and never
     // clobber the existing store with one: check before any
     // temp file is created.
-    if center.items().len() > DEFAULT_MAX_ITEMS
-        || center.history().len() > DEFAULT_MAX_HISTORY
-        || center.permissions.len() > MAX_PERMISSIONS
-        || center.schedules.len() > 16
-    {
+    if exceeds_store_caps(center) {
         return Err(
             "center exceeds store format caps; refusing to save with silent truncation".into(),
         );
     }
     validate_saveable(center)?;
+    check_existing_store_entry(path)?;
     let text = serialize(center);
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(
@@ -1583,6 +1718,18 @@ enum StoreOpenError {
 fn open_store_file(path: &Path) -> Result<std::fs::File, StoreOpenError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         check_parent_components(parent).map_err(StoreOpenError::Other)?;
+    }
+    // Final-component symlink refused by name on every
+    // platform (Windows has no O_NOFOLLOW below; the unix
+    // no-follow open closes the race after this check).
+    if std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(StoreOpenError::Other(format!(
+            "store {} is a symlink; refusing to follow it",
+            path_label(path)
+        )));
     }
     // No-follow/non-blocking: a symlinked store is not read
     // through and a fifo refuses instead of blocking.
@@ -1799,7 +1946,9 @@ fn merge_keyed<T: Clone + PartialEq>(
 /// - both sides adding different rows under the same id (both
 ///   allocated from the same base) keeps both: the disk row
 ///   keeps the id it was already published under, the local
-///   row is reassigned a free id;
+///   row is reassigned a free id -- including the cross-kind
+///   case (local live item vs disk history row, or mirror),
+///   since items and history share one id space;
 /// - both sides modifying one live item keeps the newer
 ///   content (disk on a tie), with read/snooze merged;
 /// - permission conflicts merge restrictively (a block on
@@ -1810,18 +1959,39 @@ fn merge_keyed<T: Clone + PartialEq>(
 pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
     // Live items, with id-collision reassignment deferred
     // until history ids are known (one shared id space).
+    // Hash-indexed by id (first row wins, as `find` did):
+    // per-id linear rescans made merge quadratic on a full
+    // inbox/history, inside the store lock.
+    fn by_id<T>(rows: &[T], id: impl Fn(&T) -> u64) -> std::collections::HashMap<u64, &T> {
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            map.entry(id(row)).or_insert(row);
+        }
+        map
+    }
+    let (base_items, local_items, disk_items) = (
+        by_id(base.items(), |n| n.id),
+        by_id(local.items(), |n| n.id),
+        by_id(disk.items(), |n| n.id),
+    );
+    let (base_history, local_history, disk_history) = (
+        by_id(base.history(), |h| h.id),
+        by_id(local.history(), |h| h.id),
+        by_id(disk.history(), |h| h.id),
+    );
     let mut items: Vec<Notification> = Vec::new();
     let mut reassign_items: Vec<Notification> = Vec::new();
     let mut ids: Vec<u64> = Vec::new();
+    let mut seen_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for n in disk.items().iter().chain(local.items()).chain(base.items()) {
-        if !ids.contains(&n.id) {
+        if seen_ids.insert(n.id) {
             ids.push(n.id);
         }
     }
     for id in ids {
-        let b = base.items().iter().find(|n| n.id == id);
-        let l = local.items().iter().find(|n| n.id == id);
-        let d = disk.items().iter().find(|n| n.id == id);
+        let b = base_items.get(&id).copied();
+        let l = local_items.get(&id).copied();
+        let d = disk_items.get(&id).copied();
         match (b, l, d) {
             _ if l == d => {
                 if let Some(n) = l {
@@ -1863,20 +2033,21 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
     let mut history: Vec<HistoryEntry> = Vec::new();
     let mut reassign_history: Vec<HistoryEntry> = Vec::new();
     let mut hids: Vec<u64> = Vec::new();
+    let mut seen_hids: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for h in disk
         .history()
         .iter()
         .chain(local.history())
         .chain(base.history())
     {
-        if !hids.contains(&h.id) {
+        if seen_hids.insert(h.id) {
             hids.push(h.id);
         }
     }
     for id in hids {
-        let b = base.history().iter().find(|h| h.id == id);
-        let l = local.history().iter().find(|h| h.id == id);
-        let d = disk.history().iter().find(|h| h.id == id);
+        let b = base_history.get(&id).copied();
+        let l = local_history.get(&id).copied();
+        let d = disk_history.get(&id).copied();
         match (b, l, d) {
             _ if l == d => {
                 if let Some(h) = l {
@@ -1903,7 +2074,7 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
         }
     }
     // Reassign colliding local rows to free ids.
-    let mut used: Vec<u64> = items
+    let mut used: std::collections::HashSet<u64> = items
         .iter()
         .map(|n| n.id)
         .chain(history.iter().map(|h| h.id))
@@ -1932,7 +2103,7 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
             }
         }
         let candidate = next_fresh;
-        used.push(candidate);
+        used.insert(candidate);
         next_fresh = next_fresh.saturating_add(1);
         candidate
     };
@@ -1946,6 +2117,67 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
         reassigned_old_ids.push(h.id);
         h.id = fresh_id();
         history.push(h);
+    }
+    // Cross-kind collision: one side added a live item under
+    // an id the other side allocated and already closed
+    // into history (local posts id 2; disk posts and
+    // dismisses id 2). Within-kind reassignment cannot see
+    // it, and the merged center would carry the id twice --
+    // restore drops the history copy and validate_saveable
+    // refuses every save, wedging StoreSync. The disk row
+    // keeps the published id; the local row is reassigned.
+    // When neither/both rows are disk's (hand-grown input),
+    // the live item keeps the id, as in restore.
+    let history_id_set: std::collections::HashSet<u64> = history.iter().map(|h| h.id).collect();
+    let cross_ids: Vec<u64> = items
+        .iter()
+        .map(|n| n.id)
+        .filter(|id| history_id_set.contains(id))
+        .collect();
+    // Index first occurrences once (chief0211): each cross
+    // id used to rescan items+history up to four times, so a
+    // hostile merged store with many cross-kind collisions
+    // cost O(cross * (items + history)). Queues per id keep
+    // the old find-first semantics exactly, including
+    // duplicate ids: the front entry is the one `find`
+    // would return, and it leaves the queue only when its
+    // id is reassigned (fresh ids never collide with an id
+    // still queued: `used` holds every id in play).
+    let mut item_queues: std::collections::HashMap<u64, std::collections::VecDeque<usize>> =
+        std::collections::HashMap::new();
+    for (i, n) in items.iter().enumerate() {
+        if history_id_set.contains(&n.id) {
+            item_queues.entry(n.id).or_default().push_back(i);
+        }
+    }
+    let mut history_queues: std::collections::HashMap<u64, std::collections::VecDeque<usize>> =
+        std::collections::HashMap::new();
+    for (i, h) in history.iter().enumerate() {
+        if item_queues.contains_key(&h.id) {
+            history_queues.entry(h.id).or_default().push_back(i);
+        }
+    }
+    for id in cross_ids {
+        let item_idx = item_queues.get(&id).and_then(|q| q.front().copied());
+        let history_idx = history_queues.get(&id).and_then(|q| q.front().copied());
+        let item_is_disk =
+            item_idx.is_some_and(|i| disk_items.get(&id).copied() == Some(&items[i]));
+        let history_is_disk =
+            history_idx.is_some_and(|i| disk_history.get(&id).copied() == Some(&history[i]));
+        if history_is_disk && !item_is_disk {
+            if let Some(i) = item_idx {
+                if let Some(q) = item_queues.get_mut(&id) {
+                    q.pop_front();
+                }
+                reassigned_old_ids.push(id);
+                items[i].id = fresh_id();
+            }
+        } else if let Some(i) = history_idx {
+            if let Some(q) = history_queues.get_mut(&id) {
+                q.pop_front();
+            }
+            history[i].id = fresh_id();
+        }
     }
     items.sort_by(|a, b| {
         b.created_unix
@@ -2004,7 +2236,7 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
         &base.permissions,
         &local.permissions,
         &disk.permissions,
-        |p| p.app_id.clone(),
+        |p| p.app_id.to_lowercase(),
         |l, d| AppPermission {
             app_id: d.app_id.clone(),
             app_name: d.app_name.clone(),
@@ -2146,9 +2378,10 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
     }
     merged.schedules = set;
     merged.digest = merge_digest(&base.digest, &local.digest, &disk.digest);
-    for old_id in reassigned_old_ids {
-        merged.digest.remove(old_id);
-    }
+    // Batched: digest.remove rescans the entry list per id.
+    merged
+        .digest
+        .remove_ids(&reassigned_old_ids.iter().copied().collect());
     merged.prune_digest_to_live();
     merged
 }
@@ -2266,6 +2499,16 @@ mod tests {
     const NOW: i64 = 1_797_372_330;
 
     #[test]
+    fn chief0041_history_off_contains_semantics() {
+        let empty: std::collections::HashSet<String> = std::collections::HashSet::new();
+        assert!(!history_off_contains(&empty, "Mail"));
+        let off: std::collections::HashSet<String> = ["mail".to_string()].into_iter().collect();
+        assert!(history_off_contains(&off, "MAIL"));
+        assert!(history_off_contains(&off, "mail"));
+        assert!(!history_off_contains(&off, "chat"));
+    }
+
+    #[test]
     fn roundtrip_demo_center() {
         let mut c = Center::default();
         seed_demo(&mut c, NOW);
@@ -2289,6 +2532,30 @@ mod tests {
             .unwrap();
         assert_eq!(with_actions.urgency, Urgency::Critical);
         assert_eq!(with_actions.actions.len(), 2);
+    }
+
+    #[test]
+    fn snoozing_old_item_still_saves_and_roundtrips() {
+        // Regression: snooze cap is a duration from the
+        // snooze action, not created+7d. Snoozing an item
+        // older than 7 days used to wedge every store save
+        // (validate_saveable refused the deadline load
+        // would have altered).
+        let dir =
+            std::env::temp_dir().join(format!("crabby-notify-oldsnooze-{}", std::process::id()));
+        let store = dir.join("notifications.crabby");
+        let mut c = Center::default();
+        let mut new = NewNotification::new("mail", "Mail", "Old", "b");
+        new.expires_in_secs = Some(0); // never expires
+        let id = c.post(new, NOW - 30 * 24 * 3600).unwrap().id.unwrap();
+        let until = c.snooze(id, 60, NOW).unwrap();
+        assert_eq!(until, NOW + 3600);
+        save(&c, &store).unwrap();
+        let back = load(&store).unwrap();
+        assert_eq!(back.items()[0].snoozed_until_unix, Some(until));
+        // And a second save of the loaded center works too.
+        save(&back, &store).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -3223,5 +3490,204 @@ mod third_pass_tests {
         let back = deserialize(&text).unwrap();
         assert!(back.digest.is_empty());
         assert!(!back.permission("mail").unwrap().keep_history);
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+    use crate::model::NewNotification;
+    const NOW: i64 = 1_797_372_330;
+
+    fn temp_store(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-notif-depth2-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("notifications.crabby")
+    }
+
+    #[test]
+    fn merge_cross_kind_id_collision_keeps_both_and_saves() {
+        // Local posts id 1 (live); disk posts and dismisses
+        // id 1 (history). Merged center must not carry id 1
+        // twice (restore dropped history, save refused).
+        let base = Center::default();
+        let mut local = base.clone();
+        local
+            .post(NewNotification::new("mail", "Mail", "Local live", "b"), NOW)
+            .unwrap();
+        let mut disk = base.clone();
+        let out = disk
+            .post(NewNotification::new("cal", "Cal", "Disk gone", "b"), NOW)
+            .unwrap();
+        assert!(disk.dismiss(out.id.unwrap(), NOW + 1));
+        let merged = merge_centers(&base, &local, &disk);
+        assert_eq!(merged.items().len(), 1);
+        assert_eq!(merged.history().len(), 1);
+        assert_ne!(merged.items()[0].id, merged.history()[0].id);
+        assert_eq!(merged.history()[0].id, 1, "disk row keeps published id");
+        let back = deserialize(&serialize(&merged)).unwrap();
+        assert_eq!(back.items().len(), 1);
+        assert_eq!(back.history().len(), 1);
+        let store = temp_store("cross");
+        save(&merged, &store).unwrap();
+        assert_eq!(load(&store).unwrap().history().len(), 1);
+        let _ = std::fs::remove_dir_all(store.parent().unwrap());
+
+        // Mirror: local history vs disk live item.
+        let merged = merge_centers(&base, &disk, &local);
+        assert_eq!(merged.items().len(), 1);
+        assert_eq!(merged.history().len(), 1);
+        assert_ne!(merged.items()[0].id, merged.history()[0].id);
+        assert_eq!(merged.items()[0].id, 1, "disk live item keeps its id");
+    }
+
+    #[test]
+    fn case_variant_rows_merge_restrictively_and_optouts_apply() {
+        let text = format!(
+            "{HEADER}\nfocus\toff\t1320\t420\t0\n\
+             app\tMAIL\tMail\t1\t1\t1\t1\n\
+             app\tmail\tMail\t0\t1\t1\t1\n\
+             digestoptout\tMaIl\n\
+             soundoff\tmail\n"
+        );
+        let c = deserialize(&text).unwrap();
+        assert_eq!(c.permissions.len(), 1);
+        let perm = c.permission("mail").unwrap();
+        assert!(!perm.allowed, "case-variant duplicate must merge AND");
+        assert!(!perm.digest, "case-variant opt-out must apply");
+        assert!(!perm.sound, "case-variant sound-off must apply");
+    }
+
+    #[test]
+    fn save_refuses_spoofed_permission_and_symlinked_store() {
+        let store = temp_store("spoof");
+        save(&Center::default(), &store).unwrap();
+        let before = std::fs::read(&store).unwrap();
+        let mut c = Center::default();
+        c.permissions.push(AppPermission {
+            app_id: "ma\u{200b}il".into(),
+            app_name: "Mail".into(),
+            allowed: false,
+            banners: true,
+            allow_in_focus: false,
+            keep_history: true,
+            digest: true,
+            sound: true,
+        });
+        assert!(
+            save(&c, &store).is_err(),
+            "spoofed app_id must not save as mail"
+        );
+        assert_eq!(std::fs::read(&store).unwrap(), before);
+        // Overlong display name would be truncated on write.
+        c.permissions[0].app_id = "mail".into();
+        c.permissions[0].app_name = "x".repeat(500);
+        assert!(save(&c, &store).is_err());
+        assert_eq!(std::fs::read(&store).unwrap(), before);
+        #[cfg(unix)]
+        {
+            let link = store.parent().unwrap().join("link.crabby");
+            std::os::unix::fs::symlink(&store, &link).unwrap();
+            assert!(save(&Center::default(), &link).is_err());
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "link itself must survive a refused save"
+            );
+            assert_eq!(std::fs::read(&store).unwrap(), before);
+        }
+        let _ = std::fs::remove_dir_all(store.parent().unwrap());
+    }
+
+    #[test]
+    fn transient_items_do_not_count_against_store_cap() {
+        let mut c = Center::default();
+        c.max_items = 10_000;
+        for i in 0..DEFAULT_MAX_ITEMS {
+            c.post(
+                NewNotification::new("mail", "Mail", format!("n{i}"), ""),
+                NOW,
+            )
+            .unwrap();
+        }
+        let mut transient = NewNotification::new("otp", "OTP", "code", "");
+        transient.transient = true;
+        c.post(transient, NOW).unwrap();
+        let store = temp_store("transient-cap");
+        save(&c, &store).unwrap();
+        assert_eq!(load(&store).unwrap().items().len(), DEFAULT_MAX_ITEMS);
+        let _ = std::fs::remove_dir_all(store.parent().unwrap());
+    }
+
+    #[test]
+    fn bounded_reason_label_and_action_flood() {
+        let reason = CloseReason::ActionInvoked("x".repeat(100_000));
+        assert!(reason_tag(&reason).len() < 200);
+        let label = path_label(Path::new(&"a".repeat(100_000)));
+        assert!(label.chars().count() <= 161);
+        // Comma-flooded action field: item skipped whole.
+        let actions = "a=1,".repeat(2_000);
+        let text = format!(
+            "{HEADER}\nfocus\toff\t1320\t420\t0\nitem\t1\tmail\tMail\tHi\tb\t1\t\t\t{actions}\t{NOW}\t\t0\t\tlocal\n"
+        );
+        assert!(deserialize(&text).unwrap().items().is_empty());
+        // Duplicate-heavy store near the line cap still loads
+        // with first-valid-row semantics.
+        let mut text = format!("{HEADER}\nfocus\toff\t1320\t420\t0\n");
+        for _ in 0..2_000 {
+            text.push_str(&format!(
+                "item\t1\tmail\tMail\tHi\tb\t1\t\t\t\t{NOW}\t\t0\t\tlocal\n"
+            ));
+            text.push_str("digestoptout\tmail\n");
+        }
+        let c = deserialize(&text).unwrap();
+        assert_eq!(c.items().len(), 1);
+    }
+
+    #[test]
+    fn chief0211_merge_many_cross_kind_collisions() {
+        // Every local live id collides with a disk history
+        // id: disk history keeps its published ids, local
+        // items are all reassigned to fresh unique ids, and
+        // the merged center round-trips.
+        let base = Center::default();
+        let mut local = base.clone();
+        let mut disk = base.clone();
+        for i in 0..40 {
+            local
+                .post(
+                    NewNotification::new("mail", "Mail", &format!("Local {i}"), "b"),
+                    NOW,
+                )
+                .unwrap();
+            let out = disk
+                .post(
+                    NewNotification::new("cal", "Cal", &format!("Disk {i}"), "b"),
+                    NOW,
+                )
+                .unwrap();
+            assert!(disk.dismiss(out.id.unwrap(), NOW + 1));
+        }
+        let merged = merge_centers(&base, &local, &disk);
+        assert_eq!(merged.items().len(), 40);
+        assert_eq!(merged.history().len(), 40);
+        let item_ids: std::collections::HashSet<u64> =
+            merged.items().iter().map(|n| n.id).collect();
+        let history_ids: std::collections::HashSet<u64> =
+            merged.history().iter().map(|h| h.id).collect();
+        assert_eq!(item_ids.len(), 40, "reassigned ids unique");
+        assert!(item_ids.is_disjoint(&history_ids), "no id carried twice");
+        assert_eq!(
+            history_ids,
+            (1..=40).collect::<std::collections::HashSet<u64>>(),
+            "disk history keeps published ids"
+        );
+        let back = deserialize(&serialize(&merged)).unwrap();
+        assert_eq!(back.items().len(), 40);
+        assert_eq!(back.history().len(), 40);
     }
 }

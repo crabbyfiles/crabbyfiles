@@ -61,6 +61,15 @@ pub const MAX_NOTIFICATION_ITEMS: usize = 5;
 pub const MAX_NOTIFICATION_URL_CHARS: usize = 262_144;
 /// Persisted notification state size cap.
 pub const MAX_NOTIFICATION_STATE_BYTES: usize = 4 * 1024 * 1024;
+/// Total stored notification bytes (field bytes plus a
+/// per-notification framing allowance). Count caps alone
+/// allowed ~1.3M chars of image URLs per notification
+/// (icon + mask + image + button icons) times 1,000 live
+/// notifications: gigabytes resident, and a saved state
+/// far past the state cap that could never reload. The
+/// budget keeps issued state inside the state cap with
+/// room for the permission map and framing.
+pub const MAX_NOTIFICATIONS_TOTAL_BYTES: usize = MAX_NOTIFICATION_STATE_BYTES - 256 * 1024;
 const MAX_EVENT_TIME_MS: u64 = 253_402_300_799_999;
 
 /// Chrome's `TemplateType`, in Chrome's spelling.
@@ -207,7 +216,7 @@ fn check_text(
     max_chars: usize,
     allow_newline: bool,
 ) -> Result<(), String> {
-    if value.chars().count() > max_chars {
+    if value.chars().take(max_chars + 1).count() > max_chars {
         return Err(format!("{what} exceeds the {max_chars}-character cap"));
     }
     for ch in value.chars() {
@@ -239,7 +248,9 @@ fn check_relative_path(path: &str, what: &str) -> Result<(), String> {
 }
 
 fn check_image_url(extension_id: &str, url: &str, what: &str) -> Result<(), String> {
-    if url.is_empty() || url.chars().count() > MAX_NOTIFICATION_URL_CHARS {
+    if url.is_empty()
+        || url.chars().take(MAX_NOTIFICATION_URL_CHARS + 1).count() > MAX_NOTIFICATION_URL_CHARS
+    {
         return Err(format!("{what} is empty or past the URL cap"));
     }
     if url
@@ -388,6 +399,39 @@ fn validate_resolved(n: &ExtNotification) -> Result<(), String> {
     Ok(())
 }
 
+/// Stored size of one notification: every string field's
+/// bytes plus a framing allowance covering the
+/// length-prefixed serialization of its scalar fields.
+fn notification_bytes(n: &ExtNotification) -> usize {
+    let mut total = 512usize;
+    let mut add = |text: &str| total = total.saturating_add(text.len());
+    add(&n.extension_id);
+    add(&n.id);
+    add(&n.icon_url);
+    if let Some(mask) = &n.app_icon_mask_url {
+        add(mask);
+    }
+    add(&n.title);
+    add(&n.message);
+    if let Some(context) = &n.context_message {
+        add(context);
+    }
+    for button in &n.buttons {
+        add(&button.title);
+        if let Some(icon) = &button.icon_url {
+            add(icon);
+        }
+    }
+    if let Some(image) = &n.image_url {
+        add(image);
+    }
+    for item in &n.items {
+        add(&item.title);
+        add(&item.message);
+    }
+    total
+}
+
 /// Live notifications keyed by (extension, ID), plus
 /// per-extension permission levels.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -430,17 +474,32 @@ impl ExtensionNotifications {
             .unwrap_or(NotificationPermissionLevel::Granted)
     }
 
-    fn generate_id(&mut self, extension_id: &str) -> String {
+    /// `None` when the counter is exhausted and its last
+    /// candidate is taken: saturating at u64::MAX and
+    /// retrying the same candidate looped forever on
+    /// crafted state carrying next_generated = MAX with
+    /// that id live.
+    fn generate_id(&mut self, extension_id: &str) -> Option<String> {
         loop {
             let candidate = format!("crabby-generated-{}", self.next_generated);
-            self.next_generated = self.next_generated.saturating_add(1).max(1);
-            if !self
+            let taken = self
                 .live
-                .contains_key(&(extension_id.to_string(), candidate.clone()))
-            {
-                return candidate;
+                .contains_key(&(extension_id.to_string(), candidate.clone()));
+            if self.next_generated == u64::MAX {
+                return if taken { None } else { Some(candidate) };
+            }
+            self.next_generated = self.next_generated.saturating_add(1).max(1);
+            if !taken {
+                return Some(candidate);
             }
         }
+    }
+
+    fn stored_bytes(&self) -> usize {
+        self.live
+            .values()
+            .map(notification_bytes)
+            .fold(0usize, usize::saturating_add)
     }
 
     /// Validation runs whole before anything is stored or
@@ -498,7 +557,9 @@ impl ExtensionNotifications {
         if self.permission_level(extension_id) == NotificationPermissionLevel::Denied {
             let id = match requested_id {
                 Some(id) => id,
-                None => self.generate_id(extension_id),
+                None => self
+                    .generate_id(extension_id)
+                    .ok_or_else(|| "notification id counter exhausted".to_string())?,
             };
             return Ok(NotificationCreateOutcome {
                 id,
@@ -508,10 +569,27 @@ impl ExtensionNotifications {
         }
         let id = match requested_id {
             Some(id) => id,
-            None => self.generate_id(extension_id),
+            None => self
+                .generate_id(extension_id)
+                .ok_or_else(|| "notification id counter exhausted".to_string())?,
         };
         let key = (extension_id.to_string(), id.clone());
         let replaced = self.live.contains_key(&key);
+        // Byte budget binds replacements too (a small
+        // notification must not be swapped for a huge one
+        // past the budget), credited with the bytes it frees.
+        notification.id = id.clone();
+        let freed = self.live.get(&key).map(notification_bytes).unwrap_or(0);
+        if self
+            .stored_bytes()
+            .saturating_sub(freed)
+            .saturating_add(notification_bytes(&notification))
+            > MAX_NOTIFICATIONS_TOTAL_BYTES
+        {
+            return Err(format!(
+                "notification byte budget exceeded ({MAX_NOTIFICATIONS_TOTAL_BYTES} bytes total)"
+            ));
+        }
         if !replaced {
             if self.count_for(extension_id) >= MAX_NOTIFICATIONS_PER_EXTENSION {
                 return Err(format!(
@@ -524,7 +602,6 @@ impl ExtensionNotifications {
                 ));
             }
         }
-        notification.id = id.clone();
         self.live.insert(key, notification);
         Ok(NotificationCreateOutcome {
             id,
@@ -592,6 +669,17 @@ impl ExtensionNotifications {
         }
         merged.updated_ms = now_ms;
         validate_resolved(&merged)?;
+        let freed = self.live.get(&key).map(notification_bytes).unwrap_or(0);
+        if self
+            .stored_bytes()
+            .saturating_sub(freed)
+            .saturating_add(notification_bytes(&merged))
+            > MAX_NOTIFICATIONS_TOTAL_BYTES
+        {
+            return Err(format!(
+                "notification byte budget exceeded ({MAX_NOTIFICATIONS_TOTAL_BYTES} bytes total)"
+            ));
+        }
         self.live.insert(key, merged);
         Ok(true)
     }
@@ -650,9 +738,20 @@ impl ExtensionNotifications {
         &mut self,
         extension_id: &str,
         level: NotificationPermissionLevel,
-    ) -> Vec<NotificationEvent> {
+    ) -> Result<Vec<NotificationEvent>, String> {
         if self.permission_level(extension_id) == level {
-            return Vec::new();
+            return Ok(Vec::new());
+        }
+        // The permission map is persisted with a count cap;
+        // distinct extensions could grow it past reloadable
+        // state. Refuse a new entry at the cap by name
+        // rather than silently not storing the level.
+        if !self.permission.contains_key(extension_id)
+            && self.permission.len() >= MAX_NOTIFICATIONS_TOTAL
+        {
+            return Err(format!(
+                "notification permission cap exceeded ({MAX_NOTIFICATIONS_TOTAL} extensions)"
+            ));
         }
         let mut events = Vec::new();
         if level == NotificationPermissionLevel::Denied {
@@ -669,7 +768,7 @@ impl ExtensionNotifications {
         }
         self.permission.insert(extension_id.to_string(), level);
         events.push(NotificationEvent::PermissionLevelChanged { level });
-        events
+        Ok(events)
     }
 
     pub fn forget_extension(&mut self, extension_id: &str) {
@@ -994,5 +1093,59 @@ mod tests {
         assert!(ExtensionNotifications::from_state(&state.replacen("basic", "bogus", 1)).is_err());
         assert!(ExtensionNotifications::from_state(&format!("{state}x")).is_err());
         assert!(ExtensionNotifications::from_state("CRABBY-NOTIFICATIONS 1\n").is_err());
+    }
+
+    #[test]
+    fn chief1011_notification_byte_budget_and_id_exhaustion() {
+        let a = unpacked_extension_id("/ext/a");
+        // Image-URL-heavy notifications hit the byte budget
+        // long before the count cap, and issued state stays
+        // reloadable.
+        let mut store = ExtensionNotifications::new();
+        let mut big = options();
+        big.icon_url = Some(format!(
+            "data:image/png;base64,{}",
+            "A".repeat(MAX_NOTIFICATION_URL_CHARS - 32)
+        ));
+        let mut created = 0usize;
+        loop {
+            match store.create(&a, Some(&format!("n{created}")), &big, 10) {
+                Ok(_) => created += 1,
+                Err(err) => {
+                    assert!(err.contains("byte budget"), "{err}");
+                    break;
+                }
+            }
+            assert!(created < MAX_NOTIFICATIONS_PER_EXTENSION);
+        }
+        assert!(created > 0 && created < MAX_NOTIFICATIONS_PER_EXTENSION);
+        let saved = store.save_state();
+        assert!(saved.len() <= MAX_NOTIFICATION_STATE_BYTES);
+        assert!(ExtensionNotifications::from_state(&saved).is_ok());
+        // Generated-id counter at MAX with that id taken:
+        // refuse, never loop.
+        let mut store = ExtensionNotifications::new();
+        store.next_generated = u64::MAX;
+        store
+            .create(
+                &a,
+                Some(&format!("crabby-generated-{}", u64::MAX)),
+                &options(),
+                10,
+            )
+            .unwrap();
+        assert!(store.create(&a, None, &options(), 11).is_err());
+        // Permission map cap refuses a new extension by name.
+        let mut store = ExtensionNotifications::new();
+        for i in 0..MAX_NOTIFICATIONS_TOTAL {
+            let ext = unpacked_extension_id(&format!("/ext/{i}"));
+            store
+                .set_permission_level(&ext, NotificationPermissionLevel::Denied)
+                .unwrap();
+        }
+        let extra = unpacked_extension_id("/ext/extra");
+        assert!(store
+            .set_permission_level(&extra, NotificationPermissionLevel::Denied)
+            .is_err());
     }
 }

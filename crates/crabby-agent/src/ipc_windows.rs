@@ -167,7 +167,7 @@ extern "system" {
 }
 
 fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+    foundation::text::wide(s)
 }
 
 fn last_error(context: &str) -> io::Error {

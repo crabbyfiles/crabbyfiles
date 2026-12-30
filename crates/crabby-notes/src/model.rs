@@ -274,19 +274,8 @@ impl ReminderRepeat {
 
 /// `(year, month, day, seconds_of_day)` in UTC for a Unix time.
 pub fn civil_from_unix(at: i64) -> (i64, u32, u8, i64) {
-    let days = at.div_euclid(86_400);
-    let secs = at.rem_euclid(86_400);
-    // Howard Hinnant's civil-from-days algorithm.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if month <= 2 { y + 1 } else { y }, month, day, secs)
+    let (year, month, day) = foundation::time::civil_from_days(at.div_euclid(86_400));
+    (year, month, day as u8, at.rem_euclid(86_400))
 }
 
 pub fn unix_from_civil(year: i64, month: u32, day: u32, secs: i64) -> Option<i64> {
@@ -297,29 +286,13 @@ pub fn unix_from_civil(year: i64, month: u32, day: u32, secs: i64) -> Option<i64
     {
         return None;
     }
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let mp = if month > 2 {
-        i64::from(month) - 3
-    } else {
-        i64::from(month) + 9
-    };
-    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    (era * 146_097 + doe - 719_468)
+    foundation::time::days_from_civil(year, month, day)
         .checked_mul(86_400)?
         .checked_add(secs)
 }
 
 pub fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
-        2 => 28,
-        _ => 0,
-    }
+    foundation::time::days_in_month(year, month)
 }
 
 /// Where a note's reminder stands relative to `now`.
@@ -395,7 +368,7 @@ impl Note {
             Some(r) if r.at < now && r.at.div_euclid(86_400) < now.div_euclid(86_400) => {
                 ReminderState::Overdue
             }
-            Some(r) if r.at <= now + 86_400 => ReminderState::DueSoon,
+            Some(r) if r.at <= now.saturating_add(86_400) => ReminderState::DueSoon,
             Some(_) => ReminderState::Upcoming,
         }
     }
@@ -526,25 +499,47 @@ pub fn diff_bodies(old: &str, new: &str) -> RevisionDiff {
         diff.added = new_mid.iter().map(|l| l.to_string()).collect();
         return diff;
     }
-    // LCS lengths table over the middles.
+    // LCS lengths table over the middles. Lines are
+    // interned to ids first (each line hashed once):
+    // comparing line bytes per DP cell made the cell
+    // cap meaningless for long lines -- 2,000 x 2,000
+    // 8 KiB lines sharing a prefix compared gigabytes.
+    // The table is one flat buffer: a Vec of row Vecs
+    // allocated once per old line (millions of
+    // allocations for a tall, narrow diff).
     let (n, m) = (old_mid.len(), new_mid.len());
-    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    let mut line_ids: std::collections::HashMap<&str, u32> =
+        std::collections::HashMap::with_capacity(n + m);
+    fn intern<'a>(line_ids: &mut std::collections::HashMap<&'a str, u32>, line: &'a str) -> u32 {
+        let next = line_ids.len() as u32;
+        *line_ids.entry(line).or_insert(next)
+    }
+    let old_ids: Vec<u32> = old_mid
+        .iter()
+        .map(|line| intern(&mut line_ids, line))
+        .collect();
+    let new_ids: Vec<u32> = new_mid
+        .iter()
+        .map(|line| intern(&mut line_ids, line))
+        .collect();
+    let width = m + 1;
+    let mut dp = vec![0u32; (n + 1) * width];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            dp[i][j] = if old_mid[i] == new_mid[j] {
-                dp[i + 1][j + 1] + 1
+            dp[i * width + j] = if old_ids[i] == new_ids[j] {
+                dp[(i + 1) * width + j + 1] + 1
             } else {
-                dp[i + 1][j].max(dp[i][j + 1])
+                dp[(i + 1) * width + j].max(dp[i * width + j + 1])
             };
         }
     }
     let (mut i, mut j) = (0, 0);
     while i < n && j < m {
-        if old_mid[i] == new_mid[j] {
+        if old_ids[i] == new_ids[j] {
             diff.unchanged += 1;
             i += 1;
             j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
+        } else if dp[(i + 1) * width + j] >= dp[i * width + j + 1] {
             diff.removed.push(old_mid[i].to_string());
             i += 1;
         } else {
@@ -562,13 +557,18 @@ pub fn diff_bodies(old: &str, new: &str) -> RevisionDiff {
 /// Normalise a user-typed tag: trim, strip `#`, lowercase, collapse
 /// inner whitespace to `-`. Empty result means "not a tag".
 pub fn normalize_tag(raw: &str) -> String {
-    raw.trim()
-        .trim_start_matches('#')
-        .trim()
-        .to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("-")
+    // Stream the whitespace-join instead of collecting a Vec
+    // of parts; the whole-string lowercase stays (Unicode
+    // lowercasing is context-sensitive, e.g. final sigma).
+    let lowered = raw.trim().trim_start_matches('#').trim().to_lowercase();
+    let mut out = String::with_capacity(lowered.len());
+    for part in lowered.split_whitespace() {
+        if !out.is_empty() {
+            out.push('-');
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 /// Which slice of the store the note list shows.
@@ -832,6 +832,19 @@ impl Store {
         self.notebooks.iter().find(|n| n.id == id)
     }
 
+    /// First notebook name per id, for batch paths that
+    /// resolve a notebook name per note (export, search
+    /// index build, metadata search): `notebook()` per
+    /// note was notes x notebooks. First match wins, as
+    /// the linear find did.
+    pub(crate) fn notebook_name_index(&self) -> std::collections::HashMap<Id, &str> {
+        let mut index = std::collections::HashMap::with_capacity(self.notebooks.len());
+        for notebook in &self.notebooks {
+            index.entry(notebook.id).or_insert(notebook.name.as_str());
+        }
+        index
+    }
+
     pub fn rename_notebook(&mut self, id: Id, name: &str) -> bool {
         match self.notebooks.iter_mut().find(|n| n.id == id) {
             Some(nb) if !name.trim().is_empty() => {
@@ -876,8 +889,25 @@ impl Store {
         notebook_id: Option<Id>,
         now: i64,
     ) -> Id {
-        let id = self.alloc_id();
         let notebook_id = notebook_id.filter(|nb| self.notebook(*nb).is_some());
+        self.create_note_indexed(title, body, notebook_id, now)
+    }
+
+    /// [`Store::create_note`] for batch callers that already
+    /// resolved `notebook_id` against an index of existing
+    /// notebooks: re-scanning the notebook list per note
+    /// made batch import quadratic in notebook count. The
+    /// caller must pass only `None` or an id known to exist
+    /// (indexed or just created); appends the note last,
+    /// exactly as `create_note` does.
+    pub(crate) fn create_note_indexed(
+        &mut self,
+        title: &str,
+        body: &str,
+        notebook_id: Option<Id>,
+        now: i64,
+    ) -> Id {
+        let id = self.alloc_id();
         self.notes.push(Note {
             id,
             title: title.trim().to_string(),
@@ -983,7 +1013,10 @@ impl Store {
             .collect();
         if mine.len() > MAX_REVISIONS_PER_NOTE {
             mine.sort_unstable();
-            let drop: Vec<Id> = mine[..mine.len() - MAX_REVISIONS_PER_NOTE].to_vec();
+            let drop: std::collections::HashSet<Id> = mine[..mine.len() - MAX_REVISIONS_PER_NOTE]
+                .iter()
+                .copied()
+                .collect();
             self.revisions.retain(|r| !drop.contains(&r.id));
         }
         Some(id)
@@ -1283,11 +1316,23 @@ impl Store {
     }
 
     pub fn add_tag(&mut self, id: Id, raw: &str, now: i64) -> bool {
+        match self.notes.iter().position(|n| n.id == id) {
+            Some(position) => self.add_tag_at(position, raw, now),
+            None => false,
+        }
+    }
+
+    /// Position form of [`Store::add_tag`] for batch
+    /// callers that already hold the note's index (a
+    /// just-created note, an indexed merge): resolving the
+    /// id by linear find per tag made imports/merges
+    /// quadratic in library size.
+    pub(crate) fn add_tag_at(&mut self, position: usize, raw: &str, now: i64) -> bool {
         let tag = normalize_tag(raw);
         if tag.is_empty() {
             return false;
         }
-        match self.note_mut(id) {
+        match self.notes.get_mut(position) {
             Some(n) => {
                 if !n.tags.contains(&tag) {
                     n.tags.push(tag);
@@ -1318,15 +1363,19 @@ impl Store {
     /// trashed notes are excluded, so a tag carried only by such
     /// notes does not appear at all.
     pub fn tag_counts(&self) -> Vec<(String, usize)> {
-        let mut counts: Vec<(String, usize)> = Vec::new();
+        // Hash-count by borrowed tag instead of a linear scan
+        // per tag occurrence (quadratic in distinct tags);
+        // the final sort makes output order identical.
+        let mut by_tag: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for note in self.notes.iter().filter(|n| !n.trashed && !n.archived) {
             for tag in &note.tags {
-                match counts.iter_mut().find(|(t, _)| t == tag) {
-                    Some((_, c)) => *c += 1,
-                    None => counts.push((tag.clone(), 1)),
-                }
+                *by_tag.entry(tag.as_str()).or_default() += 1;
             }
         }
+        let mut counts: Vec<(String, usize)> = by_tag
+            .into_iter()
+            .map(|(t, c)| (t.to_string(), c))
+            .collect();
         counts.sort();
         counts
     }
@@ -1394,15 +1443,18 @@ impl Store {
     }
 
     pub fn empty_trash(&mut self) -> usize {
-        let purged: Vec<Id> = self
-            .notes
-            .iter()
-            .filter(|n| n.trashed)
-            .map(|n| n.id)
-            .collect();
+        // Set for the revision retain (duplicate trashed ids
+        // collapse for membership; count is of trashed
+        // notes, as before).
+        let mut purged: std::collections::HashSet<Id> = std::collections::HashSet::new();
+        let mut purged_count = 0usize;
+        for note in self.notes.iter().filter(|n| n.trashed) {
+            purged.insert(note.id);
+            purged_count += 1;
+        }
         self.notes.retain(|n| !n.trashed);
         self.revisions.retain(|r| !purged.contains(&r.note_id));
-        purged.len()
+        purged_count
     }
 
     /// Duplicate a note's current content. Revision history is not
@@ -1650,11 +1702,34 @@ impl Store {
         relative_path: &str,
         now: i64,
     ) -> Option<Id> {
-        if self.note(note_id).is_none() {
+        let position = self.notes.iter().position(|n| n.id == note_id)?;
+        self.add_attachment_at(
+            position,
+            file_name,
+            size_bytes,
+            sha256_hex,
+            relative_path,
+            now,
+        )
+    }
+
+    /// Position form of [`Store::add_attachment`]; see
+    /// [`Store::add_tag_at`] for why batch callers use it.
+    /// The new record is the note's last attachment.
+    pub(crate) fn add_attachment_at(
+        &mut self,
+        position: usize,
+        file_name: &str,
+        size_bytes: u64,
+        sha256_hex: Option<String>,
+        relative_path: &str,
+        now: i64,
+    ) -> Option<Id> {
+        if position >= self.notes.len() {
             return None;
         }
         let att_id = self.alloc_id();
-        let note = self.note_mut(note_id)?;
+        let note = &mut self.notes[position];
         note.attachments.push(Attachment {
             id: att_id,
             file_name: file_name.to_string(),
@@ -1787,9 +1862,14 @@ impl Store {
             stats.checklist_done += done;
             stats.checklist_total += total;
             stats.attachments += note.attachments.len();
-            stats.attachment_bytes = stats
-                .attachment_bytes
-                .saturating_add(note.attachments.iter().map(|a| a.size_bytes).sum::<u64>());
+            // Fold saturating per attachment: summing first
+            // would overflow before the outer saturating_add.
+            stats.attachment_bytes = note
+                .attachments
+                .iter()
+                .fold(stats.attachment_bytes, |acc, a| {
+                    acc.saturating_add(a.size_bytes)
+                });
         }
         stats
     }
@@ -1823,22 +1903,29 @@ impl Store {
             });
             return out;
         }
-        out.sort_by(|a, b| {
+        // TitleAsc lowercases each title once (index-decorated)
+        // instead of twice per sort comparison.
+        let lowered: Vec<String> = if order == SortOrder::TitleAsc {
+            out.iter()
+                .map(|n| n.display_title().to_lowercase())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut indexed: Vec<(usize, &Note)> = out.into_iter().enumerate().collect();
+        indexed.sort_by(|(ia, a), (ib, b)| {
             b.pinned
                 .cmp(&a.pinned)
                 .then(match order {
                     SortOrder::UpdatedDesc => b.updated_at.cmp(&a.updated_at),
                     SortOrder::CreatedDesc => b.created_at.cmp(&a.created_at),
-                    SortOrder::TitleAsc => a
-                        .display_title()
-                        .to_lowercase()
-                        .cmp(&b.display_title().to_lowercase()),
+                    SortOrder::TitleAsc => lowered[*ia].cmp(&lowered[*ib]),
                     SortOrder::WordsDesc => words[&b.id].cmp(&words[&a.id]),
                 })
                 .then(a.display_title().cmp(b.display_title()))
                 .then(a.id.cmp(&b.id))
         });
-        out
+        indexed.into_iter().map(|(_, n)| n).collect()
     }
 
     pub fn count(&self, view: &View) -> usize {
@@ -2168,6 +2255,34 @@ mod tests {
     }
 
     #[test]
+    fn chief1011_diff_long_lines_and_extreme_now() {
+        // Long shared-prefix lines: interning keeps the
+        // DP exact (moved line still detected) without
+        // per-cell byte compares.
+        let pad = "x".repeat(8_192);
+        let old = format!("{pad}a\n{pad}b\n{pad}c\n");
+        let new = format!("{pad}b\n{pad}a\n{pad}c\n");
+        let d = diff_bodies(&old, &new);
+        assert_eq!(d.unchanged, 2);
+        assert_eq!(d.removed.len() + d.added.len(), 2);
+        // Tall narrow diff: flat DP, exact wholesale-free
+        // result.
+        let old: String = (0..5_000).map(|i| format!("line {i}\n")).collect();
+        let new = old.replace("line 4999\n", "changed\n");
+        let d = diff_bodies(&old, &new);
+        assert_eq!(d.removed, vec!["line 4999".to_string()]);
+        assert_eq!(d.added, vec!["changed".to_string()]);
+        assert_eq!(d.unchanged, 4_999);
+        // Extreme now does not overflow reminder_state.
+        let mut store = Store::new();
+        let id = store.create_note("t", "b", None, 0);
+        store.notes[0].reminder = Some(Reminder::once(1_800_000_000));
+        let note = store.note(id).unwrap();
+        assert_eq!(note.reminder_state(i64::MAX), ReminderState::Overdue);
+        assert_eq!(note.reminder_state(i64::MIN), ReminderState::Upcoming);
+    }
+
+    #[test]
     fn diff_bodies_cases() {
         assert!(diff_bodies("a\nb\n", "a\nb\n").is_empty());
         let d = diff_bodies("a\nb\nc\n", "a\nx\nc\nd\n");
@@ -2299,6 +2414,29 @@ mod tests {
         assert_eq!(s.delete_tag("done", 400).notes_changed, 3);
         assert!(s.tag_counts().is_empty());
         assert_eq!(s.delete_tag("done", 500).notes_changed, 0);
+    }
+
+    #[test]
+    fn empty_trash_removes_only_trashed_revisions_and_counts_notes() {
+        let mut s = Store::new();
+        let live = s.create_note("Live", "keep", None, 100);
+        let gone1 = s.create_note("Gone1", "drop", None, 100);
+        let gone2 = s.create_note("Gone2", "drop", None, 100);
+        for id in [live, gone1, gone2] {
+            s.snapshot_revision(id, 110);
+            s.set_body(id, "edited", 120);
+            s.snapshot_revision(id, 130);
+        }
+        s.trash(gone1, 140);
+        s.trash(gone2, 140);
+        assert_eq!(s.empty_trash(), 2);
+        assert!(s.note(live).is_some());
+        assert!(s.note(gone1).is_none() && s.note(gone2).is_none());
+        assert!(
+            s.revisions.iter().all(|r| r.note_id == live),
+            "live revisions kept, trashed revisions gone"
+        );
+        assert_eq!(s.empty_trash(), 0, "second empty is a no-op");
     }
 
     #[test]

@@ -76,6 +76,8 @@ const CHECKPOINT_VERSION: u64 = 1;
 /// millions of files; anything larger is not a journal this
 /// build wrote.
 pub const MAX_CHECKPOINT_BYTES: u64 = 512 * 1024 * 1024;
+/// Most done records one checkpoint may carry.
+pub const MAX_CHECKPOINT_FILES: usize = 4_000_000;
 /// `sync_all` cadence: per-file flush, batched fsync. A power
 /// loss can lose the last batch of records; those files are
 /// simply re-ingested on resume (their chunks dedup), never
@@ -359,7 +361,8 @@ pub fn parse_checkpoint(text: &str) -> Result<Checkpoint> {
         let bad = |what: &str| {
             crate::BackupError::Invalid(format!("checkpoint line {}: {what}", lineno + 1))
         };
-        let parts: Vec<&str> = line.split('\t').collect();
+        // Bounded split: widest record is 6 fields.
+        let parts: Vec<&str> = line.split('\t').take(7).collect();
         match parts[0] {
             "crabby-backup-checkpoint" => {
                 if lineno != 0
@@ -373,8 +376,17 @@ pub fn parse_checkpoint(text: &str) -> Result<Checkpoint> {
                 if parts.len() != 2 {
                     return Err(bad("header record needs exactly one value"));
                 }
+                // Header caps before unescaping/copying:
+                // ids <=256, fingerprint is 64 hex chars.
+                let cap = if parts[0] == "fingerprint" { 64 } else { 256 };
+                if parts[1].len() > cap * 3 {
+                    return Err(bad("header value is over-long"));
+                }
                 let value =
                     unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                if value.len() > cap {
+                    return Err(bad("header value is over-long"));
+                }
                 let slot = match parts[0] {
                     "job" => &mut job_id,
                     "snapshot" => &mut snapshot_id,
@@ -393,8 +405,14 @@ pub fn parse_checkpoint(text: &str) -> Result<Checkpoint> {
                     Some(parse_canonical_u64(parts[1]).ok_or_else(|| bad("bad started value"))?);
             }
             "done" => {
+                if files.len() >= MAX_CHECKPOINT_FILES {
+                    return Err(bad("too many done records"));
+                }
                 if parts.len() != 6 {
                     return Err(bad("done record needs six fields"));
+                }
+                if parts[1].len() > 8192 * 3 {
+                    return Err(bad("bad file path"));
                 }
                 let rel_path =
                     unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;

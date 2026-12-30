@@ -90,7 +90,7 @@ impl SeededRng {
         splitmix_finalizer(self.0)
     }
     pub fn next_f64(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+        foundation::checksum::unit_f64(self.next_u64())
     }
     pub fn next_below(&mut self, n: usize) -> usize {
         if n <= 1 {

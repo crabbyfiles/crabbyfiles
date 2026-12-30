@@ -83,7 +83,7 @@
 //! against fixture byte streams and a fixture socket server
 //! in the tests below, not against Sway/Hyprland.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -151,8 +151,10 @@ const MAX_MESSAGES_PER_POLL: usize = 4096;
 const MAX_HANDLES: usize = 1024;
 /// An `app_id` longer than this cannot normalize into the
 /// seam identity anyway; store nothing rather than a large
-/// app-chosen string.
-const MAX_STORED_APP_ID_BYTES: usize = 4096;
+/// app-chosen string (1024 handles × a stored 4 KiB id, in
+/// both pending and committed copies, was pure amplification
+/// for an identity that publishes `none` either way).
+const MAX_STORED_APP_ID_BYTES: usize = crate::foreground::MAX_IDENTITY_BYTES;
 /// Server-allocated Wayland object ids start here; a handle
 /// id below it is in the client-allocated range and would
 /// collide with this client's own objects, so it is refused.
@@ -219,23 +221,48 @@ pub fn resolve_socket(
     display: Option<&str>,
     runtime_dir: Option<&Path>,
 ) -> Result<PathBuf, String> {
+    // Bounded preview for errors: the env value is not ours
+    // to echo whole into a log (a forged megabyte display
+    // name was scanned and Debug-escaped unbounded).
+    let preview = |d: &str| -> String { d.chars().take(32).collect() };
     // Exact display name (proof170): a set-but-empty/padded/
     // NBSP-bearing value is refused, not trimmed or defaulted.
+    // Length cap first, before any char scan: a socket path
+    // is bounded by SUN_LEN (~108) in practice, so 256 bytes
+    // is already generous for a name or an absolute path.
     if let Some(d) = display {
+        if d.len() > 256 {
+            return Err(format!(
+                "WAYLAND_DISPLAY {:?} is implausibly long ({} bytes)",
+                preview(d),
+                d.len()
+            ));
+        }
         if d.is_empty()
             || d.trim() != d
             || d.chars().any(|c| {
                 c.is_control() || crate::rules::is_format_char(c) || (c.is_whitespace() && c != ' ')
             })
         {
-            return Err(format!("WAYLAND_DISPLAY {d:?} is not an exact socket name"));
+            return Err(format!(
+                "WAYLAND_DISPLAY {:?} is not an exact socket name",
+                preview(d)
+            ));
         }
     }
     let display = display.unwrap_or("wayland-0");
     // An empty or relative runtime dir is not a trust
     // boundary: "" is a lexical prefix of every absolute
-    // path, and a relative dir resolves against cwd.
-    let runtime_dir = runtime_dir.filter(|r| r.is_absolute());
+    // path, and a relative dir resolves against cwd. A
+    // runtime dir with a `..` component escapes itself when
+    // a plain name is joined onto it, and the filesystem
+    // root is a prefix of every path, so neither is a
+    // session boundary either.
+    let runtime_dir = runtime_dir.filter(|r| {
+        r.is_absolute()
+            && r.parent().is_some()
+            && !r.components().any(|c| c == std::path::Component::ParentDir)
+    });
     let path = Path::new(display);
     // Rooted, not is_absolute: a Wayland socket path is a Unix
     // path (/run/user/...) even when this code is compiled for
@@ -243,8 +270,9 @@ pub fn resolve_socket(
     if path.has_root() {
         let runtime = runtime_dir.ok_or_else(|| {
             format!(
-                "WAYLAND_DISPLAY {display:?} is absolute but XDG_RUNTIME_DIR \
-                 is unset; refusing to dial outside a known runtime dir"
+                "WAYLAND_DISPLAY {:?} is absolute but XDG_RUNTIME_DIR \
+                 is unset; refusing to dial outside a known runtime dir",
+                preview(display)
             )
         })?;
         if !path.starts_with(runtime)
@@ -254,16 +282,17 @@ pub fn resolve_socket(
                 .any(|c| c == std::path::Component::ParentDir)
         {
             return Err(format!(
-                "WAYLAND_DISPLAY {display:?} is outside XDG_RUNTIME_DIR {}; \
+                "WAYLAND_DISPLAY {:?} is outside XDG_RUNTIME_DIR; \
                  refusing to dial it",
-                runtime.display()
+                preview(display)
             ));
         }
         return Ok(path.to_path_buf());
     }
     if display.contains(['/', '\\', ' ']) || display == "." || display == ".." {
         return Err(format!(
-            "WAYLAND_DISPLAY {display:?} is not a plain socket name"
+            "WAYLAND_DISPLAY {:?} is not a plain socket name",
+            preview(display)
         ));
     }
     let runtime = runtime_dir
@@ -345,6 +374,13 @@ pub struct ForegroundTracker {
     /// (zwlr) or silently downgrade to the ext list.
     zwlr_overflow: bool,
     ext_overflow: bool,
+    /// Every registry name advertised in the registry phase,
+    /// tracked or not: names are unique across *all*
+    /// globals, so a name first spent on an unrelated
+    /// interface must not be re-spent on the manager (the
+    /// bind would name the wrong global). Capped; past the
+    /// cap the handshake refuses rather than forgetting.
+    registry_names: BTreeSet<u32>,
     bound: Option<ToplevelProtocol>,
     bound_name: Option<u32>,
     handles: BTreeMap<u32, Toplevel>,
@@ -353,6 +389,9 @@ pub struct ForegroundTracker {
 /// Cap on stored duplicate advertisements per protocol;
 /// further duplicates are ignored, never stored.
 const MAX_GLOBAL_CANDIDATES: usize = 16;
+/// Cap on distinct registry names remembered in the
+/// registry phase (a real compositor advertises dozens).
+const MAX_REGISTRY_NAMES: usize = 1024;
 
 impl Default for ForegroundTracker {
     fn default() -> Self {
@@ -369,6 +408,7 @@ impl ForegroundTracker {
             ext: Vec::new(),
             zwlr_overflow: false,
             ext_overflow: false,
+            registry_names: BTreeSet::new(),
             bound: None,
             bound_name: None,
             handles: BTreeMap::new(),
@@ -603,18 +643,27 @@ impl ForegroundTracker {
                 let version = cur.u32()?;
                 cur.finish()?;
                 if self.phase == Phase::Registry {
-                    // Registry names are unique: a repeated
-                    // name is not a new global. Duplicates
-                    // under new names are kept in order so
-                    // selection/removal can promote the next
-                    // usable one; a version-0 duplicate never
-                    // replaces a usable advertisement.
-                    let known = self
-                        .zwlr
-                        .iter()
-                        .chain(self.ext.iter())
-                        .any(|(n, _)| *n == name);
-                    if !known {
+                    if name == 0 {
+                        return Err("compositor advertised a global with name 0; refusing".into());
+                    }
+                    // Registry names are unique across all
+                    // globals: a repeated name is not a new
+                    // global, even when its first use was an
+                    // interface we do not track (binding that
+                    // name would aim at the wrong global).
+                    // Duplicates under new names are kept in
+                    // order so selection/removal can promote
+                    // the next usable one; a version-0
+                    // duplicate never replaces a usable
+                    // advertisement.
+                    if !self.registry_names.contains(&name) {
+                        if self.registry_names.len() >= MAX_REGISTRY_NAMES {
+                            return Err(format!(
+                                "compositor advertised over {MAX_REGISTRY_NAMES} \
+                                 globals; refusing"
+                            ));
+                        }
+                        self.registry_names.insert(name);
                         let slot = if interface == MANAGER_INTERFACE {
                             Some((&mut self.zwlr, &mut self.zwlr_overflow))
                         } else if interface == EXT_LIST_INTERFACE {
@@ -645,6 +694,8 @@ impl ForegroundTracker {
                     // selected.
                     self.zwlr.retain(|(n, _)| *n != name);
                     self.ext.retain(|(n, _)| *n != name);
+                    // A withdrawn name may be re-advertised.
+                    self.registry_names.remove(&name);
                     return Ok(Feed::Continue);
                 }
                 // After binding, only removal of the bound
@@ -996,6 +1047,10 @@ impl WaylandForeground {
     pub fn connect(socket: &Path, timeout: Duration) -> Result<Self, String> {
         let stream = UnixStream::connect(socket)
             .map_err(|e| format!("cannot connect to Wayland socket {}: {e}", socket.display()))?;
+        // Cap like the WM client: an uncapped caller timeout
+        // overflowed the deadline / OS timeval instead of
+        // bounding the handshake.
+        let timeout = timeout.min(Duration::from_secs(3600));
         stream
             .set_write_timeout(Some(timeout))
             .map_err(|e| format!("cannot set Wayland socket timeouts: {e}"))?;
@@ -2477,5 +2532,43 @@ mod wm8_tests {
         global(&mut t, 201, EXT_LIST_INTERFACE, 1);
         assert!(t.feed(ID_SYNC1, 0, &0u32.to_ne_bytes()).is_ok());
         assert_eq!(t.protocol(), Some(ToplevelProtocol::ZwlrManager));
+    }
+    #[test]
+    fn registry_name_spent_on_unknown_interface_not_reused_for_manager() {
+        // Name 7 first names an untracked global; a second
+        // advertisement re-spending 7 on the zwlr manager is
+        // not a new global — binding 7 would aim at the
+        // wrong global. The ext list under a fresh name is
+        // the honest selection.
+        let mut t = ForegroundTracker::new();
+        global(&mut t, 7, "wl_seat", 7);
+        global(&mut t, 7, MANAGER_INTERFACE, 3);
+        global(&mut t, 8, EXT_LIST_INTERFACE, 1);
+        match t.feed(ID_SYNC1, 0, &0u32.to_ne_bytes()).unwrap() {
+            Feed::Bind { protocol, name, .. } => {
+                assert_eq!(protocol, ToplevelProtocol::ExtList);
+                assert_eq!(name, 8);
+            }
+            other => panic!("expected ext bind, got {other:?}"),
+        }
+        // Name 0 is never a bindable global.
+        let mut t = ForegroundTracker::new();
+        let mut body = Vec::new();
+        body.extend_from_slice(&0u32.to_ne_bytes());
+        push_string(&mut body, MANAGER_INTERFACE);
+        body.extend_from_slice(&3u32.to_ne_bytes());
+        assert!(t.feed(ID_REGISTRY, 0, &body).is_err());
+        assert_eq!(t.identity(), None);
+    }
+    #[test]
+    fn socket_resolution_caps_and_runtime_escape_refused() {
+        let huge = "w".repeat(1_000_000);
+        let err = resolve_socket(Some(&huge), Some(Path::new("/run/user/1000"))).unwrap_err();
+        assert!(err.len() < 200, "unbounded display echoed: {}", err.len());
+        // A runtime dir that escapes itself via `..`, and the
+        // root (a prefix of everything), are not boundaries.
+        assert!(resolve_socket(Some("wayland-0"), Some(Path::new("/run/user/../../etc"))).is_err());
+        assert!(resolve_socket(Some("wayland-0"), Some(Path::new("/"))).is_err());
+        assert!(resolve_socket(Some("/etc/wayland-0"), Some(Path::new("/"))).is_err());
     }
 }

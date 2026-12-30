@@ -40,6 +40,7 @@ use crate::availability::{merge_time_spans, TimeSpan};
 use crate::datetime::{Date, DateTime};
 use crate::ics::{escape_text, format_rrule, parse_ics_duration, parse_rrule, unescape_text};
 use crate::model::{Event, RecurrenceRule};
+use crate::tasks::merge_recurrence_dates;
 
 /// Bounds (Leap-2 discipline).
 pub const MAX_AVAILABILITY_DOCS: usize = 256;
@@ -616,29 +617,31 @@ pub fn parse_vavailability(text: &str) -> Vec<AvailabilityDoc> {
                     _ => push_extra(&mut p.extra, &line),
                 },
                 "EXDATE" | "RDATE" => {
-                    let parsed: Option<Vec<DateTime>> = value
-                        .split(',')
-                        .map(|v| {
-                            let start = v.trim().split('/').next().unwrap_or("");
-                            parse_ics_datetime(start)
-                        })
-                        .collect();
+                    // Count before parsing (see tasks.rs):
+                    // over-cap and unparseable lines both
+                    // stay verbatim in `extra`, without
+                    // materialising a hostile date list.
+                    let over_cap = p.exdates.len() + p.rdates.len() + value.split(',').count()
+                        > MAX_AVAILABILITY_DATES;
+                    let parsed: Option<Vec<DateTime>> = if over_cap {
+                        None
+                    } else {
+                        value
+                            .split(',')
+                            .map(|v| {
+                                let start = v.trim().split('/').next().unwrap_or("");
+                                parse_ics_datetime(start)
+                            })
+                            .collect()
+                    };
                     match parsed {
-                        Some(dates)
-                            if p.exdates.len() + p.rdates.len() + dates.len()
-                                <= MAX_AVAILABILITY_DATES =>
-                        {
+                        Some(dates) => {
                             let target = if name == "EXDATE" {
                                 &mut p.exdates
                             } else {
                                 &mut p.rdates
                             };
-                            for d in dates {
-                                if !target.contains(&d) {
-                                    target.push(d);
-                                }
-                            }
-                            target.sort();
+                            merge_recurrence_dates(target, dates);
                         }
                         _ => push_extra(&mut p.extra, &line),
                     }
@@ -823,6 +826,53 @@ mod tests {
         SUMMARY:Weekdays\\, office\r\nDTSTART;TZID=America/New_York:20261207T090000\r\n\
         DURATION:PT8H\r\nRRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR\r\n\
         EXDATE:20261225T090000\r\nEND:AVAILABLE\r\nEND:VAVAILABILITY\r\nEND:VCALENDAR\r\n";
+
+    #[test]
+    fn chief0641_availability_exdate_dedupe_and_over_cap_extra() {
+        let doc = "BEGIN:VCALENDAR\r\nBEGIN:VAVAILABILITY\r\nUID:a1\r\n\
+            BEGIN:AVAILABLE\r\nUID:p1\r\nDTSTART:20261207T090000\r\n\
+            DURATION:PT8H\r\n\
+            EXDATE:20261203T090000,20261201T090000,20261203T090000\r\n\
+            END:AVAILABLE\r\nEND:VAVAILABILITY\r\nEND:VCALENDAR\r\n";
+        let docs = parse_vavailability(doc);
+        assert_eq!(docs[0].periods[0].exdates.len(), 2);
+        assert!(docs[0].periods[0].exdates[0] < docs[0].periods[0].exdates[1]);
+        let many = vec!["20261201T090000"; MAX_AVAILABILITY_DATES + 1].join(",");
+        let doc = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VAVAILABILITY\r\nUID:a1\r\n\
+             BEGIN:AVAILABLE\r\nUID:p1\r\nDTSTART:20261207T090000\r\n\
+             DURATION:PT8H\r\nEXDATE:{many}\r\n\
+             END:AVAILABLE\r\nEND:VAVAILABILITY\r\nEND:VCALENDAR\r\n"
+        );
+        let docs = parse_vavailability(&doc);
+        assert!(docs[0].periods[0].exdates.is_empty());
+        assert!(
+            docs[0].periods[0]
+                .extra
+                .iter()
+                .any(|l| l.starts_with("EXDATE:")),
+            "over-cap line verbatim in extra"
+        );
+    }
+
+    #[test]
+    fn chief0741_availability_exdate_many_duplicate_lines() {
+        let mut doc = String::from(
+            "BEGIN:VCALENDAR\r\nBEGIN:VAVAILABILITY\r\nUID:a1\r\n\
+             BEGIN:AVAILABLE\r\nUID:p1\r\nDTSTART:20261207T090000\r\n\
+             DURATION:PT8H\r\nEXDATE:20261203T090000,20261201T090000\r\n",
+        );
+        for _ in 0..5_000 {
+            doc.push_str("EXDATE:20261201T090000,20261203T090000\r\n");
+        }
+        doc.push_str("RDATE:20261202T090000,20261202T090000\r\nEND:AVAILABLE\r\nEND:VAVAILABILITY\r\nEND:VCALENDAR\r\n");
+        let docs = parse_vavailability(&doc);
+        let period = &docs[0].periods[0];
+        assert_eq!(period.exdates.len(), 2);
+        assert!(period.exdates[0] < period.exdates[1]);
+        assert_eq!(period.rdates.len(), 1);
+        assert!(period.extra.is_empty(), "{:?}", period.extra);
+    }
 
     #[test]
     fn parses_rfc7953_document() {

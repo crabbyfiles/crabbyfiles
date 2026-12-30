@@ -533,11 +533,7 @@ fn unquote_json_str(s: &str) -> Option<String> {
 }
 
 fn parse_bool(v: &str) -> Option<bool> {
-    match v {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
+    foundation::text::parse_bool(v)
 }
 
 fn parse_uint(v: &str) -> Option<u64> {

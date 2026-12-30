@@ -22,12 +22,7 @@ pub const MAX_RSVP_ROWS: usize = 500;
 pub const MAX_ALTERNATIVES: usize = 20;
 
 fn clean(s: &str, max: usize) -> String {
-    s.chars()
-        .filter(|c| !c.is_control())
-        .take(max)
-        .collect::<String>()
-        .trim()
-        .to_string()
+    foundation::text::clean_line(s, max)
 }
 
 /// Busy spans (start,end) in epoch-as-UTC seconds for timed,

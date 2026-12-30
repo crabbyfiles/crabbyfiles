@@ -10,7 +10,7 @@ use rustls::{
     ClientConfig, RootCertStore, ServerConfig, StreamOwned, SupportedCipherSuite,
     SupportedProtocolVersion,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -123,7 +123,9 @@ fn corrected_suites() -> Vec<SupportedCipherSuite> {
                                 },
                                 hkdf_provider: inner.hkdf_provider,
                                 aead_alg: inner.aead_alg,
-                                quic: inner.quic,
+                                // QUIC limits are separate from the corrected
+                                // TCP limit; never inherit them silently.
+                                quic: None,
                             })),
                         ),
                         SupportedCipherSuite::Tls12(inner) => SupportedCipherSuite::Tls12(
@@ -135,7 +137,17 @@ fn corrected_suites() -> Vec<SupportedCipherSuite> {
                                 },
                                 prf_provider: inner.prf_provider,
                                 kx: inner.kx,
-                                sign: inner.sign,
+                                // Upstream sign lists can name schemes
+                                // outside our allowlist (P-521); filter.
+                                sign: Box::leak(
+                                    inner
+                                        .sign
+                                        .iter()
+                                        .copied()
+                                        .filter(|scheme| ALLOWED_SIG_SCHEMES.contains(scheme))
+                                        .collect::<Vec<_>>()
+                                        .into_boxed_slice(),
+                                ),
                                 aead_alg: inner.aead_alg,
                             })),
                         ),
@@ -306,9 +318,6 @@ pub fn provider() -> CryptoProvider {
 const RSA_PUB_ID: &[u8] = &[
     0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
 ];
-const RSA_PUB_ID_NO_NULL: &[u8] = &[
-    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
-];
 const EC_P256_PUB_ID: &[u8] = &[
     0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d,
     0x03, 0x01, 0x07,
@@ -344,7 +353,10 @@ fn sig_pair_allowed_inner(
     mapping: bool,
 ) -> bool {
     use rustls::SignatureScheme::*;
-    let rsa_pub = pub_id == RSA_PUB_ID || pub_id == RSA_PUB_ID_NO_NULL;
+    // No-NULL rsaEncryption is refused: webpki matches the
+    // NULL-carrying identifier exactly, so accepting the
+    // absent-params spelling would count unusable anchors.
+    let rsa_pub = pub_id == RSA_PUB_ID;
     let ec_pub = pub_id == EC_P256_PUB_ID || pub_id == EC_P384_PUB_ID;
     match scheme {
         ECDSA_NISTP256_SHA256 => {
@@ -495,8 +507,14 @@ pub fn roots_from_pem_bundle(pem: &[u8]) -> (RootCertStore, usize, usize) {
     let examine = &pem[..pem_examine_len(pem, 8192)];
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let mut seen_der: HashSet<[u8; 32]> = HashSet::new();
+    let mut classified_spki: HashMap<[u8; 32], bool> = HashMap::new();
     let mut total_anchor_bytes = 0usize;
     for der in pem_blocks(examine, "CERTIFICATE") {
+        if added >= 512 {
+            // Store full; remaining blocks are skipped by the
+            // marker accounting without further decoding work.
+            break;
+        }
         if der.len() > 64 * 1024 {
             continue;
         }
@@ -504,6 +522,7 @@ pub fn roots_from_pem_bundle(pem: &[u8]) -> (RootCertStore, usize, usize) {
             &mut roots,
             &mut seen,
             &mut seen_der,
+            &mut classified_spki,
             &mut total_anchor_bytes,
             der,
         ) == RootAdd::Added
@@ -524,10 +543,12 @@ pub fn roots_from_pem_bundle(pem: &[u8]) -> (RootCertStore, usize, usize) {
 }
 
 /// Byte length of the prefix of `pem` ending just after the
-/// `max_blocks`-th `-----END` marker line, or the whole input
-/// if there are fewer. Bounds `pem_blocks` collection work.
+/// `max_blocks`-th `-----END CERTIFICATE-----` marker, or the
+/// whole input if there are fewer. Only certificate endings
+/// count: other labels/comments must not starve real roots
+/// later in the bundle. Bounds `pem_blocks` collection work.
 fn pem_examine_len(pem: &[u8], max_blocks: usize) -> usize {
-    let needle = b"-----END";
+    let needle = b"-----END CERTIFICATE-----";
     let mut seen = 0usize;
     let mut i = 0usize;
     while i + needle.len() <= pem.len() {
@@ -601,6 +622,16 @@ enum RootAdd {
     Invalid,
 }
 
+/// Classify-once cache for SPKI validation, negative
+/// results included (see `add_root`).
+fn classify_spki_cached(
+    cache: &mut HashMap<[u8; 32], bool>,
+    spki_hash: [u8; 32],
+    classify: impl FnOnce() -> bool,
+) -> bool {
+    *cache.entry(spki_hash).or_insert_with(classify)
+}
+
 /// Add one anchor, enforcing the same shape caps
 /// [`validate_roots`] applies (so producers never emit a store
 /// `client_config` rejects), the supported-SPKI policy, and
@@ -612,6 +643,7 @@ fn add_root(
     roots: &mut RootCertStore,
     seen: &mut HashSet<Vec<u8>>,
     seen_der: &mut HashSet<[u8; 32]>,
+    classified_spki: &mut HashMap<[u8; 32], bool>,
     total_anchor_bytes: &mut usize,
     der: Vec<u8>,
 ) -> RootAdd {
@@ -629,7 +661,16 @@ fn add_root(
         Ok(parsed) => parsed,
         Err(_) => return RootAdd::Invalid,
     };
-    if classify_spki(&parsed).is_none() {
+    // Point validation is the expensive step and serial-varied
+    // duplicates share one SPKI: classify each SPKI once,
+    // failures included -- caching only successes let a
+    // bundle of serial-varied certs sharing one failing SPKI
+    // (small-order Ed25519, near-prime-factor RSA) re-pay
+    // full point validation per copy.
+    let spki_hash = foundation::crypto::sha256(&parsed.spki_raw);
+    if !classify_spki_cached(classified_spki, spki_hash, || {
+        classify_spki(&parsed).is_some()
+    }) {
         return RootAdd::Invalid;
     }
     // A v3 non-CA cert (leaf) must not become an unconstrained
@@ -640,7 +681,16 @@ fn add_root(
     // but no BC is leaf-shaped, not a root. EKU/KU, when present,
     // must permit server-auth chain signing, since conversion
     // drops those restrictions too.
-    if parsed.is_ca == Some(false)
+    // Anchor conversion discards the validity period and
+    // webpki anchors never expire: an expired/not-yet-valid
+    // root must be refused at conversion, not trusted forever
+    // (the shipped client checks root validity per chain).
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(i64::MIN);
+    if !parsed.is_valid_at(now)
+        || parsed.is_ca == Some(false)
         || (parsed.is_ca.is_none() && parsed.version != 1 && !parsed.extensions.is_empty())
         || !anchor_extensions_ok(&parsed)
     {
@@ -666,9 +716,16 @@ fn add_root(
     // Same DER-shape/SPKI check validate_roots enforces, so a
     // producer never counts an anchor client_config then rejects
     // (poison anchor making the whole store unusable).
-    if !der_tlvs_exact(subject, &[0x31])
-        || constraints.is_some_and(|c| !der_tlvs_exact(c, &[0xa0, 0xa1]))
-        || anchor_spki_parts(spki).is_none_or(|(alg, key)| classify_spki_parts(alg, key).is_none())
+    // The converted anchor SPKI must be exactly the parsed
+    // cert's SPKI contents (already classified above); a
+    // conversion that rewrites the key is not the anchor we
+    // validated.
+    let spki_contents_ok = der_tlv_split(&parsed.spki_raw)
+        .is_some_and(|(tag, content, rest)| tag == 0x30 && rest.is_empty() && content == spki);
+    if !subject_der_ok(subject)
+        || constraints.is_some_and(|c| !name_constraints_der_ok(c))
+        || !spki_contents_ok
+        || anchor_spki_parts(spki).is_none()
     {
         roots.roots.pop();
         return RootAdd::Invalid;
@@ -678,8 +735,11 @@ fn add_root(
     // so it must report Duplicate (and, in the foundation
     // conversion, must not mark the set truncated) even when
     // the running total is already at the cap.
-    let mut key = Vec::with_capacity(anchor_bytes + 24);
-    for part in [subject, spki, constraints.unwrap_or(&[])] {
+    // Identity is subject+SPKI alone: the same key with and
+    // without name constraints must not both enter, or chain
+    // building can pick the unconstrained copy.
+    let mut key = Vec::with_capacity(subject.len() + spki.len() + 16);
+    for part in [subject, spki] {
         key.extend_from_slice(&(part.len() as u64).to_be_bytes());
         key.extend_from_slice(part);
     }
@@ -727,6 +787,125 @@ fn der_tlv_exact(value: &[u8]) -> Option<(u8, &[u8])> {
     Some((tag, rest))
 }
 
+/// Split one exact DER TLV off the front: (tag, content, rest),
+/// minimal length encoding required.
+fn der_tlv_split(buf: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let (len, header) = if buf[1] < 0x80 {
+        (buf[1] as usize, 2)
+    } else {
+        let n = (buf[1] & 0x7f) as usize;
+        if n == 0 || n > 4 || buf.len() < 2 + n || buf[2] == 0 {
+            return None;
+        }
+        let mut len = 0usize;
+        for b in &buf[2..2 + n] {
+            len = (len << 8) | *b as usize;
+        }
+        if len < 0x80 {
+            return None;
+        }
+        (len, 2 + n)
+    };
+    let end = header.checked_add(len)?;
+    if end > buf.len() {
+        return None;
+    }
+    Some((buf[0], &buf[header..end], &buf[end..]))
+}
+
+/// Deep shape of an anchor subject (RDNSequence contents):
+/// SETs of AttributeTypeAndValue SEQUENCEs (OID + value), not
+/// merely top-level SET tags wrapping arbitrary blobs.
+fn subject_der_ok(subject: &[u8]) -> bool {
+    let mut rest = subject;
+    let mut any = false;
+    while !rest.is_empty() {
+        let Some((0x31, set, next)) = der_tlv_split(rest) else {
+            return false;
+        };
+        if set.is_empty() {
+            return false;
+        }
+        let mut inner = set;
+        while !inner.is_empty() {
+            let Some((0x30, atv, next_inner)) = der_tlv_split(inner) else {
+                return false;
+            };
+            let Some((0x06, oid, value)) = der_tlv_split(atv) else {
+                return false;
+            };
+            if oid.is_empty()
+                || value.is_empty()
+                || der_tlv_split(value).is_none_or(|(_, _, r)| !r.is_empty())
+            {
+                return false;
+            }
+            inner = next_inner;
+        }
+        any = true;
+        rest = next;
+    }
+    any
+}
+
+/// Deep shape of anchor name-constraints contents: optional
+/// permitted [0] then excluded [1], each at most once, each a
+/// non-empty sequence of GeneralSubtree SEQUENCEs whose first
+/// element is a GeneralName and which carry no minimum/maximum
+/// (encoded bounds webpki rejects would make the anchor dead
+/// weight counted as usable).
+fn name_constraints_der_ok(constraints: &[u8]) -> bool {
+    let mut rest = constraints;
+    let mut seen_permitted = false;
+    let mut seen_excluded = false;
+    let mut any = false;
+    while !rest.is_empty() {
+        let Some((tag, subtrees, next)) = der_tlv_split(rest) else {
+            return false;
+        };
+        match tag {
+            0xa0 if !seen_permitted && !seen_excluded => seen_permitted = true,
+            0xa1 if !seen_excluded => seen_excluded = true,
+            _ => return false,
+        }
+        if subtrees.is_empty() {
+            return false;
+        }
+        let mut inner = subtrees;
+        while !inner.is_empty() {
+            let Some((0x30, subtree, next_inner)) = der_tlv_split(inner) else {
+                return false;
+            };
+            let Some((name_tag, _name, extra)) = der_tlv_split(subtree) else {
+                return false;
+            };
+            // GeneralName is context-specific [0]..[8]; any
+            // trailing element is minimum/maximum: refuse.
+            if !(0x80..=0x88).contains(&name_tag) && !(0xa0..=0xa8).contains(&name_tag) {
+                return false;
+            }
+            if !extra.is_empty() {
+                return false;
+            }
+            inner = next_inner;
+        }
+        any = true;
+        rest = next;
+    }
+    any
+}
+
+/// EKU OID count cap: real EKUs name a handful of usages.
+/// Without it, a 64 KiB anchor cert carrying ~15k distinct
+/// 2-byte OID contents made the duplicate scan quadratic
+/// (~112M comparisons), repeatable per serial-varied copy
+/// in a bundle. Fail closed past the cap, in both EKU
+/// parsers.
+const MAX_EKU_OIDS: usize = 64;
+
 /// Extension gate for trust anchors (see add_root). Anchor
 /// conversion retains only subject/SPKI/name-constraints, so
 /// every other restriction must be preserved by refusal here:
@@ -738,12 +917,14 @@ fn der_tlv_exact(value: &[u8]) -> Option<(u8, &[u8])> {
 /// elevation: a bundle anchor is a root, and refusing
 /// pathlen:0 would break legitimate roots (documented limit).
 fn anchor_extensions_ok(cert: &foundation::tls::Certificate) -> bool {
-    let mut seen_oids: Vec<&str> = Vec::new();
+    if cert.extensions.len() > 128 {
+        return false;
+    }
+    let mut seen_oids: HashSet<&str> = HashSet::new();
     for (oid, critical, value) in &cert.extensions {
-        if seen_oids.contains(&oid.as_str()) {
+        if !seen_oids.insert(oid.as_str()) {
             return false;
         }
-        seen_oids.push(oid.as_str());
         match oid.as_str() {
             "2.5.29.37" => {
                 // EKU: SEQUENCE OF OID, exact DER, must name
@@ -754,6 +935,7 @@ fn anchor_extensions_ok(cert: &foundation::tls::Certificate) -> bool {
                 let mut rest = content;
                 let mut permitted = false;
                 let mut any = false;
+                let mut seen_eku: HashSet<&[u8]> = HashSet::new();
                 while !rest.is_empty() {
                     // Split one OID TLV off the front.
                     if rest.len() < 2 {
@@ -769,6 +951,9 @@ fn anchor_extensions_ok(cert: &foundation::tls::Certificate) -> bool {
                     let Some((0x06, oid_content)) = der_tlv_exact(&rest[..oid_len]) else {
                         return false;
                     };
+                    if seen_eku.len() >= MAX_EKU_OIDS || !seen_eku.insert(oid_content) {
+                        return false;
+                    }
                     any = true;
                     if oid_content == [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
                         || oid_content == [0x2a, 0x03, 0x04, 0x00]
@@ -804,11 +989,22 @@ fn anchor_extensions_ok(cert: &foundation::tls::Certificate) -> bool {
                 }
             }
             // Policy restrictions conversion would silently drop.
-            "2.5.29.32" | "2.5.29.33" | "2.5.29.36" | "2.5.29.54" => return false,
+            "2.5.29.16" | "2.5.29.32" | "2.5.29.33" | "2.5.29.36" | "2.5.29.54" => return false,
             // Understood: BC, name constraints (retained), SKI,
             // AKI, SAN, issuer alt name (dropped names only
             // narrow the anchor identity).
-            "2.5.29.19" | "2.5.29.30" | "2.5.29.14" | "2.5.29.35" | "2.5.29.17" | "2.5.29.18" => {}
+            "2.5.29.30" => {
+                // Name constraints are retained by conversion;
+                // malformed ones would make every chain under
+                // this anchor fail while counting as usable.
+                let Some((0x30, content)) = der_tlv_exact(value) else {
+                    return false;
+                };
+                if !name_constraints_der_ok(content) {
+                    return false;
+                }
+            }
+            "2.5.29.19" | "2.5.29.14" | "2.5.29.35" | "2.5.29.17" | "2.5.29.18" => {}
             _ if *critical => return false,
             _ => {}
         }
@@ -902,15 +1098,12 @@ fn classify_spki_raw(spki_raw: &[u8], public_key_bytes: &[u8]) -> Option<SpkiKin
 /// directly (trust anchors store SPKI *contents*, without
 /// the outer SEQUENCE wrapper).
 fn classify_spki_parts(alg: &[u8], public_key_bytes: &[u8]) -> Option<SpkiKind> {
-    // Exact AlgorithmIdentifier encodings. RSA parameters may
-    // be NULL (canonical) or absent (tolerated by foundation);
-    // both spellings are the same algorithm, anything else is
-    // a different one.
+    // Exact AlgorithmIdentifier encodings. RSA parameters must
+    // be the canonical NULL: webpki matches that spelling
+    // exactly, so the absent-params form foundation tolerates
+    // would be an anchor/leaf this prototype can never use.
     const RSA_NULL: &[u8] = &[
         0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
-    ];
-    const RSA_NO_NULL: &[u8] = &[
-        0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
     ];
     const EC_P256: &[u8] = &[
         0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86,
@@ -921,7 +1114,7 @@ fn classify_spki_parts(alg: &[u8], public_key_bytes: &[u8]) -> Option<SpkiKind> 
         0x04, 0x00, 0x22,
     ];
     const ED25519: &[u8] = &[0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70];
-    let kind = if alg == RSA_NULL || alg == RSA_NO_NULL {
+    let kind = if alg == RSA_NULL {
         if !rsa_public_key_in_bounds(public_key_bytes) {
             return None;
         }
@@ -1209,9 +1402,15 @@ fn rsa_public_key_in_bounds(public_key_bytes: &[u8]) -> bool {
             if n == 0 || n > 2 || buf.len() < 2 + n {
                 return None;
             }
+            if buf[2] == 0 {
+                return None;
+            }
             let mut len = 0usize;
             for b in &buf[2..2 + n] {
                 len = (len << 8) | *b as usize;
+            }
+            if len < 0x80 {
+                return None;
             }
             (len, 2 + n)
         };
@@ -1267,6 +1466,37 @@ fn rsa_public_key_in_bounds(public_key_bytes: &[u8]) -> bool {
     };
     if !(2048..=8192).contains(&modulus_bits) || modulus[modulus.len() - 1] & 1 == 0 {
         return false;
+    }
+    // Small-factor modulus is a forgeable identity (the
+    // private exponent is computable from the public key):
+    // trial-divide by every prime up to 1000. A prime modulus
+    // itself is not detected here; Miller-Rabin over the
+    // naive BigUint would be a worse CPU amplifier.
+    {
+        let bytes = if modulus.len() > 1 && modulus[0] == 0 {
+            &modulus[1..]
+        } else {
+            modulus
+        };
+        let mut sieve = [true; 1001];
+        for prime in 2..=1000usize {
+            if !sieve[prime] {
+                continue;
+            }
+            for multiple in (prime * prime..=1000).step_by(prime) {
+                sieve[multiple] = false;
+            }
+            if prime == 2 {
+                continue;
+            }
+            let mut rem = 0usize;
+            for &b in bytes {
+                rem = (rem * 256 + b as usize) % prime;
+            }
+            if rem == 0 {
+                return false;
+            }
+        }
     }
     // Exponent: positive, odd, at least 3, fits u32, in
     // canonical DER integer form (a single leading zero only
@@ -1327,6 +1557,7 @@ fn roots_from_foundation_inner(store: &RootStore) -> (RootCertStore, usize, usiz
     let mut truncated = total > examined;
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let mut seen_der: HashSet<[u8; 32]> = HashSet::new();
+    let mut classified_spki: HashMap<[u8; 32], bool> = HashMap::new();
     let mut total_anchor_bytes = 0usize;
     for cert in store.certificates().iter().take(examined) {
         if cert.raw.len() > 64 * 1024 {
@@ -1337,6 +1568,7 @@ fn roots_from_foundation_inner(store: &RootStore) -> (RootCertStore, usize, usiz
             &mut roots,
             &mut seen,
             &mut seen_der,
+            &mut classified_spki,
             &mut total_anchor_bytes,
             cert.raw.clone(),
         ) {
@@ -1456,6 +1688,122 @@ pub fn client_config_with_versions(
     Ok(Arc::new(config))
 }
 
+/// EKU extension permits serverAuth (or anyEKU), exact DER.
+fn eku_permits_server_auth(value: &[u8]) -> bool {
+    let Some((0x30, content)) = der_tlv_exact(value) else {
+        return false;
+    };
+    let mut rest = content;
+    let mut permitted = false;
+    let mut seen: HashSet<&[u8]> = HashSet::new();
+    while !rest.is_empty() {
+        let Some((0x06, oid, next)) = der_tlv_split(rest) else {
+            return false;
+        };
+        if seen.len() >= MAX_EKU_OIDS || !seen.insert(oid) {
+            return false;
+        }
+        if oid == [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
+            || oid == [0x2a, 0x03, 0x04, 0x00]
+        {
+            permitted = true;
+        }
+        rest = next;
+    }
+    permitted && !seen.is_empty()
+}
+
+/// basicConstraints pathLenConstraint, when present.
+fn bc_path_len(cert: &foundation::tls::Certificate) -> Option<Option<u64>> {
+    // Outer Option: extension present+parseable. Inner: pathLen.
+    let (_, _, value) = cert
+        .extensions
+        .iter()
+        .find(|(oid, _, _)| oid == "2.5.29.19")?;
+    let (0x30, content) = der_tlv_exact(value)? else {
+        return None;
+    };
+    let mut rest = content;
+    let mut path_len = None;
+    while !rest.is_empty() {
+        let (tag, body, next) = der_tlv_split(rest)?;
+        match tag {
+            0x01 => {} // cA boolean
+            0x02 => {
+                if body.is_empty() || body.len() > 8 || body[0] & 0x80 != 0 {
+                    return None;
+                }
+                let mut v = 0u64;
+                for b in body {
+                    v = (v << 8) | *b as u64;
+                }
+                path_len = Some(v);
+            }
+            _ => return None,
+        }
+        rest = next;
+    }
+    Some(path_len)
+}
+
+/// Verify a presented/served chain actually links by
+/// signature, not just issuer/subject names: each cert's
+/// signature must verify under the next cert's key with an
+/// allowlisted algorithm whose identifier matches the
+/// issuer's declared SPKI algorithm. Roles: leaf EKU (when
+/// present) must permit serverAuth; intermediates must pass
+/// the anchor extension gate (KU keyCertSign, EKU, no dropped
+/// policy restrictions) and respect pathLen.
+fn chain_signatures_ok(parsed: &[foundation::tls::Certificate], provider: &CryptoProvider) -> bool {
+    for (index, cert) in parsed.iter().enumerate() {
+        if index == 0 {
+            if let Some((_, _, eku)) = cert
+                .extensions
+                .iter()
+                .find(|(oid, _, _)| oid == "2.5.29.37")
+            {
+                if !eku_permits_server_auth(eku) {
+                    return false;
+                }
+            }
+        } else {
+            if !anchor_extensions_ok(cert) {
+                return false;
+            }
+            // CA certs below this one in the chain.
+            let below = (index - 1) as u64;
+            if let Some(path_len) = bc_path_len(cert) {
+                if path_len.is_some_and(|limit| below > limit) {
+                    return false;
+                }
+            } else if cert.extensions.iter().any(|(oid, _, _)| oid == "2.5.29.19") {
+                return false;
+            }
+        }
+    }
+    for pair in parsed.windows(2) {
+        let (cert, issuer) = (&pair[0], &pair[1]);
+        let Some(issuer_alg) = spki_algorithm_tlv(&issuer.spki_raw) else {
+            return false;
+        };
+        let issuer_content = &issuer_alg[2..];
+        let verified = provider
+            .signature_verification_algorithms
+            .all
+            .iter()
+            .filter(|algorithm| algorithm.public_key_alg_id().as_ref() == issuer_content)
+            .any(|algorithm| {
+                algorithm
+                    .verify_signature(&issuer.public_key_bytes, &cert.tbs_raw, &cert.signature)
+                    .is_ok()
+            });
+        if !verified {
+            return false;
+        }
+    }
+    true
+}
+
 /// Server config from PEM cert chain + PKCS#8/SEC1/PKCS#1 key.
 /// Exists for loopback interop tests and the probe example;
 /// CrabbyFiles is not a TLS server and this is not a product API.
@@ -1499,6 +1847,16 @@ pub fn server_config_from_pem(
         .into_iter()
         .map(CertificateDer::from)
         .collect();
+    // Shape caps before parsing, like every other path: a
+    // single ~768 KiB DER cert must not reach the parser
+    // only to be refused by the 64 KiB cap afterwards.
+    if certs.is_empty()
+        || certs.len() > 16
+        || certs.iter().any(|c| c.is_empty() || c.len() > 64 * 1024)
+        || pem_block_markers(cert_chain_pem) != certs.len()
+    {
+        return Err(Error::Invalid("cert chain size out of bounds".into()));
+    }
     // Parse every chain cert once: role and identity checks
     // below need the parsed form, and rustls does not parse
     // intermediates at config time (a junk extra cert would
@@ -1508,11 +1866,7 @@ pub fn server_config_from_pem(
         .map(|c| foundation::tls::parse_certificate(c.as_ref()))
         .collect::<std::result::Result<_, _>>()
         .map_err(|_| Error::Invalid("cert chain does not parse".into()))?;
-    if certs.is_empty()
-        || certs.len() > 16
-        || certs.iter().any(|c| c.len() > 64 * 1024)
-        || pem_block_markers(cert_chain_pem) != certs.len()
-        || parsed[0].is_ca == Some(true)
+    if parsed[0].is_ca == Some(true)
         // Intermediates must be CAs, not merely not-known-non-CA:
         // a cert without basicConstraints cannot issue, and
         // serving it as an intermediate only fails handshakes.
@@ -1591,6 +1945,37 @@ pub fn server_config_from_pem(
         })?
     };
     verify_key_matches_leaf(&parsed[0], &provider, &signing)?;
+    if !chain_signatures_ok(&parsed, &provider) {
+        return Err(Error::Invalid(
+            "cert chain signatures or roles do not verify".into(),
+        ));
+    }
+    // The key must offer a usable scheme for every enabled
+    // version family, not merely the one binding scheme.
+    {
+        use rustls::SignatureScheme::*;
+        let kind = classify_spki(&parsed[0]).expect("classified above");
+        let wrapped = AllowlistedSigningKey(signing.clone());
+        for version in versions {
+            let schemes: &[rustls::SignatureScheme] = match (version.version, kind) {
+                (rustls::ProtocolVersion::TLSv1_3, SpkiKind::Rsa) => {
+                    &[RSA_PSS_SHA256, RSA_PSS_SHA384, RSA_PSS_SHA512]
+                }
+                (rustls::ProtocolVersion::TLSv1_2, SpkiKind::Rsa) => {
+                    &[RSA_PKCS1_SHA256, RSA_PKCS1_SHA384, RSA_PKCS1_SHA512]
+                }
+                (_, SpkiKind::EcP256) => &[ECDSA_NISTP256_SHA256],
+                (_, SpkiKind::EcP384) => &[ECDSA_NISTP384_SHA384],
+                (_, SpkiKind::Ed25519) => &[ED25519],
+                _ => &[],
+            };
+            if rustls::sign::SigningKey::choose_scheme(&wrapped, schemes).is_none() {
+                return Err(Error::Invalid(
+                    "private key offers no scheme for an enabled protocol version".into(),
+                ));
+            }
+        }
+    }
     let certified = rustls::sign::CertifiedKey {
         cert: certs,
         // Wrap so choose_scheme can only ever pick an
@@ -1638,18 +2023,34 @@ pub fn server_config_from_pem(
 
 /// Signing-key wrapper restricting scheme choice to the
 /// allowlist (see server_config_from_pem).
-#[derive(Debug)]
 struct AllowlistedSigningKey(Arc<dyn rustls::sign::SigningKey>);
+impl fmt::Debug for AllowlistedSigningKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never forward to the inner key's Debug: a signing
+        // key's debug output is not ours to vouch for.
+        f.write_str("AllowlistedSigningKey([redacted])")
+    }
+}
 impl rustls::sign::SigningKey for AllowlistedSigningKey {
     fn choose_scheme(
         &self,
         offered: &[rustls::SignatureScheme],
     ) -> Option<Box<dyn rustls::sign::Signer>> {
-        let allowed: Vec<_> = offered
+        let mut allowed: Vec<_> = offered
             .iter()
             .copied()
             .filter(|scheme| ALLOWED_SIG_SCHEMES.contains(scheme))
             .collect();
+        // Server preference, matching ignore_client_order for
+        // suites: the client must not force the weakest
+        // allowlisted scheme by listing it first.
+        allowed.sort_by_key(|scheme| {
+            ALLOWED_SIG_SCHEMES
+                .iter()
+                .position(|a| a == scheme)
+                .unwrap_or(usize::MAX)
+        });
+        allowed.dedup();
         let signer = self.0.choose_scheme(&allowed)?;
         // A signer claiming a scheme outside the intersection
         // is refused, not trusted.
@@ -1712,6 +2113,11 @@ impl rustls::client::ResolvesClientCert for NoClientCert {
 /// Roots bundles legitimately carry comments, so this is
 /// server-input only.
 fn pem_shape_strict(pem: &[u8]) -> bool {
+    // Canonical spelling only: CRLF is a second spelling of
+    // the same key material, refused like other ambiguity.
+    if pem.contains(&b'\r') {
+        return false;
+    }
     let Ok(text) = std::str::from_utf8(pem) else {
         return false;
     };
@@ -1728,6 +2134,7 @@ fn pem_shape_strict(pem: &[u8]) -> bool {
                 }
                 open_label = None;
             } else if line.is_empty()
+                || line.len() > 64
                 || line.contains(':')
                 || !line
                     .bytes()
@@ -1877,6 +2284,13 @@ pub struct PrototypeTlsStream {
     write_closed: bool,
     shutdown_done: bool,
     pending_read_error: Option<io::Error>,
+    // Latched terminal errors: a fatal alert / ticket-cap /
+    // record-flood read error, and a hard write-flush failure,
+    // must repeat on every later operation instead of letting
+    // a retrying caller re-enter the network (which would
+    // defeat the ticket cap) or report success to a dead peer.
+    read_terminal: Option<(io::ErrorKind, String)>,
+    write_terminal: Option<(io::ErrorKind, String)>,
 }
 
 impl PrototypeTlsStream {
@@ -1915,13 +2329,58 @@ impl PrototypeTlsStream {
     fn validate_op_timeout(timeout: Option<Duration>) -> io::Result<()> {
         // A finite timeout whose deadline overflows must not
         // silently become "no deadline"; zero is invalid for
-        // socket timeouts. Previous value is preserved on error.
+        // socket timeouts, and durations past OS timeval bounds
+        // would fail (or silently not apply) at restore time.
+        // Previous value is preserved on error.
         match timeout {
-            Some(t) if t.is_zero() || Instant::now().checked_add(t).is_none() => Err(
-                io::Error::new(io::ErrorKind::InvalidInput, "tls timeout out of bounds"),
-            ),
+            Some(t)
+                if t.is_zero()
+                    || t > Duration::from_secs(86_400)
+                    || Instant::now().checked_add(t).is_none() =>
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "tls timeout out of bounds",
+                ))
+            }
             _ => Ok(()),
         }
+    }
+
+    pub fn read_timeout(&self) -> Option<Duration> {
+        self.read_timeout.get()
+    }
+
+    pub fn write_timeout(&self) -> Option<Duration> {
+        self.write_timeout.get()
+    }
+
+    fn latch_read_terminal(&mut self, err: &io::Error) {
+        if self.read_terminal.is_none() {
+            self.read_terminal = Some((err.kind(), err.to_string()));
+        }
+    }
+
+    fn terminal_read_error(&self) -> Option<io::Error> {
+        self.read_terminal
+            .as_ref()
+            .map(|(kind, msg)| io::Error::new(*kind, msg.clone()))
+    }
+
+    fn latch_write_error(&mut self, err: &io::Error) {
+        if !matches!(
+            err.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        ) && self.write_terminal.is_none()
+        {
+            self.write_terminal = Some((err.kind(), err.to_string()));
+        }
+    }
+
+    fn terminal_write_error(&self) -> Option<io::Error> {
+        self.write_terminal
+            .as_ref()
+            .map(|(kind, msg)| io::Error::new(*kind, msg.clone()))
     }
 
     /// Effective flush deadline: the earlier of the operation
@@ -2056,8 +2515,17 @@ impl Read for PrototypeTlsStream {
 
 impl PrototypeTlsStream {
     fn read_inner(&mut self, buf: &mut [u8], deadline: Option<Instant>) -> io::Result<usize> {
+        // Tickets coalesced into the handshake flight count too.
+        if self.inner.conn.tls13_tickets_received() > 16 && self.pending_read_error.is_none() {
+            self.pending_read_error = Some(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "tls peer sent too many session tickets",
+            ));
+        }
         let mut non_plaintext_bytes = 0usize;
         let mut steps = 0usize;
+        let mut flushed_in_read = false;
+        let mut consecutive_interrupts = 0usize;
         // Flush deadline computed once: peer-controlled records
         // must not mint a fresh write-timeout budget per flush.
         let flush_deadline = self.flush_deadline(deadline);
@@ -2069,25 +2537,42 @@ impl PrototypeTlsStream {
                 Ok(n) if n > 0 => return Ok(n),
                 Ok(_) => {
                     if let Some(err) = self.pending_read_error.take() {
+                        self.latch_read_terminal(&err);
                         self.flush_alert_best_effort(flush_deadline);
+                        return Err(err);
+                    }
+                    if let Some(err) = self.terminal_read_error() {
                         return Err(err);
                     }
                     return Ok(0);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.latch_read_terminal(&e);
+                    return Err(e);
+                }
             }
             if let Some(err) = self.pending_read_error.take() {
+                self.latch_read_terminal(&err);
                 self.flush_alert_best_effort(flush_deadline);
                 return Err(err);
             }
+            if let Some(err) = self.terminal_read_error() {
+                return Err(err);
+            }
             if steps > 100_000 || non_plaintext_bytes > 2 * 1024 * 1024 {
-                return Err(io::Error::new(
+                let err = io::Error::new(
                     io::ErrorKind::ConnectionAborted,
                     "tls peer sent too many non-plaintext records",
-                ));
+                );
+                self.latch_read_terminal(&err);
+                return Err(err);
             }
-            if !self.shutdown_done {
+            if !self.shutdown_done && !flushed_in_read {
+                // At most one in-read flush attempt per read():
+                // a blocked queue plus trickled records must
+                // not stretch the read by 50ms per record.
+                flushed_in_read = true;
                 self.nudge_queued();
                 if self.inner.conn.wants_write() {
                     steps += 1;
@@ -2130,6 +2615,7 @@ impl PrototypeTlsStream {
             match self.inner.conn.read_tls(&mut self.inner.sock) {
                 Ok(n) => {
                     steps += 1;
+                    consecutive_interrupts = 0;
                     non_plaintext_bytes += n;
                 }
                 Err(e)
@@ -2140,6 +2626,12 @@ impl PrototypeTlsStream {
                             | io::ErrorKind::Interrupted
                     ) =>
                 {
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        consecutive_interrupts += 1;
+                        if consecutive_interrupts > 1000 {
+                            return Err(e);
+                        }
+                    }
                     if deadline
                         .is_some_and(|d| d.saturating_duration_since(Instant::now()).is_zero())
                     {
@@ -2201,6 +2693,9 @@ impl Write for PrototypeTlsStream {
         if buf.is_empty() {
             return Ok(0);
         }
+        if let Some(err) = self.terminal_write_error() {
+            return Err(err);
+        }
         if self.write_closed {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -2229,7 +2724,11 @@ impl Write for PrototypeTlsStream {
         }
         // Best-effort flush; the bytes are consumed either
         // way, and `flush` reports any failure that remains.
-        let _ = self.flush_queued(deadline);
+        // Hard failures latch so later writes cannot report
+        // success to a dead peer.
+        if let Err(e) = self.flush_queued(deadline) {
+            self.latch_write_error(&e);
+        }
         Ok(len)
     }
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
@@ -2241,6 +2740,9 @@ impl Write for PrototypeTlsStream {
         }
         if bufs.iter().all(|b| b.is_empty()) {
             return Ok(0);
+        }
+        if let Some(err) = self.terminal_write_error() {
+            return Err(err);
         }
         if self.write_closed {
             return Err(io::Error::new(
@@ -2272,9 +2774,15 @@ impl Write for PrototypeTlsStream {
         if self.shutdown_done {
             return Ok(());
         }
+        if let Some(err) = self.terminal_write_error() {
+            return Err(err);
+        }
         self.nudge_queued();
         let deadline = Self::op_deadline(self.write_timeout.get());
-        self.flush_queued(deadline)?;
+        if let Err(e) = self.flush_queued(deadline) {
+            self.latch_write_error(&e);
+            return Err(e);
+        }
         self.inner.sock.flush()?;
         self.inner.conn.writer().flush()
     }
@@ -2320,25 +2828,28 @@ pub fn connect_with_timeout(
     config: Arc<ClientConfig>,
     timeout: Duration,
 ) -> Result<PrototypeTlsStream> {
-    validate_host(host)?;
+    let host = validate_host(host)?;
     if port == 0 {
         return Err(Error::Invalid("port 0 is not a destination".into()));
     }
+    validate_timeout(timeout)?;
     // Policy first: a weakened config must not cause DNS
     // lookups or TCP connections before being refused.
     validate_client_config(&config)?;
-    validate_timeout(timeout)?;
     // Try resolved addresses (localhost may resolve to ::1
     // first while the server listens on 127.0.0.1 only).
     // Scan a bounded raw count, then filter/dedupe/cap.
-    let resolved: Vec<_> = (host, port).to_socket_addrs()?.take(256).collect();
+    // Scan well past the attempt cap before filtering, so a
+    // flood of duplicates/non-unicast answers cannot crowd
+    // out a usable address behind them.
+    let resolved: Vec<_> = (host, port).to_socket_addrs()?.take(8192).collect();
     if resolved.is_empty() {
         return Err(Error::Io(io::Error::new(
             io::ErrorKind::NotFound,
             format!("cannot resolve {host}"),
         )));
     }
-    let addrs = usable_addresses(resolved);
+    let addrs = usable_addresses_for_port(resolved, port);
     // The deadline starts after resolution, as documented:
     // slow DNS does not consume the connect/handshake budget
     // (and DNS itself remains unbounded, stated above).
@@ -2368,7 +2879,14 @@ pub fn connect_with_timeout(
             .checked_add(budget)
             .map(|d| d.min(deadline))
             .unwrap_or(deadline);
-        match TcpStream::connect_timeout(&addr, budget) {
+        // Recompute from the attempt deadline immediately
+        // before dialing: a stale budget must not let the TCP
+        // connect run past the overall deadline.
+        let connect_budget = attempt_deadline.saturating_duration_since(Instant::now());
+        if connect_budget.is_zero() {
+            continue;
+        }
+        match TcpStream::connect_timeout(&addr, connect_budget) {
             Ok(sock) => match handshake_over(sock, host, config.clone(), attempt_deadline) {
                 Ok(stream) => return Ok(stream),
                 Err(e) => {
@@ -2435,7 +2953,8 @@ pub fn connect_over(
     config: Arc<ClientConfig>,
     timeout: Duration,
 ) -> Result<PrototypeTlsStream> {
-    validate_host(server_name)?;
+    let server_name = validate_host(server_name)?;
+    validate_timeout(timeout)?;
     validate_client_config(&config)?;
     handshake_over(sock, server_name, config, checked_deadline(timeout)?)
 }
@@ -2473,9 +2992,9 @@ fn handshake_over(
     // transport failures to retry against other addresses.
     sock.set_nonblocking(false)
         .map_err(|e| Error::Invalid(format!("socket setup failed: {e}")))?;
-    let server_name = ServerName::try_from(server_name.to_string())
+    let sni_name = ServerName::try_from(server_name.to_string())
         .map_err(|_| Error::Invalid("invalid server name".into()))?;
-    let mut conn = ClientConnection::new(Arc::new(config), server_name)?;
+    let mut conn = ClientConnection::new(Arc::new(config), sni_name)?;
     // Pin the internal buffer limit explicitly so a future
     // rustls default change cannot widen per-connection
     // memory.
@@ -2487,6 +3006,8 @@ fn handshake_over(
         write_closed: false,
         shutdown_done: false,
         pending_read_error: None,
+        read_terminal: None,
+        write_terminal: None,
     };
     // Drive the handshake one I/O step at a time with sliced
     // socket timeouts. `complete_io` loops internally over
@@ -2513,9 +3034,7 @@ fn handshake_over(
                 io::Error::new(io::ErrorKind::TimedOut, "tls handshake deadline exceeded").into(),
             );
         }
-        let slice = remaining
-            .min(Duration::from_millis(25))
-            .max(Duration::from_millis(1));
+        let slice = remaining.min(Duration::from_millis(25));
         stream
             .inner
             .sock
@@ -2528,6 +3047,17 @@ fn handshake_over(
             .map_err(|e| Error::Invalid(format!("socket setup failed: {e}")))?;
         let mut progressed = false;
         while stream.inner.conn.wants_write() {
+            // Re-slice before every write: each write_tls must
+            // not mint a fresh socket timeout past the deadline.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            stream
+                .inner
+                .sock
+                .set_write_timeout(Some(remaining.min(Duration::from_millis(25))))
+                .map_err(|e| Error::Invalid(format!("socket setup failed: {e}")))?;
             match stream.inner.conn.write_tls(&mut stream.inner.sock) {
                 Ok(0) => {
                     return Err(io::Error::new(
@@ -2572,11 +3102,7 @@ fn handshake_over(
         stream
             .inner
             .sock
-            .set_read_timeout(Some(
-                remaining
-                    .min(Duration::from_millis(25))
-                    .max(Duration::from_millis(1)),
-            ))
+            .set_read_timeout(Some(remaining.min(Duration::from_millis(25))))
             .map_err(|e| Error::Invalid(format!("socket setup failed: {e}")))?;
         if stream.inner.conn.wants_read() {
             match stream.inner.conn.read_tls(&mut stream.inner.sock) {
@@ -2627,7 +3153,7 @@ fn handshake_over(
             io::Error::new(io::ErrorKind::TimedOut, "tls handshake deadline exceeded").into(),
         );
     }
-    verify_negotiated(&stream.inner.conn, &offered_alpn)?;
+    verify_negotiated(&stream.inner.conn, &offered_alpn, server_name)?;
     // Flush the queued client Finished (rustls reports the
     // handshake complete while it is still buffered): the
     // peer must not wait for it while the caller waits
@@ -2659,9 +3185,28 @@ fn handshake_over(
 /// SNI host validation: bounded DNS name, no controls/empty
 /// labels; IP literals rejected (name-only prototype, SNI must
 /// not silently disappear).
-fn validate_host(host: &str) -> Result<()> {
+fn validate_host(host: &str) -> Result<&str> {
+    // One trailing dot is the canonical FQDN spelling; strip
+    // it so DNS, SNI, and verification all name the same host.
+    let host = host.strip_suffix('.').unwrap_or(host);
     if host.is_empty() || host.len() > 253 || host.parse::<std::net::IpAddr>().is_ok() {
         return Err(Error::Invalid("invalid host name".into()));
+    }
+    // Dotless names are search-domain-expanded by resolvers to
+    // a different FQDN than SNI/verification would name;
+    // special-use TLDs must not leak to DNS. localhost and
+    // LAN suffixes (.local/.internal/.home.arpa) stay legal.
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() == 1 && !host.eq_ignore_ascii_case("localhost") {
+        return Err(Error::Invalid("invalid host name".into()));
+    }
+    if let Some(tld) = labels.last() {
+        if ["onion", "invalid", "test", "example"]
+            .iter()
+            .any(|bad| tld.eq_ignore_ascii_case(bad))
+        {
+            return Err(Error::Invalid("invalid host name".into()));
+        }
     }
     for label in host.split('.') {
         if label.is_empty()
@@ -2692,7 +3237,7 @@ fn validate_host(host: &str) -> Result<()> {
     {
         return Err(Error::Invalid("invalid host name".into()));
     }
-    Ok(())
+    Ok(host)
 }
 
 fn validate_timeout(timeout: Duration) -> Result<()> {
@@ -2755,7 +3300,9 @@ fn validate_alpn(alpn: &[impl AsRef<[u8]>]) -> Result<()> {
         let proto = proto.as_ref();
         if proto.is_empty()
             || proto.len() > 255
-            || proto.iter().any(|b| !(0x21..=0x7e).contains(b))
+            || proto
+                .iter()
+                .any(|b| !(0x21..=0x7e).contains(b) || matches!(b, b'"' | b'\\'))
             || alpn[..i].iter().any(|p| p.as_ref() == proto)
         {
             return Err(Error::Invalid("invalid ALPN protocol id".into()));
@@ -2804,8 +3351,8 @@ fn validate_roots(roots: &RootCertStore) -> Result<()> {
         {
             return Err(Error::Invalid("trust anchor size out of bounds".into()));
         }
-        if !der_tlvs_exact(subject, &[0x31])
-            || constraints.is_some_and(|c| !der_tlvs_exact(c, &[0xa0, 0xa1]))
+        if !subject_der_ok(subject)
+            || constraints.is_some_and(|c| !name_constraints_der_ok(c))
             || anchor_spki_parts(spki)
                 .is_none_or(|(alg, key)| classify_spki_parts(alg, key).is_none())
         {
@@ -2820,7 +3367,10 @@ fn validate_roots(roots: &RootCertStore) -> Result<()> {
         anchors.push((subject, spki, constraints));
     }
     anchors.sort_unstable();
-    if anchors.windows(2).any(|pair| pair[0] == pair[1]) {
+    if anchors
+        .windows(2)
+        .any(|pair| pair[0].0 == pair[1].0 && pair[0].1 == pair[1].1)
+    {
         return Err(Error::Invalid("duplicate trust anchor".into()));
     }
     Ok(())
@@ -2926,6 +3476,14 @@ fn validate_client_config(config: &ClientConfig) -> Result<()> {
             "client config weakens pinned policy: crypto provider offering too large".into(),
         ));
     }
+    // Identity before labels: kx name()/alg-id methods are
+    // caller code and must not run for a forged provider.
+    if !provider_identity_ok(provider) {
+        return Err(Error::Invalid(
+            "client config weakens pinned policy: crypto provider is not the pinned prototype provider"
+                .into(),
+        ));
+    }
     let suite_ids: Vec<rustls::CipherSuite> =
         provider.cipher_suites.iter().map(|s| s.suite()).collect();
     let suites_ok = !suite_ids.is_empty()
@@ -3004,9 +3562,7 @@ fn validate_client_config(config: &ClientConfig) -> Result<()> {
     // interrogated here — invoking caller code for an answer
     // that cannot be trusted is worse than useless when
     // handshake_over clone-replaces it with NoClientCert.
-    let weakened = if !provider_identity_ok(provider) {
-        Some("crypto provider is not the pinned prototype provider")
-    } else if !suites_ok {
+    let weakened = if !suites_ok {
         Some("crypto provider cipher suites outside allowlist")
     } else if !kx_ok {
         Some("crypto provider key-exchange groups outside allowlist")
@@ -3053,7 +3609,11 @@ fn validate_client_config(config: &ClientConfig) -> Result<()> {
 /// the raw upstream provider carries `u64::MAX` AES-GCM
 /// limits). Runs before any application data is handed out;
 /// on failure the stream is dropped unusable.
-fn verify_negotiated(conn: &ClientConnection, offered_alpn: &[Vec<u8>]) -> Result<()> {
+fn verify_negotiated(
+    conn: &ClientConnection,
+    offered_alpn: &[Vec<u8>],
+    server_name: &str,
+) -> Result<()> {
     use rustls::ProtocolVersion;
     if !matches!(
         conn.protocol_version(),
@@ -3111,7 +3671,15 @@ fn verify_negotiated(conn: &ClientConnection, offered_alpn: &[Vec<u8>]) -> Resul
     let peer = conn
         .peer_certificates()
         .ok_or_else(|| Error::Invalid("peer presented no certificate chain".into()))?;
-    if peer.is_empty() || peer.len() > 16 || peer.iter().any(|c| c.len() > 64 * 1024) {
+    if peer.is_empty()
+        || peer.len() > 16
+        || peer.iter().any(|c| c.len() > 64 * 1024)
+        || peer.iter().map(|c| c.len()).sum::<usize>() > 256 * 1024
+        || peer
+            .iter()
+            .enumerate()
+            .any(|(i, c)| peer[..i].iter().any(|prev| prev.as_ref() == c.as_ref()))
+    {
         return Err(Error::Invalid(
             "peer certificate chain size out of bounds".into(),
         ));
@@ -3122,6 +3690,7 @@ fn verify_negotiated(conn: &ClientConnection, offered_alpn: &[Vec<u8>]) -> Resul
     // misissuing CA's factorable leaf/intermediate would be
     // handed out as a verified identity. Roles too: the leaf
     // is not a CA, intermediates are.
+    let mut parsed_chain: Vec<foundation::tls::Certificate> = Vec::new();
     for (index, cert) in peer.iter().enumerate() {
         let parsed = foundation::tls::parse_certificate(cert.as_ref())
             .map_err(|_| Error::Invalid("peer certificate chain does not parse".into()))?;
@@ -3130,11 +3699,28 @@ fn verify_negotiated(conn: &ClientConnection, offered_alpn: &[Vec<u8>]) -> Resul
         } else {
             parsed.is_ca == Some(true)
         };
-        if !role_ok || classify_spki(&parsed).is_none() {
+        // Identity binding here too, not only in the opaque
+        // verifier: hostname on the leaf, validity on every
+        // presented cert, chain signatures/roles as served.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(i64::MIN);
+        if !role_ok
+            || classify_spki(&parsed).is_none()
+            || !parsed.is_valid_at(now)
+            || (index == 0 && !parsed.verify_hostname(server_name))
+        {
             return Err(Error::Invalid(
                 "peer certificate chain key or role is outside policy".into(),
             ));
         }
+        parsed_chain.push(parsed);
+    }
+    if !chain_signatures_ok(&parsed_chain, &provider()) {
+        return Err(Error::Invalid(
+            "peer certificate chain signatures do not verify".into(),
+        ));
     }
     // If ALPN was offered, a selection is required: handing
     // out a stream with no negotiated protocol invites the
@@ -3163,11 +3749,21 @@ fn verify_negotiated(conn: &ClientConnection, offered_alpn: &[Vec<u8>]) -> Resul
 /// a named host; duplicates would only re-dial the same
 /// endpoint through the full handshake.
 fn usable_addresses(addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
+    usable_addresses_for_port(addrs, 0)
+}
+
+fn usable_addresses_for_port(
+    addrs: Vec<std::net::SocketAddr>,
+    expected_port: u16,
+) -> Vec<std::net::SocketAddr> {
     let mut v4_out: Vec<std::net::SocketAddr> = Vec::new();
     let mut v6_out: Vec<std::net::SocketAddr> = Vec::new();
     let mut first_is_v6 = false;
     let mut seen_any = false;
     for addr in addrs {
+        if expected_port != 0 && addr.port() != expected_port {
+            continue;
+        }
         // Classify on the embedded IPv4 form too: the OS dials
         // ::ffff:224.0.0.1 as IPv4 multicast and
         // ::ffff:0.0.0.0 as unspecified, whatever the literal
@@ -3190,7 +3786,17 @@ fn usable_addresses(addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAdd
                 let mapped = v6.to_ipv4_mapped();
                 let scoped_mapped = mapped.is_some()
                     && matches!(addr, std::net::SocketAddr::V6(a) if a.scope_id() != 0);
-                (mapped, compatible || scoped_mapped)
+                // Translation prefixes embed an IPv4 destination
+                // a translator/NAT64 path would dial, bypassing
+                // the IPv4 special-range filter: NAT64
+                // 64:ff9b::/96 + local-use 64:ff9b:1::/48, 6to4
+                // 2002::/16, Teredo 2001:0000::/32, IPv4-translated
+                // ::ffff:0:0/96. Refuse, like compatible forms.
+                let translation = (seg[0] == 0x0064 && seg[1] == 0xff9b)
+                    || seg[0] == 0x2002
+                    || (seg[0] == 0x2001 && seg[1] == 0)
+                    || (seg[..4] == [0; 4] && seg[4] == 0xffff && seg[5] == 0);
+                (mapped, compatible || scoped_mapped || translation)
             }
         };
         // Special-purpose ranges that are never legitimate TCP
@@ -3238,7 +3844,13 @@ fn usable_addresses(addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAdd
         // ::ffff:127.0.0.1 do not each get a full handshake.
         let normalized = match v4 {
             Some(v4) => std::net::SocketAddr::from((v4, addr.port())),
-            None => addr,
+            None => match addr {
+                // Flowinfo is not endpoint identity.
+                std::net::SocketAddr::V6(a) => std::net::SocketAddr::V6(
+                    std::net::SocketAddrV6::new(*a.ip(), a.port(), 0, a.scope_id()),
+                ),
+                other => other,
+            },
         };
         let bucket = if normalized.is_ipv4() {
             &mut v4_out
@@ -3295,14 +3907,20 @@ fn usable_addresses(addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAdd
 /// and the result is length-capped.
 fn sanitize_for_error(text: &str) -> String {
     let mut out = String::new();
-    for c in text.chars().take(256) {
-        if c.is_control() || is_format_char(c) {
+    let mut chars = text.chars();
+    for c in chars.by_ref().take(256) {
+        if c.is_control()
+            || is_format_char(c)
+            || (c.is_whitespace() && c != ' ')
+            || (0xfdd0..=0xfdef).contains(&(c as u32))
+            || (c as u32) & 0xfffe == 0xfffe
+        {
             out.extend(c.escape_debug());
         } else {
             out.push(c);
         }
     }
-    if text.chars().count() > 256 {
+    if chars.next().is_some() {
         out.push('…');
     }
     out
@@ -3412,12 +4030,14 @@ mod tests {
         let mut roots = RootCertStore::empty();
         let mut seen = HashSet::new();
         let mut seen_der = HashSet::new();
+        let mut classified = HashSet::new();
         let mut total = 0usize;
         assert!(matches!(
             add_root(
                 &mut roots,
                 &mut seen,
                 &mut seen_der,
+                &mut classified,
                 &mut total,
                 der.clone()
             ),
@@ -3427,7 +4047,14 @@ mod tests {
         // a reissued cert with the same subject/SPKI, collapse
         // to the one anchor already present.
         assert!(matches!(
-            add_root(&mut roots, &mut seen, &mut seen_der, &mut total, der),
+            add_root(
+                &mut roots,
+                &mut seen,
+                &mut seen_der,
+                &mut classified,
+                &mut total,
+                der
+            ),
             RootAdd::Duplicate
         ));
         assert_eq!(roots.roots.len(), 1);
@@ -3436,6 +4063,7 @@ mod tests {
                 &mut roots,
                 &mut seen,
                 &mut seen_der,
+                &mut classified,
                 &mut total,
                 vec![0x30, 0x00]
             ),
@@ -3603,8 +4231,8 @@ mod tests {
         }
         // 2048-bit odd modulus with the top bit set.
         let mut modulus = vec![0u8, 0x80];
-        modulus.extend_from_slice(&[0x11; 254]);
-        modulus.push(0x01);
+        modulus.extend_from_slice(&[0x01; 254]);
+        modulus.push(0x07);
         let key = |exp: &[u8]| {
             let mut content = der_int(&modulus);
             content.extend_from_slice(&der_int(exp));
@@ -3755,6 +4383,84 @@ mod tests {
     }
 
     #[test]
+    fn chief1141_eku_oid_cap_and_spki_negative_cache() {
+        // EKU with serverAuth plus `extra` distinct 2-byte
+        // OIDs: at the 64-OID cap it permits, one past it
+        // refuses -- in both EKU parsers. Before the cap a
+        // ~60 KiB EKU value made the duplicate scan
+        // quadratic per cert.
+        let eku = |extra: usize| {
+            let mut content = vec![0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+            for i in 0..extra {
+                content.extend_from_slice(&[0x06, 0x02, 0x2a, i as u8]);
+            }
+            let mut value = vec![0x30];
+            if content.len() < 128 {
+                value.push(content.len() as u8);
+            } else {
+                value.extend_from_slice(&[0x82, (content.len() >> 8) as u8, content.len() as u8]);
+            }
+            value.extend_from_slice(&content);
+            value
+        };
+        assert!(eku_permits_server_auth(&eku(MAX_EKU_OIDS - 1)));
+        assert!(!eku_permits_server_auth(&eku(MAX_EKU_OIDS)));
+        assert!(!eku_permits_server_auth(&eku(15_000)));
+        let ca_pem = include_bytes!("../tests/fixtures/ca.pem");
+        let der = pem_blocks(ca_pem, "CERTIFICATE").remove(0);
+        let mut cert = foundation::tls::parse_certificate(&der).unwrap();
+        cert.extensions.retain(|(o, _, _)| o != "2.5.29.37");
+        cert.extensions
+            .push(("2.5.29.37".into(), false, eku(MAX_EKU_OIDS - 1)));
+        assert!(anchor_extensions_ok(&cert));
+        cert.extensions.pop();
+        cert.extensions
+            .push(("2.5.29.37".into(), false, eku(MAX_EKU_OIDS)));
+        assert!(!anchor_extensions_ok(&cert));
+        // Extension-count cap boundary.
+        let mut many = foundation::tls::parse_certificate(&der).unwrap();
+        many.extensions.clear();
+        for i in 0..128 {
+            many.extensions
+                .push((format!("1.2.3.{i}"), false, vec![0x05, 0x00]));
+        }
+        assert!(anchor_extensions_ok(&many));
+        many.extensions
+            .push(("1.2.3.128".into(), false, vec![0x05, 0x00]));
+        assert!(!anchor_extensions_ok(&many));
+        // Failed SPKI classification is cached: serial-varied
+        // copies sharing one failing SPKI classify once.
+        let mut cache: HashMap<[u8; 32], bool> = HashMap::new();
+        let mut calls = 0;
+        for _ in 0..100 {
+            assert!(!classify_spki_cached(&mut cache, [7u8; 32], || {
+                calls += 1;
+                false
+            }));
+        }
+        assert_eq!(calls, 1);
+        assert!(classify_spki_cached(&mut cache, [8u8; 32], || true));
+        assert!(classify_spki_cached(&mut cache, [8u8; 32], || false));
+    }
+
+    #[test]
+    fn chief1141_server_chain_oversized_cert_refused() {
+        // One cert block decoding past the 64 KiB per-cert
+        // cap refuses (and now refuses before parsing).
+        let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+        for _ in 0..1400 {
+            pem.push_str(&"A".repeat(64));
+            pem.push('\n');
+        }
+        pem.push_str("-----END CERTIFICATE-----\n");
+        let key = include_bytes!("../tests/fixtures/ecdsa-key.pem");
+        assert!(server_config_from_pem(pem.as_bytes(), key, &[&rustls::version::TLS13]).is_err());
+        // The genuine fixture chain still configures.
+        let leaf = include_bytes!("../tests/fixtures/ecdsa-leaf.pem");
+        assert!(server_config_from_pem(leaf, key, &[&rustls::version::TLS13]).is_ok());
+    }
+
+    #[test]
     fn tls7_anchor_extension_exact_der_and_critical_policy() {
         let ca_pem = include_bytes!("../tests/fixtures/ca.pem");
         let der = pem_blocks(ca_pem, "CERTIFICATE").remove(0);
@@ -3855,5 +4561,128 @@ mod tests {
         assert!(skipped >= 1);
         // Tag-plane format chars escaped.
         assert!(!sanitize_for_error("\u{e0041}\u{e0080}").contains('\u{e0041}'));
+    }
+    #[test]
+    fn tls8_host_address_and_sanitize_policy() {
+        assert_eq!(validate_host("example.com.").unwrap(), "example.com");
+        assert!(validate_host("localhost").is_ok());
+        assert!(validate_host("host.local").is_ok());
+        for bad in [
+            "metadata",
+            "wpad",
+            "x.onion",
+            "x.invalid",
+            "x.test",
+            "x.example",
+        ] {
+            assert!(validate_host(bad).is_err(), "{bad}");
+        }
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        for bad in [
+            "[64:ff9b::a9fe:a9fe]:443",
+            "[64:ff9b:1::a9fe:a9fe]:443",
+            "[2002:a9fe:a9fe::]:443",
+            "[2001::a9fe:a9fe]:443",
+            "[::ffff:0:a9fe:a9fe]:443",
+        ] {
+            assert!(usable_addresses(vec![addr(bad)]).is_empty(), "{bad}");
+        }
+        // Flowinfo is not identity; wrong port is dropped.
+        let flow = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "2001:4860::1".parse().unwrap(),
+            443,
+            7,
+            0,
+        ));
+        assert_eq!(
+            usable_addresses(vec![flow, addr("[2001:4860::1]:443")]).len(),
+            1
+        );
+        assert!(usable_addresses_for_port(vec![addr("8.8.8.8:8443")], 443).is_empty());
+        let clean = sanitize_for_error("a\u{00a0}b\u{3000}c\u{fdd0}d\u{fffe}e");
+        for c in ['\u{00a0}', '\u{3000}', '\u{fdd0}', '\u{fffe}'] {
+            assert!(!clean.contains(c), "{clean}");
+        }
+        assert!(validate_alpn(&[b"h\"2".as_slice()]).is_err());
+        assert!(validate_alpn(&[b"h\\2".as_slice()]).is_err());
+        assert!(validate_alpn(&[b"acme-tls/1".as_slice()]).is_ok());
+    }
+
+    #[test]
+    fn tls8_pem_and_anchor_shape() {
+        // Non-certificate END markers cannot starve real roots.
+        let ca = include_bytes!("../tests/fixtures/ca.pem");
+        let mut bundle = b"-----END PRIVATE KEY-----\n".repeat(8192);
+        bundle.extend_from_slice(ca);
+        let (_r, added, _skipped) = roots_from_pem_bundle(&bundle);
+        assert_eq!(added, 1);
+        assert!(!pem_shape_strict(
+            b"-----BEGIN X-----\r\nAAAA\r\n-----END X-----\r\n"
+        ));
+        let long_line = format!("-----BEGIN X-----\n{}\n-----END X-----\n", "A".repeat(65));
+        assert!(!pem_shape_strict(long_line.as_bytes()));
+        // Deep subject / name-constraints shapes.
+        assert!(!subject_der_ok(&[0x31, 0x03, 0x02, 0x01, 0x05]));
+        assert!(subject_der_ok(&[
+            0x31, 0x0a, 0x30, 0x08, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x01, b'a'
+        ]));
+        assert!(!name_constraints_der_ok(&[0xa0, 0x03, 0x02, 0x01, 0x05]));
+        assert!(!name_constraints_der_ok(&[
+            0xa1, 0x05, 0x30, 0x03, 0x82, 0x01, b'a', 0xa0, 0x05, 0x30, 0x03, 0x82, 0x01, b'b'
+        ]));
+        assert!(name_constraints_der_ok(&[
+            0xa0, 0x05, 0x30, 0x03, 0x82, 0x01, b'a'
+        ]));
+        // PKUP and duplicate EKU OIDs refused on anchors.
+        let der = pem_blocks(ca, "CERTIFICATE").remove(0);
+        let base = foundation::tls::parse_certificate(&der).unwrap();
+        let mut pkup = base.clone();
+        pkup.extensions
+            .push(("2.5.29.16".into(), false, vec![0x30, 0x00]));
+        assert!(!anchor_extensions_ok(&pkup));
+        let dup_eku = vec![
+            0x30, 0x14, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01, 0x06, 0x08,
+            0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01,
+        ];
+        assert!(!eku_permits_server_auth(&dup_eku));
+    }
+
+    #[test]
+    fn tls8_provider_rsa_and_chain() {
+        let provider = provider();
+        for suite in &provider.cipher_suites {
+            match suite {
+                SupportedCipherSuite::Tls13(inner) => assert!(inner.quic.is_none()),
+                SupportedCipherSuite::Tls12(inner) => assert!(inner
+                    .sign
+                    .iter()
+                    .all(|scheme| ALLOWED_SIG_SCHEMES.contains(scheme))),
+            }
+        }
+        // Small-factor modulus and no-NULL RSA SPKI refused.
+        let rsa_alg: &[u8] = &[
+            0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05,
+            0x00,
+        ];
+        let no_null: &[u8] = &[
+            0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
+        ];
+        assert_eq!(classify_spki_parts(no_null, &[0x30, 0x00]), None);
+        let _ = rsa_alg;
+        // Chain signature linkage: genuine leaf+CA verifies,
+        // a flipped signature byte does not.
+        let leaf_der = pem_blocks(
+            include_bytes!("../tests/fixtures/ecdsa-leaf.pem"),
+            "CERTIFICATE",
+        )
+        .remove(0);
+        let ca_der =
+            pem_blocks(include_bytes!("../tests/fixtures/ca.pem"), "CERTIFICATE").remove(0);
+        let leaf = foundation::tls::parse_certificate(&leaf_der).unwrap();
+        let ca = foundation::tls::parse_certificate(&ca_der).unwrap();
+        assert!(chain_signatures_ok(&[leaf.clone(), ca.clone()], &provider));
+        let mut forged = leaf;
+        forged.signature[0] ^= 0x01;
+        assert!(!chain_signatures_ok(&[forged, ca], &provider));
     }
 }

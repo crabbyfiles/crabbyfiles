@@ -25,7 +25,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::channels::{Channel, UpdatePolicy, VersionHistory};
+use crate::channels::{Channel, UpdatePolicy, VersionHistory, MAX_HISTORY_RECORDS};
 use crate::Version;
 
 pub const STATE_FILE: &str = "store-state.txt";
@@ -518,12 +518,24 @@ impl StoreState {
                 if history_total > MAX_STATE_HISTORY_TOTAL {
                     return Err(bad("too much history"));
                 }
-                state
-                    .history
-                    .entry(id.to_string())
-                    .or_default()
-                    .entries
-                    .extend(parsed.entries);
+                // Per-app bound, checked before extending:
+                // decoding one line at a time must not bypass
+                // VersionHistory's own cap or its duplicate-
+                // version refusal (two records for one version
+                // would make the rollback target ambiguous).
+                let existing = state.history.entry(id.to_string()).or_default();
+                if existing.entries.len() + parsed.entries.len() > MAX_HISTORY_RECORDS {
+                    return Err(bad("too much history for one app"));
+                }
+                if parsed.entries.iter().any(|record| {
+                    existing
+                        .entries
+                        .iter()
+                        .any(|prior| prior.version == record.version)
+                }) {
+                    return Err(bad("duplicate history version for one app"));
+                }
+                existing.entries.extend(parsed.entries);
             } else if let Some(v) = line.strip_prefix("pinned: ") {
                 let (id, version) =
                     parse_id_version(v).ok_or_else(|| bad("pinned needs id|version"))?;
@@ -736,7 +748,13 @@ impl StoreState {
             self.skipped.remove(app_id);
         }
         let previous = self.installed.get(app_id).cloned();
-        if previous.as_ref() != Some(&version) {
+        // Raw spelling is directory identity elsewhere, so a
+        // semantic-equal re-record under a different spelling
+        // (1.2 -> 1.2.0) is a change and must journal, not
+        // silently swap the installed identity.
+        if previous.as_ref() != Some(&version)
+            || previous.as_ref().is_some_and(|p| p.raw != version.raw)
+        {
             self.push_journal(
                 now_unix,
                 if previous.is_some() {
@@ -1062,64 +1080,13 @@ pub fn state_path(home: &Path) -> PathBuf {
 /// A present-but-malformed file is an error, never a reset.
 pub fn load_state(home: &Path) -> Result<Option<StoreState>, String> {
     let path = state_path(home);
-    // Only absence is Ok(None). A symlink, directory, FIFO or
-    // other non-file is present-but-malformed: treating it as
-    // absent would silently reset installed/history and the
-    // anti-rollback clock, and following a symlink would read
-    // state from wherever it points. Single open with
-    // O_NOFOLLOW|O_NONBLOCK on Unix (no stat-then-open race, a
-    // swapped-in FIFO cannot hang the open), regular-file
-    // check by fstat on the opened handle, bounded read.
-    // Windows has no O_NOFOLLOW in std: keep the metadata
-    // pre-check there (narrows, not eliminates, the race).
-    #[cfg(not(unix))]
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            return Err(format!(
-                "store state {} is not a regular non-symlink file; refusing",
-                path.display()
-            ))
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-    }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        ))]
-        options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK (BSD)
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        )))]
-        options.custom_flags(0o400_000 | 0o4_000); // O_NOFOLLOW | O_NONBLOCK (Linux)
-    }
-    let file = match options.open(&path) {
+    // Only absence is Ok(None); single foundation open refuses
+    // symlink/FIFO/non-regular (see open_regular_nofollow).
+    let file = match crate::open_regular_nofollow(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    match file.metadata() {
-        Ok(meta) if meta.is_file() => {}
-        _ => {
-            return Err(format!(
-                "store state {} is not a regular non-symlink file; refusing",
-                path.display()
-            ))
-        }
-    }
     // Bounded read: a state file is small; never slurp an
     // unbounded file a tamperer planted in the store home.
     let text = {
@@ -1625,6 +1592,28 @@ mod tests {
             "crabby-store-state v1\nchannel: stable\nhistory: com.example.app|1.0.0|100|1\nhistory: com.example.app|1.0.1|200|0\n"
         )
         .is_ok());
+    }
+
+    #[test]
+    fn decode_refuses_duplicate_or_overlong_per_app_history() {
+        // VersionHistory::decode refuses duplicate versions
+        // and over 64 records; decoding state one history
+        // line at a time must not bypass either bound.
+        assert!(StoreState::decode(
+            "crabby-store-state v1\nchannel: stable\nhistory: com.example.app|1.0.0|100|1\nhistory: com.example.app|1.0.0|200|0\n"
+        )
+        .is_err());
+        let mut text = String::from("crabby-store-state v1\nchannel: stable\n");
+        for i in 0..65 {
+            text.push_str(&format!("history: com.example.app|1.0.{i}|100|1\n"));
+        }
+        assert!(StoreState::decode(&text).is_err());
+        // Exactly 64 distinct records is the writer's cap.
+        let mut text = String::from("crabby-store-state v1\nchannel: stable\n");
+        for i in 0..64 {
+            text.push_str(&format!("history: com.example.app|1.0.{i}|100|1\n"));
+        }
+        assert!(StoreState::decode(&text).is_ok());
     }
 
     #[test]

@@ -79,9 +79,10 @@ pub use file_search::{
     SavedSearch, SavedSearchError, SavedSearchStore,
 };
 pub use index_maintenance::{
-    assess_index_health, exclusion_for, pattern_matches, plan_index_maintenance, HealthGrade,
-    IndexHealth, MaintenanceConditions, MaintenancePlan, MaintenancePolicy, RootAction, RootKind,
-    RootPlan, RootState,
+    assess_index_health, exclusion_for, pattern_matches, plan_index_maintenance,
+    ExclusionLabelFolder, HealthGrade, IndexHealth, MaintenanceConditions, MaintenancePlan,
+    MaintenancePolicy, PreparedExclusionLabel, PreparedExclusions, RootAction, RootKind, RootPlan,
+    RootState,
 };
 pub use installed_apps::{
     default_app_dirs, exec_program_name, parse_desktop_entry, parse_info_plist,
@@ -131,12 +132,43 @@ pub use store_paths::{
     resolve_saved_searches_path_from, CLIPBOARD_STORE_ENV, SAVED_SEARCHES_ENV,
 };
 
+/// True when `s` has more than `cap` chars, scanning at
+/// most `cap + 1` of them: a length guard must never walk
+/// a hostile megabyte string whole just to reject it
+/// (chief1441). Exactly `s.chars().count() > cap`.
+pub(crate) fn char_count_exceeds(s: &str, cap: usize) -> bool {
+    // Byte length is an upper bound on char count, so a
+    // short-enough byte string needs no scan at all.
+    s.len() > cap && s.chars().take(cap + 1).count() > cap
+}
+
+/// The longest prefix of `s` with at most `cap` chars, plus
+/// whether anything was cut: borrowed, so bounding a query
+/// for diagnosis copies nothing (chief1441). Exactly
+/// `s.chars().take(cap).collect::<String>()` as a slice.
+pub(crate) fn bounded_char_prefix(s: &str, cap: usize) -> (&str, bool) {
+    match s.char_indices().nth(cap) {
+        Some((i, _)) => (&s[..i], true),
+        None => (s, false),
+    }
+}
+
+/// ASCII case-insensitive substring test, in place:
+/// exactly `haystack.to_ascii_lowercase().contains(needle)`
+/// for a lowercase ASCII `needle`, without allocating the
+/// folded haystack (chief1441).
+pub(crate) fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 /// Wall-clock Unix seconds.
 pub fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    foundation::time::now_unix()
 }
 
 /// Seeded history for demo/render mode so Recents/Frequents
@@ -336,5 +368,66 @@ mod search7_tests {
             .iter()
             .all(|d| d.fix.is_none()));
         assert!(query_recovery::plan_relaxations(&long).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod chief1441_tests {
+    use super::*;
+
+    #[test]
+    fn chief1441_bounded_guards_match_full_counts() {
+        for s in ["", "a", "abcd", "ééé", "aébcdef", "𝄞𝄞𝄞"] {
+            for cap in [0usize, 1, 3, 6, 100] {
+                assert_eq!(
+                    char_count_exceeds(s, cap),
+                    s.chars().count() > cap,
+                    "{s:?} cap {cap}"
+                );
+                let (prefix, truncated) = bounded_char_prefix(s, cap);
+                assert_eq!(
+                    prefix,
+                    s.chars().take(cap).collect::<String>(),
+                    "{s:?} cap {cap}"
+                );
+                assert_eq!(truncated, s.chars().count() > cap, "{s:?} cap {cap}");
+            }
+        }
+        let hostile = "x".repeat(1_000_000);
+        assert!(char_count_exceeds(&hostile, 512));
+        assert_eq!(bounded_char_prefix(&hostile, 512).0.len(), 512);
+    }
+
+    #[test]
+    fn chief1441_contains_ascii_ci_matches_folded_contains() {
+        for (hay, needle) in [
+            ("Sensitive data", "sensitive"),
+            ("SENSITIVE", "sensitive"),
+            ("entries: 3", "entries"),
+            ("hidden", "entries"),
+            ("éSensitive", "sensitive"),
+            ("", "x"),
+            ("abc", ""),
+            ("ab", "abc"),
+        ] {
+            // Empty needle is the one deliberate difference:
+            // callers only test non-empty words, and the
+            // helper answers false instead of true.
+            let want = !needle.is_empty() && hay.to_ascii_lowercase().contains(needle);
+            assert_eq!(contains_ascii_ci(hay, needle), want, "{hay:?} {needle:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5b_tests {
+    use super::*;
+
+    #[test]
+    fn chief1541_now_unix_delegates_to_foundation() {
+        let a = now_unix();
+        let b = foundation::time::now_unix();
+        assert!(a > 1_700_000_000, "{a}");
+        assert!((a - b).abs() <= 1, "{a} vs {b}");
     }
 }

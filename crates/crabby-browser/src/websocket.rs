@@ -186,7 +186,7 @@ pub fn validate_url(raw: &str, document_url: Option<&str>) -> Result<ParsedUrl> 
 /// RFC 7230 `token`, which is what a subprotocol name must be.
 pub fn is_valid_subprotocol(name: &str) -> bool {
     !name.is_empty()
-        && name.chars().count() <= MAX_SUBPROTOCOL_CHARS
+        && name.chars().take(MAX_SUBPROTOCOL_CHARS + 1).count() <= MAX_SUBPROTOCOL_CHARS
         && name.bytes().all(|b| {
             b.is_ascii_alphanumeric()
                 || matches!(
@@ -331,6 +331,11 @@ impl ClientHandshake {
             Some(p) => format!("{host}:{p}"),
             None => host,
         };
+        // chief1111: key/origin/cookie/subprotocols are
+        // interpolated into header lines; CR/LF/control in
+        // any of them (pub fields, upstream bugs) must not
+        // smuggle headers.
+        let clean = |v: &str| -> String { v.chars().filter(|c| !c.is_control()).collect() };
         let mut head = format!(
             "GET {target} HTTP/1.1\r\n\
              Host: {host}\r\n\
@@ -338,20 +343,29 @@ impl ClientHandshake {
              Connection: Upgrade\r\n\
              Sec-WebSocket-Key: {}\r\n\
              Sec-WebSocket-Version: 13\r\n",
-            self.key
+            clean(&self.key)
         );
         if let Some(origin) = origin {
-            head.push_str(&format!("Origin: {origin}\r\n"));
+            head.push_str(&format!("Origin: {}\r\n", clean(origin)));
         }
-        if !self.subprotocols.is_empty() {
+        // Subprotocols are validated at construction, but the
+        // field is pub: re-validate tokens at render so a
+        // mutated entry cannot smuggle CR/LF headers.
+        let offered: Vec<&str> = self
+            .subprotocols
+            .iter()
+            .map(String::as_str)
+            .filter(|p| is_valid_subprotocol(p))
+            .collect();
+        if !offered.is_empty() {
             head.push_str(&format!(
                 "Sec-WebSocket-Protocol: {}\r\n",
-                self.subprotocols.join(", ")
+                offered.join(", ")
             ));
         }
         if let Some(cookie) = cookie {
             if !cookie.is_empty() {
-                head.push_str(&format!("Cookie: {cookie}\r\n"));
+                head.push_str(&format!("Cookie: {}\r\n", clean(cookie)));
             }
         }
         head.push_str("\r\n");
@@ -659,6 +673,13 @@ pub fn encode_frame(
 pub struct FrameDecoder {
     peer: Role,
     buffer: Vec<u8>,
+    /// Consumed prefix of `buffer`. Frames advance this
+    /// cursor instead of draining the front of the buffer:
+    /// draining per frame memmoves the whole remainder each
+    /// time, so one chunk of minimal 2-byte frames was
+    /// quadratic in chunk size. The prefix is compacted
+    /// once per `feed`, keeping decode linear.
+    offset: usize,
     failed: Option<WsError>,
 }
 
@@ -667,6 +688,7 @@ impl FrameDecoder {
         Self {
             peer,
             buffer: Vec::new(),
+            offset: 0,
             failed: None,
         }
     }
@@ -678,10 +700,14 @@ impl FrameDecoder {
         // Bound buffered bytes: a peer that never completes a
         // frame cannot grow this without limit. One maximal
         // frame plus header slack is the ceiling.
-        if self.buffer.len() + chunk.len() > MAX_MESSAGE_BYTES + 14 {
+        if self.buffer.len() - self.offset + chunk.len() > MAX_MESSAGE_BYTES + 14 {
             let err = WsError::TooBig("frame exceeds size cap".into());
             self.failed = Some(err.clone());
             return Err(err);
+        }
+        if self.offset > 0 {
+            self.buffer.drain(..self.offset);
+            self.offset = 0;
         }
         self.buffer.extend_from_slice(chunk);
         let mut frames = Vec::new();
@@ -695,11 +721,15 @@ impl FrameDecoder {
                 }
             }
         }
+        if self.offset == self.buffer.len() {
+            self.buffer.clear();
+            self.offset = 0;
+        }
         Ok(frames)
     }
 
     fn try_parse_one(&mut self) -> Result<Option<Frame>> {
-        let buf = &self.buffer;
+        let buf = &self.buffer[self.offset..];
         if buf.len() < 2 {
             return Ok(None);
         }
@@ -787,7 +817,7 @@ impl FrameDecoder {
                 *byte ^= mask[i % 4];
             }
         }
-        self.buffer.drain(..total);
+        self.offset += total;
         Ok(Some(Frame {
             fin,
             opcode,
@@ -1256,6 +1286,39 @@ impl WsConnection {
 mod tests {
     use super::*;
 
+    #[test]
+    fn chief1111_request_head_no_header_injection() {
+        let hs =
+            ClientHandshake::with_key("wss://e.com/chat", &[], None, "x\r\nInjected: 1".into())
+                .unwrap();
+        let head = String::from_utf8(hs.request_head(
+            Some("https://e.com\r\nInjected: 2"),
+            Some("a=b\r\nInjected: 3"),
+        ))
+        .unwrap();
+        assert!(!head.contains("\r\nInjected"), "{head}");
+        assert_eq!(head.matches("\r\n").count(), 9, "{head}");
+    }
+
+    #[test]
+    fn subprotocol_crlf_cannot_smuggle_header() {
+        // `subprotocols` is a pub field: a post-construction
+        // mutation (upstream bug) must not interpolate CR/LF
+        // or non-token bytes into the request head.
+        let mut hs =
+            ClientHandshake::with_key("wss://e.com/chat", &["chat".into()], None, "k".into())
+                .unwrap();
+        hs.subprotocols = vec![
+            "chat".into(),
+            "x\r\nInjected: 4".into(),
+            "a b".into(),
+            "a,b".into(),
+        ];
+        let head = String::from_utf8(hs.request_head(None, None)).unwrap();
+        assert!(!head.contains("\r\nInjected"), "{head}");
+        assert!(head.contains("Sec-WebSocket-Protocol: chat\r\n"), "{head}");
+    }
+
     fn server_frame(fin: bool, opcode: Opcode, payload: &[u8]) -> Vec<u8> {
         encode_frame(Role::Server, fin, opcode, payload, None).unwrap()
     }
@@ -1368,6 +1431,33 @@ mod tests {
         }
         assert_eq!(whole, drip);
         assert_eq!(whole.len(), 3);
+    }
+
+    #[test]
+    fn chief0641_many_minimal_frames_stay_linear() {
+        // Regression: try_parse_one drained each consumed
+        // frame from the front of the buffer, memmoving the
+        // whole remainder per frame, so one feed chunk of
+        // minimal 2-byte frames (well under the 16 MiB cap)
+        // was quadratic in chunk size. Half a million empty
+        // pings in a single 1 MiB chunk must decode in one
+        // linear pass, and a trailing partial frame must
+        // survive for the next feed.
+        let mut wire = Vec::with_capacity(1_000_001);
+        for _ in 0..500_000 {
+            wire.extend_from_slice(&[0x89, 0x00]);
+        }
+        wire.push(0x81);
+        let mut dec = FrameDecoder::new(Role::Server);
+        let frames = dec.feed(&wire).unwrap();
+        assert_eq!(frames.len(), 500_000);
+        assert!(frames
+            .iter()
+            .all(|f| f.opcode == Opcode::Ping && f.payload.is_empty()));
+        let frames = dec.feed(&[0x02, b'h', b'i']).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].opcode, Opcode::Text);
+        assert_eq!(frames[0].payload, b"hi");
     }
 
     // ---- hostile framing ----

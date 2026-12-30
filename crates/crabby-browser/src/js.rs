@@ -154,6 +154,30 @@ pub const MAX_SCRIPTS: usize = 64;
 pub const MAX_SCRIPT_BYTES: usize = 512 * 1024;
 const MAX_STRING: usize = 1024 * 1024;
 const MAX_ARRAY: usize = 1_000_000;
+/// Realistic header bounds, applied on every path that
+/// builds a header list (Headers construction, Response /
+/// Request objects, fetch init, and the append/set
+/// methods): at most 10,000 entries and 4 MiB of name+value
+/// bytes in total. Real servers and clients stay far below
+/// both (typical limits are ~100 fields and tens of KiB);
+/// the bounds exist so a hostile response head or pair
+/// list cannot make construction scan, clone, or retain
+/// unbounded header state in one synchronous call. Past a
+/// bound the extra header is refused with a catchable
+/// `RangeError` (script construction/mutation) or dropped
+/// keeping what fit (network/init builders, which ignore
+/// the refusal as before). Labeled limit: this is stricter
+/// than the Fetch spec, which sets no header count cap.
+const MAX_HEADER_ENTRIES: usize = 10_000;
+const MAX_HEADER_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+/// Retained console output bounds. Console lines are kept
+/// for the shell/report, so an uncapped `console.log` loop
+/// over a cap-sized string retained gigabytes well inside
+/// the step budget (console output is not script-observable,
+/// so dropping past the cap changes no JS semantics).
+const MAX_CONSOLE_LINES: usize = 1_000;
+const MAX_CONSOLE_BYTES: usize = 1024 * 1024;
+const MAX_CONSOLE_LINE_BYTES: usize = 8 * 1024;
 /// Hostile-page stack guard: weighted recursive-descent
 /// budget. Parser frames differ hugely in size (measured
 /// in debug builds: statement frames ~28 KiB, primary
@@ -273,7 +297,9 @@ impl Value {
                     // too: dropping them in place would recurse
                     // into whatever deep value they hold.
                     match &mut data.source {
-                        IterSource::Snapshot(values, _) => work.append(values),
+                        IterSource::Typed(owner, _) => {
+                            work.push(std::mem::replace(owner, Value::Undefined))
+                        }
                         IterSource::Map(map, _) => work.push(Value::Map(map.clone())),
                         IterSource::Set(set, _) => work.push(Value::Set(set.clone())),
                         IterSource::Array(items, _) => work.push(Value::Array(items.clone())),
@@ -349,13 +375,298 @@ pub struct MapData {
     pub slots: Vec<Option<(Value, Value)>>,
     pub size: usize,
     pub props: Vec<(String, Value)>,
+    /// Key-hash -> slot indices, so get/has/set/delete are
+    /// O(1) instead of a linear scan per call (building a
+    /// 100k-entry map in a loop was ~5e9 comparisons, well
+    /// inside the step budget, which only charges per
+    /// bytecode-ish step and never saw the scans). Slots stay
+    /// the source of truth for order/tombstones; the index
+    /// holds no `Value`s, so it adds no reference cycles.
+    index: HashMap<u64, SlotBucket>,
+    /// Per-instance hash seed (see [`collection_seed`]).
+    seed: u64,
 }
 
-/// `Set` storage; same tombstone discipline as [`MapData`].
+/// `Set` storage; same tombstone and index discipline as
+/// [`MapData`].
 pub struct SetData {
     pub slots: Vec<Option<Value>>,
     pub size: usize,
     pub props: Vec<(String, Value)>,
+    index: HashMap<u64, SlotBucket>,
+    seed: u64,
+}
+
+/// Slot indices sharing one key hash. The common case is a
+/// single slot, kept allocation-free; genuine hash
+/// collisions (verified against the stored key before any
+/// match is reported) spill into a small vec.
+enum SlotBucket {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl SlotBucket {
+    fn find(&self, mut matches: impl FnMut(usize) -> bool) -> Option<usize> {
+        match self {
+            SlotBucket::One(slot) => matches(*slot).then_some(*slot),
+            SlotBucket::Many(slots) => slots.iter().copied().find(|slot| matches(*slot)),
+        }
+    }
+
+    fn push(&mut self, slot: usize) {
+        match self {
+            SlotBucket::One(first) => *self = SlotBucket::Many(vec![*first, slot]),
+            SlotBucket::Many(slots) => slots.push(slot),
+        }
+    }
+
+    /// Remove `slot`; returns true when the bucket is empty.
+    fn remove(&mut self, slot: usize) -> bool {
+        match self {
+            SlotBucket::One(first) => *first == slot,
+            SlotBucket::Many(slots) => {
+                slots.retain(|candidate| *candidate != slot);
+                slots.is_empty()
+            }
+        }
+    }
+}
+
+fn slot_index_insert(index: &mut HashMap<u64, SlotBucket>, hash: u64, slot: usize) {
+    use std::collections::hash_map::Entry;
+    match index.entry(hash) {
+        Entry::Occupied(mut entry) => entry.get_mut().push(slot),
+        Entry::Vacant(entry) => {
+            entry.insert(SlotBucket::One(slot));
+        }
+    }
+}
+
+fn slot_index_remove(index: &mut HashMap<u64, SlotBucket>, hash: u64, slot: usize) {
+    if let Some(bucket) = index.get_mut(&hash) {
+        if bucket.remove(slot) {
+            index.remove(&hash);
+        }
+    }
+}
+
+/// Unpredictable per-instance seed for collection key
+/// hashing, so a hostile page cannot precompute colliding
+/// keys offline and degrade the index back to a quadratic
+/// bucket scan. Mixed from wall time, pid, and a process
+/// counter; the seed is never observable from script (slot
+/// order decides iteration), so determinism of results is
+/// unaffected.
+fn collection_seed() -> u64 {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos ^ counter ^ ((std::process::id() as u64) << 32);
+    // splitmix64 finalizer.
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x
+}
+
+/// Hash of a Map/Set key under `seed`, consistent with
+/// `same_value_zero`: equal keys always hash equal (NaN
+/// canonicalized, -0/+0 unified, objects by identity,
+/// elements by path). `None` for the value kinds
+/// `strict_eq` never reports equal to anything, not even
+/// themselves (`Style`/`ClassList`/`Location`): those keys
+/// can never be found again, so they are not indexed and
+/// lookups miss immediately, exactly as the old scan did.
+/// If `strict_eq` ever learns to equate them, this must
+/// start hashing them too.
+fn collection_key_hash(seed: u64, value: &Value) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    seed.hash(&mut hasher);
+    match value {
+        Value::Undefined => 0u8.hash(&mut hasher),
+        Value::Null => 1u8.hash(&mut hasher),
+        Value::Bool(b) => {
+            2u8.hash(&mut hasher);
+            b.hash(&mut hasher);
+        }
+        Value::Num(n) => {
+            3u8.hash(&mut hasher);
+            let bits = if *n == 0.0 {
+                0
+            } else if n.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                n.to_bits()
+            };
+            bits.hash(&mut hasher);
+        }
+        Value::Str(s) => {
+            4u8.hash(&mut hasher);
+            s.hash(&mut hasher);
+        }
+        Value::Array(v) => {
+            5u8.hash(&mut hasher);
+            (Rc::as_ptr(v) as usize).hash(&mut hasher);
+        }
+        Value::Object(v) => {
+            6u8.hash(&mut hasher);
+            (Rc::as_ptr(v) as usize).hash(&mut hasher);
+        }
+        Value::Func(v) => {
+            7u8.hash(&mut hasher);
+            (Rc::as_ptr(v) as usize).hash(&mut hasher);
+        }
+        Value::Native(v) => {
+            8u8.hash(&mut hasher);
+            (Rc::as_ptr(v) as usize).hash(&mut hasher);
+        }
+        Value::Element(path) => {
+            9u8.hash(&mut hasher);
+            path.hash(&mut hasher);
+        }
+        Value::Detached(id) => {
+            10u8.hash(&mut hasher);
+            id.hash(&mut hasher);
+        }
+        Value::Promise(v) => {
+            11u8.hash(&mut hasher);
+            (Rc::as_ptr(v) as usize).hash(&mut hasher);
+        }
+        Value::RegExp(v) => {
+            12u8.hash(&mut hasher);
+            (Rc::as_ptr(v) as usize).hash(&mut hasher);
+        }
+        Value::Class(v) => {
+            13u8.hash(&mut hasher);
+            (Rc::as_ptr(v) as usize).hash(&mut hasher);
+        }
+        Value::Map(v) => {
+            14u8.hash(&mut hasher);
+            (Rc::as_ptr(v) as usize).hash(&mut hasher);
+        }
+        Value::Set(v) => {
+            15u8.hash(&mut hasher);
+            (Rc::as_ptr(v) as usize).hash(&mut hasher);
+        }
+        Value::Iterator(v) => {
+            16u8.hash(&mut hasher);
+            (Rc::as_ptr(v) as usize).hash(&mut hasher);
+        }
+        Value::Document => 17u8.hash(&mut hasher),
+        Value::Window => 18u8.hash(&mut hasher),
+        Value::Style(_) | Value::ClassList(_) | Value::Location => return None,
+    }
+    Some(hasher.finish())
+}
+
+fn pair_key_hash(seed: u64, key: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    seed.hash(&mut hasher);
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Key -> position index over a `(String, Value)` pair vec,
+/// for the object-building paths that insert one key at a
+/// time (object literal/spread, `Object.assign`,
+/// `Object.fromEntries`, `Object.groupBy`, `JSON.parse`).
+/// Each used to linear-scan the pairs per inserted key, so
+/// spreading a cap-sized array/string or assigning a large
+/// source was quadratic in a single native call. The index
+/// is built lazily once the pairs outgrow a linear scan
+/// (small objects keep the old allocation-free path), holds
+/// only hashes/positions (no key clones), and stays valid
+/// only while every mutation of the pair vec goes through
+/// this `PairIndex`. Insertion order and first-position /
+/// last-value duplicate semantics match the old scan.
+struct PairIndex {
+    seed: u64,
+    index: Option<HashMap<u64, SlotBucket>>,
+    /// Build automatically once pairs outgrow the threshold
+    /// (builder owns the vec from empty). Batched callers
+    /// (`Object.assign`, whose target may already be huge
+    /// while the incoming batch is tiny) opt out and call
+    /// [`PairIndex::prepare`] with each batch size instead,
+    /// so a one-property assign onto a huge target stays a
+    /// single scan rather than an index build.
+    auto_build: bool,
+}
+
+impl PairIndex {
+    fn new() -> Self {
+        PairIndex {
+            seed: 0,
+            index: None,
+            auto_build: true,
+        }
+    }
+
+    fn batched() -> Self {
+        PairIndex {
+            auto_build: false,
+            ..PairIndex::new()
+        }
+    }
+
+    fn build(&mut self, pairs: &[(String, Value)]) {
+        self.seed = collection_seed();
+        let mut index = HashMap::with_capacity(pairs.len());
+        for (position, (key, _)) in pairs.iter().enumerate() {
+            slot_index_insert(&mut index, pair_key_hash(self.seed, key), position);
+        }
+        self.index = Some(index);
+    }
+
+    fn prepare(&mut self, pairs: &[(String, Value)], batch: usize) {
+        if self.index.is_none() && (batch > 64 || (pairs.len() > 64 && batch > 8)) {
+            self.build(pairs);
+        }
+    }
+
+    fn position(&mut self, pairs: &[(String, Value)], key: &str) -> Option<usize> {
+        if self.index.is_none() && self.auto_build && pairs.len() > 64 {
+            self.build(pairs);
+        }
+        match &self.index {
+            Some(index) => index
+                .get(&pair_key_hash(self.seed, key))
+                .and_then(|bucket| bucket.find(|position| pairs[position].0 == key)),
+            None => pairs.iter().position(|(existing, _)| existing == key),
+        }
+    }
+
+    /// Insert or replace, preserving first-insertion
+    /// position. `Err(())` when a new key would grow the
+    /// pairs past the subset object cap (`MAX_ARRAY`, the
+    /// same bound arrays/maps/sets already enforce);
+    /// replacing an existing key at the cap still works.
+    fn set(
+        &mut self,
+        pairs: &mut Vec<(String, Value)>,
+        key: String,
+        value: Value,
+    ) -> Result<(), ()> {
+        if let Some(position) = self.position(pairs, &key) {
+            pairs[position].1 = value;
+            return Ok(());
+        }
+        if pairs.len() >= MAX_ARRAY {
+            return Err(());
+        }
+        if let Some(index) = &mut self.index {
+            slot_index_insert(index, pair_key_hash(self.seed, &key), pairs.len());
+        }
+        pairs.push((key, value));
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -369,8 +680,12 @@ pub enum IterSource {
     Map(Rc<RefCell<MapData>>, IterKind),
     Set(Rc<RefCell<SetData>>, IterKind),
     Array(Rc<RefCell<Vec<Value>>>, IterKind),
-    /// Snapshot values (typed-array keys/values/entries).
-    Snapshot(Vec<Value>, IterKind),
+    /// Lazy typed-array view (keys/values/entries and the
+    /// default iterator): one element read per `next()`, so
+    /// early exit (`values().next()`, `for..of` break,
+    /// destructuring) never copies the whole cap-sized view.
+    /// Keys read no values at all.
+    Typed(Value, IterKind),
     /// Snapshot pairs (Headers iteration: the spec's
     /// sort-and-combine result is fixed when the iterator is
     /// created).
@@ -516,85 +831,153 @@ impl Value {
         }
     }
     pub fn to_js_string(&self) -> String {
-        self.to_js_string_depth(0)
+        let mut budget = MAX_STRING;
+        self.to_js_string_depth(0, &mut budget)
     }
-    fn to_js_string_depth(&self, depth: usize) -> String {
+    fn to_js_string_depth(&self, depth: usize, budget: &mut usize) -> String {
         // Cyclic arrays (`a=[];a.push(a);String(a)`) recurse
         // forever in a naive join; browsers throw RangeError.
         // This infallible helper truncates past the cap
         // (empty, like null in a join) instead of aborting
-        // the process on a hostile page.
-        if depth > 64 {
+        // the process on a hostile page. Depth alone is not
+        // enough: shared (acyclic) nesting doubles per level
+        // (`a=[s,s]; a=[a,a]; ...`), so a byte budget shared
+        // across the whole conversion caps the total output
+        // at MAX_STRING, like every other string producer.
+        if depth > 64 || *budget == 0 {
             return String::new();
         }
+        // Every arm routes through `take`: an uncharged arm
+        // (RegExp source, `[object {name}]`, fixed tags) let
+        // `String(new Array(n).fill(shared))` append its full
+        // text per element while the budget only paid the
+        // commas — the amplification this cap exists to stop.
+        // `take` copies at most the remaining budget, so a
+        // cap-sized source is never cloned whole per element.
+        let take = |text: &str, budget: &mut usize| -> String {
+            if text.len() <= *budget {
+                *budget -= text.len();
+                text.to_string()
+            } else {
+                let mut cut = *budget;
+                while cut > 0 && !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                *budget = 0;
+                text[..cut].to_string()
+            }
+        };
         match self {
-            Value::Undefined => "undefined".into(),
-            Value::Null => "null".into(),
-            Value::Bool(b) => b.to_string(),
-            Value::Num(n) => format_js_number(*n),
-            Value::Str(s) => s.clone(),
-            Value::Array(items) => items
-                .borrow()
-                .iter()
-                .map(|v| match v {
-                    Value::Undefined | Value::Null => String::new(),
-                    other => other.to_js_string_depth(depth + 1),
-                })
-                .collect::<Vec<_>>()
-                .join(","),
+            Value::Undefined => take("undefined", budget),
+            Value::Null => take("null", budget),
+            Value::Bool(b) => take(&b.to_string(), budget),
+            Value::Num(n) => take(&format_js_number(*n), budget),
+            Value::Str(s) => take(s, budget),
+            Value::Array(items) => {
+                let mut out = String::new();
+                for (i, v) in items.borrow().iter().enumerate() {
+                    if *budget == 0 {
+                        break;
+                    }
+                    if i > 0 {
+                        out.push_str(&take(",", budget));
+                    }
+                    if !matches!(v, Value::Undefined | Value::Null) {
+                        out.push_str(&v.to_js_string_depth(depth + 1, budget));
+                    }
+                }
+                out
+            }
             Value::Object(_) => match webapi_type(self).as_deref() {
                 Some(name) if crate::webapi::TypedKind::from_name(name).is_some() => {
-                    typed_values(self)
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|v| format_js_number(*v))
-                        .collect::<Vec<_>>()
-                        .join(",")
+                    // Elementwise under the budget: copying
+                    // every value first defeated the budget
+                    // for a cap-sized view.
+                    let mut out = String::new();
+                    let length = typed_parts(self).map(|p| p.3).unwrap_or(0);
+                    for i in 0..length {
+                        if *budget == 0 {
+                            break;
+                        }
+                        if i > 0 {
+                            out.push_str(&take(",", budget));
+                        }
+                        let v = typed_element(self, i).unwrap_or(0.0);
+                        out.push_str(&take(&format_js_number(v), budget));
+                    }
+                    out
                 }
                 Some("DOMException") => {
                     let name = object_get_own(self, "name")
-                        .map(|v| v.to_js_string_depth(depth + 1))
+                        .map(|v| v.to_js_string_depth(depth + 1, budget))
                         .unwrap_or_default();
                     let message = object_get_own(self, "message")
-                        .map(|v| v.to_js_string_depth(depth + 1))
+                        .map(|v| v.to_js_string_depth(depth + 1, budget))
                         .unwrap_or_default();
                     if message.is_empty() {
                         name
                     } else {
-                        format!("{name}: {message}")
+                        // name/message already charged; the
+                        // separator pays its own two bytes.
+                        let sep = take(": ", budget);
+                        format!("{name}{sep}{message}")
                     }
                 }
-                Some(name) => format!("[object {name}]"),
+                Some(name) => take(&format!("[object {name}]"), budget),
                 None => match entry_list_type(self).as_deref() {
-                    Some("URLSearchParams") => {
-                        encode_entry_list(&entry_list_entries(self).unwrap_or_default())
+                    Some("URLSearchParams") => take(
+                        &encode_entry_list(&entry_list_entries(self).unwrap_or_default()),
+                        budget,
+                    ),
+                    Some(name @ ("FormData" | "Headers")) => {
+                        take(&format!("[object {name}]"), budget)
                     }
-                    Some(name @ ("FormData" | "Headers")) => format!("[object {name}]"),
-                    _ => "[object Object]".into(),
+                    _ => take("[object Object]", budget),
                 },
-                Some(name) => format!("[object {name}]"),
-                None => "[object Object]".into(),
             },
-            Value::Promise(_) => "[object Object]".into(),
-            Value::Map(_) => "[object Map]".into(),
-            Value::Set(_) => "[object Set]".into(),
-            Value::Iterator(data) => format!("[object {}]", data.borrow().tag),
-            Value::RegExp(re) => {
-                format!(
-                    "/{}/{}",
-                    re.regex.source,
-                    re.regex.flags.to_string_canonical()
-                )
+            Value::Promise(_) => take("[object Object]", budget),
+            Value::Map(_) => take("[object Map]", budget),
+            Value::Set(_) => take("[object Set]", budget),
+            Value::Iterator(data) => {
+                let mut out = take("[object ", budget);
+                out.push_str(&take(&data.borrow().tag, budget));
+                out.push_str(&take("]", budget));
+                out
             }
-            Value::Class(class) => format!("class {} {{ [crabby code] }}", class.name),
-            Value::Element(_) | Value::Detached(_) => "[object HTMLElement]".into(),
-            Value::Style(_) => "[object CSSStyleDeclaration]".into(),
-            Value::ClassList(_) => "[object DOMTokenList]".into(),
-            Value::Document => "[object HTMLDocument]".into(),
-            Value::Window => "[object Window]".into(),
-            Value::Location => "[object Location]".into(),
-            Value::Func(f) => format!("function {}() {{ [crabby code] }}", f.name),
-            Value::Native(f) => format!("function {}() {{ [native code] }}", f.name),
+            Value::RegExp(re) => {
+                // Piecewise: the source can be cap-sized and
+                // Rc-shared across a filled array, so never
+                // format it whole before charging.
+                let mut out = take("/", budget);
+                out.push_str(&take(&re.regex.source, budget));
+                out.push_str(&take("/", budget));
+                out.push_str(&take(&re.regex.flags.to_string_canonical(), budget));
+                out
+            }
+            Value::Class(class) => {
+                let mut out = take("class ", budget);
+                out.push_str(&take(&class.name, budget));
+                out.push_str(&take(" { [crabby code] }", budget));
+                out
+            }
+            Value::Element(_) | Value::Detached(_) => take("[object HTMLElement]", budget),
+            Value::Style(_) => take("[object CSSStyleDeclaration]", budget),
+            Value::ClassList(_) => take("[object DOMTokenList]", budget),
+            Value::Document => take("[object HTMLDocument]", budget),
+            Value::Window => take("[object Window]", budget),
+            Value::Location => take("[object Location]", budget),
+            Value::Func(f) => {
+                let mut out = take("function ", budget);
+                out.push_str(&take(&f.name, budget));
+                out.push_str(&take("() { [crabby code] }", budget));
+                out
+            }
+            Value::Native(f) => {
+                let mut out = take("function ", budget);
+                out.push_str(&take(&f.name, budget));
+                out.push_str(&take("() { [native code] }", budget));
+                out
+            }
         }
     }
     fn is_object_like(&self) -> bool {
@@ -663,11 +1046,57 @@ fn canonical_key(value: Value) -> Value {
     }
 }
 
+impl MapData {
+    fn find_slot(&self, key: &Value) -> Option<usize> {
+        let hash = collection_key_hash(self.seed, key)?;
+        self.index.get(&hash)?.find(|position| {
+            matches!(&self.slots[position], Some((existing, _)) if existing.same_value_zero(key))
+        })
+    }
+
+    fn index_slot(&mut self, key: &Value, slot: usize) {
+        if let Some(hash) = collection_key_hash(self.seed, key) {
+            slot_index_insert(&mut self.index, hash, slot);
+        }
+    }
+
+    fn unindex_slot(&mut self, key: &Value, slot: usize) {
+        // Equal keys hash equal, so the lookup key selects
+        // the same bucket the stored key was indexed under.
+        if let Some(hash) = collection_key_hash(self.seed, key) {
+            slot_index_remove(&mut self.index, hash, slot);
+        }
+    }
+}
+
+impl SetData {
+    fn find_slot(&self, value: &Value) -> Option<usize> {
+        let hash = collection_key_hash(self.seed, value)?;
+        self.index.get(&hash)?.find(|position| {
+            matches!(&self.slots[position], Some(existing) if existing.same_value_zero(value))
+        })
+    }
+
+    fn index_slot(&mut self, value: &Value, slot: usize) {
+        if let Some(hash) = collection_key_hash(self.seed, value) {
+            slot_index_insert(&mut self.index, hash, slot);
+        }
+    }
+
+    fn unindex_slot(&mut self, value: &Value, slot: usize) {
+        if let Some(hash) = collection_key_hash(self.seed, value) {
+            slot_index_remove(&mut self.index, hash, slot);
+        }
+    }
+}
+
 fn new_map() -> Value {
     Value::Map(Rc::new(RefCell::new(MapData {
         slots: Vec::new(),
         size: 0,
         props: Vec::new(),
+        index: HashMap::new(),
+        seed: collection_seed(),
     })))
 }
 
@@ -676,44 +1105,69 @@ fn new_set() -> Value {
         slots: Vec::new(),
         size: 0,
         props: Vec::new(),
+        index: HashMap::new(),
+        seed: collection_seed(),
     })))
 }
 
 fn map_set(data: &Rc<RefCell<MapData>>, key: Value, value: Value) -> JsResult<()> {
     let key = canonical_key(key);
     let mut data = data.borrow_mut();
-    for (existing, slot_value) in data.slots.iter_mut().flatten() {
-        if existing.same_value_zero(&key) {
+    if let Some(position) = data.find_slot(&key) {
+        if let Some((_, slot_value)) = &mut data.slots[position] {
             *slot_value = value;
-            return Ok(());
         }
+        return Ok(());
     }
+    // Tombstones count toward the cap, as before: slots are
+    // never compacted (live iterators index into them), so
+    // delete/clear do not make room for new keys at the cap.
     if data.slots.len() >= MAX_ARRAY {
         return Err(throw_error(
             "RangeError",
             "Map exceeds the Crabby JS subset cap".into(),
         ));
     }
+    let position = data.slots.len();
+    data.index_slot(&key, position);
     data.slots.push(Some((key, value)));
     data.size += 1;
     Ok(())
 }
 
 fn map_get(data: &Rc<RefCell<MapData>>, key: &Value) -> Option<Value> {
-    data.borrow().slots.iter().find_map(|slot| match slot {
-        Some((existing, value)) if existing.same_value_zero(key) => Some(value.clone()),
-        _ => None,
-    })
+    let data = data.borrow();
+    let position = data.find_slot(key)?;
+    match &data.slots[position] {
+        Some((_, value)) => Some(value.clone()),
+        None => None,
+    }
+}
+
+fn map_delete(data: &Rc<RefCell<MapData>>, key: &Value) -> bool {
+    let mut data = data.borrow_mut();
+    let Some(position) = data.find_slot(key) else {
+        return false;
+    };
+    data.slots[position] = None;
+    data.size -= 1;
+    data.unindex_slot(key, position);
+    true
+}
+
+fn map_clear(data: &Rc<RefCell<MapData>>) {
+    let mut data = data.borrow_mut();
+    for slot in data.slots.iter_mut() {
+        *slot = None;
+    }
+    data.size = 0;
+    data.index.clear();
 }
 
 fn set_add(data: &Rc<RefCell<SetData>>, value: Value) -> JsResult<()> {
     let value = canonical_key(value);
     let mut data = data.borrow_mut();
-    if data
-        .slots
-        .iter()
-        .any(|slot| matches!(slot, Some(existing) if existing.same_value_zero(&value)))
-    {
+    if data.find_slot(&value).is_some() {
         return Ok(());
     }
     if data.slots.len() >= MAX_ARRAY {
@@ -722,16 +1176,35 @@ fn set_add(data: &Rc<RefCell<SetData>>, value: Value) -> JsResult<()> {
             "Set exceeds the Crabby JS subset cap".into(),
         ));
     }
+    let position = data.slots.len();
+    data.index_slot(&value, position);
     data.slots.push(Some(value));
     data.size += 1;
     Ok(())
 }
 
 fn set_has(data: &Rc<RefCell<SetData>>, value: &Value) -> bool {
-    data.borrow()
-        .slots
-        .iter()
-        .any(|slot| matches!(slot, Some(existing) if existing.same_value_zero(value)))
+    data.borrow().find_slot(value).is_some()
+}
+
+fn set_delete(data: &Rc<RefCell<SetData>>, value: &Value) -> bool {
+    let mut data = data.borrow_mut();
+    let Some(position) = data.find_slot(value) else {
+        return false;
+    };
+    data.slots[position] = None;
+    data.size -= 1;
+    data.unindex_slot(value, position);
+    true
+}
+
+fn set_clear(data: &Rc<RefCell<SetData>>) {
+    let mut data = data.borrow_mut();
+    for slot in data.slots.iter_mut() {
+        *slot = None;
+    }
+    data.size = 0;
+    data.index.clear();
 }
 
 fn set_values(data: &Rc<RefCell<SetData>>) -> Vec<Value> {
@@ -826,28 +1299,46 @@ fn iterator_next(data: &Rc<RefCell<IteratorData>>) -> Value {
                 None => Step::Done,
             },
             IterSource::EntryList(owner, kind) => {
-                let pairs = entry_list_entries(owner).unwrap_or_default();
-                match pairs.get(index) {
-                    Some((key, value)) => Step::Value(match kind {
-                        IterKind::Keys => Value::Str(key.clone()),
-                        IterKind::Values => Value::Str(value.clone()),
-                        IterKind::Entries => {
-                            Value::arr(vec![Value::Str(key.clone()), Value::Str(value.clone())])
-                        }
-                    }),
+                // Read only the current pair: cloning the
+                // whole entry list per step made spread /
+                // iteration quadratic. `index` addresses the
+                // underlying pair array; malformed pairs skip.
+                match entry_list_array(owner) {
                     None => Step::Done,
+                    Some(items) => {
+                        let items = items.borrow();
+                        match items.get(index) {
+                            Some(item) => match entry_pair_strings(item) {
+                                Some((key, value)) => Step::Value(match kind {
+                                    IterKind::Keys => Value::Str(key),
+                                    IterKind::Values => Value::Str(value),
+                                    IterKind::Entries => {
+                                        Value::arr(vec![Value::Str(key), Value::Str(value)])
+                                    }
+                                }),
+                                None => Step::Skip,
+                            },
+                            None => Step::Done,
+                        }
+                    }
                 }
             }
-            IterSource::Snapshot(values, kind) => {
-                if index >= values.len() {
+            IterSource::Typed(owner, kind) => {
+                // Live view, read elementwise: length from the
+                // validated parts, value only for the index
+                // being produced. A forged/shrunk view ends
+                // iteration instead of panicking.
+                let length = typed_parts(owner).map(|p| p.3).unwrap_or(0);
+                if index >= length {
                     Step::Done
                 } else {
                     Step::Value(match kind {
                         IterKind::Keys => Value::Num(index as f64),
-                        IterKind::Values => values[index].clone(),
-                        IterKind::Entries => {
-                            Value::arr(vec![Value::Num(index as f64), values[index].clone()])
-                        }
+                        IterKind::Values => Value::Num(typed_element(owner, index).unwrap_or(0.0)),
+                        IterKind::Entries => Value::arr(vec![
+                            Value::Num(index as f64),
+                            Value::Num(typed_element(owner, index).unwrap_or(0.0)),
+                        ]),
                     })
                 }
             }
@@ -897,15 +1388,8 @@ fn default_iterator(value: &Value) -> Option<Value> {
             "Set Iterator",
         )),
         Value::Iterator(_) => Some(value.clone()),
-        Value::Object(_) if typed_values(value).is_some() => Some(make_iterator(
-            IterSource::Snapshot(
-                typed_values(value)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(Value::Num)
-                    .collect(),
-                IterKind::Values,
-            ),
+        Value::Object(_) if typed_parts(value).is_some() => Some(make_iterator(
+            IterSource::Typed(value.clone(), IterKind::Values),
             "Array Iterator",
         )),
         Value::Object(_) if entry_list_type(value).is_some() => {
@@ -938,6 +1422,18 @@ fn default_iterator(value: &Value) -> Option<Value> {
 /// Drain an iterable into a Vec (spread, constructors,
 /// combinators, destructuring). Bounded by the array cap.
 fn iterable_items(value: &Value) -> JsResult<Vec<Value>> {
+    // A typed view longer than the array cap can never drain
+    // successfully: refuse from its length instead of
+    // materializing MAX_ARRAY values first (`[...big]`,
+    // `Array.from(big)` in a loop).
+    if let Some((_, _, _, length)) = typed_parts(value) {
+        if length > MAX_ARRAY {
+            return Err(throw_error(
+                "RangeError",
+                "iterable exceeds the Crabby JS subset cap".into(),
+            ));
+        }
+    }
     let Some(iterator) = default_iterator(value) else {
         return Err(type_error(format!(
             "{} is not iterable",
@@ -1085,6 +1581,24 @@ fn throw_error(name: &str, message: String) -> Flow {
     ]))
 }
 
+/// The one string-cap error every producer throws, so a
+/// hostile page amplifying a string (`padStart`, `concat`,
+/// `replaceAll`, `join`, ...) gets a catchable RangeError
+/// instead of an unbounded allocation.
+fn string_cap_error() -> Flow {
+    throw_error(
+        "RangeError",
+        "string exceeds the Crabby JS subset cap".into(),
+    )
+}
+
+fn object_cap_error() -> Flow {
+    throw_error(
+        "RangeError",
+        "object exceeds the Crabby JS subset cap".into(),
+    )
+}
+
 fn type_error(message: String) -> Flow {
     throw_error("TypeError", message)
 }
@@ -1146,7 +1660,28 @@ fn regex_allowed(prev: Option<&Tok>) -> bool {
     }
 }
 
+/// Template-literal nesting cap for the lexer. Each nested
+/// `${ `...` }` level rescans and copies the remaining
+/// source and recurses, so uncapped nesting in a 512 KiB
+/// script was quadratic copying plus ~85k-deep recursion
+/// (stack overflow abort, not a catchable SyntaxError).
+/// The parser's depth budget only applies after lexing.
+const MAX_TEMPLATE_DEPTH: usize = 64;
+
+/// ECMAScript LineTerminator: LF, CR, LS (U+2028) and PS
+/// (U+2029). Line comments end at any of them, regex and
+/// string literals may not contain LF/CR raw (LS/PS are
+/// legal in strings since ES2019, never in a regex), and a
+/// raw CR or CRLF in a template literal normalizes to LF.
+fn is_line_terminator(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
 fn lex(source: &str) -> Result<Vec<Tok>, String> {
+    lex_depth(source, 0)
+}
+
+fn lex_depth(source: &str, template_depth: usize) -> Result<Vec<Tok>, String> {
     let chars: Vec<char> = source.chars().collect();
     let mut toks = Vec::new();
     let mut i = 0usize;
@@ -1157,7 +1692,10 @@ fn lex(source: &str) -> Result<Vec<Tok>, String> {
             continue;
         }
         if c == '/' && chars.get(i + 1) == Some(&'/') {
-            while i < chars.len() && chars[i] != '\n' {
+            // A single-line comment ends at any
+            // LineTerminator, not only LF: code after a
+            // bare CR, LS or PS is code, not comment.
+            while i < chars.len() && !is_line_terminator(chars[i]) {
                 i += 1;
             }
             continue;
@@ -1178,7 +1716,10 @@ fn lex(source: &str) -> Result<Vec<Tok>, String> {
                 let Some(&ch) = chars.get(i) else {
                     return Err("unterminated regex literal".into());
                 };
-                if ch == '\n' {
+                // No LineTerminator may appear in a regex
+                // literal, raw or escaped
+                // (RegularExpressionNonTerminator).
+                if is_line_terminator(ch) {
                     return Err("unterminated regex literal".into());
                 }
                 i += 1;
@@ -1186,6 +1727,9 @@ fn lex(source: &str) -> Result<Vec<Tok>, String> {
                     '\\' => {
                         pattern.push(ch);
                         if let Some(&escaped) = chars.get(i) {
+                            if is_line_terminator(escaped) {
+                                return Err("unterminated regex literal".into());
+                            }
                             pattern.push(escaped);
                             i += 1;
                         }
@@ -1265,8 +1809,16 @@ fn lex(source: &str) -> Result<Vec<Tok>, String> {
                 if ch == quote {
                     break;
                 }
+                // Raw LF/CR end the literal in ECMAScript
+                // (a SyntaxError); raw LS/PS are legal
+                // string characters since ES2019.
+                if ch == '\n' || ch == '\r' {
+                    return Err("unterminated string literal".into());
+                }
                 if ch == '\\' {
-                    out.push(read_escape(&chars, &mut i)?);
+                    if let Some(escaped) = read_escape(&chars, &mut i)? {
+                        out.push(escaped);
+                    }
                 } else {
                     out.push(ch);
                 }
@@ -1291,7 +1843,19 @@ fn lex(source: &str) -> Result<Vec<Tok>, String> {
                     }
                     i += 1;
                     if ch == '\\' {
-                        lit.push(read_escape(&chars, &mut i)?);
+                        if let Some(escaped) = read_escape(&chars, &mut i)? {
+                            lit.push(escaped);
+                        }
+                    } else if ch == '\r' {
+                        // Template value normalization: a raw
+                        // CR, and a raw CRLF as one sequence,
+                        // are LF in the string value. An
+                        // escaped \r above stays CR, and raw
+                        // LS/PS stay themselves.
+                        if chars.get(i) == Some(&'\n') {
+                            i += 1;
+                        }
+                        lit.push('\n');
                     } else {
                         lit.push(ch);
                     }
@@ -1336,7 +1900,12 @@ fn lex(source: &str) -> Result<Vec<Tok>, String> {
                 i += 1; // closing }
                 toks.push(Tok::Punct("+".into()));
                 toks.push(Tok::Punct("(".into()));
-                let inner_toks = lex(&inner)?;
+                if template_depth >= MAX_TEMPLATE_DEPTH {
+                    return Err(format!(
+                        "template literal nesting exceeds the {MAX_TEMPLATE_DEPTH}-level Crabby subset cap"
+                    ));
+                }
+                let inner_toks = lex_depth(&inner, template_depth + 1)?;
                 toks.extend(inner_toks.into_iter().filter(|t| *t != Tok::Eof));
                 toks.push(Tok::Punct(")".into()));
                 // Loop continues; the next literal (possibly
@@ -1387,12 +1956,29 @@ fn lex(source: &str) -> Result<Vec<Tok>, String> {
     Ok(toks)
 }
 
-fn read_escape(chars: &[char], i: &mut usize) -> Result<char, String> {
+/// Read one escape after a backslash. `None` for a line
+/// continuation (backslash + LineTerminator: LF, CR, CRLF,
+/// U+2028, or U+2029), which produces no character
+/// (the old code recursed once per continuation -- a string
+/// of repeated continuations recursed ~256k deep in a
+/// 512 KiB script and overflowed the stack -- and wrongly
+/// emitted the following characters as literal text).
+fn read_escape(chars: &[char], i: &mut usize) -> Result<Option<char>, String> {
     let Some(&ch) = chars.get(*i) else {
         return Err("unterminated escape".into());
     };
     *i += 1;
-    Ok(match ch {
+    if ch == '\n' || ch == '\u{2028}' || ch == '\u{2029}' {
+        return Ok(None);
+    }
+    if ch == '\r' {
+        // CRLF is one LineTerminator.
+        if chars.get(*i) == Some(&'\n') {
+            *i += 1;
+        }
+        return Ok(None);
+    }
+    Ok(Some(match ch {
         'n' => '\n',
         't' => '\t',
         'r' => '\r',
@@ -1401,8 +1987,12 @@ fn read_escape(chars: &[char], i: &mut usize) -> Result<char, String> {
         'v' => '\u{000b}',
         '0' => '\0',
         'x' => {
-            let hex: String = chars[*i..(*i + 2).min(chars.len())].iter().collect();
-            *i += hex.len();
+            // Advance by characters taken, not the collected
+            // string's byte length: non-hex multibyte digits
+            // (\xéé) must not swallow following characters.
+            let take = 2.min(chars.len() - *i);
+            let hex: String = chars[*i..*i + take].iter().collect();
+            *i += take;
             u32::from_str_radix(&hex, 16)
                 .ok()
                 .and_then(char::from_u32)
@@ -1422,17 +2012,17 @@ fn read_escape(chars: &[char], i: &mut usize) -> Result<char, String> {
                     .and_then(char::from_u32)
                     .unwrap_or('\u{fffd}')
             } else {
-                let hex: String = chars[*i..(*i + 4).min(chars.len())].iter().collect();
-                *i += hex.len();
+                let take = 4.min(chars.len() - *i);
+                let hex: String = chars[*i..*i + take].iter().collect();
+                *i += take;
                 u32::from_str_radix(&hex, 16)
                     .ok()
                     .and_then(char::from_u32)
                     .unwrap_or('\u{fffd}')
             }
         }
-        '\n' => return read_escape(chars, i).or(Ok('\0')),
         other => other,
-    })
+    }))
 }
 
 // ------------------------------------------------------------------ AST
@@ -3539,7 +4129,7 @@ pub struct PageRuntime {
     next_listener_id: u64,
     detached: Vec<Element>,
     modules: HashMap<String, Value>,
-    session_storage: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, String>>>,
+    session_storage: std::rc::Rc<std::cell::RefCell<SessionStorage>>,
     rng_state: u64,
     /// Script animations (Leap-22) and their JS facades,
     /// retained so the shell clock can adopt/sample them and
@@ -3724,7 +4314,7 @@ struct WorkerRuntime {
     next_listener_id: u64,
     detached: Vec<Element>,
     modules: HashMap<String, Value>,
-    session_storage: Rc<RefCell<std::collections::BTreeMap<String, String>>>,
+    session_storage: Rc<RefCell<SessionStorage>>,
     rng_state: u64,
     script_hash: u64,
 }
@@ -3962,6 +4552,10 @@ pub struct Interp<'d> {
     sw_skip_waiting: bool,
     globals: EnvRef,
     pub console: Vec<String>,
+    /// Running retained-console byte total + truncation
+    /// latch (see `MAX_CONSOLE_*`).
+    console_bytes: usize,
+    console_truncated: bool,
     pub alerts: Vec<String>,
     pub navigation: Option<String>,
     steps: u64,
@@ -3972,9 +4566,11 @@ pub struct Interp<'d> {
     detached: Vec<Element>,
     listeners: Vec<Listener>,
     next_listener_id: u64,
-    session_storage: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, String>>>,
+    session_storage: std::rc::Rc<std::cell::RefCell<SessionStorage>>,
     timers: Vec<Value>,
-    microtasks: Vec<Microtask>,
+    // VecDeque: draining a Vec with remove(0) made the
+    // microtask checkpoint quadratic in queued jobs.
+    microtasks: std::collections::VecDeque<Microtask>,
     rng_state: u64,
     web_animations: Vec<Rc<RefCell<WebAnimation>>>,
     anim_facades: HashMap<u64, AnimFacade>,
@@ -4165,6 +4761,8 @@ impl<'d> Interp<'d> {
             sw_skip_waiting: false,
             globals: Env::root(),
             console: Vec::new(),
+            console_bytes: 0,
+            console_truncated: false,
             alerts: Vec::new(),
             navigation: None,
             steps: 0,
@@ -4176,10 +4774,10 @@ impl<'d> Interp<'d> {
             listeners: Vec::new(),
             next_listener_id: 1,
             session_storage: std::rc::Rc::new(std::cell::RefCell::new(
-                std::collections::BTreeMap::new(),
+                SessionStorage::default(),
             )),
             timers: Vec::new(),
-            microtasks: Vec::new(),
+            microtasks: std::collections::VecDeque::new(),
             rng_state: 0x9e37_79b9_7f4a_7c15,
             web_animations: Vec::new(),
             anim_facades: HashMap::new(),
@@ -4201,6 +4799,35 @@ impl<'d> Interp<'d> {
         };
         interp.install_globals();
         interp
+    }
+
+    /// Retain one console line under the `MAX_CONSOLE_*`
+    /// bounds: overlong lines are truncated at a char
+    /// boundary, and past the line/byte caps further lines
+    /// are dropped after a single truncation notice.
+    fn push_console(&mut self, mut line: String) {
+        if self.console_truncated {
+            return;
+        }
+        if line.len() > MAX_CONSOLE_LINE_BYTES {
+            let mut cut = MAX_CONSOLE_LINE_BYTES;
+            while cut > 0 && !line.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            line.truncate(cut);
+            line.push_str("... [truncated]");
+        }
+        if self.console.len() >= MAX_CONSOLE_LINES
+            || self.console_bytes.saturating_add(line.len()) > MAX_CONSOLE_BYTES
+        {
+            self.console_truncated = true;
+            let notice = "warn: console output truncated (Crabby JS subset cap)".to_string();
+            self.console_bytes = self.console_bytes.saturating_add(notice.len());
+            self.console.push(notice);
+            return;
+        }
+        self.console_bytes += line.len();
+        self.console.push(line);
     }
 
     fn tick(&mut self) -> JsResult<()> {
@@ -4261,6 +4888,8 @@ impl<'d> Interp<'d> {
             sw_skip_waiting: false,
             globals: runtime.globals,
             console: Vec::new(),
+            console_bytes: 0,
+            console_truncated: false,
             alerts: Vec::new(),
             navigation: None,
             steps: 0,
@@ -4273,7 +4902,7 @@ impl<'d> Interp<'d> {
             next_listener_id: runtime.next_listener_id,
             session_storage: runtime.session_storage,
             timers: Vec::new(),
-            microtasks: Vec::new(),
+            microtasks: std::collections::VecDeque::new(),
             rng_state: runtime.rng_state,
             web_animations: Vec::new(),
             anim_facades: HashMap::new(),
@@ -4320,6 +4949,8 @@ impl<'d> Interp<'d> {
             sw_skip_waiting: false,
             globals: runtime.globals,
             console: Vec::new(),
+            console_bytes: 0,
+            console_truncated: false,
             alerts: Vec::new(),
             navigation: None,
             steps: 0,
@@ -4332,7 +4963,7 @@ impl<'d> Interp<'d> {
             next_listener_id: runtime.next_listener_id,
             session_storage: runtime.session_storage,
             timers: Vec::new(),
-            microtasks: Vec::new(),
+            microtasks: std::collections::VecDeque::new(),
             rng_state: runtime.rng_state,
             web_animations: runtime.web_animations,
             anim_facades: runtime.anim_facades,
@@ -5051,9 +5682,8 @@ impl<'d> Interp<'d> {
     /// finishing and `await`.
     fn drain_round(&mut self, errors: &mut Vec<String>) -> bool {
         let mut progressed = false;
-        while !self.microtasks.is_empty() {
+        while let Some(task) = self.microtasks.pop_front() {
             progressed = true;
-            let task = self.microtasks.remove(0);
             if let Some(error) = self.run_microtask(task) {
                 errors.push(error);
             }
@@ -5067,8 +5697,7 @@ impl<'d> Interp<'d> {
             // they run before the next timer task (spec
             // microtask checkpoint), so a setTimeout(0)
             // observer sees finished/cancelled callbacks.
-            while !self.microtasks.is_empty() {
-                let task = self.microtasks.remove(0);
+            while let Some(task) = self.microtasks.pop_front() {
                 if let Some(error) = self.run_microtask(task) {
                     errors.push(error);
                 }
@@ -5511,14 +6140,13 @@ impl<'d> Interp<'d> {
             }
             Expr::Spread(inner) => self.eval(inner, env),
             Expr::Object(pairs) => {
+                // Indexed pair building: spreading a cap-sized
+                // array/string/object used to linear-scan the
+                // pairs per copied key (quadratic in one
+                // expression), and repeated spreads could grow
+                // the object past every other subset cap.
                 let mut out: Vec<(String, Value)> = Vec::new();
-                let set_pair = |out: &mut Vec<(String, Value)>, key: String, value: Value| {
-                    if let Some(slot) = out.iter_mut().find(|(k, _)| *k == key) {
-                        slot.1 = value;
-                    } else {
-                        out.push((key, value));
-                    }
-                };
+                let mut pair_index = PairIndex::new();
                 for (key, value_expr) in pairs {
                     if key == "\u{0}spread" {
                         // Object spread: own enumerable pairs are
@@ -5527,18 +6155,24 @@ impl<'d> Interp<'d> {
                             Value::Object(spread) => {
                                 for (k, v) in spread.borrow().iter() {
                                     if !k.starts_with("__crabby_") {
-                                        set_pair(&mut out, k.clone(), v.clone());
+                                        pair_index
+                                            .set(&mut out, k.clone(), v.clone())
+                                            .map_err(|()| object_cap_error())?;
                                     }
                                 }
                             }
                             Value::Array(items) => {
                                 for (i, v) in items.borrow().iter().enumerate() {
-                                    set_pair(&mut out, i.to_string(), v.clone());
+                                    pair_index
+                                        .set(&mut out, i.to_string(), v.clone())
+                                        .map_err(|()| object_cap_error())?;
                                 }
                             }
                             Value::Str(text) => {
                                 for (i, c) in text.chars().enumerate() {
-                                    set_pair(&mut out, i.to_string(), Value::Str(c.to_string()));
+                                    pair_index
+                                        .set(&mut out, i.to_string(), Value::Str(c.to_string()))
+                                        .map_err(|()| object_cap_error())?;
                                 }
                             }
                             Value::Null | Value::Undefined => {}
@@ -5546,7 +6180,9 @@ impl<'d> Interp<'d> {
                                 if let Some(props) = collection_props(other) {
                                     for (k, v) in props {
                                         if !k.starts_with("__crabby_") {
-                                            set_pair(&mut out, k, v);
+                                            pair_index
+                                                .set(&mut out, k, v)
+                                                .map_err(|()| object_cap_error())?;
                                         }
                                     }
                                 }
@@ -5555,7 +6191,9 @@ impl<'d> Interp<'d> {
                         continue;
                     }
                     let value = self.eval(value_expr, env)?;
-                    set_pair(&mut out, key.clone(), value);
+                    pair_index
+                        .set(&mut out, key.clone(), value)
+                        .map_err(|()| object_cap_error())?;
                 }
                 Ok(Value::obj(out))
             }
@@ -5676,7 +6314,11 @@ impl<'d> Interp<'d> {
                     value
                 } else {
                     let current = self.eval(target, env)?;
-                    let binary_op = &op[..op.len() - 1];
+                    // Parser only emits ASCII compound ops
+                    // (+=, **=, ...), but strip the suffix
+                    // instead of slicing at len-1 so this
+                    // never assumes a char boundary there.
+                    let binary_op = op.strip_suffix('=').unwrap_or(op);
                     self.eval_binary(binary_op, &current, &value)?
                 };
                 self.assign_target(target, value.clone(), env)?;
@@ -6159,9 +6801,16 @@ impl<'d> Interp<'d> {
             }
             "Headers" => {
                 let mut entries: Vec<(String, String)> = Vec::new();
+                let mut index: HashMap<String, usize> = HashMap::new();
+                let mut total_bytes = 0usize;
                 for (name, value) in pairs_from_init(&arg0).map_err(type_error)? {
-                    entries_append(EntryListKind::Headers, &mut entries, &name, &value)
-                        .map_err(type_error)?;
+                    entries_append_headers_indexed(
+                        &mut entries,
+                        &mut index,
+                        &mut total_bytes,
+                        &name,
+                        &value,
+                    )?;
                 }
                 make_entry_list(EntryListKind::Headers, entries)
             }
@@ -7103,6 +7752,11 @@ impl<'d> Interp<'d> {
         if let Some(namespace) = self.modules.get(&url) {
             return Ok(namespace.clone());
         }
+        // Every import in the graph gates on the budget, not
+        // only the entry script.
+        if self.doc.subresource_budget_exceeded() {
+            return Err(format!("module {url}: subresource time budget exceeded"));
+        }
         // Insert before fetching/executing so import cycles see
         // the (partially filled) namespace instead of recursing.
         let namespace = Value::obj(vec![("__crabby_module".into(), Value::Str(url.clone()))]);
@@ -7269,15 +7923,60 @@ fn resolve_module_url(specifier: &str, referrer: &str) -> Result<String, String>
 
 // ---------------------------------------------------------- regex values
 
-fn char_slice(text: &str, start: usize, end: usize) -> String {
-    text.chars().skip(start).take(end - start).collect()
+/// Char-index slicing over one text, built once per regex
+/// operation. The old `char_slice` rescanned from the start
+/// (`chars().skip(start)`) for every match/group/segment, so
+/// a global operation with ~100k matches over a cap-sized
+/// string did ~10^10 char steps in a single native call.
+/// ASCII text slices by byte index directly; other text
+/// precomputes char byte offsets once.
+struct CharSlicer<'a> {
+    text: &'a str,
+    /// Byte offset per char index, plus a final sentinel;
+    /// `None` for ASCII (char index == byte index).
+    offsets: Option<Vec<usize>>,
+    char_len: usize,
+}
+
+impl<'a> CharSlicer<'a> {
+    fn new(text: &'a str) -> Self {
+        if text.is_ascii() {
+            CharSlicer {
+                text,
+                offsets: None,
+                char_len: text.len(),
+            }
+        } else {
+            let mut offsets: Vec<usize> = text.char_indices().map(|(byte, _)| byte).collect();
+            let char_len = offsets.len();
+            offsets.push(text.len());
+            CharSlicer {
+                text,
+                offsets: Some(offsets),
+                char_len,
+            }
+        }
+    }
+
+    fn slice(&self, start: usize, end: usize) -> String {
+        self.slice_ref(start, end).to_string()
+    }
+
+    fn slice_ref(&self, start: usize, end: usize) -> &str {
+        let start = start.min(self.char_len);
+        let end = end.min(self.char_len).max(start);
+        match &self.offsets {
+            None => &self.text[start..end],
+            Some(offsets) => &self.text[offsets[start]..offsets[end]],
+        }
+    }
 }
 
 /// The `groups` object for a match: `undefined` when the
 /// pattern has no named groups, else one property per named
 /// group (string value, or `undefined` when it did not
 /// participate), in definition order.
-fn groups_object(text: &str, found: &crate::regex::Match) -> Value {
+fn groups_object(slicer: &CharSlicer, found: &crate::regex::Match) -> Value {
     if found.named_groups.is_empty() {
         return Value::Undefined;
     }
@@ -7289,7 +7988,7 @@ fn groups_object(text: &str, found: &crate::regex::Match) -> Value {
                 (
                     name.clone(),
                     match range {
-                        Some((start, end)) => Value::Str(char_slice(text, *start, *end)),
+                        Some((start, end)) => Value::Str(slicer.slice(*start, *end)),
                         None => Value::Undefined,
                     },
                 )
@@ -7298,24 +7997,22 @@ fn groups_object(text: &str, found: &crate::regex::Match) -> Value {
     )
 }
 
-fn match_object(text: &str, found: &crate::regex::Match) -> Value {
-    let mut pairs: Vec<(String, Value)> = vec![(
-        "0".into(),
-        Value::Str(char_slice(text, found.start, found.end)),
-    )];
+fn match_object(slicer: &CharSlicer, found: &crate::regex::Match) -> Value {
+    let mut pairs: Vec<(String, Value)> =
+        vec![("0".into(), Value::Str(slicer.slice(found.start, found.end)))];
     for (i, group) in found.groups.iter().enumerate() {
         pairs.push((
             (i + 1).to_string(),
             match group {
-                Some((start, end)) => Value::Str(char_slice(text, *start, *end)),
+                Some((start, end)) => Value::Str(slicer.slice(*start, *end)),
                 None => Value::Undefined,
             },
         ));
     }
     pairs.push(("length".into(), Value::Num((found.groups.len() + 1) as f64)));
     pairs.push(("index".into(), Value::Num(found.start as f64)));
-    pairs.push(("input".into(), Value::Str(text.to_string())));
-    pairs.push(("groups".into(), groups_object(text, found)));
+    pairs.push(("input".into(), Value::Str(slicer.text.to_string())));
+    pairs.push(("groups".into(), groups_object(slicer, found)));
     Value::obj(pairs)
 }
 
@@ -7357,6 +8054,18 @@ fn regexp_all_matches(
     text: &str,
     global: bool,
 ) -> JsResult<Vec<crate::regex::Match>> {
+    regexp_all_matches_limited(re, text, global, None)
+}
+
+/// `early_stop`: stop after that many matches instead of
+/// scanning the whole text (split with a small limit must
+/// not pay for every match in a cap-sized string).
+fn regexp_all_matches_limited(
+    re: &RegExpValue,
+    text: &str,
+    global: bool,
+    early_stop: Option<usize>,
+) -> JsResult<Vec<crate::regex::Match>> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut from = 0usize;
@@ -7373,6 +8082,9 @@ fn regexp_all_matches(
                 };
                 out.push(found);
                 if !global {
+                    break;
+                }
+                if early_stop.is_some_and(|stop| out.len() >= stop) {
                     break;
                 }
                 if out.len() > 100_000 {
@@ -7394,31 +8106,53 @@ fn regexp_all_matches(
 /// when the pattern has no named groups or has no closing
 /// `>`; with named groups, an unknown or non-participating
 /// name expands to the empty string (JS GetSubstitution).
-fn expand_replacement(template: &str, text: &str, found: &crate::regex::Match) -> String {
-    let chars: Vec<char> = template.chars().collect();
+/// The expansion is budgeted against `MAX_STRING` as it
+/// grows: each `$'`/`` $` ``/`$&` pushes a whole
+/// suffix/prefix/match slice, so a cap-sized template over
+/// a cap-sized input (`"$'".repeat(400000)` on a 1 MiB
+/// string) otherwise attempts hundreds of gigabytes inside
+/// one call, before the caller's output check can run.
+fn expand_replacement(
+    chars: &[char],
+    slicer: &CharSlicer,
+    found: &crate::regex::Match,
+) -> Result<String, Flow> {
+    fn push_capped(out: &mut String, text: &str) -> Result<(), Flow> {
+        if out.len().saturating_add(text.len()) > MAX_STRING {
+            return Err(string_cap_error());
+        }
+        out.push_str(text);
+        Ok(())
+    }
     let mut out = String::new();
     let mut i = 0;
     while i < chars.len() {
         if chars[i] != '$' || i + 1 >= chars.len() {
+            // Literal template text: the template itself is
+            // cap-sized, but expansions before it may have
+            // already filled the budget.
+            if out.len().saturating_add(chars[i].len_utf8()) > MAX_STRING {
+                return Err(string_cap_error());
+            }
             out.push(chars[i]);
             i += 1;
             continue;
         }
         match chars[i + 1] {
             '$' => {
-                out.push('$');
+                push_capped(&mut out, "$")?;
                 i += 2;
             }
             '&' => {
-                out.push_str(&char_slice(text, found.start, found.end));
+                push_capped(&mut out, slicer.slice_ref(found.start, found.end))?;
                 i += 2;
             }
             '`' => {
-                out.push_str(&char_slice(text, 0, found.start));
+                push_capped(&mut out, slicer.slice_ref(0, found.start))?;
                 i += 2;
             }
             '\'' => {
-                out.push_str(&char_slice(text, found.end, text.chars().count()));
+                push_capped(&mut out, slicer.slice_ref(found.end, slicer.char_len))?;
                 i += 2;
             }
             '<' => {
@@ -7433,12 +8167,12 @@ fn expand_replacement(template: &str, text: &str, found: &crate::regex::Match) -
                         if let Some((_, Some((start, end)))) =
                             found.named_groups.iter().find(|(n, _)| *n == name)
                         {
-                            out.push_str(&char_slice(text, *start, *end));
+                            push_capped(&mut out, slicer.slice_ref(*start, *end))?;
                         }
                         i += 2 + offset + 1;
                     }
                     None => {
-                        out.push('$');
+                        push_capped(&mut out, "$")?;
                         i += 1;
                     }
                 }
@@ -7455,21 +8189,21 @@ fn expand_replacement(template: &str, text: &str, found: &crate::regex::Match) -
                 }
                 if group >= 1 && group <= found.groups.len() {
                     if let Some((start, end)) = found.groups[group - 1] {
-                        out.push_str(&char_slice(text, start, end));
+                        push_capped(&mut out, slicer.slice_ref(start, end))?;
                     }
                     i += consumed;
                 } else {
-                    out.push('$');
+                    push_capped(&mut out, "$")?;
                     i += 1;
                 }
             }
             _ => {
-                out.push('$');
+                push_capped(&mut out, "$")?;
                 i += 1;
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Hoist `var` names (as undefined) and function declarations in
@@ -7564,7 +8298,7 @@ fn settle_promise(
             Ok(_) => on_ok,
             Err(_) => on_err,
         };
-        interp.microtasks.push(Microtask::Then {
+        interp.microtasks.push_back(Microtask::Then {
             callback,
             arg: result.clone(),
             target,
@@ -7600,7 +8334,7 @@ fn subscribe_promise(
                 Ok(_) => on_ok,
                 Err(_) => on_err,
             };
-            interp.microtasks.push(Microtask::Then {
+            interp.microtasks.push_back(Microtask::Then {
                 callback,
                 arg: result,
                 target,
@@ -7684,7 +8418,7 @@ fn resolve_promise(interp: &mut Interp, state: &Rc<RefCell<PromiseState>>, value
                     }
                     Ok(Value::Undefined)
                 });
-                interp.microtasks.push(Microtask::Job(job));
+                interp.microtasks.push_back(Microtask::Job(job));
             } else {
                 settle_promise(interp, state, Ok(value));
             }
@@ -8853,7 +9587,11 @@ impl<'d> Interp<'d> {
             }
             Value::Document => {
                 if name.starts_with("on") && name.len() > 2 {
-                    self.set_property_handler(ListenerTarget::Global, &name[2..], value.clone());
+                    self.set_property_handler(
+                        ListenerTarget::Global,
+                        name.strip_prefix("on").unwrap_or(name),
+                        value.clone(),
+                    );
                 }
                 if name == "cookie" {
                     // Real jar write; HttpOnly from script refused.
@@ -8878,7 +9616,11 @@ impl<'d> Interp<'d> {
                 if name == "location" {
                     self.navigation = Some(value.to_js_string());
                 } else if name.starts_with("on") && name.len() > 2 {
-                    self.set_property_handler(ListenerTarget::Global, &name[2..], value.clone());
+                    self.set_property_handler(
+                        ListenerTarget::Global,
+                        name.strip_prefix("on").unwrap_or(name),
+                        value.clone(),
+                    );
                     self.globals.declare(name, value);
                 } else {
                     self.globals.declare(name, value);
@@ -9701,7 +10443,11 @@ impl<'d> Interp<'d> {
             _ if name.starts_with("on") && name.len() > 2 => self
                 .listeners
                 .iter()
-                .find(|l| l.property && l.target == listener_target && l.event == name[2..])
+                .find(|l| {
+                    l.property
+                        && l.target == listener_target
+                        && l.event == name.strip_prefix("on").unwrap_or(name)
+                })
                 .map(|l| l.handler.clone())
                 .unwrap_or(Value::Null),
             "animate" if matches!(self.realm, Realm::Page) => {
@@ -9893,7 +10639,11 @@ impl<'d> Interp<'d> {
                     _ => None,
                 };
                 if let Some(target) = target {
-                    self.set_property_handler(target, &name[2..], value);
+                    self.set_property_handler(
+                        target,
+                        name.strip_prefix("on").unwrap_or(name),
+                        value,
+                    );
                 }
             }
             _ => {
@@ -9959,7 +10709,7 @@ fn regexp_prop(re: Rc<RegExpValue>, name: &str) -> Value {
         "exec" => Value::native("exec", move |_interp, _this, args| {
             let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
             Ok(match regexp_exec(&re, &text)? {
-                Some(found) => match_object(&text, &found),
+                Some(found) => match_object(&CharSlicer::new(&text), &found),
                 None => Value::Null,
             })
         }),
@@ -10132,23 +10882,9 @@ fn map_method(name: &str) -> Option<Value> {
                         )?;
                         Ok(this)
                     }
-                    "delete" => {
-                        let mut data = data.borrow_mut();
-                        for slot in data.slots.iter_mut() {
-                            if matches!(slot, Some((key, _)) if key.same_value_zero(&arg0)) {
-                                *slot = None;
-                                data.size -= 1;
-                                return Ok(Value::Bool(true));
-                            }
-                        }
-                        Ok(Value::Bool(false))
-                    }
+                    "delete" => Ok(Value::Bool(map_delete(&data, &arg0))),
                     "clear" => {
-                        let mut data = data.borrow_mut();
-                        for slot in data.slots.iter_mut() {
-                            *slot = None;
-                        }
-                        data.size = 0;
+                        map_clear(&data);
                         Ok(Value::Undefined)
                     }
                     "forEach" => {
@@ -10322,23 +11058,9 @@ fn set_method(name: &str) -> Option<Value> {
                         Ok(this)
                     }
                     "has" => Ok(Value::Bool(set_has(&data, &arg0))),
-                    "delete" => {
-                        let mut data = data.borrow_mut();
-                        for slot in data.slots.iter_mut() {
-                            if matches!(slot, Some(value) if value.same_value_zero(&arg0)) {
-                                *slot = None;
-                                data.size -= 1;
-                                return Ok(Value::Bool(true));
-                            }
-                        }
-                        Ok(Value::Bool(false))
-                    }
+                    "delete" => Ok(Value::Bool(set_delete(&data, &arg0))),
                     "clear" => {
-                        let mut data = data.borrow_mut();
-                        for slot in data.slots.iter_mut() {
-                            *slot = None;
-                        }
-                        data.size = 0;
+                        set_clear(&data);
                         Ok(Value::Undefined)
                     }
                     "forEach" => {
@@ -10438,18 +11160,7 @@ fn set_method(name: &str) -> Option<Value> {
                         }
                         for value in other.values() {
                             let canonical = canonical_key(value);
-                            let mut borrowed = result_data.borrow_mut();
-                            let mut removed = false;
-                            for slot in borrowed.slots.iter_mut() {
-                                if matches!(slot, Some(v) if v.same_value_zero(&canonical)) {
-                                    *slot = None;
-                                    borrowed.size -= 1;
-                                    removed = true;
-                                    break;
-                                }
-                            }
-                            drop(borrowed);
-                            if !removed {
+                            if !set_delete(result_data, &canonical) {
                                 set_add(result_data, canonical)?;
                             }
                         }
@@ -10584,9 +11295,17 @@ fn array_prop(items: Rc<RefCell<Vec<Value>>>, name: &str) -> Value {
             }
             "unshift" => {
                 let mut items = items.borrow_mut();
-                for (i, arg) in args.iter().enumerate() {
-                    items.insert(i, arg.clone());
+                // Same cap as push (unshift previously grew
+                // past MAX_ARRAY without limit), and one
+                // O(n) merge instead of an insert-per-arg
+                // O(n * args) shift loop.
+                if items.len() + args.len() > MAX_ARRAY {
+                    return Err(throw_error("RangeError", "array cap exceeded".into()));
                 }
+                let mut merged = Vec::with_capacity(items.len() + args.len());
+                merged.extend(args.iter().cloned());
+                merged.append(&mut items);
+                *items = merged;
                 Ok(Value::Num(items.len() as f64))
             }
             "join" => {
@@ -10595,17 +11314,23 @@ fn array_prop(items: Rc<RefCell<Vec<Value>>>, name: &str) -> Value {
                 } else {
                     arg0.to_js_string()
                 };
-                Ok(Value::Str(
-                    items
-                        .borrow()
-                        .iter()
-                        .map(|v| match v {
-                            Value::Undefined | Value::Null => String::new(),
-                            other => other.to_js_string(),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(&sep),
-                ))
+                // Build incrementally under the string cap:
+                // MAX_ARRAY elements x a cap-sized element or
+                // separator must error, not allocate gigabytes.
+                let borrowed = items.borrow();
+                let mut out = String::new();
+                for (i, v) in borrowed.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(&sep);
+                    }
+                    if !matches!(v, Value::Undefined | Value::Null) {
+                        out.push_str(&v.to_js_string());
+                    }
+                    if out.len() > MAX_STRING {
+                        return Err(string_cap_error());
+                    }
+                }
+                Ok(Value::Str(out))
             }
             "indexOf" | "includes" => {
                 let borrowed = items.borrow();
@@ -10667,7 +11392,22 @@ fn array_prop(items: Rc<RefCell<Vec<Value>>>, name: &str) -> Value {
                 Ok(Value::arr(items[start.min(end)..end].to_vec()))
             }
             "concat" => {
-                let mut out = items.borrow().clone();
+                // Cap like push/unshift: `a = a.concat(a)` in a
+                // loop otherwise doubles past MAX_ARRAY with
+                // only a handful of interpreter steps per
+                // doubling. Total is summed (saturating) before
+                // allocating the result.
+                let total = args.iter().fold(items.borrow().len(), |acc, arg| {
+                    acc.saturating_add(match arg {
+                        Value::Array(other) => other.borrow().len(),
+                        _ => 1,
+                    })
+                });
+                if total > MAX_ARRAY {
+                    return Err(throw_error("RangeError", "array cap exceeded".into()));
+                }
+                let mut out = Vec::with_capacity(total);
+                out.extend(items.borrow().iter().cloned());
                 for arg in args {
                     match arg {
                         Value::Array(other) => out.extend(other.borrow().iter().cloned()),
@@ -10683,26 +11423,61 @@ fn array_prop(items: Rc<RefCell<Vec<Value>>>, name: &str) -> Value {
             "sort" => {
                 let mut snapshot = items.borrow().clone();
                 if matches!(arg0, Value::Func(_) | Value::Native(_)) {
-                    // Insertion sort with the JS comparator (arrays
-                    // in pages are small; step budget bounds it).
-                    for i in 1..snapshot.len() {
-                        let mut j = i;
-                        while j > 0 {
-                            let cmp = interp.call_value(
-                                &arg0,
-                                Value::Undefined,
-                                &[snapshot[j - 1].clone(), snapshot[j].clone()],
-                            )?;
-                            if cmp.to_number() > 0.0 {
-                                snapshot.swap(j - 1, j);
-                                j -= 1;
-                            } else {
-                                break;
+                    // Stable bottom-up merge sort with the JS
+                    // comparator: O(n log n) comparator calls.
+                    // The previous insertion sort was O(n^2) --
+                    // a hostile page sorting a cap-sized
+                    // (MAX_ARRAY) array in reverse order needed
+                    // ~5e11 comparator calls. Taking the left
+                    // run on cmp <= 0 (including NaN, matching
+                    // the old `> 0.0` test) keeps it stable; a
+                    // comparator throw still leaves the original
+                    // array untouched, as before.
+                    let n = snapshot.len();
+                    let mut buf = snapshot.clone();
+                    let mut width = 1usize;
+                    while width < n {
+                        let mut lo = 0usize;
+                        while lo < n {
+                            let mid = (lo + width).min(n);
+                            let hi = (lo + 2 * width).min(n);
+                            let (mut i, mut j, mut k) = (lo, mid, lo);
+                            while i < mid && j < hi {
+                                let cmp = interp.call_value(
+                                    &arg0,
+                                    Value::Undefined,
+                                    &[snapshot[i].clone(), snapshot[j].clone()],
+                                )?;
+                                if cmp.to_number() > 0.0 {
+                                    buf[k] = snapshot[j].clone();
+                                    j += 1;
+                                } else {
+                                    buf[k] = snapshot[i].clone();
+                                    i += 1;
+                                }
+                                k += 1;
                             }
+                            while i < mid {
+                                buf[k] = snapshot[i].clone();
+                                i += 1;
+                                k += 1;
+                            }
+                            while j < hi {
+                                buf[k] = snapshot[j].clone();
+                                j += 1;
+                                k += 1;
+                            }
+                            lo += 2 * width;
                         }
+                        std::mem::swap(&mut snapshot, &mut buf);
+                        width *= 2;
                     }
                 } else {
-                    snapshot.sort_by(|a, b| a.to_js_string().cmp(&b.to_js_string()));
+                    // Cached key: stringify once per element,
+                    // not once per comparison. Stable, so
+                    // equal keys keep their original order,
+                    // exactly as `sort_by` did.
+                    snapshot.sort_by_cached_key(|v| v.to_js_string());
                 }
                 *items.borrow_mut() = snapshot;
                 Ok(Value::Array(items.clone()))
@@ -10772,8 +11547,21 @@ fn array_prop(items: Rc<RefCell<Vec<Value>>>, name: &str) -> Value {
                 Ok(acc)
             }
             "flat" => {
-                let mut out = Vec::new();
-                for item in items.borrow().iter() {
+                // Cap like push/concat: shared inner arrays
+                // (`a = [b, b, ...]; a = a.flat()`) otherwise
+                // amplify past MAX_ARRAY per call. Checked
+                // before extending each inner array so the
+                // allocation never exceeds the cap.
+                let borrowed = items.borrow();
+                let mut out: Vec<Value> = Vec::new();
+                for item in borrowed.iter() {
+                    let add = match item {
+                        Value::Array(inner) => inner.borrow().len(),
+                        _ => 1,
+                    };
+                    if out.len().saturating_add(add) > MAX_ARRAY {
+                        return Err(throw_error("RangeError", "array cap exceeded".into()));
+                    }
                     match item {
                         Value::Array(inner) => out.extend(inner.borrow().iter().cloned()),
                         other => out.push(other.clone()),
@@ -10798,10 +11586,19 @@ fn array_prop(items: Rc<RefCell<Vec<Value>>>, name: &str) -> Value {
                     .map(|v| v.to_number().max(0.0) as usize)
                     .unwrap_or(items.len() - start)
                     .min(items.len() - start);
-                let removed: Vec<Value> = items.drain(start..start + count).collect();
-                for (i, arg) in args.iter().skip(2).enumerate() {
-                    items.insert(start + i, arg.clone());
+                // Cap the resulting length like push (splice
+                // previously grew past MAX_ARRAY), and splice
+                // in one O(n + args) pass instead of an
+                // insert-per-arg O(n * args) shift loop. The
+                // cap is checked before mutating, so a refused
+                // splice leaves the array unchanged.
+                let inserts = args.len().saturating_sub(2);
+                if items.len() - count + inserts > MAX_ARRAY {
+                    return Err(throw_error("RangeError", "array cap exceeded".into()));
                 }
+                let removed: Vec<Value> = items
+                    .splice(start..start + count, args.iter().skip(2).cloned())
+                    .collect();
                 Ok(Value::arr(removed))
             }
             "toString" => Ok(Value::Str(Value::Array(items.clone()).to_js_string())),
@@ -10916,7 +11713,13 @@ fn string_prop(s: String, name: &str) -> Value {
                     if limit == 0 {
                         return Ok(Value::arr(Vec::new()));
                     }
-                    let matches = regexp_all_matches(&re, &s, true)?;
+                    // Each match yields at least one part
+                    // (plus at most two skipped empty matches
+                    // at the ends), so a small limit never
+                    // needs the whole match list.
+                    let matches =
+                        regexp_all_matches_limited(&re, &s, true, Some(limit.saturating_add(2)))?;
+                    let slicer = CharSlicer::new(&s);
                     let mut parts: Vec<Value> = Vec::new();
                     let mut last = 0usize;
                     for found in &matches {
@@ -10928,10 +11731,10 @@ fn string_prop(s: String, name: &str) -> Value {
                                 continue;
                             }
                         }
-                        parts.push(Value::Str(char_slice(&s, last, found.start)));
+                        parts.push(Value::Str(slicer.slice(last, found.start)));
                         for group in &found.groups {
                             parts.push(match group {
-                                Some((start, end)) => Value::Str(char_slice(&s, *start, *end)),
+                                Some((start, end)) => Value::Str(slicer.slice(*start, *end)),
                                 None => Value::Undefined,
                             });
                         }
@@ -10941,20 +11744,42 @@ fn string_prop(s: String, name: &str) -> Value {
                             return Ok(Value::arr(parts));
                         }
                     }
-                    parts.push(Value::Str(char_slice(&s, last, chars.len())));
+                    parts.push(Value::Str(slicer.slice(last, chars.len())));
                     parts.truncate(limit);
                     return Ok(Value::arr(parts));
                 }
-                let sep = arg(0).to_js_string();
-                if sep.is_empty() {
-                    Value::arr(s.chars().map(|c| Value::Str(c.to_string())).collect())
-                } else {
-                    Value::arr(
-                        s.split(&sep)
-                            .map(|part| Value::Str(part.to_string()))
-                            .collect(),
-                    )
+                // Honor the limit argument (previously ignored
+                // on the string-separator path, unlike the
+                // RegExp path) and cap the part count at
+                // MAX_ARRAY: splitting a cap-sized string on
+                // "" or a 1-char separator otherwise builds an
+                // over-cap array of strings in one call.
+                let limit = match args.get(1) {
+                    Some(value) if !matches!(value, Value::Undefined) => {
+                        value.to_number().max(0.0) as usize
+                    }
+                    _ => usize::MAX,
+                };
+                if limit == 0 {
+                    return Ok(Value::arr(Vec::new()));
                 }
+                let take = limit.min(MAX_ARRAY + 1);
+                let sep = arg(0).to_js_string();
+                let parts: Vec<Value> = if sep.is_empty() {
+                    s.chars()
+                        .take(take)
+                        .map(|c| Value::Str(c.to_string()))
+                        .collect()
+                } else {
+                    s.split(&sep)
+                        .take(take)
+                        .map(|part| Value::Str(part.to_string()))
+                        .collect()
+                };
+                if parts.len() > MAX_ARRAY {
+                    return Err(throw_error("RangeError", "array cap exceeded".into()));
+                }
+                Value::arr(parts)
             }
             "match" | "matchAll" | "search" => {
                 let re = match &arg(0) {
@@ -10985,10 +11810,24 @@ fn string_prop(s: String, name: &str) -> Value {
                             ));
                         }
                         let matches = regexp_all_matches(&re, &s, true)?;
+                        // Every match object retains a full
+                        // clone of the input string (`input`
+                        // property; strings are not shared in
+                        // this engine), so matches x input
+                        // length is retained memory: ~100k
+                        // matches over a cap-sized string was
+                        // ~100 GiB in one call.
+                        if matches.len().saturating_mul(s.len()) > 16 * MAX_STRING {
+                            return Err(throw_error(
+                                "RangeError",
+                                "matchAll result exceeds the Crabby JS subset cap".into(),
+                            ));
+                        }
+                        let slicer = CharSlicer::new(&s);
                         Value::arr(
                             matches
                                 .iter()
-                                .map(|found| match_object(&s, found))
+                                .map(|found| match_object(&slicer, found))
                                 .collect(),
                         )
                     }
@@ -10998,18 +11837,19 @@ fn string_prop(s: String, name: &str) -> Value {
                             if matches.is_empty() {
                                 Value::Null
                             } else {
+                                let slicer = CharSlicer::new(&s);
                                 Value::arr(
                                     matches
                                         .iter()
                                         .map(|found| {
-                                            Value::Str(char_slice(&s, found.start, found.end))
+                                            Value::Str(slicer.slice(found.start, found.end))
                                         })
                                         .collect(),
                                 )
                             }
                         } else {
                             match regexp_exec(&re, &s)? {
-                                Some(found) => match_object(&s, &found),
+                                Some(found) => match_object(&CharSlicer::new(&s), &found),
                                 None => Value::Null,
                             }
                         }
@@ -11019,32 +11859,57 @@ fn string_prop(s: String, name: &str) -> Value {
             "replace" | "replaceAll" => {
                 let replace_all = method == "replaceAll";
                 let replacement = arg(1);
-                let apply_replacement =
-                    |interp: &mut Interp, found: &crate::regex::Match| -> JsResult<String> {
-                        if matches!(replacement, Value::Func(_) | Value::Native(_)) {
-                            let mut call_args =
-                                vec![Value::Str(char_slice(&s, found.start, found.end))];
-                            for group in &found.groups {
-                                call_args.push(match group {
-                                    Some((start, end)) => Value::Str(char_slice(&s, *start, *end)),
-                                    None => Value::Undefined,
-                                });
-                            }
-                            call_args.push(Value::Num(found.start as f64));
-                            call_args.push(Value::Str(s.clone()));
-                            // JS appends the groups object as the
-                            // last argument only when the pattern
-                            // has named groups.
-                            if !found.named_groups.is_empty() {
-                                call_args.push(groups_object(&s, found));
-                            }
-                            let returned =
-                                interp.call_value(&replacement, Value::Undefined, &call_args)?;
-                            Ok(returned.to_js_string())
-                        } else {
-                            Ok(expand_replacement(&replacement.to_js_string(), &s, found))
-                        }
+                let slicer = CharSlicer::new(&s);
+                // Template chars computed once, not per match
+                // (a template expanding to empty per match
+                // otherwise rescanned/copied it 100k times
+                // while the output cap never tripped).
+                let template_chars: Vec<char> =
+                    if matches!(replacement, Value::Func(_) | Value::Native(_)) {
+                        Vec::new()
+                    } else {
+                        replacement.to_js_string().chars().collect()
                     };
+                // The callback receives a full clone of the
+                // input string per match (strings are not
+                // shared); budget the total cloned bytes per
+                // operation so matches x input cannot copy
+                // gigabytes inside one native call.
+                let callback_input_bytes = std::cell::Cell::new(0usize);
+                let apply_replacement = |interp: &mut Interp,
+                                         found: &crate::regex::Match|
+                 -> JsResult<String> {
+                    if matches!(replacement, Value::Func(_) | Value::Native(_)) {
+                        let cloned = callback_input_bytes.get().saturating_add(s.len());
+                        if cloned > 64 * MAX_STRING {
+                            return Err(throw_error(
+                                "RangeError",
+                                "replace callback input exceeds the Crabby JS subset cap".into(),
+                            ));
+                        }
+                        callback_input_bytes.set(cloned);
+                        let mut call_args = vec![Value::Str(slicer.slice(found.start, found.end))];
+                        for group in &found.groups {
+                            call_args.push(match group {
+                                Some((start, end)) => Value::Str(slicer.slice(*start, *end)),
+                                None => Value::Undefined,
+                            });
+                        }
+                        call_args.push(Value::Num(found.start as f64));
+                        call_args.push(Value::Str(s.clone()));
+                        // JS appends the groups object as the
+                        // last argument only when the pattern
+                        // has named groups.
+                        if !found.named_groups.is_empty() {
+                            call_args.push(groups_object(&slicer, found));
+                        }
+                        let returned =
+                            interp.call_value(&replacement, Value::Undefined, &call_args)?;
+                        Ok(returned.to_js_string())
+                    } else {
+                        expand_replacement(&template_chars, &slicer, found)
+                    }
+                };
                 if let Value::RegExp(re) = &arg(0) {
                     if replace_all && !re.regex.flags.global {
                         return Err(type_error(
@@ -11059,11 +11924,17 @@ fn string_prop(s: String, name: &str) -> Value {
                     let mut out = String::new();
                     let mut last = 0usize;
                     for found in &matches {
-                        out.push_str(&char_slice(&s, last, found.start));
+                        out.push_str(&slicer.slice(last, found.start));
                         out.push_str(&apply_replacement(interp, found)?);
+                        // Check as we grow, not only at the end:
+                        // many matches x a cap-sized replacement
+                        // must error before allocating gigabytes.
+                        if out.len() > MAX_STRING {
+                            return Err(string_cap_error());
+                        }
                         last = found.end;
                     }
-                    out.push_str(&char_slice(&s, last, chars.len()));
+                    out.push_str(&slicer.slice(last, chars.len()));
                     if out.len() > MAX_STRING {
                         return Err(throw_error(
                             "RangeError",
@@ -11091,21 +11962,65 @@ fn string_prop(s: String, name: &str) -> Value {
                     };
                     out.push_str(&rest[..byte_at]);
                     out.push_str(&apply_replacement(interp, &found)?);
-                    let advance = byte_at + needle.len().max(1);
+                    // Same growth check as the RegExp path:
+                    // `"a".repeat(n).replaceAll("a", big)` must
+                    // error at the cap, not after allocating
+                    // n x big bytes.
+                    if out.len() > MAX_STRING {
+                        return Err(string_cap_error());
+                    }
+                    // Empty needle: copy and advance one
+                    // character, not one byte (&rest[1..]
+                    // panics inside a multibyte first
+                    // character, and skipping it dropped it).
+                    let advance = byte_at
+                        + if needle.is_empty() {
+                            match rest[byte_at..].chars().next() {
+                                Some(c) => {
+                                    out.push(c);
+                                    c.len_utf8()
+                                }
+                                None => 0,
+                            }
+                        } else {
+                            needle.len()
+                        };
                     offset_chars = found.end + usize::from(needle.is_empty());
                     rest = &rest[advance.min(rest.len())..];
                     if !replace_all {
                         out.push_str(rest);
                         break;
                     }
-                    if needle.is_empty() && rest.is_empty() {
+                    // Advance 0 only for the final empty
+                    // match at end-of-string, which JS
+                    // includes ("ab".replaceAll("", "-")
+                    // is "-a-b-"); stop after processing it.
+                    if advance == 0 {
                         break;
                     }
                 }
+                if out.len() > MAX_STRING {
+                    return Err(string_cap_error());
+                }
                 Value::Str(out)
             }
-            "toUpperCase" => Value::Str(s.to_uppercase()),
-            "toLowerCase" => Value::Str(s.to_lowercase()),
+            // Case mapping can expand (e.g. ß -> SS), so
+            // chaining it amplifies; cap the result like the
+            // other string producers.
+            "toUpperCase" => {
+                let out = s.to_uppercase();
+                if out.len() > MAX_STRING {
+                    return Err(string_cap_error());
+                }
+                Value::Str(out)
+            }
+            "toLowerCase" => {
+                let out = s.to_lowercase();
+                if out.len() > MAX_STRING {
+                    return Err(string_cap_error());
+                }
+                Value::Str(out)
+            }
             "trim" => Value::Str(s.trim().to_string()),
             "trimStart" => Value::Str(s.trim_start().to_string()),
             "trimEnd" => Value::Str(s.trim_end().to_string()),
@@ -11133,21 +12048,43 @@ fn string_prop(s: String, name: &str) -> Value {
                 if current >= target {
                     Value::Str(s.clone())
                 } else {
+                    // Each fill char is at least one byte, so a
+                    // fill past the cap is certainly over it;
+                    // refuse before allocating (`"x".padStart(1e9)`
+                    // / Infinity must not allocate gigabytes).
+                    // The byte check after building catches
+                    // multibyte pads, with allocation bounded by
+                    // MAX_STRING chars.
+                    if target - current > MAX_STRING {
+                        return Err(string_cap_error());
+                    }
                     let fill: String = pad.chars().cycle().take(target - current).collect();
-                    Value::Str(if method == "padStart" {
+                    let out = if method == "padStart" {
                         format!("{fill}{s}")
                     } else {
                         format!("{s}{fill}")
-                    })
+                    };
+                    if out.len() > MAX_STRING {
+                        return Err(string_cap_error());
+                    }
+                    Value::Str(out)
                 }
             }
-            "concat" => Value::Str(format!(
-                "{s}{}",
-                args.iter()
-                    .map(|a| a.to_js_string())
-                    .collect::<Vec<_>>()
-                    .join("")
-            )),
+            "concat" => {
+                let parts: Vec<String> = args.iter().map(|a| a.to_js_string()).collect();
+                let total = parts
+                    .iter()
+                    .fold(s.len(), |acc, part| acc.saturating_add(part.len()));
+                if total > MAX_STRING {
+                    return Err(string_cap_error());
+                }
+                let mut out = String::with_capacity(total);
+                out.push_str(&s);
+                for part in &parts {
+                    out.push_str(part);
+                }
+                Value::Str(out)
+            }
             "toString" | "valueOf" => Value::Str(s.clone()),
             _ => Value::Undefined,
         })
@@ -11162,12 +12099,43 @@ fn string_prop(s: String, name: &str) -> Value {
 /// because only the ancestor chain is tracked. The depth
 /// cap remains as the subset's stack guard and also
 /// surfaces as a thrown RangeError, not silent data loss.
+/// Output appends into one buffer under MAX_STRING: shared
+/// (acyclic) nesting doubles per level (`a=[s,s]; a=[a,a]`),
+/// so building per-node strings first would allocate
+/// exponentially before any final length check could run.
 fn json_stringify(value: &Value) -> Result<Option<String>, Flow> {
+    /// Whether `inner` appends anything for this value
+    /// (object properties with no JSON form are omitted, so
+    /// the key must not be written before knowing).
+    fn serializable(value: &Value) -> bool {
+        matches!(
+            value,
+            Value::Null
+                | Value::Bool(_)
+                | Value::Num(_)
+                | Value::Str(_)
+                | Value::Array(_)
+                | Value::Object(_)
+                | Value::Map(_)
+                | Value::Set(_)
+                | Value::Iterator(_)
+        )
+    }
+    fn push(out: &mut String, text: &str) -> Result<(), Flow> {
+        out.push_str(text);
+        if out.len() > MAX_STRING {
+            return Err(string_cap_error());
+        }
+        Ok(())
+    }
+    /// Append `value`'s JSON form; Ok(false) appended nothing
+    /// (undefined/function/no-JSON-form values).
     fn inner(
         value: &Value,
         depth: usize,
         ancestors: &mut Vec<usize>,
-    ) -> Result<Option<String>, Flow> {
+        out: &mut String,
+    ) -> Result<bool, Flow> {
         if depth > 128 {
             return Err(throw_error(
                 "RangeError",
@@ -11189,85 +12157,120 @@ fn json_stringify(value: &Value) -> Result<Option<String>, Flow> {
             }
             ancestors.push(id);
         }
-        let out = (|| -> Result<Option<String>, Flow> {
-            Ok(Some(match value {
-                Value::Undefined | Value::Func(_) | Value::Native(_) => return Ok(None),
-                Value::Null => "null".into(),
-                Value::Bool(b) => b.to_string(),
-                Value::Num(n) => {
-                    if n.is_finite() {
-                        format_js_number(*n)
-                    } else {
-                        "null".into()
-                    }
+        let result = (|| -> Result<bool, Flow> {
+            match value {
+                Value::Undefined | Value::Func(_) | Value::Native(_) => Ok(false),
+                Value::Null => {
+                    push(out, "null")?;
+                    Ok(true)
                 }
-                Value::Str(s) => json_escape(s),
-                Value::Array(items) => {
-                    let mut parts = Vec::new();
-                    for v in items.borrow().iter() {
-                        parts
-                            .push(inner(v, depth + 1, ancestors)?.unwrap_or_else(|| "null".into()));
+                Value::Bool(b) => {
+                    push(out, &b.to_string())?;
+                    Ok(true)
+                }
+                Value::Num(n) => {
+                    // Float values can hold NaN/Infinity:
+                    // JSON encodes non-finite numbers as null.
+                    if n.is_finite() {
+                        push(out, &format_js_number(*n))?;
+                    } else {
+                        push(out, "null")?;
                     }
-                    format!("[{}]", parts.join(","))
+                    Ok(true)
+                }
+                Value::Str(s) => {
+                    push(out, &json_escape(s))?;
+                    Ok(true)
+                }
+                Value::Array(items) => {
+                    push(out, "[")?;
+                    for (i, v) in items.borrow().iter().enumerate() {
+                        if i > 0 {
+                            push(out, ",")?;
+                        }
+                        if !inner(v, depth + 1, ancestors, out)? {
+                            push(out, "null")?;
+                        }
+                    }
+                    push(out, "]")?;
+                    Ok(true)
                 }
                 Value::Object(pairs) => {
                     // Typed arrays stringify by index, like arrays
                     // with numeric keys: {"0":7,"1":8}.
-                    if let Some(values) = typed_values(value) {
-                        let parts: Vec<String> = values
-                            .iter()
-                            .enumerate()
-                            .map(|(i, v)| {
-                                format!(
-                                    "{}:{}",
-                                    json_escape(&i.to_string()),
-                                    // Float typed arrays can hold
-                                    // NaN/Infinity: JSON encodes
-                                    // non-finite numbers as null.
-                                    if v.is_finite() {
-                                        format_js_number(*v)
-                                    } else {
-                                        "null".into()
-                                    }
-                                )
-                            })
-                            .collect();
-                        return Ok(Some(format!("{{{}}}", parts.join(","))));
+                    if let Some((_, _, _, length)) = typed_parts(value) {
+                        // Elementwise under the push cap:
+                        // materializing every value first copied
+                        // a cap-sized view to produce a string
+                        // that errors at MAX_STRING.
+                        push(out, "{")?;
+                        for i in 0..length {
+                            let v = typed_element(value, i).unwrap_or(0.0);
+                            if i > 0 {
+                                push(out, ",")?;
+                            }
+                            push(out, &json_escape(&i.to_string()))?;
+                            push(out, ":")?;
+                            if v.is_finite() {
+                                push(out, &format_js_number(v))?;
+                            } else {
+                                push(out, "null")?;
+                            }
+                        }
+                        push(out, "}")?;
+                        return Ok(true);
                     }
-                    let mut parts = Vec::new();
+                    push(out, "{")?;
+                    let mut first = true;
                     for (k, v) in pairs.borrow().iter() {
-                        if k.starts_with("__crabby") {
+                        if k.starts_with("__crabby") || !serializable(v) {
                             continue;
                         }
-                        if let Some(encoded) = inner(v, depth + 1, ancestors)? {
-                            parts.push(format!("{}:{encoded}", json_escape(k)));
+                        if !first {
+                            push(out, ",")?;
                         }
+                        first = false;
+                        push(out, &json_escape(k))?;
+                        push(out, ":")?;
+                        inner(v, depth + 1, ancestors, out)?;
                     }
-                    format!("{{{}}}", parts.join(","))
+                    push(out, "}")?;
+                    Ok(true)
                 }
                 // Map/Set/Iterator stringify as their own properties
                 // (usually {}); entries are not properties.
                 Value::Map(_) | Value::Set(_) | Value::Iterator(_) => {
-                    let mut parts = Vec::new();
+                    push(out, "{")?;
+                    let mut first = true;
                     for (k, v) in collection_props(value).unwrap_or_default().iter() {
-                        if k.starts_with("__crabby") {
+                        if k.starts_with("__crabby") || !serializable(v) {
                             continue;
                         }
-                        if let Some(encoded) = inner(v, depth + 1, ancestors)? {
-                            parts.push(format!("{}:{encoded}", json_escape(k)));
+                        if !first {
+                            push(out, ",")?;
                         }
+                        first = false;
+                        push(out, &json_escape(k))?;
+                        push(out, ":")?;
+                        inner(v, depth + 1, ancestors, out)?;
                     }
-                    format!("{{{}}}", parts.join(","))
+                    push(out, "}")?;
+                    Ok(true)
                 }
-                _ => return Ok(None),
-            }))
+                _ => Ok(false),
+            }
         })();
         if identity.is_some() {
             ancestors.pop();
         }
-        out
+        result
     }
-    inner(value, 0, &mut Vec::new())
+    let mut out = String::new();
+    if inner(value, 0, &mut Vec::new(), &mut out)? {
+        Ok(Some(out))
+    } else {
+        Ok(None)
+    }
 }
 
 fn json_escape(s: &str) -> String {
@@ -11290,27 +12293,49 @@ fn json_escape(s: &str) -> String {
 fn json_parse(text: &str) -> Result<Value, String> {
     let chars: Vec<char> = text.chars().collect();
     let mut pos = 0usize;
+    // Node budget: every parsed value (object keys included)
+    // charges one, capped at MAX_ARRAY like every other
+    // collection producer. The JS entry point's input is
+    // already a capped string, but `response.json()` feeds
+    // this a body up to the 4 MiB engine cap, where
+    // `[1,1,1,...]` otherwise built a multi-million-element
+    // array (each node far larger than its two input bytes)
+    // past the array cap. Duplicate object keys dedupe
+    // through the pair index (last value wins, first
+    // position kept, per spec) instead of accumulating
+    // shadowed pairs that property lookup then scanned.
+    let mut budget = MAX_ARRAY;
     fn skip_ws(chars: &[char], pos: &mut usize) {
         while chars.get(*pos).is_some_and(|c| c.is_whitespace()) {
             *pos += 1;
         }
     }
-    fn parse_value(chars: &[char], pos: &mut usize, depth: usize) -> Result<Value, String> {
+    fn parse_value(
+        chars: &[char],
+        pos: &mut usize,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Result<Value, String> {
         if depth > 128 {
             return Err("JSON nesting too deep".into());
         }
+        if *budget == 0 {
+            return Err("JSON value count exceeds the Crabby subset cap".into());
+        }
+        *budget -= 1;
         skip_ws(chars, pos);
         match chars.get(*pos) {
             Some('{') => {
                 *pos += 1;
                 let mut pairs = Vec::new();
+                let mut pair_index = PairIndex::new();
                 skip_ws(chars, pos);
                 if chars.get(*pos) == Some(&'}') {
                     *pos += 1;
                     return Ok(Value::obj(pairs));
                 }
                 loop {
-                    let key = match &parse_value(chars, pos, depth + 1)? {
+                    let key = match &parse_value(chars, pos, depth + 1, budget)? {
                         Value::Str(s) => s.clone(),
                         _ => return Err("JSON object key is not a string".into()),
                     };
@@ -11319,8 +12344,10 @@ fn json_parse(text: &str) -> Result<Value, String> {
                         return Err("expected ':' in JSON object".into());
                     }
                     *pos += 1;
-                    let value = parse_value(chars, pos, depth + 1)?;
-                    pairs.push((key, value));
+                    let value = parse_value(chars, pos, depth + 1, budget)?;
+                    pair_index
+                        .set(&mut pairs, key, value)
+                        .map_err(|()| "JSON object exceeds the Crabby subset cap".to_string())?;
                     skip_ws(chars, pos);
                     match chars.get(*pos) {
                         Some(',') => *pos += 1,
@@ -11342,7 +12369,7 @@ fn json_parse(text: &str) -> Result<Value, String> {
                     return Ok(Value::arr(items));
                 }
                 loop {
-                    items.push(parse_value(chars, pos, depth + 1)?);
+                    items.push(parse_value(chars, pos, depth + 1, budget)?);
                     skip_ws(chars, pos);
                     match chars.get(*pos) {
                         Some(',') => *pos += 1,
@@ -11365,7 +12392,11 @@ fn json_parse(text: &str) -> Result<Value, String> {
                     *pos += 1;
                     match ch {
                         '"' => break,
-                        '\\' => out.push(read_escape(chars, pos)?),
+                        '\\' => match read_escape(chars, pos)? {
+                            Some(escaped) => out.push(escaped),
+                            // Line continuation is not a JSON escape.
+                            None => return Err("invalid JSON escape".into()),
+                        },
                         c => out.push(c),
                     }
                 }
@@ -11393,7 +12424,7 @@ fn json_parse(text: &str) -> Result<Value, String> {
             None => Err("unexpected end of JSON".into()),
         }
     }
-    let value = parse_value(&chars, &mut pos, 0)?;
+    let value = parse_value(&chars, &mut pos, 0, &mut budget)?;
     skip_ws(&chars, &mut pos);
     if pos != chars.len() {
         return Err("trailing characters after JSON value".into());
@@ -11611,12 +12642,86 @@ fn entry_list_entries(value: &Value) -> Option<Vec<(String, String)>> {
     Some(out)
 }
 
-fn entry_list_store(this: &Value, entries: &[(String, String)]) {
+/// The live underlying pair array. Entry-list methods used
+/// to clone every pair (both strings) via
+/// `entry_list_entries` and rebuild the whole array via
+/// `entry_list_store` on *every* call, so append/get/has in
+/// a loop -- and each step of a FormData/URLSearchParams
+/// iterator -- was O(n) clones, O(n^2) overall. Methods now
+/// operate on this array in place and clone only the pairs
+/// they return.
+fn entry_list_array(value: &Value) -> Option<Rc<RefCell<Vec<Value>>>> {
+    match &object_get_own(value, "__crabby_entries") {
+        Some(Value::Array(items)) => Some(items.clone()),
+        _ => None,
+    }
+}
+
+/// `(name, value)` strings of one stored pair, if well-formed.
+fn entry_pair_strings(item: &Value) -> Option<(String, String)> {
+    let Value::Array(pair) = item else {
+        return None;
+    };
+    let pair = pair.borrow();
+    if pair.len() < 2 {
+        return None;
+    }
+    Some((pair[0].to_js_string(), pair[1].to_js_string()))
+}
+
+fn entry_pair_name_eq(item: &Value, name: &str) -> bool {
+    let Value::Array(pair) = item else {
+        return false;
+    };
+    let pair = pair.borrow();
+    pair.len() >= 2
+        && match &pair[0] {
+            Value::Str(stored) => stored == name,
+            other => other.to_js_string() == name,
+        }
+}
+
+fn entry_pair_value_eq(item: &Value, value: &str) -> bool {
+    let Value::Array(pair) = item else {
+        return false;
+    };
+    let pair = pair.borrow();
+    pair.len() >= 2
+        && match &pair[1] {
+            Value::Str(stored) => stored == value,
+            other => other.to_js_string() == value,
+        }
+}
+
+fn entry_pair_valid(item: &Value) -> bool {
+    matches!(item, Value::Array(pair) if pair.borrow().len() >= 2)
+}
+
+fn entry_list_store(this: &Value, entries: &[(String, String)], kind: EntryListKind) {
     if let Value::Object(pairs) = this {
         let value = Value::arr(
             entries
                 .iter()
-                .map(|(k, v)| Value::arr(vec![Value::Str(k.clone()), Value::Str(v.clone())]))
+                .enumerate()
+                .map(|(seq, (k, v))| {
+                    // Headers pairs carry a hidden sequence
+                    // number as a third element: the header
+                    // index maps name -> sequence, and the
+                    // pair array stays sorted by sequence
+                    // across append/set/delete, so a lookup
+                    // is a binary search instead of a scan.
+                    // It never reaches script (entry views
+                    // clone only name+value).
+                    if kind == EntryListKind::Headers {
+                        Value::arr(vec![
+                            Value::Str(k.clone()),
+                            Value::Str(v.clone()),
+                            Value::Num(seq as f64),
+                        ])
+                    } else {
+                        Value::arr(vec![Value::Str(k.clone()), Value::Str(v.clone())])
+                    }
+                })
                 .collect(),
         );
         let mut pairs = pairs.borrow_mut();
@@ -11628,28 +12733,720 @@ fn entry_list_store(this: &Value, entries: &[(String, String)]) {
     }
 }
 
-fn entries_append(
-    kind: EntryListKind,
+/// Combine `value` into a stored header value under the
+/// string cap, or refuse before mutating: repeated appends
+/// (or a construction pair list repeating one name) must
+/// not grow a combined value past `MAX_STRING` -- the same
+/// catchable `RangeError` the `append()` method throws.
+fn combine_header_value(stored: &mut String, value: &str) -> Result<(), Flow> {
+    if stored.len().saturating_add(2).saturating_add(value.len()) > MAX_STRING {
+        return Err(string_cap_error());
+    }
+    stored.push_str(", ");
+    stored.push_str(value);
+    Ok(())
+}
+
+fn header_cap_error() -> Flow {
+    throw_error("RangeError", "header cap exceeded".into())
+}
+
+/// Name+value byte lengths of one stored entry pair,
+/// without cloning either string in the common case.
+fn entry_pair_lens(item: &Value) -> Option<(usize, usize)> {
+    let Value::Array(pair) = item else {
+        return None;
+    };
+    let pair = pair.borrow();
+    if pair.len() < 2 {
+        return None;
+    }
+    let len = |value: &Value| match value {
+        Value::Str(stored) => stored.len(),
+        other => other.to_js_string().len(),
+    };
+    Some((len(&pair[0]), len(&pair[1])))
+}
+
+/// Append one header to a bulk-built entry list (Headers
+/// construction, Response/Request objects, fetch init):
+/// same combine semantics as the `append()` method
+/// (", "-combine, except Set-Cookie which stays separate),
+/// but a name index instead of a linear find per pair, so
+/// building from a hostile response head or pair list is
+/// linear, not quadratic. `index` maps header name to its
+/// first (combined) entry position; Set-Cookie entries are
+/// never indexed.
+///
+/// Both caps are checked before any mutation: a refused
+/// append leaves `entries`, `index`, and `total_bytes`
+/// exactly as they were, so an ignore-error caller
+/// (`let _ =`, the network builders) can keep appending --
+/// including the same refused name again -- without a
+/// stale index entry pointing past the end of `entries`.
+/// `total_bytes` is the caller's running name+value byte
+/// total for `entries` (starting at 0 for an empty list),
+/// kept by the caller so each append stays O(1) instead
+/// of rescanning the list to re-derive it.
+fn entries_append_headers_indexed(
     entries: &mut Vec<(String, String)>,
+    index: &mut HashMap<String, usize>,
+    total_bytes: &mut usize,
     name: &str,
     value: &str,
-) -> Result<(), String> {
-    if kind == EntryListKind::Headers {
-        let (name, value) = validate_header(name, value)?;
-        // Append combines with ", " -- except Set-Cookie, which
-        // stays as separate entries (see getSetCookie).
+) -> Result<(), Flow> {
+    let (name, value) = validate_header(name, value).map_err(type_error)?;
+    // A single value past the string cap (only reachable
+    // from network header building; script strings are
+    // already capped) is refused, Set-Cookie included.
+    if value.len() > MAX_STRING {
+        return Err(string_cap_error());
+    }
+    if name != "set-cookie" {
+        if let Some(&pos) = index.get(&name) {
+            if let Some(slot) = entries.get_mut(pos) {
+                // Combining grows the retained total by the
+                // separator plus the new value; refuse
+                // before mutating past either bound.
+                let projected = total_bytes.saturating_add(2).saturating_add(value.len());
+                if projected > MAX_HEADER_TOTAL_BYTES {
+                    return Err(header_cap_error());
+                }
+                combine_header_value(&mut slot.1, &value)?;
+                *total_bytes = projected;
+                return Ok(());
+            }
+            // A stale index entry (position past the end)
+            // is treated as absent and overwritten below,
+            // never dereferenced.
+        }
+    }
+    // New entry: count and byte caps are checked before
+    // the index insert and the push, in that order, so a
+    // refusal cannot leave the index pointing at an entry
+    // that was never added.
+    if entries.len() >= MAX_HEADER_ENTRIES {
+        return Err(header_cap_error());
+    }
+    let projected = total_bytes
+        .saturating_add(name.len())
+        .saturating_add(value.len());
+    if projected > MAX_HEADER_TOTAL_BYTES {
+        return Err(header_cap_error());
+    }
+    if name != "set-cookie" {
+        index.insert(name.clone(), entries.len());
+    }
+    entries.push((name, value));
+    *total_bytes = projected;
+    Ok(())
+}
+
+/// Maintained Headers index/total state, stored in a
+/// hidden `__crabby_header_state` Map on the Headers
+/// object: header name -> sequence number of its (first,
+/// combined) entry, `set-cookie` -> array of sequence
+/// numbers, plus `\0total` (name+value bytes), `\0len`
+/// (entry count the state was built for), `\0nextseq`,
+/// and `\0dup` (1 when duplicate non-Set-Cookie names
+/// exist, which bulk construction never produces; the
+/// scan fallback then handles set/get/delete). Keeping
+/// the index and byte total in state makes append/set/
+/// get/has O(1)-ish and delete indexed (hash lookup +
+/// binary search; the removal itself shifts the entry
+/// vec, so delete is O(n) in list length -- bounded by
+/// the entry cap, not rescanned per name)
+/// by sequence) instead of rescanning the whole list per
+/// call -- building 10,000 headers via append() was
+/// quadratic (~10.5s debug) even though bulk construction
+/// was indexed. State is validated against the live list
+/// length on every use and rebuilt when it disagrees, and
+/// a lookup whose entry name does not match rebuilds and
+/// retries once, so a tampered hidden state cannot make
+/// a mutation land on the wrong entry.
+type HeaderState = Rc<RefCell<MapData>>;
+
+fn header_state_num(state: &HeaderState, key: &str) -> usize {
+    match map_get(state, &Value::Str(key.into())) {
+        Some(Value::Num(n)) if n >= 0.0 => n as usize,
+        _ => 0,
+    }
+}
+
+fn header_state_set_num(state: &HeaderState, key: &str, value: usize) {
+    let _ = map_set(state, Value::Str(key.into()), Value::Num(value as f64));
+}
+
+fn header_pair_seq(item: &Value) -> Option<u64> {
+    let Value::Array(pair) = item else {
+        return None;
+    };
+    match pair.borrow().get(2) {
+        Some(Value::Num(n)) if *n >= 0.0 => Some(*n as u64),
+        _ => None,
+    }
+}
+
+/// Position of the entry with sequence `seq` (the pair
+/// array is sequence-sorted), verified by name.
+fn header_find_pos(items: &[Value], seq: u64, name: &str) -> Option<usize> {
+    let pos = items.partition_point(|item| header_pair_seq(item).is_some_and(|s| s < seq));
+    match items.get(pos) {
+        Some(item) if header_pair_seq(item) == Some(seq) && entry_pair_name_eq(item, name) => {
+            Some(pos)
+        }
+        _ => None,
+    }
+}
+
+fn header_state_rebuild(this: &Value, items: &Rc<RefCell<Vec<Value>>>) -> HeaderState {
+    let state = match new_map() {
+        Value::Map(ref data) => data.clone(),
+        _ => unreachable!("new_map builds a Map"),
+    };
+    let mut total = 0usize;
+    let mut dup = false;
+    let mut cookie_seqs: Vec<Value> = Vec::new();
+    {
+        let items = items.borrow_mut();
+        for seq in 0..items.len() {
+            // (Re)assign sequence numbers in list order.
+            if let Value::Array(pair) = &items[seq] {
+                let mut pair = pair.borrow_mut();
+                if pair.len() >= 3 {
+                    pair[2] = Value::Num(seq as f64);
+                } else if pair.len() == 2 {
+                    pair.push(Value::Num(seq as f64));
+                }
+            }
+            let Some((name, _)) = entry_pair_strings(&items[seq]) else {
+                continue;
+            };
+            if let Some((name_len, value_len)) = entry_pair_lens(&items[seq]) {
+                total = total.saturating_add(name_len).saturating_add(value_len);
+            }
+            if name == "set-cookie" {
+                cookie_seqs.push(Value::Num(seq as f64));
+            } else if map_get(&state, &Value::Str(name.clone())).is_some() {
+                dup = true;
+            } else {
+                let _ = map_set(&state, Value::Str(name), Value::Num(seq as f64));
+            }
+        }
+        header_state_set_num(&state, "\0len", items.len());
+        header_state_set_num(&state, "\0nextseq", items.len());
+    }
+    header_state_set_num(&state, "\0total", total);
+    header_state_set_num(&state, "\0dup", usize::from(dup));
+    let _ = map_set(
+        &state,
+        Value::Str("set-cookie".into()),
+        Value::arr(cookie_seqs),
+    );
+    object_set_own(this, "__crabby_header_state", Value::Map(state.clone()));
+    state
+}
+
+fn header_state_ensure(this: &Value, items: &Rc<RefCell<Vec<Value>>>) -> HeaderState {
+    if let Some(Value::Map(ref state)) = object_get_own(this, "__crabby_header_state") {
+        if header_state_num(state, "\0len") == items.borrow().len() {
+            return state.clone();
+        }
+    }
+    header_state_rebuild(this, items)
+}
+
+fn header_index_seq(state: &HeaderState, name: &str) -> Option<u64> {
+    match map_get(state, &Value::Str(name.into())) {
+        Some(Value::Num(n)) if n >= 0.0 => Some(n as u64),
+        _ => None,
+    }
+}
+
+fn header_cookie_seqs(state: &HeaderState) -> Vec<u64> {
+    match map_get(state, &Value::Str("set-cookie".into())) {
+        Some(Value::Array(ref seqs)) => seqs
+            .borrow()
+            .iter()
+            .filter_map(|v| match v {
+                Value::Num(n) if *n >= 0.0 => Some(*n as u64),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn header_set_cookie_seqs(state: &HeaderState, seqs: &[u64]) {
+    let _ = map_set(
+        state,
+        Value::Str("set-cookie".into()),
+        Value::arr(seqs.iter().map(|s| Value::Num(*s as f64)).collect()),
+    );
+}
+
+/// Push a brand-new header entry (caps already checked by
+/// the caller against the maintained total) and index it.
+fn header_push_new(
+    state: &HeaderState,
+    items: &Rc<RefCell<Vec<Value>>>,
+    name: &str,
+    value: &str,
+    projected_total: usize,
+) {
+    let seq = header_state_num(state, "\0nextseq");
+    items.borrow_mut().push(Value::arr(vec![
+        Value::Str(name.into()),
+        Value::Str(value.into()),
+        Value::Num(seq as f64),
+    ]));
+    if name == "set-cookie" {
+        // Push into the stored sequence array in place:
+        // collecting and rebuilding it per append made
+        // building 10,000 Set-Cookie entries quadratic
+        // (~11.6s debug) on the one name that always
+        // pushes, even though distinct-name append was
+        // indexed.
+        match map_get(state, &Value::Str("set-cookie".into())) {
+            Some(Value::Array(ref seqs)) => {
+                seqs.borrow_mut().push(Value::Num(seq as f64));
+            }
+            _ => header_set_cookie_seqs(state, &[seq as u64]),
+        }
+    } else {
+        let _ = map_set(state, Value::Str(name.into()), Value::Num(seq as f64));
+    }
+    header_state_set_num(state, "\0nextseq", seq + 1);
+    header_state_set_num(state, "\0len", items.borrow().len());
+    header_state_set_num(state, "\0total", projected_total);
+}
+
+fn header_append(
+    this: &Value,
+    items: &Rc<RefCell<Vec<Value>>>,
+    name: &str,
+    value: &str,
+) -> JsResult<()> {
+    for attempt in 0..2 {
+        let state = header_state_ensure(this, items);
+        let total = header_state_num(&state, "\0total");
         if name != "set-cookie" {
-            if let Some(slot) = entries.iter_mut().find(|(k, _)| *k == name) {
-                slot.1.push_str(", ");
-                slot.1.push_str(&value);
+            if let Some(seq) = header_index_seq(&state, name) {
+                let pos = header_find_pos(&items.borrow(), seq, name);
+                let Some(pos) = pos else {
+                    if attempt == 0 {
+                        header_state_rebuild(this, items);
+                        continue;
+                    }
+                    return Ok(());
+                };
+                // Combine into the existing entry; byte and
+                // combined-value caps checked before mutating.
+                let projected = total.saturating_add(2).saturating_add(value.len());
+                if projected > MAX_HEADER_TOTAL_BYTES {
+                    return Err(header_cap_error());
+                }
+                let items_ref = items.borrow();
+                if let Value::Array(pair) = &items_ref[pos] {
+                    let mut pair = pair.borrow_mut();
+                    let combined_len = match &pair[1] {
+                        Value::Str(stored) => stored.len(),
+                        other => other.to_js_string().len(),
+                    }
+                    .saturating_add(2)
+                    .saturating_add(value.len());
+                    if combined_len > MAX_STRING {
+                        return Err(string_cap_error());
+                    }
+                    match &mut pair[1] {
+                        Value::Str(stored) => {
+                            stored.push_str(", ");
+                            stored.push_str(value);
+                        }
+                        slot => {
+                            *slot = Value::Str(format!("{}, {value}", slot.to_js_string()));
+                        }
+                    }
+                }
+                drop(items_ref);
+                header_state_set_num(&state, "\0total", projected);
                 return Ok(());
             }
         }
-        entries.push((name, value));
+        // New entry (Set-Cookie always): count and byte
+        // caps against the maintained total, before pushing.
+        let projected = total.saturating_add(name.len()).saturating_add(value.len());
+        if items.borrow().len() >= MAX_HEADER_ENTRIES || projected > MAX_HEADER_TOTAL_BYTES {
+            return Err(header_cap_error());
+        }
+        header_push_new(&state, items, name, value, projected);
         return Ok(());
     }
-    entries.push((name.to_string(), value.to_string()));
     Ok(())
+}
+
+fn header_set(
+    this: &Value,
+    items: &Rc<RefCell<Vec<Value>>>,
+    name: &str,
+    value: &str,
+) -> JsResult<()> {
+    for attempt in 0..2 {
+        let state = header_state_ensure(this, items);
+        let total = header_state_num(&state, "\0total");
+        let dup = header_state_num(&state, "\0dup") != 0;
+        if name == "set-cookie" && !dup {
+            let seqs = header_cookie_seqs(&state);
+            if seqs.len() == 1 {
+                let pos = header_find_pos(&items.borrow(), seqs[0], name);
+                let Some(pos) = pos else {
+                    if attempt == 0 {
+                        header_state_rebuild(this, items);
+                        continue;
+                    }
+                    return Ok(());
+                };
+                let old_len = entry_pair_lens(&items.borrow()[pos])
+                    .map(|(n, v)| n + v)
+                    .unwrap_or(0);
+                let projected = total
+                    .saturating_sub(old_len)
+                    .saturating_add(name.len())
+                    .saturating_add(value.len());
+                if projected > MAX_HEADER_TOTAL_BYTES {
+                    return Err(header_cap_error());
+                }
+                if let Value::Array(pair) = &items.borrow()[pos] {
+                    pair.borrow_mut()[1] = Value::Str(value.into());
+                }
+                header_state_set_num(&state, "\0total", projected);
+                return Ok(());
+            }
+            if seqs.len() > 1 {
+                // Replace the first, remove the rest. The
+                // projected total is judged from the indexed
+                // positions only, before anything mutates;
+                // afterwards the index is rebuilt once (the
+                // duplicates are consumed, so a repeat set
+                // takes the single-entry path above).
+                let positions: Vec<usize> = {
+                    let items_ref = items.borrow();
+                    seqs.iter()
+                        .filter_map(|seq| header_find_pos(&items_ref, *seq, name))
+                        .collect()
+                };
+                if positions.len() != seqs.len() && attempt == 0 {
+                    header_state_rebuild(this, items);
+                    continue;
+                }
+                let matched_bytes: usize = {
+                    let items_ref = items.borrow();
+                    positions
+                        .iter()
+                        .filter_map(|pos| entry_pair_lens(&items_ref[*pos]))
+                        .map(|(n, v)| n + v)
+                        .sum()
+                };
+                let projected = total
+                    .saturating_sub(matched_bytes)
+                    .saturating_add(name.len())
+                    .saturating_add(value.len());
+                if projected > MAX_HEADER_TOTAL_BYTES {
+                    return Err(header_cap_error());
+                }
+                let remove: std::collections::HashSet<usize> =
+                    positions.iter().skip(1).copied().collect();
+                let mut index = 0usize;
+                items.borrow_mut().retain(|_| {
+                    let keep = !remove.contains(&index);
+                    index += 1;
+                    keep
+                });
+                if let Some(pos) = header_find_pos(&items.borrow(), seqs[0], name) {
+                    if let Value::Array(pair) = &items.borrow()[pos] {
+                        pair.borrow_mut()[1] = Value::Str(value.into());
+                    }
+                }
+                header_state_rebuild(this, items);
+                return Ok(());
+            }
+            // No Set-Cookie yet: fall through to new entry.
+        } else if name != "set-cookie" && !dup {
+            if let Some(seq) = header_index_seq(&state, name) {
+                let pos = header_find_pos(&items.borrow(), seq, name);
+                let Some(pos) = pos else {
+                    if attempt == 0 {
+                        header_state_rebuild(this, items);
+                        continue;
+                    }
+                    return Ok(());
+                };
+                let old_len = entry_pair_lens(&items.borrow()[pos])
+                    .map(|(n, v)| n + v)
+                    .unwrap_or(0);
+                let projected = total
+                    .saturating_sub(old_len)
+                    .saturating_add(name.len())
+                    .saturating_add(value.len());
+                if projected > MAX_HEADER_TOTAL_BYTES {
+                    return Err(header_cap_error());
+                }
+                if let Value::Array(pair) = &items.borrow()[pos] {
+                    pair.borrow_mut()[1] = Value::Str(value.into());
+                }
+                header_state_set_num(&state, "\0total", projected);
+                return Ok(());
+            }
+        }
+        if dup {
+            // Duplicate non-Set-Cookie names (never produced
+            // by construction/append): the original scan
+            // semantics -- first match replaced, later
+            // matches removed, caps judged on the projection
+            // -- then rebuild the index.
+            let (matched, matched_bytes) = {
+                let items_ref = items.borrow();
+                let mut matched = false;
+                let mut bytes = 0usize;
+                for item in items_ref
+                    .iter()
+                    .filter(|item| entry_pair_name_eq(item, name))
+                {
+                    matched = true;
+                    if let Some((n, v)) = entry_pair_lens(item) {
+                        bytes = bytes.saturating_add(n).saturating_add(v);
+                    }
+                }
+                (matched, bytes)
+            };
+            let projected = total
+                .saturating_sub(matched_bytes)
+                .saturating_add(name.len())
+                .saturating_add(value.len());
+            if (!matched && items.borrow().len() >= MAX_HEADER_ENTRIES)
+                || projected > MAX_HEADER_TOTAL_BYTES
+            {
+                return Err(header_cap_error());
+            }
+            let mut replaced = false;
+            items.borrow_mut().retain(|item| {
+                if entry_pair_name_eq(item, name) {
+                    if replaced {
+                        return false;
+                    }
+                    replaced = true;
+                }
+                true
+            });
+            let existing = {
+                let items_ref = items.borrow();
+                items_ref
+                    .iter()
+                    .position(|item| entry_pair_name_eq(item, name))
+            };
+            match existing {
+                Some(pos) => {
+                    if let Value::Array(pair) = &items.borrow()[pos] {
+                        pair.borrow_mut()[1] = Value::Str(value.into());
+                    }
+                }
+                None => {
+                    items.borrow_mut().push(Value::arr(vec![
+                        Value::Str(name.into()),
+                        Value::Str(value.into()),
+                        Value::Num(header_state_num(&state, "\0nextseq") as f64),
+                    ]));
+                }
+            }
+            header_state_rebuild(this, items);
+            return Ok(());
+        }
+        // New entry.
+        let projected = total.saturating_add(name.len()).saturating_add(value.len());
+        if items.borrow().len() >= MAX_HEADER_ENTRIES || projected > MAX_HEADER_TOTAL_BYTES {
+            return Err(header_cap_error());
+        }
+        header_push_new(&state, items, name, value, projected);
+        return Ok(());
+    }
+    Ok(())
+}
+
+fn header_delete(this: &Value, items: &Rc<RefCell<Vec<Value>>>, name: &str) {
+    for attempt in 0..2 {
+        let state = header_state_ensure(this, items);
+        if header_state_num(&state, "\0dup") != 0 {
+            items
+                .borrow_mut()
+                .retain(|item| !entry_pair_name_eq(item, name));
+            header_state_rebuild(this, items);
+            return;
+        }
+        let seqs: Vec<u64> = if name == "set-cookie" {
+            header_cookie_seqs(&state)
+        } else {
+            header_index_seq(&state, name).into_iter().collect()
+        };
+        if seqs.is_empty() {
+            return;
+        }
+        let positions: Vec<usize> = {
+            let items_ref = items.borrow();
+            seqs.iter()
+                .filter_map(|seq| header_find_pos(&items_ref, *seq, name))
+                .collect()
+        };
+        if positions.len() != seqs.len() {
+            if attempt == 0 {
+                header_state_rebuild(this, items);
+                continue;
+            }
+            return;
+        }
+        let removed_bytes: usize = {
+            let items_ref = items.borrow();
+            positions
+                .iter()
+                .filter_map(|pos| entry_pair_lens(&items_ref[*pos]))
+                .map(|(n, v)| n + v)
+                .sum()
+        };
+        // Remove highest position first so earlier positions
+        // stay valid; sequence numbers of survivors are
+        // unchanged, so the index stays correct.
+        let mut positions = positions;
+        positions.sort_unstable_by(|a, b| b.cmp(a));
+        {
+            let mut items_mut = items.borrow_mut();
+            for pos in positions {
+                items_mut.remove(pos);
+            }
+        }
+        if name == "set-cookie" {
+            header_set_cookie_seqs(&state, &[]);
+        } else {
+            map_delete(&state, &Value::Str(name.into()));
+        }
+        let total = header_state_num(&state, "\0total");
+        header_state_set_num(&state, "\0total", total.saturating_sub(removed_bytes));
+        header_state_set_num(&state, "\0len", items.borrow().len());
+        return;
+    }
+}
+
+fn header_get(
+    this: &Value,
+    items: &Rc<RefCell<Vec<Value>>>,
+    name: &str,
+) -> JsResult<Option<String>> {
+    for attempt in 0..2 {
+        let state = header_state_ensure(this, items);
+        if header_state_num(&state, "\0dup") != 0 {
+            // Scan fallback: combine every match.
+            let mut combined: Option<String> = None;
+            for item in items
+                .borrow()
+                .iter()
+                .filter(|item| entry_pair_name_eq(item, name))
+            {
+                if let Some((_, value)) = entry_pair_strings(item) {
+                    match &mut combined {
+                        Some(out) => combine_header_value(out, &value)?,
+                        None => {
+                            if value.len() > MAX_STRING {
+                                return Err(string_cap_error());
+                            }
+                            combined = Some(value);
+                        }
+                    }
+                }
+            }
+            return Ok(combined);
+        }
+        if name == "set-cookie" {
+            let seqs = header_cookie_seqs(&state);
+            let mut combined: Option<String> = None;
+            let mut missing = false;
+            for seq in &seqs {
+                let pos = header_find_pos(&items.borrow(), *seq, name);
+                match pos.and_then(|pos| entry_pair_strings(&items.borrow()[pos])) {
+                    Some((_, value)) => match &mut combined {
+                        Some(out) => combine_header_value(out, &value)?,
+                        None => {
+                            if value.len() > MAX_STRING {
+                                return Err(string_cap_error());
+                            }
+                            combined = Some(value);
+                        }
+                    },
+                    None => missing = true,
+                }
+            }
+            if missing && attempt == 0 {
+                header_state_rebuild(this, items);
+                continue;
+            }
+            return Ok(combined);
+        }
+        match header_index_seq(&state, name) {
+            None => return Ok(None),
+            Some(seq) => {
+                let pos = header_find_pos(&items.borrow(), seq, name);
+                match pos.and_then(|pos| entry_pair_strings(&items.borrow()[pos])) {
+                    Some((_, value)) => {
+                        if value.len() > MAX_STRING {
+                            return Err(string_cap_error());
+                        }
+                        return Ok(Some(value));
+                    }
+                    None => {
+                        if attempt == 0 {
+                            header_state_rebuild(this, items);
+                            continue;
+                        }
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn header_has(this: &Value, items: &Rc<RefCell<Vec<Value>>>, name: &str) -> bool {
+    let state = header_state_ensure(this, items);
+    if name == "set-cookie" {
+        // Length check only; collecting every sequence
+        // number made has() linear in the cookie count.
+        matches!(
+            map_get(&state, &Value::Str("set-cookie".into())),
+            Some(Value::Array(ref seqs)) if !seqs.borrow().is_empty()
+        )
+    } else {
+        header_index_seq(&state, name).is_some()
+    }
+}
+
+fn header_set_cookie_values(this: &Value, items: &Rc<RefCell<Vec<Value>>>) -> Vec<String> {
+    for attempt in 0..2 {
+        let state = header_state_ensure(this, items);
+        let seqs = header_cookie_seqs(&state);
+        let mut out = Vec::with_capacity(seqs.len());
+        let mut missing = false;
+        for seq in &seqs {
+            let pos = header_find_pos(&items.borrow(), *seq, "set-cookie");
+            match pos.and_then(|pos| entry_pair_strings(&items.borrow()[pos])) {
+                Some((_, value)) => out.push(value),
+                None => missing = true,
+            }
+        }
+        if missing && attempt == 0 {
+            header_state_rebuild(this, items);
+            continue;
+        }
+        return out;
+    }
+    Vec::new()
 }
 
 fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value {
@@ -11706,86 +13503,110 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
         Ok(name)
     }
     pairs.push(method("append", |kind, _i, this, args| {
-        let mut entries =
-            entry_list_entries(this).ok_or_else(|| type_error("illegal invocation".into()))?;
+        let items =
+            entry_list_array(this).ok_or_else(|| type_error("illegal invocation".into()))?;
         if let Some((name, value)) = checked_pair(kind, this, args, "append")? {
-            entries_append(kind, &mut entries, &name, &value).map_err(type_error)?;
-            entry_list_store(this, &entries);
+            if kind == EntryListKind::Headers {
+                // Indexed combine/push against the maintained
+                // byte total; caps checked before mutating.
+                header_append(this, &items, &name, &value)?;
+            } else {
+                let mut items = items.borrow_mut();
+                if items.len() >= MAX_ARRAY {
+                    return Err(throw_error("RangeError", "array cap exceeded".into()));
+                }
+                items.push(Value::arr(vec![Value::Str(name), Value::Str(value)]));
+            }
         }
         Ok(Value::Undefined)
     }));
     pairs.push(method("set", |kind, _i, this, args| {
-        let mut entries =
-            entry_list_entries(this).ok_or_else(|| type_error("illegal invocation".into()))?;
+        let items =
+            entry_list_array(this).ok_or_else(|| type_error("illegal invocation".into()))?;
         if let Some((name, value)) = checked_pair(kind, this, args, "set")? {
-            let mut replaced = false;
-            entries.retain(|(k, _)| {
-                if *k == name {
-                    if replaced {
-                        return false;
-                    }
-                    replaced = true;
-                }
-                true
-            });
-            if let Some(slot) = entries.iter_mut().find(|(k, _)| *k == name) {
-                slot.1 = value;
+            if kind == EntryListKind::Headers {
+                // Indexed replace/push; count/byte caps judged
+                // on the projected total before mutating, so a
+                // refused set leaves the list untouched.
+                header_set(this, &items, &name, &value)?;
             } else {
-                entries.push((name, value));
+                let mut items = items.borrow_mut();
+                let mut replaced = false;
+                items.retain(|item| {
+                    if entry_pair_name_eq(item, &name) {
+                        if replaced {
+                            return false;
+                        }
+                        replaced = true;
+                    }
+                    true
+                });
+                if let Some(item) = items.iter().find(|item| entry_pair_name_eq(item, &name)) {
+                    if let Value::Array(pair) = item {
+                        pair.borrow_mut()[1] = Value::Str(value);
+                    }
+                } else {
+                    if items.len() >= MAX_ARRAY {
+                        return Err(throw_error("RangeError", "array cap exceeded".into()));
+                    }
+                    items.push(Value::arr(vec![Value::Str(name), Value::Str(value)]));
+                }
             }
-            entry_list_store(this, &entries);
         }
         Ok(Value::Undefined)
     }));
     pairs.push(method("get", |kind, _i, this, args| {
-        let entries = entry_list_entries(this).unwrap_or_default();
         let name = checked_name(kind, args, "get")?;
+        let Some(items) = entry_list_array(this) else {
+            return Ok(Value::Null);
+        };
         if kind == EntryListKind::Headers {
-            // Combine every match with ", " (Set-Cookie entries
-            // included; getSetCookie is the uncombined view).
-            let values: Vec<&str> = entries
-                .iter()
-                .filter(|(k, _)| *k == name)
-                .map(|(_, v)| v.as_str())
-                .collect();
-            return Ok(if values.is_empty() {
-                Value::Null
-            } else {
-                Value::Str(values.join(", "))
+            // Indexed lookup; Set-Cookie entries combine with
+            // ", " under the string budget (getSetCookie is
+            // the uncombined view).
+            return Ok(match header_get(this, &items, &name)? {
+                Some(value) => Value::Str(value),
+                None => Value::Null,
             });
         }
-        Ok(entries
+        let items = items.borrow();
+        Ok(items
             .iter()
-            .find(|(k, _)| *k == name)
-            .map(|(_, v)| Value::Str(v.clone()))
+            .find(|item| entry_pair_name_eq(item, &name))
+            .and_then(entry_pair_strings)
+            .map(|(_, value)| Value::Str(value))
             .unwrap_or(Value::Null))
     }));
     if kind != EntryListKind::Headers {
         pairs.push(method("getAll", |kind, _i, this, args| {
-            let entries = entry_list_entries(this).unwrap_or_default();
             let name = checked_name(kind, args, "getAll")?;
+            let Some(items) = entry_list_array(this) else {
+                return Ok(Value::arr(Vec::new()));
+            };
+            let items = items.borrow();
             Ok(Value::arr(
-                entries
+                items
                     .iter()
-                    .filter(|(k, _)| *k == name)
-                    .map(|(_, v)| Value::Str(v.clone()))
+                    .filter(|item| entry_pair_name_eq(item, &name))
+                    .filter_map(entry_pair_strings)
+                    .map(|(_, value)| Value::Str(value))
                     .collect(),
             ))
         }));
     } else {
         pairs.push(method("getSetCookie", |_kind, _i, this, _args| {
-            let entries = entry_list_entries(this).unwrap_or_default();
+            let Some(items) = entry_list_array(this) else {
+                return Ok(Value::arr(Vec::new()));
+            };
             Ok(Value::arr(
-                entries
-                    .iter()
-                    .filter(|(k, _)| k == "set-cookie")
-                    .map(|(_, v)| Value::Str(v.clone()))
+                header_set_cookie_values(this, &items)
+                    .into_iter()
+                    .map(Value::Str)
                     .collect(),
             ))
         }));
     }
     pairs.push(method("has", |kind, _i, this, args| {
-        let entries = entry_list_entries(this).unwrap_or_default();
         let name = checked_name(kind, args, "has")?;
         // Only URLSearchParams.has(name, value) checks the pair;
         // Headers/FormData ignore the extra argument.
@@ -11794,17 +13615,31 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
         } else {
             None
         };
-        Ok(Value::Bool(entries.iter().any(|(k, v)| {
-            *k == name && value.as_ref().is_none_or(|want| want == v)
+        let Some(items) = entry_list_array(this) else {
+            return Ok(Value::Bool(false));
+        };
+        if kind == EntryListKind::Headers {
+            return Ok(Value::Bool(header_has(this, &items, &name)));
+        }
+        let items = items.borrow();
+        Ok(Value::Bool(items.iter().any(|item| {
+            entry_pair_name_eq(item, &name)
+                && value
+                    .as_ref()
+                    .is_none_or(|want| entry_pair_value_eq(item, want))
         })))
     }));
     pairs.push(method("delete", |kind, _i, this, args| {
-        let mut entries =
-            entry_list_entries(this).ok_or_else(|| type_error("illegal invocation".into()))?;
+        let items =
+            entry_list_array(this).ok_or_else(|| type_error("illegal invocation".into()))?;
         let name = checked_name(kind, args, "delete")?;
         if kind == EntryListKind::Headers
             && !header_guard_allows(&entry_list_guard(this), &name, None)
         {
+            return Ok(Value::Undefined);
+        }
+        if kind == EntryListKind::Headers {
+            header_delete(this, &items, &name);
             return Ok(Value::Undefined);
         }
         let value = if kind == EntryListKind::UrlSearchParams {
@@ -11812,8 +13647,12 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
         } else {
             None
         };
-        entries.retain(|(k, v)| !(*k == name && value.as_ref().is_none_or(|want| want == v)));
-        entry_list_store(this, &entries);
+        items.borrow_mut().retain(|item| {
+            !(entry_pair_name_eq(item, &name)
+                && value
+                    .as_ref()
+                    .is_none_or(|want| entry_pair_value_eq(item, want)))
+        });
         Ok(Value::Undefined)
     }));
     for (name, iter_kind) in [
@@ -11862,28 +13701,79 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
     }));
     if kind == EntryListKind::UrlSearchParams {
         pairs.push(method("toString", |_kind, _i, this, _args| {
-            let entries = entry_list_entries(this).unwrap_or_default();
-            Ok(Value::Str(encode_entry_list(&entries)))
+            // Encode in place under the string cap instead
+            // of cloning every pair twice (entries + form
+            // entries) before encoding.
+            let Some(items) = entry_list_array(this) else {
+                return Ok(Value::Str(String::new()));
+            };
+            let items = items.borrow();
+            let mut out = String::new();
+            for item in items.iter() {
+                let Some((name, value)) = entry_pair_strings(item) else {
+                    continue;
+                };
+                if !out.is_empty() {
+                    out.push('&');
+                }
+                out.push_str(&crate::forms::encode_urlencoded_component(&name));
+                out.push('=');
+                out.push_str(&crate::forms::encode_urlencoded_component(&value));
+                if out.len() > MAX_STRING {
+                    return Err(string_cap_error());
+                }
+            }
+            Ok(Value::Str(out))
         }));
         pairs.push(method("sort", |_kind, _i, this, _args| {
-            let mut entries =
-                entry_list_entries(this).ok_or_else(|| type_error("illegal invocation".into()))?;
-            // Stable sort by name, per spec.
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            entry_list_store(this, &entries);
+            let items =
+                entry_list_array(this).ok_or_else(|| type_error("illegal invocation".into()))?;
+            // Stable sort by name, per spec, with cached
+            // name keys (values are not cloned).
+            let mut keyed: Vec<(String, Value)> = items
+                .borrow()
+                .iter()
+                .filter(|item| entry_pair_valid(item))
+                .map(|item| {
+                    let name = match item {
+                        Value::Array(pair) => pair
+                            .borrow()
+                            .first()
+                            .map(|name| name.to_js_string())
+                            .unwrap_or_default(),
+                        _ => String::new(),
+                    };
+                    (name, item.clone())
+                })
+                .collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+            *items.borrow_mut() = keyed.into_iter().map(|(_, item)| item).collect();
             Ok(Value::Undefined)
         }));
         pairs.push((
             "__crabby_get_size".into(),
             Value::native("size", |_i, this, _args| {
                 Ok(Value::Num(
-                    entry_list_entries(&this).unwrap_or_default().len() as f64,
+                    entry_list_array(&this)
+                        .map(|items| {
+                            items
+                                .borrow()
+                                .iter()
+                                .filter(|item| entry_pair_valid(item))
+                                .count()
+                        })
+                        .unwrap_or(0) as f64,
                 ))
             }),
         ));
     }
     let object = Value::obj(pairs);
-    entry_list_store(&object, &entries);
+    entry_list_store(&object, &entries, kind);
+    if kind == EntryListKind::Headers {
+        if let Some(items) = entry_list_array(&object) {
+            header_state_rebuild(&object, &items);
+        }
+    }
     object
 }
 
@@ -12162,13 +14052,29 @@ fn response_object(
             !name.eq_ignore_ascii_case("set-cookie") && !name.eq_ignore_ascii_case("set-cookie2")
         })
         .collect();
+    // Indexed bulk build: a hostile response head with
+    // many distinct headers is linear here, and the
+    // count/byte caps drop what does not fit (keeping what
+    // did) instead of scanning or retaining without bound.
     let mut header_entries: Vec<(String, String)> = Vec::new();
+    let mut header_index: HashMap<String, usize> = HashMap::new();
+    let mut header_total_bytes = 0usize;
     for (name, value) in &visible {
         // Invalid names/values from the network or init are
         // dropped here; script init validates (and throws)
         // before reaching this constructor path.
-        let _ = entries_append(EntryListKind::Headers, &mut header_entries, name, value);
+        let _ = entries_append_headers_indexed(
+            &mut header_entries,
+            &mut header_index,
+            &mut header_total_bytes,
+            name,
+            value,
+        );
     }
+    // Retain only the capped, combined view for blob type
+    // and clone(): the uncapped network list must not stay
+    // alive in the clone closure past the caps above.
+    let visible = header_entries.clone();
     let headers_value = make_entry_list(EntryListKind::Headers, header_entries);
     object_set_own(
         &headers_value,
@@ -12369,6 +14275,7 @@ fn group_by(interp: &mut Interp, args: &[Value], as_map: bool) -> JsResult<Value
         Ok(result)
     } else {
         let mut pairs: Vec<(String, Value)> = Vec::new();
+        let mut pair_index = PairIndex::new();
         for (index, item) in items.into_iter().enumerate() {
             let key = interp
                 .call_value(
@@ -12377,9 +14284,20 @@ fn group_by(interp: &mut Interp, args: &[Value], as_map: bool) -> JsResult<Value
                     &[item.clone(), Value::Num(index as f64)],
                 )?
                 .to_js_string();
-            match pairs.iter().find(|(k, _)| *k == key) {
-                Some((_, Value::Array(group))) => group.borrow_mut().push(item),
-                _ => pairs.push((key, Value::arr(vec![item]))),
+            // Indexed group lookup: a distinct key per item
+            // used to rescan every group so far per item.
+            let existing =
+                pair_index
+                    .position(&pairs, &key)
+                    .and_then(|position| match &pairs[position].1 {
+                        Value::Array(group) => Some(group.clone()),
+                        _ => None,
+                    });
+            match existing {
+                Some(group) => group.borrow_mut().push(item),
+                None => pair_index
+                    .set(&mut pairs, key, Value::arr(vec![item]))
+                    .map_err(|()| object_cap_error())?,
             }
         }
         Ok(Value::obj(pairs))
@@ -13801,8 +15719,7 @@ fn deliver_message_tasks(interp: &mut Interp, errors: &mut Vec<String>) -> bool 
             }
             None => deliver_one_task(interp, task, errors),
         }
-        while !interp.microtasks.is_empty() {
-            let microtask = interp.microtasks.remove(0);
+        while let Some(microtask) = interp.microtasks.pop_front() {
             if let Some(error) = interp.run_microtask(microtask) {
                 errors.push(error);
             }
@@ -14253,9 +16170,9 @@ fn fire_statechange(
                 },
                 &mut errors,
             );
-            interp
-                .console
-                .extend(errors.into_iter().map(|error| format!("error: {error}")));
+            for error in errors {
+                interp.push_console(format!("error: {error}"));
+            }
         } else {
             enqueue_task(MessageTask::StateChange {
                 scope: scope.to_string(),
@@ -14314,9 +16231,9 @@ fn fire_updatefound(interp: &mut Option<&mut Interp>, scope: &str) {
                 },
                 &mut errors,
             );
-            interp
-                .console
-                .extend(errors.into_iter().map(|error| format!("error: {error}")));
+            for error in errors {
+                interp.push_console(format!("error: {error}"));
+            }
         } else {
             enqueue_task(MessageTask::UpdateFound {
                 scope: scope.to_string(),
@@ -14488,20 +16405,33 @@ fn request_object(
     } else {
         "request"
     };
+    // Indexed bulk build under the same count/byte caps
+    // as every other header path (see response_object).
     let mut header_entries: Vec<(String, String)> = Vec::new();
+    let mut header_index: HashMap<String, usize> = HashMap::new();
+    let mut header_total_bytes = 0usize;
     for (name, value) in &headers {
         if let Ok((name, value)) = validate_header(name, value) {
             if header_guard_allows(guard, &name, Some(&value)) {
-                let _ = entries_append(EntryListKind::Headers, &mut header_entries, &name, &value);
+                let _ = entries_append_headers_indexed(
+                    &mut header_entries,
+                    &mut header_index,
+                    &mut header_total_bytes,
+                    &name,
+                    &value,
+                );
             }
         }
     }
+    // Clone from the capped, guard-filtered view, not the
+    // uncapped init list (see response_object).
+    let capped_headers = header_entries.clone();
     let headers_value = make_entry_list(EntryListKind::Headers, header_entries);
     object_set_own(&headers_value, "__crabby_guard", Value::Str(guard.into()));
     let clone_parts = (
         url.to_string(),
         method.to_string(),
-        headers,
+        capped_headers,
         body.to_string(),
         fields.clone(),
     );
@@ -14695,9 +16625,9 @@ fn deliver_pending_page_messages(interp: &mut Interp) {
             let mut errors = Vec::new();
             deliver_message_tasks(interp, &mut errors);
             process_pending_activates(&mut Some(interp));
-            interp
-                .console
-                .extend(errors.into_iter().map(|e| format!("error: {e}")));
+            for e in errors {
+                interp.push_console(format!("error: {e}"));
+            }
             return;
         };
         let queued = sw::sw_take_messages(&client_id);
@@ -14766,16 +16696,16 @@ fn deliver_pending_page_messages(interp: &mut Interp) {
             }
             let mut errors = Vec::new();
             call_handlers(interp, handlers, target, event, &message.kind, &mut errors);
-            interp
-                .console
-                .extend(errors.into_iter().map(|e| format!("error: {e}")));
+            for e in errors {
+                interp.push_console(format!("error: {e}"));
+            }
             let _ = interp.drain_all();
         }
         let mut errors = Vec::new();
         let progressed = deliver_message_tasks(interp, &mut errors);
-        interp
-            .console
-            .extend(errors.into_iter().map(|e| format!("error: {e}")));
+        for e in errors {
+            interp.push_console(format!("error: {e}"));
+        }
         // Pending skipWaiting activations land after the
         // queued `activating` statechange tasks above, so
         // handlers observe activating -> activated in order.
@@ -16294,6 +18224,15 @@ impl<'d> Interp<'d> {
                     Some(value @ Value::Object(_)) if entry_list_type(value).is_some() => {
                         Ok(Value::arr(iterable_items(value)?))
                     }
+                    // Typed arrays destructure by index off the
+                    // live view: materializing the whole view
+                    // (capped at MAX_ARRAY reads) for
+                    // `const [x] = big` copied a cap-sized view
+                    // per destructure. Index reads are
+                    // elementwise; rest is handled below.
+                    Some(value @ Value::Object(_)) if typed_parts(value).is_some() => {
+                        Ok(value.clone())
+                    }
                     Some(value @ Value::Object(_)) => {
                         // Array-like objects destructure by index.
                         let length = interp.get_prop(value, "length")?.to_number();
@@ -16323,6 +18262,20 @@ impl<'d> Interp<'d> {
                     Some(Value::Array(items)) => {
                         let items = items.borrow();
                         Ok(Value::arr(items.iter().skip(from).cloned().collect()))
+                    }
+                    Some(value) if typed_parts(value).is_some() => {
+                        let length = typed_parts(value).map(|p| p.3).unwrap_or(0);
+                        if length.saturating_sub(from) > MAX_ARRAY {
+                            return Err(throw_error(
+                                "RangeError",
+                                "iterable exceeds the Crabby JS subset cap".into(),
+                            ));
+                        }
+                        Ok(Value::arr(
+                            (from..length)
+                                .map(|i| Value::Num(typed_element(value, i).unwrap_or(0.0)))
+                                .collect(),
+                        ))
                     }
                     _ => Ok(Value::arr(Vec::new())),
                 }
@@ -16545,12 +18498,21 @@ impl<'d> Interp<'d> {
 
         let console_method = |level: &'static str| {
             Value::native(level, move |interp, _t, args| {
-                let line = args
-                    .iter()
-                    .map(|a| a.to_js_string())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                interp.console.push(format!("{level}: {line}"));
+                // Build only up to the retained-line cap:
+                // joining every argument first let one call
+                // with many cap-sized strings allocate far
+                // past what `push_console` would keep.
+                let mut line = format!("{level}: ");
+                for (i, arg) in args.iter().enumerate() {
+                    if line.len() > MAX_CONSOLE_LINE_BYTES {
+                        break;
+                    }
+                    if i > 0 {
+                        line.push(' ');
+                    }
+                    line.push_str(&arg.to_js_string());
+                }
+                interp.push_console(line);
                 Ok(Value::Undefined)
             })
         };
@@ -16667,11 +18629,17 @@ impl<'d> Interp<'d> {
                 vec![(
                     "fromCharCode".into(),
                     Value::native("fromCharCode", |_i, _t, args| {
-                        Ok(Value::Str(
-                            args.iter()
-                                .filter_map(|a| char::from_u32(a.to_number() as u32))
-                                .collect(),
-                        ))
+                        // Spread of a cap-sized array otherwise
+                        // builds a multi-MiB string past
+                        // MAX_STRING in one call.
+                        let out: String = args
+                            .iter()
+                            .filter_map(|a| char::from_u32(a.to_number() as u32))
+                            .collect();
+                        if out.len() > MAX_STRING {
+                            return Err(string_cap_error());
+                        }
+                        Ok(Value::Str(out))
                     }),
                 )],
             ),
@@ -16732,6 +18700,13 @@ impl<'d> Interp<'d> {
                             }
                             let items = match iterable_items(&source) {
                                 Ok(items) => items,
+                                // A typed source that refused
+                                // (over the array cap) must not
+                                // fall through to the array-like
+                                // path and read MAX_ARRAY indices.
+                                Err(error) if typed_parts(&source).is_some() => {
+                                    return Err(error);
+                                }
                                 Err(_) => {
                                     // Array-like fallback: length
                                     // plus indexed properties.
@@ -16784,7 +18759,7 @@ impl<'d> Interp<'d> {
                         "keys".into(),
                         Value::native("keys", |_i, _t, args| {
                             Ok(Value::arr(
-                                object_keys(args.first())
+                                object_keys(args.first())?
                                     .into_iter()
                                     .map(Value::Str)
                                     .collect(),
@@ -16794,14 +18769,16 @@ impl<'d> Interp<'d> {
                     (
                         "values".into(),
                         Value::native("values", |_i, _t, args| {
-                            Ok(Value::arr(object_values(args.first())))
+                            Ok(Value::arr(object_values(args.first())?))
                         }),
                     ),
                     (
                         "entries".into(),
                         Value::native("entries", |_i, _t, args| {
-                            let keys = object_keys(args.first());
-                            let values = object_values(args.first());
+                            // Keys first: its cap refusal
+                            // fires before values materialize.
+                            let keys = object_keys(args.first())?;
+                            let values = object_values(args.first())?;
                             Ok(Value::arr(
                                 keys.into_iter()
                                     .zip(values)
@@ -16819,6 +18796,14 @@ impl<'d> Interp<'d> {
                                     "Object.assign: target is null or undefined".into(),
                                 ));
                             }
+                            // One index across all sources: the
+                            // target's pairs are mutated only
+                            // through it below (collecting a
+                            // source's props runs no script), so
+                            // it stays valid between sources.
+                            // Applying a large source used to
+                            // linear-scan the target per property.
+                            let mut pair_index = PairIndex::batched();
                             for source in &args[1.min(args.len())..] {
                                 if matches!(source, Value::Null | Value::Undefined) {
                                     continue;
@@ -16853,8 +18838,51 @@ impl<'d> Interp<'d> {
                                         })
                                         .unwrap_or_default(),
                                 };
-                                for (k, v) in props {
-                                    object_set_own(&target, &k, v);
+                                // A cap throw partway leaves the
+                                // target partially assigned, as a
+                                // throwing setter would in spec.
+                                match &target {
+                                    Value::Object(pairs) => {
+                                        let mut pairs = pairs.borrow_mut();
+                                        pair_index.prepare(&pairs, props.len());
+                                        for (k, v) in props {
+                                            pair_index
+                                                .set(&mut pairs, k, v)
+                                                .map_err(|()| object_cap_error())?;
+                                        }
+                                    }
+                                    Value::Map(data) => {
+                                        let mut data = data.borrow_mut();
+                                        pair_index.prepare(&data.props, props.len());
+                                        for (k, v) in props {
+                                            pair_index
+                                                .set(&mut data.props, k, v)
+                                                .map_err(|()| object_cap_error())?;
+                                        }
+                                    }
+                                    Value::Set(data) => {
+                                        let mut data = data.borrow_mut();
+                                        pair_index.prepare(&data.props, props.len());
+                                        for (k, v) in props {
+                                            pair_index
+                                                .set(&mut data.props, k, v)
+                                                .map_err(|()| object_cap_error())?;
+                                        }
+                                    }
+                                    Value::Iterator(data) => {
+                                        let mut data = data.borrow_mut();
+                                        pair_index.prepare(&data.props, props.len());
+                                        for (k, v) in props {
+                                            pair_index
+                                                .set(&mut data.props, k, v)
+                                                .map_err(|()| object_cap_error())?;
+                                        }
+                                    }
+                                    _ => {
+                                        for (k, v) in props {
+                                            object_set_own(&target, &k, v);
+                                        }
+                                    }
                                 }
                             }
                             Ok(target)
@@ -16865,6 +18893,7 @@ impl<'d> Interp<'d> {
                         Value::native("fromEntries", |interp, _t, args| {
                             let source = args.first().cloned().unwrap_or(Value::Undefined);
                             let mut pairs: Vec<(String, Value)> = Vec::new();
+                            let mut pair_index = PairIndex::new();
                             for item in iterable_items(&source)? {
                                 if !item.is_object_like() {
                                     return Err(type_error(format!(
@@ -16874,11 +18903,9 @@ impl<'d> Interp<'d> {
                                 }
                                 let key = interp.get_prop(&item, "0")?.to_js_string();
                                 let value = interp.get_prop(&item, "1")?;
-                                if let Some(slot) = pairs.iter_mut().find(|(k, _)| *k == key) {
-                                    slot.1 = value;
-                                } else {
-                                    pairs.push((key, value));
-                                }
+                                pair_index
+                                    .set(&mut pairs, key, value)
+                                    .map_err(|()| object_cap_error())?;
                             }
                             Ok(Value::obj(pairs))
                         }),
@@ -17090,7 +19117,18 @@ impl<'d> Interp<'d> {
             "encodeURIComponent",
             Value::native("encodeURIComponent", |_i, _t, args| {
                 let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
-                Ok(Value::Str(percent_encode(&text)))
+                // Percent-encoding expands up to 3x and never
+                // shrinks, so chaining it amplifies unboundedly
+                // without a cap; the input-length pre-check
+                // also bounds the transient allocation.
+                if text.len() > MAX_STRING {
+                    return Err(string_cap_error());
+                }
+                let out = percent_encode(&text);
+                if out.len() > MAX_STRING {
+                    return Err(string_cap_error());
+                }
+                Ok(Value::Str(out))
             }),
         );
         set(
@@ -17119,7 +19157,9 @@ impl<'d> Interp<'d> {
             "queueMicrotask",
             Value::native("queueMicrotask", |interp, _t, args| match args.first() {
                 Some(callback) if is_callable(callback) => {
-                    interp.microtasks.push(Microtask::Job(callback.clone()));
+                    interp
+                        .microtasks
+                        .push_back(Microtask::Job(callback.clone()));
                     Ok(Value::Undefined)
                 }
                 _ => Err(type_error(
@@ -17423,6 +19463,8 @@ impl<'d> Interp<'d> {
                     Err(e) => return reject(format!("fetch: {e}")),
                 };
                 let mut headers: Vec<(String, String)> = Vec::new();
+                let mut header_index: HashMap<String, usize> = HashMap::new();
+                let mut header_total_bytes = 0usize;
                 if init_prop("headers").is_none() {
                     if let Some(req_headers) =
                         request_arg.and_then(|req| object_get_own(req, "headers"))
@@ -17431,9 +19473,10 @@ impl<'d> Interp<'d> {
                             for (name, value) in pairs {
                                 if let Ok((name, value)) = validate_header(&name, &value) {
                                     if !is_forbidden_request_header(&name) {
-                                        let _ = entries_append(
-                                            EntryListKind::Headers,
+                                        let _ = entries_append_headers_indexed(
                                             &mut headers,
+                                            &mut header_index,
+                                            &mut header_total_bytes,
                                             &name,
                                             &value,
                                         );
@@ -17455,9 +19498,10 @@ impl<'d> Interp<'d> {
                                     Err(e) => return reject(format!("fetch headers: {e}")),
                                 };
                                 if !is_forbidden_request_header(&name) {
-                                    let _ = entries_append(
-                                        EntryListKind::Headers,
+                                    let _ = entries_append_headers_indexed(
                                         &mut headers,
+                                        &mut header_index,
+                                        &mut header_total_bytes,
                                         &name,
                                         &value,
                                     );
@@ -17827,9 +19871,14 @@ impl<'d> Interp<'d> {
             "btoa",
             Value::native("btoa", |_i, _t, args| {
                 let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
-                crate::webapi::btoa(&text)
-                    .map(Value::Str)
-                    .map_err(|e| throw_dom("InvalidCharacterError", &e))
+                // Base64 expands 4/3x, so chaining btoa
+                // amplifies unboundedly without a result cap.
+                let out = crate::webapi::btoa(&text)
+                    .map_err(|e| throw_dom("InvalidCharacterError", &e))?;
+                if out.len() > MAX_STRING {
+                    return Err(string_cap_error());
+                }
+                Ok(Value::Str(out))
             }),
         );
         // Same transfer-aware implementation as the global
@@ -17852,7 +19901,17 @@ impl<'d> Interp<'d> {
                     "escape".into(),
                     Value::native("escape", |_i, _t, args| {
                         let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
-                        Ok(Value::Str(crate::engine::css_escape(&text)))
+                        // Escaping never shrinks the byte length
+                        // and expands punctuation 2x, so chaining
+                        // CSS.escape amplifies without a cap.
+                        if text.len() > MAX_STRING {
+                            return Err(string_cap_error());
+                        }
+                        let out = crate::engine::css_escape(&text);
+                        if out.len() > MAX_STRING {
+                            return Err(string_cap_error());
+                        }
+                        Ok(Value::Str(out))
                     }),
                 ),
                 (
@@ -17874,9 +19933,7 @@ impl<'d> Interp<'d> {
                 // Surfaced on the console channel the shell
                 // shows; no window error-event dispatch yet.
                 let value = args.first().cloned().unwrap_or(Value::Undefined);
-                interp
-                    .console
-                    .push(format!("error: {}", value.to_js_string()));
+                interp.push_console(format!("error: {}", value.to_js_string()));
                 Ok(Value::Undefined)
             }),
         );
@@ -17913,16 +19970,51 @@ impl<'d> Interp<'d> {
                             Value::native("from", move |interp, _t, args| {
                                 let source = args.first().cloned().unwrap_or(Value::Undefined);
                                 let map_fn = args.get(1).cloned();
-                                let mut values: Vec<f64> = if let Some(vals) = typed_values(&source)
+                                // Refuse an over-cap source before
+                                // collecting it or running mapFn:
+                                // collecting first let
+                                // `Uint8Array.from({length: 1e12})`
+                                // attempt a multi-TB allocation
+                                // (uncatchable abort) before the
+                                // RangeError below. Over-cap
+                                // already ended in RangeError, so
+                                // refusing first preserves the
+                                // observable result.
+                                let max_len =
+                                    crate::webapi::MAX_WEBAPI_BYTES / from_kind.bytes_per_element();
+                                let mut values: Vec<f64> = if let Some((_, _, _, len)) =
+                                    typed_parts(&source)
                                 {
-                                    vals
+                                    if len > max_len {
+                                        return Err(throw_error(
+                                            "RangeError",
+                                            "byte length exceeds the Crabby JS subset cap".into(),
+                                        ));
+                                    }
+                                    typed_values(&source).unwrap_or_default()
                                 } else {
                                     match iterable_items(&source) {
-                                        Ok(items) => items.iter().map(|v| v.to_number()).collect(),
+                                        Ok(items) => {
+                                            if items.len() > max_len {
+                                                return Err(throw_error(
+                                                    "RangeError",
+                                                    "byte length exceeds the Crabby JS subset cap"
+                                                        .into(),
+                                                ));
+                                            }
+                                            items.iter().map(|v| v.to_number()).collect()
+                                        }
                                         Err(_) => {
                                             let len = object_get_own(&source, "length")
                                                 .map(|v| v.to_number())
                                                 .unwrap_or(0.0);
+                                            if len > max_len as f64 {
+                                                return Err(throw_error(
+                                                    "RangeError",
+                                                    "byte length exceeds the Crabby JS subset cap"
+                                                        .into(),
+                                                ));
+                                            }
                                             let len = if len.is_finite() && len > 0.0 {
                                                 len as usize
                                             } else {
@@ -17938,6 +20030,10 @@ impl<'d> Interp<'d> {
                                         }
                                     }
                                 };
+                                // Also bound before mapFn, so an
+                                // over-cap source cannot drive
+                                // unbounded callback calls first.
+                                check_webapi_len(values.len() * from_kind.bytes_per_element())?;
                                 if let Some(map_fn) = &map_fn {
                                     if is_callable(map_fn) {
                                         let this_arg =
@@ -18650,99 +20746,195 @@ fn make_local_storage(origin: Option<String>) -> Value {
             )
         }
         None => {
-            let map: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, String>>> =
-                std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()));
+            let map: std::rc::Rc<std::cell::RefCell<SessionStorage>> =
+                std::rc::Rc::new(std::cell::RefCell::new(SessionStorage::default()));
             make_session_storage(map)
         }
     }
 }
 
+/// Per-load Web Storage map with a running byte total:
+/// rescanning every entry to check the quota on each
+/// `setItem` made filling sessionStorage quadratic, and
+/// byte quota alone admitted unbounded empty entries.
+#[derive(Default)]
+struct SessionStorage {
+    map: std::collections::BTreeMap<String, String>,
+    bytes: usize,
+}
+
+impl SessionStorage {
+    fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let replaced = self
+            .map
+            .get(key)
+            .map(|old| key.len() + old.len())
+            .unwrap_or(0);
+        let projected = self.bytes - replaced + key.len() + value.len();
+        if projected > crate::storage::MAX_STORAGE_BYTES_PER_ORIGIN {
+            return Err("sessionStorage quota exceeded (5 MiB)".into());
+        }
+        if replaced == 0
+            && !self.map.contains_key(key)
+            && self.map.len() >= crate::storage::MAX_STORAGE_ENTRIES_TOTAL
+        {
+            return Err("sessionStorage entry-count quota exceeded".into());
+        }
+        self.map.insert(key.to_string(), value.to_string());
+        self.bytes = projected;
+        Ok(())
+    }
+    fn remove(&mut self, key: &str) {
+        if let Some(old) = self.map.remove(key) {
+            self.bytes = self.bytes.saturating_sub(key.len() + old.len());
+        }
+    }
+    fn clear(&mut self) {
+        self.map.clear();
+        self.bytes = 0;
+    }
+}
+
 fn make_session_storage(
-    map: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, String>>>,
+    map: std::rc::Rc<std::cell::RefCell<SessionStorage>>,
 ) -> Value {
     let (m1, m2, m3, m4, m5) = (map.clone(), map.clone(), map.clone(), map.clone(), map);
     storage_object(
-        move |key| m1.borrow().get(key).cloned(),
-        move |key, value| {
-            let projected: usize = m2
-                .borrow()
-                .iter()
-                .filter(|(k, _)| *k != key)
-                .map(|(k, v)| k.len() + v.len())
-                .sum::<usize>()
-                + key.len()
-                + value.len();
-            if projected > crate::storage::MAX_STORAGE_BYTES_PER_ORIGIN {
-                return Err("sessionStorage quota exceeded (5 MiB)".into());
-            }
-            m2.borrow_mut().insert(key.to_string(), value.to_string());
-            Ok(())
-        },
-        move |key| {
-            m3.borrow_mut().remove(key);
-        },
+        move |key| m1.borrow().map.get(key).cloned(),
+        move |key, value| m2.borrow_mut().set(key, value),
+        move |key| m3.borrow_mut().remove(key),
         move || m4.borrow_mut().clear(),
-        move || m5.borrow().keys().cloned().collect(),
+        move || m5.borrow().map.keys().cloned().collect(),
     )
 }
-
-fn object_keys(value: Option<&Value>) -> Vec<String> {
-    if let Some(values) = value.and_then(typed_values) {
-        let mut keys: Vec<String> = (0..values.len()).map(|i| i.to_string()).collect();
-        if let Some(Value::Object(pairs)) = value {
-            keys.extend(
-                pairs
-                    .borrow()
-                    .iter()
-                    .map(|(k, _)| k.clone())
-                    .filter(|k| !k.starts_with("__crabby")),
-            );
+/// Own enumerable keys for `Object.keys`/`entries`, bounded
+/// by the array cap: a cap-sized typed view (or any other
+/// over-cap source) is refused from its length before a
+/// single key string is built, matching `[...big]` and
+/// `Array.from(big)` instead of materializing millions of
+/// keys for a scalar result like `Object.keys(big).length`.
+fn object_keys(value: Option<&Value>) -> JsResult<Vec<String>> {
+    if let Some((_, _, _, length)) = value.and_then(typed_parts) {
+        let extra: Vec<String> = match value {
+            Some(Value::Object(pairs)) => pairs
+                .borrow()
+                .iter()
+                .map(|(k, _)| k.clone())
+                .filter(|k| !k.starts_with("__crabby"))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if length.saturating_add(extra.len()) > MAX_ARRAY {
+            return Err(object_result_cap_error());
         }
-        return keys;
+        let mut keys: Vec<String> = (0..length).map(|i| i.to_string()).collect();
+        keys.extend(extra);
+        return Ok(keys);
     }
     match value {
-        Some(Value::Object(pairs)) => pairs
-            .borrow()
-            .iter()
-            .map(|(k, _)| k.clone())
-            .filter(|k| !k.starts_with("__crabby"))
-            .collect(),
-        Some(Value::Array(items)) => (0..items.borrow().len()).map(|i| i.to_string()).collect(),
-        Some(other) => collection_props(other)
-            .map(|props| {
-                props
+        Some(Value::Object(pairs)) => {
+            let pairs = pairs.borrow();
+            if pairs.iter().filter(|(k, _)| !k.starts_with("__crabby")).count() > MAX_ARRAY {
+                return Err(object_result_cap_error());
+            }
+            Ok(pairs
+                .iter()
+                .map(|(k, _)| k.clone())
+                .filter(|k| !k.starts_with("__crabby"))
+                .collect())
+        }
+        Some(Value::Array(items)) => {
+            let len = items.borrow().len();
+            if len > MAX_ARRAY {
+                return Err(object_result_cap_error());
+            }
+            Ok((0..len).map(|i| i.to_string()).collect())
+        }
+        Some(other) => match collection_props(other) {
+            Some(props) => {
+                if props.iter().filter(|(k, _)| !k.starts_with("__crabby")).count() > MAX_ARRAY {
+                    return Err(object_result_cap_error());
+                }
+                Ok(props
                     .into_iter()
                     .map(|(k, _)| k)
                     .filter(|k| !k.starts_with("__crabby"))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        None => Vec::new(),
+                    .collect())
+            }
+            None => Ok(Vec::new()),
+        },
+        None => Ok(Vec::new()),
     }
 }
 
-fn object_values(value: Option<&Value>) -> Vec<Value> {
-    if let Some(values) = value.and_then(typed_values) {
-        return values.into_iter().map(Value::Num).collect();
+fn object_result_cap_error() -> Flow {
+    throw_error(
+        "RangeError",
+        "array exceeds the Crabby JS subset cap".into(),
+    )
+}
+
+/// Own enumerable values for `Object.values`/`entries`, under
+/// the same pre-materialization cap as `object_keys`: the
+/// typed length (plus ordinary props, which `object_keys`
+/// also reports) is checked before `typed_values` copies
+/// the view.
+fn object_values(value: Option<&Value>) -> JsResult<Vec<Value>> {
+    if let Some((_, _, _, length)) = value.and_then(typed_parts) {
+        let extra: Vec<Value> = match value {
+            Some(Value::Object(pairs)) => pairs
+                .borrow()
+                .iter()
+                .filter(|(k, _)| !k.starts_with("__crabby"))
+                .map(|(_, v)| v.clone())
+                .collect(),
+            _ => Vec::new(),
+        };
+        if length.saturating_add(extra.len()) > MAX_ARRAY {
+            return Err(object_result_cap_error());
+        }
+        let mut values: Vec<Value> = value
+            .and_then(typed_values)
+            .unwrap_or_default()
+            .into_iter()
+            .map(Value::Num)
+            .collect();
+        values.extend(extra);
+        return Ok(values);
     }
     match value {
-        Some(Value::Object(pairs)) => pairs
-            .borrow()
-            .iter()
-            .filter(|(k, _)| !k.starts_with("__crabby"))
-            .map(|(_, v)| v.clone())
-            .collect(),
-        Some(Value::Array(items)) => items.borrow().clone(),
-        Some(other) => collection_props(other)
-            .map(|props| {
-                props
+        Some(Value::Object(pairs)) => {
+            let pairs = pairs.borrow();
+            if pairs.iter().filter(|(k, _)| !k.starts_with("__crabby")).count() > MAX_ARRAY {
+                return Err(object_result_cap_error());
+            }
+            Ok(pairs
+                .iter()
+                .filter(|(k, _)| !k.starts_with("__crabby"))
+                .map(|(_, v)| v.clone())
+                .collect())
+        }
+        Some(Value::Array(items)) => {
+            let items = items.borrow();
+            if items.len() > MAX_ARRAY {
+                return Err(object_result_cap_error());
+            }
+            Ok(items.clone())
+        }
+        Some(other) => match collection_props(other) {
+            Some(props) => {
+                if props.iter().filter(|(k, _)| !k.starts_with("__crabby")).count() > MAX_ARRAY {
+                    return Err(object_result_cap_error());
+                }
+                Ok(props
                     .into_iter()
                     .filter(|(k, _)| !k.starts_with("__crabby"))
                     .map(|(_, v)| v)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        None => Vec::new(),
+                    .collect())
+            }
+            None => Ok(Vec::new()),
+        },
+        None => Ok(Vec::new()),
     }
 }
 
@@ -18882,6 +21074,10 @@ pub fn run_document_scripts(doc: &mut Document) -> ScriptReport {
 /// even when the page has no scripts, so inline `on*`
 /// handlers still work.
 pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, PageRuntime) {
+    // Fetch-layer budget for the whole script phase (own JS
+    // and Boa): module imports, JS fetch/XHR, workers and
+    // dynamic scripts gate/cap in the fetch layer.
+    let _budget = crate::engine::FetchDeadlineGuard::install(doc.subresource_deadline);
     // Boa page execution (feature `boa-js`): arena DOM + Web API
     // prelude. Own JS subset remains the default build.
     #[cfg(feature = "boa-js")]
@@ -18917,6 +21113,17 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                 }
                 if report.ran + report.failed >= MAX_SCRIPTS {
                     report.skipped += 1;
+                    continue;
+                }
+                // Past the navigation budget, remaining scripts
+                // (inline execution included) are skipped by
+                // name; script CPU on modern pages otherwise
+                // stalls first paint as surely as fetches do.
+                if interp.doc.subresource_budget_exceeded() {
+                    report.skipped += 1;
+                    report
+                        .errors
+                        .push("script skipped: subresource time budget exceeded".into());
                     continue;
                 }
                 match script.type_attr.as_str() {
@@ -19020,6 +21227,13 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                                 continue;
                             }
                         };
+                        if interp.doc.subresource_budget_exceeded() {
+                            report.skipped += 1;
+                            report
+                                .errors
+                                .push(format!("script {url}: subresource time budget exceeded"));
+                            continue;
+                        }
                         let policy = script.referrer_policy.unwrap_or(interp.doc.referrer_policy);
                         match fetch_subresource_with_referrer(
                             &url,
@@ -19281,25 +21495,106 @@ fn make_typed(kind: TypedKind, buffer: Value, offset: usize, length: usize) -> V
     ])
 }
 
+/// A stored view offset/length, validated as the exact
+/// non-negative integer the constructors write. The hidden
+/// `__crabby_*` properties are ordinary own properties a page
+/// script can overwrite, so a bare `as usize` cast here let
+/// `view.__crabby_length = 1e308` (or `Infinity`) saturate to
+/// `usize::MAX` and drive unbounded `with_capacity`/loops and
+/// wrapping offset arithmetic in every view consumer.
+fn stored_view_index(value: &Value, name: &str) -> Option<usize> {
+    let n = object_get_own(value, name)?.to_number();
+    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > usize::MAX as f64 {
+        return None;
+    }
+    Some(n as usize)
+}
+
+/// Byte length of a buffer's hidden storage, without copying
+/// it. `None` when the storage is missing or not an array
+/// (forged state), which invalidates any view over it.
+fn buffer_byte_len(buffer: &Value) -> Option<usize> {
+    Some(shared_bytes(buffer)?.borrow().len())
+}
+
 fn typed_parts(value: &Value) -> Option<(TypedKind, Value, usize, usize)> {
     let kind = TypedKind::from_name(&webapi_type(value)?)?;
     let buffer = object_get_own(value, "__crabby_buffer")?;
-    let offset = object_get_own(value, "__crabby_offset")?.to_number() as usize;
-    let length = object_get_own(value, "__crabby_length")?.to_number() as usize;
+    let offset = stored_view_index(value, "__crabby_offset")?;
+    let length = stored_view_index(value, "__crabby_length")?;
+    // Refuse (do not clamp) a view that does not fit its
+    // backing buffer: constructors only create fitting views,
+    // so a non-fitting one is forged hidden state or a buffer
+    // shrunk under the view. Every consumer (values, writes,
+    // fill/set/subarray, encodeInto, getRandomValues) then
+    // sees either a fitting view or no view at all.
+    let byte_len = length.checked_mul(kind.bytes_per_element())?;
+    if offset.checked_add(byte_len)? > buffer_byte_len(&buffer)? {
+        return None;
+    }
     Some((kind, buffer, offset, length))
+}
+
+/// The DataView counterpart of [`typed_parts`]: validated
+/// offset/byte-length that must fit the backing buffer.
+fn data_view_parts(value: &Value) -> Option<(Value, usize, usize)> {
+    let buffer = object_get_own(value, "__crabby_buffer")?;
+    let offset = stored_view_index(value, "__crabby_offset")?;
+    let length = stored_view_index(value, "__crabby_length")?;
+    if offset.checked_add(length)? > buffer_byte_len(&buffer)? {
+        return None;
+    }
+    Some((buffer, offset, length))
+}
+
+/// One element, read through the validated parts and only
+/// that element's backing bytes. Index access must not
+/// materialize the whole view (or buffer): `u[0]` in a loop
+/// over a cap-sized buffer was quadratic amplification
+/// uncharged against the script step budget.
+fn typed_element(value: &Value, index: usize) -> Option<f64> {
+    let (kind, buffer, offset, length) = typed_parts(value)?;
+    if index >= length {
+        return None;
+    }
+    let step = kind.bytes_per_element();
+    let start = offset.checked_add(index.checked_mul(step)?)?;
+    let storage = shared_bytes(&buffer)?;
+    let storage = storage.borrow();
+    let slice = storage.get(start..start.checked_add(step)?)?;
+    if slice.len() != step {
+        return None;
+    }
+    let bytes: Vec<u8> = slice
+        .iter()
+        .map(|v| crate::webapi::clamp_u8(v.to_number()))
+        .collect();
+    Some(kind.read_le(&bytes))
 }
 
 fn typed_values(value: &Value) -> Option<Vec<f64>> {
     let (kind, buffer, offset, length) = typed_parts(value)?;
-    let bytes = value_bytes(&object_get_own(&buffer, "__crabby_bytes")?);
     let step = kind.bytes_per_element();
+    // Read only the view's range of the backing storage: a
+    // small subarray over a cap-sized buffer must not copy
+    // the whole buffer to produce its few values.
+    let storage = shared_bytes(&buffer)?;
+    let storage = storage.borrow();
     let mut out = Vec::with_capacity(length);
     for i in 0..length {
-        let start = offset + i * step;
-        if start + step <= bytes.len() {
-            out.push(kind.read_le(&bytes[start..start + step]));
-        } else {
-            out.push(0.0);
+        // `typed_parts` already proved the view fits, but keep
+        // the arithmetic checked so this stays panic-free even
+        // if the buffer shrinks between the two reads.
+        let start = offset.saturating_add(i.saturating_mul(step));
+        match storage.get(start..start.saturating_add(step)) {
+            Some(slice) if slice.len() == step => {
+                let bytes: Vec<u8> = slice
+                    .iter()
+                    .map(|v| crate::webapi::clamp_u8(v.to_number()))
+                    .collect();
+                out.push(kind.read_le(&bytes));
+            }
+            _ => out.push(0.0),
         }
     }
     Some(out)
@@ -19316,7 +21611,9 @@ fn typed_write(value: &Value, index: usize, number: f64) {
         let encoded = kind.write_le(number);
         let mut storage = storage.borrow_mut();
         for (i, byte) in encoded.into_iter().enumerate() {
-            let at = offset + index * kind.bytes_per_element() + i;
+            let at = offset
+                .saturating_add(index.saturating_mul(kind.bytes_per_element()))
+                .saturating_add(i);
             if at < storage.len() {
                 storage[at] = Value::Num(byte as f64);
             }
@@ -19332,25 +21629,51 @@ fn view_bytes(value: &Value) -> Option<Vec<u8>> {
             Some(value_bytes(&object_get_own(value, "__crabby_bytes")?))
         }
         Some("DataView") => {
-            let buffer = object_get_own(value, "__crabby_buffer")?;
-            let offset = object_get_own(value, "__crabby_offset")?.to_number() as usize;
-            let length = object_get_own(value, "__crabby_length")?.to_number() as usize;
-            let bytes = value_bytes(&object_get_own(&buffer, "__crabby_bytes")?);
+            let (buffer, offset, length) = data_view_parts(value)?;
+            let storage = shared_bytes(&buffer)?;
+            let storage = storage.borrow();
             Some(
-                bytes
+                storage
                     .get(offset..offset.saturating_add(length))
                     .unwrap_or(&[])
-                    .to_vec(),
+                    .iter()
+                    .map(|v| crate::webapi::clamp_u8(v.to_number()))
+                    .collect(),
             )
         }
         Some(name) if TypedKind::from_name(name).is_some() => {
             let (kind, buffer, offset, length) = typed_parts(value)?;
-            let bytes = value_bytes(&object_get_own(&buffer, "__crabby_bytes")?);
-            let end = offset + length * kind.bytes_per_element();
-            Some(bytes.get(offset..end).unwrap_or(&[]).to_vec())
+            let storage = shared_bytes(&buffer)?;
+            let storage = storage.borrow();
+            let end = offset.saturating_add(length.saturating_mul(kind.bytes_per_element()));
+            Some(
+                storage
+                    .get(offset..end)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|v| crate::webapi::clamp_u8(v.to_number()))
+                    .collect(),
+            )
         }
         _ => None,
     }
+}
+
+/// Only `from..to` of an ArrayBuffer/Blob/File's hidden
+/// storage. Small slices/transfers of a cap-sized buffer must
+/// range against the length first and copy just the requested
+/// bytes, not the whole buffer via [`view_bytes`].
+fn stored_bytes_range(value: &Value, from: usize, to: usize) -> Vec<u8> {
+    let Some(storage) = shared_bytes(value) else {
+        return Vec::new();
+    };
+    let storage = storage.borrow();
+    let from = from.min(storage.len());
+    let to = to.min(storage.len()).max(from);
+    storage[from..to]
+        .iter()
+        .map(|v| crate::webapi::clamp_u8(v.to_number()))
+        .collect()
 }
 
 fn make_blob(bytes: Vec<u8>, blob_type: String, file: Option<(String, f64)>) -> Value {
@@ -19677,7 +22000,7 @@ fn construct_webapi(name: &str, args: &[Value], is_new: bool) -> JsResult<Value>
                     "DataView constructor: first argument is not an ArrayBuffer".into(),
                 ));
             }
-            let total = view_bytes(&arg0).map(|b| b.len()).unwrap_or(0);
+            let total = buffer_byte_len(&arg0).unwrap_or(0);
             let offset = to_length_arg(args.get(1));
             if offset < 0.0 || offset as usize > total {
                 return Err(throw_error(
@@ -19690,7 +22013,10 @@ fn construct_webapi(name: &str, args: &[Value], is_new: bool) -> JsResult<Value>
                 None | Some(Value::Undefined) => total - offset,
                 Some(v) => {
                     let len = to_length_arg(Some(v));
-                    if len < 0.0 || offset + len as usize > total {
+                    // Compare in f64 before casting: a huge len
+                    // saturates `as usize` and `offset + len`
+                    // then wraps past the bounds check.
+                    if len < 0.0 || len > (total - offset) as f64 {
                         return Err(throw_error(
                             "RangeError",
                             "byte length is outside the bounds of the buffer".into(),
@@ -19803,16 +22129,22 @@ fn construct_webapi(name: &str, args: &[Value], is_new: bool) -> JsResult<Value>
                     if len < 0.0 {
                         return Err(throw_error("RangeError", format!("invalid {name} length")));
                     }
-                    check_webapi_len(len as usize * step)?;
-                    make_typed(
-                        kind,
-                        make_array_buffer(vec![0u8; len as usize * step]),
-                        0,
-                        len as usize,
-                    )
+                    // Bound in f64 before casting/multiplying:
+                    // `len as usize * step` wraps for huge len
+                    // (e.g. 2^61 elements x 8 bytes == 0), which
+                    // slipped past check_webapi_len and stored
+                    // a gigantic length over an empty buffer.
+                    if len > (crate::webapi::MAX_WEBAPI_BYTES / step) as f64 {
+                        return Err(throw_error(
+                            "RangeError",
+                            "byte length exceeds the Crabby JS subset cap".into(),
+                        ));
+                    }
+                    let len = len as usize;
+                    make_typed(kind, make_array_buffer(vec![0u8; len * step]), 0, len)
                 }
                 _ if webapi_type(&arg0).as_deref() == Some("ArrayBuffer") => {
-                    let total = view_bytes(&arg0).map(|b| b.len()).unwrap_or(0);
+                    let total = buffer_byte_len(&arg0).unwrap_or(0);
                     let offset = to_length_arg(args.get(1));
                     if offset < 0.0 || offset as usize > total {
                         return Err(throw_error(
@@ -19839,7 +22171,10 @@ fn construct_webapi(name: &str, args: &[Value], is_new: bool) -> JsResult<Value>
                         }
                         Some(v) => {
                             let len = to_length_arg(Some(v));
-                            if len < 0.0 || offset + len as usize * step > total {
+                            // f64 compare before casting: the
+                            // usize multiply/add wrapped for huge
+                            // len and bypassed the bounds check.
+                            if len < 0.0 || len > ((total - offset) / step) as f64 {
                                 return Err(throw_error(
                                     "RangeError",
                                     "length is outside the bounds of the buffer".into(),
@@ -19852,6 +22187,11 @@ fn construct_webapi(name: &str, args: &[Value], is_new: bool) -> JsResult<Value>
                 }
                 _ if typed_parts(&arg0).is_some() => {
                     // Copy-convert from another typed array.
+                    // Refuse over-cap before materializing the
+                    // source values.
+                    if let Some((_, _, _, len)) = typed_parts(&arg0) {
+                        check_webapi_len(len.saturating_mul(step))?;
+                    }
                     let values = typed_values(&arg0).unwrap_or_default();
                     check_webapi_len(values.len() * step)?;
                     let mut bytes = Vec::with_capacity(values.len() * step);
@@ -19863,7 +22203,10 @@ fn construct_webapi(name: &str, args: &[Value], is_new: bool) -> JsResult<Value>
                 other => {
                     // Iterable or array-like.
                     let values: Vec<f64> = match iterable_items(other) {
-                        Ok(items) => items.iter().map(|v| v.to_number()).collect(),
+                        Ok(items) => {
+                            check_webapi_len(items.len().saturating_mul(step))?;
+                            items.iter().map(|v| v.to_number()).collect()
+                        }
                         Err(_) => {
                             let len = object_get_own(other, "length")
                                 .map(|v| v.to_number())
@@ -19873,7 +22216,19 @@ fn construct_webapi(name: &str, args: &[Value], is_new: bool) -> JsResult<Value>
                                     "{name} constructor: argument is not iterable or array-like"
                                 )));
                             }
-                            let len = (len as usize).min(crate::webapi::MAX_WEBAPI_BYTES);
+                            // Refuse over-cap before collecting,
+                            // like TypedArray.from: capping the
+                            // collect at MAX_WEBAPI_BYTES
+                            // elements still materialized up to
+                            // 16M values for a wide element type
+                            // before the RangeError.
+                            if len > (crate::webapi::MAX_WEBAPI_BYTES / step) as f64 {
+                                return Err(throw_error(
+                                    "RangeError",
+                                    "byte length exceeds the Crabby JS subset cap".into(),
+                                ));
+                            }
+                            let len = len as usize;
                             (0..len)
                                 .map(|i| {
                                     object_get_own(other, &i.to_string())
@@ -20021,52 +22376,51 @@ fn webapi_prop(_interp: &mut Interp, object: &Value, name: &str) -> Option<JsRes
     let num = |n: f64| Some(Ok(Value::Num(n)));
     // Typed-array indices and shared view properties.
     if let Some(kind) = TypedKind::from_name(&kind_name) {
-        let (_, buffer, offset, length) = typed_parts(object)?;
+        // A forged view (see `typed_parts`) reports no length
+        // and no elements, but its methods still dispatch so
+        // they refuse/empty instead of vanishing.
+        let parts = typed_parts(object);
         if let Ok(index) = name.parse::<usize>() {
             if name == index.to_string() {
-                return Some(Ok(
-                    match typed_values(object).and_then(|v| v.get(index).copied()) {
-                        Some(value) => Value::Num(value),
-                        None => Value::Undefined,
-                    },
-                ));
+                return Some(Ok(match typed_element(object, index) {
+                    Some(value) => Value::Num(value),
+                    None => Value::Undefined,
+                }));
             }
         }
         return Some(Ok(match name {
-            "length" => Value::Num(length as f64),
-            "byteLength" => Value::Num((length * kind.bytes_per_element()) as f64),
-            "byteOffset" => Value::Num(offset as f64),
-            "buffer" => buffer,
+            "length" => parts.map_or(Value::Undefined, |p| Value::Num(p.3 as f64)),
+            "byteLength" => parts.map_or(Value::Undefined, |p| {
+                Value::Num((p.3 * kind.bytes_per_element()) as f64)
+            }),
+            "byteOffset" => parts.map_or(Value::Undefined, |p| Value::Num(p.2 as f64)),
+            "buffer" => object_get_own(object, "__crabby_buffer")?,
             "BYTES_PER_ELEMENT" => Value::Num(kind.bytes_per_element() as f64),
             "constructor" => return None,
             _ => return typed_method(kind, this, name),
         }));
     }
     Some(Ok(match (kind_name.as_str(), name) {
-        ("ArrayBuffer", "byteLength") => {
-            return num(view_bytes(object).map(|b| b.len()).unwrap_or(0) as f64)
-        }
+        ("ArrayBuffer", "byteLength") => return num(buffer_byte_len(object).unwrap_or(0) as f64),
         ("ArrayBuffer", "detached") => Value::Bool(false),
         ("ArrayBuffer", "resizable") => Value::Bool(false),
-        ("ArrayBuffer", "maxByteLength") => {
-            return num(view_bytes(object).map(|b| b.len()).unwrap_or(0) as f64)
-        }
+        ("ArrayBuffer", "maxByteLength") => return num(buffer_byte_len(object).unwrap_or(0) as f64),
         ("ArrayBuffer", "slice") => Value::native("slice", move |_i, _t, args| {
-            let bytes = view_bytes(&this).unwrap_or_default();
+            let total = buffer_byte_len(&this).unwrap_or(0);
             let (from, to) = crate::webapi::slice_range(
-                bytes.len(),
+                total,
                 args.first().map(|v| v.to_number()),
                 args.get(1).map(|v| v.to_number()),
             );
-            Ok(make_array_buffer(bytes[from..to].to_vec()))
+            Ok(make_array_buffer(stored_bytes_range(&this, from, to)))
         }),
         ("ArrayBuffer", "transfer") => Value::native("transfer", move |_i, _t, args| {
             // No detach in this slice: transfer copies (and
             // resizes to the requested length); the source
             // stays usable, labeled in docs.
-            let bytes = view_bytes(&this).unwrap_or_default();
+            let total = buffer_byte_len(&this).unwrap_or(0);
             let len = match args.first() {
-                None | Some(Value::Undefined) => bytes.len(),
+                None | Some(Value::Undefined) => total,
                 Some(v) => {
                     let n = to_length_arg(Some(v));
                     if n < 0.0 {
@@ -20079,33 +22433,30 @@ fn webapi_prop(_interp: &mut Interp, object: &Value, name: &str) -> Option<JsRes
                     n as usize
                 }
             };
+            // Copy only the bytes that survive the resize:
+            // `transfer(1)` on a cap-sized buffer must not
+            // copy the whole buffer first.
             let mut out = vec![0u8; len];
-            let copy = len.min(bytes.len());
-            out[..copy].copy_from_slice(&bytes[..copy]);
+            let copy = len.min(total);
+            out[..copy].copy_from_slice(&stored_bytes_range(&this, 0, copy));
             Ok(make_array_buffer(out))
         }),
         ("DataView", "buffer") => object_get_own(object, "__crabby_buffer")?,
-        ("DataView", "byteOffset") => {
-            return num(object_get_own(object, "__crabby_offset")?.to_number())
-        }
-        ("DataView", "byteLength") => {
-            return num(object_get_own(object, "__crabby_length")?.to_number())
-        }
+        ("DataView", "byteOffset") => return num(data_view_parts(object)?.1 as f64),
+        ("DataView", "byteLength") => return num(data_view_parts(object)?.2 as f64),
         ("DataView", _) => return data_view_method(this, name),
-        ("Blob" | "File", "size") => {
-            return num(view_bytes(object).map(|b| b.len()).unwrap_or(0) as f64)
-        }
+        ("Blob" | "File", "size") => return num(buffer_byte_len(object).unwrap_or(0) as f64),
         ("Blob" | "File", "type") => object_get_own(object, "__crabby_blob_type")?,
         ("Blob" | "File", "slice") => Value::native("slice", move |_i, _t, args| {
-            let bytes = view_bytes(&this).unwrap_or_default();
+            let total = buffer_byte_len(&this).unwrap_or(0);
             let (from, to) = crate::webapi::slice_range(
-                bytes.len(),
+                total,
                 args.first().map(|v| v.to_number()),
                 args.get(1).map(|v| v.to_number()),
             );
             let raw_type = args.get(2).map(|v| v.to_js_string()).unwrap_or_default();
             Ok(make_blob(
-                bytes[from..to].to_vec(),
+                stored_bytes_range(&this, from, to),
                 crate::webapi::normalize_blob_type(&raw_type),
                 None,
             ))
@@ -20161,7 +22512,10 @@ fn webapi_prop(_interp: &mut Interp, object: &Value, name: &str) -> Option<JsRes
             let Some(storage) = shared_bytes(&buffer) else {
                 return Err(type_error("encodeInto: destination has no buffer".into()));
             };
-            let mut window = vec![0u8; length];
+            // Only the bytes the text can produce: a tiny
+            // encodeInto a cap-sized destination must not
+            // allocate a destination-sized window.
+            let mut window = vec![0u8; length.min(text.len())];
             let (read, written) = crate::webapi::encode_into(&text, &mut window);
             {
                 let mut storage = storage.borrow_mut();
@@ -20572,6 +22926,17 @@ fn typed_method(kind: TypedKind, this: Value, name: &str) -> Option<JsResult<Val
                 return Err(throw_error("RangeError", "offset is out of bounds".into()));
             }
             let offset = offset as usize;
+            let length = typed_parts(&this).map(|p| p.3).unwrap_or(0);
+            // Refuse an over-long typed source before
+            // materializing it into a Vec.
+            if let Some((_, _, _, source_len)) = typed_parts(&source) {
+                if offset
+                    .checked_add(source_len)
+                    .is_none_or(|end| end > length)
+                {
+                    return Err(throw_error("RangeError", "source array is too long".into()));
+                }
+            }
             let incoming: Vec<f64> = if let Some(vals) = typed_values(&source) {
                 vals
             } else {
@@ -20580,8 +22945,12 @@ fn typed_method(kind: TypedKind, this: Value, name: &str) -> Option<JsResult<Val
                     .map(|v| v.to_number())
                     .collect()
             };
-            let length = typed_parts(&this).map(|p| p.3).unwrap_or(0);
-            if offset + incoming.len() > length {
+            // Checked: a saturating-cast huge offset wrapped
+            // `offset + incoming.len()` back under `length`.
+            if offset
+                .checked_add(incoming.len())
+                .is_none_or(|end| end > length)
+            {
                 return Err(throw_error("RangeError", "source array is too long".into()));
             }
             for (i, value) in incoming.into_iter().enumerate() {
@@ -20606,13 +22975,19 @@ fn typed_method(kind: TypedKind, this: Value, name: &str) -> Option<JsResult<Val
             ))
         }),
         "slice" => Value::native("slice", move |_i, _t, args| {
-            let vals = values(&this);
+            // Range from the length first, read only the
+            // requested elements: `big.slice(0, 1)` must not
+            // materialize the whole view.
+            let length = typed_parts(&this).map(|p| p.3).unwrap_or(0);
             let (from, to) = crate::webapi::slice_range(
-                vals.len(),
+                length,
                 args.first().map(|v| v.to_number()),
                 args.get(1).map(|v| v.to_number()),
             );
-            Ok(rebuild(&vals[from..to]))
+            let vals: Vec<f64> = (from..to)
+                .map(|i| typed_element(&this, i).unwrap_or(0.0))
+                .collect();
+            Ok(rebuild(&vals))
         }),
         "fill" => Value::native("fill", move |_i, _t, args| {
             let value = args.first().map(|v| v.to_number()).unwrap_or(0.0);
@@ -20630,23 +23005,27 @@ fn typed_method(kind: TypedKind, this: Value, name: &str) -> Option<JsResult<Val
         "indexOf" | "includes" => {
             let want_includes = name == "includes";
             Value::native(name, move |_i, _t, args| {
-                let vals = values(&this);
+                // Elementwise with early exit: materializing
+                // every value first made finding element 0
+                // of a cap-sized view copy the whole view.
+                let len = typed_parts(&this).map(|p| p.3).unwrap_or(0);
                 let target = args.first().map(|v| v.to_number()).unwrap_or(f64::NAN);
                 let from = match args.get(1) {
                     None => 0,
                     Some(v) => {
                         let n = to_length_arg(Some(v));
                         if n < 0.0 {
-                            vals.len().saturating_sub((-n) as usize)
+                            len.saturating_sub((-n) as usize)
                         } else {
-                            (n as usize).min(vals.len())
+                            (n as usize).min(len)
                         }
                     }
                 };
                 // indexOf uses strict equality (NaN never
                 // found); includes uses SameValueZero.
-                let found = (from..vals.len()).find(|&i| {
-                    vals[i] == target || (want_includes && vals[i].is_nan() && target.is_nan())
+                let found = (from..len).find(|&i| {
+                    let v = typed_element(&this, i).unwrap_or(0.0);
+                    v == target || (want_includes && v.is_nan() && target.is_nan())
                 });
                 Ok(if want_includes {
                     Value::Bool(found.is_some())
@@ -20656,9 +23035,11 @@ fn typed_method(kind: TypedKind, this: Value, name: &str) -> Option<JsResult<Val
             })
         }
         "lastIndexOf" => Value::native("lastIndexOf", move |_i, _t, args| {
-            let vals = values(&this);
+            let len = typed_parts(&this).map(|p| p.3).unwrap_or(0);
             let target = args.first().map(|v| v.to_number()).unwrap_or(f64::NAN);
-            let found = (0..vals.len()).rev().find(|&i| vals[i] == target);
+            let found = (0..len)
+                .rev()
+                .find(|&i| typed_element(&this, i).unwrap_or(0.0) == target);
             Ok(Value::Num(found.map(|i| i as f64).unwrap_or(-1.0)))
         }),
         "join" => Value::native("join", move |_i, _t, args| {
@@ -20666,29 +23047,43 @@ fn typed_method(kind: TypedKind, this: Value, name: &str) -> Option<JsResult<Val
                 None | Some(Value::Undefined) => ",".to_string(),
                 Some(v) => v.to_js_string(),
             };
-            Ok(Value::Str(
-                values(&this)
-                    .iter()
-                    .map(|v| format_js_number(*v))
-                    .collect::<Vec<_>>()
-                    .join(&sep),
-            ))
+            // Incremental under the string cap, like Array
+            // join: a cap-sized separator x many elements
+            // must error instead of allocating gigabytes.
+            let mut out = String::new();
+            let len = typed_parts(&this).map(|p| p.3).unwrap_or(0);
+            for i in 0..len {
+                if i > 0 {
+                    out.push_str(&sep);
+                }
+                out.push_str(&format_js_number(typed_element(&this, i).unwrap_or(0.0)));
+                if out.len() > MAX_STRING {
+                    return Err(string_cap_error());
+                }
+            }
+            Ok(Value::Str(out))
         }),
         "toString" | "toLocaleString" => Value::native(name, move |_i, _t, _a| {
-            Ok(Value::Str(
-                values(&this)
-                    .iter()
-                    .map(|v| format_js_number(*v))
-                    .collect::<Vec<_>>()
-                    .join(","),
-            ))
+            let mut out = String::new();
+            let len = typed_parts(&this).map(|p| p.3).unwrap_or(0);
+            for i in 0..len {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format_js_number(typed_element(&this, i).unwrap_or(0.0)));
+                if out.len() > MAX_STRING {
+                    return Err(string_cap_error());
+                }
+            }
+            Ok(Value::Str(out))
         }),
         "at" => Value::native("at", move |_i, _t, args| {
-            let vals = values(&this);
+            // Single-element read, like index access.
+            let len = typed_parts(&this).map(|p| p.3).unwrap_or(0);
             let n = to_length_arg(args.first());
-            let index = if n < 0.0 { vals.len() as f64 + n } else { n };
-            Ok(if index >= 0.0 && (index as usize) < vals.len() {
-                Value::Num(vals[index as usize])
+            let index = if n < 0.0 { len as f64 + n } else { n };
+            Ok(if index >= 0.0 && (index as usize) < len {
+                Value::Num(typed_element(&this, index as usize).unwrap_or(0.0))
             } else {
                 Value::Undefined
             })
@@ -20754,8 +23149,7 @@ fn typed_method(kind: TypedKind, this: Value, name: &str) -> Option<JsResult<Val
             })
         }
         "copyWithin" => Value::native("copyWithin", move |_i, _t, args| {
-            let vals = values(&this);
-            let len = vals.len();
+            let len = typed_parts(&this).map(|p| p.3).unwrap_or(0);
             let rel = |v: Option<&Value>, default: usize| match v {
                 None | Some(Value::Undefined) => default,
                 Some(v) => {
@@ -20771,8 +23165,14 @@ fn typed_method(kind: TypedKind, this: Value, name: &str) -> Option<JsResult<Val
             let start = rel(args.get(1), 0);
             let end = rel(args.get(2), len);
             let count = end.saturating_sub(start).min(len.saturating_sub(target));
-            for i in 0..count {
-                typed_write(&this, target + i, vals[start + i]);
+            // Snapshot only the copied range (preserving
+            // overlap semantics): `copyWithin(0, 0, 1)` on a
+            // cap-sized view copies one element, not the view.
+            let snapshot: Vec<f64> = (0..count)
+                .map(|i| typed_element(&this, start + i).unwrap_or(0.0))
+                .collect();
+            for (i, value) in snapshot.into_iter().enumerate() {
+                typed_write(&this, target + i, value);
             }
             Ok(this.clone())
         }),
@@ -20793,9 +23193,8 @@ fn typed_method(kind: TypedKind, this: Value, name: &str) -> Option<JsResult<Val
                 _ => IterKind::Values,
             };
             Value::native(name, move |_i, _t, _a| {
-                let vals: Vec<Value> = values(&this).into_iter().map(Value::Num).collect();
                 Ok(make_iterator(
-                    IterSource::Snapshot(vals, iter_kind),
+                    IterSource::Typed(this.clone(), iter_kind),
                     "Array Iterator",
                 ))
             })
@@ -20808,9 +23207,13 @@ fn typed_method(kind: TypedKind, this: Value, name: &str) -> Option<JsResult<Val
                     return Err(type_error(format!("{op}: callback is not a function")));
                 }
                 let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
-                let vals = values(&this);
+                // Elementwise: every/some/find/findIndex exit
+                // early and must not copy the whole view
+                // before the first callback.
+                let len = typed_parts(&this).map(|p| p.3).unwrap_or(0);
                 let mut mapped = Vec::new();
-                for (i, value) in vals.iter().enumerate() {
+                for i in 0..len {
+                    let value = &typed_element(&this, i).unwrap_or(0.0);
                     let result = interp.call_value(
                         &callback,
                         this_arg.clone(),
@@ -20863,30 +23266,33 @@ fn typed_method(kind: TypedKind, this: Value, name: &str) -> Option<JsResult<Val
                 if !is_callable(&callback) {
                     return Err(type_error("reduce: callback is not a function".into()));
                 }
-                let vals = values(&this);
-                let mut indices: Vec<usize> = (0..vals.len()).collect();
-                if right {
-                    indices.reverse();
-                }
-                let mut acc = match args.get(1) {
-                    Some(v) => v.clone(),
-                    None => match indices.first() {
-                        Some(&first) => {
-                            indices.remove(0);
-                            Value::Num(vals[first])
-                        }
-                        None => {
+                let len = typed_parts(&this).map(|p| p.3).unwrap_or(0);
+                let (mut acc, start) = match args.get(1) {
+                    Some(v) => (v.clone(), 0usize),
+                    None => {
+                        if len == 0 {
                             return Err(type_error(
                                 "reduce of empty array with no initial value".into(),
-                            ))
+                            ));
                         }
-                    },
+                        let first = if right { len - 1 } else { 0 };
+                        (
+                            Value::Num(typed_element(&this, first).unwrap_or(0.0)),
+                            1usize,
+                        )
+                    }
                 };
-                for i in indices {
+                for step in start..len {
+                    let i = if right { len - 1 - step } else { step };
                     acc = interp.call_value(
                         &callback,
                         Value::Undefined,
-                        &[acc, Value::Num(vals[i]), Value::Num(i as f64), this.clone()],
+                        &[
+                            acc,
+                            Value::Num(typed_element(&this, i).unwrap_or(0.0)),
+                            Value::Num(i as f64),
+                            this.clone(),
+                        ],
                     )?;
                 }
                 Ok(acc)
@@ -20917,15 +23323,22 @@ fn data_view_method(this: Value, name: &str) -> Option<JsResult<Value>> {
         _ => return None,
     };
     Some(Ok(Value::native(name, move |_i, _t, args| {
-        let buffer = object_get_own(&this, "__crabby_buffer").unwrap_or(Value::Undefined);
-        let view_offset = object_get_own(&this, "__crabby_offset")
-            .map(|v| v.to_number() as usize)
-            .unwrap_or(0);
-        let view_length = object_get_own(&this, "__crabby_length")
-            .map(|v| v.to_number() as usize)
-            .unwrap_or(0);
+        // A forged/shrunk view is refused, never sliced into:
+        // the unchecked `bytes[at..at + kind.bytes()]` below
+        // panicked when the stored length outgrew the buffer.
+        let Some((buffer, view_offset, view_length)) = data_view_parts(&this) else {
+            return Err(throw_error(
+                "RangeError",
+                "offset is outside the bounds of the DataView".into(),
+            ));
+        };
         let at = to_length_arg(args.first());
-        if at < 0.0 || at as usize + kind.bytes() > view_length {
+        // Compare in f64 before casting: a huge `at` saturates
+        // `as usize` and the addition then wraps.
+        if at < 0.0
+            || view_length < kind.bytes()
+            || at > (view_length - kind.bytes()) as f64
+        {
             return Err(throw_error(
                 "RangeError",
                 "offset is outside the bounds of the DataView".into(),
@@ -20950,11 +23363,29 @@ fn data_view_method(this: Value, name: &str) -> Option<JsResult<Value>> {
             }
             Ok(Value::Undefined)
         } else {
-            let bytes =
-                value_bytes(&object_get_own(&buffer, "__crabby_bytes").unwrap_or(Value::Undefined));
-            Ok(Value::Num(
-                kind.read(&bytes[at..at + kind.bytes()], little_endian),
-            ))
+            // Read only the requested bytes, not a copy of
+            // the whole backing buffer.
+            let storage = shared_bytes(&buffer).ok_or_else(|| {
+                throw_error(
+                    "RangeError",
+                    "offset is outside the bounds of the DataView".into(),
+                )
+            })?;
+            let storage = storage.borrow();
+            let slice = storage
+                .get(at..at.saturating_add(kind.bytes()))
+                .filter(|s| s.len() == kind.bytes())
+                .ok_or_else(|| {
+                    throw_error(
+                        "RangeError",
+                        "offset is outside the bounds of the DataView".into(),
+                    )
+                })?;
+            let bytes: Vec<u8> = slice
+                .iter()
+                .map(|v| crate::webapi::clamp_u8(v.to_number()))
+                .collect();
+            Ok(Value::Num(kind.read(&bytes, little_endian)))
         }
     })))
 }
@@ -22647,6 +25078,29 @@ mod tests {
     }
 
     #[test]
+    fn array_default_sort_string_keys_and_stable_ties() {
+        let (doc, report) = run(&page(
+            r#"
+            const nums = [10, 9, 80, 100]; nums.sort();
+            const objs = [{id: 3}, {id: 1}, {id: 2}]; objs.sort();
+            const nested = [[2], [10], [1]]; nested.sort();
+            document.getElementById("h").textContent =
+              nums.join(",") + "|" + objs.map(o => o.id).join(",") +
+              "|" + nested.map(a => a[0]).join(",");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        // Lexicographic string keys (10 < 100 < 80 < 9; nested
+        // arrays key on their join), and equal keys
+        // ("[object Object]") keep their original order.
+        assert!(
+            doc.plain_text().contains("10,100,80,9|3,1,2|1,10,2"),
+            "{}",
+            doc.plain_text()
+        );
+    }
+
+    #[test]
     fn language_subset_core() {
         let (doc, report) = run(&page(
             r#"
@@ -22782,6 +25236,38 @@ mod tests {
             report.errors
         );
         assert_eq!(report.skipped, 1);
+    }
+
+    #[test]
+    fn remy_2559_module_import_graph_gated_by_budget() {
+        // Inline entry module importing an external module
+        // past the deadline: import fails by name, no fetch
+        // (unroutable host would otherwise stall).
+        let html = "<body><p>x</p>\
+            <script type=\"module\">import x from 'https://invalid.example/m.js';</script></body>";
+        let mut doc = parse_html(html, "https://example.com/");
+        doc.subresource_deadline =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+        // Direct import load (the graph path, past the entry
+        // script gate) fails by name without network.
+        let mut interp = Interp::new(&mut doc);
+        let err = match interp.load_module("https://invalid.example/m.js", "https://example.com/")
+        {
+            Ok(_) => panic!("module load past budget must fail"),
+            Err(e) => e,
+        };
+        assert!(err.contains("subresource time budget"), "{err}");
+        drop(interp);
+        let report = run_document_scripts(&mut doc);
+        assert_eq!(report.ran, 0);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("subresource time budget")),
+            "{:?}",
+            report.errors
+        );
     }
 
     #[test]
@@ -22956,6 +25442,125 @@ mod tests {
         assert!(
             text.contains("2 aaa undefined 1212 1,234,567 a|bc 2 undefined a 1 SyntaxError"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn lexer_template_depth_and_escape_continuations() {
+        // Deeply nested templates: SyntaxError, not stack
+        // overflow / quadratic copying.
+        let mut nested = "1".to_string();
+        for _ in 0..200 {
+            nested = format!("`${{{nested}}}`");
+        }
+        let err = lex(&nested).unwrap_err();
+        assert!(err.contains("template literal nesting"), "{err}");
+        let mut shallow = "1".to_string();
+        for _ in 0..10 {
+            shallow = format!("`${{{shallow}}}`");
+        }
+        assert!(lex(&shallow).is_ok());
+
+        // Repeated line continuations produce nothing and
+        // do not recurse.
+        let source = format!("\"a{}b\"", "\\\n".repeat(100_000));
+        let toks = lex(&source).unwrap();
+        assert_eq!(toks[0], Tok::Str("ab".to_string()));
+        // Every LineTerminator form continues: CRLF (one
+        // terminator), CR, U+2028, U+2029.
+        let toks = lex("\"a\\\r\nb\\\rc\\\u{2028}d\\\u{2029}e\"").unwrap();
+        assert_eq!(toks[0], Tok::Str("abcde".to_string()));
+    }
+
+    #[test]
+    fn chief2211_lexer_line_terminators() {
+        // A line comment ends at CR, LS and PS as well as
+        // LF; what follows is code again.
+        for terminator in ['\n', '\r', '\u{2028}', '\u{2029}'] {
+            let toks = lex(&format!("// comment{terminator}code")).unwrap();
+            assert_eq!(toks[0], Tok::Ident("code".to_string()), "{terminator:?}");
+        }
+        let toks = lex("// comment\r\ncode").unwrap();
+        assert_eq!(toks[0], Tok::Ident("code".to_string()));
+        // No LineTerminator inside a regex literal, raw or
+        // escaped; an escaped letter is still fine.
+        for source in [
+            "/a\nb/",
+            "/a\rb/",
+            "/a\u{2028}b/",
+            "/a\u{2029}b/",
+            "/a\\\rb/",
+            "/a\\\u{2028}b/",
+        ] {
+            assert!(lex(source).is_err(), "{source:?}");
+        }
+        assert!(lex("/a\\nb/").is_ok());
+        // Template raw CR and CRLF normalize to LF; raw LS
+        // is preserved and an escaped \r stays CR.
+        let toks = lex("`a\rb\r\nc\nd\u{2028}e`").unwrap();
+        assert_eq!(toks[1], Tok::Str("a\nb\nc\nd\u{2028}e".to_string()));
+        let toks = lex("`a\\rb`").unwrap();
+        assert_eq!(toks[1], Tok::Str("a\rb".to_string()));
+        // String literals: raw LF/CR are a SyntaxError, raw
+        // LS/PS are legal characters (ES2019).
+        assert!(lex("\"a\nb\"").is_err());
+        assert!(lex("\"a\rb\"").is_err());
+        let toks = lex("\"a\u{2028}b\u{2029}c\"").unwrap();
+        assert_eq!(toks[0], Tok::Str("a\u{2028}b\u{2029}c".to_string()));
+    }
+
+    #[test]
+    fn regex_global_ops_slicer_and_input_clone_caps() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            out.push("é1é2é3".replace(/é(\d)/g, "<$1>"));
+            out.push("é1,é2,é3".split(/,/).join("|"));
+            out.push([... "é1é2".matchAll(/é(\d)/g)].map(m => m[1] + "@" + m.index).join(","));
+            out.push(("a,".repeat(50000)).split(/,/, 3).join("|"));
+            out.push(("a".repeat(50000)).replace(/(?<n>a)/g, "$<missing>").length);
+            const big = "aaaaaaaaaX".repeat(10000);
+            try { [...big.matchAll(/X/g)]; out.push("matchAll:no-throw"); }
+            catch (e) { out.push("matchAll:" + e.name); }
+            try { big.replace(/X/g, () => ""); out.push("replaceCb:no-throw"); }
+            catch (e) { out.push("replaceCb:" + e.name); }
+            out.push(big.replace(/X/g, "").length);
+            document.getElementById("h").textContent = out.join(" ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "<1><2><3> é1|é2|é3 1@0,2@2 a|a|a 0 matchAll:RangeError replaceCb:RangeError 90000"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn console_retention_is_capped() {
+        let (_doc, report) = run(&page(
+            r#"
+            for (let i = 0; i < 5000; i++) { console.log("x".repeat(1000)); }
+            console.log("y".repeat(100000));
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            report.console.len() <= MAX_CONSOLE_LINES + 1,
+            "{} lines",
+            report.console.len()
+        );
+        let total: usize = report.console.iter().map(|line| line.len()).sum();
+        assert!(total <= MAX_CONSOLE_BYTES + 128, "{total} bytes");
+        assert!(
+            report
+                .console
+                .last()
+                .is_some_and(|line| line.contains("truncated")),
+            "{:?}",
+            report.console.last()
         );
     }
 
@@ -23515,6 +26120,353 @@ mod tests {
         assert!(
             text.contains(
                 "a=9&b=two+words&flag=&c=x%26y|a=9&b=two+words&c=x%26y&flag=|9|1|true|4|k=v+1|true|one, two|application/json|false|ada lovelace|on||pro|g|hello|false|false|7|true|true"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn entry_lists_in_place_semantics_and_scale() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const params = new URLSearchParams();
+            for (let i = 0; i < 20000; i++) { params.append("k" + i, "v" + i); }
+            out.push(params.size);
+            out.push(params.get("k19999"));
+            out.push([...params].length);
+            out.push(params.entries().next().value.join("="));
+            params.set("k0", "first");
+            params.append("k0", "second");
+            out.push(params.getAll("k0").join(","));
+            params.delete("k0", "second");
+            out.push(params.getAll("k0").join(","));
+            out.push(params.has("k1", "v1") + "/" + params.has("k1", "nope"));
+            const pairs = [];
+            for (let i = 0; i < 5000; i++) { pairs.push(["x-h" + i, "v" + i]); }
+            pairs.push(["x-h0", "again"]);
+            pairs.push(["set-cookie", "a=1"]);
+            pairs.push(["set-cookie", "b=2"]);
+            const headers = new Headers(pairs);
+            out.push(headers.get("x-h0"));
+            out.push(headers.get("x-h4999"));
+            out.push(headers.getSetCookie().join("|"));
+            headers.append("x-new", "one");
+            headers.append("X-New", "two");
+            out.push(headers.get("x-new"));
+            headers.delete("x-new");
+            out.push(String(headers.get("x-new")));
+            try {
+              headers.append("x-big", "a".repeat(600000));
+              headers.append("x-big", "b".repeat(600000));
+              out.push("big:no-throw");
+            } catch (e) { out.push("big:" + e.name); }
+            document.getElementById("h").textContent = out.join(" ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "20000 v19999 20000 k0=v0 first,second first true/false \
+                 v0, again v4999 a=1|b=2 one, two null big:RangeError"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn headers_combined_value_caps_on_construct_and_get() {
+        // The combined-value cap applies on every path, not
+        // just append(): construction pair lists and record
+        // init combine through the index, and get() joins
+        // Set-Cookie entries under the same budget.
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const big = "a".repeat(600000);
+            try {
+              new Headers([["x-a", big], ["x-a", big]]);
+              out.push("ctor:no-throw");
+            } catch (e) { out.push("ctor:" + e.name); }
+            try {
+              new Headers({"X-A": big, "x-a": big});
+              out.push("record:no-throw");
+            } catch (e) { out.push("record:" + e.name); }
+            const cookies = new Headers();
+            cookies.append("set-cookie", big);
+            cookies.append("set-cookie", big);
+            out.push(cookies.getSetCookie().length);
+            try { cookies.get("set-cookie"); out.push("getJoin:no-throw"); }
+            catch (e) { out.push("getJoin:" + e.name); }
+            const ok = new Headers([["x-a", "one"], ["x-a", "two"]]);
+            out.push(ok.get("x-a"));
+            const params = new URLSearchParams();
+            params.append("a", big);
+            params.append("b", big);
+            try { params.toString(); out.push("params:no-throw"); }
+            catch (e) { out.push("params:" + e.name); }
+            document.getElementById("h").textContent = out.join(" ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "ctor:RangeError record:RangeError 2 getJoin:RangeError one, two params:RangeError"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn header_bulk_append_caps_before_index_insert() {
+        // At the count cap a refused distinct name must
+        // leave no index entry behind: an ignore-error
+        // caller appending it again gets another refusal,
+        // never a panic on a stale position. Combining an
+        // existing name at the cap still works.
+        let mut entries: Vec<(String, String)> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut total = 0usize;
+        for i in 0..MAX_HEADER_ENTRIES {
+            assert!(entries_append_headers_indexed(
+                &mut entries,
+                &mut index,
+                &mut total,
+                &format!("x-h-{i}"),
+                "v",
+            )
+            .is_ok());
+        }
+        assert_eq!(entries.len(), MAX_HEADER_ENTRIES);
+        for _ in 0..2 {
+            assert!(entries_append_headers_indexed(
+                &mut entries,
+                &mut index,
+                &mut total,
+                "x-overflow",
+                "v",
+            )
+            .is_err());
+            assert_eq!(entries.len(), MAX_HEADER_ENTRIES);
+            assert!(!index.contains_key("x-overflow"));
+        }
+        // Set-Cookie never combines, so it is refused at
+        // the cap too, repeatedly and without mutation.
+        for _ in 0..2 {
+            assert!(entries_append_headers_indexed(
+                &mut entries,
+                &mut index,
+                &mut total,
+                "set-cookie",
+                "a=b",
+            )
+            .is_err());
+        }
+        assert_eq!(entries.len(), MAX_HEADER_ENTRIES);
+        assert!(
+            entries_append_headers_indexed(&mut entries, &mut index, &mut total, "x-h-0", "w")
+                .is_ok(),
+            "combine at cap"
+        );
+        assert_eq!(entries[0].1, "v, w");
+    }
+
+    #[test]
+    fn header_bulk_append_byte_cap_refuses_before_insert() {
+        // Total name+value bytes are bounded as well as
+        // count: the entry that would cross the byte cap
+        // is refused whole, index clean, and a smaller
+        // entry that fits is still accepted afterwards.
+        let mut entries: Vec<(String, String)> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut total = 0usize;
+        let big = "a".repeat(600_000);
+        let mut accepted = 0usize;
+        for i in 0..16 {
+            match entries_append_headers_indexed(
+                &mut entries,
+                &mut index,
+                &mut total,
+                &format!("x-big-{i}"),
+                &big,
+            ) {
+                Ok(()) => accepted += 1,
+                Err(_) => {
+                    assert!(!index.contains_key(&format!("x-big-{i}")));
+                    break;
+                }
+            }
+        }
+        assert!(accepted > 0 && accepted < 16, "accepted {accepted}");
+        assert!(total <= MAX_HEADER_TOTAL_BYTES, "total {total}");
+        assert_eq!(entries.len(), accepted);
+        assert!(
+            entries_append_headers_indexed(&mut entries, &mut index, &mut total, "x-small", "v")
+                .is_ok(),
+            "small entry still fits"
+        );
+    }
+
+    #[test]
+    fn header_caps_bound_construction_response_and_append() {
+        // Script construction past the entry cap throws;
+        // Response/Request bulk building keeps what fits;
+        // append() of a new name at the cap throws while
+        // combining an existing name still works.
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const pairs = [];
+            for (let i = 0; i < 10000; i++) pairs.push(["x-h-" + i, "v"]);
+            const full = new Headers(pairs);
+            out.push("ctorFull:" + full.get("x-h-9999"));
+            try {
+              new Headers(pairs.concat([["x-overflow", "v"]]));
+              out.push("ctorOver:no-throw");
+            } catch (e) { out.push("ctorOver:" + e.name); }
+            try {
+              full.append("x-overflow", "v");
+              out.push("appendNew:no-throw");
+            } catch (e) { out.push("appendNew:" + e.name); }
+            full.append("x-h-0", "w");
+            out.push("appendCombine:" + full.get("x-h-0"));
+            try {
+              full.set("x-overflow", "v");
+              out.push("setNew:no-throw");
+            } catch (e) { out.push("setNew:" + e.name); }
+            full.set("x-h-1", "z");
+            out.push("setExisting:" + full.get("x-h-1"));
+            const many = [];
+            for (let i = 0; i < 20000; i++) many.push(["x-r-" + i, "v"]);
+            const resp = new Response("ok", { headers: many });
+            out.push("respFirst:" + resp.headers.get("x-r-0"));
+            out.push("respLastKept:" + resp.headers.get("x-r-9999"));
+            out.push("respDropped:" + resp.headers.get("x-r-10000"));
+            const req = new Request("https://example.com/", { headers: many });
+            out.push("reqLastKept:" + req.headers.get("x-r-9999"));
+            out.push("reqDropped:" + req.headers.get("x-r-10000"));
+            document.getElementById("h").textContent = out.join(" ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "ctorFull:v ctorOver:RangeError appendNew:RangeError \
+                 appendCombine:v, w setNew:RangeError setExisting:z \
+                 respFirst:v respLastKept:v respDropped:null \
+                 reqLastKept:v reqDropped:null"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn header_append_set_built_matches_constructor_at_cap() {
+        // Append/set maintain the name index and byte total
+        // in state, so building to the cap by mutation is
+        // equivalent to bulk construction (and no longer
+        // quadratic: this loop was ~10.5s debug when each
+        // append rescanned the list and its byte total).
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const appended = new Headers();
+            for (let i = 0; i < 10000; i++) appended.append("x-h-" + i, "v" + i);
+            const setBuilt = new Headers();
+            for (let i = 0; i < 10000; i++) setBuilt.set("x-h-" + i, "v" + i);
+            const pairs = [];
+            for (let i = 0; i < 10000; i++) pairs.push(["x-h-" + i, "v" + i]);
+            const constructed = new Headers(pairs);
+            const view = (h) => [...h].length + ":" + h.get("x-h-0") + ":"
+              + h.get("x-h-9999") + ":" + h.has("x-h-5000") + ":" + h.has("x-nope");
+            out.push(view(appended));
+            out.push(view(setBuilt));
+            out.push(view(constructed));
+            try { appended.append("x-overflow", "v"); out.push("appendNew:no-throw"); }
+            catch (e) { out.push("appendNew:" + e.name); }
+            try { setBuilt.set("x-overflow", "v"); out.push("setNew:no-throw"); }
+            catch (e) { out.push("setNew:" + e.name); }
+            appended.append("x-h-0", "w");
+            out.push("combine:" + appended.get("x-h-0"));
+            appended.set("x-h-1", "z");
+            out.push("setExisting:" + appended.get("x-h-1"));
+            appended.delete("x-h-2");
+            out.push("deleted:" + appended.get("x-h-2") + ":" + appended.has("x-h-2"));
+            appended.append("x-after-delete", "v");
+            out.push("afterDelete:" + appended.get("x-after-delete")
+              + ":" + [...appended].length);
+            const cookies = new Headers();
+            cookies.append("set-cookie", "a=1");
+            cookies.append("set-cookie", "b=2");
+            cookies.append("x-a", "1");
+            out.push("cookies:" + cookies.getSetCookie().join("|")
+              + ":" + cookies.get("set-cookie"));
+            cookies.set("set-cookie", "c=3");
+            out.push("cookiesSet:" + cookies.getSetCookie().join("|")
+              + ":" + cookies.get("x-a"));
+            cookies.delete("set-cookie");
+            out.push("cookiesDeleted:" + cookies.getSetCookie().length
+              + ":" + cookies.get("set-cookie") + ":" + cookies.has("set-cookie"));
+            // Set-Cookie append-built at the cap: the one
+            // name that always pushes must stay linear
+            // (sequence array pushed in place, not rebuilt
+            // per append -- that was ~11.6s debug here).
+            const cookieCap = new Headers();
+            for (let i = 0; i < 10000; i++) cookieCap.append("set-cookie", "c" + i + "=v");
+            const cookieValues = cookieCap.getSetCookie();
+            out.push("cookieCap:" + cookieValues.length + ":" + cookieValues[0]
+              + ":" + cookieValues[9999] + ":" + cookieCap.has("set-cookie"));
+            try { cookieCap.append("set-cookie", "overflow=1"); out.push("cookieOverflow:no-throw"); }
+            catch (e) { out.push("cookieOverflow:" + e.name); }
+            cookieCap.delete("set-cookie");
+            out.push("cookieCapDeleted:" + cookieCap.getSetCookie().length
+              + ":" + cookieCap.has("set-cookie"));
+            out.push("END");
+            document.getElementById("h").textContent = out.join(" ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "10000:v0:v9999:true:false 10000:v0:v9999:true:false 10000:v0:v9999:true:false appendNew:RangeError setNew:RangeError combine:v0, w setExisting:z deleted:null:false afterDelete:v:10000 cookies:a=1|b=2:a=1, b=2 cookiesSet:c=3:1 cookiesDeleted:0:null:false cookieCap:10000:c0=v:c9999=v:true cookieOverflow:RangeError cookieCapDeleted:0:false END"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn replacement_template_expansion_is_budgeted() {
+        // Each $'/$`/$& pushes a whole suffix/prefix/match
+        // slice: a cap-sized template over a cap-sized
+        // input must RangeError inside the expansion, not
+        // attempt hundreds of gigabytes first. Legitimate
+        // expansions under the cap are unchanged.
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            out.push("abc".replace(/b/, "[$`|$&|$']"));
+            out.push("abc".replace("b", "$'$'"));
+            const big = "a" + "x".repeat(999999);
+            try { big.replace(/a/, "$'".repeat(400000)); out.push("suffix:no-throw"); }
+            catch (e) { out.push("suffix:" + e.name); }
+            try { (big + "a").replace(/a$/, "$`".repeat(400000)); out.push("prefix:no-throw"); }
+            catch (e) { out.push("prefix:" + e.name); }
+            try { big.replace(/x+/, "$&$&"); out.push("match:no-throw"); }
+            catch (e) { out.push("match:" + e.name); }
+            try { big.replace("a", "$'".repeat(400000)); out.push("needle:no-throw"); }
+            catch (e) { out.push("needle:" + e.name); }
+            document.getElementById("h").textContent = out.join(" ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "a[a|b|c]c accc suffix:RangeError prefix:RangeError match:RangeError needle:RangeError"
             ),
             "{text}"
         );
@@ -25829,6 +28781,185 @@ mod tests {
     }
 
     #[test]
+    fn forged_view_hidden_state_is_refused_not_panicking() {
+        // The hidden __crabby_* view properties are writable
+        // own properties; overwriting them used to saturate
+        // `as usize` casts and drive unbounded allocation,
+        // wrapping arithmetic, and an out-of-bounds DataView
+        // slice panic. Forged views must now be refused.
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const u8 = new Uint8Array([1, 2, 3, 4]);
+            u8.__crabby_length = 1e308;
+            out.push("len=" + u8.length, "join=" + u8.join(","));
+            try { u8.fill(9); out.push("fill=ok"); } catch (e) { out.push("fill=" + e.name); }
+            try { u8.set([1], 1e308); out.push("set=ok"); } catch (e) { out.push("set=" + e.name); }
+            try { crypto.getRandomValues(u8); out.push("rand=ok"); }
+            catch (e) { out.push("rand=" + e.name); }
+            try { new TextEncoder().encodeInto("hello", u8); out.push("enc=ok"); }
+            catch (e) { out.push("enc=" + e.name); }
+            const f64 = new Float64Array(new ArrayBuffer(16));
+            f64.__crabby_offset = Infinity;
+            out.push("f64len=" + f64.length);
+            const dv = new DataView(new ArrayBuffer(4));
+            dv.setUint8(0, 65);
+            out.push("dv=" + dv.getUint8(0) + "/" + dv.byteLength);
+            dv.__crabby_length = 1000000;
+            out.push("dvlen=" + dv.byteLength);
+            try { out.push("dvget=" + dv.getUint8(500)); }
+            catch (e) { out.push("dvget=" + e.name); }
+            try { dv.setUint32(500, 1); out.push("dvset=ok"); }
+            catch (e) { out.push("dvset=" + e.name); }
+            const shrunk = new DataView(new ArrayBuffer(8));
+            shrunk.__crabby_buffer.__crabby_bytes.length = 0;
+            try { out.push("shrunk=" + shrunk.getUint8(0)); }
+            catch (e) { out.push("shrunk=" + e.name); }
+            const ok = new Uint8Array([7, 8]);
+            out.push("ok=" + ok.length + "/" + ok.join(","));
+            document.getElementById("h").textContent = out.join(" ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "len=undefined join= fill=ok set=RangeError rand=TypeError enc=TypeError \
+                 f64len=undefined dv=65/4 dvlen=undefined dvget=RangeError \
+                 dvset=RangeError shrunk=RangeError ok=2/7,8"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn typed_array_from_and_index_reads_are_bounded() {
+        // TypedArray.from(arrayLike) must refuse an over-cap
+        // length before collecting it or running mapFn, and a
+        // single index/at/indexOf read must not materialize
+        // the whole backing buffer. The loop below is the
+        // bounded-work pin: with whole-buffer copies each
+        // read copied 1M elements, so 1,000 reads were ~1B
+        // element copies from a few thousand script steps.
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            try { Uint8Array.from({length: 1e12}); out.push("from=no-throw"); }
+            catch (e) { out.push("from=" + e.name); }
+            let calls = 0;
+            try { Float64Array.from({length: 1e9}, x => { calls++; return x; }); out.push("map=no-throw"); }
+            catch (e) { out.push("map=" + e.name + "/" + calls); }
+            try { Float64Array.from({length: 2097153}); out.push("over=no-throw"); }
+            catch (e) { out.push("over=" + e.name); }
+            try { new Float64Array({length: 1e12}); out.push("ctor=no-throw"); }
+            catch (e) { out.push("ctor=" + e.name); }
+            out.push("like=" + Uint8Array.from({length: 3, 0: 7, 1: 8, 2: 9}).join(","));
+            out.push("mapped=" + Uint8Array.from([1, 2], x => x * 10).join(","));
+            const big = new Uint8Array(1048576);
+            big[0] = 7;
+            big[500000] = 42;
+            big[1048575] = 9;
+            const sub = big.subarray(500000, 500004);
+            let sum = 0;
+            for (let i = 0; i < 1000; i++) {
+              sum += big[0] + big.at(-1) + sub[0];
+            }
+            out.push("sum=" + sum, "idx=" + big.indexOf(7), "last=" + big.lastIndexOf(9),
+                     "oob=" + big[1048576]);
+            document.getElementById("h").textContent = out.join(" ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "from=RangeError map=RangeError/0 over=RangeError ctor=RangeError \
+                 like=7,8,9 mapped=10,20 sum=58000 idx=0 last=1048575 oob=undefined"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn remy_2614_small_result_reads_do_not_copy_the_view() {
+        // Small/early-exit sinks over a cap-sized view must
+        // range first and read only what they return: typed
+        // slice/copyWithin, keys/values/entries and the
+        // default iterator, ArrayBuffer/Blob slice and
+        // transfer, JSON.stringify under its string cap, and
+        // destructuring. The loop is the bounded-work pin:
+        // with whole-view copies each iteration copied 1M
+        // elements several times over, so 1,000 iterations
+        // were billions of element copies from a few thousand
+        // script steps.
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const big = new Uint8Array(1048576);
+            big[0] = 7;
+            big[1] = 8;
+            big[1048575] = 9;
+            const blob = new Blob([big]);
+            let sum = 0;
+            for (let i = 0; i < 1000; i++) {
+              sum += big.slice(0, 1)[0] + big.values().next().value
+                   + big.keys().next().value
+                   + big.buffer.slice(0, 1).byteLength;
+              const [x] = big;
+              sum += x;
+              for (const v of big) { sum += v; break; }
+              sum += blob.slice(0, 1).size + big.buffer.transfer(1).byteLength;
+            }
+            out.push("sum=" + sum);
+            big.copyWithin(0, 0, 1);
+            out.push("cw0=" + big[0]);
+            const small = new Uint8Array([1, 2, 3, 4]);
+            small.copyWithin(1, 0, 3);
+            out.push("cw=" + small.join(","));
+            const back = new Uint8Array([1, 2, 3, 4]);
+            back.copyWithin(0, 2);
+            out.push("cw2=" + back.join(","));
+            out.push("slice=" + big.slice(-2).join(","),
+                     "entries=" + big.entries().next().value.join(":"),
+                     "json=" + JSON.stringify(new Uint8Array([7, 8])));
+            try { JSON.stringify(big); out.push("jsonbig=no-throw"); }
+            catch (e) { out.push("jsonbig=" + e.name); }
+            try { Array.from(big); out.push("from=no-throw"); }
+            catch (e) { out.push("from=" + e.name); }
+            for (const name of ["keys", "values", "entries"]) {
+              try { Object[name](big); out.push(name + "=no-throw"); }
+              catch (e) { out.push(name + "=" + e.name); }
+            }
+            const tagged = new Uint8Array([7, 8]);
+            tagged.note = "hi";
+            out.push("obj=" + Object.keys(tagged).join(",") + "/" +
+                     Object.values(tagged).join(",") + "/" +
+                     Object.entries(tagged).map(p => p.join(":")).join(","));
+            const [first, ...rest] = new Uint8Array([5, 6, 7]);
+            out.push("rest=" + first + "/" + rest.join(","));
+            const live = new Uint8Array([1, 2, 3]);
+            const it = live.values();
+            it.next();
+            live[1] = 99;
+            out.push("live=" + it.next().value);
+            document.getElementById("h").textContent = out.join(" ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "sum=31000 cw0=7 cw=1,1,2,3 cw2=3,4,3,4 slice=0,9 \
+                 entries=0:7 json={\"0\":7,\"1\":8} jsonbig=RangeError \
+                 from=RangeError keys=RangeError values=RangeError \
+                 entries=RangeError obj=0,1,note/7,8,hi/0:7,1:8,note:hi \
+                 rest=5/6,7 live=99"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn webapi_typed_arrays_and_data_view() {
         let (doc, report) = run(&page(
             r#"
@@ -26890,6 +30021,401 @@ mod tests {
     }
 
     #[test]
+    fn string_amplification_is_capped_not_allocated() {
+        // Every producer that can amplify a cap-sized string
+        // must throw the subset RangeError (or truncate, for
+        // the infallible String() conversion) instead of
+        // allocating unboundedly on a hostile page. Normal
+        // sizes keep working exactly.
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const attempt = (label, fn) => {
+              try { out.push(label + "=" + fn()); }
+              catch (e) { out.push(label + "=" + e.name); }
+            };
+            const big = "x".repeat(100000);
+            attempt("pad", () => "x".padStart(1000000000).length);
+            attempt("padInf", () => "x".padEnd(Infinity).length);
+            attempt("padOk", () => "7".padStart(3, "0") + "/" + "7".padEnd(3, "."));
+            attempt("concat", () => big.concat(big, big, big, big, big, big, big, big, big, big).length);
+            attempt("concatOk", () => "ab".concat("cd", "ef"));
+            attempt("replaceStr", () => "a".repeat(10000).replaceAll("a", big).length);
+            attempt("replaceRe", () => "a".repeat(10000).replace(/a/g, big).length);
+            attempt("replaceOk", () => "aaa".replaceAll("a", "bb"));
+            attempt("join", () => new Array(1000).fill(big).join("").length);
+            attempt("joinSep", () => [1, 2, 3].join(big.repeat(6)).length);
+            attempt("joinOk", () => [1, null, undefined, 2].join("-"));
+            attempt("typedJoin", () => new Uint8Array(1000).join(big.repeat(4)).length);
+            attempt("typedJoinOk", () => new Uint8Array([1, 2]).join("-"));
+            // Shared nesting doubles per level: String() must
+            // truncate at the cap, JSON.stringify must throw,
+            // neither may try to build 2^25 copies.
+            let dag = ["y".repeat(1000)];
+            for (let i = 0; i < 25; i++) { dag = [dag, dag]; }
+            attempt("dagString", () => String(dag).length <= 1048576);
+            // Uncharged-arm bypass: a shared RegExp (or fixed
+            // tag) filled into an array must pay its full text
+            // per element, not just the commas.
+            const re = new RegExp("x".repeat(4000));
+            attempt("reFill", () => String(new Array(1000).fill(re)).length <= 1048576);
+            attempt("reOk", () => String(/ab+c/gi));
+            attempt("objFill", () => String(new Array(100000).fill({})).length <= 1048576);
+            attempt("mapFill", () => String(new Array(100000).fill(new Map())).length <= 1048576);
+            attempt("dagJson", () => JSON.stringify(dag).length);
+            attempt("jsonOk", () => JSON.stringify({ a: [1, undefined, "x"], b: undefined, c: null }));
+            const capped = new Array(1000000);
+            attempt("unshiftCap", () => capped.unshift(1));
+            out.push("unshiftLen=" + capped.length);
+            const small = [3, 4];
+            out.push("unshiftOk=" + small.unshift(1, 2) + ":" + small.join(","));
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "pad=RangeError | padInf=RangeError | padOk=007/7.. | \
+                 concat=RangeError | concatOk=abcdef | \
+                 replaceStr=RangeError | replaceRe=RangeError | replaceOk=bbbbbb | \
+                 join=RangeError | joinSep=RangeError | joinOk=1---2 | \
+                 typedJoin=RangeError | typedJoinOk=1-2 | \
+                 dagString=true | reFill=true | reOk=/ab+c/gi | objFill=true | mapFill=true | dagJson=RangeError | \
+                 jsonOk={\"a\":[1,null,\"x\"],\"c\":null} | \
+                 unshiftCap=RangeError | unshiftLen=1000000 | unshiftOk=4:1,2,3,4"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn array_and_encoding_amplification_is_capped() {
+        // Next sites after the string-producer caps: array
+        // growth (concat/flat/splice) enforces MAX_ARRAY,
+        // comparator sort is merge sort (stable, throw leaves
+        // the array untouched), typed-array/DataView length
+        // math cannot wrap past its bounds check, expanding
+        // encoders/case mapping/CSS.escape/fromCharCode cap
+        // at MAX_STRING, and string split honors its limit.
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const attempt = (label, fn) => {
+              try { out.push(label + "=" + fn()); }
+              catch (e) { out.push(label + "=" + e.name); }
+            };
+            const half = new Array(600000);
+            attempt("concatCap", () => half.concat(half).length);
+            const self = [1];
+            out.push("concatOk=" + [1, 2].concat([3], 4).join(",") + "/" + self.concat(self).join(","));
+            attempt("flatCap", () => [half, half].flat().length);
+            out.push("flatOk=" + [[1, 2], 3].flat().join(","));
+            const capped = new Array(1000000);
+            attempt("spliceCap", () => capped.splice(0, 0, 1).length);
+            out.push("spliceLen=" + capped.length);
+            const small = [1, 2, 3, 4];
+            out.push("spliceOk=" + small.splice(1, 2, 9, 8, 7).join(",") + ":" + small.join(","));
+            const rev = [];
+            for (let i = 20000; i >= 1; i--) { rev.push(i); }
+            rev.sort((a, b) => a - b);
+            let sorted = rev.length === 20000;
+            for (let i = 0; i < rev.length; i++) { if (rev[i] !== i + 1) { sorted = false; } }
+            out.push("sortCmp=" + sorted);
+            const pairs = [{ k: 1, i: 0 }, { k: 0, i: 1 }, { k: 1, i: 2 }, { k: 0, i: 3 }];
+            pairs.sort((a, b) => a.k - b.k);
+            out.push("sortStable=" + pairs.map(p => p.i).join(","));
+            const untouched = [3, 1, 2];
+            attempt("sortThrow", () => untouched.sort(() => { throw new Error("x"); }).join(","));
+            out.push("sortUntouched=" + untouched.join(","));
+            attempt("typedWrap", () => new Float64Array(Math.pow(2, 61)).length);
+            attempt("typedInf", () => new Float64Array(Infinity).length);
+            const buf = new ArrayBuffer(16);
+            attempt("viewWrap", () => new Float64Array(buf, 0, Math.pow(2, 61)).length);
+            attempt("dataViewWrap", () => new DataView(buf, 8, Math.pow(2, 63)).byteLength);
+            out.push("typedOk=" + new Uint8Array([1, 2]).length + "/" +
+              new Float64Array(buf, 0, 2).length + "/" + new DataView(buf, 8, 4).byteLength);
+            attempt("encodeCap", () => encodeURIComponent("%".repeat(400000)).length);
+            out.push("encodeOk=" + encodeURIComponent("a b&c"));
+            attempt("btoaCap", () => btoa("x".repeat(900000)).length);
+            out.push("btoaOk=" + btoa("hi"));
+            attempt("cssCap", () => CSS.escape("!".repeat(600000)).length);
+            out.push("cssOk=" + CSS.escape("a b").length);
+            attempt("upperCap", () => "\u00df".repeat(600000).toUpperCase().length);
+            out.push("caseOk=" + "aBc".toLowerCase() + "/" + "aBc".toUpperCase());
+            attempt("fromCharCap", () => String.fromCharCode(...new Array(600000).fill(233)).length);
+            out.push("fromCharOk=" + String.fromCharCode(72, 105));
+            out.push("splitLimit=" + "a,b,c,d".split(",", 2).join("/") + "/" + "abc".split("", 2).join("/"));
+            attempt("splitCap", () => "x".repeat(1000001).split("").length);
+            out.push("splitOk=" + "a,b,c".split(",").join("/"));
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "concatCap=RangeError | concatOk=1,2,3,4/1,1 | \
+                 flatCap=RangeError | flatOk=1,2,3 | \
+                 spliceCap=RangeError | spliceLen=1000000 | \
+                 spliceOk=2,3:1,9,8,7,4 | sortCmp=true | \
+                 sortStable=1,3,0,2 | sortThrow=Error | sortUntouched=3,1,2 | \
+                 typedWrap=RangeError | typedInf=RangeError | \
+                 viewWrap=RangeError | dataViewWrap=RangeError | \
+                 typedOk=2/2/4 | encodeCap=RangeError | encodeOk=a%20b%26c | \
+                 btoaCap=RangeError | btoaOk=aGk= | cssCap=RangeError | cssOk=4 | \
+                 upperCap=RangeError | caseOk=abc/ABC | \
+                 fromCharCap=RangeError | fromCharOk=Hi | \
+                 splitLimit=a/b/a/b | splitCap=RangeError | splitOk=a/b/c"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn map_and_set_lookups_are_indexed_not_quadratic() {
+        // Map/Set get/has/set/add/delete used to linear-scan
+        // every slot per call: building a 40k-entry collection
+        // in a loop (well inside the step budget, which never
+        // charged the scans) was ~1.6e9 comparisons. The hash
+        // index must keep exact slot order, tombstone,
+        // NaN/-0, and identity-key semantics.
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const m = new Map();
+            for (let i = 0; i < 40000; i++) { m.set("k" + i, i); }
+            let sum = 0;
+            for (let i = 0; i < 40000; i++) { sum += m.get("k" + i); }
+            out.push("map=" + m.size + "/" + sum);
+            m.set("k0", -1);
+            out.push("upd=" + m.size + "/" + m.get("k0") + "/" + [...m.keys()][0]);
+            out.push("del=" + m.delete("k1") + "/" + m.has("k1") + "/" + m.size);
+            m.set("k1", 111);
+            const keys = [...m.keys()];
+            out.push("readd=" + keys[keys.length - 1] + "/" + m.get("k1"));
+            const special = new Map();
+            special.set(NaN, "nan");
+            special.set(-0, "zero");
+            special.set(0, "zero2");
+            out.push("special=" + special.size + "/" + special.get(NaN) + "/" +
+              special.get(-0) + "/" + [...special.keys()].join(","));
+            const o1 = {};
+            const om = new Map([[o1, 1], [{}, 2]]);
+            out.push("objkey=" + om.get(o1) + "/" + om.get({}));
+            m.clear();
+            out.push("clear=" + m.size + "/" + m.has("k2"));
+            m.set("after", 1);
+            out.push("afterClear=" + [...m.keys()].join(",") + "/" + m.get("after"));
+            const s = new Set();
+            for (let i = 0; i < 40000; i++) { s.add(i); }
+            s.add(1);
+            let ssum = 0;
+            for (let i = 0; i < 40000; i++) { if (s.has(i)) { ssum += i; } }
+            out.push("set=" + s.size + "/" + ssum);
+            out.push("setDel=" + s.delete(2) + "/" + s.has(2) + "/" + s.size);
+            const a = new Set();
+            const b = new Set();
+            for (let i = 0; i < 20000; i++) { a.add(i); b.add(i + 10000); }
+            out.push("union=" + a.union(b).size);
+            out.push("inter=" + a.intersection(b).size);
+            out.push("diff=" + a.difference(b).size);
+            out.push("sym=" + a.symmetricDifference(b).size);
+            out.push("subset=" + new Set([1, 2]).isSubsetOf(a) + "/" +
+              a.isSupersetOf(new Set([1, 2])) + "/" +
+              a.isDisjointFrom(new Set([999999])));
+            const strSet = new Set(["a", "b", "a", NaN, NaN, -0, 0]);
+            out.push("strSet=" + strSet.size + "/" + [...strSet].join(","));
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "map=40000/799980000 | upd=40000/-1/k0 | del=true/false/39999 | \
+                 readd=k1/111 | special=2/nan/zero2/NaN,0 | objkey=1/undefined | \
+                 clear=0/false | afterClear=after/1 | set=40000/799980000 | \
+                 setDel=true/false/39999 | union=30000 | inter=10000 | \
+                 diff=10000 | sym=20000 | subset=true/true/true | \
+                 strSet=4/a,b,NaN,0"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn object_builders_are_indexed_not_quadratic() {
+        // Object spread, Object.assign, Object.fromEntries,
+        // and Object/Map.groupBy inserted one key at a time
+        // with a linear scan per key, so a cap-sized source
+        // was quadratic inside a single native call. Duplicate
+        // keys keep first position and last value throughout.
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const arr = [];
+            for (let i = 0; i < 30000; i++) { arr.push(i); }
+            const spread = { ...arr };
+            out.push("spread=" + Object.keys(spread).length + "/" + spread[0] + "/" + spread[29999]);
+            const strSpread = { ...("x".repeat(30000)) };
+            out.push("strSpread=" + Object.keys(strSpread).length + "/" + strSpread[29999]);
+            const over = { a: 1, b: 2, ...{ a: 9, c: 3 } };
+            out.push("over=" + Object.keys(over).join(",") + "/" + over.a);
+            const entries = [];
+            for (let i = 0; i < 30000; i++) { entries.push(["k" + i, i]); }
+            const from = Object.fromEntries(entries);
+            out.push("from=" + Object.keys(from).length + "/" + from.k29999);
+            const dup = Object.fromEntries([["a", 1], ["b", 2], ["a", 3]]);
+            out.push("dup=" + Object.keys(dup).join(",") + "/" + dup.a);
+            const target = { k0: -1, keep: 1 };
+            Object.assign(target, from);
+            out.push("assign=" + Object.keys(target).length + "/" + target.k0 + "/" + target.keep);
+            const assignDup = Object.assign({ a: 1 }, { a: 2, b: 3 }, { a: 4 });
+            out.push("assignDup=" + Object.keys(assignDup).join(",") + "/" + assignDup.a);
+            const grouped = Object.groupBy(arr, i => "g" + i);
+            out.push("group=" + Object.keys(grouped).length + "/" + grouped.g29999[0]);
+            const grouped2 = Object.groupBy([1, 2, 3, 4], i => i % 2 ? "odd" : "even");
+            out.push("group2=" + grouped2.odd.join(",") + "/" + grouped2.even.join(","));
+            const mapGrouped = Map.groupBy(arr, i => "g" + (i % 100));
+            out.push("mapGroup=" + mapGrouped.size + "/" + mapGrouped.get("g7").length);
+            const parsed = JSON.parse('{"a":1,"b":2,"a":3}');
+            out.push("jsonDup=" + parsed.a + "/" + Object.keys(parsed).join(","));
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "spread=30000/0/29999 | strSpread=30000/x | over=a,b,c/9 | \
+                 from=30000/29999 | dup=a,b/3 | assign=30001/0/1 | \
+                 assignDup=a,b/4 | group=30000/29999 | group2=1,3/2,4 | \
+                 mapGroup=100/300 | jsonDup=3/a,b"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn json_parse_node_cap_and_duplicate_keys() {
+        // response.json() feeds json_parse bodies up to the
+        // 4 MiB engine cap, past what a capped JS string can
+        // express, so the node cap is pinned at this level:
+        // `[1,1,...]` must stop at MAX_ARRAY values instead
+        // of building a multi-million-element array.
+        let dup = json_parse("{\"a\":1,\"b\":2,\"a\":3}").unwrap();
+        assert!(matches!(object_get_own(&dup, "a"), Some(Value::Num(n)) if n == 3.0));
+        assert_eq!(
+            object_keys(Some(&dup)).ok().unwrap(),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        let ok_text = format!("[{}1]", "1,".repeat(400_000));
+        let ok = json_parse(&ok_text).unwrap();
+        assert!(matches!(&ok, Value::Array(items) if items.borrow().len() == 400_001));
+        let big_text = format!("[{}1]", "1,".repeat(1_100_000));
+        let err = match json_parse(&big_text) {
+            Ok(_) => panic!("over-cap JSON parsed"),
+            Err(err) => err,
+        };
+        assert!(err.contains("cap"), "{err}");
+    }
+
+    #[test]
+    fn map_and_set_cap_counts_tombstones() {
+        // At the cap, updating an existing key still works
+        // and a new key throws; deleting does not make room
+        // (slots are never compacted, so tombstones count),
+        // exactly as the pre-index scan behaved.
+        {
+            let map = new_map();
+            let Value::Map(data) = &map else {
+                panic!("map")
+            };
+            for i in 0..MAX_ARRAY {
+                assert!(map_set(data, Value::Num(i as f64), Value::Num(i as f64)).is_ok());
+            }
+            assert!(map_set(data, Value::Num(0.0), Value::Num(-1.0)).is_ok());
+            assert!(map_set(data, Value::Num(-2.0), Value::Num(0.0)).is_err());
+            assert!(map_delete(data, &Value::Num(1.0)));
+            assert!(map_get(data, &Value::Num(1.0)).is_none());
+            assert!(map_set(data, Value::Num(-2.0), Value::Num(0.0)).is_err());
+            assert_eq!(data.borrow().size, MAX_ARRAY - 1);
+        }
+        {
+            let set = new_set();
+            let Value::Set(data) = &set else {
+                panic!("set")
+            };
+            for i in 0..MAX_ARRAY {
+                assert!(set_add(data, Value::Num(i as f64)).is_ok());
+            }
+            assert!(set_add(data, Value::Num(0.0)).is_ok());
+            assert!(set_add(data, Value::Num(-2.0)).is_err());
+            assert!(set_delete(data, &Value::Num(1.0)));
+            assert!(!set_has(data, &Value::Num(1.0)));
+            assert!(set_add(data, Value::Num(-2.0)).is_err());
+            assert_eq!(data.borrow().size, MAX_ARRAY - 1);
+        }
+    }
+
+    #[test]
+    fn pair_index_cap_and_assign_targets() {
+        // The object-builder cap: replacing an existing key at
+        // MAX_ARRAY pairs works, a new key is refused (the
+        // callers turn this into a catchable RangeError).
+        let mut pairs: Vec<(String, Value)> = (0..MAX_ARRAY)
+            .map(|i| (format!("k{i}"), Value::Num(i as f64)))
+            .collect();
+        let mut pair_index = PairIndex::new();
+        assert!(pair_index
+            .set(&mut pairs, "k0".into(), Value::Num(-1.0))
+            .is_ok());
+        assert!(pair_index
+            .set(&mut pairs, "new".into(), Value::Num(0.0))
+            .is_err());
+        assert_eq!(pairs.len(), MAX_ARRAY);
+        assert!(matches!(pairs[0].1, Value::Num(n) if n == -1.0));
+
+        // Object.assign onto Map/Set own-props (the indexed
+        // non-Object target arms) and unhashable keys
+        // (location: strict_eq never equates it, so it is not
+        // indexed and duplicates accumulate exactly as the
+        // pre-index scan behaved).
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const m = new Map();
+            Object.assign(m, { a: 1 }, { a: 2, b: 3 });
+            out.push("mapAssign=" + m.a + "/" + m.b + "/" + m.size);
+            const s = new Set();
+            Object.assign(s, { c: 4 });
+            out.push("setAssign=" + s.c + "/" + s.size);
+            const lm = new Map();
+            lm.set(location, 1);
+            lm.set(location, 2);
+            out.push("locKey=" + lm.size + "/" + lm.get(location) + "/" +
+              lm.has(location) + "/" + lm.delete(location));
+            const ls = new Set();
+            ls.add(location);
+            ls.add(location);
+            out.push("locSet=" + ls.size + "/" + ls.has(location));
+            out.push("delMissing=" + m.delete("nope") + "/" + s.delete("nope"));
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "mapAssign=2/3/0 | setAssign=4/0 | locKey=2/undefined/false/false | \
+                 locSet=2/false | delMissing=false/false"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn cyclic_values_stringify_safely() {
         let (doc, report) = run(&page(
             r#"
@@ -26944,5 +30470,54 @@ mod tests {
         ));
         assert_eq!(report.failed, 0, "{:?}", report.errors);
         assert!(doc.plain_text().contains("alive"));
+    }
+
+    #[test]
+    fn many_queued_microtasks_drain() {
+        // Regression seed: the microtask queue was a Vec drained
+        // with remove(0), so a page queueing tens of thousands
+        // of jobs (promise-heavy frameworks do) paid quadratic
+        // memmoves at the microtask checkpoint.
+        let (doc, report) = run(&page(
+            r#"
+            let count = 0;
+            for (let i = 0; i < 100000; i++) {
+              queueMicrotask(() => { count++; });
+            }
+            queueMicrotask(() => {
+              document.getElementById("h").textContent =
+                "microtasks " + count;
+            });
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains("microtasks 100000"),
+            "{}",
+            doc.plain_text()
+        );
+    }
+
+    #[test]
+    fn chief0941_multibyte_replace_and_escape_advance_by_chars() {
+        // Empty-needle replace advances one *character*, not one
+        // byte: &rest[1..] panicked inside a multibyte first char.
+        // \x/\u escapes with non-hex multibyte digits advanced the
+        // char index by the collected string's byte length,
+        // silently swallowing the following characters.
+        let (doc, report) = run(&page(
+            r#"
+            let n = 2; n **= 3; n += 1;
+            const a = "éx".replaceAll("", "-");
+            const b = "é".replace("", "-");
+            const c = "\xééAB";
+            const d = "\uééééCD";
+            document.getElementById("h").textContent =
+              n + "|" + a + "|" + b + "|" + c + "|" + d;
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(text.contains("9|-é-x-|-é|\u{fffd}AB|\u{fffd}CD"), "{text}");
     }
 }

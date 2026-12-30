@@ -15,7 +15,9 @@
 //! * CSP parsing (header + `<meta>`, multiple policies
 //!   intersect, report-only parsed but never enforced,
 //!   duplicate directives first-wins, hostile caps on
-//!   policy/directive/source counts and lengths).
+//!   policy/directive/source counts and lengths; a policy
+//!   that exceeds a cap fails closed as deny-all, never
+//!   dropped or truncated into a weaker policy).
 //! * Directive fallback chains (`script-src-elem` ->
 //!   `script-src` -> `default-src`, `worker-src` ->
 //!   `child-src` -> `script-src` -> `default-src`,
@@ -164,29 +166,38 @@ enum Source {
 }
 
 fn parse_source(token: &str) -> Source {
-    let lower = token.to_ascii_lowercase();
-    match lower.as_str() {
-        "'none'" => return Source::None_,
-        "'self'" => return Source::Self_,
-        "'unsafe-inline'" => return Source::UnsafeInline,
-        "'unsafe-eval'" => return Source::UnsafeEval,
-        "'unsafe-hashes'" => return Source::UnsafeHashes,
-        "'strict-dynamic'" => return Source::StrictDynamic,
-        _ => {}
-    }
-    if let Some(rest) = lower.strip_prefix("'nonce-") {
-        if let Some(value) = rest.strip_suffix('\'') {
-            // Nonce values are case-sensitive base64; keep
-            // the original token's value, not the lowered one.
-            let original = &token["'nonce-".len()..token.len() - 1];
-            let _ = value;
-            return Source::Nonce(original.to_string());
+    // Keyword tests fold ASCII case in place; no lowercased
+    // copy of the (hostile, policy-supplied) token.
+    for (keyword, source) in [
+        ("'none'", Source::None_),
+        ("'self'", Source::Self_),
+        ("'unsafe-inline'", Source::UnsafeInline),
+        ("'unsafe-eval'", Source::UnsafeEval),
+        ("'unsafe-hashes'", Source::UnsafeHashes),
+        ("'strict-dynamic'", Source::StrictDynamic),
+    ] {
+        if token.eq_ignore_ascii_case(keyword) {
+            return source;
         }
     }
-    for algo in ["sha256", "sha384", "sha512"] {
-        let prefix = format!("'{algo}-");
-        if lower.starts_with(&prefix) && lower.ends_with('\'') {
-            let original = &token[prefix.len()..token.len() - 1];
+    let has_prefix_ci = |prefix: &str| {
+        token.len() >= prefix.len()
+            && token.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    };
+    if has_prefix_ci("'nonce-") && token.ends_with('\'') && token.len() >= "'nonce-'".len() {
+        // Nonce values are case-sensitive base64; keep the
+        // original token's value, not a lowered one.
+        let original = &token["'nonce-".len()..token.len() - 1];
+        return Source::Nonce(original.to_string());
+    }
+    for (algo, prefix) in [
+        ("sha256", "'sha256-"),
+        ("sha384", "'sha384-"),
+        ("sha512", "'sha512-"),
+    ] {
+        // Every supported prefix is 8 bytes.
+        if token.len() >= 9 && has_prefix_ci(prefix) && token.ends_with('\'') {
+            let original = &token[8..token.len() - 1];
             return Source::Hash {
                 algo: algo.to_string(),
                 value: original.to_string(),
@@ -276,34 +287,69 @@ pub struct CspPolicy {
 }
 
 impl CspPolicy {
+    /// The fail-closed policy enforced in place of one the
+    /// hostile caps refuse: every load kind, inline content,
+    /// eval, forms, base-uri and framing denied. Dropping or
+    /// truncating an over-cap policy instead would silently
+    /// widen it -- an oversized `script-src 'none'` past the
+    /// byte cap, a restrictive directive past the directive
+    /// cap, or a nonce past the source cap (which would
+    /// revive a capped-in `'unsafe-inline'`) must never
+    /// launder into allow.
+    fn deny_all() -> CspPolicy {
+        CspPolicy {
+            directives: ["default-src", "form-action", "base-uri", "frame-ancestors"]
+                .iter()
+                .map(|name| (name.to_string(), vec![Source::None_]))
+                .collect(),
+            upgrade_insecure_requests: false,
+            block_all_mixed_content: false,
+            sandbox: Some(Vec::new()),
+        }
+    }
+
+    /// Parse one policy. `None` means a hostile cap was
+    /// exceeded (bytes, directives, or sources); callers
+    /// enforcing the policy must substitute
+    /// [`CspPolicy::deny_all`], never skip it.
     pub fn parse(text: &str) -> Option<CspPolicy> {
         if text.len() > MAX_CSP_POLICY_BYTES {
             return None;
         }
         let mut policy = CspPolicy::default();
+        let mut directive_count = 0usize;
         for part in text.split(';') {
             let mut tokens = part.split_whitespace();
             let Some(name) = tokens.next() else { continue };
             let name = name.to_ascii_lowercase();
-            if policy.directives.len() >= MAX_CSP_DIRECTIVES {
-                break;
-            }
-            // Duplicate directives: first wins (spec).
+            // Duplicate directives: first wins (spec), and a
+            // duplicate does not consume cap budget.
             if policy.directives.iter().any(|(n, _)| *n == name)
                 || (name == "sandbox" && policy.sandbox.is_some())
+                || (name == "upgrade-insecure-requests" && policy.upgrade_insecure_requests)
+                || (name == "block-all-mixed-content" && policy.block_all_mixed_content)
             {
                 continue;
             }
-            let values: Vec<&str> = tokens.take(MAX_CSP_SOURCES).collect();
+            directive_count += 1;
+            if directive_count > MAX_CSP_DIRECTIVES {
+                return None;
+            }
             match name.as_str() {
                 "upgrade-insecure-requests" => policy.upgrade_insecure_requests = true,
                 "block-all-mixed-content" => policy.block_all_mixed_content = true,
-                "sandbox" => {
-                    policy.sandbox = Some(values.iter().map(|v| v.to_ascii_lowercase()).collect());
-                }
                 _ => {
-                    let sources = values.iter().map(|v| parse_source(v)).collect();
-                    policy.directives.push((name, sources));
+                    let values: Vec<&str> = tokens.take(MAX_CSP_SOURCES + 1).collect();
+                    if values.len() > MAX_CSP_SOURCES {
+                        return None;
+                    }
+                    if name == "sandbox" {
+                        policy.sandbox =
+                            Some(values.iter().map(|v| v.to_ascii_lowercase()).collect());
+                    } else {
+                        let sources = values.iter().map(|v| parse_source(v)).collect();
+                        policy.directives.push((name, sources));
+                    }
                 }
             }
         }
@@ -500,12 +546,20 @@ impl CspSet {
                 continue;
             }
             if self.policies.len() >= MAX_CSP_POLICIES {
+                // One policy too many: the excess policy is
+                // never dropped (it could be the restrictive
+                // one); a single deny-all sentinel past the
+                // cap fails the whole set closed.
+                if self.policies.len() == MAX_CSP_POLICIES {
+                    self.policies.push(CspPolicy::deny_all());
+                    added += 1;
+                }
                 break;
             }
-            if let Some(policy) = CspPolicy::parse(value) {
-                self.policies.push(policy);
-                added += 1;
-            }
+            // An over-cap policy enforces as deny-all.
+            let policy = CspPolicy::parse(value).unwrap_or_else(CspPolicy::deny_all);
+            self.policies.push(policy);
+            added += 1;
         }
         added
     }
@@ -516,6 +570,12 @@ impl CspSet {
     /// ignored by browsers; sandbox is stripped here too.
     pub fn add_from_meta(&mut self, content: &str) -> bool {
         if self.policies.len() >= MAX_CSP_POLICIES {
+            // As with headers: excess fails closed once,
+            // never silently dropped.
+            if self.policies.len() == MAX_CSP_POLICIES {
+                self.policies.push(CspPolicy::deny_all());
+                return true;
+            }
             return false;
         }
         match CspPolicy::parse(content) {
@@ -527,7 +587,12 @@ impl CspSet {
                 self.policies.push(policy);
                 true
             }
-            None => false,
+            // Over-cap meta policy: deny-all, and the meta
+            // stripping above must not strip the denial.
+            None => {
+                self.policies.push(CspPolicy::deny_all());
+                true
+            }
         }
     }
 
@@ -544,7 +609,10 @@ impl CspSet {
             return true;
         }
         // data:/blob: URLs have no ParsedUrl host form.
-        let lower = url.to_ascii_lowercase();
+        let has_prefix_ci = |prefix: &str| {
+            url.len() >= prefix.len()
+                && url.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        };
         let doc = parse_absolute(document_url);
         self.policies.iter().all(|policy| {
             let Some(sources) = policy.sources_for(kind) else {
@@ -567,8 +635,8 @@ impl CspSet {
                 {
                     return false;
                 }
-                if lower.starts_with("data:") || lower.starts_with("blob:") {
-                    let scheme = if lower.starts_with("data:") {
+                if has_prefix_ci("data:") || has_prefix_ci("blob:") {
+                    let scheme = if has_prefix_ci("data:") {
                         "data"
                     } else {
                         "blob"
@@ -741,11 +809,15 @@ impl CspSet {
     }
 }
 
-fn truncate_url(url: &str) -> String {
-    // Hostile URLs may put a multi-byte char across the cut;
-    // never slice off a char boundary (that would panic).
-    if url.len() > 120 {
-        let mut end = 120;
+/// Display truncation at a byte budget: a URL longer than
+/// `max_bytes` is cut to at most `max_bytes` bytes plus
+/// "...". Hostile URLs may put a multi-byte char across the
+/// cut; the cut backs off to the previous char boundary
+/// instead of slicing inside the char (which would panic).
+/// ASCII URLs cut at exactly `max_bytes`, as before.
+pub fn truncate_url_display(url: &str, max_bytes: usize) -> String {
+    if url.len() > max_bytes {
+        let mut end = max_bytes;
         while !url.is_char_boundary(end) {
             end -= 1;
         }
@@ -755,8 +827,21 @@ fn truncate_url(url: &str) -> String {
     }
 }
 
+fn truncate_url(url: &str) -> String {
+    truncate_url_display(url, 120)
+}
+
 pub fn upgrade_http_url(url: &str) -> String {
-    if url.len() > 7 && url[..7].eq_ignore_ascii_case("http://") {
+    // `get(..7)`, not `url[..7]`: a hostile URL whose first
+    // bytes are multi-byte can straddle byte 7, and slicing
+    // there panics before the comparison ever runs. Once
+    // the prefix matches ASCII "http://", byte 7 is a char
+    // boundary, so the tail slice is safe.
+    if url.len() > 7
+        && url
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
         format!("https://{}", &url[7..])
     } else {
         url.to_string()
@@ -870,60 +955,55 @@ fn header_values<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str
 }
 
 pub fn is_simple_method(method: &str) -> bool {
-    matches!(
-        method.to_ascii_uppercase().as_str(),
-        "GET" | "HEAD" | "POST"
-    )
+    ["GET", "HEAD", "POST"]
+        .iter()
+        .any(|m| method.eq_ignore_ascii_case(m))
 }
 
 /// CORS-safelisted request header (name + value rules).
 pub fn is_safelisted_header(name: &str, value: &str) -> bool {
-    match name.to_ascii_lowercase().as_str() {
-        "accept" | "accept-language" | "content-language" => {
-            value.len() <= 128
-                && value.bytes().all(|b| {
-                    (0x20..=0x7e).contains(&b)
-                        && !matches!(
-                            b,
-                            b'"' | b'('
-                                | b')'
-                                | b'<'
-                                | b'>'
-                                | b'?'
-                                | b'@'
-                                | b'['
-                                | b'\\'
-                                | b']'
-                                | b'{'
-                                | b'}'
-                                | 0x7f
-                        )
-                })
-        }
-        "content-type" => {
-            let mime = value
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            matches!(
-                mime.as_str(),
-                "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain"
-            )
-        }
-        "range" => {
-            // Single range only.
-            let v = value.trim();
-            v.starts_with("bytes=")
-                && !v.contains(',')
-                && v[6..].split_once('-').is_some_and(|(a, b)| {
-                    (!a.is_empty() || !b.is_empty())
-                        && a.bytes().all(|c| c.is_ascii_digit())
-                        && b.bytes().all(|c| c.is_ascii_digit())
-                })
-        }
-        _ => false,
+    let is = |words: &[&str]| words.iter().any(|w| name.eq_ignore_ascii_case(w));
+    if is(&["accept", "accept-language", "content-language"]) {
+        value.len() <= 128
+            && value.bytes().all(|b| {
+                (0x20..=0x7e).contains(&b)
+                    && !matches!(
+                        b,
+                        b'"' | b'('
+                            | b')'
+                            | b'<'
+                            | b'>'
+                            | b'?'
+                            | b'@'
+                            | b'['
+                            | b'\\'
+                            | b']'
+                            | b'{'
+                            | b'}'
+                            | 0x7f
+                    )
+            })
+    } else if is(&["content-type"]) {
+        let mime = value.split(';').next().unwrap_or("").trim();
+        [
+            "application/x-www-form-urlencoded",
+            "multipart/form-data",
+            "text/plain",
+        ]
+        .iter()
+        .any(|m| mime.eq_ignore_ascii_case(m))
+    } else if is(&["range"]) {
+        // Single range only.
+        let v = value.trim();
+        v.starts_with("bytes=")
+            && !v.contains(',')
+            && v[6..].split_once('-').is_some_and(|(a, b)| {
+                (!a.is_empty() || !b.is_empty())
+                    && a.bytes().all(|c| c.is_ascii_digit())
+                    && b.bytes().all(|c| c.is_ascii_digit())
+            })
+    } else {
+        false
     }
 }
 
@@ -1060,10 +1140,11 @@ pub fn filter_exposed_headers(
     headers
         .into_iter()
         .filter(|(name, _)| {
-            let lower = name.to_ascii_lowercase();
-            CORS_SAFELISTED_RESPONSE_HEADERS.contains(&lower.as_str())
+            CORS_SAFELISTED_RESPONSE_HEADERS
+                .iter()
+                .any(|h| name.eq_ignore_ascii_case(h))
                 || wildcard
-                || exposed.iter().any(|e| e.eq_ignore_ascii_case(&lower))
+                || exposed.iter().any(|e| e.eq_ignore_ascii_case(name))
         })
         .collect()
 }
@@ -1072,10 +1153,99 @@ pub fn filter_exposed_headers(
 mod tests {
     use super::*;
 
+    #[test]
+    fn parse_source_pins_empty_nonce_and_hash_values() {
+        assert!(matches!(parse_source("'nonce-'"), Source::Nonce(v) if v.is_empty()));
+        assert!(matches!(parse_source("'NONCE-AbC'"), Source::Nonce(v) if v == "AbC"));
+        assert!(matches!(
+            parse_source("'sha256-'"),
+            Source::Hash { algo, value } if algo == "sha256" && value.is_empty()
+        ));
+        assert!(matches!(parse_source("'SELF'"), Source::Self_));
+        assert!(matches!(parse_source("'bogus'"), Source::Other));
+    }
+
     fn set(policy: &str) -> CspSet {
         let mut s = CspSet::default();
         s.add_from_headers(&[("Content-Security-Policy".into(), policy.into())]);
         s
+    }
+
+    #[test]
+    fn truncate_url_display_ascii_cuts_exactly_at_budget() {
+        // The two display call sites: address bar data: URLs
+        // cut at 87, webfont source URLs cut at 120.
+        let url87 = format!("data:text/html,{}", "a".repeat(100));
+        assert_eq!(
+            truncate_url_display(&url87, 87),
+            format!("{}...", &url87[..87])
+        );
+        let url120 = format!("https://example.com/{}", "a".repeat(120));
+        assert_eq!(
+            truncate_url_display(&url120, 120),
+            format!("{}...", &url120[..120])
+        );
+        // At or under the budget: unchanged, no ellipsis.
+        assert_eq!(truncate_url_display(&"a".repeat(87), 87), "a".repeat(87));
+        assert_eq!(
+            truncate_url_display("https://example.com/", 120),
+            "https://example.com/"
+        );
+    }
+
+    #[test]
+    fn truncate_url_display_backs_off_multibyte_straddle() {
+        // Regression: fixed `&url[..87]` / `&url[..120]`
+        // panicked when a multi-byte char straddled the cut
+        // ("end byte index 87 is not a char boundary").
+        // 'é' occupies bytes 86..88 here, so 87 splits it.
+        let data_url = format!("data:text/html,{}é{}", "a".repeat(71), "b".repeat(20));
+        assert_eq!(
+            truncate_url_display(&data_url, 87),
+            format!("data:text/html,{}...", "a".repeat(71))
+        );
+        // 'é' occupies bytes 119..121, so 120 splits it.
+        let font_url = format!("{}é{}", "a".repeat(119), "b".repeat(10));
+        assert_eq!(
+            truncate_url_display(&font_url, 120),
+            format!("{}...", "a".repeat(119))
+        );
+        // 4-byte char straddling the cut backs off whole.
+        let emoji_url = format!("{}🦀{}", "a".repeat(118), "b".repeat(10));
+        assert_eq!(
+            truncate_url_display(&emoji_url, 120),
+            format!("{}...", "a".repeat(118))
+        );
+        // A multi-byte char ending exactly at the cut is kept.
+        let exact_url = format!("{}é{}", "a".repeat(118), "b".repeat(10));
+        assert_eq!(
+            truncate_url_display(&exact_url, 120),
+            format!("{}é...", "a".repeat(118))
+        );
+    }
+
+    #[test]
+    fn upgrade_http_url_multibyte_prefix_does_not_panic() {
+        // Regression: `url[..7]` panicked on "ééééx" (byte 7
+        // is inside the fourth 'é') before comparing.
+        assert_eq!(upgrade_http_url("ééééx"), "ééééx");
+        assert_eq!(upgrade_http_url("é"), "é");
+        assert_eq!(
+            upgrade_http_url("http://é.example/path"),
+            "https://é.example/path"
+        );
+        assert_eq!(
+            upgrade_http_url("HTTP://EXAMPLE.COM/"),
+            "https://EXAMPLE.COM/"
+        );
+        // Preserved ASCII behavior: bare scheme, already
+        // https, and non-http inputs pass through unchanged.
+        assert_eq!(upgrade_http_url("http://"), "http://");
+        assert_eq!(
+            upgrade_http_url("https://example.com/"),
+            "https://example.com/"
+        );
+        assert_eq!(upgrade_http_url("http:/example.com/"), "http:/example.com/");
     }
 
     #[test]
@@ -1368,6 +1538,111 @@ mod tests {
             CspPolicy::parse(&huge).is_none(),
             "oversized policy refused"
         );
+    }
+
+    #[test]
+    fn csp_overflow_fails_closed_not_dropped_or_truncated() {
+        // A policy the caps refuse must never degrade to "no
+        // policy" (allow everything) or to a truncated policy
+        // missing its restrictive tail: every overflow path
+        // enforces deny-all instead.
+        let doc = "https://example.com/";
+        let assert_denied = |s: &CspSet, what: &str| {
+            assert!(
+                !s.allows_url(
+                    ResourceKind::ScriptElem,
+                    doc,
+                    "https://example.com/x.js",
+                    None
+                ),
+                "{what}: script must be denied"
+            );
+            assert!(
+                !s.allows_url(ResourceKind::Img, doc, "https://example.com/x.png", None),
+                "{what}: img must be denied"
+            );
+            assert!(
+                !s.allows_url(
+                    ResourceKind::FormAction,
+                    doc,
+                    "https://example.com/submit",
+                    None
+                ),
+                "{what}: form-action must be denied"
+            );
+            assert!(
+                !s.allows_url(ResourceKind::BaseUri, doc, "https://example.com/", None),
+                "{what}: base-uri must be denied"
+            );
+            assert!(
+                !s.allows_inline(ResourceKind::ScriptElem, None, "alert(1)"),
+                "{what}: inline script must be denied"
+            );
+            assert!(!s.allows_eval(), "{what}: eval must be denied");
+            assert!(!s.scripts_allowed(), "{what}: scripts must be denied");
+            assert!(!s.forms_allowed(), "{what}: forms must be denied");
+            assert!(
+                !s.allows_framing(doc, "https://example.com/"),
+                "{what}: framing must be denied"
+            );
+        };
+
+        // Oversized header policy (> MAX_CSP_POLICY_BYTES)
+        // whose restrictive directive sits past the cap.
+        let huge = "img-src ".to_string() + &"https: ".repeat(3000) + "; script-src 'none'";
+        assert!(huge.len() > MAX_CSP_POLICY_BYTES);
+        assert_denied(&set(&huge), "oversized header policy");
+
+        // Oversized meta policy likewise (meta stripping of
+        // sandbox/frame-ancestors must not strip the denial).
+        let mut meta = CspSet::default();
+        assert!(meta.add_from_meta(&huge));
+        assert_denied(&meta, "oversized meta policy");
+
+        // Directive overflow: 32 filler directives push the
+        // restrictive script-src past MAX_CSP_DIRECTIVES.
+        let mut many = String::new();
+        for i in 0..MAX_CSP_DIRECTIVES {
+            many.push_str(&format!("x-filler-{i} https:; "));
+        }
+        many.push_str("script-src 'none'");
+        assert_denied(&set(&many), "directive overflow");
+
+        // Source overflow: 'unsafe-inline' inside the cap, the
+        // nonce that would neutralize it past the cap.
+        let mut sources = String::from("script-src 'unsafe-inline'");
+        for i in 0..MAX_CSP_SOURCES {
+            sources.push_str(&format!(" https://cdn{i}.example"));
+        }
+        sources.push_str(" 'nonce-abc123'");
+        assert_denied(&set(&sources), "source overflow");
+
+        // Policy-count overflow: a restrictive policy after
+        // MAX_CSP_POLICIES permissive ones must not be dropped.
+        let mut headers: Vec<(String, String)> = (0..MAX_CSP_POLICIES)
+            .map(|_| {
+                (
+                    "Content-Security-Policy".into(),
+                    "default-src https: 'unsafe-inline' 'unsafe-eval'".into(),
+                )
+            })
+            .collect();
+        headers.push((
+            "Content-Security-Policy".into(),
+            "default-src 'none'".into(),
+        ));
+        let mut capped = CspSet::default();
+        capped.add_from_headers(&headers);
+        assert_denied(&capped, "policy-count overflow");
+
+        // A policy exactly at the caps still parses normally.
+        let mut at_cap = String::new();
+        for i in 0..MAX_CSP_DIRECTIVES - 1 {
+            at_cap.push_str(&format!("x-filler-{i} https:; "));
+        }
+        at_cap.push_str("img-src https:");
+        let s = set(&at_cap);
+        assert!(s.allows_url(ResourceKind::Img, doc, "https://cdn.example/x.png", None));
     }
 
     #[test]

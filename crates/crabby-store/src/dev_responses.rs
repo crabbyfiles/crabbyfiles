@@ -43,8 +43,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    crate::parse_canonical_u64(text)
-        .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
+    foundation::text::parse_canonical_u64_field(text, what)
 }
 pub const DEV_RESPONSES_FILE: &str = "dev-responses.txt";
 
@@ -179,12 +178,12 @@ impl DevResponsesBook {
                 "already {MAX_ENTRIES} developer responses; refusing"
             ));
         }
-        for (i, entry) in self.entries.iter().enumerate() {
+        // Seen-set instead of rescanning prior entries per
+        // entry; error order/message unchanged.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for entry in &self.entries {
             entry.validate()?;
-            if self.entries[..i]
-                .iter()
-                .any(|e| e.review_id == entry.review_id)
-            {
+            if !seen.insert(entry.review_id.as_str()) {
                 return Err(format!(
                     "review {:?} is recorded twice; refusing",
                     entry.review_id
@@ -413,6 +412,14 @@ impl DevResponsesBook {
         out
     }
     pub fn decode(text: &str) -> Result<DevResponsesBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("dev-responses file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-dev-responses v1") {
             return Err("developer responses file has an unknown header".into());
@@ -449,11 +456,7 @@ impl DevResponsesBook {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace(',', "%2C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_comma_field(text)
 }
 fn unesc(text: &str) -> Result<String, String> {
     crate::unesc_canonical(text, true)
@@ -492,6 +495,26 @@ pub fn load_dev_responses(dir: &Path) -> Result<Option<DevResponsesBook>, String
 }
 pub fn save_dev_responses(dir: &Path, book: &DevResponsesBook) -> Result<PathBuf, String> {
     book.validate()?;
+    // Round-trip guard: validate() caps counts/fields, not
+    // encoded length, and spec-encoded fields containing
+    // '|' pass validate but fail decode. Never replace a
+    // good file with one the loader would refuse.
+    // Equality alone can be semantic (a version spelled
+    // 1.2 vs 1.2.0), so also require the byte fixed
+    // point, and write this checked `encoded` binding
+    // exactly rather than re-encoding at write time.
+    let encoded = book.encode();
+    if encoded.len() > MAX_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_BYTES}-byte load cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
+    match DevResponsesBook::decode(&encoded) {
+        Ok(round_trip) if round_trip == *book && round_trip.encode() == encoded => {}
+        Ok(_) => return Err("book does not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("book is invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = dev_responses_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -518,8 +541,7 @@ pub fn save_dev_responses(dir: &Path, book: &DevResponsesBook) -> Result<PathBuf
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -624,5 +646,30 @@ mod tests {
             assert!(save_dev_responses(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        // One byte over the loader bound: refused by name
+        // before any header/record scanning, however the
+        // payload is framed.
+        let over = "x".repeat(MAX_BYTES + 1);
+        assert_eq!(
+            DevResponsesBook::decode(&over).unwrap_err(),
+            "dev-responses file is too large"
+        );
+        // Exactly at the bound is not a size refusal (it
+        // still fails as malformed content).
+        let at = "x".repeat(MAX_BYTES);
+        assert_ne!(
+            DevResponsesBook::decode(&at).unwrap_err(),
+            "dev-responses file is too large"
+        );
+    }
+    #[test]
+    fn chief1441_validate_duplicate_entry_refuses() {
+        let mut book = DevResponsesBook::demo();
+        let dup = book.entries[0].clone();
+        book.entries.push(dup);
+        assert!(book.validate().unwrap_err().contains("recorded twice"));
     }
 }

@@ -1,4 +1,4 @@
-//! Live-site compatibility probes (Roshan 2026-12-25): try modern
+//! Live-site compatibility probes: try modern
 //! JS-heavy sites — YouTube first — through our own fetch + parse
 //! path and report honestly what loads, what breaks, and which
 //! video/MSE/codec gaps block playback. No fake success: a probe
@@ -15,6 +15,11 @@ pub struct LiveSite {
 }
 
 pub const LIVE_SITES: &[LiveSite] = &[
+    LiveSite {
+        name: "example",
+        url: "https://example.com/",
+        expect_text: "documentation examples",
+    },
     LiveSite {
         name: "youtube",
         url: "https://www.youtube.com/",
@@ -151,7 +156,7 @@ mod tests {
 
     #[test]
     fn youtube_like_fixture_reports_video_gap() {
-        let site = &LIVE_SITES[0];
+        let site = LIVE_SITES.iter().find(|s| s.name == "youtube").unwrap();
         let html = r#"<html><head><title>YouTube</title></head><body>
         <script>var yt={};</script><video src="blob:x"></video>
         <p>YouTube</p><script>MediaSource SourceBuffer avc1 vp9 opus</script>

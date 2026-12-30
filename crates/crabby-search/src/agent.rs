@@ -227,7 +227,7 @@ fn audit_id(id: &str) -> String {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
     let redact = !prefix_ok
-        || id.chars().count() > 96
+        || crate::char_count_exceeds(id, 96)
         || id.contains(['/', '\\'])
         || matches!(prefix, "clipboard" | "saved" | "calculator" | "convert")
         || crabby_agent_types::is_sensitive_file_name(id)
@@ -1151,7 +1151,7 @@ impl AgentApi {
         if !self.permissions.can_query {
             return Err("permission denied: agent may not query search".into());
         }
-        if text.chars().count() > MAX_QUERY_CHARS {
+        if crate::char_count_exceeds(text, MAX_QUERY_CHARS) {
             return Err(format!(
                 "invalid input: query exceeds {MAX_QUERY_CHARS} characters"
             ));
@@ -1219,32 +1219,45 @@ impl AgentApi {
             if clause.is_empty() {
                 continue;
             }
-            let lower = clause.to_ascii_lowercase();
-            if !self.permissions.can_read_sensitive && lower.contains("sensitive") {
+            // Fold-free clause checks (chief1441): the
+            // clause was lowercased whole per note just to
+            // substring-test three ASCII words.
+            if !self.permissions.can_read_sensitive && crate::contains_ascii_ci(clause, "sensitive")
+            {
                 continue;
             }
             if category == Category::Clipboard
                 && !self.permissions.can_read_sensitive
-                && lower.chars().any(|c| c.is_ascii_digit())
-                && (lower.contains("entries") || lower.contains("hidden"))
+                && clause.bytes().any(|b| b.is_ascii_digit())
+                && (crate::contains_ascii_ci(clause, "entries")
+                    || crate::contains_ascii_ci(clause, "hidden"))
             {
                 continue;
             }
             let words: Vec<&str> = clause
                 .split_whitespace()
                 .map(|w| {
+                    // Split once (chief1441): the component
+                    // count was recomputed three times per
+                    // word. More than two components, or
+                    // exactly two both at least 3 chars
+                    // (two-component relative paths like
+                    // `private/vault` are paths too; only
+                    // plain word/word prose with a short
+                    // half is spared).
+                    let mut parts = w.split(['/', '\\']);
+                    let path_like = match (parts.next(), parts.next(), parts.next()) {
+                        (_, _, Some(_)) => true,
+                        (Some(a), Some(b), None) => {
+                            a.chars().take(3).count() >= 3 && b.chars().take(3).count() >= 3
+                        }
+                        _ => false,
+                    };
                     if w.contains(['/', '\\'])
                         && (w.starts_with(['/', '~'])
                             || w.contains(":/")
                             || w.contains(":\\")
-                            || w.split(['/', '\\']).count() > 2
-                            // Two-component relative paths
-                            // (`private/vault`) are paths too;
-                            // only plain word/word prose with
-                            // a short second half is spared.
-                            || w.split(['/', '\\']).count() == 2
-                                && w.split(['/', '\\'])
-                                    .all(|part| part.chars().count() >= 3))
+                            || path_like)
                     {
                         "[path]"
                     } else {
@@ -1455,7 +1468,7 @@ impl AgentApi {
         if !self.permissions.can_query {
             return Err("permission denied: agent may not query search".into());
         }
-        if text.chars().count() > MAX_QUERY_CHARS {
+        if crate::char_count_exceeds(text, MAX_QUERY_CHARS) {
             return Err(format!(
                 "invalid input: query exceeds {MAX_QUERY_CHARS} characters"
             ));
@@ -1570,7 +1583,7 @@ impl AgentApi {
         if !self.permissions.can_query {
             return Err("permission denied: agent may not query search".into());
         }
-        if text.chars().count() > MAX_QUERY_CHARS {
+        if crate::char_count_exceeds(text, MAX_QUERY_CHARS) {
             return Err(format!(
                 "invalid input: query exceeds {MAX_QUERY_CHARS} characters"
             ));
@@ -1676,7 +1689,7 @@ impl AgentApi {
         if !self.permissions.can_query {
             return Err("permission denied: agent may not query search".into());
         }
-        if value.chars().count() > MAX_EXECUTE_ID_CHARS {
+        if crate::char_count_exceeds(value, MAX_EXECUTE_ID_CHARS) {
             return Err("invalid input: forget value too long".into());
         }
         let scope = match scope {
@@ -1843,7 +1856,7 @@ impl AgentApi {
             );
             return Err(e);
         }
-        if id.chars().count() > MAX_EXECUTE_ID_CHARS {
+        if crate::char_count_exceeds(id, MAX_EXECUTE_ID_CHARS) {
             self.log(
                 now,
                 "execute",
@@ -2090,7 +2103,7 @@ impl AgentApi {
                             .and_then(|q| q.map(str::to_string));
                         match query {
                             Some(query)
-                                if query.chars().count() <= 500
+                                if !crate::char_count_exceeds(&query, 500)
                                     && (self.permissions.can_read_sensitive
                                         || (!sensitive_name
                                             && !crate::providers::looks_sensitive(&query))) =>

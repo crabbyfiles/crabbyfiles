@@ -121,11 +121,7 @@ pub const MAX_SALIENCY_PEAKS: usize = 256;
 pub const MAX_POINT_COORD_17: f32 = 1.0e6;
 
 fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        fallback
-    }
+    foundation::text::finite_clamp(v, lo, hi, fallback)
 }
 
 fn canvas_ok(canvas: &Canvas) -> bool {
@@ -225,11 +221,7 @@ impl Rng {
         z ^ (z >> 31)
     }
     fn below(&mut self, n: usize) -> usize {
-        if n == 0 {
-            0
-        } else {
-            (self.next_u64() % n as u64) as usize
-        }
+        foundation::checksum::below_with(n, || self.next_u64())
     }
 }
 

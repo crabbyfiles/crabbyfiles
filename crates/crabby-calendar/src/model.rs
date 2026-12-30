@@ -702,38 +702,62 @@ impl RecurrenceRule {
             // which describe() cannot see, so it is named as
             // such instead of inventing a time.
             if !self.by_hour.is_empty() && !self.by_minute.is_empty() {
-                let mut times: Vec<String> = Vec::new();
-                for h in &self.by_hour {
-                    for m in &self.by_minute {
-                        if self.by_second.is_empty() {
-                            times.push(format!("{h:02}:{m:02}"));
-                        } else {
-                            for sec in &self.by_second {
-                                times.push(format!("{h:02}:{m:02}:{sec:02}"));
+                // Dedupe before combining and cap the listed
+                // combinations: duplicate BY values (4096 of
+                // each from a hostile import) made this loop
+                // cubic in formatted strings, and even deduped
+                // domains allow 24x60x60 combinations.
+                let dedup = |values: &[u8]| -> Vec<u8> {
+                    let mut v = values.to_vec();
+                    v.sort_unstable();
+                    v.dedup();
+                    v
+                };
+                let hours = dedup(&self.by_hour);
+                let minutes = dedup(&self.by_minute);
+                let seconds = dedup(&self.by_second);
+                let combos = hours
+                    .len()
+                    .saturating_mul(minutes.len())
+                    .saturating_mul(seconds.len().max(1));
+                if combos > 96 {
+                    s += &format!(" at {combos} times of day");
+                } else {
+                    let mut times: Vec<String> = Vec::new();
+                    for h in &hours {
+                        for m in &minutes {
+                            if seconds.is_empty() {
+                                times.push(format!("{h:02}:{m:02}"));
+                            } else {
+                                for sec in &seconds {
+                                    times.push(format!("{h:02}:{m:02}:{sec:02}"));
+                                }
                             }
                         }
                     }
+                    times.sort();
+                    times.dedup();
+                    s += &format!(" at {}", times.join(", "));
                 }
-                times.sort();
-                times.dedup();
-                s += &format!(" at {}", times.join(", "));
             } else {
                 let mut named: Vec<String> = Vec::new();
+                let named_list = |values: &[u8]| -> String {
+                    let mut v = values.to_vec();
+                    v.sort_unstable();
+                    v.dedup();
+                    v.iter()
+                        .map(|x| format!("{x:02}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
                 if !self.by_hour.is_empty() {
-                    let v: Vec<String> = self.by_hour.iter().map(|h| format!("{h:02}")).collect();
-                    named.push(format!("hours {}", v.join(", ")));
+                    named.push(format!("hours {}", named_list(&self.by_hour)));
                 }
                 if !self.by_minute.is_empty() {
-                    let v: Vec<String> = self.by_minute.iter().map(|m| format!("{m:02}")).collect();
-                    named.push(format!("minutes {}", v.join(", ")));
+                    named.push(format!("minutes {}", named_list(&self.by_minute)));
                 }
                 if !self.by_second.is_empty() {
-                    let v: Vec<String> = self
-                        .by_second
-                        .iter()
-                        .map(|sec| format!("{sec:02}"))
-                        .collect();
-                    named.push(format!("seconds {}", v.join(", ")));
+                    named.push(format!("seconds {}", named_list(&self.by_second)));
                 }
                 s += &format!(" at {}", named.join(", "));
             }
@@ -1886,7 +1910,13 @@ impl Event {
                         .date
                         .first_of_month()
                         .add_months_clamped(period.saturating_mul(interval));
-                    month_candidate_dates(rule, self.start.date, anchor.year, anchor.month)
+                    month_candidate_dates(
+                        &rule.by_weekday,
+                        &rule.by_month_day,
+                        self.start.date,
+                        anchor.year,
+                        anchor.month,
+                    )
                 }
                 Frequency::Yearly => {
                     let year = (i64::from(self.start.date.year) + period.saturating_mul(interval))
@@ -3391,7 +3421,13 @@ fn year_candidate_dates(rule: &RecurrenceRule, dtstart: Date, year: i32) -> Vec<
         let mut v = Vec::new();
         for m in months {
             if (1..=12).contains(&m) {
-                v.extend(month_candidate_dates(rule, dtstart, year, m));
+                v.extend(month_candidate_dates(
+                    &rule.by_weekday,
+                    &rule.by_month_day,
+                    dtstart,
+                    year,
+                    m,
+                ));
             }
         }
         v.sort();
@@ -3399,7 +3435,13 @@ fn year_candidate_dates(rule: &RecurrenceRule, dtstart: Date, year: i32) -> Vec<
         return v;
     }
     if rule.by_weekday.is_empty() && rule.by_month_day.is_empty() {
-        return month_candidate_dates(rule, dtstart, year, dtstart.month);
+        return month_candidate_dates(
+            &rule.by_weekday,
+            &rule.by_month_day,
+            dtstart,
+            year,
+            dtstart.month,
+        );
     }
     // Whole-year expansion. Plain BYDAY entries and BYMONTHDAY
     // expand per month; ordinal BYDAY entries name the nth
@@ -3412,11 +3454,8 @@ fn year_candidate_dates(rule: &RecurrenceRule, dtstart: Date, year: i32) -> Vec<
         .collect();
     let mut byday_dates: BTreeSet<Date> = BTreeSet::new();
     if !plain.is_empty() {
-        let mut sub = rule.clone();
-        sub.by_weekday = plain;
-        sub.by_month_day.clear();
         for m in 1..=12 {
-            byday_dates.extend(month_candidate_dates(&sub, dtstart, year, m));
+            byday_dates.extend(month_candidate_dates(&plain, &[], dtstart, year, m));
         }
     }
     for wr in rule.by_weekday.iter().filter(|w| w.ordinal.is_some()) {
@@ -3427,11 +3466,15 @@ fn year_candidate_dates(rule: &RecurrenceRule, dtstart: Date, year: i32) -> Vec<
     if rule.by_month_day.is_empty() {
         return byday_dates.into_iter().collect();
     }
-    let mut sub = rule.clone();
-    sub.by_weekday.clear();
     let mut monthday_dates: BTreeSet<Date> = BTreeSet::new();
     for m in 1..=12 {
-        monthday_dates.extend(month_candidate_dates(&sub, dtstart, year, m));
+        monthday_dates.extend(month_candidate_dates(
+            &[],
+            &rule.by_month_day,
+            dtstart,
+            year,
+            m,
+        ));
     }
     if rule.by_weekday.is_empty() {
         return monthday_dates.into_iter().collect();
@@ -3458,82 +3501,121 @@ fn nth_weekday_of_year(year: i32, weekday: Weekday, ordinal: i8) -> Option<Date>
     }
 }
 
-fn month_candidate_dates(rule: &RecurrenceRule, dtstart: Date, year: i32, month: u32) -> Vec<Date> {
+fn month_candidate_dates(
+    by_weekday: &[WeekdayRule],
+    by_month_day: &[i8],
+    dtstart: Date,
+    year: i32,
+    month: u32,
+) -> Vec<Date> {
+    // Callers only pass real months (anchor arithmetic /
+    // 1..=12 loops); an out-of-range month yields no dates
+    // rather than panicking, but that is a caller bug.
+    if !(1..=12).contains(&month) {
+        return Vec::new();
+    }
     let dim = days_in_month(year, month);
-    let mut days: BTreeSet<u32> = BTreeSet::new();
-    let has_byday = !rule.by_weekday.is_empty();
-    let has_bymonthday = !rule.by_month_day.is_empty();
-
+    let has_byday = !by_weekday.is_empty();
+    let has_bymonthday = !by_month_day.is_empty();
     if !has_byday && !has_bymonthday {
-        if dtstart.day <= dim {
-            days.insert(dtstart.day);
-        }
-    }
-    for &md in &rule.by_month_day {
-        let d = if md > 0 {
-            md as u32
-        } else if md < 0 {
-            (dim as i32 + md as i32 + 1).max(0) as u32
+        return if dtstart.day <= dim {
+            Date::new(year, month, dtstart.day).into_iter().collect()
         } else {
-            0
+            Vec::new()
         };
-        if d >= 1 && d <= dim {
-            days.insert(d);
-        }
     }
-    for wr in &rule.by_weekday {
-        match wr.ordinal {
-            None => {
-                for d in 1..=dim {
-                    if Date::new(year, month, d).unwrap().weekday() == wr.weekday {
-                        days.insert(d);
-                    }
-                }
+    // BYMONTHDAY day set. Entries are i8s, so a seen-array
+    // dedupes in O(entries) with no allocation; repeated
+    // hostile entries change nothing.
+    let mut monthday_days: BTreeSet<u32> = BTreeSet::new();
+    if has_bymonthday {
+        let mut seen = [false; 256];
+        for &md in by_month_day {
+            if seen[md as u8 as usize] {
+                continue;
             }
-            Some(o) if o > 0 => {
-                let mut seen = 0;
-                for d in 1..=dim {
-                    if Date::new(year, month, d).unwrap().weekday() == wr.weekday {
-                        seen += 1;
-                        if seen == o {
-                            days.insert(d);
-                            break;
-                        }
-                    }
-                }
-            }
-            Some(o) => {
-                let mut seen = 0;
-                for d in (1..=dim).rev() {
-                    if Date::new(year, month, d).unwrap().weekday() == wr.weekday {
-                        seen += 1;
-                        if seen == -o {
-                            days.insert(d);
-                            break;
-                        }
-                    }
-                }
+            seen[md as u8 as usize] = true;
+            let d = if md > 0 {
+                md as u32
+            } else if md < 0 {
+                (dim as i32 + md as i32 + 1).max(0) as u32
+            } else {
+                0
+            };
+            if (1..=dim).contains(&d) {
+                monthday_days.insert(d);
             }
         }
     }
-    // When both BYDAY and BYMONTHDAY are present RFC 5545 intersects
-    // them for MONTHLY/YEARLY. Recompute as intersection in that case.
-    if has_byday && has_bymonthday {
-        let byday_only = {
-            let mut r = rule.clone();
-            r.by_month_day.clear();
-            month_candidate_dates(&r, dtstart, year, month)
-        };
-        let bymonthday_only = {
-            let mut r = rule.clone();
-            r.by_weekday.clear();
-            month_candidate_dates(&r, dtstart, year, month)
-        };
-        return byday_only
-            .into_iter()
-            .filter(|d| bymonthday_only.contains(d))
-            .collect();
+    // BYDAY day set, resolved arithmetically per unique
+    // entry: a hostile rule can repeat entries unboundedly,
+    // and scanning every day of the month per entry (with a
+    // Date construction per day) made candidate generation
+    // entries x 31 per period. Unique entries are found
+    // with a seen-array over the bounded domain (7
+    // weekdays x {plain} + i8 ordinals), so dedupe is
+    // O(entries) with no per-period dedupe-set allocation or
+    // log factor (the <=31-entry day sets remain) (Remy review of #2341). Plain entries step
+    // by 7 from the first such weekday, ordinal entries
+    // land on first/last plus whole weeks (ordinal 0 and
+    // out-of-month ordinals insert nothing; i64 math keeps
+    // ordinal -128 safe).
+    let mut byday_days: BTreeSet<u32> = BTreeSet::new();
+    if has_byday {
+        if let (Some(first_wd), Some(last_wd)) = (
+            Date::new(year, month, 1).map(|d| d.weekday().index()),
+            Date::new(year, month, dim).map(|d| d.weekday().index()),
+        ) {
+            // Index: weekday * 257 + (0 = plain, else
+            // ordinal + 129).
+            let mut seen = [false; 7 * 257];
+            for wr in by_weekday {
+                let slot = wr.weekday.index() as usize * 257
+                    + match wr.ordinal {
+                        None => 0,
+                        Some(o) => (o as i32 + 129) as usize,
+                    };
+                if seen[slot] {
+                    continue;
+                }
+                seen[slot] = true;
+                let first = 1 + (wr.weekday.index() - first_wd).rem_euclid(7);
+                match wr.ordinal {
+                    None => {
+                        let mut d = first;
+                        while d <= dim as i64 {
+                            byday_days.insert(d as u32);
+                            d += 7;
+                        }
+                    }
+                    Some(o) if o > 0 => {
+                        let d = first + i64::from(o - 1) * 7;
+                        if d <= dim as i64 {
+                            byday_days.insert(d as u32);
+                        }
+                    }
+                    Some(o) if o < 0 => {
+                        let last = dim as i64 - (last_wd - wr.weekday.index()).rem_euclid(7);
+                        let d = last + i64::from(o + 1) * 7;
+                        if d >= 1 {
+                            byday_days.insert(d as u32);
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
     }
+    // When both BYDAY and BYMONTHDAY are present RFC 5545
+    // intersects them for MONTHLY/YEARLY. Intersecting the
+    // day sets directly replaces cloning the whole rule
+    // twice and recursing per period.
+    let days: BTreeSet<u32> = match (has_byday, has_bymonthday) {
+        (true, true) => byday_days.intersection(&monthday_days).copied().collect(),
+        (true, false) => byday_days,
+        (false, true) => monthday_days,
+        (false, false) => unreachable!("handled above"),
+    };
     days.into_iter()
         .filter_map(|d| Date::new(year, month, d))
         .collect()
@@ -4228,6 +4310,79 @@ mod tests {
             .iter()
             .map(|o| o.start.iso())
             .collect()
+    }
+
+    #[test]
+    fn chief0741_month_byday_arithmetic_duplicates_and_extremes() {
+        // Dec 2026: Tuesdays 1,8,15,22,29; last Friday 25;
+        // 5th Monday 28? (Mondays 7,14,21,28: no 5th);
+        // ordinal 0 / -128 / 127 insert nothing. Repeated
+        // entries (hostile rule) change nothing.
+        let mut rule = RecurrenceRule::every(Frequency::Monthly, 1);
+        let entries = [
+            WeekdayRule::every(Weekday::Tue),
+            WeekdayRule::nth(-1, Weekday::Fri),
+            WeekdayRule::nth(5, Weekday::Mon),
+            WeekdayRule::nth(0, Weekday::Wed),
+            WeekdayRule::nth(-128, Weekday::Thu),
+            WeekdayRule::nth(127, Weekday::Sat),
+            WeekdayRule::nth(2, Weekday::Sun),
+        ];
+        rule.by_weekday = entries.repeat(1_000);
+        assert_eq!(
+            month_candidate_dates(
+                &rule.by_weekday,
+                &rule.by_month_day,
+                d(2026, 12, 1),
+                2026,
+                12
+            ),
+            vec![
+                d(2026, 12, 1),
+                d(2026, 12, 8),
+                d(2026, 12, 13),
+                d(2026, 12, 15),
+                d(2026, 12, 22),
+                d(2026, 12, 25),
+                d(2026, 12, 29),
+            ]
+        );
+        // Feb 2027 (28 days, starts Monday): last Monday 22,
+        // 4th Sunday 28, no 5th anything.
+        rule.by_weekday = vec![
+            WeekdayRule::nth(-1, Weekday::Mon),
+            WeekdayRule::nth(4, Weekday::Sun),
+            WeekdayRule::nth(5, Weekday::Mon),
+        ];
+        assert_eq!(
+            month_candidate_dates(&rule.by_weekday, &rule.by_month_day, d(2027, 2, 1), 2027, 2),
+            vec![d(2027, 2, 22), d(2027, 2, 28)]
+        );
+    }
+
+    #[test]
+    fn chief1111_month_candidates_intersection_and_repeats() {
+        // BYDAY x BYMONTHDAY intersect (RFC 5545 MONTHLY):
+        // Tuesdays of Dec 2026 are 1,8,15,22,29; month days
+        // {8, 15, -1=31} intersect to {8, 15}. Repeated
+        // hostile entries in both lists change nothing.
+        let byday = [WeekdayRule::every(Weekday::Tue)].repeat(10_000);
+        let bymonthday = [8i8, 15, -1].repeat(10_000);
+        assert_eq!(
+            month_candidate_dates(&byday, &bymonthday, d(2026, 12, 1), 2026, 12),
+            vec![d(2026, 12, 8), d(2026, 12, 15)]
+        );
+        // BYMONTHDAY alone, negative from month end.
+        assert_eq!(
+            month_candidate_dates(&[], &[-1, 1, -1], d(2027, 2, 1), 2027, 2),
+            vec![d(2027, 2, 1), d(2027, 2, 28)]
+        );
+        // Neither: DTSTART day, absent when the month is
+        // shorter (Jan 31 -> Feb).
+        assert_eq!(
+            month_candidate_dates(&[], &[], d(2027, 1, 31), 2027, 2),
+            Vec::<Date>::new()
+        );
     }
 
     #[test]
@@ -7198,5 +7353,28 @@ mod range_future_tests {
     fn orphan_future_tail_displays_standalone() {
         let store = store_with(vec![override_at(at(14, 9), at(14, 11), true)]);
         assert_eq!(titles(&store), vec!["2026-12-14 11:00 Standup (moved)"]);
+    }
+
+    #[test]
+    fn chief1241_describe_time_cap_and_named_sort() {
+        let mut rule = RecurrenceRule::new(Frequency::Daily);
+        rule.by_hour = (0..24).collect();
+        rule.by_minute = (0..60).collect();
+        assert!(
+            rule.describe().contains("at 1440 times of day"),
+            "{}",
+            rule.describe()
+        );
+        let mut named = RecurrenceRule::new(Frequency::Daily);
+        named.by_hour = vec![17, 9, 9];
+        assert!(
+            named.describe().contains("hours 09, 17"),
+            "{}",
+            named.describe()
+        );
+        // Invalid month yields no candidate dates, no panic.
+        let dtstart = Date::new(2026, 1, 15).unwrap();
+        assert!(month_candidate_dates(&[], &[], dtstart, 2026, 13).is_empty());
+        assert!(month_candidate_dates(&[], &[], dtstart, 2026, 0).is_empty());
     }
 }

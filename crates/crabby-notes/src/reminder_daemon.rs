@@ -199,7 +199,7 @@ impl ReminderLedger {
                 return Err("reminder-ledger line too long".into());
             }
             if let Some(rest) = line.strip_prefix("fired\t") {
-                let f: Vec<&str> = rest.split('\t').collect();
+                let f: Vec<&str> = rest.splitn(5, '\t').collect();
                 if f.len() != 4 {
                     return Err(format!("malformed fired line {line:?}"));
                 }
@@ -352,9 +352,16 @@ pub fn plan_tick(
     config: &ReminderDaemonConfig,
 ) -> TickPlan {
     let mut plan = TickPlan::default();
-    let mut due: Vec<DueReminder> = Vec::new();
-    let mut stale: Vec<DueReminder> = Vec::new();
-    for note in &store.notes {
+    // Lightweight (at, note_id, position) candidates
+    // first: materialising a DueReminder (title clone,
+    // and with excerpt opt-in a full markdown parse of
+    // the body) for every due note before sorting and
+    // truncating to the per-tick caps made one tick pay
+    // for the whole vault's due set to deliver at most
+    // MAX_PER_TICK + MAX_STALE_PER_TICK of them.
+    let mut due: Vec<(i64, Id, usize)> = Vec::new();
+    let mut stale: Vec<(i64, Id, usize)> = Vec::new();
+    for (position, note) in store.notes.iter().enumerate() {
         if note.trashed || note.archived {
             continue;
         }
@@ -376,29 +383,42 @@ pub fn plan_tick(
             plan.already_fired += 1;
             continue;
         }
-        let item = DueReminder {
-            note_id: note.id,
-            title: note.display_title().to_string(),
-            excerpt: config.include_excerpt.then(|| note.excerpt(160)),
-            at: reminder.at,
-            overdue_secs: now - reminder.at,
-            repeating: reminder.is_repeating(),
-        };
-        if item.overdue_secs > config.catch_up_secs {
-            stale.push(item);
+        if now - reminder.at > config.catch_up_secs {
+            stale.push((reminder.at, note.id, position));
         } else {
-            due.push(item);
+            due.push((reminder.at, note.id, position));
         }
     }
-    due.sort_by_key(|d| (d.at, d.note_id));
-    stale.sort_by_key(|d| (d.at, d.note_id));
+    // Same oldest-first order the materialised sort
+    // produced: (at, note_id), position only breaking
+    // exact ties between duplicate-id notes in store
+    // order, as the stable sort did.
+    due.sort_by_key(|&(at, note_id, position)| (at, note_id, position));
+    stale.sort_by_key(|&(at, note_id, position)| (at, note_id, position));
     if due.len() > config.max_per_tick {
         plan.deferred = due.len() - config.max_per_tick;
         due.truncate(config.max_per_tick);
     }
     stale.truncate(MAX_STALE_PER_TICK);
-    plan.due = due;
-    plan.stale = stale;
+    let materialise = |candidates: Vec<(i64, Id, usize)>| -> Vec<DueReminder> {
+        candidates
+            .into_iter()
+            .map(|(at, note_id, position)| {
+                let note = &store.notes[position];
+                let reminder = note.reminder.expect("candidate had a reminder");
+                DueReminder {
+                    note_id,
+                    title: note.display_title().to_string(),
+                    excerpt: config.include_excerpt.then(|| note.excerpt(160)),
+                    at,
+                    overdue_secs: now - at,
+                    repeating: reminder.is_repeating(),
+                }
+            })
+            .collect()
+    };
+    plan.due = materialise(due);
+    plan.stale = materialise(stale);
     plan
 }
 
@@ -639,17 +659,22 @@ pub fn run_tick(
         // reminders have long since been dealt with or gone
         // stale (a still-pending one would re-plan as stale,
         // not refire, once outside the catch-up window).
-        while ledger.entries.len() > MAX_LEDGER_ENTRIES {
-            let oldest = ledger
+        if ledger.entries.len() > MAX_LEDGER_ENTRIES {
+            // One sort instead of a full min-scan per
+            // removed entry (excess x entries at cap).
+            // (fired_at, key) order removes exactly the
+            // entries repeated min-by-fired_at over the
+            // BTreeMap removed: ties went to the smallest
+            // key first.
+            let excess = ledger.entries.len() - MAX_LEDGER_ENTRIES;
+            let mut by_age: Vec<(i64, (Id, i64))> = ledger
                 .entries
                 .iter()
-                .min_by_key(|(_, e)| e.fired_at)
-                .map(|(k, _)| *k);
-            match oldest {
-                Some(key) => {
-                    ledger.entries.remove(&key);
-                }
-                None => break,
+                .map(|(key, entry)| (entry.fired_at, *key))
+                .collect();
+            by_age.sort_unstable();
+            for (_, key) in by_age.into_iter().take(excess) {
+                ledger.entries.remove(&key);
             }
         }
         save_ledger(&ledger, store_path).map_err(|e| {
@@ -685,14 +710,12 @@ const MAX_LOCK_BYTES: u64 = 4 * 1024;
 
 fn read_lock_text(path: &Path) -> Option<String> {
     use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
+    let file = foundation::fs::open_regular_nonblocking(path, true).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(MAX_LOCK_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    file.take(MAX_LOCK_BYTES + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > MAX_LOCK_BYTES {
         return None;
     }
@@ -716,8 +739,7 @@ impl DaemonLock {
                     return Ok(DaemonLock { path, pid });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let holder =
-                        read_lock_text(&path).and_then(|t| t.trim().parse::<u32>().ok());
+                    let holder = read_lock_text(&path).and_then(|t| t.trim().parse::<u32>().ok());
                     let alive = holder
                         .map(|h| h == pid || Path::new(&format!("/proc/{h}")).exists())
                         .unwrap_or(false);
@@ -915,6 +937,47 @@ mod tests {
         assert_eq!(plan.pending_future, 1);
         assert_eq!(plan.next_due_at, Some(now + 3_600));
         assert!(plan.stale.is_empty());
+    }
+
+    #[test]
+    fn chief1011_plan_tick_caps_before_materialising() {
+        // Thousands due/stale, excerpt opt-in: plan keeps
+        // exactly the oldest capped entries with titles
+        // and excerpts, counts the deferred rest.
+        let now = 100_000_000;
+        let config = ReminderDaemonConfig {
+            catch_up_secs: 86_400,
+            max_per_tick: 3,
+            include_excerpt: true,
+            generic_title: false,
+        };
+        let mut notes = Vec::new();
+        for i in 0..5_000i64 {
+            notes.push(note(
+                (i + 1) as u64,
+                &format!("due {i}"),
+                Some(Reminder::once(now - 10_000 + i)),
+            ));
+        }
+        for i in 0..5_000i64 {
+            notes.push(note(
+                (10_000 + i) as u64,
+                &format!("stale {i}"),
+                Some(Reminder::once(now - 10_000_000 + i)),
+            ));
+        }
+        let store = store_with(notes);
+        let plan = plan_tick(&store, &ReminderLedger::default(), now, &config);
+        assert_eq!(plan.due.len(), 3);
+        assert_eq!(plan.deferred, 4_997);
+        assert_eq!(
+            plan.due.iter().map(|d| d.note_id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!(plan.due.iter().all(|d| d.excerpt.is_some()));
+        assert_eq!(plan.stale.len(), MAX_STALE_PER_TICK);
+        assert_eq!(plan.stale[0].note_id, 10_000);
+        assert_eq!(plan.stale[MAX_STALE_PER_TICK - 1].note_id, 10_999);
     }
 
     #[test]

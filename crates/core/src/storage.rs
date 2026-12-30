@@ -995,17 +995,7 @@ const SNAPSHOT_HEADER: &str = "crabby-storage-snapshot\t1";
 const MAX_SNAPSHOT_LINES: usize = 1_000_000;
 
 fn escape_field(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            _ => out.push(ch),
-        }
-    }
-    out
+    foundation::text::escape_field(value)
 }
 
 fn unescape_field(value: &str) -> Result<String, String> {

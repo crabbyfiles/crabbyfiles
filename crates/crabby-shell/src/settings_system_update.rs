@@ -103,11 +103,7 @@ impl ValidationError {
 }
 
 fn on_off(b: bool) -> &'static str {
-    if b {
-        "on"
-    } else {
-        "off"
-    }
+    foundation::text::on_off(b)
 }
 
 // ---------- About: device specs (real Linux readout) ----------
@@ -138,7 +134,8 @@ pub fn parse_os_release(text: &str) -> BTreeMap<String, String> {
     // Duplicate keys: first value wins (proof30), so an
     // appended ID/PRETTY_NAME cannot spoof the distro. An
     // empty first value still claims its key.
-    let mut seen: Vec<String> = Vec::new();
+    // Seen-set: unknown keys inserted too (quadratic Vec).
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -156,8 +153,8 @@ pub fn parse_os_release(text: &str) -> BTreeMap<String, String> {
         // os-release escapes \" \\ \$ \` inside double quotes.
         let v = v.replace("\\\"", "\"").replace("\\\\", "\\");
         let k = k.trim();
-        if !k.is_empty() && !seen.iter().any(|s| s == k) {
-            seen.push(k.to_string());
+        if !k.is_empty() && !seen.contains(k) {
+            seen.insert(k.to_string());
             if !v.is_empty() {
                 out.insert(k.to_string(), v);
             }
@@ -4386,5 +4383,26 @@ mod proof32_tests {
             "suse"
         );
         assert_eq!(distro_family("ID=arch\n"), "arch");
+    }
+}
+
+#[cfg(test)]
+mod chief1011_tests {
+    use super::*;
+
+    #[test]
+    fn chief1011_os_release_seen_set() {
+        // First value wins (empty first value still claims),
+        // unique-unknown-heavy input keeps every key.
+        let mut text = String::from("ID=first\nID=second\nEMPTY=\nEMPTY=later\n");
+        for i in 0..20_000 {
+            text.push_str(&format!("K{i}=v{i}\n"));
+        }
+        text.push_str("K0=evil\n");
+        let out = parse_os_release(&text);
+        assert_eq!(out.get("ID").map(|s| s.as_str()), Some("first"));
+        assert!(!out.contains_key("EMPTY"));
+        assert_eq!(out.get("K0").map(|s| s.as_str()), Some("v0"));
+        assert_eq!(out.len(), 20_001);
     }
 }

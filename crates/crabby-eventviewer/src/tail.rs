@@ -38,6 +38,12 @@ pub struct TailWatcher {
     /// symlink where the path was a plain file — is a swap and
     /// is refused BEFORE opening, so the target is never read.
     link_identity: Option<(u64, u64)>,
+    /// Canonical target path when the followed path was a
+    /// symlink at open. A swap-to-secret / swap-back race
+    /// restores the link identity, but the opened fd's
+    /// identity then differs from this target's — checked on
+    /// every poll so the secret is never read as a rotation.
+    link_target: Option<PathBuf>,
     /// Last consumed bytes (up to 4 KiB) before `offset`:
     /// copy-truncate-and-regrow past the offset keeps identity
     /// and length plausible, but the consumed prefix changes.
@@ -47,7 +53,7 @@ pub struct TailWatcher {
     discard_partial: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct TailBatch {
     pub events: Vec<Event>,
     /// True when rotation/truncation was detected this poll.
@@ -58,6 +64,20 @@ pub struct TailBatch {
     pub continued: bool,
     /// Input contained invalid UTF-8 (lossily replaced).
     pub lossy: bool,
+}
+
+/// Events carry log message text: Debug shows the count and
+/// flags only, never the events themselves.
+impl std::fmt::Debug for TailBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TailBatch")
+            .field("events", &self.events.len())
+            .field("rotated", &self.rotated)
+            .field("missing", &self.missing)
+            .field("continued", &self.continued)
+            .field("lossy", &self.lossy)
+            .finish()
+    }
 }
 
 /// Per-poll caps: one poll never emits more than this many
@@ -149,6 +169,26 @@ fn identity_owner(meta: &std::fs::Metadata) -> (Option<(u64, u64)>, Option<u32>)
     }
 }
 
+/// For a followed symlink, the opened fd must be the file the
+/// recorded canonical target names right now. This catches a
+/// swap-to-another-file / swap-back race that restores the
+/// link itself: the fd identity then differs from the
+/// target's, and the foreign file is refused unread. A legit
+/// rotation replacing the target at the same canonical path
+/// passes (both identities are the new file's).
+fn link_target_matches(path: &Path, target: &Path, fd_identity: Option<(u64, u64)>) -> bool {
+    if std::fs::canonicalize(path).ok().as_deref() != Some(target) {
+        return false;
+    }
+    match std::fs::metadata(target) {
+        Ok(meta) => {
+            let (identity, _) = identity_owner(&meta);
+            identity.is_none() || identity == fd_identity
+        }
+        Err(_) => false,
+    }
+}
+
 impl TailWatcher {
     /// Start following at end-of-file (only new lines), or from the
     /// start when `from_start` is set.
@@ -192,6 +232,22 @@ impl TailWatcher {
             ));
         }
         let (identity, owner) = identity_owner(&meta);
+        // Record and verify the symlink's canonical target:
+        // the fd must be that target, not a file swapped in
+        // and back out during the open.
+        let link_target = if plain {
+            None
+        } else {
+            let target = std::fs::canonicalize(path)
+                .map_err(|e| format!("cannot follow {}: {e}", display_path(path)))?;
+            if !link_target_matches(path, &target, identity) {
+                return Err(format!(
+                    "cannot follow {}: path changed during open; refusing",
+                    display_path(path)
+                ));
+            }
+            Some(target)
+        };
         let offset = if from_start { 0 } else { meta.len() };
         // Fingerprint the consumed prefix and note a mid-line
         // EOF so its completion is not emitted standalone.
@@ -214,6 +270,7 @@ impl TailWatcher {
             missing: false,
             next_id: 1,
             link_identity: link_id,
+            link_target,
             tail_bytes,
             discard_partial,
         })
@@ -291,6 +348,19 @@ impl TailWatcher {
                 "cannot follow {}: owner changed; refusing",
                 display_path(&self.path)
             ));
+        }
+        // Symlink target must still be the recorded canonical
+        // path and the fd must be that file: a repointed link
+        // (or swap-back race) is refused before any byte of
+        // the foreign target is read, never treated as a
+        // rotation into it.
+        if let Some(target) = &self.link_target {
+            if !link_target_matches(&self.path, target, identity) {
+                return Err(format!(
+                    "cannot follow {}: symlink target changed; refusing",
+                    display_path(&self.path)
+                ));
+            }
         }
         // Work on locals; commit to self only at the end.
         let mut offset = self.offset;
@@ -435,7 +505,8 @@ impl TailWatcher {
         // Logical stream position of data[0]: the held partial
         // was already consumed from the file, so it sits just
         // before `offset`.
-        let base = offset - partial.len() as u64;
+        let partial_len = partial.len();
+        let base = offset - partial_len as u64;
         let mut data = partial;
         data.extend_from_slice(&buf);
         // Cap complete lines: cut after the MAX_POLL_LINES-th
@@ -463,8 +534,10 @@ impl TailWatcher {
             }
         };
         let complete_len = complete_bytes.len();
-        let lossy =
-            std::str::from_utf8(&complete_bytes).is_err() || std::str::from_utf8(&rest).is_err();
+        // Lossy covers only bytes emitted this poll: a held
+        // partial ending mid-UTF-8-sequence is not lossy, it
+        // decodes whole when the rest arrives.
+        let mut lossy = std::str::from_utf8(&complete_bytes).is_err();
         let mut complete = String::from_utf8_lossy(&complete_bytes).into_owned();
         // A never-terminated line must not grow without bound
         // across polls: flush MAX_PARTIAL-sized chunks as events
@@ -486,6 +559,7 @@ impl TailWatcher {
                 // rather than retain the partial unbounded.
                 cut = MAX_PARTIAL;
             }
+            lossy |= std::str::from_utf8(&rest[..cut]).is_err();
             complete.push_str(&String::from_utf8_lossy(&rest[..cut]));
             complete.push_str(" \u{2026}[continued]\n");
             continued = true;
@@ -508,9 +582,16 @@ impl TailWatcher {
             e.id = next_id;
             next_id = next_id.saturating_add(1);
         }
-        // Fingerprint the consumed stream tail.
-        let consumed = &data_snapshot[..(new_offset - base) as usize];
-        tail_bytes.extend_from_slice(consumed);
+        // Fingerprint the consumed stream tail: only the
+        // bytes past the previously held partial are new to
+        // the fingerprint. Extending with the whole consumed
+        // span duplicated the partial in `tail_bytes`, so the
+        // next poll's prefix check mismatched the file and
+        // spuriously rotated (re-emitting from the start)
+        // after any partial line completed.
+        let consumed_len = (new_offset - base) as usize;
+        let fresh = &data_snapshot[partial_len.min(consumed_len)..consumed_len];
+        tail_bytes.extend_from_slice(fresh);
         if tail_bytes.len() > 4096 {
             tail_bytes.drain(..tail_bytes.len() - 4096);
         }
@@ -803,6 +884,123 @@ mod hardening_tests {
         assert!(b.rotated, "(dev,ino) change detected at same size");
         assert_eq!(b.events.len(), 1);
         assert!(b.events[0].message.contains("bbbb"));
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+    use std::io::Write as _;
+
+    fn tmp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "crabby-ev-tail-depth2-{}-{name}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    fn append(p: &Path, bytes: &[u8]) {
+        let mut f = std::fs::OpenOptions::new().append(true).open(p).unwrap();
+        f.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn partial_completion_does_not_spuriously_rotate_next_poll() {
+        let p = tmp("partial-rotate");
+        std::fs::write(&p, "host app[1]: first\npartial").unwrap();
+        let mut w = TailWatcher::open(&p, "file:test", true).unwrap();
+        assert_eq!(w.poll().unwrap().events.len(), 1);
+        append(&p, b" completed\n");
+        let b = w.poll().unwrap();
+        assert_eq!(b.events.len(), 1);
+        assert!(!b.rotated);
+        // The fingerprint must still match the file prefix:
+        // the next append is a plain append, not a rotation
+        // re-emitting every line from the start.
+        append(&p, b"host app[1]: third\n");
+        let b = w.poll().unwrap();
+        assert!(!b.rotated, "spurious rotation after partial completion");
+        assert_eq!(b.events.len(), 1);
+        assert!(
+            b.events[0].message.contains("third"),
+            "{}",
+            b.events[0].message
+        );
+        assert_eq!(b.events[0].id, 3);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn split_utf8_partial_is_not_lossy() {
+        let p = tmp("lossy");
+        std::fs::write(&p, b"").unwrap();
+        let mut w = TailWatcher::open(&p, "file:test", true).unwrap();
+        append(&p, b"caf\xc3");
+        let b = w.poll().unwrap();
+        assert!(b.events.is_empty());
+        assert!(!b.lossy, "held split sequence is not lossy");
+        append(&p, b"\xa9 open\n");
+        let b = w.poll().unwrap();
+        assert!(!b.lossy);
+        assert!(b.events[0].message.contains("café open"));
+        // Genuinely invalid bytes in an emitted line are lossy.
+        append(&p, b"bad \xff byte\n");
+        let b = w.poll().unwrap();
+        assert!(b.lossy);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_repoint_refused_but_target_rotation_followed() {
+        let target = tmp("link-target");
+        let other = tmp("link-other");
+        let link = tmp("link");
+        std::fs::write(&target, "host app[1]: original\n").unwrap();
+        std::fs::write(&other, "host app[1]: redirected secret\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut w = TailWatcher::open(&link, "file:test", true).unwrap();
+        assert_eq!(w.poll().unwrap().events.len(), 1);
+        // Repointing the link at another file is refused
+        // unread, state unchanged.
+        let saved_link = tmp("link-saved");
+        std::fs::rename(&link, &saved_link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert!(w.poll().is_err(), "repointed symlink refused");
+        // Restoring the original link (same inode) resumes.
+        std::fs::remove_file(&link).unwrap();
+        std::fs::rename(&saved_link, &link).unwrap();
+        append(&target, b"host app[1]: appended\n");
+        let b = w.poll().unwrap();
+        assert!(!b.rotated);
+        assert_eq!(b.events.len(), 1);
+        assert!(b.events[0].message.contains("appended"));
+        // Rotating the target at the same canonical path
+        // (new inode) is followed as a rotation.
+        let replacement = tmp("link-replacement");
+        std::fs::write(&replacement, "host app[1]: rotated\n").unwrap();
+        std::fs::rename(&replacement, &target).unwrap();
+        let b = w.poll().unwrap();
+        assert!(b.rotated);
+        assert_eq!(b.events.len(), 1);
+        assert!(b.events[0].message.contains("rotated"));
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_file(&other);
+    }
+
+    #[test]
+    fn tail_batch_debug_redacts_events() {
+        let p = tmp("debug");
+        std::fs::write(&p, "host app[1]: SECRETVALUE\n").unwrap();
+        let mut w = TailWatcher::open(&p, "file:test", true).unwrap();
+        let b = w.poll().unwrap();
+        let dbg = format!("{b:?}");
+        assert!(!dbg.contains("SECRETVALUE"), "{dbg}");
+        assert!(dbg.contains("events: 1"), "{dbg}");
         let _ = std::fs::remove_file(&p);
     }
 }

@@ -4529,7 +4529,7 @@ impl AgentApi {
         self.read_gate("catalog_check", now)?;
         let job = self.job(job_id)?.clone();
         let report = crate::catalog_consistency(&job);
-        let lines = crate::catalog_report_lines(&job);
+        let lines = crate::catalog_report_lines_for(&job, &report);
         self.log(
             now,
             "catalog_check",

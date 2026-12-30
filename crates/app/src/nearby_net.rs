@@ -11,7 +11,7 @@ use crabby_core::nearby::{
     PairingInfo, PinGuard, RecordData, TransferControl, TransferHeader, TrustAssessment,
     TrustStore, FRAME_HEADER, FRAME_REJECT,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -490,10 +490,18 @@ pub(crate) fn devices_from_packet(packet: &DnsPacket, from: SocketAddr) -> Vec<D
     let mut srv: HashMap<&str, (u16, &str)> = HashMap::new();
     let mut txt: HashMap<&str, &std::collections::BTreeMap<String, String>> = HashMap::new();
     let mut addrs: HashMap<&str, Ipv4Addr> = HashMap::new();
+    // Duplicate PTR instances are preserved (each becomes a
+    // device, as before); the companion set only answers
+    // "already listed?" for the bare-SRV pass below, which a
+    // hostile packet could otherwise make quadratic.
     let mut instances: Vec<&str> = Vec::new();
+    let mut listed: HashSet<&str> = HashSet::new();
     for rec in &records {
         match &rec.data {
-            RecordData::Ptr(instance) => instances.push(instance.as_str()),
+            RecordData::Ptr(instance) => {
+                listed.insert(instance.as_str());
+                instances.push(instance.as_str());
+            }
             RecordData::Srv { port, target, .. } => {
                 srv.insert(rec.name.as_str(), (*port, target.as_str()));
             }
@@ -508,7 +516,7 @@ pub(crate) fn devices_from_packet(packet: &DnsPacket, from: SocketAddr) -> Vec<D
     }
     // Also accept bare SRV+TXT announcements without a PTR.
     for name in srv.keys() {
-        if !instances.contains(name) {
+        if listed.insert(name) {
             instances.push(name);
         }
     }
@@ -784,6 +792,47 @@ mod tests {
         let _ = TcpStream::connect(addr);
         let _ = handle.join();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief2141_devices_duplicate_ptr_preserved_bare_srv_once() {
+        use crabby_core::nearby::DnsRecord;
+        let rec = |name: &str, data: RecordData| DnsRecord {
+            name: name.to_string(),
+            rtype: 0,
+            class: 1,
+            ttl: 120,
+            data,
+        };
+        let srv = |port: u16, target: &str| RecordData::Srv {
+            priority: 0,
+            weight: 0,
+            port,
+            target: target.to_string(),
+        };
+        // Duplicate PTR instances each become a device (as
+        // before); the bare SRV instance is appended once and
+        // the PTR-listed one is not re-appended.
+        let packet = DnsPacket {
+            answers: vec![
+                rec("_crabby._tcp.local", RecordData::Ptr("alpha._crabby._tcp.local".into())),
+                rec("_crabby._tcp.local", RecordData::Ptr("alpha._crabby._tcp.local".into())),
+                rec("alpha._crabby._tcp.local", srv(5001, "alpha.local")),
+                rec("beta._crabby._tcp.local", srv(5002, "beta.local")),
+                rec("alpha.local", RecordData::A(Ipv4Addr::new(192, 168, 1, 10))),
+                rec("beta.local", RecordData::A(Ipv4Addr::new(192, 168, 1, 11))),
+            ],
+            ..Default::default()
+        };
+        let from: SocketAddr = "10.0.0.9:5353".parse().unwrap();
+        let devices = devices_from_packet(&packet, from);
+        assert_eq!(devices.len(), 3, "{devices:?}");
+        assert_eq!(devices[0].name, "alpha");
+        assert_eq!(devices[1].name, "alpha");
+        assert_eq!(devices[0].addr.to_string(), "192.168.1.10:5001");
+        assert_eq!(devices[2].name, "beta");
+        assert_eq!(devices[2].addr.to_string(), "192.168.1.11:5002");
+        assert!(devices_from_packet(&DnsPacket::default(), from).is_empty());
     }
 
     #[test]

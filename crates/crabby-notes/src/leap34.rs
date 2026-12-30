@@ -11,21 +11,17 @@
 //! apply, trashed notes are never counted or edited, and
 //! nothing is deleted by any function here.
 
-use crate::links::{backlinks, broken_links, orphan_notes, parse_wiki_links};
+use crate::links::{broken_links, orphan_notes, parse_wiki_links};
 use crate::markdown::checklist;
 use crate::model::{Id, Store};
-use std::collections::BTreeMap;
+use crate::search::fold_case;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const MAX_HEALTH_ROWS: usize = 500;
 pub const STALE_DAYS: i64 = 180;
 
 fn clean(s: &str, max: usize) -> String {
-    s.chars()
-        .filter(|c| !c.is_control())
-        .take(max)
-        .collect::<String>()
-        .trim()
-        .to_string()
+    foundation::text::clean_line(s, max)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -86,6 +82,10 @@ impl NoteHealth {
 pub fn note_health(store: &Store, now: i64) -> NoteHealth {
     let live: Vec<_> = store.notes.iter().filter(|n| !n.trashed).collect();
     let orphans: Vec<Id> = orphan_notes(store);
+    // Membership is checked once per live note below; a Vec
+    // `contains` made note_health quadratic in vault size
+    // when most notes are orphans.
+    let orphan_set: HashSet<Id> = orphans.iter().copied().collect();
     let broken = broken_links(store);
     let mut titles: BTreeMap<String, Vec<Id>> = BTreeMap::new();
     for note in &live {
@@ -105,85 +105,107 @@ pub fn note_health(store: &Store, now: i64) -> NoteHealth {
         duplicate_title_groups: dup_groups.len(),
         ..Default::default()
     };
-    let push =
-        |health: &mut NoteHealth, id: Id, title: &str, verdict: &'static str, detail: String| {
-            if health.rows.len() < MAX_HEALTH_ROWS {
-                health.rows.push(HealthRow {
-                    note_id: id,
-                    title: clean(title, 160),
-                    verdict,
-                    detail,
-                });
-            }
-        };
+    // Detail is formatted lazily: past the row cap the
+    // counts above still accumulate, but formatting a
+    // detail string (and, below, resolving titles) for
+    // rows that will be discarded made a hostile vault
+    // pay per-issue work for a 500-row report.
+    fn push(
+        health: &mut NoteHealth,
+        id: Id,
+        title: &str,
+        verdict: &'static str,
+        detail: impl FnOnce() -> String,
+    ) {
+        if health.rows.len() < MAX_HEALTH_ROWS {
+            health.rows.push(HealthRow {
+                note_id: id,
+                title: clean(title, 160),
+                verdict,
+                detail: detail(),
+            });
+        }
+    }
     for note in &live {
-        let age_days = (now - note.updated_at).max(0) / 86_400;
+        let age_days = now.saturating_sub(note.updated_at).max(0) / 86_400;
         if age_days >= STALE_DAYS && !note.archived {
             health.stale_notes += 1;
-            push(
-                &mut health,
-                note.id,
-                &note.title,
-                "stale",
-                format!("not edited in {age_days} day(s)"),
-            );
+            push(&mut health, note.id, &note.title, "stale", || {
+                format!("not edited in {age_days} day(s)")
+            });
         }
         if note.tags.is_empty() {
             health.untagged_notes += 1;
         }
         if note.body.trim().is_empty() {
             health.empty_notes += 1;
-            push(
-                &mut health,
-                note.id,
-                &note.title,
-                "empty",
-                "no body text".into(),
-            );
+            push(&mut health, note.id, &note.title, "empty", || {
+                "no body text".into()
+            });
         }
         if note.notebook_id.is_none() {
             health.unfiled_notes += 1;
         }
-        if orphans.contains(&note.id) {
-            push(
-                &mut health,
-                note.id,
-                &note.title,
-                "orphan",
-                "no inbound or outbound wiki links".into(),
-            );
+        if orphan_set.contains(&note.id) {
+            push(&mut health, note.id, &note.title, "orphan", || {
+                "no inbound or outbound wiki links".into()
+            });
         }
     }
-    for (title, ids) in dup_groups {
+    // No counts accumulate in these two loops, so stop
+    // once the row cap is full instead of walking (and
+    // title-resolving) every remaining issue.
+    'dup: for (title, ids) in dup_groups {
         for id in ids {
-            push(
-                &mut health,
-                *id,
-                title,
-                "duplicate-title",
+            if health.rows.len() >= MAX_HEALTH_ROWS {
+                break 'dup;
+            }
+            push(&mut health, *id, title, "duplicate-title", || {
                 format!(
                     "{} notes share this title; wiki links to it are ambiguous",
                     ids.len()
-                ),
-            );
+                )
+            });
         }
     }
-    for (target, _resolution, sources) in &broken {
-        if let Some(first) = sources.first() {
-            let title = store
-                .note(*first)
-                .map(|n| n.title.clone())
-                .unwrap_or_default();
-            push(
-                &mut health,
-                *first,
-                &title,
-                "broken-link",
-                format!(
-                    "[[{target}]] resolves to no note ({} source(s))",
-                    sources.len()
-                ),
-            );
+    if health.rows.len() < MAX_HEALTH_ROWS && !broken.is_empty() {
+        // Resolve titles only for the source notes whose
+        // rows will actually be emitted (at most the
+        // remaining row slots): indexing every note's
+        // title for as little as one remaining slot made
+        // the report pay vault-size hashing/allocation,
+        // while `store.note()` per target was targets x
+        // notes. One scan collects the needed first
+        // titles (first match wins, as the scan did) and
+        // stops once all are found.
+        let remaining = MAX_HEALTH_ROWS - health.rows.len();
+        let needed: HashSet<Id> = broken
+            .iter()
+            .filter_map(|(_, _, sources)| sources.first().copied())
+            .take(remaining)
+            .collect();
+        let mut title_by_id: HashMap<Id, &str> = HashMap::with_capacity(needed.len());
+        for note in &store.notes {
+            if needed.contains(&note.id) {
+                title_by_id.entry(note.id).or_insert(note.title.as_str());
+                if title_by_id.len() == needed.len() {
+                    break;
+                }
+            }
+        }
+        for (target, _resolution, sources) in &broken {
+            if health.rows.len() >= MAX_HEALTH_ROWS {
+                break;
+            }
+            if let Some(first) = sources.first() {
+                let title = title_by_id.get(first).copied().unwrap_or_default();
+                push(&mut health, *first, title, "broken-link", || {
+                    format!(
+                        "[[{target}]] resolves to no note ({} source(s))",
+                        sources.len()
+                    )
+                });
+            }
         }
     }
     health
@@ -240,34 +262,86 @@ pub fn tag_counts(store: &Store) -> BTreeMap<String, usize> {
 pub fn tag_merge_suggestions(store: &Store) -> Vec<TagMergeSuggestion> {
     let counts = tag_counts(store);
     let tags: Vec<&String> = counts.keys().collect();
-    let mut out = Vec::new();
-    for i in 0..tags.len() {
-        for j in (i + 1)..tags.len() {
-            let (a, b) = (tags[i], tags[j]);
-            let norm = |t: &str| t.replace(['-', '_'], "");
-            let reason = if norm(a) == norm(b) {
-                Some("separator variant".to_string())
-            } else if format!("{a}s") == *b || format!("{b}s") == *a {
-                Some("plural/singular variant".to_string())
-            } else if a.len() >= 4 && b.len() >= 4 && levenshtein(a, b) == 1 {
-                Some("edit distance 1 (likely typo)".to_string())
-            } else {
-                None
-            };
-            if let Some(reason) = reason {
-                let (from, to) = if counts[a] <= counts[b] {
-                    (a, b)
-                } else {
-                    (b, a)
-                };
-                out.push(TagMergeSuggestion {
-                    from_tag: from.clone(),
-                    to_tag: to.clone(),
-                    from_notes: counts[from],
-                    to_notes: counts[to],
-                    reason,
-                });
+    // Candidate pairs only, instead of comparing every pair of
+    // distinct tags (millions of norm allocations + full
+    // Levenshtein DP at a few thousand tags). Each rule below
+    // indexes exactly the pairs it can match, and candidates
+    // are then judged by the original rules in the original
+    // precedence, so the output is unchanged:
+    // - separator variant: same norm with `-`/`_` removed;
+    // - plural/singular: one tag is the other plus `s`;
+    // - edit distance 1: the tags share a single-deletion
+    //   variant (or one is a deletion variant of the other).
+    let mut candidates: std::collections::BTreeSet<(usize, usize)> = Default::default();
+    let mut add_pair =
+        |candidates: &mut std::collections::BTreeSet<(usize, usize)>, i: usize, j: usize| {
+            if i != j {
+                candidates.insert((i.min(j), i.max(j)));
             }
+        };
+    let index_of: HashMap<&str, usize> = tags
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.as_str(), i))
+        .collect();
+    let mut by_norm: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_deletion: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, tag) in tags.iter().enumerate() {
+        by_norm
+            .entry(tag.replace(['-', '_'], ""))
+            .or_default()
+            .push(i);
+        if let Some(&j) = index_of.get(format!("{tag}s").as_str()) {
+            add_pair(&mut candidates, i, j);
+        }
+        if tag.len() >= 4 {
+            by_deletion.entry((*tag).clone()).or_default().push(i);
+            for (pos, ch) in tag.char_indices() {
+                let mut variant = String::with_capacity(tag.len() - ch.len_utf8());
+                variant.push_str(&tag[..pos]);
+                variant.push_str(&tag[pos + ch.len_utf8()..]);
+                by_deletion.entry(variant).or_default().push(i);
+            }
+        }
+    }
+    for bucket in by_norm.values().chain(by_deletion.values()) {
+        for x in 0..bucket.len() {
+            for y in (x + 1)..bucket.len() {
+                add_pair(&mut candidates, bucket[x], bucket[y]);
+            }
+        }
+    }
+    // Separator-stripped forms were already built for the
+    // candidate index; rebuild the per-tag vec once instead
+    // of re-replacing both tags per candidate pair, and test
+    // the plural rule by suffix instead of formatting.
+    let norms: Vec<String> = tags.iter().map(|t| t.replace(['-', '_'], "")).collect();
+    let mut out = Vec::new();
+    for (i, j) in candidates {
+        let (a, b) = (tags[i], tags[j]);
+        let reason = if norms[i] == norms[j] {
+            Some("separator variant".to_string())
+        } else if b.strip_suffix('s') == Some(a.as_str()) || a.strip_suffix('s') == Some(b.as_str())
+        {
+            Some("plural/singular variant".to_string())
+        } else if a.len() >= 4 && b.len() >= 4 && levenshtein(a, b) == 1 {
+            Some("edit distance 1 (likely typo)".to_string())
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            let (from, to) = if counts[a] <= counts[b] {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            out.push(TagMergeSuggestion {
+                from_tag: from.clone(),
+                to_tag: to.clone(),
+                from_notes: counts[from],
+                to_notes: counts[to],
+                reason,
+            });
         }
     }
     out.sort_by(|x, y| {
@@ -327,16 +401,60 @@ impl HubNote {
 }
 
 /// Most-linked notes (inbound + outbound), ties by title.
+///
+/// One pass over the vault: build the folded-title index once,
+/// parse each live body once, and credit each distinct resolved
+/// target once per source note. Calling `backlinks` per note
+/// instead rebuilt the title index and reparsed every body for
+/// every note -- O(notes * vault) even for a top-3 query, on a
+/// store that may hold 200_000 notes. Semantics match
+/// `backlinks`: trashed notes neither appear nor count as
+/// sources, ambiguous titles get no inbound credit, repeat
+/// mentions from one source count once, and self-links (by id)
+/// do not count. Positions, not ids, key the counts so rows
+/// sharing an id keep their separate tallies.
 pub fn hub_notes(store: &Store, limit: usize) -> Vec<HubNote> {
+    let mut by_title: HashMap<String, Vec<usize>> = HashMap::new();
+    for (pos, note) in store.notes.iter().enumerate() {
+        if !note.trashed {
+            by_title
+                .entry(fold_case(note.display_title().trim()))
+                .or_default()
+                .push(pos);
+        }
+    }
+    let mut inbound = vec![0usize; store.notes.len()];
+    let mut outbound = vec![0usize; store.notes.len()];
+    for (pos, note) in store.notes.iter().enumerate() {
+        if note.trashed {
+            continue;
+        }
+        let links = parse_wiki_links(&note.body);
+        outbound[pos] = links.len();
+        let mut targets: HashSet<usize> = HashSet::new();
+        for link in &links {
+            if let Some(positions) = by_title.get(&fold_case(link.target.trim())) {
+                if positions.len() == 1 {
+                    targets.insert(positions[0]);
+                }
+            }
+        }
+        for target in targets {
+            if store.notes[target].id != note.id {
+                inbound[target] += 1;
+            }
+        }
+    }
     let mut hubs: Vec<HubNote> = store
         .notes
         .iter()
-        .filter(|n| !n.trashed)
-        .map(|n| HubNote {
+        .enumerate()
+        .filter(|(_, n)| !n.trashed)
+        .map(|(pos, n)| HubNote {
             note_id: n.id,
             title: clean(n.display_title(), 160),
-            inbound: backlinks(store, n.id).len(),
-            outbound: parse_wiki_links(&n.body).len(),
+            inbound: inbound[pos],
+            outbound: outbound[pos],
         })
         .filter(|h| h.inbound + h.outbound > 0)
         .collect();
@@ -457,9 +575,183 @@ mod tests {
     }
 
     #[test]
+    fn hub_notes_counts_distinct_sources_once_and_skips_ambiguous_and_trashed() {
+        let mut store = demo_store(0);
+        let template = store.notes[0].clone();
+        store.notes.clear();
+        // (id, title, body, archived, trashed)
+        for (id, title, body, archived, trashed) in [
+            (
+                1,
+                "Alpha",
+                "[[Beta]] [[Beta]] [[Alpha]] [[Missing]]",
+                false,
+                false,
+            ),
+            (2, "Beta", "[[Alpha]]", false, false),
+            (3, "Gamma", "[[Alpha]] [[Dup]]", true, false),
+            (4, "Dup", "", false, false),
+            (5, "Dup", "[[Alpha]]", false, false),
+            (6, "Trashed", "[[Alpha]] [[Beta]]", false, true),
+        ] {
+            let mut note = template.clone();
+            note.id = id;
+            note.title = title.into();
+            note.body = body.into();
+            note.archived = archived;
+            note.trashed = trashed;
+            store.notes.push(note);
+        }
+        let got: Vec<(Id, usize, usize)> = hub_notes(&store, 10)
+            .iter()
+            .map(|h| (h.note_id, h.inbound, h.outbound))
+            .collect();
+        // Alpha: inbound from Beta + archived Gamma + Dup#5 (the
+        // trashed source and the self-link do not count), 4 links
+        // out. Beta: Alpha counts once despite two mentions.
+        // Ambiguous "Dup" gets no inbound; Dup#4 (0 + 0) is absent.
+        assert_eq!(got, vec![(1, 3, 4), (2, 1, 1), (3, 0, 2), (5, 0, 1)]);
+    }
+
+    #[test]
+    fn hub_notes_large_vault_is_single_pass() {
+        // Regression: hub_notes used to call backlinks() once per
+        // note, and each call rebuilt the title index and reparsed
+        // every body in the vault -- O(notes * vault) for a top-3
+        // query, on a store that may hold 200_000 notes. A ring of
+        // 4_000 notes made that 16M body parses; one pass over the
+        // vault answers it directly.
+        let mut store = demo_store(0);
+        let template = store.notes[0].clone();
+        store.notes.clear();
+        let n = 4_000usize;
+        for i in 0..n {
+            let mut note = template.clone();
+            note.id = (i + 1) as Id;
+            note.title = format!("Note {i}");
+            note.body = format!("[[Note {}]] {}", (i + 1) % n, "padding ".repeat(32));
+            note.archived = false;
+            note.trashed = false;
+            store.notes.push(note);
+        }
+        let hubs = hub_notes(&store, 3);
+        assert_eq!(hubs.len(), 3);
+        assert!(hubs.iter().all(|h| h.inbound == 1 && h.outbound == 1));
+    }
+
+    #[test]
     fn levenshtein_basics() {
         assert_eq!(levenshtein("project", "projct"), 1);
         assert_eq!(levenshtein("abc", "abc"), 0);
         assert!(levenshtein("abc", "xyz") >= 3);
+    }
+
+    #[test]
+    fn tag_merge_suggestions_large_tag_set() {
+        // Regression seed: tag_merge_suggestions compared every
+        // pair of distinct tags (allocating both separator norms
+        // per pair and running full Levenshtein DP), so a vault
+        // with a few thousand distinct tags paid millions of
+        // pair checks. Planted near-duplicates must still be
+        // found among 3_000 unrelated same-length tags.
+        let mut store = demo_store(0);
+        let template = store.notes[0].clone();
+        store.notes.clear();
+        for i in 0..3_000usize {
+            let mut note = template.clone();
+            note.id = (i + 1) as Id;
+            note.title = format!("Note {i}");
+            note.body = "x".into();
+            note.tags = vec![format!(
+                "tag{:010x}",
+                (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            )];
+            note.archived = false;
+            note.trashed = false;
+            store.notes.push(note);
+        }
+        for (id, tag) in [(9_001, "project"), (9_002, "projects"), (9_003, "proj-ect")] {
+            let mut note = template.clone();
+            note.id = id;
+            note.title = format!("Planted {id}");
+            note.body = "x".into();
+            note.tags = vec![tag.into()];
+            note.archived = false;
+            note.trashed = false;
+            store.notes.push(note);
+        }
+        let suggestions = tag_merge_suggestions(&store);
+        assert!(suggestions.iter().any(|s| {
+            (s.from_tag == "projects" && s.to_tag == "project")
+                || (s.from_tag == "project" && s.to_tag == "projects")
+        }));
+        assert!(suggestions.iter().any(|s| {
+            (s.from_tag == "proj-ect" && s.to_tag == "project")
+                || (s.from_tag == "project" && s.to_tag == "proj-ect")
+        }));
+    }
+
+    #[test]
+    fn note_health_large_orphan_vault() {
+        // Regression seed: note_health checked
+        // `orphans.contains(&note.id)` (linear Vec scan) for
+        // every live note, quadratic in vault size when most
+        // notes are orphans.
+        let mut store = demo_store(0);
+        let template = store.notes[0].clone();
+        store.notes.clear();
+        let n = 30_000usize;
+        for i in 0..n {
+            let mut note = template.clone();
+            note.id = (i + 1) as Id;
+            note.title = format!("Note {i}");
+            note.body = "x".into();
+            note.tags = vec!["t".into()];
+            note.archived = false;
+            note.trashed = false;
+            note.updated_at = 0;
+            store.notes.push(note);
+        }
+        let health = note_health(&store, 0);
+        assert_eq!(health.live_notes, n);
+        assert_eq!(health.orphan_notes, n);
+        assert_eq!(health.rows.len(), MAX_HEALTH_ROWS);
+    }
+
+    #[test]
+    fn chief0741_note_health_broken_links_cap_and_first_title() {
+        // Broken-link rows resolve titles through a
+        // first-match index and stop at the row cap;
+        // counts still cover every target. A duplicate
+        // note id yields the first note's title.
+        let mut store = Store::new();
+        let first = store.create_note("First Title", "[[missing-0]]", None, 0);
+        store.create_note("Second Title", "x", None, 0);
+        store.notes[1].id = first;
+        let mut body = String::new();
+        for i in 0..2_000 {
+            body.push_str(&format!("[[missing-{i}]] "));
+        }
+        let source = store.create_note("Source", &body, None, 0);
+        for note in &mut store.notes {
+            note.tags = vec!["t".into()];
+            note.updated_at = 0;
+        }
+        let health = note_health(&store, 0);
+        assert_eq!(health.broken_link_targets, 2_000);
+        assert_eq!(health.rows.len(), MAX_HEALTH_ROWS);
+        let broken: Vec<_> = health
+            .rows
+            .iter()
+            .filter(|r| r.verdict == "broken-link")
+            .collect();
+        assert!(!broken.is_empty());
+        assert!(broken
+            .iter()
+            .all(|r| r.note_id == source || r.note_id == first));
+        // The missing-0 row sources from the first note.
+        assert!(broken
+            .iter()
+            .any(|r| r.note_id == first && r.title == "First Title"));
     }
 }

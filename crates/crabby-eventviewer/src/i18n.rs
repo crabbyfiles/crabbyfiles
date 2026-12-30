@@ -27,7 +27,13 @@ impl Locale {
             return None;
         }
         let (main, modifier) = match s.split_once('@') {
-            Some((m, mo)) if !mo.is_empty() && mo.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+            // Modifier is a word (euro, latin, ...): letters
+            // only, so `fr@1` / `fr@euro.utf8` fail closed.
+            Some((m, mo))
+                if !mo.is_empty()
+                    && mo.len() <= 16
+                    && mo.bytes().all(|b| b.is_ascii_alphabetic()) =>
+            {
                 (m, Some(mo))
             }
             Some(_) => return None,
@@ -35,8 +41,15 @@ impl Locale {
         };
         let _ = modifier;
         let (main, codeset) = match main.split_once('.') {
+            // Codeset (UTF-8, ISO8859-1, ...): starts
+            // alphanumeric, no leading/trailing/double '-'.
             Some((m, cs))
-                if !cs.is_empty() && cs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') =>
+                if !cs.is_empty()
+                    && cs.len() <= 16
+                    && cs.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+                    && cs.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
+                    && !cs.contains("--")
+                    && cs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') =>
             {
                 (m, Some(cs))
             }
@@ -46,8 +59,17 @@ impl Locale {
         let _ = codeset;
         let mut parts = main.split(['-', '_']);
         let lang = parts.next()?;
+        if lang.len() < 2 || lang.len() > 3 || !lang.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
         if let Some(region) = parts.next() {
-            if region.len() < 2 || region.len() > 8 || parts.next().is_some() {
+            // Region is ISO alpha-2 or UN M.49 numeric-3
+            // (es-419); `en-1`, `en-12345678`, `en-a1` are
+            // not locales and must not resolve as English-
+            // by-accident while claiming a region.
+            let region_ok = (region.len() == 2 && region.bytes().all(|b| b.is_ascii_alphabetic()))
+                || (region.len() == 3 && region.bytes().all(|b| b.is_ascii_digit()));
+            if !region_ok || parts.next().is_some() {
                 return None;
             }
         }
@@ -66,19 +88,18 @@ impl Locale {
     /// NOT fall through to a lower-precedence variable.
     #[cfg(test)]
     fn resolve<'a>(values: impl IntoIterator<Item = Option<&'a str>>) -> Locale {
-        for value in values {
-            if let Some(v) = value.filter(|v| !v.trim().is_empty()) {
-                return Locale::parse(v).unwrap_or(Locale::En);
-            }
-        }
-        Locale::En
+        Locale::resolve_os(values.into_iter().map(|v| v.map(std::ffi::OsString::from)))
     }
-    pub fn from_env() -> Locale {
-        // var_os: a set-but-non-UTF-8 variable is present and
-        // decisive (resolves to English), not "unset" falling
-        // through to a lower-precedence locale.
-        for var in ["CRABBY_EV_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Some(v) = std::env::var_os(var) {
+    /// The one resolution implementation (the &str form above
+    /// is a test shim over it, so they cannot drift).
+    /// var_os: a set-but-non-UTF-8 variable is present and
+    /// decisive (resolves to English), not "unset" falling
+    /// through to a lower-precedence locale. Whitespace-only
+    /// counts as unset; padded-but-nonempty is decisive and
+    /// fails parse, resolving to English.
+    fn resolve_os(values: impl IntoIterator<Item = Option<std::ffi::OsString>>) -> Locale {
+        for value in values {
+            if let Some(v) = value {
                 if v.to_str().is_some_and(|t| t.trim().is_empty()) {
                     continue;
                 }
@@ -86,6 +107,13 @@ impl Locale {
             }
         }
         Locale::En
+    }
+    pub fn from_env() -> Locale {
+        Locale::resolve_os(
+            ["CRABBY_EV_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG"]
+                .into_iter()
+                .map(std::env::var_os),
+        )
     }
     pub fn code(self) -> &'static str {
         match self {
@@ -225,5 +253,98 @@ mod tests {
             );
             assert_eq!(r([Some(v), Some("fr"), None, None]), Locale::En, "{v}");
         }
+    }
+
+    #[test]
+    fn parse_fail_closed_shapes() {
+        for ok in [
+            "en",
+            "fr_FR.UTF-8",
+            "de-DE",
+            "es-419",
+            "fr_FR.ISO8859-1@euro",
+            "EN_us",
+            "fr@euro",
+        ] {
+            assert!(Locale::parse(ok).is_some(), "{ok}");
+        }
+        for bad in [
+            "",
+            " fr",
+            "fr ",
+            "fr\u{202e}",
+            "english",
+            "e",
+            "en-1",
+            "en-1234",
+            "en-12345678",
+            "en-a1",
+            "de-Latn",
+            "fr--FR",
+            "fr-",
+            "-FR",
+            "fr_FR.",
+            "fr_FR.UTF--8",
+            "fr_FR.-UTF8",
+            "fr_FR.UTF8-",
+            "fr@1",
+            "fr@euro.utf8",
+            "fr@@euro",
+            "fr_FR.UTF-8@",
+            "zh-Hans-CN",
+            "C",
+            "POSIX",
+        ] {
+            assert_eq!(Locale::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(Locale::parse(&"f".repeat(100)), None);
+    }
+
+    #[test]
+    fn resolve_os_non_utf8_and_padded_are_decisive() {
+        use std::ffi::OsString;
+        let r = |v: Vec<Option<OsString>>| Locale::resolve_os(v);
+        // Padded value decides as English, no fall-through.
+        assert_eq!(r(vec![Some(" fr".into()), Some("de".into())]), Locale::En);
+        // Whitespace-only is unset and falls through.
+        assert_eq!(r(vec![Some("  ".into()), Some("de".into())]), Locale::De);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bad = OsString::from_vec(vec![0xff, 0xfe]);
+            assert_eq!(r(vec![Some(bad), Some("fr".into())]), Locale::En);
+        }
+    }
+
+    #[test]
+    fn translations_complete_and_clean() {
+        let msgs = [
+            Msg::Title,
+            Msg::Sources,
+            Msg::Levels,
+            Msg::Search,
+            Msg::Refresh,
+            Msg::Export,
+            Msg::ClearView,
+            Msg::EventDetail,
+            Msg::NoEvents,
+            Msg::SavedViews,
+            Msg::Follow,
+            Msg::Following,
+            Msg::Time,
+            Msg::Level,
+            Msg::Provider,
+            Msg::Message,
+        ];
+        for l in [Locale::En, Locale::Fr, Locale::De, Locale::Es] {
+            for m in msgs {
+                let t = tr(l, m);
+                assert!(!t.is_empty(), "{l:?} {m:?}");
+                assert!(t.chars().all(|c| !c.is_control()), "{l:?} {m:?} {t:?}");
+            }
+        }
+        // Non-English chrome actually differs where translated.
+        assert_ne!(tr(Locale::De, Msg::Refresh), tr(Locale::En, Msg::Refresh));
+        assert_ne!(tr(Locale::Es, Msg::Export), tr(Locale::En, Msg::Export));
     }
 }

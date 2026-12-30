@@ -32,7 +32,7 @@ impl Lcg {
         self.0 >> 33
     }
     fn below(&mut self, n: usize) -> usize {
-        (self.next() % n.max(1) as u64) as usize
+        foundation::checksum::below_max1(self.next(), n)
     }
 }
 

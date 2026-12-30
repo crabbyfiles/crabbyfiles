@@ -278,14 +278,24 @@ pub fn parent_origins(origin: &CanonicalOrigin) -> Vec<String> {
     let suffix_labels = crate::public_suffix::public_suffix(host)
         .map(|s| s.matches('.').count() + 1)
         .unwrap_or(1);
+    // Nearest parents only, capped: each parent string is
+    // O(host) bytes, so an uncapped 1000-label host made
+    // the list (and every per-parent store lookup, x512 in
+    // a batch) quadratic. Sixteen parents is far past real
+    // subdomain depth; farther ancestors simply do not
+    // inherit (the deny-by-default direction). Parents are
+    // sliced from the host, not re-joined label by label.
+    const MAX_PARENT_ORIGINS: usize = 16;
+    let port = origin.port.map(|p| format!(":{p}")).unwrap_or_default();
     let mut parents = Vec::new();
+    let mut offset = 0usize;
     for start in 1..labels.len() - 1 {
+        offset += labels[start - 1].len() + 1;
         let parent_labels = labels.len() - start;
-        if parent_labels <= suffix_labels {
+        if parent_labels <= suffix_labels || parents.len() >= MAX_PARENT_ORIGINS {
             break;
         }
-        let parent = labels[start..].join(".");
-        let port = origin.port.map(|p| format!(":{p}")).unwrap_or_default();
+        let parent = &host[offset..];
         parents.push(format!("{}://{}{}", origin.scheme, parent, port));
     }
     parents
@@ -1849,5 +1859,28 @@ mod tests {
             Some(60)
         ));
         assert_eq!(planner.one_time_count(), 0);
+    }
+
+    #[test]
+    fn chief0641b_parent_origins_capped_nearest_first() {
+        let host = format!("{}example.com", "a.".repeat(100));
+        let origin = canonical_origin(&format!("https://{host}")).unwrap();
+        let parents = parent_origins(&origin);
+        assert_eq!(parents.len(), 16);
+        assert!(parents[0].starts_with("https://a.a.a."));
+        // Ordinary hosts unchanged, suffix stop preserved.
+        let origin = canonical_origin("https://a.b.example.com").unwrap();
+        assert_eq!(
+            parent_origins(&origin),
+            vec![
+                "https://b.example.com".to_string(),
+                "https://example.com".to_string()
+            ]
+        );
+        let origin = canonical_origin("https://a.example.co.uk").unwrap();
+        assert_eq!(
+            parent_origins(&origin),
+            vec!["https://example.co.uk".to_string()]
+        );
     }
 }

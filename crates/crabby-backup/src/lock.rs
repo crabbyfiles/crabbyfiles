@@ -68,7 +68,7 @@ static TOKEN_SEQ: AtomicUsize = AtomicUsize::new(0);
 /// Who holds (or held) a job lock, as recorded in the lock file.
 /// Diagnostics for a human stale-lock decision; never used to
 /// decide stealing automatically.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LockOwner {
     /// Operation that took the lock (`backup`, `gc-execute`,
     /// `restore`, `retention`, ...).
@@ -81,15 +81,36 @@ pub struct LockOwner {
     pub token: String,
 }
 
+impl std::fmt::Debug for LockOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The token distinguishes one acquisition from the
+        // next and feeds the lock-break confirmation hash;
+        // it is never rendered. Operation/pid/host/start are
+        // the diagnostics a stale-lock decision needs.
+        f.debug_struct("LockOwner")
+            .field("operation", &self.operation)
+            .field("pid", &self.pid)
+            .field("host", &self.host)
+            .field("started_unix", &self.started_unix)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
 impl LockOwner {
     pub fn describe(&self) -> String {
+        // No token: a Locked error naming the owner must not
+        // hand every reader of the error (logs, agent
+        // transcripts) the material the lock-break
+        // confirmation token is hashed from. The plan flow
+        // shows the confirmation token itself, to the human
+        // who asked for the plan.
         format!(
-            "{} by pid {} on {} since {} (token {})",
+            "{} by pid {} on {} since {}",
             self.operation,
             self.pid,
             self.host,
             crate::format_unix(self.started_unix),
-            self.token
         )
     }
 
@@ -181,7 +202,13 @@ fn host_name() -> String {
             }
         }
     }
-    if let Ok(v) = fs::read_to_string("/etc/hostname") {
+    // Bounded read (4 KiB, symlinks followed): hostname is
+    // a tiny file; a swapped FIFO/device must not hang lock
+    // acquisition.
+    if let Ok(Some(bytes)) =
+        foundation::fs::read_bytes_bounded(std::path::Path::new("/etc/hostname"), 4 * 1024, true)
+    {
+        let v = String::from_utf8_lossy(&bytes);
         if !v.trim().is_empty() {
             return sanitize_field(&v);
         }
@@ -278,11 +305,21 @@ fn locked_error(operation: &str, path: &Path, legacy: bool) -> BackupError {
 /// RAII per-job lock guard. Dropping releases the lock (success,
 /// error and panic paths alike); a process crash leaves the file
 /// behind for the explicit break flow.
-#[derive(Debug)]
 pub struct JobLock {
     paths: Vec<PathBuf>,
     owner: LockOwner,
     raw: String,
+}
+
+impl std::fmt::Debug for JobLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `raw` is the exact lock record, token included.
+        f.debug_struct("JobLock")
+            .field("paths", &self.paths)
+            .field("owner", &self.owner)
+            .field("raw", &"<redacted>")
+            .finish()
+    }
 }
 
 impl JobLock {
@@ -417,13 +454,25 @@ impl Drop for JobLock {
 
 // ------------------------------------------------------- stale break
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LockBreakEntry {
     pub path: PathBuf,
     /// Exact contents seen at plan time; execute compares.
     pub raw: String,
     /// Parsed owner, when the record is a Crabby lock record.
     pub owner: Option<LockOwner>,
+}
+
+impl std::fmt::Debug for LockBreakEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `raw` is the exact lock record, token included;
+        // its length is enough to tell entries apart.
+        f.debug_struct("LockBreakEntry")
+            .field("path", &self.path)
+            .field("raw_len", &self.raw.len())
+            .field("owner", &self.owner)
+            .finish()
+    }
 }
 
 /// A plan to break a job's leftover lock file(s). Deletes
@@ -716,7 +765,15 @@ mod tests {
         // Plan reports both files and deletes nothing.
         let plan = plan_lock_break(&job_dir).unwrap();
         assert_eq!(plan.entries.len(), 2);
-        assert!(plan.summary().contains("dead-token"));
+        // The owner token never renders: not in the plan
+        // summary, the Locked error, or Debug of the plan /
+        // owner. The confirmation token is the human-facing
+        // value, shown only by the plan.
+        assert!(!plan.summary().contains("dead-token"));
+        assert!(!err.to_string().contains("dead-token"), "{err}");
+        assert!(!format!("{plan:?}").contains("dead-token"));
+        assert!(!format!("{:?}", stale).contains("dead-token"));
+        assert!(plan.summary().contains("old-host"));
         assert!(job_dir.join(JOB_LOCK_NAME).exists());
         let token = plan.confirmation_token();
         assert_eq!(token.len(), 64);

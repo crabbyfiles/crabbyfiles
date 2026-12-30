@@ -323,15 +323,7 @@ impl LockPolicy {
         // signed/leading-zero/padded numbers refuse the field
         // instead of being clamped or repaired into policy.
         fn canonical(v: &str) -> Option<i64> {
-            let digits = v.strip_prefix('-').unwrap_or(v);
-            if digits.is_empty()
-                || !digits.bytes().all(|b| b.is_ascii_digit())
-                || (digits.len() > 1 && digits.starts_with('0'))
-                || v == "-0"
-            {
-                return None;
-            }
-            v.parse().ok()
+            foundation::text::canonical_i64_option(v)
         }
         let mut p = LockPolicy::default();
         // First VALID occurrence of each key stands: a later

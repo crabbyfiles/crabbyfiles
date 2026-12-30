@@ -53,7 +53,7 @@ impl ShapeKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextAlign {
     Left,
     Center,
@@ -829,6 +829,12 @@ impl Deck {
         fn bad(what: &str) -> String {
             format!("malformed CRABDECK deck: {what}")
         }
+        // Input/count caps mirroring import: a minimal slide
+        // record is ~14 bytes, so an uncapped reader turned a
+        // small file into millions of slides.
+        if s.len() > 64 * 1024 * 1024 {
+            return Err(bad("deck over the 64 MiB own-format cap"));
+        }
         // Raw CR is never canonical (the writer escapes it and
         // terminates records with LF only).
         if s.contains('\r') {
@@ -848,6 +854,8 @@ impl Deck {
             redo: Vec::new(),
         };
         let mut seen_title = false;
+        let mut total_shapes = 0usize;
+        let mut total_chart_points = 0usize;
         for line in lines {
             if !own_line_ok(line) {
                 return Err(bad("bad escape or raw control character"));
@@ -870,6 +878,9 @@ impl Deck {
                         .find(|l| l.name() == f[1])
                         .copied()
                         .ok_or_else(|| bad("unknown slide layout"))?;
+                    if deck.slides.len() >= 2_000 {
+                        return Err(bad("more than 2000 slides"));
+                    }
                     let mut slide = Slide::new(layout);
                     slide.background =
                         own_color(&f[2]).ok_or_else(|| bad("slide background not RRGGBB"))?;
@@ -919,8 +930,13 @@ impl Deck {
                         text: f[13].clone(),
                         chart: Vec::new(),
                     };
+                    total_shapes += 1;
+                    if total_shapes > 200_000 {
+                        return Err(bad("more than 200000 shapes in one deck"));
+                    }
                     match deck.slides.last_mut() {
-                        Some(slide) => slide.shapes.push(shape),
+                        Some(slide) if slide.shapes.len() < 4_000 => slide.shapes.push(shape),
+                        Some(_) => return Err(bad("more than 4000 shapes on one slide")),
                         None => return Err(bad("shape without a slide")),
                     }
                 }
@@ -930,6 +946,10 @@ impl Deck {
                     }
                     let value = own_decimal(&f[2], f64::MIN, f64::MAX)
                         .ok_or_else(|| bad("chart value not a plain finite decimal"))?;
+                    total_chart_points += 1;
+                    if total_chart_points > 200_000 {
+                        return Err(bad("more than 200000 chart points in one deck"));
+                    }
                     match deck.slides.last_mut().and_then(|s| s.shapes.last_mut()) {
                         Some(shape) if shape.kind == ShapeKind::BarChart => {
                             shape.chart.push((f[1].clone(), value));
@@ -1165,6 +1185,11 @@ mod tests {
         assert_eq!(chart.chart[1], ("Formulas".to_string(), 2200.0));
         assert!(back.slides[0].notes.contains("webview"));
         assert!(Deck::from_own_format("junk").is_err());
+        // Count caps: 2,001 minimal slide records refuse.
+        let many = format!("CRABDECK 1\ntitle|D\n{}", "slide|Blank||\n".repeat(2_001));
+        assert!(Deck::from_own_format(&many).is_err());
+        let at_cap = format!("CRABDECK 1\ntitle|D\n{}", "slide|Blank||\n".repeat(2_000));
+        assert_eq!(Deck::from_own_format(&at_cap).unwrap().slides.len(), 2_000);
     }
 
     #[test]

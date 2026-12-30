@@ -32,14 +32,7 @@ fn hex(v: u32) -> Color {
     Color::from_argb_u32(0xff00_0000 | v)
 }
 fn active_pill(accent: Color) -> Color {
-    let mut c = Color::rgb(accent.r, accent.g, accent.b);
-    for _ in 0..40 {
-        if Color::WHITE.contrast_ratio(c) >= 4.5 {
-            break;
-        }
-        c = c.lerp(Color::BLACK, 0.08);
-    }
-    c
+    crabby_suite_ui::chrome::active_pill(accent)
 }
 impl MailDesign {
     pub(crate) fn from_theme(t: &Theme) -> Self {

@@ -943,7 +943,7 @@ impl Regex {
 }
 
 fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    foundation::text::is_word_char(c)
 }
 
 fn assert_holds(assert: Assert, line: &[char], pos: usize) -> bool {

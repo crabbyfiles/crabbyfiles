@@ -2,10 +2,18 @@
 //! usage history, in a strict line-oriented store with guarded
 //! atomic save (bounded no-follow load; unpredictable
 //! create-new 0600 temp, fsync, rename, directory fsync;
-//! symlinked parents refused), following the login/lock +
+//! symlinked or other-writable ancestors refused; on Unix the
+//! store must be owner-only, single-link and owned by the
+//! effective user, and an existing foreign/malformed file is
+//! never replaced), following the login/lock +
 //! notifications/widgets patterns. App ids are validated
-//! (bounded, no whitespace/control/comma) on both load and
-//! serialize so an id can never inject extra store records.
+//! (bounded, no whitespace/control/comma/path separator) on
+//! both load and serialize so an id can never inject extra
+//! store records. Without `openat`/`renameat` (no libc dep) a
+//! same-user racer who can already write the parent directory
+//! can still swap entries between the final identity recheck
+//! and the rename; the checks here close the other-user and
+//! planted-symlink/hardlink routes, not that residual race.
 //!
 //! Format (one record per line, `#` comments allowed):
 //! ```text
@@ -29,16 +37,40 @@ pub const MAX_PINS: usize = 512;
 pub const MAX_USAGE_ROWS: usize = 2048;
 pub const MAX_ID_CHARS: usize = 256;
 const MAX_STORE_LINES: usize = 8192;
+/// Plausible last-launched ceiling (2100-01-01 UTC). A spliced
+/// far-future stamp would pin an app at the top of Recent /
+/// frecency forever; a negative stamp is not a launch time the
+/// writer can produce from a sane clock.
+const MAX_LAST_LAUNCHED_UNIX: i64 = 4_102_444_800;
+/// Scan caps for hand-built values: serialize/apply stop
+/// after this many rows even if every row is invalid or a
+/// duplicate, so a hostile in-memory value cannot make the
+/// writer walk an unbounded vec looking for valid rows.
+const MAX_PIN_SCAN: usize = MAX_PINS * 4;
+const MAX_USAGE_SCAN: usize = MAX_USAGE_ROWS * 4;
+
+fn valid_usage(u: Usage) -> bool {
+    (0..=MAX_LAST_LAUNCHED_UNIX).contains(&u.last_launched_unix)
+}
 
 /// An app id that is safe to write as one whitespace-delimited
 /// field (and inside a comma-joined pin-group line): bounded,
-/// no whitespace, control, comma, or bidi-override characters.
+/// no whitespace, control, comma, path separator, or
+/// bidi-override characters, and never a dot/flag lookalike
+/// (`.`/`..`/`-x`) that a later consumer could mistake for a
+/// path or an option.
 pub fn clean_app_id(id: &str) -> Option<String> {
     let ok = !id.is_empty()
-        && id.chars().count() <= MAX_ID_CHARS
-        && !id
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == ',' || crate::is_format_spoof(c));
+        && id != "."
+        && id != ".."
+        && !id.starts_with('-')
+        && id.chars().take(MAX_ID_CHARS + 1).count() <= MAX_ID_CHARS
+        && !id.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, ',' | '/' | '\\')
+                || crate::is_format_spoof(c)
+        });
     ok.then(|| id.to_string())
 }
 
@@ -66,29 +98,37 @@ fn canon_i64(s: &str) -> Option<i64> {
 
 fn cleaned_layout(layout: &StartLayout) -> StartLayout {
     let mut out = StartLayout::new();
-    let mut seen_ids: Vec<String> = Vec::new();
-    for group in &layout.groups {
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // ASCII-folded group names: eq_ignore_ascii_case
+    // membership without rescanning accepted groups.
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for group in layout.groups.iter().take(crate::start::MAX_PIN_GROUPS * 4) {
         if out.groups.len() >= crate::start::MAX_PIN_GROUPS {
             break;
         }
         let name = group.name.trim_matches(' ');
         if name.is_empty()
-            || name.chars().count() > crate::start::MAX_GROUP_NAME_CHARS
+            || name
+                .chars()
+                .take(crate::start::MAX_GROUP_NAME_CHARS + 1)
+                .count()
+                > crate::start::MAX_GROUP_NAME_CHARS
             || name.chars().any(|c| {
                 c.is_control() || (c.is_whitespace() && c != ' ') || crate::is_format_spoof(c)
             })
-            || out.groups.iter().any(|g| g.name.eq_ignore_ascii_case(name))
+            // Fold once: insert's return is the duplicate check
+            // (only reached for a bounded, valid name).
+            || !seen_names.insert(name.to_ascii_lowercase())
         {
             continue;
         }
         let mut app_ids = Vec::new();
-        for id in &group.app_ids {
+        for id in group.app_ids.iter().take(MAX_PIN_SCAN) {
             if seen_ids.len() >= MAX_PINS {
                 break;
             }
             if let Some(id) = clean_app_id(id) {
-                if !seen_ids.contains(&id) {
-                    seen_ids.push(id.clone());
+                if seen_ids.insert(id.clone()) {
                     app_ids.push(id);
                 }
             }
@@ -200,8 +240,13 @@ impl LauncherPrefs {
     ) -> Self {
         Self {
             style,
-            pinned: reg.pinned.clone(),
-            usage: reg.usage.iter().map(|(id, u)| (id.clone(), *u)).collect(),
+            pinned: reg.pinned.iter().take(MAX_PIN_SCAN).cloned().collect(),
+            usage: reg
+                .usage
+                .iter()
+                .take(MAX_USAGE_SCAN)
+                .map(|(id, u)| (id.clone(), *u))
+                .collect(),
             layout,
         }
     }
@@ -215,19 +260,36 @@ impl LauncherPrefs {
         // not resurrect the default pins on load. Duplicate
         // rows collapse, unresolved ids are skipped (they stay
         // in the prefs value for a future reinstall).
+        // Known-id set once: per-row `reg.get` plus the
+        // pinned-membership scan were rows x apps / rows^2.
+        let known: std::collections::HashSet<&str> =
+            reg.apps.iter().map(|a| a.id.as_str()).collect();
         let mut pinned: Vec<String> = Vec::new();
-        for id in &self.pinned {
+        let mut pinned_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for id in self.pinned.iter().take(MAX_PIN_SCAN) {
             if pinned.len() >= MAX_PINS {
                 break;
             }
-            if reg.get(id).is_some() && !pinned.contains(id) {
+            if clean_app_id(id).is_some()
+                && known.contains(id.as_str())
+                && pinned_seen.insert(id.as_str())
+            {
                 pinned.push(id.clone());
             }
         }
         reg.pinned = pinned;
         reg.usage.clear();
-        for (id, u) in &self.usage {
-            if reg.get(id).is_some() {
+        for (id, u) in self.usage.iter().take(MAX_USAGE_SCAN) {
+            if reg.usage.len() >= MAX_USAGE_ROWS {
+                break;
+            }
+            // First row wins, as on deserialize: an appended
+            // duplicate must not inflate a launch count.
+            if clean_app_id(id).is_some()
+                && valid_usage(*u)
+                && known.contains(id.as_str())
+                && !reg.usage.contains_key(id)
+            {
                 reg.usage.insert(id.clone(), *u);
             }
         }
@@ -236,30 +298,28 @@ impl LauncherPrefs {
     pub fn serialize(&self) -> String {
         let mut out = String::from("crabby-launcher 1\n");
         out.push_str(&format!("style {}\n", self.style.slug()));
-        let mut written_pins: Vec<String> = Vec::new();
-        for id in &self.pinned {
+        let mut written_pins: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for id in self.pinned.iter().take(MAX_PIN_SCAN) {
             if written_pins.len() >= MAX_PINS {
                 break;
             }
             if let Some(id) = clean_app_id(id) {
-                if !written_pins.contains(&id) {
+                if written_pins.insert(id.clone()) {
                     out.push_str(&format!("pin {id}\n"));
-                    written_pins.push(id);
                 }
             }
         }
-        let mut written_usage: Vec<String> = Vec::new();
-        for (id, u) in &self.usage {
+        let mut written_usage: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (id, u) in self.usage.iter().take(MAX_USAGE_SCAN) {
             if written_usage.len() >= MAX_USAGE_ROWS {
                 break;
             }
-            if let Some(id) = clean_app_id(id) {
-                if !written_usage.contains(&id) {
+            if let Some(id) = clean_app_id(id).filter(|_| valid_usage(*u)) {
+                if written_usage.insert(id.clone()) {
                     out.push_str(&format!(
                         "usage {id} {} {}\n",
                         u.launches, u.last_launched_unix
                     ));
-                    written_usage.push(id);
                 }
             }
         }
@@ -274,69 +334,100 @@ impl LauncherPrefs {
                 text.len()
             ));
         }
+        // The writer emits the header as the very first line
+        // and ends every record with LF. A leading blank/comment
+        // or a missing final LF is a truncated or foreign file,
+        // never repaired into a store (a later save would then
+        // launder it). split('\n'), not lines(): lines()
+        // silently strips a trailing CR, repairing CRLF into
+        // the writer grammar (proof155).
+        if !text.starts_with("crabby-launcher 1\n") || !text.ends_with('\n') {
+            return Err(
+                "not a crabby-launcher store (header must be the first line, LF-terminated)".into(),
+            );
+        }
         let mut prefs = LauncherPrefs::default();
-        let mut saw_header = false;
         let mut saw_style = false;
+        // Membership sets maintained alongside the vecs:
+        // per-record rescans of pins/usage/group ids were
+        // quadratic in the store size. A set gains an entry
+        // exactly when the corresponding vec does.
+        let mut pin_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut usage_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut group_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut group_names: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut line_count = 0usize;
-        // split('\n'), not lines(): lines() silently strips a
-        // trailing CR, repairing CRLF into the writer grammar
-        // (proof155).
-        for raw in text.split('\n') {
+        let mut segments = text.split('\n').peekable();
+        while let Some(raw) = segments.next() {
             line_count += 1;
             if line_count > MAX_STORE_LINES {
                 return Err(format!(
                     "launcher store too many lines (limit {MAX_STORE_LINES})"
                 ));
             }
-            // Exact writer grammar: blank lines and `#` comments
-            // at column 0 only; records are single-ASCII-space
-            // fields with no indent/padding. Unicode/tab/doubled
-            // separators are a second spelling, never repaired
-            // into a record (proof137).
-            if raw.is_empty() || raw.starts_with('#') {
-                continue;
+            if line_count == 1 {
+                continue; // header, proven above
             }
-            if !saw_header {
-                if raw != "crabby-launcher 1" {
-                    return Err("not a crabby-launcher store (header must come first)".into());
+            if raw.is_empty() {
+                // Only the final split artifact after the
+                // trailing LF may be empty; interior blank
+                // lines are not writer grammar.
+                if segments.peek().is_none() {
+                    continue;
                 }
-                saw_header = true;
+                return Err("launcher store has a blank line; refusing".into());
+            }
+            // `#` comments at column 0 only; records are
+            // single-ASCII-space fields with no indent/padding.
+            // Unicode/tab/doubled separators are a second
+            // spelling, never repaired into a record (proof137).
+            if raw.starts_with('#') {
                 continue;
             }
             if raw.starts_with("group\t") {
                 if let Some(mut group) = StartLayout::parse_line(raw) {
-                    let existing: Vec<String> = prefs
-                        .layout
-                        .groups
-                        .iter()
-                        .flat_map(|g| g.app_ids.clone())
-                        .collect();
                     let mut kept: Vec<String> = Vec::new();
+                    let mut kept_seen: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
                     for id in &group.app_ids {
-                        if existing.len() + kept.len() >= MAX_PINS {
+                        if group_ids.len() + kept.len() >= MAX_PINS {
                             break;
                         }
                         if let Some(id) = clean_app_id(id) {
-                            if !existing.contains(&id) && !kept.contains(&id) {
+                            if !group_ids.contains(&id) && kept_seen.insert(id.clone()) {
                                 kept.push(id);
                             }
                         }
                     }
                     group.app_ids = kept;
+                    // Fold once: insert's return is the
+                    // duplicate-name check, and short-circuit
+                    // keeps a full layout from claiming the name.
                     if prefs.layout.groups.len() < crate::start::MAX_PIN_GROUPS
-                        && !prefs
-                            .layout
-                            .groups
-                            .iter()
-                            .any(|g| g.name.eq_ignore_ascii_case(&group.name))
+                        && group_names.insert(group.name.to_ascii_lowercase())
                     {
+                        group_ids.extend(group.app_ids.iter().cloned());
                         prefs.layout.groups.push(group);
                     }
                 }
                 continue;
             }
-            let parts: Vec<&str> = raw.split(' ').collect();
-            if parts.iter().any(|f| f.is_empty()) {
+            // Bounded field scan: retain only the first four
+            // fields, but count and validate every field, so a
+            // megabyte of spaces cannot force a megabyte Vec.
+            let mut parts: [&str; 4] = ["", "", "", ""];
+            let mut field_count = 0usize;
+            let mut has_empty = false;
+            for field in raw.split(' ') {
+                if field.is_empty() {
+                    has_empty = true;
+                }
+                if field_count < parts.len() {
+                    parts[field_count] = field;
+                }
+                field_count += 1;
+            }
+            if has_empty {
                 continue; // doubled/leading/trailing space
             }
             match parts[0] {
@@ -346,7 +437,7 @@ impl LauncherPrefs {
                 // Known records: exact field count, canonical
                 // numbers; anything else is ignored, never
                 // partially applied.
-                "style" if parts.len() == 2 => {
+                "style" if field_count == 2 => {
                     // First style record wins; a spliced second
                     // style must not silently override it.
                     if !saw_style {
@@ -363,41 +454,38 @@ impl LauncherPrefs {
                         };
                     }
                 }
-                "pin" if parts.len() == 2 => {
+                "pin" if field_count == 2 => {
                     if let Some(id) = clean_app_id(parts[1]) {
-                        if prefs.pinned.len() < MAX_PINS && !prefs.pinned.iter().any(|p| p == &id) {
+                        if prefs.pinned.len() < MAX_PINS && pin_seen.insert(id.clone()) {
                             prefs.pinned.push(id);
                         }
                     }
                 }
-                "usage" if parts.len() == 4 => {
+                "usage" if field_count == 4 => {
                     if let (Some(id), Some(launches), Some(last)) = (
                         clean_app_id(parts[1]),
                         canon_u32(parts[2]),
                         canon_i64(parts[3]),
                     ) {
-                        if let Some(row) = prefs.usage.iter_mut().find(|(u, _)| u == &id) {
-                            row.1 = Usage {
-                                launches,
-                                last_launched_unix: last,
-                            };
-                        } else if prefs.usage.len() < MAX_USAGE_ROWS {
-                            prefs.usage.push((
-                                id,
-                                Usage {
-                                    launches,
-                                    last_launched_unix: last,
-                                },
-                            ));
+                        let usage = Usage {
+                            launches,
+                            last_launched_unix: last,
+                        };
+                        // First row wins (style/pin/group
+                        // parity): an appended duplicate must
+                        // not inflate a launch count, and an
+                        // out-of-range stamp is dropped.
+                        if valid_usage(usage)
+                            && prefs.usage.len() < MAX_USAGE_ROWS
+                            && usage_seen.insert(id.clone())
+                        {
+                            prefs.usage.push((id, usage));
                         }
                     }
                 }
                 // Unknown record: ignore for forward compatibility.
                 _ => {}
             }
-        }
-        if !saw_header {
-            return Err("not a crabby-launcher store (missing header)".into());
         }
         Ok(prefs)
     }
@@ -425,8 +513,23 @@ pub fn default_store_path_from(
     os: &str,
 ) -> Option<PathBuf> {
     let usable = |p: &PathBuf| {
-        let text = p.to_string_lossy();
-        if text.is_empty() {
+        // Exact UTF-8 only: a lossy repair would point at a
+        // different directory than the environment named, and
+        // control/format-spoof bytes would spoof every later
+        // status line that prints the path. Dot components
+        // would let the base escape itself (`/home/u/../../etc`).
+        let Some(text) = p.to_str() else {
+            return false;
+        };
+        if text.is_empty()
+            || text.len() > 4096
+            || text
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_spoof(c))
+            || text
+                .split(['/', '\\'])
+                .any(|part| part == "." || part == "..")
+        {
             return false;
         }
         if os == "windows" {
@@ -454,10 +557,211 @@ pub fn default_store_path_from(
     Some(dir.join("launcher.txt"))
 }
 
-/// Bounded, guarded read: no-follow/non-blocking open,
-/// regular files only, cap checked from metadata before
-/// allocating and again via `take(cap + 1)`.
+/// Effective uid on Unix (no libc crate; the symbol is in the
+/// system C library every Unix target already links).
+#[cfg(unix)]
+fn euid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { geteuid() }
+}
+
+fn parent_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn validate_store_path(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() || path.as_os_str().len() > 4096 || path.file_name().is_none() {
+        return Err(format!(
+            "launcher store path {} is empty, over-long, or has no file name; refusing",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Unix identity of a directory/file for swap rechecks.
+/// Non-Unix has no portable dev/ino in std, so identity is a
+/// constant there and only appearance/disappearance is caught.
+type Identity = (u64, u64);
+
+fn identity_of(meta: &std::fs::Metadata) -> Identity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        (meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        (0, 0)
+    }
+}
+
+/// Every ancestor of the store must be a plain directory that
+/// other users cannot write (sticky directories such as /tmp
+/// excepted: non-owners cannot replace entries there), and
+/// the immediate parent must belong to the effective user
+/// unless it is such a sticky directory. A symlinked or
+/// other-writable ancestor lets another user redirect or
+/// replace the whole subtree the file checks inspected; the
+/// one exemption is the macOS `/tmp`/`/var`/`/etc` ->
+/// `private/...` system link. Returns the immediate parent's
+/// identity when it exists, for pre-rename rechecks.
+/// `allow_missing` (save) stops at the first missing
+/// component, which must be a plain name tail the caller is
+/// about to create owner-only.
+fn check_ancestors(parent: &Path, allow_missing: bool) -> Result<Option<Identity>, String> {
+    let mut components: Vec<std::path::Component<'_>> = Vec::new();
+    if !parent.is_absolute() {
+        components.push(std::path::Component::CurDir);
+    }
+    components.extend(parent.components());
+    let mut cur = PathBuf::new();
+    let mut identity = None;
+    for (i, comp) in components.iter().enumerate() {
+        cur.push(comp.as_os_str());
+        let last = i + 1 == components.len();
+        let md = match std::fs::symlink_metadata(&cur) {
+            Ok(md) => md,
+            Err(e) if allow_missing && e.kind() == std::io::ErrorKind::NotFound => {
+                if components[i..]
+                    .iter()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                {
+                    return Ok(None);
+                }
+                return Err(format!(
+                    "store directory {} has a missing dot component; refusing",
+                    parent.display()
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "could not stat store directory {}: {e}",
+                    cur.display()
+                ));
+            }
+        };
+        let md = if md.file_type().is_symlink() {
+            let exempt = matches!(cur.to_str(), Some("/tmp" | "/var" | "/etc"))
+                && std::fs::read_link(&cur)
+                    .map(|t| {
+                        matches!(
+                            t.to_str(),
+                            Some("private/tmp" | "private/var" | "private/etc")
+                        )
+                    })
+                    .unwrap_or(false);
+            if !exempt {
+                return Err(format!(
+                    "store directory component is a symlink: {}",
+                    cur.display()
+                ));
+            }
+            std::fs::metadata(&cur)
+                .map_err(|e| format!("could not stat store directory {}: {e}", cur.display()))?
+        } else {
+            md
+        };
+        if !md.is_dir() {
+            return Err(format!(
+                "store directory component is not a directory: {}",
+                cur.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let mode = md.mode();
+            let sticky = mode & 0o1000 != 0;
+            if mode & 0o022 != 0 && !sticky {
+                return Err(format!(
+                    "store directory {} is group/world-writable; refusing",
+                    cur.display()
+                ));
+            }
+            if last && md.uid() != euid() && !sticky {
+                return Err(format!(
+                    "store directory {} is not owned by the current user; refusing",
+                    cur.display()
+                ));
+            }
+        }
+        if last {
+            identity = Some(identity_of(&md));
+        }
+    }
+    Ok(identity)
+}
+
+/// On Unix the store file itself must be owner-only,
+/// single-link and owned by the effective user: the writer
+/// publishes 0600, so group/world access is either a plant or
+/// a leak of the usage history, and a hard link aliases a
+/// file some other name also controls.
+fn check_file_meta(meta: &std::fs::Metadata, path: &Path) -> Result<(), String> {
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.uid() != euid() {
+            return Err(format!(
+                "launcher store {} is not owned by the current user; refusing",
+                path.display()
+            ));
+        }
+        if meta.mode() & 0o077 != 0 {
+            return Err(format!(
+                "launcher store {} is not owner-only (mode {:o}); refusing",
+                path.display(),
+                meta.mode() & 0o777
+            ));
+        }
+        if meta.nlink() != 1 {
+            return Err(format!(
+                "launcher store {} has {} hard links; refusing",
+                path.display(),
+                meta.nlink()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Identity of an existing destination, refusing anything
+/// that is not a plain owner-only regular file. `None` when
+/// the destination does not exist yet.
+fn dest_identity(path: &Path) -> Result<Option<Identity>, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(md) => {
+            if md.file_type().is_symlink() {
+                return Err(format!(
+                    "launcher store {} is a symlink; refusing to replace it",
+                    path.display()
+                ));
+            }
+            check_file_meta(&md, path)?;
+            Ok(Some(identity_of(&md)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("could not stat {}: {e}", path.display())),
+    }
+}
+
+/// Bounded, guarded read: trusted ancestors, no-follow /
+/// non-blocking open, regular owner-only files only, cap
+/// checked from metadata before allocating and again via
+/// `take(cap + 1)`, ancestor identity rechecked after open.
 fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
+    validate_store_path(path)?;
+    let parent_id = check_ancestors(parent_of(path), false)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -475,14 +779,15 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
     let meta = file
         .metadata()
         .map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
+    check_file_meta(&meta, path)?;
     if meta.len() > MAX_STORE_BYTES as u64 {
         return Err(format!(
             "launcher store too large ({} bytes, limit {MAX_STORE_BYTES})",
             meta.len()
         ));
+    }
+    if check_ancestors(parent_of(path), false)? != parent_id {
+        return Err("launcher store parent changed during load; refusing".into());
     }
     let mut buf = Vec::with_capacity(meta.len() as usize);
     file.take(MAX_STORE_BYTES as u64 + 1)
@@ -493,46 +798,15 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
             "launcher store too large (over {MAX_STORE_BYTES} bytes)"
         ));
     }
+    if buf.len() as u64 != meta.len() {
+        return Err("launcher store changed size during load; refusing".into());
+    }
     Ok(buf)
 }
 
-fn check_parent_components(parent: &Path) -> Result<(), String> {
-    let mut cur = PathBuf::new();
-    for comp in parent.components() {
-        cur.push(comp.as_os_str());
-        let Ok(md) = std::fs::symlink_metadata(&cur) else {
-            continue;
-        };
-        if md.file_type().is_symlink() {
-            let exempt = matches!(cur.to_str(), Some("/tmp" | "/var" | "/etc"))
-                && std::fs::read_link(&cur)
-                    .map(|t| {
-                        matches!(
-                            t.to_str(),
-                            Some("private/tmp" | "private/var" | "private/etc")
-                        )
-                    })
-                    .unwrap_or(false);
-            if exempt {
-                continue;
-            }
-            return Err(format!(
-                "store directory component is a symlink: {}",
-                cur.display()
-            ));
-        }
-        if !md.is_dir() {
-            return Err(format!(
-                "store directory component is not a directory: {}",
-                cur.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Load prefs from `path`. A missing file is an error the caller
-/// treats as "fresh profile".
+/// treats as "fresh profile"; every other error means the
+/// file must not be trusted or replaced.
 pub fn load_prefs(path: &Path) -> Result<LauncherPrefs, String> {
     let bytes = read_bounded(path)?;
     let text =
@@ -540,10 +814,15 @@ pub fn load_prefs(path: &Path) -> Result<LauncherPrefs, String> {
     LauncherPrefs::deserialize(&text)
 }
 
-/// Save prefs atomically: unpredictable create-new temp (0600
-/// on Unix), fsync, rename, directory fsync. A pre-planted
-/// symlink at a predictable temp name is never followed.
+/// Save prefs atomically: owner-only parent creation,
+/// unpredictable create-new temp (0600 on Unix), fsync,
+/// parent/destination identity recheck, rename, directory
+/// fsync. A pre-planted symlink at a predictable temp name is
+/// never followed, and an existing foreign, malformed,
+/// symlinked, hard-linked or other-accessible destination is
+/// refused rather than clobbered.
 pub fn save_prefs(prefs: &LauncherPrefs, path: &Path) -> Result<(), String> {
+    validate_store_path(path)?;
     let text = prefs.serialize();
     if text.len() > MAX_STORE_BYTES {
         return Err(format!(
@@ -551,30 +830,65 @@ pub fn save_prefs(prefs: &LauncherPrefs, path: &Path) -> Result<(), String> {
             path.display()
         ));
     }
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(parent) = parent {
-        check_parent_components(parent)?;
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
-        check_parent_components(parent)?;
+    let parent = parent_of(path);
+    check_ancestors(parent, true)?;
+    // Newly created parents are owner-only (0700) on Unix,
+    // not umask-default world-readable.
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
     }
-    let stem = path
+    builder
+        .create(parent)
+        .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+    let parent_id = check_ancestors(parent, false)?;
+    // An existing target must be our own store before it is
+    // replaced: save alone (no prior load) must not clobber a
+    // foreign or malformed file the caller pointed at.
+    let dest_id = dest_identity(path)?;
+    if dest_id.is_some() {
+        load_prefs(path)?;
+    }
+    let stem: String = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "launcher".into());
+        .unwrap_or_else(|| "launcher".into())
+        .chars()
+        .take(48)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
     let mut last_err = String::new();
-    for attempt in 0..16u32 {
+    for attempt in 0..64u32 {
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(".{stem}.tmp-{}-{nonce}-{seq}-{attempt}", std::process::id());
-        let tmp = parent
-            .map(|p| p.join(&tmp_name))
-            .unwrap_or_else(|| PathBuf::from(&tmp_name));
+        // Mix time, pid and sequence so the temp name is not a
+        // guessable function of any one of them; create_new
+        // is the actual guard against a planted name.
+        let nonce = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+                .hash(&mut h);
+            std::process::id().hash(&mut h);
+            seq.hash(&mut h);
+            attempt.hash(&mut h);
+            h.finish()
+        };
+        let tmp_name = format!(".{stem}.tmp-{nonce:016x}-{seq}");
+        let tmp = parent.join(&tmp_name);
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -586,21 +900,64 @@ pub fn save_prefs(prefs: &LauncherPrefs, path: &Path) -> Result<(), String> {
             Ok(mut file) => {
                 let write = file
                     .write_all(text.as_bytes())
-                    .and_then(|()| file.sync_all());
+                    .and_then(|()| file.sync_all())
+                    .and_then(|()| file.metadata())
+                    .and_then(|meta| {
+                        check_file_meta(&meta, &tmp)
+                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                        if meta.len() != text.len() as u64 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "temp store size mismatch",
+                            ));
+                        }
+                        Ok(())
+                    });
                 drop(file);
                 if let Err(e) = write {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(format!("could not write {}: {e}", tmp.display()));
+                }
+                // The parent and destination must be exactly
+                // what was checked before the temp was written.
+                let recheck = check_ancestors(parent, false)
+                    .and_then(|id| {
+                        if id == parent_id {
+                            dest_identity(path)
+                        } else {
+                            Err("launcher store parent changed during save; refusing".into())
+                        }
+                    })
+                    .and_then(|id| {
+                        if id == dest_id {
+                            Ok(())
+                        } else {
+                            Err("launcher store destination changed during save; refusing".into())
+                        }
+                    });
+                if let Err(e) = recheck {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
                 }
                 std::fs::rename(&tmp, path).map_err(|e| {
                     let _ = std::fs::remove_file(&tmp);
                     format!("could not save {}: {e}", path.display())
                 })?;
                 #[cfg(unix)]
-                if let Some(dir) = parent {
-                    if let Ok(d) = std::fs::File::open(dir) {
-                        let _ = d.sync_all();
-                    }
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+                // Prove the published file is the owner-only
+                // regular file of the expected size.
+                let published = dest_identity(path)?;
+                let size_ok = std::fs::symlink_metadata(path)
+                    .map(|md| md.len() == text.len() as u64)
+                    .unwrap_or(false);
+                if published.is_none() || !size_ok {
+                    return Err(format!(
+                        "launcher store {} did not publish as expected",
+                        path.display()
+                    ));
                 }
                 return Ok(());
             }
@@ -687,11 +1044,11 @@ mod tests {
             text.push_str(&format!("usage app:{i} 1 100\n"));
         }
         text.push_str(&format!("pin {}\n", "x".repeat(MAX_ID_CHARS + 1)));
-        text.push_str("usage app:0 9 200\n"); // duplicate: last wins
+        text.push_str("usage app:0 9 200\n"); // duplicate: first wins
         let prefs = LauncherPrefs::deserialize(&text).unwrap();
         assert_eq!(prefs.pinned.len(), MAX_PINS);
         assert_eq!(prefs.usage.len(), MAX_USAGE_ROWS);
-        assert_eq!(prefs.usage[0].1.launches, 9);
+        assert_eq!(prefs.usage[0].1.launches, 1);
         // Serialize-side injection: newline/space/comma ids dropped.
         let mut prefs = LauncherPrefs::default();
         prefs.pinned = vec![
@@ -763,6 +1120,13 @@ mod tests {
             std::env::temp_dir().join(format!("crabby-launcher-guard-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("real")).unwrap();
+        // The store refuses group/world-writable ancestors, so
+        // pin the fixture dirs owner-only instead of inheriting
+        // whatever umask the test process runs under (a 0007
+        // umask would otherwise make them 0770).
+        for dir in [&base, &base.join("real")] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let victim = base.join("real/victim.txt");
         std::fs::write(&victim, "untouched").unwrap();
         let path = base.join("real/launcher.txt");
@@ -904,5 +1268,219 @@ mod proof170_tests {
         for s in StartStyle::ALL {
             assert_eq!(StartStyle::from_slug(s.slug()), Some(s));
         }
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    #[test]
+    fn depth_header_first_lf_terminated_no_blank_lines() {
+        for bad in [
+            "# comment\ncrabby-launcher 1\n",
+            "\ncrabby-launcher 1\n",
+            "crabby-launcher 1",
+            "crabby-launcher 1\npin suite:files",
+            "crabby-launcher 1\n\npin suite:files\n",
+            "crabby-launcher 1\npin suite:files\n\n",
+            "",
+        ] {
+            assert!(LauncherPrefs::deserialize(bad).is_err(), "{bad:?}");
+        }
+        assert!(LauncherPrefs::deserialize("crabby-launcher 1\n").is_ok());
+        assert!(LauncherPrefs::deserialize("crabby-launcher 1\n# note\npin suite:files\n").is_ok());
+    }
+
+    #[test]
+    fn depth_usage_range_first_wins_and_id_sanitizer() {
+        let prefs = LauncherPrefs::deserialize(
+            "crabby-launcher 1\nusage suite:files 3 100\nusage suite:files 999 200\n\
+             usage suite:clock 1 -5\nusage suite:notes 1 9999999999\n\
+             pin ../etc/passwd\npin -rf\npin ..\npin a/b\npin a\\b\npin suite:files\n",
+        )
+        .unwrap();
+        assert_eq!(prefs.usage.len(), 1);
+        assert_eq!(prefs.usage[0].1.launches, 3);
+        assert_eq!(prefs.pinned, vec!["suite:files"]);
+        for bad in ["", ".", "..", "-x", "a/b", "a\\b"] {
+            assert_eq!(clean_app_id(bad), None, "{bad:?}");
+        }
+        // Hand-built apply: duplicates first-wins, range and
+        // row caps enforced even bypassing deserialize.
+        let mut reg = Registry::with_suite();
+        let mut prefs = LauncherPrefs::default();
+        prefs.usage = vec![
+            (
+                "suite:files".into(),
+                Usage {
+                    launches: 3,
+                    last_launched_unix: 100,
+                },
+            ),
+            (
+                "suite:files".into(),
+                Usage {
+                    launches: 999,
+                    last_launched_unix: 200,
+                },
+            ),
+            (
+                "suite:clock".into(),
+                Usage {
+                    launches: 1,
+                    last_launched_unix: -1,
+                },
+            ),
+        ];
+        prefs.apply_to(&mut reg);
+        assert_eq!(reg.usage.len(), 1);
+        assert_eq!(reg.usage["suite:files"].launches, 3);
+        // Serialize drops out-of-range rows instead of writing
+        // a store its own loader would partially ignore.
+        let text = prefs.serialize();
+        assert!(!text.contains("suite:clock"), "{text}");
+        assert_eq!(text.matches("usage suite:files").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn depth_default_base_rejects_dot_and_spoof_components() {
+        for bad in [
+            "/home/u/../../etc",
+            "/home/./u",
+            "/home/u\u{202e}x",
+            "/home/u\nx",
+        ] {
+            assert_eq!(
+                default_store_path_from(Some(PathBuf::from(bad)), None, None, "linux"),
+                None,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            default_store_path_from(Some(PathBuf::from("/home/u/.config")), None, None, "linux"),
+            Some(PathBuf::from("/home/u/.config/crabby/launcher.txt"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn depth_save_load_owner_mode_hardlink_foreign_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        // Distinct from discover's depth-test temp dir: tests
+        // run in parallel in one process and must not share it.
+        let base = std::env::temp_dir().join(format!(
+            "crabby-launcher-persist-depth-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let set_mode = |p: &Path, mode: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // Owner-only regardless of the process umask: the
+        // store refuses group/world-writable ancestors.
+        set_mode(&base, 0o700);
+
+        // Created parents are owner-only; the store round-trips.
+        let nested = base.join("new/sub/launcher.txt");
+        save_prefs(&LauncherPrefs::default(), &nested).unwrap();
+        assert_eq!(
+            std::fs::metadata(base.join("new"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(load_prefs(&nested).is_ok());
+
+        // Foreign existing file: save refuses, bytes untouched.
+        let foreign = base.join("foreign.txt");
+        std::fs::write(&foreign, "important notes\n").unwrap();
+        set_mode(&foreign, 0o600);
+        assert!(save_prefs(&LauncherPrefs::default(), &foreign).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&foreign).unwrap(),
+            "important notes\n"
+        );
+
+        // Group/world-accessible store: load and save refuse.
+        let open = base.join("open.txt");
+        save_prefs(&LauncherPrefs::default(), &open).unwrap();
+        set_mode(&open, 0o644);
+        assert!(load_prefs(&open).is_err());
+        assert!(save_prefs(&LauncherPrefs::default(), &open).is_err());
+        set_mode(&open, 0o600);
+        assert!(load_prefs(&open).is_ok());
+
+        // Hard-linked store: load and save refuse, alias intact.
+        let alias = base.join("alias.txt");
+        std::fs::hard_link(&open, &alias).unwrap();
+        assert!(load_prefs(&open).is_err());
+        assert!(save_prefs(&LauncherPrefs::default(), &open).is_err());
+        std::fs::remove_file(&alias).unwrap();
+
+        // Symlinked destination: save refuses to replace the
+        // link itself, target untouched.
+        let victim = base.join("victim.txt");
+        std::fs::write(&victim, "keep\n").unwrap();
+        set_mode(&victim, 0o600);
+        let link = base.join("link.txt");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(save_prefs(&LauncherPrefs::default(), &link).is_err());
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\n");
+
+        // Group-writable parent: load and save refuse (another
+        // user could replace the store whole).
+        let shared = base.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        set_mode(&shared, 0o700);
+        let in_shared = shared.join("launcher.txt");
+        save_prefs(&LauncherPrefs::default(), &in_shared).unwrap();
+        set_mode(&shared, 0o775);
+        assert!(load_prefs(&in_shared).is_err());
+        assert!(save_prefs(&LauncherPrefs::default(), &in_shared).is_err());
+        assert!(save_prefs(&LauncherPrefs::default(), &shared.join("new.txt")).is_err());
+        set_mode(&shared, 0o700);
+
+        // No file name / empty path refused before any write.
+        assert!(save_prefs(&LauncherPrefs::default(), Path::new("")).is_err());
+        assert!(save_prefs(&LauncherPrefs::default(), &base).is_err());
+        assert!(load_prefs(Path::new("")).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn group_name_case_duplicates_first_wins_pinned() {
+        // cleaned_layout path (serialize): the first group
+        // with a given ASCII-folded name wins.
+        let mut prefs = LauncherPrefs::default();
+        prefs.layout.groups = vec![
+            crate::start::PinGroup {
+                name: "Work".into(),
+                app_ids: vec!["suite:files".into()],
+            },
+            crate::start::PinGroup {
+                name: "WORK".into(),
+                app_ids: vec!["suite:clock".into()],
+            },
+        ];
+        let text = prefs.serialize();
+        assert_eq!(text.matches("group\t").count(), 1, "{text}");
+        let back = LauncherPrefs::deserialize(&text).unwrap();
+        assert_eq!(back.layout.groups.len(), 1);
+        assert_eq!(back.layout.groups[0].name, "Work");
+        // Deserialize path: a second case-variant group line
+        // is dropped, the first is kept.
+        let store =
+            "crabby-launcher 1\nstyle linux\ngroup\tWork\tsuite:files\ngroup\twork\tsuite:clock\n";
+        let prefs = LauncherPrefs::deserialize(store).unwrap();
+        assert_eq!(prefs.layout.groups.len(), 1);
+        assert_eq!(prefs.layout.groups[0].app_ids, vec!["suite:files"]);
     }
 }

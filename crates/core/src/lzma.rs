@@ -391,8 +391,20 @@ impl Core {
     /// `target` total output length when given, else at the end
     /// marker. Returns bytes consumed from `input`.
     fn decode(&mut self, input: &[u8], target: Option<usize>) -> Result<usize> {
+        self.decode_inner(input, target, true)
+    }
+
+    /// Like [`Core::decode`] with `cap` as an upper bound rather
+    /// than an exact size: decoding runs to the end marker and
+    /// refuses as soon as output would pass `cap` (materializing
+    /// at most `cap + 1` bytes).
+    fn decode_capped(&mut self, input: &[u8], cap: usize) -> Result<usize> {
+        self.decode_inner(input, Some(cap), false)
+    }
+
+    fn decode_inner(&mut self, input: &[u8], target: Option<usize>, exact: bool) -> Result<usize> {
         if let Some(t) = target {
-            if self.out.len() >= t {
+            if exact && self.out.len() >= t {
                 return Ok(0);
             }
             if t as u64 > MAX_OUTPUT {
@@ -405,8 +417,13 @@ impl Core {
         let pb_mask = (1usize << self.props.pb) - 1;
         loop {
             if let Some(t) = target {
-                if self.out.len() >= t {
+                if exact && self.out.len() >= t {
                     break;
+                }
+                if !exact && self.out.len() > t {
+                    return Err(ArchiveError::LimitExceeded(
+                        "lzma output exceeds limit".to_string(),
+                    ));
                 }
             } else if self.out.len() as u64 >= MAX_OUTPUT {
                 return Err(ArchiveError::Unsupported("lzma output too large"));
@@ -449,6 +466,15 @@ impl Core {
                     symbol = (symbol << 1) | bit;
                 }
                 self.out.push(symbol as u8);
+                if !exact {
+                    if let Some(t) = target {
+                        if self.out.len() > t {
+                            return Err(ArchiveError::LimitExceeded(
+                                "lzma output exceeds limit".to_string(),
+                            ));
+                        }
+                    }
+                }
                 self.state = match self.state {
                     0..=3 => 0,
                     4..=9 => self.state - 3,
@@ -470,6 +496,15 @@ impl Core {
                         self.state = if self.state < 7 { 9 } else { 11 };
                         let rep = self.reps[0];
                         self.copy_match(1, rep)?;
+                        if !exact {
+                            if let Some(t) = target {
+                                if self.out.len() > t {
+                                    return Err(ArchiveError::LimitExceeded(
+                                        "lzma output exceeds limit".to_string(),
+                                    ));
+                                }
+                            }
+                        }
                         continue;
                     }
                     // Long rep at rep0.
@@ -514,11 +549,13 @@ impl Core {
                 };
                 if rep == u32::MAX {
                     // End marker.
-                    if let Some(t) = target {
-                        if self.out.len() < t {
-                            return Err(ArchiveError::Invalid(
-                                "lzma end marker before expected size",
-                            ));
+                    if exact {
+                        if let Some(t) = target {
+                            if self.out.len() < t {
+                                return Err(ArchiveError::Invalid(
+                                    "lzma end marker before expected size",
+                                ));
+                            }
                         }
                     }
                     break;
@@ -531,7 +568,11 @@ impl Core {
             }
             if let Some(t) = target {
                 if self.out.len() + len > t {
-                    return Err(ArchiveError::Invalid("lzma output exceeds expected size"));
+                    return Err(if exact {
+                        ArchiveError::Invalid("lzma output exceeds expected size")
+                    } else {
+                        ArchiveError::LimitExceeded("lzma output exceeds limit".to_string())
+                    });
                 }
             }
             let rep = self.reps[0];
@@ -919,13 +960,33 @@ pub fn decode_lzma_consumed(
 /// Decode a legacy `.lzma` file: 5-byte properties, dictionary size,
 /// 8-byte uncompressed size (all-ones for unknown), then the stream.
 pub fn decode_lzma_alone(data: &[u8]) -> Result<Vec<u8>> {
+    decode_lzma_alone_capped(data, MAX_OUTPUT)
+}
+
+/// [`decode_lzma_alone`] with the output cap enforced during
+/// decoding. A declared size past the cap refuses up front
+/// (and is then decoded exactly); an unknown size decodes
+/// against the cap as an upper bound, so over-cap output is
+/// refused after materializing at most cap+1 bytes and an
+/// exactly-at-cap stream must still reach its end marker.
+pub fn decode_lzma_alone_capped(data: &[u8], max_output: u64) -> Result<Vec<u8>> {
     if data.len() < 13 {
         return Err(ArchiveError::Invalid("lzma alone header truncated"));
     }
     let props = LzmaProps::parse(&data[..5])?;
     let size = u64::from_le_bytes(data[5..13].try_into().unwrap());
-    let expected = if size == u64::MAX { None } else { Some(size) };
-    decode_lzma(&props, &data[13..], expected)
+    let max_output = max_output.min(MAX_OUTPUT);
+    if size != u64::MAX && size > max_output {
+        return Err(ArchiveError::LimitExceeded(
+            "lzma output exceeds limit".to_string(),
+        ));
+    }
+    if size == u64::MAX {
+        let mut core = Core::new(props);
+        core.decode_capped(&data[13..], max_output as usize)?;
+        return Ok(core.out);
+    }
+    decode_lzma(&props, &data[13..], Some(size))
 }
 
 /// Decode an LZMA2 chunk stream. `dict_prop` is the dictionary-size
@@ -945,6 +1006,30 @@ pub fn decode_lzma2(
     dict_prop: Option<u8>,
     expected_size: Option<u64>,
 ) -> Result<(Vec<u8>, usize)> {
+    decode_lzma2_inner(input, dict_prop, expected_size.map(|size| (size, true)))
+}
+
+/// [`decode_lzma2`] with `max_output` as an upper bound instead
+/// of an exact size: decoding runs to the terminating control
+/// byte and refuses as soon as a chunk would pass the cap, so
+/// unknown-size containers bind their budget during decoding.
+pub(crate) fn decode_lzma2_capped(
+    input: &[u8],
+    dict_prop: Option<u8>,
+    max_output: u64,
+) -> Result<(Vec<u8>, usize)> {
+    decode_lzma2_inner(input, dict_prop, Some((max_output.min(MAX_OUTPUT), false)))
+}
+
+fn decode_lzma2_inner(
+    input: &[u8],
+    dict_prop: Option<u8>,
+    limit: Option<(u64, bool)>,
+) -> Result<(Vec<u8>, usize)> {
+    let (expected_size, exact) = match limit {
+        Some((size, exact)) => (Some(size), exact),
+        None => (None, true),
+    };
     if let Some(size) = expected_size {
         if size > MAX_OUTPUT {
             return Err(ArchiveError::Unsupported("lzma output too large"));
@@ -963,7 +1048,10 @@ pub fn decode_lzma2(
         dict_size,
     });
     if let Some(size) = expected_size {
-        core.out.reserve(size.min(64 << 20) as usize);
+        // An exact size is a trustworthy reservation hint; a cap
+        // is not, so reserve only a small prefix for it.
+        let hint = if exact { 64 << 20 } else { 64 << 10 };
+        core.out.reserve(size.min(hint) as usize);
     }
     let mut have_props = false;
     // Reset sequencing (liblzma-verified): the first chunk must
@@ -976,13 +1064,15 @@ pub fn decode_lzma2(
     let mut dict_reset_required = true;
     let mut pos = 0usize;
     loop {
-        if let Some(size) = expected_size {
-            if core.out.len() as u64 >= size {
-                // Consume the terminator if it is next.
-                if input.get(pos) == Some(&0) {
-                    pos += 1;
+        if exact {
+            if let Some(size) = expected_size {
+                if core.out.len() as u64 >= size {
+                    // Consume the terminator if it is next.
+                    if input.get(pos) == Some(&0) {
+                        pos += 1;
+                    }
+                    break;
                 }
-                break;
             }
         }
         let control = *input
@@ -1007,7 +1097,11 @@ pub fn decode_lzma2(
                     .ok_or(ArchiveError::Invalid("lzma2 stream truncated"))?;
                 if let Some(expected) = expected_size {
                     if core.out.len() as u64 + size as u64 > expected {
-                        return Err(ArchiveError::Invalid("lzma2 output exceeds expected size"));
+                        return Err(if exact {
+                            ArchiveError::Invalid("lzma2 output exceeds expected size")
+                        } else {
+                            ArchiveError::LimitExceeded("lzma output exceeds limit".to_string())
+                        });
                     }
                 } else if core.out.len() as u64 + size as u64 > MAX_OUTPUT {
                     return Err(ArchiveError::Unsupported("lzma output too large"));
@@ -1055,7 +1149,11 @@ pub fn decode_lzma2(
                 }
                 if let Some(expected) = expected_size {
                     if core.out.len() as u64 + unpacked as u64 > expected {
-                        return Err(ArchiveError::Invalid("lzma2 output exceeds expected size"));
+                        return Err(if exact {
+                            ArchiveError::Invalid("lzma2 output exceeds expected size")
+                        } else {
+                            ArchiveError::LimitExceeded("lzma output exceeds limit".to_string())
+                        });
                     }
                 }
                 let target = core.out.len() + unpacked;
@@ -1066,8 +1164,13 @@ pub fn decode_lzma2(
         }
     }
     if let Some(expected) = expected_size {
-        if core.out.len() as u64 != expected {
+        if exact && core.out.len() as u64 != expected {
             return Err(ArchiveError::Invalid("lzma2 output size mismatch"));
+        }
+        if !exact && core.out.len() as u64 > expected {
+            return Err(ArchiveError::LimitExceeded(
+                "lzma output exceeds limit".to_string(),
+            ));
         }
     }
     Ok((core.out, pos))
@@ -1685,5 +1788,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn chief1111_lzma_alone_capped() {
+        let props = LzmaProps {
+            lc: 3,
+            lp: 0,
+            pb: 2,
+            dict_size: 1 << 20,
+        };
+        let data = encode_lzma_alone(&vec![b'y'; 50_000], &props).unwrap();
+        assert!(decode_lzma_alone_capped(&data, 49_999).is_err());
+        assert_eq!(
+            decode_lzma_alone_capped(&data, 50_000).unwrap().len(),
+            50_000
+        );
+        assert_eq!(decode_lzma_alone(&data).unwrap().len(), 50_000);
     }
 }

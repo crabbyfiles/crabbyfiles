@@ -26,12 +26,20 @@ pub enum Locale {
 
 impl Locale {
     pub fn from_tag(tag: &str) -> Locale {
-        let primary = tag
-            .split(['-', '_', '.', '@'])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        match primary.as_str() {
+        // Primary subtag is 2 chars for every known locale;
+        // compare case-insensitively without copying a
+        // separator-free hostile tag whole.
+        let primary = tag.split(['-', '_', '.', '@']).next().unwrap_or("");
+        let primary = if primary.eq_ignore_ascii_case("es") {
+            "es"
+        } else if primary.eq_ignore_ascii_case("fr") {
+            "fr"
+        } else if primary.eq_ignore_ascii_case("de") {
+            "de"
+        } else {
+            ""
+        };
+        match primary {
             "es" => Locale::Es,
             "fr" => Locale::Fr,
             "de" => Locale::De,
@@ -44,12 +52,12 @@ impl Locale {
     /// falling back to English. Env vars stay lenient
     /// (`from_tag`), matching POSIX locale behaviour.
     pub fn try_from_tag(tag: &str) -> Option<Locale> {
-        let primary = tag
-            .split(['-', '_', '.', '@'])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        match primary.as_str() {
+        let primary = tag.split(['-', '_', '.', '@']).next().unwrap_or("");
+        let primary = ["en", "es", "fr", "de"]
+            .into_iter()
+            .find(|known| primary.eq_ignore_ascii_case(known))
+            .unwrap_or("");
+        match primary {
             "en" => Some(Locale::En),
             "es" => Some(Locale::Es),
             "fr" => Some(Locale::Fr),

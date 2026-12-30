@@ -386,12 +386,15 @@ impl App {
             .as_ref()
             .and_then(|n| vis.iter().position(|a| &a.name == n))
             .unwrap_or(0) as i32;
-        let next = (cur + delta).clamp(0, vis.len() as i32 - 1) as usize;
+        let next = cur
+            .saturating_add(delta)
+            .clamp(0, (vis.len() as i64 - 1).clamp(0, i32::MAX as i64) as i32)
+            as usize;
         self.history_selected = Some(vis[next].name.clone());
         if next < self.history_scroll {
             self.history_scroll = next;
-        } else if next >= self.history_scroll + page {
-            self.history_scroll = next + 1 - page;
+        } else if next >= self.history_scroll.saturating_add(page) {
+            self.history_scroll = (next + 1).saturating_sub(page);
         }
     }
 
@@ -438,12 +441,15 @@ impl App {
             .as_ref()
             .and_then(|id| vis.iter().position(|e| &e.id == id))
             .unwrap_or(0) as i32;
-        let next = (cur + delta).clamp(0, vis.len() as i32 - 1) as usize;
+        let next = cur
+            .saturating_add(delta)
+            .clamp(0, (vis.len() as i64 - 1).clamp(0, i32::MAX as i64) as i32)
+            as usize;
         self.startup_selected = Some(vis[next].id.clone());
         if next < self.startup_scroll {
             self.startup_scroll = next;
-        } else if next >= self.startup_scroll + page {
-            self.startup_scroll = next + 1 - page;
+        } else if next >= self.startup_scroll.saturating_add(page) {
+            self.startup_scroll = (next + 1).saturating_sub(page);
         }
     }
 
@@ -766,13 +772,16 @@ impl App {
             .selected
             .and_then(|pid| vis.iter().position(|r| r.proc.pid == pid))
             .unwrap_or(0) as i32;
-        let next = (cur + delta).clamp(0, vis.len() as i32 - 1) as usize;
+        let next = cur
+            .saturating_add(delta)
+            .clamp(0, (vis.len() as i64 - 1).clamp(0, i32::MAX as i64) as i32)
+            as usize;
         let pid = vis[next].proc.pid;
         self.select(pid);
         if next < self.scroll {
             self.scroll = next;
-        } else if next >= self.scroll + page {
-            self.scroll = next + 1 - page;
+        } else if next >= self.scroll.saturating_add(page) {
+            self.scroll = (next + 1).saturating_sub(page);
         }
     }
 
@@ -6436,17 +6445,20 @@ fn main() {
                 if app.tab == TabChoice::Startup {
                     let n = app.visible_startup().len();
                     let max_scroll = n.saturating_sub(page);
-                    app.startup_scroll =
-                        (app.startup_scroll as i32 + step).clamp(0, max_scroll as i32) as usize;
+                    app.startup_scroll = (app.startup_scroll as i64 + step as i64)
+                        .clamp(0, max_scroll as i64)
+                        as usize;
                 } else if app.tab == TabChoice::History {
                     let n = app.visible_history().len();
                     let max_scroll = n.saturating_sub(page);
-                    app.history_scroll =
-                        (app.history_scroll as i32 + step).clamp(0, max_scroll as i32) as usize;
+                    app.history_scroll = (app.history_scroll as i64 + step as i64)
+                        .clamp(0, max_scroll as i64)
+                        as usize;
                 } else {
                     let n = app.visible().len();
                     let max_scroll = n.saturating_sub(page);
-                    app.scroll = (app.scroll as i32 + step).clamp(0, max_scroll as i32) as usize;
+                    app.scroll =
+                        (app.scroll as i64 + step as i64).clamp(0, max_scroll as i64) as usize;
                 }
             }
             Some(Event::Text(s)) => {
@@ -7462,5 +7474,17 @@ mod tests {
         app.history_selected = None;
         app.handle_key(Key::Down, Modifiers::NONE, 10);
         assert!(app.history_selected.is_some());
+    }
+
+    #[test]
+    fn chief1141_move_selection_extreme_delta_saturates() {
+        let mut app = synthetic_app(5);
+        app.selected = Some(1002);
+        app.move_selection(i32::MAX, usize::MAX);
+        assert_eq!(app.selected, Some(1004));
+        app.move_selection(i32::MIN, usize::MAX);
+        assert_eq!(app.selected, Some(1000));
+        app.move_history_selection(i32::MAX, usize::MAX);
+        app.move_startup_selection(i32::MIN, usize::MAX);
     }
 }

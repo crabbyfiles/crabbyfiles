@@ -722,9 +722,13 @@ pub fn is_valid_grant_pattern(pattern: &str) -> bool {
 /// Keep only valid grant patterns, deduplicated, order
 /// preserved. Used by every layer that stores grants.
 pub fn sanitize_grants(grants: Vec<String>) -> Vec<String> {
+    // HashSet dedupe, order preserved: a linear `contains`
+    // scan per grant made a large host-supplied grant list
+    // quadratic before any session could open.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out: Vec<String> = Vec::new();
     for grant in grants {
-        if is_valid_grant_pattern(&grant) && !out.contains(&grant) {
+        if is_valid_grant_pattern(&grant) && seen.insert(grant.clone()) {
             out.push(grant);
         }
     }
@@ -781,7 +785,15 @@ pub struct Registry {
     prompt: Option<Box<dyn FnMut(&Prompt) -> bool + Send>>,
     /// In-memory ring of this session's entries (oldest dropped
     /// past the cap); the persistent log is the complete trail.
+    /// `audit_ring_head` is the index of the oldest live entry:
+    /// dropping the oldest is an offset bump, not a
+    /// `drain(..1)` memmove of the whole ring per record once
+    /// full (quadratic over a long session). The dead prefix
+    /// is compacted away amortized; the live slice
+    /// `audit[audit_ring_head..]` is exactly what the old
+    /// drain-per-record ring held, entry for entry.
     audit: Vec<AuditEntry>,
+    audit_ring_head: usize,
     next_seq: u64,
     undos: Vec<UndoRecord>,
     audit_sink: Option<PersistentAuditLog>,
@@ -789,6 +801,12 @@ pub struct Registry {
     /// (except reading `bus.audit`) until the host rebuilds the
     /// registry. See [`Registry::audit_sink_error`].
     audit_error: Option<String>,
+    /// The u64 sequence space is spent (a crafted persistent
+    /// log whose head sits at `u64::MAX`, or the entry that
+    /// just took MAX): further records would reuse MAX as a
+    /// duplicate seq, so recording stops and `audit_error`
+    /// gates new work instead.
+    audit_seq_exhausted: bool,
 }
 
 impl Default for Registry {
@@ -806,10 +824,12 @@ impl Registry {
             trust_client_confirmation: false,
             prompt: None,
             audit: Vec::new(),
+            audit_ring_head: 0,
             next_seq: 1,
             undos: Vec::new(),
             audit_sink: None,
             audit_error: None,
+            audit_seq_exhausted: false,
         }
     }
 
@@ -869,12 +889,29 @@ impl Registry {
         path: impl Into<PathBuf>,
         config: AuditConfig,
     ) -> Result<(), BusError> {
+        // Setup-time only: attaching (or re-attaching) a sink
+        // after entries exist resets `next_seq` to the file's
+        // head + 1, duplicating seqs already in the ring and
+        // silently dropping the previous sink. Rebuild the
+        // registry to change audit files.
+        if self.audit_sink.is_some() || !self.audit.is_empty() || self.audit_seq_exhausted {
+            return Err(BusError::Failed {
+                reason: "audit file must be set once, before any audit entries are recorded".into(),
+            });
+        }
         let path = path.into();
         let sink =
             PersistentAuditLog::open(path.clone(), config).map_err(|e| BusError::Failed {
                 reason: format!("audit sink {}: {e}", path.display()),
             })?;
         self.next_seq = sink.head().seq.saturating_add(1);
+        if sink.head().seq == u64::MAX {
+            // No successor seq exists: the next record would
+            // duplicate the head's MAX. Fail closed now.
+            self.audit_seq_exhausted = true;
+            self.audit_error =
+                Some("audit sequence exhausted at u64::MAX; refusing unaudited work".into());
+        }
         self.audit_sink = Some(sink);
         Ok(())
     }
@@ -908,7 +945,22 @@ impl Registry {
         // confirmation, and dispatch would pick the first.
         // Fail closed until the registry is fixed; the facade
         // audit (policy) reports the duplicates by name.
-        if self.duplicate_ids().contains(&desc.id) {
+        // Single-call path: the duplicate scan rebuilds the
+        // catalog (linear in registered verbs) because
+        // descriptors are app-supplied and may change with
+        // app state; caching them across calls could grant
+        // an id that became ambiguous. Callers that already
+        // hold a catalog snapshot use
+        // `is_granted_with_duplicates` instead of rescanning.
+        self.is_granted_with_duplicates(desc, &self.duplicate_ids())
+    }
+
+    fn is_granted_with_duplicates(
+        &self,
+        desc: &ActionDescriptor,
+        duplicates: &std::collections::BTreeSet<String>,
+    ) -> bool {
+        if duplicates.contains(&desc.id) {
             return false;
         }
         grant_pattern_matches(&self.grants, desc)
@@ -927,6 +979,12 @@ impl Registry {
         for desc in bus_descriptors() {
             *counts.entry(desc.id).or_default() += 1;
         }
+        Self::duplicates_from_counts(counts)
+    }
+
+    fn duplicates_from_counts(
+        counts: std::collections::BTreeMap<String, usize>,
+    ) -> std::collections::BTreeSet<String> {
         counts
             .into_iter()
             .filter(|(_, count)| *count > 1)
@@ -959,35 +1017,50 @@ impl Registry {
     /// host-side full listing; the agent-facing `bus.actions`
     /// call filters it to granted actions only.
     pub fn descriptors(&self) -> Vec<(ActionDescriptor, bool, String)> {
-        let duplicates = self.duplicate_ids();
-        let mut out = Vec::new();
-        for app in &self.apps {
-            for desc in app.descriptors() {
-                let allowed =
-                    !duplicates.contains(&desc.id) && grant_pattern_matches(&self.grants, &desc);
-                let reason = if !desc.is_well_formed() {
-                    "malformed descriptor (id/app/name disagree; denied until fixed)".to_string()
-                } else if duplicates.contains(&desc.id) {
-                    "duplicate action id (ambiguous; denied until fixed)".to_string()
-                } else if !desc.available {
-                    "not available to agents".to_string()
-                } else if allowed {
-                    if desc.effective_requires_confirmation() {
-                        "granted; confirmation required".to_string()
-                    } else {
-                        "granted".to_string()
-                    }
+        // Build the catalog once and derive duplicates from
+        // the same snapshot. The previous shape rebuilt every
+        // app's descriptors four times per listing (duplicate
+        // scan, the listing itself, and one full rescan per
+        // `is_granted` call for the `bus.*` meta actions) --
+        // each rebuild reallocates every descriptor, schema
+        // included. One snapshot is also more coherent: the
+        // duplicate verdict and the listing can no longer
+        // disagree if an app's descriptors change mid-call.
+        let catalog: Vec<ActionDescriptor> =
+            self.apps.iter().flat_map(|app| app.descriptors()).collect();
+        let bus = bus_descriptors();
+        let mut counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for desc in catalog.iter().chain(bus.iter()) {
+            *counts.entry(desc.id.clone()).or_default() += 1;
+        }
+        let duplicates = Self::duplicates_from_counts(counts);
+        let mut out = Vec::with_capacity(catalog.len() + bus.len());
+        for desc in catalog {
+            let allowed =
+                !duplicates.contains(&desc.id) && grant_pattern_matches(&self.grants, &desc);
+            let reason = if !desc.is_well_formed() {
+                "malformed descriptor (id/app/name disagree; denied until fixed)".to_string()
+            } else if duplicates.contains(&desc.id) {
+                "duplicate action id (ambiguous; denied until fixed)".to_string()
+            } else if !desc.available {
+                "not available to agents".to_string()
+            } else if allowed {
+                if desc.effective_requires_confirmation() {
+                    "granted; confirmation required".to_string()
                 } else {
-                    "not granted (deny by default)".to_string()
-                };
-                out.push((desc, allowed, reason));
-            }
+                    "granted".to_string()
+                }
+            } else {
+                "not granted (deny by default)".to_string()
+            };
+            out.push((desc, allowed, reason));
         }
         // bus.undo is usable exactly when some granted mutation
         // could have produced an undo id (or a direct bus grant).
         let any_granted_mutation = out.iter().any(|(d, allowed, _)| *allowed && d.mutates);
         let any_granted = out.iter().any(|(_, allowed, _)| *allowed);
-        for desc in bus_descriptors() {
+        for desc in bus {
             let (allowed, reason) = match desc.id.as_str() {
                 // Discovery lists granted actions only, so it is
                 // safe for any caller; a zero-grant caller gets
@@ -997,7 +1070,7 @@ impl Registry {
                 // Sensitive: explicit grant only, own entries
                 // only unless `*` (see call_inner).
                 "bus.audit" => {
-                    let allowed = self.is_granted(&desc);
+                    let allowed = self.is_granted_with_duplicates(&desc, &duplicates);
                     (
                         allowed,
                         if allowed {
@@ -1014,7 +1087,7 @@ impl Registry {
                 // zero-grant caller's bus.actions/MCP listing
                 // stays empty. bus.audit stays explicit above.
                 "bus.session" => (
-                    any_granted || self.is_granted(&desc),
+                    any_granted || self.is_granted_with_duplicates(&desc, &duplicates),
                     "own-session introspection only".to_string(),
                 ),
                 _ => {
@@ -1032,7 +1105,7 @@ impl Registry {
     }
 
     pub fn audit_log(&self) -> &[AuditEntry] {
-        &self.audit
+        &self.audit[self.audit_ring_head..]
     }
 
     /// Bound and sanitize one audit field. Actor/action/detail
@@ -1102,6 +1175,11 @@ impl Registry {
         undo_id: Option<String>,
         now_unix: i64,
     ) {
+        if self.audit_seq_exhausted {
+            // Never mint a duplicate MAX seq; the sticky
+            // audit_error already gates new work.
+            return;
+        }
         const AUDIT_RING_CAP: usize = 4096;
         // Privacy: search-like actions may embed query text in
         // plan/error details; record length only, never the text.
@@ -1158,10 +1236,24 @@ impl Registry {
             }
         }
         self.next_seq = entry.seq.saturating_add(1);
+        if entry.seq == u64::MAX {
+            self.audit_seq_exhausted = true;
+            if self.audit_error.is_none() {
+                self.audit_error =
+                    Some("audit sequence exhausted at u64::MAX; refusing unaudited work".into());
+            }
+        }
         self.audit.push(entry);
-        if self.audit.len() > AUDIT_RING_CAP {
-            let excess = self.audit.len() - AUDIT_RING_CAP;
-            self.audit.drain(..excess);
+        let live = self.audit.len() - self.audit_ring_head;
+        if live > AUDIT_RING_CAP {
+            self.audit_ring_head += live - AUDIT_RING_CAP;
+            // Amortized compaction: once the dead prefix is
+            // as large as the live ring, one drain pays for
+            // a whole ring's worth of O(1) drops.
+            if self.audit_ring_head >= AUDIT_RING_CAP {
+                self.audit.drain(..self.audit_ring_head);
+                self.audit_ring_head = 0;
+            }
         }
     }
 
@@ -1587,8 +1679,12 @@ impl Registry {
                 validate_against_schema(&desc, args)?;
                 let see_all = self.grants.iter().any(|g| g == "*");
                 let limit = opt_u64(args, "limit")?.unwrap_or(100).min(1000) as usize;
+                // Live ring only: the dead prefix before
+                // `audit_ring_head` holds evicted entries and
+                // must never resurface here (actor filtering
+                // could otherwise reach past the live cap).
                 let entries: Vec<Json> = self
-                    .audit
+                    .audit_log()
                     .iter()
                     .rev()
                     .filter(|e| see_all || e.actor == actor)
@@ -2411,7 +2507,68 @@ pub fn opt_str_arr(args: &Json, key: &str) -> Result<Vec<String>, BusError> {
 mod tests {
     use super::*;
 
-    fn desc(id: &str, mutates: bool, sensitive: bool, available: bool) -> ActionDescriptor {
+    #[test]
+    fn chief1141_sanitize_grants_dedupes_large_lists_in_order() {
+        let mut grants: Vec<String> = (0..20_000)
+            .map(|i| format!("app{}.verb{}", i % 500, i % 40))
+            .collect();
+        grants.push("bogus pattern".into());
+        grants.push("*".into());
+        grants.push("*".into());
+        let out = sanitize_grants(grants);
+        // First occurrence wins, order preserved, invalid and
+        // duplicate patterns dropped.
+        assert_eq!(out.first().map(String::as_str), Some("app0.verb0"));
+        assert_eq!(out.last().map(String::as_str), Some("*"));
+        let unique: std::collections::HashSet<&String> = out.iter().collect();
+        assert_eq!(unique.len(), out.len());
+        assert!(!out.iter().any(|g| g == "bogus pattern"));
+    }
+
+    #[test]
+    fn chief1141_audit_seq_exhaustion_never_duplicates_max() {
+        let mut reg = Registry::new();
+        reg.next_seq = u64::MAX - 1;
+        reg.record_external_denial("agent", "files.copy", "denied".into(), 100);
+        reg.record_external_denial("agent", "files.copy", "denied".into(), 101);
+        // The MAX entry is recorded once; further records are
+        // refused instead of reusing MAX, and the sticky
+        // error gates new work.
+        reg.record_external_denial("agent", "files.copy", "denied".into(), 102);
+        let seqs: Vec<u64> = reg.audit_log().iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![u64::MAX - 1, u64::MAX]);
+        assert!(reg.audit_sink_error().is_some());
+    }
+
+    #[test]
+    fn chief1141_set_audit_file_once_before_entries_only() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-chief1141-audit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // After in-memory entries: refused, and no file is
+        // created by the refused attach.
+        let mut late = Registry::new();
+        late.record_external_denial("agent", "files.copy", "denied".into(), 100);
+        let late_path = dir.join("late.log");
+        assert!(late.set_audit_file(&late_path).is_err());
+        assert!(!late_path.exists());
+        // Once at setup succeeds; a second attach (which
+        // would reset next_seq and drop the first sink) is
+        // refused.
+        let mut reg = Registry::new();
+        reg.set_audit_file(dir.join("audit.log")).unwrap();
+        assert!(reg.set_audit_file(dir.join("other.log")).is_err());
+        assert!(!dir.join("other.log").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    pub(super) fn desc(
+        id: &str,
+        mutates: bool,
+        sensitive: bool,
+        available: bool,
+    ) -> ActionDescriptor {
         let (app, name) = id.split_once('.').unwrap();
         ActionDescriptor {
             id: id.into(),
@@ -2755,5 +2912,115 @@ mod proof169_tests {
         for grant in ["*", "files.*", "readonly"] {
             assert!(!grant_pattern_matches(&[grant.to_string()], &d), "{grant}");
         }
+    }
+
+    #[test]
+    fn audit_ring_head_offset_keeps_exact_live_slice_past_cap() {
+        // Pin the head-offset ring: contents must equal the
+        // old drain-per-record ring entry for entry, across
+        // both the cap and the amortized compaction point.
+        let mut reg = Registry::new();
+        for seq in 1..=9_000i64 {
+            reg.record_external_denial("agent", "files.list", format!("d{seq}"), seq);
+        }
+        let log = reg.audit_log();
+        assert_eq!(log.len(), 4096);
+        assert_eq!(log.first().unwrap().seq, 9_000 - 4096 + 1);
+        assert_eq!(log.last().unwrap().seq, 9_000);
+        assert!(log.windows(2).all(|w| w[0].seq + 1 == w[1].seq));
+        assert_eq!(log.last().unwrap().detail, "d9000");
+    }
+
+    #[test]
+    fn bus_audit_never_surfaces_evicted_ring_entries() {
+        // Actor filtering must not reach into the dead
+        // prefix: entries evicted from the live ring are
+        // gone from `bus.audit` too.
+        let mut reg = Registry::new();
+        for seq in 1..=100i64 {
+            reg.record_external_denial("old", "files.list", format!("d{seq}"), seq);
+        }
+        for seq in 101..=5_100i64 {
+            reg.record_external_denial("agent", "files.list", format!("d{seq}"), seq);
+        }
+        assert!(reg.audit_log().iter().all(|e| e.actor == "agent"));
+        reg.grant("bus.audit");
+        let out = reg
+            .call(
+                "old",
+                "bus.audit",
+                &Json::obj(vec![("limit", Json::Num(1000.0))]),
+                CallOptions::default(),
+                9_999,
+            )
+            .unwrap();
+        let entries = out.get("entries").and_then(Json::as_arr).unwrap();
+        assert!(
+            entries.is_empty(),
+            "evicted entries resurfaced: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn descriptors_builds_catalog_once_and_denies_duplicates() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingApp {
+            calls: std::sync::Arc<AtomicUsize>,
+            actions: Vec<ActionDescriptor>,
+        }
+        impl SemanticApp for CountingApp {
+            fn app_id(&self) -> &'static str {
+                "files"
+            }
+            fn descriptors(&self) -> Vec<ActionDescriptor> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.actions.clone()
+            }
+            fn call(
+                &mut self,
+                _action: &str,
+                _args: &Json,
+                _confirmed: bool,
+                _now: i64,
+            ) -> Result<CallOutcome, BusError> {
+                Ok(CallOutcome::read(Json::obj(vec![])))
+            }
+            fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+                Ok(Json::obj(vec![]))
+            }
+        }
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut reg = Registry::new();
+        reg.register(Box::new(CountingApp {
+            calls: calls.clone(),
+            actions: vec![
+                super::tests::desc("files.list", false, false, true),
+                super::tests::desc("files.list", false, false, true),
+                super::tests::desc("files.copy", true, false, true),
+            ],
+        }));
+        reg.grant("*");
+        let listed = reg.descriptors();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "one catalog build per listing"
+        );
+        let list_rows: Vec<_> = listed
+            .iter()
+            .filter(|(d, _, _)| d.id == "files.list")
+            .collect();
+        assert_eq!(list_rows.len(), 2);
+        assert!(
+            list_rows
+                .iter()
+                .all(|(_, allowed, reason)| !allowed && reason.contains("duplicate")),
+            "duplicated id stays denied: {list_rows:?}"
+        );
+        let copy = listed
+            .iter()
+            .find(|(d, _, _)| d.id == "files.copy")
+            .unwrap();
+        assert!(copy.1, "unique granted verb allowed");
     }
 }

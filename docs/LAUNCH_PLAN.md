@@ -219,7 +219,7 @@ Official channels are live and cross-linked; full directory in
 - Hacker News https://news.ycombinator.com/user?id=crabbyfiles
 
 Announcement posts remain staggered per the sequence above
-(soft -> r/rust -> Show HN -> Product Hunt); drafts approved by Roshan,
+(soft -> r/rust -> Show HN -> Product Hunt); drafts approved by the owner,
 no fake engagement, honest benchmarks only.
 
 ## Risks

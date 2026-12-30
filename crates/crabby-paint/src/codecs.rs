@@ -111,7 +111,7 @@ fn check_input(bytes: &[u8]) -> Result<(), String> {
 }
 
 fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
-    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
+    foundation::color::argb_u8(a, r, g, b)
 }
 
 /// Alpha-0 stored RGB is invisible, not a colour: every
@@ -126,12 +126,7 @@ fn canonical_px(px: u32) -> u32 {
 }
 
 fn channels(px: u32) -> (u8, u8, u8, u8) {
-    (
-        (px >> 24) as u8,
-        (px >> 16) as u8,
-        (px >> 8) as u8,
-        px as u8,
-    )
+    foundation::text::argb_channels(px)
 }
 
 /// Image formats recognisable by magic bytes. Sniffing is

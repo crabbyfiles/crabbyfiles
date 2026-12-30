@@ -60,15 +60,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::host_exec::{hash_hex, journal, scoped_dir};
+use crate::host_exec::{ensure_dir, hash_hex, journal, scoped_dir};
 use crate::settings_applet_backends::write_atomic_0600;
-
-fn ensure_dir(dir: &Path) -> Result<(), String> {
-    scoped_dir(dir)?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    scoped_dir(dir)?;
-    Ok(())
-}
 
 fn counter_of(text: &str, key: &str) -> u64 {
     text.lines()
@@ -267,39 +260,77 @@ pub fn index2_merge(
     let prev_live: Vec<&Index2Entry> = previous.iter().filter(|e| !e.tombstone).collect();
     let mut diff = Index2Diff::default();
     let mut merged: Vec<Index2Entry> = Vec::new();
-    let mut consumed_prev: Vec<String> = Vec::new();
+    // Hash indexes over the previous live entries (the
+    // linear finds / contains scans were quadratic in the
+    // index size). `rel_first` keeps the first live entry
+    // per rel, exactly the old find; `hash_queues` keeps
+    // live entries per hash in previous order so the rename
+    // match is still the first whose rel is unconsumed.
+    // Consumption is by rel string, as before: consuming
+    // one entry blocks every previous entry sharing its
+    // rel, and consumed only grows, so queue heads blocked
+    // by a consumed rel can be dropped for good.
+    let mut rel_first: std::collections::HashMap<&str, usize> = Default::default();
+    let mut hash_queues: std::collections::HashMap<&str, std::collections::VecDeque<usize>> =
+        Default::default();
+    for (i, old) in prev_live.iter().enumerate() {
+        rel_first.entry(old.rel.as_str()).or_insert(i);
+        hash_queues
+            .entry(old.hash.as_str())
+            .or_default()
+            .push_back(i);
+    }
+    let mut consumed_prev: std::collections::HashSet<&str> = Default::default();
+    let mut merged_rels: std::collections::HashSet<String> = Default::default();
     for entry in fresh {
-        if let Some(old) = prev_live.iter().find(|o| o.rel == entry.rel) {
-            consumed_prev.push(old.rel.clone());
+        if let Some(&i) = rel_first.get(entry.rel.as_str()) {
+            let old = prev_live[i];
+            consumed_prev.insert(old.rel.as_str());
             if old.hash == entry.hash && old.size == entry.size {
                 diff.unchanged += 1;
             } else {
                 diff.changed += 1;
             }
-            merged.push(entry);
-        } else if let Some(old) = prev_live
-            .iter()
-            .find(|o| o.hash == entry.hash && !consumed_prev.contains(&o.rel))
-        {
-            consumed_prev.push(old.rel.clone());
-            diff.renamed += 1;
-            merged.push(entry);
         } else {
-            diff.added += 1;
-            merged.push(entry);
+            let rename_idx = hash_queues.get_mut(entry.hash.as_str()).and_then(|q| {
+                while q
+                    .front()
+                    .is_some_and(|&i| consumed_prev.contains(prev_live[i].rel.as_str()))
+                {
+                    q.pop_front();
+                }
+                q.front().copied()
+            });
+            if let Some(i) = rename_idx {
+                consumed_prev.insert(prev_live[i].rel.as_str());
+                diff.renamed += 1;
+            } else {
+                diff.added += 1;
+            }
         }
+        if !merged_rels.contains(&entry.rel) {
+            merged_rels.insert(entry.rel.clone());
+        }
+        merged.push(entry);
     }
     // Carry prior tombstones; newly removed become tombstones.
+    // `merged_rels` mirrors every rel pushed so far (fresh
+    // rows, carried tombstones, newly removed tombstones),
+    // which is exactly what the old merged scan saw.
     for old in previous {
         if old.tombstone {
-            if !merged.iter().any(|e| e.rel == old.rel) {
+            if !merged_rels.contains(&old.rel) {
+                merged_rels.insert(old.rel.clone());
                 merged.push(old.clone());
             }
-        } else if !consumed_prev.contains(&old.rel) {
+        } else if !consumed_prev.contains(old.rel.as_str()) {
             diff.removed += 1;
             let mut tomb = old.clone();
             tomb.tombstone = true;
             tomb.tf.clear();
+            if !merged_rels.contains(&tomb.rel) {
+                merged_rels.insert(tomb.rel.clone());
+            }
             merged.push(tomb);
         }
     }
@@ -486,9 +517,7 @@ pub mod dbus_wire {
     const FIELD_SIGNATURE: u8 = 8;
 
     fn pad(buf: &mut Vec<u8>, align: usize) {
-        while buf.len() % align != 0 {
-            buf.push(0);
-        }
+        foundation::text::pad_align(buf, align);
     }
     fn put_u32(buf: &mut Vec<u8>, v: u32) {
         buf.extend_from_slice(&v.to_le_bytes());
@@ -807,11 +836,8 @@ fn dbus_live_probe(socket: &Path) -> Result<Vec<String>, String> {
     stream.set_read_timeout(timeout).ok();
     stream.set_write_timeout(timeout).ok();
     // AUTH EXTERNAL with hex uid; no credential material.
-    let uid_hex: String = uid
-        .to_string()
-        .bytes()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    // Shared foundation hex encoder (byte-identical).
+    let uid_hex = foundation::text::hex_encode(uid.to_string().as_bytes());
     stream
         .write_all(format!("\0AUTH EXTERNAL {uid_hex}\r\n").as_bytes())
         .map_err(|e| format!("auth write failed: {e}"))?;
@@ -2496,5 +2522,137 @@ mod proof12_tests {
             "ipp://localhost:631/ipp/print"
         )
         .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod chief2141_lane3_tests {
+    use super::*;
+
+    fn entry(rel: &str, hash: &str) -> Index2Entry {
+        Index2Entry {
+            rel: rel.into(),
+            size: 10,
+            mtime: 100,
+            hash: hash.into(),
+            tf: vec![("term".into(), 1)],
+            tombstone: false,
+        }
+    }
+    fn tomb(rel: &str, hash: &str) -> Index2Entry {
+        let mut e = entry(rel, hash);
+        e.tombstone = true;
+        e.tf.clear();
+        e
+    }
+    fn rels(merged: &[Index2Entry]) -> Vec<(&str, bool)> {
+        merged
+            .iter()
+            .map(|e| (e.rel.as_str(), e.tombstone))
+            .collect()
+    }
+
+    #[test]
+    fn index2_merge_duplicate_rels_first_prev_wins() {
+        // Rel match finds the first previous live entry:
+        // fresh hash matches only the second duplicate, so
+        // it counts changed, and consumption by rel covers
+        // both duplicates (no tombstone is carried out).
+        let prev = vec![entry("a", "h1"), entry("a", "h2")];
+        let (merged, diff) = index2_merge(&prev, vec![entry("a", "h2")]);
+        assert_eq!(rels(&merged), [("a", false)]);
+        assert_eq!((diff.unchanged, diff.changed, diff.removed), (0, 1, 0));
+
+        // Duplicate fresh rels each match the same first
+        // previous entry.
+        let prev = vec![entry("a", "h1")];
+        let (merged, diff) = index2_merge(&prev, vec![entry("a", "h1"), entry("a", "h9")]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(
+            (diff.unchanged, diff.changed, diff.added, diff.removed),
+            (1, 1, 0, 0)
+        );
+    }
+
+    #[test]
+    fn index2_merge_duplicate_hashes_rename_in_prev_order() {
+        let prev = vec![entry("a", "h"), entry("b", "h"), entry("c", "h2")];
+        let fresh = vec![entry("x", "h"), entry("y", "h"), entry("z", "h")];
+        let (merged, diff) = index2_merge(&prev, fresh);
+        // x and y rename from a and b; the hash queue is
+        // then exhausted of unconsumed rels, so z is added
+        // and c is removed as a tombstone.
+        assert_eq!(
+            rels(&merged),
+            [("c", true), ("x", false), ("y", false), ("z", false)]
+        );
+        assert_eq!((diff.renamed, diff.added, diff.removed), (2, 1, 1));
+    }
+
+    #[test]
+    fn index2_merge_rename_after_consume() {
+        // a is consumed by its own rel match, so x renames
+        // from b, the next previous entry with the hash.
+        let prev = vec![entry("a", "h"), entry("b", "h")];
+        let (merged, diff) = index2_merge(&prev, vec![entry("a", "h"), entry("x", "h")]);
+        assert_eq!(rels(&merged), [("a", false), ("x", false)]);
+        assert_eq!((diff.unchanged, diff.renamed, diff.removed), (1, 1, 0));
+
+        // Consumption is by rel: x renaming from the first
+        // "a" blocks the duplicate "a" with the same hash,
+        // so y is an add, and neither duplicate tombstones.
+        let prev = vec![entry("a", "h"), entry("a", "h")];
+        let (merged, diff) = index2_merge(&prev, vec![entry("x", "h"), entry("y", "h")]);
+        assert_eq!(rels(&merged), [("x", false), ("y", false)]);
+        assert_eq!((diff.renamed, diff.added, diff.removed), (1, 1, 0));
+
+        // A rel match consumes the rel for every duplicate:
+        // x cannot rename from the second "a" by its hash.
+        let prev = vec![entry("a", "h1"), entry("a", "h2")];
+        let (merged, diff) = index2_merge(&prev, vec![entry("a", "h1"), entry("x", "h2")]);
+        assert_eq!(rels(&merged), [("a", false), ("x", false)]);
+        assert_eq!(
+            (diff.unchanged, diff.renamed, diff.added, diff.removed),
+            (1, 0, 1, 0)
+        );
+    }
+
+    #[test]
+    fn index2_merge_tombstone_visibility() {
+        // Fresh row hides the prior tombstone of its rel;
+        // other prior tombstones carry; vanished live rows
+        // become tombstones with tf cleared.
+        let prev = vec![tomb("t", "h1"), tomb("u", "h2"), entry("v", "h3")];
+        let (merged, diff) = index2_merge(&prev, vec![entry("t", "h9")]);
+        assert_eq!(rels(&merged), [("t", false), ("u", true), ("v", true)]);
+        assert_eq!((diff.added, diff.removed), (1, 1));
+        assert!(merged[2].tf.is_empty());
+
+        // Duplicate prior tombstones carry once.
+        let prev = vec![tomb("u", "h1"), tomb("u", "h2")];
+        let (merged, diff) = index2_merge(&prev, Vec::new());
+        assert_eq!(rels(&merged), [("u", true)]);
+        assert_eq!(diff.removed, 0);
+
+        // Live-then-tombstone duplicates: the newly removed
+        // tombstone is pushed first and hides the prior one.
+        let prev = vec![entry("a", "h1"), tomb("a", "h2")];
+        let (merged, diff) = index2_merge(&prev, Vec::new());
+        assert_eq!(rels(&merged), [("a", true)]);
+        assert_eq!(diff.removed, 1);
+
+        // Tombstone-then-live duplicates: the prior
+        // tombstone carries and the live duplicate still
+        // becomes its own removed tombstone.
+        let prev = vec![tomb("a", "h2"), entry("a", "h1")];
+        let (merged, diff) = index2_merge(&prev, Vec::new());
+        assert_eq!(rels(&merged), [("a", true), ("a", true)]);
+        assert_eq!(diff.removed, 1);
+
+        // Duplicate unconsumed live rows each tombstone.
+        let prev = vec![entry("a", "h1"), entry("a", "h2")];
+        let (merged, diff) = index2_merge(&prev, Vec::new());
+        assert_eq!(rels(&merged), [("a", true), ("a", true)]);
+        assert_eq!(diff.removed, 2);
     }
 }

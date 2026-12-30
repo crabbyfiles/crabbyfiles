@@ -1179,9 +1179,18 @@ pub fn fill_capacity(_volume: &mut Volume) -> bool {
 pub fn enumerate_volumes() -> Vec<Volume> {
     #[cfg(target_os = "linux")]
     {
-        let text = std::fs::read_to_string("/proc/self/mountinfo")
+        // Bounded like the trash_service mount reads: a grown
+        // or swapped table is never slurped whole.
+        let read_table = |table: &str| {
+            foundation::fs::read_bytes_bounded(std::path::Path::new(table), 4 * 1024 * 1024, true)
+                .ok()
+                .flatten()
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        };
+        let text = read_table("/proc/self/mountinfo")
             .map(|t| (t, true))
-            .or_else(|_| std::fs::read_to_string("/proc/self/mounts").map(|t| (t, false)));
+            .or_else(|| read_table("/proc/self/mounts").map(|t| (t, false)))
+            .ok_or(());
         let Ok((text, is_mountinfo)) = text else {
             return Vec::new();
         };

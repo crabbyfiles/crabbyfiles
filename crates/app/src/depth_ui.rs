@@ -442,12 +442,16 @@ impl App {
         dests.push(current.clone());
         // Visible subfolders in list order (the same destinations
         // a pointer drag can hover), excluding the dragged items.
+        // Dragged paths go in a set first: selecting most of a
+        // huge folder must not scan the selection per subfolder.
+        let mut dragged: HashSet<&Path> = HashSet::with_capacity(paths.len());
+        dragged.extend(paths.iter().map(|p| p.as_path()));
         let mut subs: Vec<PathBuf> = self
             .tab_ref()
             .visible
             .iter()
             .filter_map(|&i| self.tab_ref().entries.get(i))
-            .filter(|e| e.is_dir && !paths.contains(&e.path))
+            .filter(|e| e.is_dir && !dragged.contains(e.path.as_path()))
             .map(|e| e.path.clone())
             .collect();
         subs.dedup();
@@ -823,5 +827,45 @@ mod tests {
         assert_eq!(plan.rejected.len(), 1);
         assert!(app.kb_drag_key(Key::Escape, Modifiers::NONE));
         assert!(app.kb_drag.is_none());
+    }
+
+    #[test]
+    fn keyboard_drag_dests_exclude_dragged_subfolders() {
+        let entry = |name: &str, is_dir: bool| Entry {
+            name: name.to_string(),
+            path: PathBuf::from(format!("/data/{name}")),
+            is_dir,
+            is_symlink: false,
+            is_hidden: false,
+            size: 0,
+            modified_unix: 0,
+            kind: crabby_core::Kind::Folder,
+            extension: String::new(),
+        };
+        let mut app = App::new();
+        {
+            let tab = app.tab();
+            tab.current = PathBuf::from("/data");
+            tab.entries = vec![
+                entry("dragged", true),
+                entry("keep", true),
+                entry("file.txt", false),
+                entry("keep", true),
+            ];
+            tab.visible = vec![0, 1, 2, 3];
+            tab.selected = HashSet::from([PathBuf::from("/data/dragged")]);
+        }
+        app.open_keyboard_drag();
+        let dlg = app.kb_drag.as_ref().unwrap();
+        // Parent, current, then un-dragged subfolders in list
+        // order (duplicate listing row de-duplicated).
+        assert_eq!(
+            dlg.dests,
+            vec![
+                PathBuf::from("/"),
+                PathBuf::from("/data"),
+                PathBuf::from("/data/keep"),
+            ]
+        );
     }
 }

@@ -44,11 +44,7 @@ pub const MAX_OCTAVES: u32 = 10;
 pub const MAX_TILE_PERIOD: i64 = 4096;
 
 fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        fallback
-    }
+    foundation::text::finite_clamp(v, lo, hi, fallback)
 }
 
 fn geometry_ok(width: u32, height: u32) -> bool {

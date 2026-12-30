@@ -23,6 +23,7 @@
 //! contacts a server; invitees are local records until the
 //! user hands an invitation to Crabby Mail themselves.
 
+use crate::graph::json_escape;
 use crate::datetime::{DateTime, TimeZone};
 use crate::exceptions::{cancel_occurrence, detach_occurrence, restore_occurrence, OccurrenceEdit};
 use crate::jscalendar::{parse_json, JVal};
@@ -35,21 +36,6 @@ pub const MAX_POLL_INVITEES: usize = 64;
 pub const MAX_TEMPLATES: usize = 128;
 pub const MAX_LEAP30_JSON_BYTES: usize = 512 * 1024;
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
 fn q(s: &str) -> String {
     format!("\"{}\"", json_escape(s))
 }

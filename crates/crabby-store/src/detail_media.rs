@@ -294,46 +294,49 @@ impl AppDetail {
     /// mutates nothing.
     pub fn declare_plan(&self, app_id: &str) -> Result<Vec<String>, String> {
         valid_label(app_id, "app id")?;
-        let media = self.media.iter().filter(|m| m.app_id == app_id).count();
-        let permissions = self
+        // Collect this app's declarations in one pass per
+        // list: counts (plus required) and the emit loops
+        // used to rescan all three lists seven times.
+        // Order within each list is unchanged.
+        let media: Vec<&MediaItem> = self.media.iter().filter(|m| m.app_id == app_id).collect();
+        let permissions: Vec<&PermissionDeclaration> = self
             .permissions
             .iter()
             .filter(|p| p.app_id == app_id)
-            .count();
-        let required = self
-            .permissions
-            .iter()
-            .filter(|p| p.app_id == app_id && p.required)
-            .count();
-        let privacy = self.privacy.iter().filter(|p| p.app_id == app_id).count();
+            .collect();
+        let required = permissions.iter().filter(|p| p.required).count();
+        let privacy: Vec<&PrivacyDeclaration> =
+            self.privacy.iter().filter(|p| p.app_id == app_id).collect();
         let mut lines = vec![format!(
-            "Declaration plan for {app_id}: {media} media item(s), {permissions} permission(s) ({required} required), {privacy} privacy categor(ies)"
+            "Declaration plan for {app_id}: {} media item(s), {} permission(s) ({required} required), {} privacy categor(ies)",
+            media.len(),
+            permissions.len(),
+            privacy.len()
         )];
-        if media == 0 {
+        if media.is_empty() {
             lines.push(format!("Gap: no media gallery recorded for {app_id}."));
         }
-        if permissions == 0 {
+        if permissions.is_empty() {
             lines.push(format!(
                 "Gap: no permission declarations recorded for {app_id}."
             ));
         }
-        if privacy == 0 {
+        if privacy.is_empty() {
             lines.push(format!(
                 "Gap: no privacy declarations recorded for {app_id}."
             ));
         }
-        for item in self.media.iter().filter(|m| m.app_id == app_id) {
+        for item in media {
             lines.push(item.line());
         }
-        for declaration in self.permissions.iter().filter(|p| p.app_id == app_id) {
+        for declaration in permissions {
             lines.push(declaration.line());
         }
-        for declaration in self.privacy.iter().filter(|p| p.app_id == app_id) {
+        for declaration in privacy {
             lines.push(declaration.line());
         }
         lines.push(
-            "Recorded declarations only: no store server, review process or runtime permission backend exists, so nothing is verified against the app, published, or granted."
-                .into(),
+            "Recorded declarations only: no store server, review process or runtime permission backend exists, so nothing is verified against the app, published, or granted.".into(),
         );
         Ok(lines)
     }
@@ -448,6 +451,14 @@ impl AppDetail {
     }
 
     pub fn decode(text: &str) -> Result<AppDetail, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_APP_DETAIL_BYTES {
+            return Err("app detail file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-app-detail v1") {
             return Err("app detail file has an unknown header".into());
@@ -512,10 +523,7 @@ impl AppDetail {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -554,6 +562,52 @@ pub fn load_app_detail(home: &Path) -> Result<Option<AppDetail>, String> {
 }
 
 pub fn save_app_detail(home: &Path, detail: &AppDetail) -> Result<PathBuf, String> {
+    // No validate() on AppDetail: bound the encode input
+    // by declaration count and total field bytes first, so
+    // a hand-built detail cannot force an unbounded encode
+    // only to be refused by the byte cap below.
+    let field_bytes: usize = detail
+        .media
+        .iter()
+        .map(|m| m.app_id.len() + m.label.len() + m.alt_text.len())
+        .chain(
+            detail
+                .permissions
+                .iter()
+                .map(|p| p.app_id.len() + p.name.len() + p.purpose.len()),
+        )
+        .chain(
+            detail
+                .privacy
+                .iter()
+                .map(|p| p.app_id.len() + p.category.len() + p.purpose.len()),
+        )
+        .fold(0usize, usize::saturating_add);
+    if detail.media.len() + detail.permissions.len() + detail.privacy.len() > MAX_DECLARATIONS
+        || field_bytes > MAX_APP_DETAIL_BYTES
+    {
+        return Err("app detail is over its declaration/byte caps; refusing to save".into());
+    }
+    // Round-trip guard: validate() caps counts/fields, not
+    // encoded length, and spec-encoded fields containing
+    // '|' pass validate but fail decode. Never replace a
+    // good file with one the loader would refuse.
+    // Equality alone can be semantic (a version spelled
+    // 1.2 vs 1.2.0), so also require the byte fixed
+    // point, and write this checked `encoded` binding
+    // exactly rather than re-encoding at write time.
+    let encoded = detail.encode();
+    if encoded.len() > MAX_APP_DETAIL_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_APP_DETAIL_BYTES}-byte load cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
+    match AppDetail::decode(&encoded) {
+        Ok(round_trip) if round_trip == *detail && round_trip.encode() == encoded => {}
+        Ok(_) => return Err("book does not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("book is invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let path = app_detail_path(home);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -580,8 +634,7 @@ pub fn save_app_detail(home: &Path, detail: &AppDetail) -> Result<PathBuf, Strin
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(detail.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -701,5 +754,42 @@ mod tests {
             assert!(save_app_detail(&dir, &detail).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        // One byte over the loader bound: refused by name
+        // before any header/record scanning, however the
+        // payload is framed.
+        let over = "x".repeat(MAX_APP_DETAIL_BYTES + 1);
+        assert_eq!(
+            AppDetail::decode(&over).unwrap_err(),
+            "app detail file is too large"
+        );
+        // Exactly at the bound is not a size refusal (it
+        // still fails as malformed content).
+        let at = "x".repeat(MAX_APP_DETAIL_BYTES);
+        assert_ne!(
+            AppDetail::decode(&at).unwrap_err(),
+            "app detail file is too large"
+        );
+    }
+
+    #[test]
+    fn declare_plan_unknown_app_gaps_and_section_order_pin() {
+        let detail = AppDetail::demo();
+        let plan = detail.declare_plan("com.example.absent").unwrap();
+        assert!(
+            plan[0].contains("0 media item(s), 0 permission(s) (0 required), 0 privacy"),
+            "{plan:?}"
+        );
+        assert_eq!(
+            plan.iter().filter(|l| l.starts_with("Gap:")).count(),
+            3,
+            "{plan:?}"
+        );
+        let plan = detail.declare_plan("com.example.photo-editor").unwrap();
+        let pos = |needle: &str| plan.iter().position(|l| l.contains(needle)).unwrap();
+        assert!(pos("media com") < pos("permission com"), "{plan:?}");
+        assert!(pos("permission com") < pos("privacy com"), "{plan:?}");
     }
 }

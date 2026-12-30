@@ -517,10 +517,7 @@ impl PhotoLibrary {
 
     fn serialize_sidecar(&self, checked: bool) -> Result<String, String> {
         fn esc(s: &str) -> String {
-            s.replace('\\', "\\\\")
-                .replace('\t', "\\t")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
+            foundation::text::escape_field_replace_chain(s)
         }
         // Path field that round-trips exactly, or None to
         // skip the record: display() lossy-mangled non-UTF8

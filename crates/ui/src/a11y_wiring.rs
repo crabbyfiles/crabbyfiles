@@ -149,7 +149,11 @@ impl A11ySurface {
             // Keep the existing registry (and its modal trap) and
             // upsert; stale entries outside the new layout are
             // disabled by marking them hidden below.
-            let new_ids: Vec<WidgetId> = entries.iter().map(|e| e.id).collect();
+            // Hash set: the stale scan below is per registered
+            // entry, and a Vec `contains` made sync O(old * new)
+            // on every layout rebuild.
+            let new_ids: std::collections::HashSet<WidgetId> =
+                entries.iter().map(|e| e.id).collect();
             for entry in entries {
                 self.registry.register(entry);
             }

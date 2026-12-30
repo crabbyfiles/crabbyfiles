@@ -155,6 +155,7 @@ impl Locale {
         Self::from_vars(
             None,
             env_locale_var("LC_ALL").as_deref(),
+            env_locale_var("LANGUAGE").as_deref(),
             env_locale_var("LC_MESSAGES").as_deref(),
             env_locale_var("LANG").as_deref(),
         )
@@ -163,29 +164,47 @@ impl Locale {
         Self::from_vars(
             env_locale_var("CRABBY_RECOVERY_LOCALE").as_deref(),
             env_locale_var("LC_ALL").as_deref(),
+            env_locale_var("LANGUAGE").as_deref(),
             env_locale_var("LC_MESSAGES").as_deref(),
             env_locale_var("LANG").as_deref(),
         )
     }
 
     /// Precedence: explicit override, then LC_ALL, then
-    /// LC_MESSAGES (these are UI messages), then LANG — the
-    /// POSIX category order.
+    /// LANGUAGE (the gettext priority list), then LC_MESSAGES
+    /// (these are UI messages), then LANG — the POSIX/glibc
+    /// category order.
     /// A set-but-unparseable LC_ALL (C, POSIX, an unsupported
     /// language) decides English — POSIX locale precedence says
-    /// it overrides LANG, so falling through would resurrect a
-    /// language the user explicitly turned off. An unparseable
-    /// Crabby override is ignored in favour of the system vars.
+    /// it overrides LANGUAGE/LANG, so falling through would
+    /// resurrect a language the user explicitly turned off.
+    /// LANGUAGE is a colon-separated priority list: the first
+    /// supported entry wins, unsupported entries are skipped,
+    /// and an all-unsupported list falls through to
+    /// LC_MESSAGES/LANG (glibc behaviour). An unparseable
+    /// Crabby override is ignored in favour of the system vars
+    /// (the CLI/env entry point validates it strictly instead).
     fn from_vars(
         override_: Option<&str>,
         lc_all: Option<&str>,
+        language: Option<&str>,
         lc_messages: Option<&str>,
         lang: Option<&str>,
     ) -> Locale {
         if let Some(l) = override_.and_then(Locale::parse) {
             return l;
         }
-        for v in [lc_all, lc_messages, lang] {
+        if let Some(v) = lc_all.filter(|v| !v.is_empty()) {
+            return Locale::parse(v).unwrap_or(Locale::En);
+        }
+        if let Some(list) = language.filter(|v| !v.is_empty()) {
+            for entry in list.split(':').take(16) {
+                if let Some(l) = Locale::parse(entry) {
+                    return l;
+                }
+            }
+        }
+        for v in [lc_messages, lang] {
             if let Some(v) = v.filter(|v| !v.is_empty()) {
                 return Locale::parse(v).unwrap_or(Locale::En);
             }
@@ -344,30 +363,31 @@ mod tests {
             Locale::from_vars(
                 None,
                 Some("C.UTF-8"),
+                None,
                 Some("fr_FR.UTF-8"),
                 Some("fr_FR.UTF-8")
             ),
             Locale::En
         );
         assert_eq!(
-            Locale::from_vars(None, Some("de_DE.UTF-8"), None, Some("fr_FR.UTF-8")),
+            Locale::from_vars(None, Some("de_DE.UTF-8"), None, None, Some("fr_FR.UTF-8")),
             Locale::De
         );
         assert_eq!(
-            Locale::from_vars(Some("es"), Some("de_DE.UTF-8"), None, None),
+            Locale::from_vars(Some("es"), Some("de_DE.UTF-8"), None, None, None),
             Locale::Es
         );
         assert_eq!(
-            Locale::from_vars(Some("bogus"), None, None, Some("fr_FR.UTF-8")),
+            Locale::from_vars(Some("bogus"), None, None, None, Some("fr_FR.UTF-8")),
             Locale::Fr
         );
         // LC_MESSAGES beats LANG; LC_ALL=C beats both.
         assert_eq!(
-            Locale::from_vars(None, None, Some("fr_FR.UTF-8"), Some("de_DE.UTF-8")),
+            Locale::from_vars(None, None, None, Some("fr_FR.UTF-8"), Some("de_DE.UTF-8")),
             Locale::Fr
         );
         assert_eq!(
-            Locale::from_vars(None, Some("C"), Some("fr_FR.UTF-8"), None),
+            Locale::from_vars(None, Some("C"), None, Some("fr_FR.UTF-8"), None),
             Locale::En
         );
     }
@@ -456,7 +476,7 @@ mod recovery6_tests {
         // set-but-non-UTF8 values is unparseable and
         // overrides LANG at its precedence level.
         assert_eq!(
-            Locale::from_vars(None, Some("\u{0}non-utf8"), None, Some("fr_FR.UTF-8")),
+            Locale::from_vars(None, Some("\u{0}non-utf8"), None, None, Some("fr_FR.UTF-8")),
             Locale::En
         );
     }
@@ -468,12 +488,57 @@ mod recovery7_tests {
     #[test]
     fn whitespace_lc_all_decides_english() {
         assert_eq!(
-            Locale::from_vars(None, Some("  "), None, Some("fr_FR.UTF-8")),
+            Locale::from_vars(None, Some("  "), None, None, Some("fr_FR.UTF-8")),
             Locale::En
         );
         assert_eq!(
-            Locale::from_vars(None, Some(""), None, Some("fr_FR.UTF-8")),
+            Locale::from_vars(None, Some(""), None, None, Some("fr_FR.UTF-8")),
             Locale::Fr
+        );
+    }
+}
+
+#[cfg(test)]
+mod recovery_depth2_tests {
+    use super::*;
+
+    #[test]
+    fn language_priority_list_and_lc_all_precedence() {
+        // LANGUAGE beats LC_MESSAGES/LANG; first supported wins.
+        assert_eq!(
+            Locale::from_vars(None, None, Some("de:fr"), Some("fr_FR.UTF-8"), None),
+            Locale::De
+        );
+        // Unsupported entries are skipped, not decisive.
+        assert_eq!(
+            Locale::from_vars(
+                None,
+                None,
+                Some("xx:es_ES.UTF-8"),
+                None,
+                Some("fr_FR.UTF-8")
+            ),
+            Locale::Es
+        );
+        // All-unsupported LANGUAGE falls through to LANG.
+        assert_eq!(
+            Locale::from_vars(None, None, Some("xx:yy"), None, Some("fr_FR.UTF-8")),
+            Locale::Fr
+        );
+        // LC_ALL=C disables LANGUAGE (glibc: C locale ignores it).
+        assert_eq!(
+            Locale::from_vars(None, Some("C"), Some("de"), None, Some("de_DE.UTF-8")),
+            Locale::En
+        );
+        // LC_ALL language beats LANGUAGE.
+        assert_eq!(
+            Locale::from_vars(None, Some("fr_FR.UTF-8"), Some("de"), None, None),
+            Locale::Fr
+        );
+        // Empty LANGUAGE is unset.
+        assert_eq!(
+            Locale::from_vars(None, None, Some(""), None, Some("de_DE.UTF-8")),
+            Locale::De
         );
     }
 }

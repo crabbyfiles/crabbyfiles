@@ -13,6 +13,7 @@
 //! symlink / corrupt / oversized files are refused and
 //! bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -26,21 +27,7 @@ pub const MAX_PAGE: u64 = 100_000;
 pub const MAX_NUMBER: u64 = 10_000;
 
 fn is_format_char(c: char) -> bool {
-    // Canonical invisible/format set (incl. noncharacters):
-    // a recorded label must not visually impersonate another
-    // or hide credential material from review.
-    (c as u32 & 0xffff) >= 0xfffe
-        || matches!(c,
-            '\u{00ad}' | '\u{034f}' | '\u{061c}'
-            | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
-            | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
-            | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
-            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-            | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
-            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+    foundation::text::is_format_char(c)
 }
 
 fn valid_label(text: &str, what: &str) -> Result<(), String> {
@@ -132,16 +119,10 @@ fn canonical_u64(text: &str) -> Option<u64> {
     // Canonical decimal only: no sign, no leading zeros --
     // "+7"/"007" are not shapes the writer emits and must
     // not alias the same value.
-    if text.is_empty()
-        || !text.bytes().all(|b| b.is_ascii_digit())
-        || (text.len() > 1 && text.starts_with('0'))
-    {
-        return None;
-    }
-    text.parse().ok()
+    foundation::text::canonical_u64_option(text)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CaptionKind {
     Figure,
     Table,
@@ -275,7 +256,7 @@ impl IndexEntry {
                 self.pages.len()
             ));
         }
-        let mut seen: Vec<u64> = Vec::new();
+        let mut seen: HashSet<u64> = HashSet::new();
         for page in &self.pages {
             if *page == 0 || *page > MAX_PAGE {
                 return Err(format!(
@@ -283,13 +264,12 @@ impl IndexEntry {
                     self.term
                 ));
             }
-            if seen.contains(page) {
+            if !seen.insert(*page) {
                 return Err(format!(
                     "index entry {:?} repeats page {page}; refusing",
                     self.term
                 ));
             }
-            seen.push(*page);
         }
         Ok(())
     }
@@ -353,12 +333,10 @@ impl FiguresIndex {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} index entries; refusing"));
         }
-        for (i, caption) in self.captions.iter().enumerate() {
+        let mut seen_captions: HashSet<(CaptionKind, u64)> = HashSet::new();
+        for caption in &self.captions {
             caption.validate()?;
-            if self.captions[..i]
-                .iter()
-                .any(|c| c.kind == caption.kind && c.number == caption.number)
-            {
+            if !seen_captions.insert((caption.kind, caption.number)) {
                 return Err(format!(
                     "{} {} is already recorded; refusing a duplicate caption",
                     caption.kind.label(),
@@ -366,12 +344,10 @@ impl FiguresIndex {
                 ));
             }
         }
-        for (i, entry) in self.entries.iter().enumerate() {
+        let mut seen_entries_term: HashSet<String> = HashSet::new();
+        for entry in &self.entries {
             entry.validate()?;
-            if self.entries[..i]
-                .iter()
-                .any(|e| e.term.eq_ignore_ascii_case(&entry.term))
-            {
+            if !seen_entries_term.insert(entry.term.to_ascii_lowercase()) {
                 return Err(format!(
                     "index term {:?} is already recorded; refusing a duplicate",
                     entry.term
@@ -490,9 +466,15 @@ impl FiguresIndex {
             let mut of_kind: Vec<&Caption> =
                 self.captions.iter().filter(|c| c.kind == kind).collect();
             of_kind.sort_by_key(|c| c.number);
-            if let Some(max) = of_kind.iter().map(|c| c.number).max() {
+            if let Some(max) = of_kind.last().map(|c| c.number) {
+                // Membership set instead of rescanning the
+                // kind per candidate number: a caption at
+                // MAX_NUMBER (10,000) with 500 captions was
+                // ~5M comparisons for one audit line. The
+                // missing list itself is unchanged.
+                let present: HashSet<u64> = of_kind.iter().map(|c| c.number).collect();
                 let missing: Vec<String> = (1..=max)
-                    .filter(|n| !of_kind.iter().any(|c| c.number == *n))
+                    .filter(|n| !present.contains(n))
                     .map(|n| n.to_string())
                     .collect();
                 if !missing.is_empty() {
@@ -517,13 +499,16 @@ impl FiguresIndex {
                 }
             }
         }
+        // Folded term set once instead of rescanning
+        // every entry per see-also (ASCII case-insensitive,
+        // exactly `eq_ignore_ascii_case`).
+        let terms: HashSet<String> = self
+            .entries
+            .iter()
+            .map(|e| e.term.to_ascii_lowercase())
+            .collect();
         for entry in &self.entries {
-            if !entry.see_also.is_empty()
-                && !self
-                    .entries
-                    .iter()
-                    .any(|e| e.term.eq_ignore_ascii_case(&entry.see_also))
-            {
+            if !entry.see_also.is_empty() && !terms.contains(&entry.see_also.to_ascii_lowercase()) {
                 lines.push(format!(
                     "Audit: index term {:?} says see also {:?}, which is not recorded; dangling cross-reference.",
                     entry.term, entry.see_also
@@ -740,6 +725,14 @@ impl FiguresIndex {
     }
 
     pub fn decode(text: &str) -> Result<FiguresIndex, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_FIGURES_INDEX_BYTES {
+            return Err("figures-index file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-figures-index v1") {
             return Err("figures/index file has an unknown header".into());
@@ -813,10 +806,7 @@ impl FiguresIndex {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -879,6 +869,18 @@ pub fn load_figures_index(dir: &Path) -> Result<Option<FiguresIndex>, String> {
 
 pub fn save_figures_index(dir: &Path, book: &FiguresIndex) -> Result<PathBuf, String> {
     book.validate()?;
+    // Encode and size-check before touching disk: a
+    // cap-legal book can encode past the load cap
+    // (escape expansion / multibyte text), and saving it
+    // would brick the sidecar -- load would refuse the
+    // file save just wrote.
+    let encoded = book.encode();
+    if encoded.len() > MAX_FIGURES_INDEX_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_FIGURES_INDEX_BYTES}-byte file cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = figures_index_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -905,8 +907,7 @@ pub fn save_figures_index(dir: &Path, book: &FiguresIndex) -> Result<PathBuf, St
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -926,6 +927,12 @@ pub fn save_figures_index(dir: &Path, book: &FiguresIndex) -> Result<PathBuf, St
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = FiguresIndex::decode(&"x".repeat(MAX_FIGURES_INDEX_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]
@@ -1079,5 +1086,25 @@ mod tests {
             .add_entry(IndexEntry::parse_spec("appendix:15:").unwrap())
             .is_err());
         assert_eq!(book, snapshot);
+    }
+
+    #[test]
+    fn audit_missing_numbers_and_see_also_case_pin() {
+        let book = FiguresIndex::parse_spec(
+            "doc.docx",
+            "figure:3:9:Late figure",
+            "alpha:3:BETA;beta:4:;gamma:5:missing",
+        )
+        .unwrap();
+        let audit = book.audit_lines().join("\n");
+        assert!(audit.contains("numbering skips 1, 2"), "{audit}");
+        assert!(
+            !audit.contains("\"alpha\" says see also"),
+            "case-insensitive resolve: {audit}"
+        );
+        assert!(
+            audit.contains("\"gamma\" says see also \"missing\""),
+            "{audit}"
+        );
     }
 }

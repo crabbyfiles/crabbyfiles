@@ -3,7 +3,7 @@
 Ranked audit of the 19 core suite apps (Explorer, Browser, Mail,
 Calendar, Notes, Media, PDF, Archive, Backup, Store, Office,
 Terminal, Text Editor, Image Viewer, Task Manager, Paint,
-Calculator, Clock, Clipboard), depth-first per Roshan's
+Calculator, Clock, Clipboard), depth-first per project direction
 2026-12-16 directive. Kernel/compat/distro/shell/Settings breadth
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
@@ -96,7 +96,7 @@ nothing here claims real-Windows/Mac proof.
   (`bond_funcs.rs`): day-count bases 0-4, maturity-anchored
   coupon schedules, accrued interest, price/yield/duration,
   discount and T-bill formulas, elementwise broadcast, bare
-  .xlsx/.ods spellings. VM tests only.
+.xlsx/.ods spellings. VM tests only.
 - Odd-coupon `ODDFPRICE`/`ODDFYIELD`/`ODDLPRICE`/
   `ODDLYIELD` and `AMORDEGRC` closed 2026-12-22 16:41
   EST (chief lane 4): quasi-coupon cashflow model,
@@ -213,7 +213,7 @@ nothing here claims real-Windows/Mac proof.
   Excel `a+bi`/`a+bj` text arithmetic, suffix preservation
   and mixed-suffix refusal, principal-branch roots/logs/
   powers, pole/overflow `#NUM!`, elementwise broadcast,
-  bare .xlsx/.ods spelling round-trip. VM tests only.
+  bare.xlsx/.ods spelling round-trip. VM tests only.
 - Still open: lowercase suffixes only, 15-significant-digit
   coefficient printing, Excel/LibreOffice recalculation
   unverified, no GUI function-picker entry, no real-hardware
@@ -435,7 +435,7 @@ nothing here claims real-Windows/Mac proof.
   was unreadable. Core `folder_custom` now parses both
   (bounded, hostile-input diagnostics, UTF-16/UTF-8/legacy
   decoding), classifies icon references without loading
-  them, merges desktop.ini over .directory, refuses symlinked
+  them, merges desktop.ini over.directory, refuses symlinked
   customization files, and writes desktop.ini
   merge-preservingly and atomically. Read-only agent verb
   `files.folder_customization` (catalog 1293). VM tests only.
@@ -1853,7 +1853,7 @@ execution above is claimed.
 
 - Browser: real downloads end to end (Content-Disposition
   incl. filename*, `download` attribute, unrenderable types,
-  atomic .part save to Downloads with collision naming,
+  atomic.part save to Downloads with collision naming,
   saved-path persistence, executable warning, top-level image
   pages, HTTP error bodies rendered); retained JS runtime with
   shell click/key/change/submit dispatch (capture/bubble,
@@ -1910,7 +1910,7 @@ execution above is claimed.
 ## Closed 2026-12-17 (Mail whole-app run, chief)
 
 - Mail: multi-account switching with persisted active
-  account; .eml/mbox import+export; List-Unsubscribe and
+  account;.eml/mbox import+export; List-Unsubscribe and
   calendar-invite RSVP surfaces; per-message CONDSTORE
   modseq with conditional flag push + conflict reporting;
   IDLE auth-expiry refresh; SuiteA11y wiring; en/es/fr/de
@@ -1947,7 +1947,7 @@ execution above is claimed.
   free-angle rotation; Terminal selection re-anchor;
   Calendar VALARM REPEAT/RELATED=END; Clock Egypt DST;
   Search clipboard provider; Editor restore find state;
-  Notes restore link rewriting; Launcher .lnk parsing;
+  Notes restore link rewriting; Launcher.lnk parsing;
   Backup path-aware excludes; Office Sheets *IFS;
   Store signed security floor; Calculator/Viewer/
   Archive/Backup/Widgets/Quick Settings/Notifications
@@ -2547,7 +2547,7 @@ execution above is claimed.
 - Mail: IMAP QRESYNC quick resync (RFC 7162):
   `ENABLE QRESYNC`, `SELECT (QRESYNC (...))` returning
   `VANISHED (EARLIER)` + changed-flag FETCH, and
-  `CHANGEDSINCE ... VANISHED`; IDLE sessions enable QRESYNC
+  `CHANGEDSINCE... VANISHED`; IDLE sessions enable QRESYNC
   best-effort so expunges arrive as VANISHED (stable UIDs)
   instead of shifting EXPUNGE sequence numbers, with
   EXPUNGE kept when the server refuses. Mock-server tested;
@@ -2660,15 +2660,15 @@ execution above is claimed.
   data styles, typed cells, OpenFormula `of:` conversion
   with cached values, merged-cell spans + covered cells,
   column widths, repeated empty rows/columns; styles/meta/
-  settings with active table); Sheets Export writes .xlsx
-  and .ods. Sheet gains a merges model (merge/unmerge,
+  settings with active table); Sheets Export writes.xlsx
+  and.ods. Sheet gains a merges model (merge/unmerge,
   undo, own format, insert/delete/sort handling); the ODS
   reader imports spans as merges, column widths, right
   alignment, error cells and style-only cells. Verified by
   importer round-trip + package validation in unit tests
   and LibreOffice headless recalculation on the VM.
-  Limits: no merge/unmerge GUI yet, .xlsx export does not
-  emit merges, no .pptx/.odt/.odp writing (see
+  Limits: no merge/unmerge GUI yet,.xlsx export does not
+  emit merges, no.pptx/.odt/.odp writing (see
   crates/crabby-office/GAPS.md).
 - Archive: split-volume RAR stored-entry extraction
   (RAR4+RAR5) — volume-set facts (RAR5 main/end flags and
@@ -2676,8 +2676,8 @@ execution above is claimed.
   split fragments merged into logical entries with
   continuity validation, stored entries reassembled across
   volumes with CRC-32 verification; sibling sequencing by
-  name (.partN.rar zero-padding preserved, legacy .rar/.rNN,
-  plain-.rar first volume falling back to .part2.rar),
+  name (.partN.rar zero-padding preserved, legacy.rar/.rNN,
+  plain-.rar first volume falling back to.part2.rar),
   opening any volume loads the set from the first, missing
   volume is `ArchiveError::MissingVolume` naming the
   expected file; caps 4096 volumes / 512 MiB in memory;
@@ -2776,7 +2776,7 @@ execution above is claimed.
   package (slides, layouts/masters, text, shapes) written
   from the Slides model; verified by importer round-trip and
   LibreOffice headless opening/rendering on the VM. No
-  .odt/.odp writing yet (see crates/crabby-office/GAPS.md).
+.odt/.odp writing yet (see crates/crabby-office/GAPS.md).
   Light/Dark/Glass `apps/office/office-slides-pptx-export-*.png`.
 - Calendar: absolute-reminder GUI editing — create/edit
   `VALUE=DATE-TIME` reminders in the event form, including
@@ -2862,12 +2862,12 @@ execution above is claimed.
   content.xml with deduplicated automatic styles, shapes in
   z-order, placeholder classes, slide backgrounds, speaker
   notes, bar charts expanded into labelled shapes as in
-  .pptx); importer reads back rounded-rect corner radius,
+.pptx); importer reads back rounded-rect corner radius,
   arrow presets, line endpoint geometry, stroke width,
   fill/stroke none switches and drawing-page backgrounds.
   Verified by importer round-trip and LibreOffice headless
   ODP->PDF rendering / ODP->PPTX re-save keeping notes.
-  Limits: no .odt writing yet, no editable chart object.
+  Limits: no.odt writing yet, no editable chart object.
   Light/Dark/Glass `apps/office/office-slides-odp-export-*.png`.
 - Notes: keyboard + AT-SPI accessibility wiring, closing the
   Notes a11y gap on the Clock pattern (SuiteA11y): semantic
@@ -2989,7 +2989,7 @@ execution above is claimed.
   (PR #38): Annex B/AVCC NAL splitting, avcC, SPS/PPS and
   slice headers verified against libx264 High/Baseline
   fixtures; no macroblock decoding yet.
-- Office: Writer .odt export (ODF package, importer
+- Office: Writer.odt export (ODF package, importer
   round-trip, LibreOffice-checked; round 6), with
   Light/Dark/Glass screenshots.
 - Task Manager: macOS network/disk I/O counter source
@@ -3979,7 +3979,7 @@ atomic 0600 stores (corrupt stores refuse writes / load
 whole-or-never, never silent reset) shared by the Settings
 "layouts"/"session" cards (capture, restore preview + diff,
 duplicate/rename/delete; health, preview skips, save/clear,
-policy toggles), CLI `surfaces layouts|session ...`, and
+policy toggles), CLI `surfaces layouts|session...`, and
 agent verbs (existing layout verbs now persist/reload the
 same store; new layout_restore_apply/session_state/
 session_apply, catalog 725 to 728, session state counts-only
@@ -4005,7 +4005,7 @@ write-only (recorded by the session loop, readable nowhere).
 `QuickSurface`/`SwitcherSurface`/`IdleSurface`/
 `PolicyAuditSurface` in shell_surfaces are the single shared
 entry points for the Settings "quick"/"switcher"/"idle"/
-"audit" cards, CLI `surfaces quick|switcher|idle|audit ...`,
+"audit" cards, CLI `surfaces quick|switcher|idle|audit...`,
 and eight agent verbs (catalog 728 to 736; switcher/audit
 state sensitive, idle/policy-audit apply host-confirmation
 only at the bus). Quick toggle/slider agent/CLI writes are
@@ -4036,7 +4036,7 @@ planners) had no consumer at all.
 `PlansSurface` in shell_surfaces are the single shared entry
 points for the Settings "family"/"policy"/"search-privacy"/
 "plans" cards, CLI `surfaces family|policy|search-privacy|
-plans ...`, and seven agent verbs (catalog 736 to 743;
+plans...`, and seven agent verbs (catalog 736 to 743;
 family/search state sensitive, family/policy apply
 host-confirmation-only, all agent writes tighten-only, no
 credential/unlock verb). Family/policy persist through the
@@ -4065,7 +4065,7 @@ logic unconsumed). `SoundSurface`/`PowerSurface`/
 `FocusSurface`/`DevicesSurface` in shell_surfaces are the
 single shared entry points for the Settings
 "sound-mic"/"power-battery"/"focus"/"devices" cards, CLI
-`surfaces sound|power|focus|devices ...`, and eight agent
+`surfaces sound|power|focus|devices...`, and eight agent
 verbs (catalog 743 to 751; all four state verbs sensitive,
 all apply verbs host-confirmation-only, agent writes
 tighten-only on mic/notification-exposure/autoplay/
@@ -4096,7 +4096,7 @@ decision logic unconsumed). No substitutions were needed.
 `AccountsSurface` in shell_surfaces are the single shared
 entry points for the Settings "update-recovery"/
 "apps-defaults"/"display-graphics"/"accounts-signin" cards,
-CLI `surfaces update|apps|display|accounts ...`, and eight
+CLI `surfaces update|apps|display|accounts...`, and eight
 agent verbs (catalog 751 to 759; all four state verbs
 sensitive, all apply verbs host-confirmation-only, agent
 writes tighten-only: pause protection and sign-in
@@ -4922,7 +4922,7 @@ shared shell card + surfaces CLI + agent verbs):
 
 The four panels in `shell_panels` are the single shared entry
 points for the shell cards, CLI `surfaces
-widgets|clipboard|emoji|snip ...` and eight agent verbs
+widgets|clipboard|emoji|snip...` and eight agent verbs
 (catalog 787 to 795, measured from the pin test; state
 sensitive, apply host-confirmation-only, tighten-only:
 clipboard history/sync, widget news/location, recording
@@ -5045,7 +5045,7 @@ substitutions were needed. `GamingSurface`/
 in shell_surfaces are the single shared entry points for
 the Settings "gaming-captures"/"accessibility-vision"/
 "multitasking-windows"/"input-devices" cards, CLI
-`surfaces gaming|accessibility|multitasking|input ...`
+`surfaces gaming|accessibility|multitasking|input...`
 (canonical key grammar: every model key reachable, unknown/
 duplicate/non-canonical keys refuse, bounds refuse, never
 clamp), and eight agent verbs (catalog 767 to 775; all four
@@ -5084,7 +5084,7 @@ gaming (4,017) is next. `PersonalizationSurface`/
 shell_surfaces are the single shared entry points for the
 Settings "personalization-theme"/"network-internet"/
 "time-language"/"privacy-security" cards, CLI
-`surfaces personalization|network|time-language|privacy ...`,
+`surfaces personalization|network|time-language|privacy...`,
 and eight agent verbs (catalog 759 to 767; all four state
 verbs sensitive, all apply verbs host-confirmation-only,
 agent writes tighten-only: radios/hotspot/proxy cannot be

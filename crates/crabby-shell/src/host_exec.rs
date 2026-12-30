@@ -62,6 +62,7 @@
 //! only — never contents, paths outside the scope, or
 //! secrets.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -162,11 +163,35 @@ pub fn scoped_dir(dir: &Path) -> Result<PathBuf, String> {
     Ok(dir.to_path_buf())
 }
 
-fn ensure_dir(dir: &Path) -> Result<(), String> {
+/// Create a scoped executor directory (validating before
+/// and after creation). Shared by the host-leg modules.
+pub(crate) fn ensure_dir(dir: &Path) -> Result<(), String> {
     scoped_dir(dir)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     scoped_dir(dir)?;
     Ok(())
+}
+
+/// Write a scoped executor state file: create the scoped
+/// parent directory first, then write atomically at 0600.
+/// Shared by the host-leg modules.
+pub fn write_scoped(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        ensure_dir(parent)?;
+    }
+    write_atomic_0600(path, text)
+}
+
+/// Append one IPP attribute (value tag, big-endian u16 name
+/// length, name, big-endian u16 value length, value) to an
+/// IPP message under construction. Shared by the host-leg
+/// modules.
+pub fn ipp_attr(out: &mut Vec<u8>, tag: u8, name: &str, value: &[u8]) {
+    out.push(tag);
+    out.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    out.extend_from_slice(value);
 }
 
 fn sanitize(detail: &str) -> String {
@@ -2358,12 +2383,23 @@ impl IndexBuild {
 }
 
 fn index_tokens(text: &str, into: &mut Vec<String>) {
+    // Dedup via a set seeded from existing tokens (<=200):
+    // a Vec `contains` per token made a 1 MiB file of short
+    // tokens quadratic in the token cap. Length is checked
+    // before folding: folding never shrinks the char count,
+    // so a raw token over 32 chars can never qualify, and
+    // folding it first allocated up to the whole file.
+    let mut seen: HashSet<String> = into.iter().cloned().collect();
     for raw in text.split(|c: char| !c.is_alphanumeric()) {
         if into.len() >= 200 {
             return;
         }
+        if raw.chars().take(33).count() > 32 {
+            continue;
+        }
         let token = raw.to_lowercase();
-        if token.chars().count() >= 3 && token.chars().count() <= 32 && !into.contains(&token) {
+        let chars = token.chars().count();
+        if (3..=32).contains(&chars) && seen.insert(token.clone()) {
             into.push(token);
         }
     }
@@ -2398,19 +2434,35 @@ pub fn seed_demo_corpus(state_dir: &Path) -> Result<Vec<String>, String> {
     ])
 }
 
-fn previous_index(state_dir: &Path) -> Vec<(String, String)> {
+/// Previous index as rel -> (first hash seen, line count).
+/// The index file is capped at 16 MiB but its line count is
+/// not: a planted/corrupt index of minimal lines holds
+/// millions of entries, and the old Vec made every fresh
+/// file (<=2000) scan it linearly plus a previous x entries
+/// removed-count scan. First-duplicate hash wins and the
+/// duplicate-aware removed count are preserved exactly;
+/// entries are not capped, which would change `removed`.
+fn previous_index(state_dir: &Path) -> HashMap<String, (String, usize)> {
     let text =
         crate::read_text_capped(&state_dir.join(INDEX_FILE), 16 * 1024 * 1024).unwrap_or_default();
-    text.lines()
-        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
-        .filter_map(|l| {
-            let mut parts = l.split('\t');
-            let rel = parts.next()?.to_string();
-            let _size = parts.next()?;
-            let hash = parts.next()?.to_string();
-            Some((rel, hash))
-        })
-        .collect()
+    let mut map: HashMap<String, (String, usize)> = HashMap::new();
+    for line in text.lines() {
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let (Some(rel), Some(_size), Some(hash)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        match map.get_mut(rel) {
+            Some((_, count)) => *count += 1,
+            None => {
+                map.insert(rel.to_string(), (hash.to_string(), 1));
+            }
+        }
+    }
+    map
 }
 
 /// Real scoped indexer execution: walk `root` (absolute, no
@@ -2508,9 +2560,9 @@ pub fn build_index(state_dir: &Path, root: &Path, now: i64) -> Result<IndexBuild
                 build.name_only += 1;
                 hash_hex(format!("name-only:{rel}:{}", md.len()).as_bytes())
             };
-            match previous.iter().find(|(r, _)| *r == rel) {
+            match previous.get(&rel) {
                 None => build.added += 1,
-                Some((_, old)) if *old != hash => build.changed += 1,
+                Some((old, _)) if *old != hash => build.changed += 1,
                 Some(_) => build.unchanged += 1,
             }
             entries.push((rel, md.len(), hash, tokens));
@@ -2521,10 +2573,12 @@ pub fn build_index(state_dir: &Path, root: &Path, now: i64) -> Result<IndexBuild
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     build.indexed = entries.len();
+    let entry_rels: HashSet<&str> = entries.iter().map(|(rel, _, _, _)| rel.as_str()).collect();
     build.removed = previous
         .iter()
-        .filter(|(r, _)| !entries.iter().any(|(rel, _, _, _)| rel == r))
-        .count();
+        .filter(|(r, _)| !entry_rels.contains(r.as_str()))
+        .map(|(_, (_, count))| *count)
+        .sum();
     let root_label = root
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -2576,7 +2630,11 @@ pub fn query_index(state_dir: &Path, term: &str, counts_only: bool) -> Result<Ve
         },
     )?;
     let start = Instant::now();
+    // Only the count and first 20 paths are ever shown;
+    // collecting every match from a planted 16 MiB index
+    // allocated millions of Strings for nothing.
     let mut matches: Vec<String> = Vec::new();
+    let mut match_count = 0usize;
     let mut indexed = 0usize;
     for line in text.lines() {
         if line.starts_with('#') || line.trim().is_empty() {
@@ -2589,24 +2647,26 @@ pub fn query_index(state_dir: &Path, term: &str, counts_only: bool) -> Result<Ve
         let _hash = parts.next();
         let tokens = parts.next().unwrap_or("");
         if tokens.split(',').any(|t| t == term) || rel.to_lowercase().contains(&term) {
-            matches.push(rel.to_string());
+            match_count += 1;
+            if matches.len() < 20 {
+                matches.push(rel.to_string());
+            }
         }
     }
     let micros = start.elapsed().as_micros();
     let mut rows = vec![format!(
-        "indexer-query:executed locally; {} match(es) in {indexed} file(s), {micros} us; not logged",
-        matches.len()
+        "indexer-query:executed locally; {match_count} match(es) in {indexed} file(s), {micros} us; not logged"
     )];
     if counts_only {
         rows.push("indexer-privacy:agent form is counts only; matched paths are redacted".into());
     } else {
-        for rel in matches.iter().take(20) {
+        for rel in &matches {
             rows.push(format!("match:{rel}"));
         }
-        if matches.len() > 20 {
+        if match_count > 20 {
             rows.push(format!(
                 "match:… and {} more (panel shows first 20)",
-                matches.len() - 20
+                match_count - 20
             ));
         }
     }
@@ -2687,11 +2747,9 @@ pub fn candidate_model_run(state_dir: &Path, now: i64) -> Result<Vec<String>, St
     let path = state_dir.join("ime_candidate_state.txt");
     // Present-but-unreadable/oversize refuses rather than
     // resetting the counters and overwriting the state.
-    let Some(existing) = crate::read_text_capped(&path, 64 * 1024).or_else(|| {
-        std::fs::symlink_metadata(&path)
-            .is_err()
-            .then(String::new)
-    }) else {
+    let Some(existing) = crate::read_text_capped(&path, 64 * 1024)
+        .or_else(|| std::fs::symlink_metadata(&path).is_err().then(String::new))
+    else {
         return Err(
             "state refused: counter state unreadable or oversize; refusing to overwrite it"
                 .to_string(),
@@ -2960,11 +3018,9 @@ pub fn kiosk_proof(state_dir: &Path, now: i64) -> Result<Vec<String>, String> {
     let path = state_dir.join("kiosk_exit_state.txt");
     // Present-but-unreadable/oversize refuses rather than
     // resetting the counters and overwriting the state.
-    let Some(existing) = crate::read_text_capped(&path, 64 * 1024).or_else(|| {
-        std::fs::symlink_metadata(&path)
-            .is_err()
-            .then(String::new)
-    }) else {
+    let Some(existing) = crate::read_text_capped(&path, 64 * 1024)
+        .or_else(|| std::fs::symlink_metadata(&path).is_err().then(String::new))
+    else {
         return Err(
             "state refused: counter state unreadable or oversize; refusing to overwrite it"
                 .to_string(),
@@ -3240,6 +3296,68 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn ensure_dir_creates_scoped_and_refuses_unscoped() {
+        let base = temp_dir("ensure-dir");
+        let nested = base.join("a").join("b");
+        ensure_dir(&nested).unwrap();
+        assert!(nested.is_dir());
+        // Idempotent on an existing scoped directory.
+        ensure_dir(&nested).unwrap();
+        // Relative and parent-component paths refuse before
+        // any creation, with scoped_dir's vocabulary.
+        assert!(ensure_dir(Path::new("relative/dir"))
+            .unwrap_err()
+            .contains("is not absolute"));
+        assert!(ensure_dir(&base.join("..").join("escape"))
+            .unwrap_err()
+            .contains("parent-directory component"));
+        // A regular file in the path refuses, never replaced.
+        let file = base.join("file.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(ensure_dir(&file.join("child"))
+            .unwrap_err()
+            .contains("is not a directory"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_scoped_creates_parent_and_refuses_unscoped() {
+        let base = temp_dir("write-scoped");
+        let nested = base.join("a").join("b").join("state.txt");
+        write_scoped(&nested, "one\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "one\n");
+        // Overwrite in place through the same scoped parent.
+        write_scoped(&nested, "two\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "two\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&nested).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // A relative parent refuses in ensure_dir's vocabulary
+        // before any write is attempted.
+        assert!(write_scoped(Path::new("relative/state.txt"), "x")
+            .unwrap_err()
+            .contains("is not absolute"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ipp_attr_appends_tag_name_and_value_big_endian() {
+        let mut out = vec![0x01];
+        ipp_attr(&mut out, 0x47, "attributes-charset", b"utf-8");
+        // Additional-value form: empty name, integer value.
+        ipp_attr(&mut out, 0x23, "", &3i32.to_be_bytes());
+        let mut expected = vec![0x01, 0x47, 0x00, 0x12];
+        expected.extend_from_slice(b"attributes-charset");
+        expected.extend_from_slice(&[0x00, 0x05]);
+        expected.extend_from_slice(b"utf-8");
+        expected.extend_from_slice(&[0x23, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x03]);
+        assert_eq!(out, expected);
     }
 
     #[test]
@@ -3964,6 +4082,53 @@ mod proof26_tests {
             "forged ledger line granted panel: {rows:?}"
         );
         assert!(!rows.iter().any(|r| r.starts_with("attempt:panel:allowed")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief2341_indexer_previous_duplicates_and_bounded_query() {
+        let dir = temp_dir("chief2341-index");
+        std::fs::create_dir_all(dir.join("indexer")).unwrap();
+        let mut text = String::from("# crabby-index v1\n");
+        text.push_str("keep.txt\t1\tfirsthash\ttoken\n");
+        text.push_str("keep.txt\t1\tsecondhash\ttoken\n");
+        text.push_str("gone.txt\t1\th\ttoken\n");
+        text.push_str("gone.txt\t1\th\ttoken\n");
+        text.push_str("gone.txt\t1\th\ttoken\n");
+        for i in 0..25 {
+            text.push_str(&format!("match{i:02}.txt\t1\th\tneedle\n"));
+        }
+        std::fs::write(dir.join(INDEX_FILE), &text).unwrap();
+        let previous = previous_index(&dir);
+        assert_eq!(
+            previous.get("keep.txt").map(|(h, c)| (h.as_str(), *c)),
+            Some(("firsthash", 2)),
+            "first duplicate hash wins, count kept"
+        );
+        assert_eq!(previous.get("gone.txt").map(|(_, c)| *c), Some(3));
+        // Query shows count + first 20 only.
+        let rows = query_index(&dir, "needle", false).unwrap();
+        assert!(rows[0].contains("25 match(es)"), "{rows:?}");
+        assert_eq!(
+            rows.iter().filter(|r| r.starts_with("match:")).count(),
+            21,
+            "{rows:?}"
+        );
+        assert!(rows.iter().any(|r| r.contains("and 5 more")), "{rows:?}");
+        // Token dedup/length rules unchanged, incl. fold
+        // expansion from a 2-char raw token.
+        let mut tokens = vec!["alpha".to_string()];
+        index_tokens(
+            &format!(
+                "alpha beta BETA \u{130}\u{130} {} {}",
+                "x".repeat(33),
+                "y".repeat(32)
+            ),
+            &mut tokens,
+        );
+        assert_eq!(tokens[0], "alpha");
+        assert_eq!(tokens[1], "beta");
+        assert_eq!(tokens.len(), 4, "{tokens:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

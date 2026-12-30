@@ -29,7 +29,9 @@
 //! dual palette.
 
 use foundation::{Color, Config};
-use ui::{ContrastMode, Preference, ThemeKind};
+use ui::ThemeKind;
+#[cfg(test)]
+use ui::{ContrastMode, Preference};
 
 use crate::a11y::SuiteA11y;
 use crate::chrome::{self, Pal};
@@ -122,7 +124,20 @@ impl AccentChoice {
             "blue" | "purple" => return Some(Self::Navy),
             _ => {}
         }
+        // Canonical hex is at most "#RRGGBBAA" (9 bytes).
+        // Longer input (whitespace-padded or otherwise) is
+        // not a spelling any writer emits; refuse it in O(1)
+        // instead of letting from_hex trim/scan it into
+        // acceptance.
+        if value.len() > 9 {
+            return None;
+        }
         let color = Color::from_hex(value)?;
+        // from_hex trims ASCII whitespace: a padded spelling
+        // is a near-miss, refused like from_name near-misses.
+        if value.trim_matches(|c: char| c.is_ascii_whitespace()) != value {
+            return None;
+        }
         (color.a == 255).then(|| Self::from_color(color))
     }
 
@@ -198,7 +213,10 @@ pub fn accent_from_config_str(text: &str) -> AccentChoice {
 /// is ignored (density-loader rule; per-app env overrides stay
 /// strict in the apps themselves).
 fn resolve_accent(env: Option<&str>, config_text: &str) -> AccentChoice {
-    env.and_then(AccentChoice::from_setting)
+    // Env grammar is family names only (documented
+    // coral|teal|navy); hex/legacy spellings belong to the
+    // config file, not the QA override.
+    env.and_then(AccentChoice::from_name)
         .unwrap_or_else(|| accent_from_config_str(config_text))
 }
 
@@ -386,22 +404,19 @@ pub fn app_pal(a11y: &SuiteA11y, kind: ThemeKind) -> Pal {
 /// token set is returned untouched, never tinted by the
 /// accent. Coral is the identity ([`app_pal`] verbatim).
 pub fn app_pal_with_accent(a11y: &SuiteA11y, kind: ThemeKind, accent: AccentChoice) -> Pal {
-    let resolved = a11y.palette(kind);
-    let base = chrome::palette(kind);
-    if resolved == base {
-        // No accessibility override in play.
-        return accented_pal(kind, &base, accent);
+    // Branch on RESOLVED accessibility state, not raw
+    // settings: system high contrast under
+    // ContrastMode::System was discarded when reduced
+    // transparency was On, and system reduced transparency
+    // under Preference::System lost the teal/accent bridge.
+    if a11y.high_contrast_resolved().is_some() {
+        return a11y.palette(kind);
     }
-    let settings = a11y.settings();
-    if kind == ThemeKind::Glass
-        && matches!(settings.reduced_transparency, Preference::On)
-        && !matches!(settings.contrast, ContrastMode::Theme(_))
-    {
+    let base = chrome::palette(kind);
+    if kind == ThemeKind::Glass && a11y.transparency_reduced_resolved() {
         return opaque_pal(accented_pal(kind, &base, accent));
     }
-    // High contrast (or a system-resolved override this
-    // bridge cannot see): the a11y token set wins verbatim.
-    resolved
+    accented_pal(kind, &base, accent)
 }
 
 /// Bridge the accent-applied app palette into `Pal`, moving
@@ -1168,5 +1183,57 @@ mod tests {
             crate::ink_on(Color::rgb(0xea, 0x58, 0x0c), Color::WHITE),
             ink_on(Color::rgb(0xea, 0x58, 0x0c), Color::WHITE)
         );
+    }
+
+    #[test]
+    fn proof2211_app_pal_resolved_system_a11y() {
+        use ui::{AccessibilitySettings, SystemPreferences};
+        // System HC + explicit reduced transparency: HC wins
+        // verbatim (was discarded for the opaque bridge).
+        let settings = AccessibilitySettings {
+            reduced_transparency: Preference::On,
+            ..Default::default()
+        };
+        let system = SystemPreferences {
+            high_contrast: true,
+            ..Default::default()
+        };
+        let a11y = SuiteA11y::new(settings, system);
+        assert_eq!(
+            app_pal(&a11y, ThemeKind::Glass),
+            a11y.palette(ThemeKind::Glass)
+        );
+        // System reduced transparency: opaque bridge keeps
+        // teal info (was neutral resolved palette).
+        let a11y = SuiteA11y::new(
+            AccessibilitySettings::default(),
+            SystemPreferences {
+                reduced_transparency: true,
+                ..Default::default()
+            },
+        );
+        let pal = app_pal(&a11y, ThemeKind::Glass);
+        assert_eq!(pal.info, app_palette(ThemeKind::Glass).teal);
+        assert_eq!(pal.bg.a, 255);
+        // Env accent grammar is family names only.
+        assert_eq!(resolve_accent(Some("#0F766E"), ""), AccentChoice::Coral);
+        assert_eq!(resolve_accent(Some("teal"), ""), AccentChoice::Teal);
+    }
+
+    #[test]
+    fn proof2211_accent_setting_refuses_padded_hex() {
+        // Canonical persisted hex only: whitespace padding
+        // (however long) is not a spelling any writer emits,
+        // and must not be trimmed/scanned into acceptance.
+        assert_eq!(
+            AccentChoice::from_setting("#EA580C"),
+            Some(AccentChoice::Coral)
+        );
+        assert_eq!(AccentChoice::from_setting(" #EA580C "), None);
+        assert_eq!(
+            AccentChoice::from_setting(&format!("{}#EA580C", " ".repeat(100_000))),
+            None
+        );
+        assert_eq!(AccentChoice::from_setting(&"x".repeat(100_000)), None);
     }
 }

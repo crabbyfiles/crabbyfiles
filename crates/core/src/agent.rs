@@ -3654,8 +3654,12 @@ impl Agent {
             Validated::ReadText { path, max_bytes } => {
                 // Bounded read: never load more than cap+1 bytes, so a
                 // huge file cannot exhaust memory before truncation.
+                // Single non-blocking regular-only open: a FIFO or
+                // device swapped in after validation refuses
+                // promptly instead of hanging the agent on open;
+                // a symlink to a regular file still reads.
                 let mut bytes = Vec::new();
-                fs::File::open(&path)?
+                foundation::fs::open_regular_nonblocking(&path, true)?
                     .take(max_bytes as u64 + 1)
                     .read_to_end(&mut bytes)?;
                 let truncated = bytes.len() > max_bytes;
@@ -4152,19 +4156,25 @@ impl Agent {
     }
 
     fn run_checksum_verify(&self, root: PathBuf, manifest: PathBuf) -> AgentResult<AgentResponse> {
-        // Bounded read (GUI parity): a manifest is a text
-        // index, not a blob.
+        // Bounded single-open read (GUI parity): a manifest
+        // is a text index, not a blob. The cap is enforced
+        // from bytes actually read through a non-blocking
+        // regular-only open, so a manifest swapped for a
+        // FIFO/device or grown past its stat size between a
+        // metadata check and the read can neither hang the
+        // agent nor slip past the bound; a symlink to a
+        // regular manifest still reads.
         const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
-        let size = fs::metadata(&manifest)?.len();
-        if size > MAX_MANIFEST_BYTES {
+        let bytes = foundation::fs::read_bytes_bounded(&manifest, MAX_MANIFEST_BYTES, true)?;
+        let Some(bytes) = bytes else {
             return Err(AgentError::LimitExceeded {
                 reason: format!(
                     "manifest {} exceeds {MAX_MANIFEST_BYTES} bytes",
                     manifest.display()
                 ),
             });
-        }
-        let text = fs::read_to_string(&manifest).map_err(|e| AgentError::InvalidInput {
+        };
+        let text = String::from_utf8(bytes).map_err(|e| AgentError::InvalidInput {
             reason: format!(
                 "manifest {} is not readable UTF-8 text: {e}",
                 manifest.display()

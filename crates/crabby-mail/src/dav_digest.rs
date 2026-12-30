@@ -664,11 +664,7 @@ fn percent_encode_attr(value: &str) -> String {
 }
 
 pub fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
+    foundation::text::hex_encode(bytes)
 }
 
 #[cfg(test)]

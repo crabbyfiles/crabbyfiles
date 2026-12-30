@@ -684,6 +684,10 @@ impl App {
                     "view-grid" => self.set_view(ViewMode::Grid),
                     "view-columns" => self.set_view(ViewMode::Columns),
                     "view-gallery" => self.set_view(ViewMode::Gallery),
+                    // No text measurer / window height in this
+                    // path: the menu sizes by estimate and the
+                    // 400px minimum window height bounds it.
+                    "overflow" => self.open_top_overflow_menu(self.win_w, 400.0, None),
                     _ => {}
                 }
             }
@@ -1655,7 +1659,7 @@ impl App {
             // (it opens a dialog; it is not a checked state). These
             // were all announced as check boxes before.
             let role = match id {
-                "settings" => Role::Button,
+                "settings" | "overflow" => Role::Button,
                 "view-list" | "view-grid" | "view-columns" | "view-gallery" => Role::RadioButton,
                 _ => Role::ToggleButton,
             };
@@ -1668,7 +1672,8 @@ impl App {
                 "view-list" => (i18n::t("menu.list_view"), self.view == ViewMode::List),
                 "view-grid" => (i18n::t("menu.grid_view"), self.view == ViewMode::Grid),
                 "view-columns" => (i18n::t("menu.column_view"), self.view == ViewMode::Columns),
-                _ => (i18n::t("menu.gallery_view"), self.view == ViewMode::Gallery),
+                "view-gallery" => (i18n::t("menu.gallery_view"), self.view == ViewMode::Gallery),
+                _ => (i18n::t("top.more"), false),
             };
             toolbar_children.push(b.node(role, name, r).action_id(format!("top:{id}")).state(
                 A11yState {
@@ -3138,7 +3143,7 @@ mod tests {
             .iter()
             .filter(|t| matches!(t, FocusTarget::TopButton(_)))
             .count();
-        assert_eq!(narrow, 4, "only essentials below 520px");
+        assert_eq!(narrow, 5, "essentials + overflow below 520px");
         assert_eq!(app.focus_target_for("top:terminal"), None);
         assert_eq!(
             app.focus_target_for("top:settings"),

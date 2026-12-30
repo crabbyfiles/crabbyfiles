@@ -55,7 +55,10 @@ use chrome::{Btn, HitMeta, Hits, Pal, Text, CRAB};
 use crabby_widgets::media::{
     MediaCommand, MediaProvider, MediaState, MprisProvider, TransportAction,
 };
-use crabby_widgets::model::{Board, TodoItem, WidgetConfig, WidgetKind, BOARD_COLUMNS};
+use crabby_widgets::model::{
+    Board, TodoItem, WidgetConfig, WidgetKind, BOARD_COLUMNS, MAX_LOCATION_CHARS, MAX_NOTE_CHARS,
+    MAX_TITLE_CHARS, MAX_TODO_CHARS,
+};
 use crabby_widgets::scheduler::{Freshness, RefreshScheduler};
 use crabby_widgets::suite_data::{load_suite_data, SuiteData, SuitePaths};
 use crabby_widgets::system::{cpu_busy_percent, read_snapshot, CpuTimes, SystemSnapshot};
@@ -195,6 +198,7 @@ struct App {
     weather_inflight: HashSet<u64>,
     weather_forced: HashSet<u64>,
     media_inflight: bool,
+    command_inflight: bool,
 }
 
 impl App {
@@ -302,6 +306,7 @@ impl App {
             weather_inflight: HashSet::new(),
             weather_forced: HashSet::new(),
             media_inflight: false,
+            command_inflight: false,
         };
         app.suite = load_suite_data(&app.suite_paths, app.now_unix(), app.offset_min);
         app.refresh_snapshot(true);
@@ -363,9 +368,18 @@ impl App {
             // the session bus.
             return changed;
         }
+        // Prune per-widget weather state to live board ids:
+        // add/remove cycles otherwise leak entries forever.
+        let live: HashSet<u64> = self.board.widgets.iter().map(|w| w.id).collect();
+        self.weather_states.retain(|id, _| live.contains(id));
+        self.weather_forced.retain(|id| live.contains(id));
+        self.weather_inflight.retain(|id| live.contains(id));
         // Collect worker results.
         while let Ok((wid, state)) = self.weather_rx.try_recv() {
             self.weather_inflight.remove(&wid);
+            if !live.contains(&wid) {
+                continue;
+            }
             let now = crabby_widgets::now_unix();
             if state.refresh_ok() {
                 self.scheduler.record_success(wid, now);
@@ -391,6 +405,7 @@ impl App {
             changed = true;
         }
         while let Ok(result) = self.command_rx.try_recv() {
+            self.command_inflight = false;
             self.status = match result {
                 Ok(msg) => msg,
                 Err(e) => e,
@@ -489,6 +504,12 @@ impl App {
     /// session on a worker thread; the result lands in the
     /// status bar and triggers a re-poll.
     fn media_command(&mut self, command: MediaCommand) {
+        // One transport command in flight: click/key-repeat
+        // spam must not spawn unbounded threads/sends.
+        if self.command_inflight {
+            self.status = "Media command already in flight.".into();
+            return;
+        }
         if self.demo {
             self.status = "Demo board: media controls are disabled and no session was read.".into();
             return;
@@ -506,6 +527,7 @@ impl App {
             return;
         }
         self.status = format!("{} → {}", command.label(), session.source);
+        self.command_inflight = true;
         let provider = Arc::clone(&self.media_provider);
         let tx = self.command_tx.clone();
         std::thread::spawn(move || {
@@ -620,6 +642,21 @@ impl App {
     }
 
     fn activate(&mut self, id: &str) {
+        // Modal dialogs block the board underneath: hits for
+        // covered cards/controls remain registered (drawn
+        // before the dialog), so activation must refuse
+        // anything that is not a dialog control.
+        if self.dialog != Dialog::None
+            && !matches!(
+                id,
+                "dialog-close" | "config-save" | "confirm-remove" | "todo-add"
+            )
+            && !id.starts_with("add:")
+            && !id.starts_with("field:")
+            && !id.starts_with("toggle:")
+        {
+            return;
+        }
         if let Some(name) = id.strip_prefix("theme:") {
             if let Some(k) = chrome::theme_from_str(name) {
                 self.kind = k;
@@ -687,6 +724,8 @@ impl App {
                     self.draft.todos.push(TodoItem { text, done: false });
                     self.draft_todo.clear();
                     self.focus = Some(Field::Todo);
+                } else if !text.is_empty() {
+                    self.status = "To-do list is full (24); remove one first.".into();
                 }
                 return;
             }
@@ -801,7 +840,7 @@ impl App {
                     self.dialog = Dialog::ConfirmRemove(wid);
                     self.focus = None;
                 }
-                "w-config" => self.open_configure(wid),
+                "w-config" | "w-place" => self.open_configure(wid),
                 "w-refresh" => {
                     self.selected = Some(wid);
                     if self.demo {
@@ -853,11 +892,19 @@ impl App {
                     self.persist();
                 }
                 "cal-prev" => {
-                    self.calendar_month_offset -= 1;
+                    // Clamp to +-100 years: repeated clicks
+                    // must not overflow i32.
+                    self.calendar_month_offset = self
+                        .calendar_month_offset
+                        .saturating_sub(1)
+                        .clamp(-1200, 1200);
                     self.selected = Some(wid);
                 }
                 "cal-next" => {
-                    self.calendar_month_offset += 1;
+                    self.calendar_month_offset = self
+                        .calendar_month_offset
+                        .saturating_add(1)
+                        .clamp(-1200, 1200);
                     self.selected = Some(wid);
                 }
                 "cal-today" => {
@@ -883,6 +930,7 @@ impl App {
         if let Dialog::Configure(wid) = self.dialog {
             // A typed-but-not-added to-do is kept, not dropped.
             let pending = self.draft_todo.trim().to_string();
+            let pending_dropped = !pending.is_empty() && self.draft.todos.len() >= 24;
             if !pending.is_empty() && self.draft.todos.len() < 24 {
                 self.draft.todos.push(TodoItem {
                     text: pending,
@@ -896,7 +944,11 @@ impl App {
                 .is_some_and(|w| w.kind == WidgetKind::Weather);
             match self.board.configure(wid, self.draft.clone()) {
                 Ok(_) => {
-                    self.status = "Widget configuration saved.".into();
+                    self.status = if pending_dropped {
+                        "Widget configuration saved; pending to-do dropped (list full, 24).".into()
+                    } else {
+                        "Widget configuration saved.".into()
+                    };
                     if is_weather && !self.demo {
                         // New place: drop the old reading and
                         // fetch now instead of in 30 minutes.
@@ -915,15 +967,30 @@ impl App {
 
     fn type_text(&mut self, s: &str) {
         let Some(field) = self.focus else { return };
-        let target = match field {
-            Field::Title => &mut self.draft.title,
-            Field::Location => &mut self.draft.location,
-            Field::Note => &mut self.draft.note,
-            Field::Todo => &mut self.draft_todo,
+        // Per-field model caps while typing: a single 280
+        // cap let title/location/to-do text be silently
+        // truncated by configure on save. Count once and
+        // stop at the cap: recounting per input char made
+        // a hostile paste quadratic, and scanning past the
+        // cap is unbounded work for no effect.
+        let (target, cap) = match field {
+            Field::Title => (&mut self.draft.title, MAX_TITLE_CHARS),
+            Field::Location => (&mut self.draft.location, MAX_LOCATION_CHARS),
+            Field::Note => (&mut self.draft.note, MAX_NOTE_CHARS),
+            Field::Todo => (&mut self.draft_todo, MAX_TODO_CHARS),
         };
+        let mut count = target.chars().take(cap).count();
+        if count >= cap {
+            return;
+        }
         for c in s.chars() {
-            if !c.is_control() && target.chars().count() < 280 {
-                target.push(c);
+            if c.is_control() {
+                continue;
+            }
+            target.push(c);
+            count += 1;
+            if count >= cap {
+                break;
             }
         }
     }
@@ -1391,7 +1458,10 @@ fn dialog_panel(p: &mut Painter, w: f32, h: f32, dw: f32, dh: f32, pal: &Pal) ->
 }
 
 fn draw_add_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
-    let (dw, dh) = (640.0f32.min(w - 32.0), 592.0f32.min(h - 32.0));
+    let (dw, dh) = (
+        640.0f32.min((w - 32.0).max(0.0)),
+        592.0f32.min((h - 32.0).max(0.0)),
+    );
     let r = dialog_panel(p, w, h, dw, dh, pal);
     chrome::heading(text, p, "Add a widget", r.x() + 22.0, r.y() + 36.0, pal);
     let sub = text.fit(
@@ -1571,7 +1641,10 @@ fn draw_configure_dialog(
         WidgetKind::Weather => 440.0,
         _ => 390.0,
     };
-    let (dw, dh) = (560.0f32.min(w - 32.0), dh.min(h - 32.0));
+    let (dw, dh) = (
+        560.0f32.min((w - 32.0).max(0.0)),
+        dh.min((h - 32.0).max(0.0)),
+    );
     let r = dialog_panel(p, w, h, dw, dh, pal);
     chrome::heading(
         text,
@@ -1800,7 +1873,10 @@ fn draw_confirm_dialog(
     wid: u64,
     pal: &Pal,
 ) {
-    let (dw, dh) = (480.0f32.min(w - 32.0), 220.0);
+    let (dw, dh) = (
+        480.0f32.min((w - 32.0).max(0.0)),
+        220.0f32.min((h - 32.0).max(0.0)),
+    );
     let r = dialog_panel(p, w, h, dw, dh, pal);
     let title = app
         .board
@@ -1946,11 +2022,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         }
     }
     fn dup(seen: bool, name: &str) -> Result<(), String> {
-        if seen {
-            Err(format!("{name} given more than once"))
-        } else {
-            Ok(())
-        }
+        foundation::text::reject_duplicate(seen, name)
     }
     while let Some(arg) = it.next() {
         count += 1;
@@ -2699,5 +2771,49 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn proof2211_type_text_and_calendar_offset_bounded() {
+        let mut app = demo();
+        app.focus = Some(Field::Todo);
+        // Hostile paste: control-char flood then real text.
+        // Per-field cap (to-do 96), controls never land.
+        app.type_text(&format!(
+            "{}hello{}",
+            "\u{1}".repeat(100_000),
+            "x".repeat(100_000)
+        ));
+        assert_eq!(app.draft_todo.chars().count(), 96);
+        assert!(app.draft_todo.starts_with("hello"));
+        // Title caps at its model cap, not 280.
+        app.focus = Some(Field::Title);
+        app.draft.title.clear();
+        app.type_text(&"y".repeat(10_000));
+        assert_eq!(app.draft.title.chars().count(), 48);
+        // Modal dialog blocks board activation underneath.
+        app.dialog = Dialog::Add;
+        let before = app.board.widgets.len();
+        app.activate("w-remove:1");
+        app.activate("todo-toggle:1:0");
+        assert_eq!(app.board.widgets.len(), before);
+        assert!(app.dialog == Dialog::Add);
+        app.activate("dialog-close");
+        assert!(app.dialog == Dialog::None);
+        // Month navigation saturates/clamps instead of
+        // overflowing i32 (debug panic / release wrap).
+        let cal = app
+            .board
+            .widgets
+            .iter()
+            .find(|w| w.kind == WidgetKind::Calendar)
+            .unwrap()
+            .id;
+        app.calendar_month_offset = i32::MAX;
+        app.activate(&format!("cal-next:{cal}"));
+        assert!(app.calendar_month_offset <= 1200);
+        app.calendar_month_offset = i32::MIN;
+        app.activate(&format!("cal-prev:{cal}"));
+        assert!(app.calendar_month_offset >= -1200);
     }
 }

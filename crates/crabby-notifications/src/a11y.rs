@@ -14,19 +14,66 @@ use crate::model::{
 /// center was built.
 pub const MAX_A11Y_NODES: usize = 3 + DEFAULT_MAX_ITEMS * (2 + MAX_ACTIONS);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct A11yNode {
     pub role: &'static str,
     pub label: String,
     pub state: String,
 }
 
+impl std::fmt::Debug for A11yNode {
+    /// Redacted: labels carry app/title content (message
+    /// previews, codes), so `{:?}` in a log must not dump
+    /// them. Role and character counts only.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("A11yNode")
+            .field("role", &sanitize_text(self.role, 32, false))
+            .field("label_chars", &self.label.chars().take(10_000).count())
+            .field("state_chars", &self.state.chars().take(10_000).count())
+            .finish()
+    }
+}
+
 impl A11yNode {
+    /// One flattened `role: label [state]` line. Fields are
+    /// public, so rendering re-sanitizes and caps them and
+    /// escapes brackets/backslashes: a hand-built node (or a
+    /// title like `Hi [Critical, unread]`) cannot forge a
+    /// second tree line or a fake state suffix.
     pub fn line(&self) -> String {
-        if self.state.is_empty() {
-            format!("{}: {}", self.role, self.label)
+        fn escape(text: &str, max: usize) -> String {
+            sanitize_text(text, max, false)
+                .replace('\\', "\\\\")
+                .replace('[', "\\[")
+                .replace(']', "\\]")
+                // Colon escapes inserted by inbox_tree stay
+                // single: un-double the backslash before ':'.
+                .replace("\\\\:", "\\:")
+        }
+        let role: String = self
+            .role
+            .chars()
+            .take(32)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let role = if role.is_empty() { "node" } else { &role };
+        let label = escape(&self.label, 256);
+        let label = if label.is_empty() {
+            "(unnamed)".to_string()
         } else {
-            format!("{}: {} [{}]", self.role, self.label, self.state)
+            label
+        };
+        let state = escape(&self.state, 160);
+        if state.is_empty() {
+            format!("{role}: {label}")
+        } else {
+            format!("{role}: {label} [{state}]")
         }
     }
 }
@@ -104,7 +151,10 @@ pub fn inbox_tree(center: &Center, now_unix: i64, locale: Locale) -> Vec<A11yNod
         };
         out.push(A11yNode {
             role: "listitem",
-            label: format!("{app}: {title}"),
+            // Escape a colon inside the app name so
+            // `Mail: Security` + `Hi` cannot read as app
+            // `Mail` with title `Security: Hi`.
+            label: format!("{}: {title}", app.replace(':', "\\:")),
             state: states.join(", "),
         });
         let mut seen_actions: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -118,6 +168,21 @@ pub fn inbox_tree(center: &Center, now_unix: i64, locale: Locale) -> Vec<A11yNod
             }
             let action_id = sanitize_text(&a.id, 64, false);
             let label = sanitize_text(&a.label, 40, false);
+            // The state names the action id as the invoke
+            // target, so it must be the exact stored id: an id
+            // sanitizing/truncating would change (invisible or
+            // control characters, over-long) or one containing
+            // whitespace/brackets would point at a different
+            // (or unparseable) action. Omit and count it.
+            if !a.id.is_empty()
+                && (action_id != a.id
+                    || action_id
+                        .chars()
+                        .any(|c| c.is_whitespace() || matches!(c, '[' | ']' | '\\')))
+            {
+                omitted_actions += 1;
+                continue;
+            }
             if action_id.is_empty() && label.is_empty() {
                 omitted_actions += 1;
                 continue;
@@ -271,5 +336,65 @@ mod tests {
             "{lines:?}"
         );
         assert!(lines.iter().any(|l| l.ends_with("dismiss]")), "{lines:?}");
+    }
+
+    #[test]
+    fn forged_nodes_and_titles_cannot_forge_tree_lines() {
+        // Hand-built node with newline/bidi/bracket payloads:
+        // one sanitized line, real state suffix only.
+        let node = A11yNode {
+            role: "window:\nswitch",
+            label: "Hi [Critical, unread]\nwindow: Notifications\u{202e}".into(),
+            state: "unread] [forged".into(),
+        };
+        let line = node.line();
+        assert!(!line.contains('\n'), "{line}");
+        assert!(!line.contains('\u{202e}'), "{line}");
+        assert!(line.contains("\\[Critical, unread\\]"), "{line}");
+        assert!(line.ends_with("[unread\\] \\[forged]"), "{line}");
+        // Debug never dumps label/state content.
+        let secret = A11yNode {
+            role: "listitem",
+            label: "Mail: code 123456".into(),
+            state: "unread".into(),
+        };
+        let dbg = format!("{secret:?}");
+        assert!(!dbg.contains("123456"), "{dbg}");
+        assert!(dbg.contains("label_chars"), "{dbg}");
+        // Huge forged fields are capped in the line.
+        let huge = A11yNode {
+            role: "listitem",
+            label: "x".repeat(100_000),
+            state: "y".repeat(100_000),
+        };
+        assert!(huge.line().chars().count() < 600);
+    }
+
+    #[test]
+    fn noncanonical_action_ids_omitted_and_app_colon_escaped() {
+        let mut center = Center::default();
+        center
+            .post(
+                NewNotification::new("mail", "Mail: Security", "Hi", "b")
+                    .action("open", "Open")
+                    .action("open\u{200b}", "Sneaky")
+                    .action("two words", "Spaced"),
+                1_797_372_330,
+            )
+            .unwrap();
+        let lines = inbox_lines(&center, 1_797_372_330, Locale::En);
+        assert!(
+            lines.iter().any(|l| l.contains("Mail\\: Security: Hi")),
+            "{lines:?}"
+        );
+        // Only the exact-id action plus built-in Dismiss are
+        // buttons; the spaced id is counted, not misnamed
+        // (the invisible-char id never survives post).
+        let buttons: Vec<&String> = lines.iter().filter(|l| l.starts_with("button:")).collect();
+        assert_eq!(buttons.len(), 2, "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("1 more action")),
+            "{lines:?}"
+        );
     }
 }

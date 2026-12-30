@@ -811,6 +811,12 @@ pub fn export_bundle(
         None => pages_present.clone(),
     };
     let mut tombstones: Vec<String> = Vec::new();
+    // Membership sets: tombstones are uncapped, so rescanning
+    // entries and the tombstone Vec per key is quadratic on a
+    // hostile options list. Order/final sort unchanged.
+    let entry_keys: std::collections::HashSet<&str> =
+        entries.iter().map(|e| e.key.as_str()).collect();
+    let mut tombstone_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for key in &options.tombstones {
         validate_key(key)?;
         if is_sensitive_key(key) {
@@ -818,10 +824,10 @@ pub fn export_bundle(
                 "{key} is sensitive and cannot be a deletion tombstone"
             ));
         }
-        if entries.iter().any(|e| &e.key == key) {
+        if entry_keys.contains(key.as_str()) {
             return Err(format!("{key} is both exported and tombstoned"));
         }
-        if !tombstones.contains(key) {
+        if tombstone_keys.insert(key.as_str()) {
             declared.insert(SettingsPage::for_key(key));
             tombstones.push(key.clone());
         }
@@ -975,6 +981,10 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, String> {
     let mut entries: Vec<BundleEntry> = Vec::new();
     let mut entry_keys: BTreeMap<String, ConfigValue> = BTreeMap::new();
     let mut tombstones: Vec<String> = Vec::new();
+    // Parallel membership set: tombstones have no count cap
+    // (only byte/line caps), so a Vec contains per delete
+    // line is quadratic on a hostile bundle.
+    let mut tombstone_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut profiles: Vec<BundleProfile> = Vec::new();
     let mut profile_slugs: BTreeSet<String> = BTreeSet::new();
     let mut created_unix: i64 = 0;
@@ -1152,7 +1162,7 @@ pub fn parse_bundle(text: &str) -> Result<ParsedBundle, String> {
                     );
                     continue;
                 }
-                if !tombstones.contains(&key) {
+                if tombstone_keys.insert(key.clone()) {
                     tombstones.push(key);
                 }
             }
@@ -1609,7 +1619,10 @@ pub fn plan_import(
 
     // Replace-page semantics: current keys on a replaced page
     // that the bundle does not carry are deleted (sensitive keys
-    // are never touched, even here).
+    // are never touched, even here). Tombstone membership via
+    // a set built once: current keys x tombstones otherwise.
+    let tombstone_keys: std::collections::HashSet<&str> =
+        bundle.tombstones.iter().map(|k| k.as_str()).collect();
     for page in &options.replace_pages {
         if !bundle.pages.contains(page) {
             plan.warnings.push(format!(
@@ -1624,7 +1637,7 @@ pub fn plan_import(
         for (key, value) in current.flatten() {
             if SettingsPage::for_key(&key) != *page
                 || bundle_keys.contains(key.as_str())
-                || bundle.tombstones.contains(&key)
+                || tombstone_keys.contains(key.as_str())
             {
                 continue;
             }
@@ -2925,5 +2938,41 @@ mod proof25_tests {
         assert!(validate_profile_name("a\u{202e}b").is_err());
         assert!(validate_profile_name("a\u{a0}b").is_err());
         assert!(validate_profile_name("Work").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod chief0641_tests {
+    use super::*;
+
+    #[test]
+    fn chief0641_many_tombstones_dedupe_sorted() {
+        // Uncapped tombstone list with duplicates, reverse
+        // order: export/parse keep the sorted unique list.
+        let mut tombstones: Vec<String> = Vec::new();
+        for i in (0..5_000).rev() {
+            tombstones.push(format!("display.k{i}"));
+            tombstones.push(format!("display.k{i}"));
+        }
+        let options = ExportOptions {
+            pages: Some(BTreeSet::from([SettingsPage::Display])),
+            tombstones,
+            ..ExportOptions::default()
+        };
+        let cfg = {
+            let mut c = Config::new();
+            c.set("display.brightness_pct", ConfigValue::Integer(70));
+            c
+        };
+        let text = export_bundle(&cfg, None, &options).unwrap().text;
+        let parsed = parse_bundle(&text).unwrap();
+        assert_eq!(parsed.bundle.tombstones.len(), 5_000);
+        let mut sorted = parsed.bundle.tombstones.clone();
+        sorted.sort();
+        assert_eq!(parsed.bundle.tombstones, sorted);
+        assert!(parsed
+            .bundle
+            .tombstones
+            .contains(&"display.k4999".to_string()));
     }
 }

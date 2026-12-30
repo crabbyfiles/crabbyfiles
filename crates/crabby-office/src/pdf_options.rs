@@ -29,21 +29,7 @@ pub const MIN_DPI: u64 = 36;
 pub const MAX_DPI: u64 = 1200;
 
 fn is_format_char(c: char) -> bool {
-    // Canonical invisible/format set (incl. noncharacters):
-    // a recorded label must not visually impersonate another
-    // or hide credential material from review.
-    (c as u32 & 0xffff) >= 0xfffe
-        || matches!(c,
-            '\u{00ad}' | '\u{034f}' | '\u{061c}'
-            | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
-            | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
-            | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
-            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-            | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
-            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+    foundation::text::is_format_char(c)
 }
 
 // Credential scan on a normalized copy: fullwidth ASCII
@@ -473,6 +459,14 @@ impl PdfOptions {
     }
 
     pub fn decode(text: &str) -> Result<PdfOptions, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_PDF_OPTIONS_BYTES {
+            return Err("pdf-options file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-pdf-options v1") {
             return Err("pdf options file has an unknown header".into());
@@ -510,10 +504,7 @@ impl PdfOptions {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -620,6 +611,12 @@ pub fn save_pdf_options(dir: &Path, options: &PdfOptions) -> Result<PathBuf, Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = PdfOptions::decode(&"x".repeat(MAX_PDF_OPTIONS_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]

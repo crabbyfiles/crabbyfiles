@@ -453,10 +453,14 @@ pub struct KeyframesRule {
 impl KeyframesRule {
     /// Properties animated by this rule, in first-seen order.
     pub fn properties(&self) -> Vec<String> {
+        // Hash dedup, first-seen order preserved: a hostile
+        // sheet can carry thousands of distinct properties
+        // across frames, where the linear scan was quadratic.
         let mut out: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for frame in &self.frames {
             for (name, _) in &frame.declarations {
-                if !out.contains(name) {
+                if seen.insert(name.as_str()) {
                     out.push(name.clone());
                 }
             }
@@ -499,8 +503,20 @@ fn keyframe_declarations(block: &str) -> Vec<(String, String)> {
             continue;
         };
         let value = value.trim();
-        let lower = value.to_ascii_lowercase();
-        if lower.ends_with("!important") || lower.ends_with("! important") {
+        // ASCII case-insensitive suffix test on the tail bytes
+        // only; lowercasing the whole (possibly long) value
+        // per declaration just to check its ending allocated
+        // for every keyframe declaration. The needles are
+        // ASCII, so a byte-tail match is exactly the old
+        // lowercased `ends_with`.
+        let bytes = value.as_bytes();
+        let important = [b"!important".as_slice(), b"! important".as_slice()]
+            .iter()
+            .any(|needle| {
+                bytes.len() >= needle.len()
+                    && bytes[bytes.len() - needle.len()..].eq_ignore_ascii_case(needle)
+            });
+        if important {
             continue;
         }
         // Reuse the engine parser for name casing/emptiness.
@@ -1950,5 +1966,32 @@ mod tests {
         assert!(rule.frames.len() <= MAX_FRAMES_PER_RULE);
         assert!(parse_animation_shorthand(&"a 1s,".repeat(200)).is_none());
         assert_eq!(parse_time_ms("999999999s"), Some(MAX_TIME_MS));
+    }
+
+    #[test]
+    fn chief1441_properties_dedup_and_important_suffix() {
+        let rule = parse_keyframes(
+            "x",
+            "from { opacity: 0; left: 0px; top: 0px } \
+             50% { left: 5px; width: 1px; opacity: 0.5 } \
+             to { top: 9px; height: 2px }",
+        )
+        .unwrap();
+        assert_eq!(
+            rule.properties(),
+            ["opacity", "left", "top", "width", "height"]
+        );
+        // !important suffix test is ASCII case-insensitive and
+        // only about the tail: mixed case and spaced forms
+        // drop.
+        let rule = parse_keyframes(
+            "x",
+            "from { opacity: 0 !IMPORTANT; left: 0px ! important; \
+             top: 0px }",
+        )
+        .unwrap();
+        assert_eq!(rule.frames[0].value("opacity"), None);
+        assert_eq!(rule.frames[0].value("left"), None);
+        assert_eq!(rule.frames[0].value("top"), Some("0px"));
     }
 }

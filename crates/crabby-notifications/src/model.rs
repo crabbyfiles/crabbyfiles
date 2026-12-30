@@ -145,7 +145,7 @@ impl Source {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NotificationAction {
     pub id: String,
     pub label: String,
@@ -164,7 +164,7 @@ impl NotificationAction {
 /// default TTL; `Some(0)` (or negative) means "never expires"
 /// for non-critical items, matching freedesktop
 /// `expire_timeout = 0`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NewNotification {
     pub app_id: String,
     pub app_name: String,
@@ -228,7 +228,10 @@ impl NewNotification {
         self
     }
     pub fn sound_name(mut self, name: &str) -> Self {
-        self.sound_name = Some(name.into());
+        // Bounded copy: names past the stored cap are dropped
+        // whole at post (exact-or-drop), never truncated onto
+        // another sound; copying megabytes only wastes memory.
+        self.sound_name = Some(name.chars().take(512).collect());
         self
     }
     pub fn urgency(mut self, u: Urgency) -> Self {
@@ -239,21 +242,28 @@ impl NewNotification {
         // Builder-side cap too: at most MAX_ACTIONS survive
         // posting, so queueing thousands only wastes memory.
         if self.actions.len() < MAX_ACTIONS * 4 {
-            self.actions.push(NotificationAction::new(id, label));
+            // Bounded copies: an over-long id stays over the
+            // stored cap after this cut, so sanitize_actions
+            // still drops it instead of truncating it onto
+            // another action's id.
+            self.actions.push(NotificationAction::new(
+                id.chars().take(256).collect::<String>(),
+                label.chars().take(256).collect::<String>(),
+            ));
         }
         self
     }
     pub fn group(mut self, key: &str) -> Self {
-        self.group_key = Some(key.into());
+        self.group_key = Some(key.chars().take(512).collect());
         self
     }
     pub fn category(mut self, c: &str) -> Self {
-        self.category = Some(c.into());
+        self.category = Some(c.chars().take(512).collect());
         self
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Notification {
     pub id: u64,
     pub app_id: String,
@@ -288,7 +298,7 @@ pub struct Notification {
 /// site and reports its own outcome (played / coalesced /
 /// no player), so the decision label itself never claims
 /// anything was heard.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SoundDecision {
     /// Bannered, per-app sound on, sender did not suppress.
     /// Carries the requested theme sound name, if any.
@@ -438,7 +448,7 @@ impl QuietHours {
 /// created on first post (OS convention), which the user can
 /// then tighten in the Apps tab. This is separate from the
 /// agent API, which is deny-by-default.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AppPermission {
     pub app_id: String,
     pub app_name: String,
@@ -513,7 +523,7 @@ impl AppPermission {
 }
 
 /// What happened to a posted notification.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Delivery {
     /// Show a banner/toast now.
     Banner,
@@ -540,7 +550,7 @@ impl Delivery {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PostOutcome {
     /// Live id, or `None` when suppressed.
     pub id: Option<u64>,
@@ -553,7 +563,7 @@ pub struct PostOutcome {
 
 /// Result of [`Center::deliver_due_digest`]. Non-delivered
 /// variants leave the queue intact (stale entries pruned).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum DigestOutcome {
     Empty,
     NotDue {
@@ -607,13 +617,17 @@ impl DigestOutcome {
                 outcome.delivery.label()
             ),
             DigestOutcome::Suppressed { summary, why } => {
-                format!("digest suppressed ({} notifications: {why})", summary.total)
+                format!(
+                    "digest suppressed ({} notifications: {})",
+                    summary.total,
+                    sanitize_text(why, 128, false)
+                )
             }
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum CloseReason {
     Dismissed,
     /// `CloseNotification` D-Bus call from the owning app.
@@ -655,7 +669,7 @@ impl CloseReason {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct HistoryEntry {
     pub id: u64,
     pub app_id: String,
@@ -670,7 +684,7 @@ pub struct HistoryEntry {
 }
 
 /// One app group in the inbox.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Group {
     pub app_id: String,
     pub app_name: String,
@@ -694,6 +708,192 @@ impl Group {
     /// How many notifications a collapsed group hides.
     pub fn hidden_count(&self, collapsed: bool) -> usize {
         self.notification_ids.len() - self.visible_ids(collapsed).len()
+    }
+}
+
+// Manual `Debug` for every content-bearing type: derived
+// Debug printed titles/bodies (transient one-time codes
+// included), app names and reason strings into any log or
+// panic message that formatted a value. Debug now carries
+// shape/counts/flags only; content stays reachable through
+// the fields themselves for callers that mean to show it.
+impl std::fmt::Debug for NotificationAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotificationAction")
+            .field("id", &"<redacted>")
+            .field("label", &"<redacted>")
+            .finish()
+    }
+}
+impl std::fmt::Debug for NewNotification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewNotification")
+            .field("app_id", &"<redacted>")
+            .field("app_name", &"<redacted>")
+            .field("title", &"<redacted>")
+            .field("body", &"<redacted>")
+            .field("urgency", &self.urgency)
+            .field("actions", &self.actions.len())
+            .field("source", &self.source)
+            .field("replaces_id", &self.replaces_id)
+            .field("transient", &self.transient)
+            .field("suppress_sound", &self.suppress_sound)
+            .finish_non_exhaustive()
+    }
+}
+impl std::fmt::Debug for Notification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Notification")
+            .field("id", &self.id)
+            .field("app_id", &"<redacted>")
+            .field("title", &"<redacted>")
+            .field("body", &"<redacted>")
+            .field("urgency", &self.urgency)
+            .field("actions", &self.actions.len())
+            .field("created_unix", &self.created_unix)
+            .field("expires_unix", &self.expires_unix)
+            .field("read", &self.read)
+            .field("snoozed_until_unix", &self.snoozed_until_unix)
+            .field("source", &self.source)
+            .field("transient", &self.transient)
+            .field("sound", &self.sound)
+            .finish_non_exhaustive()
+    }
+}
+impl std::fmt::Debug for SoundDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SoundDecision::Play(_) => f.write_str("Play(<redacted>)"),
+            SoundDecision::Silent(_) => f.write_str("Silent(<redacted>)"),
+        }
+    }
+}
+impl std::fmt::Debug for AppPermission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppPermission")
+            .field("app_id", &"<redacted>")
+            .field("app_name", &"<redacted>")
+            .field("allowed", &self.allowed)
+            .field("banners", &self.banners)
+            .field("allow_in_focus", &self.allow_in_focus)
+            .field("keep_history", &self.keep_history)
+            .field("digest", &self.digest)
+            .field("sound", &self.sound)
+            .finish()
+    }
+}
+impl std::fmt::Debug for Delivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Delivery::Banner => f.write_str("Banner"),
+            Delivery::Silent(_) => f.write_str("Silent(<redacted>)"),
+            Delivery::Suppressed(_) => f.write_str("Suppressed(<redacted>)"),
+        }
+    }
+}
+impl std::fmt::Debug for PostOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostOutcome")
+            .field("id", &self.id)
+            .field("delivery", &self.delivery)
+            .field("replaced", &self.replaced)
+            .field("sound", &self.sound)
+            .finish()
+    }
+}
+impl std::fmt::Debug for DigestOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Counts only: the summary carries titles/app names.
+        match self {
+            DigestOutcome::Empty => f.write_str("Empty"),
+            DigestOutcome::NotDue {
+                queued,
+                next_due_unix,
+            } => f
+                .debug_struct("NotDue")
+                .field("queued", queued)
+                .field("next_due_unix", next_due_unix)
+                .finish(),
+            DigestOutcome::DeferredFocus {
+                queued,
+                next_due_unix,
+            } => f
+                .debug_struct("DeferredFocus")
+                .field("queued", queued)
+                .field("next_due_unix", next_due_unix)
+                .finish(),
+            DigestOutcome::Blocked { queued } => {
+                f.debug_struct("Blocked").field("queued", queued).finish()
+            }
+            DigestOutcome::Delivered { summary, outcome } => f
+                .debug_struct("Delivered")
+                .field("total", &summary.total)
+                .field("critical", &summary.critical)
+                .field("outcome", outcome)
+                .finish_non_exhaustive(),
+            DigestOutcome::Suppressed { summary, .. } => f
+                .debug_struct("Suppressed")
+                .field("total", &summary.total)
+                .field("critical", &summary.critical)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+impl std::fmt::Debug for CloseReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CloseReason::Dismissed => f.write_str("Dismissed"),
+            CloseReason::ClosedByCall => f.write_str("ClosedByCall"),
+            CloseReason::Expired => f.write_str("Expired"),
+            CloseReason::Cleared => f.write_str("Cleared"),
+            CloseReason::ActionInvoked(_) => f.write_str("ActionInvoked(<redacted>)"),
+            CloseReason::Suppressed(_) => f.write_str("Suppressed(<redacted>)"),
+            CloseReason::Replaced => f.write_str("Replaced"),
+        }
+    }
+}
+impl std::fmt::Debug for HistoryEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HistoryEntry")
+            .field("id", &self.id)
+            .field("app_id", &"<redacted>")
+            .field("title", &"<redacted>")
+            .field("body", &"<redacted>")
+            .field("urgency", &self.urgency)
+            .field("created_unix", &self.created_unix)
+            .field("closed_unix", &self.closed_unix)
+            .field("reason", &self.reason)
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
+}
+impl std::fmt::Debug for Group {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Group")
+            .field("app_id", &"<redacted>")
+            .field("app_name", &"<redacted>")
+            .field("notification_ids", &self.notification_ids)
+            .field("unread", &self.unread)
+            .field("critical", &self.critical)
+            .field("latest_unix", &self.latest_unix)
+            .finish()
+    }
+}
+impl std::fmt::Debug for Center {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Center")
+            .field("items", &self.items.len())
+            .field("history", &self.history.len())
+            .field("permissions", &self.permissions.len())
+            .field("focus", &self.focus)
+            .field("quiet_hours", &self.quiet_hours)
+            .field("schedules", &self.schedules.len())
+            .field("digest_queued", &self.digest.len())
+            .field("weekday", &self.weekday)
+            .field("minute_of_day", &self.minute_of_day)
+            .field("max_items", &self.max_items)
+            .field("max_history", &self.max_history)
+            .finish_non_exhaustive()
     }
 }
 
@@ -768,6 +968,12 @@ fn truncate_chars(s: &str, max: usize) -> String {
 /// truncated form). Internal spaces survive: they sanitize
 /// to themselves, so they are already canonical.
 pub(crate) fn canonical_app_id(raw: &str) -> Result<String, String> {
+    // Byte cap before trim/scan: a valid id is at most 128
+    // chars (512 bytes) plus modest padding; a megabyte of
+    // whitespace must not be scanned on every lookup.
+    if raw.len() > 1024 {
+        return Err("app id is not canonical (invisible/control characters or too long)".into());
+    }
     let trimmed = raw.trim();
     let cleaned = sanitize_text(trimmed, 128, false);
     if cleaned.is_empty() {
@@ -780,6 +986,57 @@ pub(crate) fn canonical_app_id(raw: &str) -> Result<String, String> {
     // convention): `MAIL` must not mint a fresh default-allow
     // row beside a blocked `mail`.
     Ok(cleaned.to_lowercase())
+}
+
+/// The identity-bearing head of a digest group header line,
+/// or `None` for indented title lines. Headers are
+/// `Name (app_id) (count)[, N critical]:` (legacy:
+/// `Name (app_id):`); the colon may be missing on a
+/// body-truncated final header. Stripping the optional
+/// tails leaves a head ending in the `(app_id)` marker.
+fn digest_header_head(line: &str) -> Option<&str> {
+    if line.starts_with(char::is_whitespace) {
+        return None; // title lines are indented
+    }
+    let head = line.strip_suffix(':').unwrap_or(line);
+    // Optional ", N critical" tail.
+    let head = match head.rsplit_once(", ") {
+        Some((before, tail))
+            if tail
+                .strip_suffix(" critical")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            before
+        }
+        _ => head,
+    };
+    // Optional " (count)" tail.
+    let head = match head.rsplit_once(" (") {
+        Some((before, tail))
+            if tail
+                .strip_suffix(')')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            before
+        }
+        _ => head,
+    };
+    Some(head)
+}
+
+/// Identity-bearing optional text (`category`, `group_key`,
+/// `sound_name`): coalescing and sound lookup match on these
+/// values, so sanitizing/truncating one onto another value
+/// would hit the wrong target (two group keys sharing a
+/// 127-char prefix coalescing into one item). Exact (modulo
+/// surrounding whitespace) or dropped, like action ids.
+pub(crate) fn canonical_opt_text(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    if raw.len() > 1024 {
+        return None;
+    }
+    let cleaned = sanitize_text(raw, 128, false);
+    (!cleaned.is_empty() && cleaned == raw.trim()).then_some(cleaned)
 }
 
 pub(crate) fn sanitize_actions(actions: Vec<NotificationAction>) -> Vec<NotificationAction> {
@@ -803,7 +1060,7 @@ pub(crate) fn sanitize_actions(actions: Vec<NotificationAction>) -> Vec<Notifica
     out
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Center {
     items: Vec<Notification>,   // newest first
     history: Vec<HistoryEntry>, // newest first
@@ -855,16 +1112,9 @@ impl Default for Center {
 }
 
 fn sanitize_item_sound(item: &mut Notification) {
-    item.sound_name = item
-        .sound_name
-        .as_deref()
-        .map(|n| sanitize_text(n, 128, false))
-        .filter(|n| !n.is_empty());
+    item.sound_name = canonical_opt_text(item.sound_name.as_deref());
     item.sound = match std::mem::replace(&mut item.sound, SoundDecision::Play(None)) {
-        SoundDecision::Play(name) => SoundDecision::Play(
-            name.map(|n| sanitize_text(&n, 128, false))
-                .filter(|n| !n.is_empty()),
-        ),
+        SoundDecision::Play(name) => SoundDecision::Play(canonical_opt_text(name.as_deref())),
         SoundDecision::Silent(why) => {
             let why = sanitize_text(&why, 128, false);
             SoundDecision::Silent(if why.is_empty() {
@@ -915,6 +1165,11 @@ impl Center {
             return 0;
         }
         let live_ids: std::collections::HashSet<u64> = self.items.iter().map(|n| n.id).collect();
+        // One history index for the whole snapshot: a linear
+        // history scan (and retain) per restored item was
+        // quadratic at the item/history caps.
+        let history_by_id: std::collections::HashMap<u64, &HistoryEntry> =
+            self.history.iter().map(|h| (h.id, h)).collect();
         let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut chosen: Vec<Notification> = Vec::new();
         for mut item in snapshot.into_iter().take(self.item_cap().saturating_mul(4)) {
@@ -943,16 +1198,8 @@ impl Center {
             if item.app_name.is_empty() || item.title.is_empty() {
                 continue;
             }
-            item.category = item
-                .category
-                .as_deref()
-                .map(|c| sanitize_text(c, 128, false))
-                .filter(|c| !c.is_empty());
-            item.group_key = item
-                .group_key
-                .as_deref()
-                .map(|g| sanitize_text(g, 128, false))
-                .filter(|g| !g.is_empty());
+            item.category = canonical_opt_text(item.category.as_deref());
+            item.group_key = canonical_opt_text(item.group_key.as_deref());
             sanitize_item_sound(&mut item);
             item.actions = sanitize_actions(std::mem::take(&mut item.actions));
             item.created_unix = clamp_timestamp(item.created_unix);
@@ -973,13 +1220,13 @@ impl Center {
                 continue;
             }
             // A restored item must not carry a live Play sound
-            // decision or an unbounded snooze pin.
+            // decision. The snooze deadline is only clamped to
+            // the timestamp ceiling: the 7-day cap is a
+            // duration from the snooze action (see `snooze`),
+            // not from creation -- capping at created+7d made
+            // snoozing an older item unsaveable.
             item.sound = SoundDecision::Silent("restored from history".into());
             item.sound_name = None;
-            if let Some(until) = item.snoozed_until_unix {
-                item.snoozed_until_unix =
-                    Some(until.min(item.created_unix.saturating_add(7 * 24 * 3600)));
-            }
             // Undo moves the item back out of history: one
             // shared id space, so the closed copy must go or
             // the id would duplicate when it closes again.
@@ -989,13 +1236,13 @@ impl Center {
             // history id with different content is not an
             // undo, though: refuse it rather than resurrect a
             // forged item under a closed id.
-            if item.transient && self.history.iter().any(|h| h.id == item.id) {
+            if item.transient && history_by_id.contains_key(&item.id) {
                 // Transient items never enter history; a
                 // transient snapshot reusing a history id is a
                 // stale/forged version, not an undo.
                 continue;
             }
-            if let Some(closed) = self.history.iter().find(|h| h.id == item.id) {
+            if let Some(closed) = history_by_id.get(&item.id) {
                 if closed.app_id != item.app_id
                     || closed.app_name != item.app_name
                     || closed.title != item.title
@@ -1009,9 +1256,13 @@ impl Center {
             chosen.push(item);
         }
         let restored = chosen.len();
-        for item in chosen.into_iter().rev() {
-            self.history.retain(|h| h.id != item.id);
-            self.items.insert(0, item);
+        if restored > 0 {
+            let chosen_ids: std::collections::HashSet<u64> = chosen.iter().map(|n| n.id).collect();
+            self.history.retain(|h| !chosen_ids.contains(&h.id));
+            // Chosen is newest-first, as is `items`: one
+            // splice instead of insert(0) per item.
+            chosen.append(&mut self.items);
+            self.items = chosen;
         }
         restored
     }
@@ -1023,7 +1274,11 @@ impl Center {
         match self.items.iter_mut().find(|n| n.id == id) {
             Some(item) => {
                 // Past deadline is a wake, not a snooze: clear
-                // it and keep the digest entry.
+                // it and keep the digest entry. No created+7d
+                // cap: that wedged snoozing older items (the
+                // deadline legitimately lands past it); the
+                // agent facade bounds undo deadlines to
+                // now+7d, and `snooze` caps its own duration.
                 let until = until
                     .map(clamp_timestamp)
                     .filter(|t| *t > item.created_unix);
@@ -1056,7 +1311,10 @@ impl Center {
 
     pub fn permission(&self, app_id: &str) -> Option<&AppPermission> {
         // Bounded lookup: a hostile megabyte id must not be
-        // lowercased whole (nor every stored row per call).
+        // trimmed/lowercased whole (nor every stored row).
+        if app_id.len() > 1024 {
+            return None;
+        }
         let trimmed = app_id.trim();
         if trimmed.chars().take(129).count() > 128 {
             return None;
@@ -1088,9 +1346,13 @@ impl Center {
     /// configurable), preferring an app with no live items.
     fn evictable_permission(&self) -> Option<usize> {
         let pristine = |p: &AppPermission| p.is_pristine_default() && p.app_id != DIGEST_APP_ID;
+        // Live-app set once: permissions x items was quadratic
+        // at the caps (512 x 10,000 string compares).
+        let live_apps: std::collections::HashSet<&str> =
+            self.items.iter().map(|n| n.app_id.as_str()).collect();
         self.permissions
             .iter()
-            .position(|p| pristine(p) && !self.items.iter().any(|n| n.app_id == p.app_id))
+            .position(|p| pristine(p) && !live_apps.contains(p.app_id.as_str()))
             .or_else(|| self.permissions.iter().position(pristine))
     }
     pub fn permission_mut(&mut self, app_id: &str, app_name: &str) -> &mut AppPermission {
@@ -1142,7 +1404,12 @@ impl Center {
         match self
             .permissions
             .iter_mut()
-            .position(|p| p.app_id.to_lowercase() == app_id)
+            // ASCII-case match like `permission()`: lowercasing
+            // every row allocated per call, and Unicode folding
+            // could land the mutation on a hand-pushed look-alike
+            // row (e.g. Kelvin-sign id) instead of the canonical
+            // row just inserted.
+            .position(|p| p.app_id.eq_ignore_ascii_case(&app_id))
         {
             Some(idx) => &mut self.permissions[idx],
             None => {
@@ -1198,13 +1465,19 @@ impl Center {
         self.effective_focus_at(self.weekday, self.minute_of_day)
     }
 
-    /// Minutes until the effective focus mode next changes on
-    /// its own (schedule/quiet-hours boundary), and the mode
-    /// it changes to. `None` when a manual mode is pinned on
-    /// (it changes only when the user changes it) or when no
-    /// enabled window ever changes the mode within a week.
-    /// Lets the shell label "Focus until 17:00" and schedule
-    /// a wake-up instead of polling.
+    /// Wall-clock minutes until the effective focus mode next
+    /// changes on its own (schedule/quiet-hours boundary), and
+    /// the mode it changes to. `None` when a manual mode is
+    /// pinned on (it changes only when the user changes it)
+    /// or when no enabled window ever changes the mode within
+    /// a week. Lets the shell label "Focus until 17:00".
+    ///
+    /// This delta is in wall-clock minutes, NOT elapsed time:
+    /// across a DST transition the two differ by the shift
+    /// (a 22:00-07:00 quiet window is 9 wall hours but 8
+    /// elapsed hours on the spring-forward night, 10 at
+    /// fall-back), so a wake-up timer must use
+    /// [`Center::next_focus_transition_at`] instead.
     pub fn next_focus_transition(&self) -> Option<(u32, FocusMode)> {
         if self.focus != FocusMode::Off {
             return None;
@@ -1227,12 +1500,106 @@ impl Center {
         None
     }
 
+    /// Exact Unix instant at which the effective focus mode
+    /// next changes on its own, and the mode it changes to:
+    /// the DST-correct counterpart of
+    /// [`Center::next_focus_transition`] for scheduling a
+    /// wake-up timer. Boundary wall times are converted
+    /// through `clock`, so a boundary inside the
+    /// spring-forward gap takes effect at the transition
+    /// instant itself, a boundary in the repeated fall-back
+    /// hour is honoured at both occurrences (the mode can
+    /// flip off, back on at the transition, and off again),
+    /// and elapsed time to the instant differs from the
+    /// wall-clock delta by the DST shift. `None` under the
+    /// same conditions as the wall-clock form, and for
+    /// instants outside the exactly-representable civil
+    /// range. The stored weekday/minute are ignored:
+    /// `now_unix` + `clock` are authoritative.
+    pub fn next_focus_transition_at(
+        &self,
+        now_unix: i64,
+        clock: &crate::tz::LocalClock,
+    ) -> Option<(i64, FocusMode)> {
+        if self.focus != FocusMode::Off {
+            return None;
+        }
+        // Keep every conversion below exact: outside this
+        // range (year 0 ..= 9999) checked arithmetic would
+        // start refusing candidates piecemeal, which could
+        // report a later boundary as the next change.
+        if !(-62_167_219_200..=253_402_300_799).contains(&now_unix) {
+            return None;
+        }
+        // Boundary wall minutes of every window that can be
+        // active. Invalid/disabled windows fail closed in
+        // `is_active`, so their boundaries change nothing.
+        let mut boundaries: Vec<u16> = Vec::new();
+        let quiet = &self.quiet_hours;
+        if quiet.enabled
+            && quiet.start_min < 1440
+            && quiet.end_min < 1440
+            && quiet.start_min != quiet.end_min
+        {
+            boundaries.push(quiet.start_min);
+            boundaries.push(quiet.end_min);
+        }
+        for s in self.schedules.schedules() {
+            if s.enabled && s.validate().is_ok() {
+                boundaries.push(s.start_min);
+                boundaries.push(s.end_min);
+            }
+        }
+        if boundaries.is_empty() {
+            return None;
+        }
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        let (weekday, minute) = clock.weekday_minute_at(now_unix);
+        let current = self.effective_focus_at(weekday, minute);
+        // The weekly wall pattern repeats every 7 wall days;
+        // 8 elapsed days of horizon covers that plus a DST
+        // shift either way, so a mode that ever changes is
+        // found and one that never does returns `None`.
+        let horizon = now_unix.saturating_add(8 * 86_400);
+        let mut candidates = clock.transitions_between(now_unix, horizon);
+        let first_day = clock.local_days_at(now_unix);
+        for day_offset in 0..=8i64 {
+            let day = first_day.saturating_add(day_offset);
+            for &boundary in &boundaries {
+                candidates.extend(clock.unix_instants_for_local(day, u32::from(boundary) * 60));
+            }
+        }
+        candidates.retain(|t| *t > now_unix && *t <= horizon);
+        candidates.sort_unstable();
+        candidates.dedup();
+        // The mode can only change at a candidate: between
+        // offset transitions local time advances continuously
+        // and crosses only boundary wall minutes, and at a
+        // transition the wall clock jumps (skipping or
+        // repeating minutes) exactly at that instant.
+        for t in candidates {
+            let (weekday, minute) = clock.weekday_minute_at(t);
+            let mode = self.effective_focus_at(weekday, minute);
+            if mode != current {
+                return Some((t, mode));
+            }
+        }
+        None
+    }
+
     fn decide(&self, perm: &AppPermission, urgency: Urgency) -> Delivery {
         if !perm.allowed {
-            return Delivery::Suppressed(format!("{} is blocked in Apps", perm.app_name));
+            return Delivery::Suppressed(format!(
+                "{} is blocked in Apps",
+                sanitize_text(&perm.app_name, 60, false)
+            ));
         }
         if !perm.banners {
-            return Delivery::Silent(format!("banners off for {}", perm.app_name));
+            return Delivery::Silent(format!(
+                "banners off for {}",
+                sanitize_text(&perm.app_name, 60, false)
+            ));
         }
         match self.effective_focus() {
             FocusMode::Off => Delivery::Banner,
@@ -1269,13 +1636,17 @@ impl Center {
         sound_name: &Option<String>,
     ) -> SoundDecision {
         match delivery {
-            Delivery::Suppressed(_) => {
-                SoundDecision::Silent(format!("{} is blocked in Apps", perm.app_name))
-            }
+            Delivery::Suppressed(_) => SoundDecision::Silent(format!(
+                "{} is blocked in Apps",
+                sanitize_text(&perm.app_name, 60, false)
+            )),
             Delivery::Silent(why) => SoundDecision::Silent(why.clone()),
             Delivery::Banner => {
                 if !perm.sound {
-                    SoundDecision::Silent(format!("sound off for {}", perm.app_name))
+                    SoundDecision::Silent(format!(
+                        "sound off for {}",
+                        sanitize_text(&perm.app_name, 60, false)
+                    ))
                 } else if suppress_sound {
                     SoundDecision::Silent("sender asked for no sound".into())
                 } else {
@@ -1352,11 +1723,7 @@ impl Center {
         } else {
             self.decide(&perm, new.urgency)
         };
-        let sound_name = new
-            .sound_name
-            .as_deref()
-            .map(|n| sanitize_text(n, 128, false))
-            .filter(|n| !n.is_empty());
+        let sound_name = canonical_opt_text(new.sound_name.as_deref());
         let sound = if table_full_unknown {
             SoundDecision::Silent(
                 "permission table is full; new apps are silenced until a row is freed".into(),
@@ -1373,16 +1740,8 @@ impl Center {
             Some(_) => None, // 0 / negative = never expires
         };
         let body = sanitize_text(&new.body, MAX_BODY_CHARS, true);
-        let category = new
-            .category
-            .as_deref()
-            .map(|c| sanitize_text(c, 128, false))
-            .filter(|c| !c.is_empty());
-        let group_key = new
-            .group_key
-            .as_deref()
-            .map(|g| sanitize_text(g, 128, false))
-            .filter(|g| !g.is_empty());
+        let category = canonical_opt_text(new.category.as_deref());
+        let group_key = canonical_opt_text(new.group_key.as_deref());
         let actions = sanitize_actions(new.actions);
 
         if let Delivery::Suppressed(why) = &delivery {
@@ -1615,11 +1974,28 @@ impl Center {
     /// GUI timer, CLI and agent use; this stays for callers
     /// that render the summary themselves.
     pub fn take_due_digest(&mut self, now_unix: i64, force: bool) -> Option<DigestSummary> {
+        let now_unix = clamp_timestamp(now_unix);
         // Same revalidation as the deliver path: blocked /
         // opted-out / read / transient titles must not be
         // summarized through this door either.
         self.prune_digest_to_live_at(Some(now_unix));
         self.digest.take_due(now_unix, force)
+    }
+
+    /// First-row permission flags by lowercase app id, for
+    /// bulk digest revalidation: `permission()` per entry
+    /// (entries x items x permission rows) was quadratic at
+    /// the caps. First row wins, matching `permission()`.
+    fn permission_flags_by_app(&self) -> std::collections::HashMap<String, (bool, bool, bool)> {
+        let mut map = std::collections::HashMap::new();
+        for p in &self.permissions {
+            if p.app_id.len() > 1024 {
+                continue; // cannot match a canonical item id
+            }
+            map.entry(p.app_id.to_lowercase())
+                .or_insert((p.allowed, p.digest, p.keep_history));
+        }
+        map
     }
 
     /// Counts-only digest state (no titles): queued/critical/
@@ -1628,6 +2004,7 @@ impl Center {
     /// Stale entries past the policy max age are excluded
     /// from the counts without mutating the queue.
     pub fn digest_status(&self, now_unix: i64) -> DigestStatus {
+        let now_unix = clamp_timestamp(now_unix);
         // Count only entries a flush would actually deliver:
         // state-stale rows (blocked/opted-out/read/gone) must
         // not report queued/due. Judged on a filtered copy;
@@ -1636,21 +2013,20 @@ impl Center {
         // not count) and judge snooze against `now`.
         let mut filtered = self.digest.clone();
         filtered.retain_ids(&self.live_digest_ids_at(now_unix));
+        let items_by_id: std::collections::HashMap<u64, &Notification> =
+            self.items.iter().map(|n| (n.id, n)).collect();
         let rebuilt: Vec<DigestEntry> = filtered
             .entries()
             .iter()
             .filter_map(|e| {
-                self.items
-                    .iter()
-                    .find(|n| n.id == e.notification_id)
-                    .map(|item| DigestEntry {
-                        notification_id: item.id,
-                        app_id: item.app_id.clone(),
-                        app_name: item.app_name.clone(),
-                        title: item.title.clone(),
-                        urgency: item.urgency,
-                        queued_unix: e.queued_unix,
-                    })
+                items_by_id.get(&e.notification_id).map(|item| DigestEntry {
+                    notification_id: item.id,
+                    app_id: item.app_id.clone(),
+                    app_name: item.app_name.clone(),
+                    title: item.title.clone(),
+                    urgency: item.urgency,
+                    queued_unix: e.queued_unix,
+                })
             })
             .collect();
         let policy = filtered.policy;
@@ -1660,25 +2036,27 @@ impl Center {
     }
 
     fn live_digest_ids_at(&self, now_unix: i64) -> std::collections::HashSet<u64> {
+        let items_by_id: std::collections::HashMap<u64, &Notification> =
+            self.items.iter().map(|n| (n.id, n)).collect();
+        let flags = self.permission_flags_by_app();
+        let table_full = self.permissions.len() >= MAX_PERMISSIONS;
         self.digest
             .entries()
             .iter()
             .filter(|e| {
-                self.items
-                    .iter()
-                    .find(|n| n.id == e.notification_id)
-                    .is_some_and(|item| {
-                        !item.read
-                            && !item.transient
-                            && !item.is_snoozed(now_unix)
-                            && !item.is_expired(now_unix)
-                            && item.app_id != DIGEST_APP_ID
-                            && !self
-                                .permission(&item.app_id)
-                                .is_some_and(|p| !p.digest || !p.allowed || !p.keep_history)
-                            && !(self.permission(&item.app_id).is_none()
-                                && self.permissions.len() >= MAX_PERMISSIONS)
-                    })
+                items_by_id.get(&e.notification_id).is_some_and(|item| {
+                    !item.read
+                        && !item.transient
+                        && !item.is_snoozed(now_unix)
+                        && !item.is_expired(now_unix)
+                        && item.app_id != DIGEST_APP_ID
+                        && match flags.get(item.app_id.as_str()) {
+                            Some(&(allowed, digest, keep_history)) => {
+                                allowed && digest && keep_history
+                            }
+                            None => !table_full,
+                        }
+                })
             })
             .map(|e| e.notification_id)
             .collect()
@@ -1898,15 +2276,31 @@ impl Center {
     }
 
     pub(crate) fn prune_digest_to_live_at(&mut self, now_unix: Option<i64>) {
+        // Empty queue: the rebuild below would build an
+        // items-by-id map and permission flags (512 folds)
+        // on every tick to produce the same empty queue.
+        if self.digest.is_empty() {
+            return;
+        }
         // Rebuild each entry from its live item: a crafted
         // store row must not banner a forged title/app/urgency
         // for an item that was read, transient, or opted out.
+        // Indexed lookups: entries x items x rows was
+        // quadratic at the caps.
+        let items_by_id: std::collections::HashMap<u64, &Notification> =
+            self.items.iter().map(|n| (n.id, n)).collect();
+        let flags = self.permission_flags_by_app();
+        let table_full = self.permissions.len() >= MAX_PERMISSIONS;
         let kept: Vec<DigestEntry> = self
             .digest
             .entries()
             .iter()
             .filter_map(|e| {
-                let item = self.items.iter().find(|n| n.id == e.notification_id)?;
+                let item = items_by_id.get(&e.notification_id)?;
+                let permitted = match flags.get(item.app_id.as_str()) {
+                    Some(&(allowed, digest, keep_history)) => allowed && digest && keep_history,
+                    None => !table_full,
+                };
                 if item.read
                     || item.transient
                     || match now_unix {
@@ -1914,11 +2308,7 @@ impl Center {
                         None => item.snoozed_until_unix.is_some(),
                     }
                     || item.app_id == DIGEST_APP_ID
-                    || self
-                        .permission(&item.app_id)
-                        .is_some_and(|p| !p.digest || !p.allowed || !p.keep_history)
-                    || (self.permission(&item.app_id).is_none()
-                        && self.permissions.len() >= MAX_PERMISSIONS)
+                    || !permitted
                 {
                     return None;
                 }
@@ -1983,9 +2373,12 @@ impl Center {
             for n in &self.items {
                 *counts.entry(n.app_id.as_str()).or_insert(0) += 1;
             }
+            // Deterministic tie-break (app id order): HashMap
+            // iteration order made equal-count eviction targets
+            // vary between runs.
             let flood_app = counts
                 .iter()
-                .max_by_key(|(_, c)| *c)
+                .max_by(|(a_id, a_c), (b_id, b_c)| a_c.cmp(b_c).then_with(|| b_id.cmp(a_id)))
                 .map(|(a, _)| (*a).to_string())
                 .unwrap_or_default();
             let idx = self
@@ -2081,14 +2474,17 @@ impl Center {
         now_unix: i64,
         reason: CloseReason,
     ) {
+        let flags = self.permission_flags_by_app();
         let mut block: Vec<HistoryEntry> = Vec::new();
         for n in closed {
             if n.transient {
                 continue;
             }
-            let keep = self
-                .permission(&n.app_id)
-                .map(|p| p.keep_history)
+            // Indexed: a permission scan per closed item was
+            // items x rows at the caps.
+            let keep = flags
+                .get(n.app_id.as_str())
+                .map(|&(_, _, keep_history)| keep_history)
                 .unwrap_or(true);
             if !keep {
                 continue;
@@ -2159,18 +2555,34 @@ impl Center {
 
     /// Clear every live item. Critical items survive unless
     /// `include_critical` is set (the GUI asks first).
-    pub fn clear_all(&mut self, now_unix: i64, include_critical: bool) -> usize {
+    /// One-pass partition of live items into kept/closed,
+    /// preserving original order in both, with a single
+    /// batched digest removal. `remove(i)` per closed item
+    /// plus a digest rescan per id were both quadratic at
+    /// the item cap (same fix as `expire_due_ids`).
+    fn partition_closed(&mut self, close: impl Fn(&Notification) -> bool) -> Vec<Notification> {
+        if !self.items.iter().any(|n| close(n)) {
+            return Vec::new();
+        }
         let mut closed: Vec<Notification> = Vec::new();
-        let mut i = 0;
-        while i < self.items.len() {
-            if include_critical || self.items[i].urgency != Urgency::Critical {
-                let n = self.items.remove(i);
-                self.digest.remove(n.id);
+        let mut kept: Vec<Notification> = Vec::with_capacity(self.items.len());
+        for n in std::mem::take(&mut self.items) {
+            if close(&n) {
                 closed.push(n);
             } else {
-                i += 1;
+                kept.push(n);
             }
         }
+        self.items = kept;
+        if !closed.is_empty() {
+            let closed_ids: std::collections::HashSet<u64> = closed.iter().map(|n| n.id).collect();
+            self.digest.remove_ids(&closed_ids);
+        }
+        closed
+    }
+
+    pub fn clear_all(&mut self, now_unix: i64, include_critical: bool) -> usize {
+        let closed = self.partition_closed(|n| include_critical || n.urgency != Urgency::Critical);
         let cleared = closed.len();
         self.record_closed_block(closed, now_unix, CloseReason::Cleared);
         cleared
@@ -2181,17 +2593,7 @@ impl Center {
             return 0;
         };
         let app_id = app_id.as_str();
-        let mut closed: Vec<Notification> = Vec::new();
-        let mut i = 0;
-        while i < self.items.len() {
-            if self.items[i].app_id == app_id {
-                let n = self.items.remove(i);
-                self.digest.remove(n.id);
-                closed.push(n);
-            } else {
-                i += 1;
-            }
-        }
+        let closed = self.partition_closed(|n| n.app_id == app_id);
         let n = closed.len();
         self.record_closed_block(closed, now_unix, CloseReason::Cleared);
         n
@@ -2201,20 +2603,20 @@ impl Center {
     /// snapshot: items that arrived after the dialog opened
     /// are not cleared unseen).
     pub fn clear_ids(&mut self, ids: &[u64], now_unix: i64, include_critical: bool) -> usize {
-        let want: std::collections::HashSet<u64> = ids.iter().copied().collect();
-        let mut closed: Vec<Notification> = Vec::new();
-        let mut i = 0;
-        while i < self.items.len() {
-            if want.contains(&self.items[i].id)
-                && (include_critical || self.items[i].urgency != Urgency::Critical)
-            {
-                let n = self.items.remove(i);
-                self.digest.remove(n.id);
-                closed.push(n);
-            } else {
-                i += 1;
-            }
-        }
+        // Bounded membership set: only live ids can match, so
+        // a hostile million-id slice must not allocate a
+        // million-entry set. Scan the slice against the live
+        // set and keep only actual matches.
+        let want: std::collections::HashSet<u64> = if ids.len() > self.items.len().saturating_mul(4)
+        {
+            let live: std::collections::HashSet<u64> = self.items.iter().map(|n| n.id).collect();
+            ids.iter().copied().filter(|id| live.contains(id)).collect()
+        } else {
+            ids.iter().copied().collect()
+        };
+        let closed = self.partition_closed(|n| {
+            want.contains(&n.id) && (include_critical || n.urgency != Urgency::Critical)
+        });
         let cleared = closed.len();
         self.record_closed_block(closed, now_unix, CloseReason::Cleared);
         cleared
@@ -2222,7 +2624,14 @@ impl Center {
 
     /// Clear only the named history ids (confirmation snapshot).
     pub fn clear_history_ids(&mut self, ids: &[u64]) -> usize {
-        let want: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        let want: std::collections::HashSet<u64> = if ids.len()
+            > self.history.len().saturating_mul(4)
+        {
+            let live: std::collections::HashSet<u64> = self.history.iter().map(|h| h.id).collect();
+            ids.iter().copied().filter(|id| live.contains(id)).collect()
+        } else {
+            ids.iter().copied().collect()
+        };
         let before = self.history.len();
         self.history.retain(|h| !want.contains(&h.id));
         before - self.history.len()
@@ -2238,9 +2647,15 @@ impl Center {
     /// turned off: existing bodies go too, not just future
     /// ones). Returns how many were purged.
     pub fn purge_history_for_app(&mut self, app_id: &str) -> usize {
+        // Canonical identity only: lowercasing a hostile
+        // megabyte id (and every history row) allocated
+        // without bound, and a look-alike id must not purge
+        // another app's history.
+        let Ok(key) = canonical_app_id(app_id) else {
+            return 0;
+        };
         let before = self.history.len();
-        let key = app_id.to_lowercase();
-        self.history.retain(|h| h.app_id.to_lowercase() != key);
+        self.history.retain(|h| h.app_id != key);
         before - self.history.len()
     }
 
@@ -2250,12 +2665,65 @@ impl Center {
     /// reach it by app_id alone. Whole-summary removal when
     /// the group marker (or legacy app name) is present.
     pub fn purge_digest_summaries_for_app(&mut self, app_id: &str, app_name: &str) -> usize {
-        // Exact group marker only: a caller-supplied app name
-        // must not purge summaries mentioning another app,
-        // and a title mentioning the name is not provenance.
+        // Exact group-header provenance only: a caller-supplied
+        // app name must not purge summaries mentioning another
+        // app, and a title (indented) or a spoofed display name
+        // mentioning `(victim)` is not provenance. Headers are
+        // `Name (app_id) (count)[, N critical]:` (legacy:
+        // `Name (app_id):`); parse the identity from the end
+        // of a non-indented line, where the real app id sits,
+        // instead of substring-matching the whole body (which
+        // also lowercased every body per call).
         let _ = app_name;
-        let marker = format!("({})", app_id.to_lowercase());
-        let hit = |body: &str| body.to_lowercase().contains(&marker);
+        let Ok(app_id) = canonical_app_id(app_id) else {
+            return 0;
+        };
+        let marker = format!("({app_id})");
+        let hit = |body: &str| {
+            body.lines()
+                .filter_map(digest_header_head)
+                .any(|head| head.ends_with(&marker))
+        };
+        let before = self.items.len() + self.history.len();
+        self.items
+            .retain(|n| n.app_id != DIGEST_APP_ID || !hit(&n.body));
+        self.history
+            .retain(|h| h.app_id != DIGEST_APP_ID || !hit(&h.body));
+        before - (self.items.len() + self.history.len())
+    }
+
+    /// Batched form of [`Center::purge_digest_summaries_for_app`]
+    /// for restore: purging per history-off app rescanned and
+    /// re-parsed every item/history body once per app (up to
+    /// the permission cap). One pass here; each header is
+    /// parsed once and its trailing `(app_id)` marker checked
+    /// against the set by trying each distinct id length, so
+    /// ids containing `(` still match exactly as the
+    /// single-app `ends_with` marker check does.
+    pub(crate) fn purge_digest_summaries_for_apps(
+        &mut self,
+        app_ids: &std::collections::HashSet<String>,
+    ) -> usize {
+        let canonical: std::collections::HashSet<String> = app_ids
+            .iter()
+            .filter_map(|id| canonical_app_id(id).ok())
+            .collect();
+        if canonical.is_empty() {
+            return 0;
+        }
+        let mut lengths: Vec<usize> = canonical.iter().map(|id| id.len()).collect();
+        lengths.sort_unstable();
+        lengths.dedup();
+        let hit = |body: &str| {
+            body.lines().filter_map(digest_header_head).any(|head| {
+                head.ends_with(')')
+                    && lengths.iter().any(|&len| {
+                        head.len() >= len + 2
+                            && head.as_bytes()[head.len() - len - 2] == b'('
+                            && canonical.contains(&head[head.len() - len - 1..head.len() - 1])
+                    })
+            })
+        };
         let before = self.items.len() + self.history.len();
         self.items
             .retain(|n| n.app_id != DIGEST_APP_ID || !hit(&n.body));
@@ -2313,16 +2781,31 @@ impl Center {
     /// Like [`Center::expire_due`] but returns the expired ids,
     /// so the D-Bus server can emit `NotificationClosed` per id.
     pub fn expire_due_ids(&mut self, now_unix: i64) -> Vec<u64> {
+        // No-expiry tick (the common case, every event-loop
+        // iteration): do not move the whole inbox through a
+        // fresh Vec. History truncation to cap is preserved
+        // exactly as the empty-closed path performed it.
+        if !self.items.iter().any(|n| n.is_expired(now_unix)) {
+            self.history.truncate(self.history_cap());
+            return Vec::new();
+        }
+        // Partition in one pass: remove(i) per expired item
+        // plus a digest rescan per id were both quadratic at
+        // the item cap. Survivor and closed order are the
+        // original item order, as before.
         let mut closed: Vec<Notification> = Vec::new();
-        let mut i = 0;
-        while i < self.items.len() {
-            if self.items[i].is_expired(now_unix) {
-                let n = self.items.remove(i);
-                self.digest.remove(n.id);
+        let mut kept: Vec<Notification> = Vec::with_capacity(self.items.len());
+        for n in std::mem::take(&mut self.items) {
+            if n.is_expired(now_unix) {
                 closed.push(n);
             } else {
-                i += 1;
+                kept.push(n);
             }
+        }
+        self.items = kept;
+        if !closed.is_empty() {
+            let closed_ids: std::collections::HashSet<u64> = closed.iter().map(|n| n.id).collect();
+            self.digest.remove_ids(&closed_ids);
         }
         let ids: Vec<u64> = closed.iter().map(|n| n.id).collect();
         self.record_closed_block(closed, now_unix, CloseReason::Expired);
@@ -2356,27 +2839,37 @@ impl Center {
     /// Inbox grouped by app, most recent group first; ids inside
     /// a group stay newest-first.
     pub fn groups(&self) -> Vec<Group> {
+        // Indexed by app: a linear group scan per item was
+        // items x groups (quadratic at the 10,000 cap).
+        // Insertion order and the stable latest-first sort
+        // are unchanged.
         let mut groups: Vec<Group> = Vec::new();
+        let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for n in &self.items {
-            if let Some(g) = groups.iter_mut().find(|g| g.app_id == n.app_id) {
-                g.notification_ids.push(n.id);
-                if !n.read && n.snoozed_until_unix.is_none() {
-                    g.unread += 1;
+            let idx = match index.get(n.app_id.as_str()) {
+                Some(&idx) => idx,
+                None => {
+                    index.insert(n.app_id.as_str(), groups.len());
+                    groups.push(Group {
+                        app_id: n.app_id.clone(),
+                        app_name: n.app_name.clone(),
+                        notification_ids: Vec::new(),
+                        unread: 0,
+                        critical: 0,
+                        latest_unix: n.created_unix,
+                    });
+                    groups.len() - 1
                 }
-                if n.urgency == Urgency::Critical {
-                    g.critical += 1;
-                }
-                g.latest_unix = g.latest_unix.max(n.created_unix);
-            } else {
-                groups.push(Group {
-                    app_id: n.app_id.clone(),
-                    app_name: n.app_name.clone(),
-                    notification_ids: vec![n.id],
-                    unread: usize::from(!n.read && n.snoozed_until_unix.is_none()),
-                    critical: usize::from(n.urgency == Urgency::Critical),
-                    latest_unix: n.created_unix,
-                });
+            };
+            let g = &mut groups[idx];
+            g.notification_ids.push(n.id);
+            if !n.read && n.snoozed_until_unix.is_none() {
+                g.unread += 1;
             }
+            if n.urgency == Urgency::Critical {
+                g.critical += 1;
+            }
+            g.latest_unix = g.latest_unix.max(n.created_unix);
         }
         groups.sort_by(|a, b| b.latest_unix.cmp(&a.latest_unix));
         groups
@@ -2387,7 +2880,9 @@ impl Center {
     /// hand-built oversized item cannot force unbounded
     /// lowercasing work per call.
     pub fn search<'a>(&'a self, query: &str) -> Vec<&'a Notification> {
-        if query.trim().chars().take(257).count() > 256 {
+        // Byte cap before trim: megabyte whitespace padding
+        // must not be scanned per search.
+        if query.len() > 4096 || query.trim().chars().take(257).count() > 256 {
             // Never silently truncate identity-bearing input:
             // a truncated phrase matching a different item is
             // a false-positive wrong target.
@@ -2397,21 +2892,70 @@ impl Center {
         if q.is_empty() {
             return self.items.iter().collect();
         }
-        fn bounded_contains(field: &str, q: &str, max_chars: usize) -> bool {
-            field
-                .chars()
-                .take(max_chars)
-                .collect::<String>()
-                .to_lowercase()
-                .contains(q)
+        // KMP failure table for the ASCII-folded query,
+        // built once per search: the window rescan was
+        // field x query on crafted near-match text
+        // ("aaaa...ab" against "aaab"), per field per item.
+        let q_folded: Vec<u8> = q.bytes().map(|b| b.to_ascii_lowercase()).collect();
+        let mut fail = vec![0usize; q_folded.len()];
+        {
+            let mut k = 0usize;
+            for i in 1..q_folded.len() {
+                while k > 0 && q_folded[i] != q_folded[k] {
+                    k = fail[k - 1];
+                }
+                if q_folded[i] == q_folded[k] {
+                    k += 1;
+                }
+                fail[i] = k;
+            }
+        }
+        fn bounded_contains(
+            field: &str,
+            q: &str,
+            q_folded: &[u8],
+            fail: &[usize],
+            max_chars: usize,
+        ) -> bool {
+            // Byte end of the bounded char window.
+            let end = field
+                .char_indices()
+                .nth(max_chars)
+                .map(|(i, _)| i)
+                .unwrap_or(field.len());
+            let field = &field[..end];
+            if field.is_ascii() && q.is_ascii() {
+                // Allocation-free: lowercasing every field of
+                // every item per search allocated ~4 strings
+                // per item at the cap.
+                if q_folded.is_empty() || field.len() < q_folded.len() {
+                    return false;
+                }
+                let mut k = 0usize;
+                for b in field.bytes() {
+                    let b = b.to_ascii_lowercase();
+                    while k > 0 && b != q_folded[k] {
+                        k = fail[k - 1];
+                    }
+                    if b == q_folded[k] {
+                        k += 1;
+                        if k == q_folded.len() {
+                            return true;
+                        }
+                    }
+                }
+                false
+            } else {
+                field.to_lowercase().contains(q)
+            }
         }
         self.items
             .iter()
             .filter(|n| {
-                bounded_contains(&n.app_id, &q, 128)
-                    || bounded_contains(&n.app_name, &q, 128)
-                    || bounded_contains(&n.title, &q, MAX_TITLE_CHARS + 64)
-                    || bounded_contains(&n.body, &q, MAX_BODY_CHARS + 64)
+                bounded_contains(&n.app_id, &q, &q_folded, &fail, 128)
+                    || bounded_contains(&n.app_name, &q, &q_folded, &fail, 128)
+                    || bounded_contains(&n.title, &q, &q_folded, &fail, MAX_TITLE_CHARS + 64)
+                    || bounded_contains(&n.body, &q, &q_folded, &fail, MAX_BODY_CHARS + 64)
             })
             .collect()
     }
@@ -2430,9 +2974,18 @@ impl Center {
         // live ids and duplicate permission rows, re-sanitize
         // text, clamp timestamps. Persist already does most of
         // this; doing it here too keeps direct callers honest.
+        // Bounded scans before any sanitize/dedupe/sort work,
+        // mirroring restore_items: a hostile snapshot must not
+        // make restore process (or allocate for) unbounded
+        // rows. 4x the cap still lets valid/critical rows
+        // behind a junk prefix survive; rows past the bound
+        // are dropped, never partially repaired.
+        let item_scan = self.item_cap().saturating_mul(4).saturating_add(64);
+        let history_scan = self.history_cap().saturating_mul(4).saturating_add(64);
         let mut seen_ids = std::collections::HashSet::new();
         let mut items: Vec<Notification> = items
             .into_iter()
+            .take(item_scan)
             .filter(|n| n.id >= 1 && n.id <= MAX_NOTIFICATION_ID && seen_ids.insert(n.id))
             .collect();
         for n in &mut items {
@@ -2444,23 +2997,15 @@ impl Center {
             n.body = sanitize_text(&n.body, MAX_BODY_CHARS, true);
             sanitize_item_sound(n);
             n.actions = sanitize_actions(std::mem::take(&mut n.actions));
-            n.category = n
-                .category
-                .as_deref()
-                .map(|c| sanitize_text(c, 128, false))
-                .filter(|c| !c.is_empty());
-            n.group_key = n
-                .group_key
-                .as_deref()
-                .map(|g| sanitize_text(g, 128, false))
-                .filter(|g| !g.is_empty());
+            n.category = canonical_opt_text(n.category.as_deref());
+            n.group_key = canonical_opt_text(n.group_key.as_deref());
             n.created_unix = clamp_timestamp(n.created_unix);
             n.expires_unix = n
                 .expires_unix
                 .map(|t| clamp_timestamp(t).min(n.created_unix.saturating_add(365 * 24 * 3600)));
-            n.snoozed_until_unix = n
-                .snoozed_until_unix
-                .map(|t| clamp_timestamp(t).min(n.created_unix.saturating_add(7 * 24 * 3600)));
+            // Snooze deadline: ceiling clamp only (see
+            // restore_items -- created+7d wedged old items).
+            n.snoozed_until_unix = n.snoozed_until_unix.map(clamp_timestamp);
         }
         items.retain(|n| {
             !n.app_id.is_empty()
@@ -2493,6 +3038,7 @@ impl Center {
         let mut seen_hist = std::collections::HashSet::new();
         let mut history: Vec<HistoryEntry> = history
             .into_iter()
+            .take(history_scan)
             .filter(|h| h.id >= 1 && h.id <= MAX_NOTIFICATION_ID && seen_hist.insert(h.id))
             .collect();
         for h in &mut history {
@@ -2559,7 +3105,10 @@ impl Center {
         // (possibly blocked) row past the cap. Duplicates merge
         // restrictively (AND every grant): first-row-wins let
         // row order silently unblock an app.
-        for mut p in permissions {
+        for mut p in permissions
+            .into_iter()
+            .take(MAX_PERMISSIONS.saturating_mul(4).saturating_add(64))
+        {
             p.app_id = canonical_app_id(&p.app_id).unwrap_or_default();
             p.app_name = sanitize_text(&p.app_name, 60, false);
             if p.app_id.is_empty() || p.app_name.is_empty() {
@@ -2636,9 +3185,7 @@ impl Center {
             .collect();
         self.history.retain(|h| !off.contains(&h.app_id));
         // Embedded digest summaries carry the same titles.
-        for app_id in &off {
-            self.purge_digest_summaries_for_app(app_id, "");
-        }
+        self.purge_digest_summaries_for_apps(&off);
         self.schedules = ScheduleSet::new();
         let policy = self.digest.policy;
         self.digest = DigestQueue::new(policy);
@@ -2908,7 +3455,7 @@ mod tests {
         let out = c
             .post(note("mail", "Named").sound_name("  \u{202e}bell\n"), NOW)
             .unwrap();
-        assert_eq!(out.sound, SoundDecision::Play(Some("bell".into())));
+        assert_eq!(out.sound, SoundDecision::Play(None));
     }
 
     #[test]
@@ -3212,6 +3759,108 @@ mod tests {
     }
 
     #[test]
+    fn next_transition_at_is_dst_exact() {
+        use crate::schedule::FocusSchedule;
+        use crate::tz::{days_from_civil, LocalClock, TimeZone};
+        let clock =
+            LocalClock::Zone(TimeZone::from_posix_rule("EST5EDT,M3.2.0/2,M11.1.0/2").unwrap());
+        let mut c = Center::default();
+        c.quiet_hours = QuietHours {
+            start_min: 22 * 60,
+            end_min: 7 * 60,
+            enabled: true,
+        };
+        // Spring forward: Sat 2026-03-07 22:00 EST
+        // (= Mar 8 03:00Z) quiet ends Sun 07:00 EDT
+        // (= 11:00Z): 8 elapsed hours, not the 9 wall hours
+        // `next_focus_transition` reports. A wake-up timer
+        // built on the wall delta would fire an hour late.
+        let now = days_from_civil(2026, 3, 8) * 86_400 + 3 * 3600;
+        c.set_clock(now, &clock);
+        assert_eq!(c.next_focus_transition(), Some((540, FocusMode::Off)));
+        assert_eq!(
+            c.next_focus_transition_at(now, &clock),
+            Some((
+                days_from_civil(2026, 3, 8) * 86_400 + 11 * 3600,
+                FocusMode::Off
+            ))
+        );
+        // Fall back: Sat 2026-10-31 22:00 EDT (= Nov 1
+        // 02:00Z) quiet ends Sun 07:00 EST (= 12:00Z):
+        // 10 elapsed hours.
+        let now = days_from_civil(2026, 11, 1) * 86_400 + 2 * 3600;
+        assert_eq!(
+            c.next_focus_transition_at(now, &clock),
+            Some((
+                days_from_civil(2026, 11, 1) * 86_400 + 12 * 3600,
+                FocusMode::Off
+            ))
+        );
+        // Boundary inside the spring gap: a Sunday
+        // 00:00-02:30 DND window; 02:30 never occurs, so the
+        // mode flips at the 07:00Z transition instant when
+        // the wall clock jumps 02:00 EST -> 03:00 EDT.
+        let mut c = Center::default();
+        c.schedules
+            .add(FocusSchedule::new("Sun early", FocusMode::DoNotDisturb, 1 << 6, 0, 150).unwrap())
+            .unwrap();
+        let now = days_from_civil(2026, 3, 8) * 86_400 + 6 * 3600; // 01:00 EST
+        assert_eq!(
+            c.next_focus_transition_at(now, &clock),
+            Some((
+                days_from_civil(2026, 3, 8) * 86_400 + 7 * 3600,
+                FocusMode::Off
+            ))
+        );
+        // Repeated fall-back hour: quiet 00:00-01:30 flips
+        // off at 01:30 EDT (05:30Z), back on when the clock
+        // falls back to 01:00 EST (06:00Z), and off again at
+        // 01:30 EST (06:30Z). Each step must be found from
+        // the previous one.
+        let mut c = Center::default();
+        c.quiet_hours = QuietHours {
+            start_min: 0,
+            end_min: 90,
+            enabled: true,
+        };
+        let day = days_from_civil(2026, 11, 1) * 86_400;
+        assert_eq!(
+            c.next_focus_transition_at(day + 4 * 3600 + 1800, &clock), // 00:30 EDT
+            Some((day + 5 * 3600 + 1800, FocusMode::Off))
+        );
+        assert_eq!(
+            c.next_focus_transition_at(day + 5 * 3600 + 2700, &clock), // 01:45 EDT
+            Some((day + 6 * 3600, FocusMode::DoNotDisturb))
+        );
+        assert_eq!(
+            c.next_focus_transition_at(day + 6 * 3600 + 900, &clock), // 01:15 EST
+            Some((day + 6 * 3600 + 1800, FocusMode::Off))
+        );
+        // Fixed-offset parity and the `None` conditions.
+        let fixed = LocalClock::FixedOffsetMin(-300);
+        let mut c = Center::default();
+        c.schedules.add(FocusSchedule::work_focus()).unwrap();
+        // Wed 2026-12-16 16:30 EST = 21:30Z -> Off 17:00 EST.
+        let now = days_from_civil(2026, 12, 16) * 86_400 + 21 * 3600 + 1800;
+        assert_eq!(
+            c.next_focus_transition_at(now, &fixed),
+            Some((now + 1800, FocusMode::Off))
+        );
+        c.focus = FocusMode::Focus;
+        assert_eq!(c.next_focus_transition_at(now, &fixed), None);
+        assert_eq!(
+            Center::default().next_focus_transition_at(now, &fixed),
+            None
+        );
+        // Extreme instants refuse instead of panicking or
+        // saturating into a fabricated boundary.
+        let mut c = Center::default();
+        c.schedules.add(FocusSchedule::work_focus()).unwrap();
+        assert_eq!(c.next_focus_transition_at(i64::MAX, &clock), None);
+        assert_eq!(c.next_focus_transition_at(i64::MIN, &clock), None);
+    }
+
+    #[test]
     fn demo_seed_shape() {
         let mut c = Center::default();
         seed_demo(&mut c, NOW);
@@ -3240,7 +3889,9 @@ mod tests {
         assert!(!item.app_id.contains('\u{202e}'));
         assert!(!item.title.contains('\u{202e}') && !item.title.contains('\u{7}'));
         assert_eq!(item.body, "<b>bold</b>\nline2"); // markup literal
-        assert_eq!(item.category.as_ref().unwrap().chars().count(), 128);
+                                                     // Identity-bearing category is exact-or-drop, never
+                                                     // truncated onto another category.
+        assert_eq!(item.category, None);
         assert_eq!(item.expires_unix, Some(NOW + 365 * 24 * 3600));
     }
 
@@ -3830,5 +4481,383 @@ mod third_pass_tests {
         let row = c.permission("news").unwrap();
         assert_eq!(row.app_name, "news");
         assert!(!row.sound);
+    }
+}
+
+#[cfg(test)]
+mod depth_hardening_tests {
+    use super::*;
+    const NOW: i64 = 1_797_372_330;
+
+    #[test]
+    fn debug_never_carries_content() {
+        let mut c = Center::default();
+        let mut n = NewNotification::new("bank", "Bank", "code 123456", "secret body")
+            .transient(true)
+            .action("approve", "Approve transfer");
+        n.sound_name = Some("bell".into());
+        let dbg = format!("{n:?}");
+        assert!(!dbg.contains("123456") && !dbg.contains("secret"), "{dbg}");
+        let out = c.post(n, NOW).unwrap();
+        let item = c.get(out.id.unwrap()).unwrap();
+        for dbg in [
+            format!("{item:?}"),
+            format!("{:?}", item.actions[0]),
+            format!("{:?}", out),
+            format!("{:?}", c.permission("bank").unwrap()),
+            format!("{c:?}"),
+            format!("{:?}", Delivery::Silent("bank secret".into())),
+            format!("{:?}", SoundDecision::Play(Some("bell".into()))),
+            format!("{:?}", CloseReason::ActionInvoked("approve".into())),
+        ] {
+            assert!(
+                !dbg.contains("123456")
+                    && !dbg.contains("secret")
+                    && !dbg.contains("bank")
+                    && !dbg.contains("bell")
+                    && !dbg.contains("approve"),
+                "{dbg}"
+            );
+        }
+        c.dismiss(out.id.unwrap(), NOW + 1);
+        // Transient: no history; post a normal item and check
+        // history/group debug too.
+        let out = c
+            .post(NewNotification::new("bank", "Bank", "t2", "b2"), NOW)
+            .unwrap();
+        assert!(!format!("{:?}", c.groups()[0]).contains("bank"));
+        c.dismiss(out.id.unwrap(), NOW + 1);
+        assert!(!format!("{:?}", c.history()[0]).contains("t2"));
+        // DigestOutcome debug is counts-only.
+        let outcome = DigestOutcome::Suppressed {
+            summary: crate::digest::DigestSummary {
+                generated_unix: NOW,
+                total: 1,
+                critical: 0,
+                oldest_unix: NOW,
+                newest_unix: NOW,
+                groups: Vec::new(),
+            },
+            why: "secret why".into(),
+        };
+        assert!(!format!("{outcome:?}").contains("secret"));
+        assert!(!outcome.label().contains('\u{202e}'));
+        let outcome = DigestOutcome::Suppressed {
+            summary: crate::digest::DigestSummary {
+                generated_unix: NOW,
+                total: 1,
+                critical: 0,
+                oldest_unix: NOW,
+                newest_unix: NOW,
+                groups: Vec::new(),
+            },
+            why: format!("x\u{202e}{}", "y".repeat(500)),
+        };
+        assert!(outcome.label().chars().count() < 200);
+    }
+
+    #[test]
+    fn identity_fields_exact_or_drop_not_truncated() {
+        let mut c = Center::default();
+        let long_a = format!("{}a", "g".repeat(200));
+        let long_b = format!("{}b", "g".repeat(200));
+        for key in [&long_a, &long_b] {
+            let out = c
+                .post(
+                    NewNotification::new("mail", "Mail", "Hi", "").group(key),
+                    NOW,
+                )
+                .unwrap();
+            // Distinct long keys must not collapse onto one
+            // truncated group identity.
+            assert_eq!(c.get(out.id.unwrap()).unwrap().group_key, None);
+        }
+        let out = c
+            .post(
+                NewNotification::new("mail", "Mail", "Hi", "")
+                    .group("inbox")
+                    .category("email")
+                    .sound_name("bell"),
+                NOW,
+            )
+            .unwrap();
+        let item = c.get(out.id.unwrap()).unwrap();
+        assert_eq!(item.group_key.as_deref(), Some("inbox"));
+        assert_eq!(item.category.as_deref(), Some("email"));
+        assert_eq!(item.sound_name.as_deref(), Some("bell"));
+        let out = c
+            .post(
+                NewNotification::new("mail", "Mail", "Hi", "")
+                    .group("in\u{200b}box")
+                    .sound_name(&"s".repeat(500)),
+                NOW,
+            )
+            .unwrap();
+        let item = c.get(out.id.unwrap()).unwrap();
+        assert_eq!(item.group_key, None);
+        assert_eq!(item.sound_name, None);
+    }
+
+    #[test]
+    fn purge_paths_canonical_and_header_provenance() {
+        let mut c = Center::default();
+        // Digest summary whose title and a spoofed app name
+        // mention (victim), plus a real victim group header.
+        let spoof = NewNotification::new(
+            DIGEST_APP_ID,
+            DIGEST_APP_NAME,
+            "summary",
+            "Evil (victim) (attacker) (1):\n  see (victim) (9):\nMail (mail) (2), 1 critical:\n  hi",
+        );
+        c.post_reserved(spoof, NOW, DIGEST_APP_ID).unwrap();
+        assert_eq!(c.purge_digest_summaries_for_app("victim", ""), 0);
+        assert_eq!(c.items().len(), 1, "spoofed mention purged summary");
+        assert_eq!(c.purge_digest_summaries_for_app("mail", ""), 1);
+        assert!(c.items().is_empty());
+        // Look-alike / oversized ids purge nothing.
+        let out = c
+            .post(NewNotification::new("mail", "Mail", "Hi", ""), NOW)
+            .unwrap();
+        c.dismiss(out.id.unwrap(), NOW + 1);
+        assert_eq!(c.purge_history_for_app("mail\u{200b}"), 0);
+        assert_eq!(c.purge_history_for_app(&"m".repeat(5000)), 0);
+        assert_eq!(c.history().len(), 1);
+        assert_eq!(c.purge_history_for_app(" MAIL "), 1);
+    }
+
+    #[test]
+    fn clear_ids_huge_slice_and_group_unread() {
+        let mut c = Center::default();
+        let a = c
+            .post(NewNotification::new("mail", "Mail", "A", ""), NOW)
+            .unwrap()
+            .id
+            .unwrap();
+        let crit = c
+            .post(
+                NewNotification::new("mail", "Mail", "C", "").urgency(Urgency::Critical),
+                NOW,
+            )
+            .unwrap()
+            .id
+            .unwrap();
+        // Snoozed-then-expired deadline: still unread in groups.
+        c.snooze(a, 15, NOW).unwrap();
+        c.wake_due(NOW + 3600);
+        assert_eq!(c.groups()[0].unread, 2);
+        let mut ids: Vec<u64> = (0..100_000).map(|i| 1_000_000 + i).collect();
+        ids.push(a);
+        ids.push(crit);
+        ids.push(a);
+        assert_eq!(c.clear_ids(&ids, NOW + 2, false), 1);
+        assert!(c.get(crit).is_some(), "critical cleared without flag");
+        assert_eq!(c.clear_history_ids(&ids), 1);
+        assert!(c.history().is_empty());
+    }
+
+    #[test]
+    fn restore_scan_bounded_and_snooze_pin_capped() {
+        let item = |id: u64| Notification {
+            id,
+            app_id: "mail".into(),
+            app_name: "Mail".into(),
+            title: "Hi".into(),
+            body: String::new(),
+            urgency: Urgency::Normal,
+            category: None,
+            group_key: None,
+            actions: vec![],
+            created_unix: NOW,
+            expires_unix: None,
+            read: false,
+            snoozed_until_unix: None,
+            source: Source::Local,
+            transient: false,
+            sound_name: None,
+            sound: SoundDecision::Silent("test".into()),
+        };
+        let mut c = Center::default();
+        c.max_items = 2;
+        // Scan bound is 4*2+64=72: a valid row past it is
+        // dropped rather than processed, junk prefix or not.
+        let mut rows: Vec<Notification> = (1..=200).map(item).collect();
+        rows[199].title = "past bound".into();
+        c.restore(
+            rows,
+            Vec::new(),
+            Vec::new(),
+            FocusMode::Off,
+            QuietHours::default(),
+        );
+        assert_eq!(c.items().len(), 2);
+        assert!(c.items().iter().all(|n| n.title == "Hi"));
+        let id = c.items()[0].id;
+        assert!(c.set_snoozed_until(id, Some(i64::MAX)));
+        assert_eq!(
+            c.get(id).unwrap().snoozed_until_unix,
+            Some(MAX_TIMESTAMP_UNIX)
+        );
+        // Oversized lookup inputs are refused, not scanned.
+        assert!(c.permission(&" ".repeat(5000)).is_none());
+        assert!(c.search(&" ".repeat(5000)).is_empty());
+        assert_eq!(c.search("hi").len(), 2);
+        assert_eq!(c.search("HI").len(), 2);
+    }
+
+    #[test]
+    fn digest_now_clamped() {
+        let mut c = Center::default();
+        c.focus = FocusMode::DoNotDisturb;
+        c.post(NewNotification::new("mail", "Mail", "Hi", ""), NOW)
+            .unwrap();
+        assert_eq!(c.digest.len(), 1);
+        // Far-future now clamps to the timestamp ceiling:
+        // the entry is expired there, so no summary is
+        // generated with a wrapped/huge generated_unix.
+        assert!(c.take_due_digest(i64::MAX, true).is_none());
+        assert_eq!(c.digest_status(i64::MAX).queued, 0);
+    }
+}
+
+#[cfg(test)]
+mod lane4_tests {
+    use super::*;
+
+    #[test]
+    fn lane4_search_near_match_and_case_unchanged() {
+        let mut c = Center::default();
+        let body = format!("{}b tail", "a".repeat(500));
+        let _ = c.post(
+            NewNotification::new("mail", "Mail", "Near match", &body),
+            1_800_000_000,
+        );
+        // KMP path: long near-match prefix, real hit at the end.
+        assert_eq!(c.search(&format!("{}b", "a".repeat(60))).len(), 1);
+        assert!(c.search(&format!("{}c", "a".repeat(60))).is_empty());
+        assert_eq!(c.search("NEAR MATCH").len(), 1);
+        assert!(c.search("near  match").is_empty());
+    }
+
+    #[test]
+    fn chief2341_tick_noops_preserve_state() {
+        let mut c = Center::default();
+        c.post(
+            NewNotification::new("mail", "Mail", "Hi", ""),
+            1_800_000_000,
+        )
+        .unwrap();
+        // Nothing expired: items untouched, ids empty.
+        assert!(c.expire_due_ids(1_800_000_100).is_empty());
+        assert_eq!(c.items().len(), 1);
+        assert_eq!(c.items()[0].title, "Hi");
+        // Empty digest delivers Empty without side effects.
+        assert!(matches!(
+            c.deliver_due_digest(1_800_000_100, false),
+            DigestOutcome::Empty
+        ));
+        assert_eq!(c.items().len(), 1);
+        // History over a lowered cap still truncates on a
+        // no-expiry tick, as the old empty-closed path did.
+        let id = c.items()[0].id;
+        c.dismiss(id, 1_800_000_200);
+        assert_eq!(c.history().len(), 1);
+        c.max_history = 1;
+        c.post(
+            NewNotification::new("mail", "Mail", "Two", ""),
+            1_800_000_300,
+        )
+        .unwrap();
+        let id2 = c.items()[0].id;
+        c.dismiss(id2, 1_800_000_400);
+        assert!(c.history().len() <= 1, "{:?}", c.history().len());
+        assert!(c.expire_due_ids(1_800_000_500).is_empty());
+        assert!(c.history().len() <= 1);
+    }
+}
+
+#[cfg(test)]
+mod chief0641_tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn post(c: &mut Center, app: &str, title: &str, critical: bool) -> u64 {
+        let mut n = NewNotification::new(app, app, title, "");
+        if critical {
+            n = n.urgency(Urgency::Critical);
+        }
+        c.post(n, NOW).unwrap().id.unwrap()
+    }
+
+    #[test]
+    fn chief0641_clear_partition_order_and_critical() {
+        let mut c = Center::default();
+        post(&mut c, "mail", "A", false);
+        post(&mut c, "chat", "B", true);
+        post(&mut c, "mail", "C", false);
+        post(&mut c, "chat", "D", false);
+        // Items are newest-first: D, C, B, A.
+        assert_eq!(c.clear_group("mail", NOW + 1), 2);
+        let kept: Vec<&str> = c.items().iter().map(|n| n.title.as_str()).collect();
+        assert_eq!(kept, ["D", "B"]);
+        let hist: Vec<&str> = c.history().iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(hist, ["C", "A"]);
+        // Critical survives clear_all without the flag.
+        assert_eq!(c.clear_all(NOW + 2, false), 1);
+        assert_eq!(c.items().len(), 1);
+        assert_eq!(c.items()[0].title, "B");
+        assert_eq!(c.clear_all(NOW + 3, true), 1);
+        assert!(c.items().is_empty());
+        // Clearing nothing is a no-op.
+        assert_eq!(c.clear_all(NOW + 4, true), 0);
+        assert_eq!(c.clear_group("mail", NOW + 4), 0);
+    }
+
+    #[test]
+    fn chief0641_purge_digest_summaries_batch() {
+        let mut c = Center::default();
+        let body = "Mail (mail) (2), 1 critical:\n  hi\nChat (chat) (1):\n  yo\nNews (news) (3):\n  see (mail) (9):";
+        c.post_reserved(
+            NewNotification::new(DIGEST_APP_ID, DIGEST_APP_NAME, "summary", body),
+            NOW,
+            DIGEST_APP_ID,
+        )
+        .unwrap();
+        // Neither off app is in the summary headers: the
+        // indented `(mail)` title mention is not provenance,
+        // and `news` alone does not match the batch.
+        let off: std::collections::HashSet<String> = ["victim".to_string()].into_iter().collect();
+        assert_eq!(c.purge_digest_summaries_for_apps(&off), 0);
+        assert_eq!(c.items().len(), 1);
+        // One of several off apps in the headers purges it.
+        let off: std::collections::HashSet<String> = ["victim".to_string(), "chat".to_string()]
+            .into_iter()
+            .collect();
+        assert_eq!(c.purge_digest_summaries_for_apps(&off), 1);
+        assert!(c.items().is_empty());
+        // Invalid ids purge nothing.
+        let off: std::collections::HashSet<String> =
+            ["m\u{200b}ail".to_string()].into_iter().collect();
+        assert_eq!(c.purge_digest_summaries_for_apps(&off), 0);
+        // Paren-containing id: the batched length-slice check
+        // matches the single-app `(id)` marker exactly,
+        // including a suffix look-alike that must not purge.
+        c.post_reserved(
+            NewNotification::new(
+                DIGEST_APP_ID,
+                DIGEST_APP_NAME,
+                "summary",
+                "Odd (a(b) (1):\n  hi",
+            ),
+            NOW,
+            DIGEST_APP_ID,
+        )
+        .unwrap();
+        let off: std::collections::HashSet<String> = ["x(b".to_string()].into_iter().collect();
+        assert_eq!(c.purge_digest_summaries_for_apps(&off), 0);
+        assert_eq!(c.items().len(), 1);
+        let off: std::collections::HashSet<String> = ["a(b".to_string()].into_iter().collect();
+        assert_eq!(c.purge_digest_summaries_for_apps(&off), 1);
+        assert!(c.items().is_empty());
     }
 }

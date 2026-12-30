@@ -30,7 +30,7 @@
 
 use crate::leap7::{format_rfc3339, parse_iso_duration, parse_rfc3339};
 use crate::planner::CivilDate;
-use crate::time::{civil_from_unix, weekday_from_days, MAX_OFFSET_MIN, MIN_OFFSET_MIN};
+use crate::time::{civil_from_unix, weekday_from_days};
 
 /// Most alarm instants one quiet-hours batch evaluates.
 pub const MAX_QUIET_BATCH: usize = 512;
@@ -42,7 +42,7 @@ pub const MAX_REPEATING_INTERVALS: usize = 256;
 pub const MAX_TIMECODE_CHARS: usize = 32;
 
 fn valid_offset(offset_min: i32) -> bool {
-    (MIN_OFFSET_MIN..=MAX_OFFSET_MIN).contains(&offset_min)
+    crate::time::valid_offset_min(offset_min)
 }
 
 // ---------- World calendars ----------

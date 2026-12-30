@@ -40,7 +40,8 @@
 //! claim). No telemetry; exclusion matching is local string
 //! matching over labels the caller already holds.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 pub const MAX_ROOTS: usize = 256;
 pub const MAX_LABEL_CHARS: usize = 512;
@@ -252,150 +253,548 @@ impl Default for MaintenancePolicy {
 /// `private/*.key`) must supply root-context labels; see
 /// `index_executor`'s root-context matching.
 pub fn pattern_matches(pattern: &str, label: &str) -> bool {
-    // Component grammar, not string grammar: redundant
-    // separators, `.` components and a trailing slash spell
-    // the same path, and a privacy exclusion must not be
-    // evaded by respelling it. `..` stays a real component
-    // (it changes where the path points). Case folding is
-    // full Unicode lowercase plus ß->ss, matching how the
-    // filesystems this guards fold names.
-    fn fold(s: &str) -> String {
-        let mut out = String::with_capacity(s.len());
-        for c in s.chars() {
-            if matches!(c, 'ß' | 'ẞ') {
-                out.push_str("ss");
-            } else if c == 'ς' {
-                // Final sigma: Σ lowercases to σ, so a
-                // naturally spelled Greek exclusion ending
-                // in ς must fold to the same form.
-                out.push('σ');
-            } else {
-                out.extend(c.to_lowercase());
+    let pattern_parts = prepare_pattern_parts(pattern);
+    let label = PreparedExclusionLabel::new(label);
+    pattern_parts_match(&pattern_parts, &label)
+}
+
+/// One folded path component. Folding is full Unicode
+/// lowercase plus ß->ss and final-sigma -> sigma, matching
+/// how the filesystems this guards fold names.
+type FoldedComponent = Vec<char>;
+
+fn fold_component(s: &str) -> FoldedComponent {
+    let mut out: FoldedComponent = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, 'ß' | 'ẞ') {
+            out.push('s');
+            out.push('s');
+        } else if c == 'ς' {
+            // Final sigma: Σ lowercases to σ, so a
+            // naturally spelled Greek exclusion ending
+            // in ς must fold to the same form.
+            out.push('σ');
+        } else {
+            out.extend(c.to_lowercase());
+        }
+    }
+    out
+}
+
+/// Component grammar, not string grammar: redundant
+/// separators, `.` components and a trailing slash spell
+/// the same path, and a privacy exclusion must not be
+/// evaded by respelling it. `..` stays a real component
+/// (it changes where the path points).
+fn folded_components(s: &str) -> Vec<FoldedComponent> {
+    s.replace('\\', "/")
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .map(fold_component)
+        .collect()
+}
+
+/// A label folded once, so checking it against every
+/// exclusion pattern (and every root-context prefix)
+/// does not refold it per pattern. A child label is an
+/// `Arc` node pointing at its parent's node plus only
+/// its own folded components, so deriving a label for
+/// every entry in a tree (or every row of a flat pass
+/// sharing a cached parent) costs O(own components),
+/// not a clone of the ancestor component list per entry.
+/// Chains flatten into one shared component list past
+/// [`MAX_LABEL_CHAIN`] parent hops, so component access
+/// during matching stays bounded-hop instead of walking
+/// one node per tree level; flattening is amortised
+/// over the hops it replaces and matching already costs
+/// O(depth) per pattern. Cloning a label is one `Arc`
+/// bump. Equality is by folded components, never by
+/// node shape: a child-built label equals the one-shot
+/// fold of the joined spelling.
+#[derive(Clone, Default)]
+pub struct PreparedExclusionLabel {
+    node: Option<Arc<LabelNode>>,
+}
+
+/// Parent hops allowed before a child chain flattens.
+const MAX_LABEL_CHAIN: usize = 16;
+
+#[derive(Debug)]
+struct LabelNode {
+    parent: Option<Arc<LabelNode>>,
+    /// This node's own components, after the parent's.
+    parts: Arc<[Arc<FoldedComponent>]>,
+    /// Total components including ancestors.
+    depth: usize,
+    /// Parent hops from this node to the root node.
+    chain: usize,
+}
+
+impl LabelNode {
+    fn root(parts: Vec<Arc<FoldedComponent>>) -> Arc<Self> {
+        let depth = parts.len();
+        Arc::new(Self {
+            parent: None,
+            parts: parts.into(),
+            depth,
+            chain: 0,
+        })
+    }
+}
+
+impl PreparedExclusionLabel {
+    pub fn new(label: &str) -> Self {
+        if label.is_empty() {
+            return Self::default();
+        }
+        let parts: Vec<Arc<FoldedComponent>> =
+            folded_components(label).into_iter().map(Arc::new).collect();
+        if parts.is_empty() {
+            Self::default()
+        } else {
+            Self {
+                node: Some(LabelNode::root(parts)),
             }
         }
-        out
     }
-    fn components(s: &str) -> Vec<String> {
-        s.replace('\\', "/")
-            .split('/')
-            .filter(|c| !c.is_empty() && *c != ".")
-            .map(fold)
-            .collect()
-    }
-    /// `*` glob within one component (both sides folded).
-    fn component_matches(pattern: &str, component: &str) -> bool {
-        if !pattern.contains('*') {
-            return pattern == component;
+
+    /// Label for `name` under this label, folding only
+    /// `name`. Exactly `new(&format!("{parent}/{name}"))`
+    /// for the parent spelling this label was folded
+    /// from: components fold independently, redundant
+    /// separators and `.` components drop on both paths,
+    /// and a backslash inside `name` splits the same way
+    /// it does in the joined spelling.
+    pub fn child(&self, name: &str) -> Self {
+        let own: Vec<Arc<FoldedComponent>> =
+            folded_components(name).into_iter().map(Arc::new).collect();
+        if own.is_empty() {
+            return self.clone();
         }
-        // Classic two-pointer wildcard match over chars;
-        // linear-ish, no recursion, bounded by component
-        // length (labels and patterns are both capped by
-        // callers before this is reached in bulk).
-        let p: Vec<char> = pattern.chars().collect();
-        let c: Vec<char> = component.chars().collect();
-        let (mut pi, mut ci) = (0usize, 0usize);
-        let (mut star, mut retry) = (usize::MAX, 0usize);
-        while ci < c.len() {
-            if pi < p.len() && p[pi] == c[ci] {
-                pi += 1;
-                ci += 1;
-            } else if pi < p.len() && p[pi] == '*' {
-                star = pi;
-                retry = ci;
-                pi += 1;
-            } else if star != usize::MAX {
-                pi = star + 1;
-                retry += 1;
-                ci = retry;
-            } else {
-                return false;
+        let Some(parent) = &self.node else {
+            return Self {
+                node: Some(LabelNode::root(own)),
+            };
+        };
+        let node = Arc::new(LabelNode {
+            parent: Some(parent.clone()),
+            depth: parent.depth + own.len(),
+            chain: parent.chain + 1,
+            parts: own.into(),
+        });
+        if node.chain > MAX_LABEL_CHAIN {
+            Self {
+                node: Some(LabelNode::root(node.flattened())),
+            }
+        } else {
+            Self { node: Some(node) }
+        }
+    }
+
+    fn part_count(&self) -> usize {
+        self.node.as_ref().map_or(0, |node| node.depth)
+    }
+
+    fn part(&self, index: usize) -> &[char] {
+        let mut node = self.node.as_deref().expect("part of empty label");
+        loop {
+            let parent_depth = node.depth - node.parts.len();
+            if index >= parent_depth {
+                return &node.parts[index - parent_depth];
+            }
+            node = node.parent.as_deref().expect("label chain depth");
+        }
+    }
+}
+
+impl LabelNode {
+    /// Every component in order, ancestors first.
+    fn flattened(&self) -> Vec<Arc<FoldedComponent>> {
+        let mut slices: Vec<&[Arc<FoldedComponent>]> = Vec::new();
+        let mut node = self;
+        loop {
+            slices.push(&node.parts);
+            match &node.parent {
+                Some(parent) => node = parent,
+                None => break,
             }
         }
-        while pi < p.len() && p[pi] == '*' {
+        let mut parts = Vec::with_capacity(self.depth);
+        for slice in slices.iter().rev() {
+            parts.extend(slice.iter().cloned());
+        }
+        parts
+    }
+}
+
+impl PartialEq for PreparedExclusionLabel {
+    fn eq(&self, other: &Self) -> bool {
+        self.part_count() == other.part_count()
+            && (0..self.part_count()).all(|i| self.part(i) == other.part(i))
+    }
+}
+
+impl Eq for PreparedExclusionLabel {}
+
+impl std::fmt::Debug for PreparedExclusionLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let parts: Vec<String> = (0..self.part_count())
+            .map(|i| self.part(i).iter().collect())
+            .collect();
+        f.debug_struct("PreparedExclusionLabel")
+            .field("parts", &parts)
+            .finish()
+    }
+}
+
+/// Borrowed view over a folded label's components, so
+/// matching reads components in place instead of
+/// collecting a fresh `Vec<&[char]>` for every entry
+/// checked (once per `matches_label`, and again per
+/// root-context prefix in `matches_prefixed`).
+trait LabelParts {
+    fn part_count(&self) -> usize;
+    fn part(&self, index: usize) -> &[char];
+}
+
+impl LabelParts for PreparedExclusionLabel {
+    fn part_count(&self) -> usize {
+        PreparedExclusionLabel::part_count(self)
+    }
+
+    fn part(&self, index: usize) -> &[char] {
+        PreparedExclusionLabel::part(self, index)
+    }
+}
+
+/// `prefix` + `label` as one component sequence without
+/// materialising the joined parts.
+struct PrefixedLabel<'a> {
+    prefix: &'a PreparedExclusionLabel,
+    label: &'a PreparedExclusionLabel,
+}
+
+impl LabelParts for PrefixedLabel<'_> {
+    fn part_count(&self) -> usize {
+        self.prefix.part_count() + self.label.part_count()
+    }
+
+    fn part(&self, index: usize) -> &[char] {
+        if index < self.prefix.part_count() {
+            self.prefix.part(index)
+        } else {
+            self.label.part(index - self.prefix.part_count())
+        }
+    }
+}
+
+/// Most parent labels one flat pass (manifest diff /
+/// query over up to 200k entries) caches. Past the cap
+/// labels still fold correctly, just without caching,
+/// so a hostile manifest cannot grow the cache without
+/// bound; parents deeper than the component cap are
+/// never cached for the same reason.
+const MAX_CACHED_LABEL_PARENTS: usize = 8_192;
+const MAX_CACHED_LABEL_PARENT_PARTS: usize = 64;
+
+/// Folds flat relative-path labels for one pass,
+/// caching each distinct parent directory's folded
+/// label so entries sharing a parent (the common case
+/// in a sorted manifest) fold only their own final
+/// component instead of refolding every ancestor per
+/// entry. Results are exactly
+/// [`PreparedExclusionLabel::new`] per label.
+#[derive(Debug, Default)]
+pub struct ExclusionLabelFolder {
+    parents: HashMap<Box<str>, PreparedExclusionLabel>,
+}
+
+impl ExclusionLabelFolder {
+    pub fn label(&mut self, rel: &str) -> PreparedExclusionLabel {
+        let Some((parent, name)) = rel.rsplit_once('/') else {
+            return PreparedExclusionLabel::new(rel);
+        };
+        if let Some(parent_label) = self.parents.get(parent) {
+            return parent_label.child(name);
+        }
+        let parent_label = PreparedExclusionLabel::new(parent);
+        let label = parent_label.child(name);
+        if self.parents.len() < MAX_CACHED_LABEL_PARENTS
+            && parent_label.part_count() <= MAX_CACHED_LABEL_PARENT_PARTS
+        {
+            self.parents.insert(parent.into(), parent_label);
+        }
+        label
+    }
+}
+
+/// Fold and normalise one pattern once: trim, unify
+/// separators, drop redundant components, and collapse
+/// consecutive `**` (semantically one, and a repeated-`**`
+/// flood must not inflate the match DP table). Empty when
+/// the pattern can never match.
+fn prepare_pattern_parts(pattern: &str) -> Vec<FoldedComponent> {
+    let pattern = pattern.trim().replace('\\', "/");
+    let pattern = pattern.trim_matches('/');
+    if pattern.is_empty() {
+        return Vec::new();
+    }
+    let mut parts: Vec<FoldedComponent> = Vec::new();
+    for part in folded_components(pattern) {
+        if part == ['*', '*'] && parts.last().is_some_and(|p| p == &['*', '*']) {
+            continue;
+        }
+        parts.push(part);
+    }
+    parts
+}
+
+/// `*` glob within one component (both sides folded).
+fn component_matches(pattern: &[char], component: &[char]) -> bool {
+    if !pattern.contains(&'*') {
+        return pattern == component;
+    }
+    // Classic two-pointer wildcard match over chars;
+    // linear-ish, no recursion, bounded by component
+    // length (labels and patterns are both capped by
+    // callers before this is reached in bulk).
+    let (mut pi, mut ci) = (0usize, 0usize);
+    let (mut star, mut retry) = (usize::MAX, 0usize);
+    while ci < component.len() {
+        if pi < pattern.len() && pattern[pi] == component[ci] {
             pi += 1;
+            ci += 1;
+        } else if pi < pattern.len() && pattern[pi] == '*' {
+            star = pi;
+            retry = ci;
+            pi += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            retry += 1;
+            ci = retry;
+        } else {
+            return false;
         }
-        pi == p.len()
     }
-    /// Anchored match of `pattern` against a prefix of
-    /// `label` (a matched ancestor excludes its subtree).
-    /// `**` consumes zero or more components. Memoised on
-    /// (pattern, label) indices so multiple `**` cannot
-    /// blow up combinatorially on a hostile pattern.
-    fn anchored_matches(pattern: &[String], label: &[String]) -> bool {
-        // Iterative DP over (pattern, label) suffixes: a
-        // hostile repeated-`**` pattern must not overflow
-        // the stack via recursion. dp[li] = pattern[pi..]
-        // matches a prefix of label[li..].
-        let mut dp = vec![true; label.len() + 1];
+    while pi < pattern.len() && pattern[pi] == '*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+/// Anchored match of `pattern` against a prefix of
+/// `label` (a matched ancestor excludes its subtree).
+/// `**` consumes zero or more components. Memoised on
+/// (pattern, label) indices so multiple `**` cannot
+/// blow up combinatorially on a hostile pattern.
+fn anchored_matches<L: LabelParts>(pattern: &[FoldedComponent], label: &L) -> bool {
+    // Iterative DP over (pattern, label) suffixes: a
+    // hostile repeated-`**` pattern must not overflow
+    // the stack via recursion. dp[li] = pattern[pi..]
+    // matches a prefix of label[li..]. Rows live on the
+    // stack for ordinary depths so checking an entry
+    // allocates nothing; only a label deeper than the
+    // stack rows falls back to heap rows, same DP.
+    const STACK_PARTS: usize = 64;
+    fn run<'a, L: LabelParts>(
+        pattern: &[FoldedComponent],
+        label: &L,
+        mut dp: &'a mut [bool],
+        mut next: &'a mut [bool],
+    ) -> bool {
+        let label_len = label.part_count();
+        dp[..=label_len].fill(true);
         for pi in (0..pattern.len()).rev() {
-            let mut next = vec![false; label.len() + 1];
-            if pattern[pi] == "**" {
+            next[..=label_len].fill(false);
+            if pattern[pi] == ['*', '*'] {
                 // Zero components (dp[li]) or consume one
                 // and stay (next[li+1]).
-                for li in (0..=label.len()).rev() {
-                    next[li] = dp[li] || (li < label.len() && next[li + 1]);
+                for li in (0..=label_len).rev() {
+                    next[li] = dp[li] || (li < label_len && next[li + 1]);
                 }
             } else {
-                for li in 0..label.len() {
-                    next[li] = component_matches(&pattern[pi], &label[li]) && dp[li + 1];
+                for li in 0..label_len {
+                    next[li] = component_matches(&pattern[pi], label.part(li)) && dp[li + 1];
                 }
             }
-            dp = next;
+            std::mem::swap(&mut dp, &mut next);
         }
         dp[0]
     }
-    let pattern = pattern.trim().replace('\\', "/");
-    let pattern = pattern.trim_matches('/');
-    if pattern.is_empty() || label.is_empty() {
-        return false;
+    if label.part_count() <= STACK_PARTS {
+        let mut dp = [false; STACK_PARTS + 1];
+        let mut next = [false; STACK_PARTS + 1];
+        run(pattern, label, &mut dp, &mut next)
+    } else {
+        let mut dp = vec![false; label.part_count() + 1];
+        let mut next = vec![false; label.part_count() + 1];
+        run(pattern, label, &mut dp, &mut next)
     }
-    let label_parts = components(label);
-    if label_parts.is_empty() {
-        return false;
-    }
-    // Collapse consecutive `**`: semantically one, and a
-    // repeated-`**` flood must not inflate the DP table.
-    let mut pattern_parts: Vec<String> = Vec::new();
-    for part in components(pattern) {
-        if part == "**" && pattern_parts.last().is_some_and(|p| p == "**") {
-            continue;
-        }
-        pattern_parts.push(part);
-    }
-    if pattern_parts.is_empty() {
+}
+
+fn pattern_parts_match<L: LabelParts>(pattern_parts: &[FoldedComponent], label_parts: &L) -> bool {
+    if pattern_parts.is_empty() || label_parts.part_count() == 0 {
         return false;
     }
     if pattern_parts.len() == 1 {
         let only = &pattern_parts[0];
-        if only == "*" {
+        if only == &['*'] {
             return false;
         }
-        if only == "**" {
+        if only == &['*', '*'] {
             return true;
         }
         // Any component: `*.key` covers the dotfile named
         // `.key`, a `x.key` directory and everything under
         // it, not only a final file name.
-        return label_parts.iter().any(|c| component_matches(only, c));
+        return (0..label_parts.part_count()).any(|i| component_matches(only, label_parts.part(i)));
     }
-    if anchored_matches(&pattern_parts, &label_parts) {
+    if anchored_matches(pattern_parts, label_parts) {
         return true;
     }
     // Legacy any-depth form: `prefix/**` (literal prefix,
     // no other glob) matches the prefix directory wherever
     // it sits in the label.
-    if pattern_parts.last().is_some_and(|c| c == "**")
+    if pattern_parts.last().is_some_and(|c| c == &['*', '*'])
         && pattern_parts[..pattern_parts.len() - 1]
             .iter()
-            .all(|c| !c.contains('*'))
+            .all(|c| !c.contains(&'*'))
     {
         let prefix = &pattern_parts[..pattern_parts.len() - 1];
-        if !prefix.is_empty() {
-            return label_parts.windows(prefix.len()).any(|w| w == prefix);
+        if !prefix.is_empty() && label_parts.part_count() >= prefix.len() {
+            return (0..=label_parts.part_count() - prefix.len()).any(|start| {
+                prefix
+                    .iter()
+                    .enumerate()
+                    .all(|(i, pattern_part)| label_parts.part(start + i) == pattern_part.as_slice())
+            });
         }
     }
     false
 }
+
+/// Exclusion patterns folded once for a whole scan /
+/// diff / query / watch pass. Checking entries one by
+/// one through [`exclusion_for`] refolded every pattern
+/// (and the entry label, once per pattern and again per
+/// root-context prefix) for every entry; preparing up
+/// front keeps the exact [`pattern_matches`] semantics
+/// while each pattern and each label folds exactly once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreparedExclusions {
+    /// Folded parts per pattern, in policy order; empty
+    /// parts never match (empty / over-long pattern).
+    patterns: Vec<Vec<FoldedComponent>>,
+    /// Any pattern spelled with a separator, by the
+    /// historical test root-context prefixing keys on.
+    has_multi_component: bool,
+}
+
+impl PreparedExclusions {
+    pub fn new(patterns: &[String]) -> Self {
+        Self {
+            patterns: patterns
+                .iter()
+                .map(|p| prepare_exclusion_parts(p))
+                .collect(),
+            has_multi_component: patterns
+                .iter()
+                .any(|p| p.trim().trim_matches(['/', '\\']).contains(['/', '\\'])),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+
+    pub fn has_multi_component(&self) -> bool {
+        self.has_multi_component
+    }
+
+    /// Index of the first pattern covering `label_parts`.
+    fn exclusion_index<L: LabelParts>(&self, label_parts: &L) -> Option<usize> {
+        self.patterns
+            .iter()
+            .position(|parts| pattern_parts_match(parts, label_parts))
+    }
+
+    pub fn matches(&self, label: &str) -> bool {
+        self.matches_label(&PreparedExclusionLabel::new(label))
+    }
+
+    pub fn matches_label(&self, label: &PreparedExclusionLabel) -> bool {
+        !self.patterns.is_empty() && self.exclusion_index(label).is_some()
+    }
+
+    /// Match `prefix` + `label` as one component sequence
+    /// (the root-context completion of a relative path)
+    /// without formatting or refolding either side.
+    pub fn matches_prefixed(
+        &self,
+        prefix: &PreparedExclusionLabel,
+        label: &PreparedExclusionLabel,
+    ) -> bool {
+        if self.patterns.is_empty() {
+            return false;
+        }
+        self.exclusion_index(&PrefixedLabel { prefix, label })
+            .is_some()
+    }
+}
+
+/// Fold one policy pattern for [`PreparedExclusions`],
+/// honouring the [`exclusion_for`] length rule: every
+/// supplied pattern is honoured (silently dropping
+/// patterns past a count/length cap would leave the files
+/// they were meant to exclude indexed and searchable — a
+/// privacy leak, not a performance guard); only absurdly
+/// long patterns, which cannot match any bounded label
+/// this crate produces, are skipped, and then only after
+/// collapsing spellings that are semantically shorter.
+fn prepare_exclusion_parts(pattern: &str) -> Vec<FoldedComponent> {
+    if !crate::char_count_exceeds(pattern, 8192) {
+        return prepare_pattern_parts(pattern);
+    }
+    // A long pattern can still match: repeated `**/`
+    // components collapse to one. Collapse consecutive
+    // `**` components before judging length instead of
+    // silently dropping the exclusion (a privacy leak).
+    let mut parts: Vec<String> = Vec::new();
+    for part in pattern.split(['/', '\\']) {
+        // Semantically collapsing spellings must not drop
+        // the exclusion: empty/`..`-free `.` components
+        // and repeated `*` runs.
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part.chars().all(|c| c == '*') && part.len() >= 2 {
+            if parts.last().map(String::as_str) != Some("**") {
+                parts.push("**".into());
+            }
+            continue;
+        }
+        let mut collapsed = String::new();
+        let mut prev_star = false;
+        for c in part.chars() {
+            if c == '*' && prev_star {
+                continue;
+            }
+            prev_star = c == '*';
+            collapsed.push(c);
+        }
+        if collapsed == "**" && parts.last().map(String::as_str) == Some("**") {
+            continue;
+        }
+        parts.push(collapsed);
+    }
+    let collapsed = parts.join("/");
+    if !crate::char_count_exceeds(&collapsed, 8192) {
+        prepare_pattern_parts(&collapsed)
+    } else {
+        Vec::new()
+    }
+}
+
 /// First exclusion pattern covering `label`, if any.
 /// Every supplied pattern is honoured: silently dropping
 /// patterns past a count/length cap would leave the files
@@ -405,51 +804,15 @@ pub fn pattern_matches(pattern: &str, label: &str) -> bool {
 /// pattern count is the caller's own configuration choice;
 /// only absurdly long patterns (which cannot match any
 /// bounded label this crate produces) are skipped.
+/// Bulk callers checking many labels against the same
+/// patterns should prepare once with
+/// [`PreparedExclusions`] instead of refolding per label.
 pub fn exclusion_for<'a>(patterns: &'a [String], label: &str) -> Option<&'a str> {
-    patterns
-        .iter()
-        .find(|p| {
-            if p.chars().count() <= 8192 {
-                pattern_matches(p, label)
-            } else {
-                // A long pattern can still match: repeated
-                // `**/` components collapse to one. Collapse
-                // consecutive `**` components before judging
-                // length instead of silently dropping the
-                // exclusion (a privacy leak).
-                let mut parts: Vec<String> = Vec::new();
-                for part in p.split(['/', '\\']) {
-                    // Semantically collapsing spellings must
-                    // not drop the exclusion: empty/`..`-free
-                    // `.` components and repeated `*` runs.
-                    if part.is_empty() || part == "." {
-                        continue;
-                    }
-                    if part.chars().all(|c| c == '*') && part.len() >= 2 {
-                        if parts.last().map(String::as_str) != Some("**") {
-                            parts.push("**".into());
-                        }
-                        continue;
-                    }
-                    let mut collapsed = String::new();
-                    let mut prev_star = false;
-                    for c in part.chars() {
-                        if c == '*' && prev_star {
-                            continue;
-                        }
-                        prev_star = c == '*';
-                        collapsed.push(c);
-                    }
-                    if collapsed == "**" && parts.last().map(String::as_str) == Some("**") {
-                        continue;
-                    }
-                    parts.push(collapsed);
-                }
-                let collapsed = parts.join("/");
-                collapsed.chars().count() <= 8192 && pattern_matches(&collapsed, label)
-            }
-        })
-        .map(|p| p.as_str())
+    let prepared = PreparedExclusions::new(patterns);
+    let label = PreparedExclusionLabel::new(label);
+    prepared
+        .exclusion_index(&label)
+        .map(|i| patterns[i].as_str())
 }
 
 // ---------------------------------------------------------------- plan
@@ -1327,5 +1690,406 @@ mod search6_tests {
         let mut r = RootState::new("fresh", RootKind::Documents);
         r.error_files = 3;
         assert_eq!(r.error_permille(), 1000);
+    }
+}
+
+#[cfg(test)]
+mod chief1011_prepared_exclusion_tests {
+    use super::*;
+
+    #[test]
+    fn prepared_matches_exclusion_for_across_corpus() {
+        // The prepared (fold-once) path must agree with
+        // the one-shot path on every spelling: unicode
+        // folding, globs, anchoring, empty/degenerate
+        // patterns, and the over-long collapse rule.
+        let patterns: Vec<String> = [
+            "",
+            "*",
+            "**",
+            ".ssh",
+            "*.KEY",
+            "straße/**",
+            "οδος",
+            "private/*.key",
+            "**/*.pem",
+            "home/secret",
+            "a/**/b",
+            "backup-*",
+            "./only-dot-prefix",
+            "trailing/",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .chain([
+            "**/".repeat(5_000),
+            format!("{}/**", "x".repeat(9_000)),
+            "*".repeat(9_000),
+        ])
+        .collect();
+        let prepared = PreparedExclusions::new(&patterns);
+        assert!(!prepared.is_empty());
+        assert!(prepared.has_multi_component());
+        let labels = [
+            "",
+            ".",
+            "a/b",
+            "repo/.SSH/config",
+            "certs/server.key",
+            "certs/server.key.bak",
+            "STRASSE/id",
+            "ΟΔΟΣ/file",
+            "private/server.key",
+            "x/private/server.key",
+            "deep/nested/cert.pem",
+            "home/secret/id",
+            "x/home/secret/id",
+            "a/b",
+            "a/x/y/b",
+            "x/backup-2024/f.txt",
+            "only-dot-prefix/file",
+            "trailing/file",
+            "notes.txt",
+        ];
+        for label in labels {
+            assert_eq!(
+                prepared.matches(label),
+                exclusion_for(&patterns, label).is_some(),
+                "label {label:?}"
+            );
+            assert_eq!(
+                prepared.matches_label(&PreparedExclusionLabel::new(label)),
+                prepared.matches(label),
+                "label {label:?}"
+            );
+        }
+        // First-match order is preserved, not just any-match.
+        let ordered: Vec<String> = vec!["*.key".into(), "certs/**".into()];
+        assert_eq!(exclusion_for(&ordered, "certs/server.key"), Some("*.key"));
+        // Single-component-only policy: no root-context
+        // prefixes are needed, as before.
+        let single = PreparedExclusions::new(&[".ssh".to_string(), "*.key".to_string()]);
+        assert!(!single.has_multi_component());
+        assert!(PreparedExclusions::default().is_empty());
+        assert!(!PreparedExclusions::default().matches(".ssh/id"));
+    }
+
+    #[test]
+    fn prepared_prefixed_matches_formatted_label() {
+        // Root-context completion via folded parts must
+        // equal matching the formatted `prefix/rel` label.
+        let patterns: Vec<String> =
+            vec!["private/*.key".into(), "home/secret".into(), "*.pem".into()];
+        let prepared = PreparedExclusions::new(&patterns);
+        for (prefix, rel) in [
+            ("private", "server.key"),
+            ("private", "notes.txt"),
+            ("home", "secret/id"),
+            ("x/home", "secret/id"),
+            ("", "cert.pem"),
+            (".", "cert.pem"),
+            ("private", ""),
+            ("", ""),
+        ] {
+            assert_eq!(
+                prepared.matches_prefixed(
+                    &PreparedExclusionLabel::new(prefix),
+                    &PreparedExclusionLabel::new(rel),
+                ),
+                exclusion_for(&patterns, &format!("{prefix}/{rel}")).is_some(),
+                "prefix {prefix:?} rel {rel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn child_label_equals_joined_label() {
+        // Incremental folding (tree walks) must produce
+        // exactly the label the joined spelling folds to,
+        // including unicode folds, redundant separators,
+        // dot components, and backslashes inside a name.
+        for (parent, name) in [
+            ("", "notes.txt"),
+            ("docs", "STRASSE.txt"),
+            ("straße", "id"),
+            ("ΟΔΟΣ", "file"),
+            ("Äpfel", "Kuchen"),
+            ("a//b/", "c"),
+            ("a/./b", "c"),
+            (".", "c"),
+            ("a", "."),
+            ("a", ""),
+            ("", ""),
+            ("a", "b\\c"),
+            ("a\\b", "c"),
+            ("private", "server.KEY"),
+            ("x", ".."),
+            ("..", "x"),
+        ] {
+            assert_eq!(
+                PreparedExclusionLabel::new(parent).child(name),
+                PreparedExclusionLabel::new(&format!("{parent}/{name}")),
+                "parent {parent:?} name {name:?}"
+            );
+        }
+        // Deep incremental chain equals one-shot fold.
+        let mut label = PreparedExclusionLabel::default();
+        for part in ["Home", "STRASSE", "ΟΔΟΣ", ".SSH", "id_rsa"] {
+            label = label.child(part);
+        }
+        assert_eq!(
+            label,
+            PreparedExclusionLabel::new("Home/STRASSE/ΟΔΟΣ/.SSH/id_rsa")
+        );
+    }
+
+    #[test]
+    fn label_folder_equals_one_shot_across_pass() {
+        // Flat-pass parent caching (diff/query) must
+        // agree with one-shot folding and matching on
+        // every label, in sorted-manifest order with
+        // shared, nested, and revisited parents, and
+        // past the cache cap.
+        let patterns: Vec<String> = vec![
+            ".ssh".into(),
+            "*.key".into(),
+            "private/*.pem".into(),
+            "straße/**".into(),
+        ];
+        let prepared = PreparedExclusions::new(&patterns);
+        let mut labels: Vec<String> = [
+            "a.txt",
+            "docs/a.txt",
+            "docs/b.txt",
+            "docs/sub/c.txt",
+            "docs/z.txt",
+            "private/cert.pem",
+            "private/notes.txt",
+            "repo/.SSH/config",
+            "STRASSE/id",
+            "x/server.key",
+            "x/server.key.bak",
+            "",
+            ".",
+            "a//b",
+            "a/./b",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // More distinct parents than the cache cap:
+        // uncached labels must still fold exactly.
+        for i in 0..(MAX_CACHED_LABEL_PARENTS + 16) {
+            labels.push(format!("dir{i}/file.txt"));
+        }
+        // A parent deeper than the cached-parts cap.
+        labels.push(format!("{}/leaf.txt", vec!["d"; 80].join("/")));
+        let mut folder = ExclusionLabelFolder::default();
+        for label in &labels {
+            let folded = folder.label(label);
+            assert_eq!(
+                folded,
+                PreparedExclusionLabel::new(label),
+                "label {label:?}"
+            );
+            assert_eq!(
+                prepared.matches_label(&folded),
+                exclusion_for(&patterns, label).is_some(),
+                "label {label:?}"
+            );
+        }
+        assert!(folder.parents.len() <= MAX_CACHED_LABEL_PARENTS);
+    }
+
+    #[test]
+    fn deep_labels_match_across_stack_and_heap_dp_rows() {
+        // Anchored matching reads label parts in place
+        // (no per-entry parts Vec) and runs its DP on
+        // stack rows up to 64 components, heap rows past
+        // that; both sides of the boundary, and a
+        // prefixed label crossing it, must agree with
+        // matching the joined spelling.
+        let patterns: Vec<String> = vec![
+            "a/**/secret/*.key".into(),
+            "private/**".into(),
+            "*.pem".into(),
+        ];
+        let prepared = PreparedExclusions::new(&patterns);
+        for depth in [0usize, 1, 60, 63, 64, 65, 80, 130] {
+            let filler = vec!["d"; depth].join("/");
+            for rel in [
+                format!("a/{filler}/secret/server.key"),
+                format!("a/{filler}/secret/notes.txt"),
+                format!("x/{filler}/private/id"),
+                format!("{filler}/cert.pem"),
+                format!("{filler}/cert.txt"),
+            ] {
+                let rel = rel.replace("//", "/");
+                assert_eq!(
+                    prepared.matches_label(&PreparedExclusionLabel::new(&rel)),
+                    exclusion_for(&patterns, &rel).is_some(),
+                    "label {rel:?}"
+                );
+                // Split at a component boundary: the
+                // prefixed view must equal the joined one.
+                if let Some((prefix, rest)) = rel.split_once('/') {
+                    assert_eq!(
+                        prepared.matches_prefixed(
+                            &PreparedExclusionLabel::new(prefix),
+                            &PreparedExclusionLabel::new(rest),
+                        ),
+                        exclusion_for(&patterns, &rel).is_some(),
+                        "prefixed {rel:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod chief1141_label_sharing_tests {
+    use super::*;
+
+    /// Reference fold: the pre-sharing representation
+    /// (one flat component list per label), spelled out
+    /// independently so child/flatten paths are checked
+    /// against it rather than against themselves.
+    fn reference_parts(label: &str) -> Vec<Vec<char>> {
+        folded_components(label)
+    }
+
+    fn label_parts(label: &PreparedExclusionLabel) -> Vec<Vec<char>> {
+        (0..label.part_count())
+            .map(|i| label.part(i).to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn child_shares_parent_node_instead_of_cloning_components() {
+        // Structural proof of the elimination: a child's
+        // parent pointer is the parent's node itself, and
+        // cloning a label reuses the same node. The old
+        // representation cloned the ancestor Vec (one Arc
+        // bump per ancestor) for every entry.
+        let parent = PreparedExclusionLabel::new("home/docs/private");
+        let child = parent.child("notes.txt");
+        assert!(Arc::ptr_eq(
+            child.node.as_ref().unwrap().parent.as_ref().unwrap(),
+            parent.node.as_ref().unwrap()
+        ));
+        let cloned = child.clone();
+        assert!(Arc::ptr_eq(
+            cloned.node.as_ref().unwrap(),
+            child.node.as_ref().unwrap()
+        ));
+        // A name folding to no components is the same label.
+        for name in ["", ".", "/", "./"] {
+            assert!(Arc::ptr_eq(
+                parent.child(name).node.as_ref().unwrap(),
+                parent.node.as_ref().unwrap()
+            ));
+        }
+        assert_eq!(
+            label_parts(&child),
+            reference_parts("home/docs/private/notes.txt")
+        );
+    }
+
+    #[test]
+    fn deep_child_chain_flattens_and_stays_equivalent() {
+        // Past MAX_LABEL_CHAIN hops the chain flattens;
+        // every intermediate label, flattened or not, must
+        // equal the one-shot fold and match identically,
+        // including unicode folds at depth.
+        let patterns: Vec<String> = vec![
+            "a/**/secret/*.key".into(),
+            "straße/**".into(),
+            "*.pem".into(),
+        ];
+        let prepared = PreparedExclusions::new(&patterns);
+        let mut label = PreparedExclusionLabel::new("a");
+        let mut spelling = "a".to_string();
+        for depth in 0..(MAX_LABEL_CHAIN * 4) {
+            let name = match depth % 5 {
+                0 => "STRASSE",
+                1 => "ΟΔΟΣ",
+                2 => "secret",
+                3 => "server.KEY",
+                _ => "d",
+            };
+            label = label.child(name);
+            spelling.push('/');
+            spelling.push_str(name);
+            assert_eq!(
+                label_parts(&label),
+                reference_parts(&spelling),
+                "depth {depth}"
+            );
+            assert_eq!(label, PreparedExclusionLabel::new(&spelling));
+            assert_eq!(
+                prepared.matches_label(&label),
+                exclusion_for(&patterns, &spelling).is_some(),
+                "depth {depth}"
+            );
+            assert!(label.node.as_ref().unwrap().chain <= MAX_LABEL_CHAIN);
+        }
+        // Prefixed matching over a flattened label too.
+        assert_eq!(
+            prepared.matches_prefixed(&PreparedExclusionLabel::new("x"), &label),
+            exclusion_for(&patterns, &format!("x/{spelling}")).is_some()
+        );
+    }
+
+    #[test]
+    fn many_entries_under_shared_parent_stay_linear_and_exact() {
+        // Large-N: 50k entries under one deep shared
+        // parent. Child derivation is O(own name) with a
+        // shared parent node (asserted structurally on
+        // samples), so the pass is linear in entries;
+        // every label still equals its one-shot fold and
+        // matches exactly as the joined spelling does.
+        let parent_spelling = (0..32)
+            .map(|i| format!("dir{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let parent = PreparedExclusionLabel::new(&parent_spelling);
+        let patterns: Vec<String> = vec!["*.key".into(), "dir0/**/private".into()];
+        let prepared = PreparedExclusions::new(&patterns);
+        let mut folder = ExclusionLabelFolder::default();
+        for i in 0..50_000usize {
+            let name = if i % 7 == 0 {
+                format!("server{i}.KEY")
+            } else {
+                format!("file{i}.txt")
+            };
+            let label = parent.child(&name);
+            if i % 10_000 == 0 {
+                assert!(Arc::ptr_eq(
+                    label.node.as_ref().unwrap().parent.as_ref().unwrap(),
+                    parent.node.as_ref().unwrap()
+                ));
+            }
+            assert_eq!(label.part_count(), 33);
+            assert_eq!(prepared.matches_label(&label), i % 7 == 0, "entry {i}");
+            // The flat-pass folder over the same entries
+            // agrees with the shared-parent child.
+            let via_folder = folder.label(&format!("{parent_spelling}/{name}"));
+            assert_eq!(via_folder, label, "entry {i}");
+        }
+    }
+
+    #[test]
+    fn empty_and_degenerate_labels_share_the_empty_form() {
+        for spelling in ["", ".", "/", "./.", "\\\\"] {
+            let label = PreparedExclusionLabel::new(spelling);
+            assert_eq!(label, PreparedExclusionLabel::default(), "{spelling:?}");
+            assert_eq!(label.part_count(), 0);
+            assert_eq!(
+                label.child("x"),
+                PreparedExclusionLabel::new("x"),
+                "{spelling:?}"
+            );
+        }
     }
 }

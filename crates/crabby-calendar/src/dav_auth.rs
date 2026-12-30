@@ -638,11 +638,7 @@ pub fn best_digest_challenge(challenges: &[Challenge]) -> Option<Result<DigestCh
 }
 
 pub fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
+    foundation::text::hex_encode(bytes)
 }
 
 /// MD5 (RFC 1321). Protocol-mandated use only (HTTP Digest);

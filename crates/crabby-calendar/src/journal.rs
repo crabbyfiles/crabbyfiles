@@ -23,6 +23,7 @@
 
 use crate::datetime::{Date, DateTime};
 use crate::ics::{escape_text, unescape_text};
+use crate::textfold::LowercaseNeedle;
 
 pub const MAX_JOURNAL_ENTRIES: usize = 4096;
 pub const MAX_JOURNAL_TEXT: usize = 32_768;
@@ -178,35 +179,42 @@ impl JournalEntry {
 
     /// First non-empty description line, truncated for list rows.
     pub fn excerpt(&self, max_chars: usize) -> String {
+        // Stream at most max_chars + 1 mapped chars instead of
+        // materialising (trim + newline-replace) and counting
+        // a whole description that may be far over the cap.
         let source = self
             .descriptions
             .iter()
             .find(|d| !d.trim().is_empty())
-            .map(|d| d.trim().replace('\n', " "))
+            .map(|d| d.trim())
             .unwrap_or_default();
-        if source.chars().count() <= max_chars {
-            source
+        let mut head = String::new();
+        let mut head_chars = 0usize;
+        let mut overflow = false;
+        for ch in source.chars() {
+            if head_chars > max_chars {
+                overflow = true;
+                break;
+            }
+            head.push(if ch == '\n' { ' ' } else { ch });
+            head_chars += 1;
+        }
+        if !overflow && head_chars <= max_chars {
+            head
         } else {
-            let cut: String = source.chars().take(max_chars.saturating_sub(1)).collect();
+            let cut: String = head.chars().take(max_chars.saturating_sub(1)).collect();
             format!("{}…", cut.trim_end())
         }
     }
 
-    fn matches_search(&self, needle: &str) -> bool {
-        let needle = needle.trim().to_lowercase();
+    fn matches_search(&self, needle: &LowercaseNeedle) -> bool {
         if needle.is_empty() {
             return false;
         }
-        self.summary.to_lowercase().contains(&needle)
-            || self
-                .descriptions
-                .iter()
-                .any(|d| d.to_lowercase().contains(&needle))
-            || self
-                .categories
-                .iter()
-                .any(|c| c.to_lowercase().contains(&needle))
-            || self.location.to_lowercase().contains(&needle)
+        needle.matches(&self.summary)
+            || self.descriptions.iter().any(|d| needle.matches(d))
+            || self.categories.iter().any(|c| needle.matches(c))
+            || needle.matches(&self.location)
     }
 }
 
@@ -219,16 +227,17 @@ pub fn sorted_journal<'a>(
         .iter()
         .filter(|e| include_cancelled || e.status.is_visible())
         .collect();
-    out.sort_by(|a, b| {
-        b.starts
-            .map(|d| d.epoch_seconds_as_utc())
-            .unwrap_or(i64::MIN)
-            .cmp(
-                &a.starts
+    // Cached key: the lowercased summary is built once per
+    // entry, not twice per sort comparison.
+    out.sort_by_cached_key(|e| {
+        (
+            std::cmp::Reverse(
+                e.starts
                     .map(|d| d.epoch_seconds_as_utc())
                     .unwrap_or(i64::MIN),
-            )
-            .then_with(|| a.summary.to_lowercase().cmp(&b.summary.to_lowercase()))
+            ),
+            e.summary.to_lowercase(),
+        )
     });
     out
 }
@@ -253,27 +262,35 @@ pub fn journal_between<'a>(
 }
 
 pub fn search_journal<'a>(entries: &'a [JournalEntry], query: &str) -> Vec<&'a JournalEntry> {
+    // The needle folds once for the whole search, not once
+    // per entry.
+    let needle = LowercaseNeedle::new(query.trim().to_lowercase());
     sorted_journal(entries, false)
         .into_iter()
-        .filter(|e| e.matches_search(query))
+        .filter(|e| e.matches_search(&needle))
         .collect()
 }
 
 /// `(category, visible entry count)`, count-desc then name.
 pub fn journal_category_counts(entries: &[JournalEntry]) -> Vec<(String, usize)> {
+    // Hash index by ASCII-folded category (first spelling
+    // wins, insertion order kept) instead of a linear
+    // case-insensitive scan per category occurrence, which
+    // was quadratic in distinct categories.
     let mut counts: Vec<(String, usize)> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for entry in entries.iter().filter(|e| e.status.is_visible()) {
         for cat in &entry.categories {
-            match counts.iter_mut().find(|(c, _)| c.eq_ignore_ascii_case(cat)) {
-                Some((_, n)) => *n += 1,
-                None => counts.push((cat.clone(), 1)),
+            match index.get(&cat.to_ascii_lowercase()) {
+                Some(&i) => counts[i].1 += 1,
+                None => {
+                    index.insert(cat.to_ascii_lowercase(), counts.len());
+                    counts.push((cat.clone(), 1));
+                }
             }
         }
     }
-    counts.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
-    });
+    counts.sort_by_cached_key(|(name, count)| (std::cmp::Reverse(*count), name.to_lowercase()));
     counts
 }
 
@@ -291,10 +308,12 @@ pub fn journal_streak_days(entries: &[JournalEntry], today: Date) -> u32 {
     let mut streak = 0u32;
     let mut expect = today.to_days();
     // Today may not have an entry yet; the streak then ends yesterday.
-    if !days.contains(&expect) {
+    // `days` is sorted+deduped: binary search, not a linear
+    // scan per streak day (quadratic on a long journal).
+    if days.binary_search(&expect).is_err() {
         expect -= 1;
     }
-    while days.contains(&expect) {
+    while days.binary_search(&expect).is_ok() {
         streak += 1;
         expect -= 1;
     }

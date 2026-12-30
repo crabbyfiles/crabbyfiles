@@ -527,22 +527,7 @@ fn opt_field(s: &str) -> Option<String> {
 /// Join lines without exceeding `MAX_TEXT_BYTES`; whole lines
 /// are dropped rather than cut mid-line.
 fn bounded(lines: Vec<String>) -> String {
-    let mut out = String::new();
-    for line in lines {
-        let extra = if out.is_empty() {
-            line.len()
-        } else {
-            line.len() + 1
-        };
-        if out.len() + extra > MAX_TEXT_BYTES {
-            break;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(&line);
-    }
-    out
+    foundation::text::bounded_join(lines, MAX_TEXT_BYTES)
 }
 
 fn esc(s: &str) -> String {

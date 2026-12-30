@@ -2,135 +2,24 @@
 //! Partial-base audit: base existed, this manager layer was absent.
 //! Honest scope: recorded model only; no document was read and no box was placed. Strict atomic 0600 sidecar; bounds/duplicates refuse, never clamp; secret-shaped refused.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 pub const MAX_BYTES: usize = 256 * 1024;
 pub const MAX_ENTRIES: usize = 500;
 fn valid_text(t: &str, w: &str, m: usize) -> Result<(), String> {
-    if t.trim().is_empty() || t.trim() != t {
-        return Err(format!("{w} is empty or padded"));
-    }
-    if t.chars().count() > m {
-        return Err(format!("{w} over {m} chars; refusing"));
-    }
-    // Canonical invisible/format set (incl. noncharacters):
-    // a recorded identity must not visually impersonate
-    // another or hide credential material from review.
-    let format = |c: char| {
-        (c as u32 & 0xffff) >= 0xfffe
-            || matches!(c,
-                '\u{00ad}' | '\u{034f}' | '\u{061c}'
-                | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
-                | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
-                | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
-                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
-                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-                | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
-    };
-    if t.chars().any(|c| {
-        c.is_control() || c == '|' || c == ';' || format(c) || (c.is_whitespace() && c != ' ')
-    }) {
-        return Err(format!("{w} holds control or separator characters"));
-    }
-    // Credential scan on a normalized copy: fullwidth ASCII
-    // folded, lowercased, whitespace removed, so
-    // "password = x" and fullwidth spellings cannot slip a
-    // secret into a recorded model past the plain patterns.
-    let l: String = t
-        .chars()
-        .map(|c| {
-            let u = c as u32;
-            if (0xff01..=0xff5e).contains(&u) {
-                char::from_u32(u - 0xfee0).unwrap_or(c)
-            } else {
-                c
-            }
-        })
-        .collect::<String>()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    for x in [
-        "password=",
-        "password:",
-        "passwd=",
-        "passwd:",
-        "pwd=",
-        "pwd:",
-        "token=",
-        "token:",
-        "secret=",
-        "secret:",
-        "api_key=",
-        "api_key:",
-        "apikey=",
-        "apikey:",
-        "api-key=",
-        "api-key:",
-        "access_token",
-        "refresh_token",
-        "client_secret",
-        "authorization:",
-        "cookie:",
-        "privatekey",
-        "private_key",
-        "-----begin",
-        "bearer",
-    ] {
-        if l.contains(x) {
-            return Err(format!(
-                "{w} carries credential-shaped material; refusing to store secrets"
-            ));
-        }
-    }
-    // URL credentials, with or without a scheme: an authority
-    // carrying '@' (or an encoded separator) before the path.
-    for marker in ["://", "//"] {
-        if let Some(p) = l.find(marker) {
-            let a = l[p + marker.len()..].split('/').next().unwrap_or("");
-            if a.contains('@') || a.contains("%40") {
-                return Err(format!("{w} carries URL credentials; refusing"));
-            }
-        }
-    }
-    Ok(())
+    foundation::text::valid_record_text_short(t, w, m)
 }
 fn num(t: &str, w: &str) -> Result<u64, String> {
-    // Canonical decimal only (after spec-field trimming):
-    // no sign, no leading zeros -- "+7"/"007" are not shapes
-    // the writer emits and must not alias the same value.
-    let t = t.trim();
-    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) || (t.len() > 1 && t.starts_with('0'))
-    {
-        return Err(format!("{w} wants a number, got {t:?}"));
-    }
-    t.parse()
-        .map_err(|_| format!("{w} wants a number, got {t:?}"))
+    foundation::text::parse_trimmed_canonical_u64_field(t, w)
 }
 #[allow(dead_code)]
 fn inum(t: &str, w: &str) -> Result<i64, String> {
-    let t = t.trim();
-    let digits = t.strip_prefix('-').unwrap_or(t);
-    if digits.is_empty()
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-        || (digits.len() > 1 && digits.starts_with('0'))
-        || t == "-0"
-    {
-        return Err(format!("{w} wants a whole number, got {t:?}"));
-    }
-    t.parse()
-        .map_err(|_| format!("{w} wants a whole number, got {t:?}"))
+    foundation::text::parse_trimmed_canonical_i64_field(t, w)
 }
 fn esc(t: &str) -> String {
-    t.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(t)
 }
 fn unesc(t: &str) -> Result<String, String> {
     // Only the escapes `esc` emits, in canonical uppercase:
@@ -158,26 +47,14 @@ fn unesc(t: &str) -> Result<String, String> {
     String::from_utf8(o).map_err(|_| "not UTF-8".into())
 }
 fn one_of(v: &str, a: &[&str], w: &str) -> Result<(), String> {
-    if a.contains(&v) {
-        Ok(())
-    } else {
-        Err(format!("{w} {v:?} wants one of {}; refusing", a.join("|")))
-    }
+    foundation::text::one_of_field(v, a, w)
 }
 fn bounded(v: u64, m: u64, w: &str) -> Result<(), String> {
-    if v > m {
-        Err(format!("{w} {v} over {m}; refusing"))
-    } else {
-        Ok(())
-    }
+    foundation::text::bounded_field(v, m, w)
 }
 #[allow(dead_code)]
 fn yes_no(v: &str, w: &str) -> Result<bool, String> {
-    match v {
-        "yes" => Ok(true),
-        "no" => Ok(false),
-        _ => Err(format!("{w} {v:?} wants yes|no; refusing")),
-    }
+    foundation::text::yes_no_field(v, w)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -260,12 +137,10 @@ impl TextBoxesBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err("too many entries; refusing".into());
         }
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut seen_entries_name: HashSet<String> = HashSet::new();
+        for e in &self.entries {
             e.validate()?;
-            if self.entries[..i]
-                .iter()
-                .any(|x| x.name.to_lowercase() == e.name.to_lowercase())
-            {
+            if !seen_entries_name.insert(e.name.to_lowercase()) {
                 return Err(format!(
                     "text_boxes {} recorded twice; refusing duplicate",
                     e.name
@@ -439,6 +314,14 @@ impl TextBoxesBook {
         o
     }
     pub fn decode(text: &str) -> Result<Self, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("text-boxes file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-text_boxes v1") {
             return Err("text_boxes file has an unknown header".into());
@@ -546,6 +429,12 @@ pub fn save(dir: &Path, book: &TextBoxesBook) -> Result<PathBuf, String> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = TextBoxesBook::decode(&"x".repeat(MAX_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
     #[test]
     fn demo_audit_plan_steps() {

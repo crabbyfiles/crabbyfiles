@@ -1044,11 +1044,7 @@ pub struct Lab {
 }
 
 fn srgb_to_linear(c: f32) -> f32 {
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
+    foundation::color::srgb_to_linear(c)
 }
 
 /// ARGB to CIE Lab under D65, premultiplied by alpha

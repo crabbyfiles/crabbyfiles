@@ -50,9 +50,9 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    row_pitch, row_pitch_token, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha,
-    HoverFades,
+    border_alpha, breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token,
+    ink_alpha, panel_size, radius_token, row_pitch, row_pitch_token, scrim_alpha, shadow_alpha,
+    sidebar_token, space_token, stroke, type_token, wash_alpha, HoverFades,
 };
 
 use std::path::PathBuf;
@@ -263,23 +263,28 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let mut nav = [Rect::ZERO; 8];
     for (i, r) in nav.iter_mut().enumerate() {
         *r = Rect::new(
-            16.0,
+            space_token(16.0),
             124.0 + i as f32 * row_pitch::NAV,
-            (sidebar_w - 32.0).max(0.0),
-            42.0,
+            (sidebar_w - space_token(32.0)).max(0.0),
+            control_token(42.0),
         );
     }
-    let avail = (w - sidebar_w - 48.0).max(320.0);
+    let avail = (w - sidebar_w - space_token(48.0)).max(320.0);
     let content_w = avail.min(content::STANDARD);
-    let content_x = sidebar_w + 24.0 + (avail - content_w) / 2.0;
-    let clear_btn = Rect::new(content_x + content_w - 76.0, 20.0, 76.0, 36.0);
-    let tx = clear_btn.x() - 12.0 - 192.0;
+    let content_x = sidebar_w + space_token(24.0) + (avail - content_w) / 2.0;
+    let clear_btn = Rect::new(
+        content_x + content_w - 76.0,
+        20.0,
+        76.0,
+        control_token(36.0),
+    );
+    let tx = clear_btn.x() - space_token(12.0) - 192.0;
     let theme_btns = [
-        Rect::new(tx, 20.0, 64.0, 36.0),
-        Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
-        Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
+        Rect::new(tx, 20.0, 64.0, control_token(36.0)),
+        Rect::new(tx + 64.0, 20.0, 64.0, control_token(36.0)),
+        Rect::new(tx + 128.0, 20.0, 64.0, control_token(36.0)),
     ];
-    let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
+    let accent_btn = Rect::new(tx - 36.0 - space_token(12.0), 20.0, 36.0, 36.0);
     let status_bar = Rect::new(content_x, h - 48.0, content_w, 36.0);
     Layout {
         sidebar,
@@ -1134,22 +1139,22 @@ fn draw_clipped(
     let width = l.content_w;
     // Header: title/subtitle clamped so text never underlaps
     // the command pill.
-    let title_max = (l.accent_btn.x() - x - 24.0).max(80.0);
+    let title_max = (l.accent_btn.x() - x - space_token(24.0)).max(80.0);
     text.draw(
         &mut p,
-        &text.fit("Crabby Search", 26.0, title_max),
+        &text.fit("Crabby Search", type_token(26.0), title_max),
         x,
         44.0,
-        26.0,
+        type_token(26.0),
         app_pal.ink,
     );
     let sub = "Apps, files, settings, actions, calculator and clipboard in one place";
     text.draw(
         &mut p,
-        &text.fit(sub, 13.0, title_max),
+        &text.fit(sub, type_token(13.0), title_max),
         x,
         66.0,
-        13.0,
+        type_token(13.0),
         app_pal.muted,
     );
     draw_command_bar(app, text, &mut p, &l);
@@ -1193,33 +1198,40 @@ fn draw_clipped(
     } else {
         "LIVE FILE SCAN"
     };
-    let badge_w = text.width(badge, 11.0) + 20.0;
+    let badge_w = text.width(badge, type_token(11.0)) + space_token(20.0);
     text.draw(
         &mut p,
-        &text.fit(shown, 21.0, width - 110.0 - badge_w),
+        &text.fit(shown, type_token(21.0), width - 110.0 - badge_w),
         x + 64.0,
         y + 39.0,
-        21.0,
+        type_token(21.0),
         if placeholder { pal.faint } else { pal.ink },
     );
     if !placeholder {
-        let qw = text.width(shown, 21.0).min(width - 120.0 - badge_w);
+        let qw = text
+            .width(shown, type_token(21.0))
+            .min(width - 120.0 - badge_w);
         p.fill_rect(Rect::new(x + 66.0 + qw, y + 18.0, 2.0, 26.0), pal.accent);
     }
-    let badge_r = Rect::new(x + width - badge_w - 14.0, y + 19.0, badge_w, 24.0);
+    let badge_r = Rect::new(
+        x + width - badge_w - space_token(14.0),
+        y + 19.0,
+        badge_w,
+        control_token(24.0),
+    );
     p.rounded_rect(badge_r, radius_token(12.0), pal.accent_soft);
     p.border(
         badge_r,
         radius_token(12.0),
         stroke::HAIRLINE,
-        pal.accent.with_alpha(160),
+        pal.accent.with_alpha(border_alpha::STANDARD),
     );
     text.draw_center(
         &mut p,
         badge,
         badge_r.x() + badge_w / 2.0,
         y + 35.0,
-        11.0,
+        type_token(11.0),
         pal.accent_ink,
         true,
     );
@@ -1232,10 +1244,10 @@ fn draw_clipped(
         .collect();
     text.draw(
         &mut p,
-        &text.fit(&strip.join("   \u{b7}   "), 12.0, width),
+        &text.fit(&strip.join("   \u{b7}   "), type_token(12.0), width),
         x + 2.0,
         y + 12.0,
-        12.0,
+        type_token(12.0),
         pal.muted,
     );
     y += 26.0;
@@ -1245,11 +1257,11 @@ fn draw_clipped(
         let mut cx = x;
         for (i, chip) in CHIPS.iter().enumerate() {
             let (label, enabled) = facet_label(app, &facets, chip);
-            let cw = text.width(&label, 13.0) + 30.0;
+            let cw = text.width(&label, type_token(13.0)) + space_token(30.0);
             if cx + cw > x + width {
                 break;
             }
-            let r = Rect::new(cx, y, cw, 32.0);
+            let r = Rect::new(cx, y, cw, control_token(32.0));
             let active = app.filter == *chip;
             if active {
                 p.rounded_rect(r, radius_token(16.0), accent_fill(app));
@@ -1262,7 +1274,7 @@ fn draw_clipped(
                 &label,
                 cx + cw / 2.0,
                 y + 21.0,
-                13.0,
+                type_token(13.0),
                 if active {
                     app_pal.on_accent
                 } else if enabled {
@@ -1273,7 +1285,7 @@ fn draw_clipped(
                 active,
             );
             app.hits.push(r, format!("chip:{i}"));
-            cx += cw + 8.0;
+            cx += cw + space_token(8.0);
         }
         y += 46.0;
     }
@@ -1304,10 +1316,10 @@ fn draw_clipped(
             if !chips.diagnostics.is_empty() && !results.is_empty() {
                 text.draw(
                     &mut p,
-                    &text.fit(headline, 12.5, width),
+                    &text.fit(headline, type_token(12.5), width),
                     x + 2.0,
                     y + 14.0,
-                    12.5,
+                    type_token(12.5),
                     pal.muted,
                 );
                 y += 24.0;
@@ -1316,7 +1328,7 @@ fn draw_clipped(
     }
 
     let list_w = (width * 0.545).min(panel_size::LIST_W_MAX);
-    let main_h = (l.status_bar.y() - 12.0 - y).max(80.0);
+    let main_h = (l.status_bar.y() - space_token(12.0) - y).max(80.0);
     draw_list(
         app,
         text,
@@ -1337,9 +1349,9 @@ fn draw_clipped(
         &mut p,
         results.get(app.selected),
         &notes,
-        x + list_w + 16.0,
+        x + list_w + space_token(16.0),
         y,
-        width - list_w - 16.0,
+        width - list_w - space_token(16.0),
         main_h,
         &pal,
         glass,
@@ -1387,17 +1399,24 @@ fn draw_sidebar(
     // small 18px crab mark, no tile, coral-active categories.
     p.rounded_rect_gradient(sidebar, 0.0, app_pal.chrome, app_pal.chrome_bottom);
     chrome::crab_mark(p, Point::new(34.0, 36.0), icon_token(9.0), accent_fill(app));
-    text.draw(p, "Search", 54.0, 42.0, 17.0, Color::WHITE);
+    text.draw(p, "Search", 54.0, 42.0, type_token(17.0), Color::WHITE);
     text.draw(
         p,
         "Crabby unified search",
-        28.0,
+        space_token(28.0),
         72.0,
-        12.5,
-        Color::WHITE.with_alpha(200),
+        type_token(12.5),
+        Color::WHITE.with_alpha(ink_alpha::STRONG),
     );
-    let white_a = Color::WHITE.with_alpha(200);
-    text.draw(p, "CATEGORIES", 28.0, 112.0, 12.0, white_a);
+    let white_a = Color::WHITE.with_alpha(ink_alpha::STRONG);
+    text.draw(
+        p,
+        "CATEGORIES",
+        space_token(28.0),
+        112.0,
+        type_token(12.0),
+        white_a,
+    );
     for (i, chip) in CHIPS.iter().enumerate() {
         let r = l.nav[i];
         let active = app.filter == *chip;
@@ -1437,19 +1456,19 @@ fn draw_sidebar(
         };
         text.draw(
             p,
-            &text.fit(&name, 14.0, 150.0),
-            r.x() + 48.0,
+            &text.fit(&name, type_token(14.0), 150.0),
+            r.x() + space_token(48.0),
             r.center().y + 5.0,
-            14.0,
+            type_token(14.0),
             if enabled || active { fg } else { white_a },
         );
         if let Some(count) = count {
             text.draw_right(
                 p,
                 &count,
-                r.right() - 16.0,
+                r.right() - space_token(16.0),
                 r.center().y + 5.0,
-                13.0,
+                type_token(13.0),
                 if active { fg } else { white_a },
                 false,
             );
@@ -1459,8 +1478,15 @@ fn draw_sidebar(
     // Provider mini-list pinned to the sidebar foot: honest
     // source status, always visible.
     let shown = notes.len().min(8);
-    let base = sidebar.bottom() - 24.0 - shown as f32 * 18.0 - 22.0;
-    text.draw(p, "SOURCES", 28.0, base, 11.5, white_a);
+    let base = sidebar.bottom() - space_token(24.0) - shown as f32 * 18.0 - 22.0;
+    text.draw(
+        p,
+        "SOURCES",
+        space_token(28.0),
+        base,
+        type_token(11.5),
+        white_a,
+    );
     for (i, (label, status, _)) in notes.iter().take(8).enumerate() {
         let ry = base + 20.0 + i as f32 * 18.0;
         p.circle(Point::new(34.0, ry - 4.0), 4.0, status_color(*status, &pal));
@@ -1468,12 +1494,12 @@ fn draw_sidebar(
             p,
             &text.fit(
                 &format!("{label}: {}", status.label().to_lowercase()),
-                12.0,
+                type_token(12.0),
                 200.0,
             ),
             48.0,
             ry,
-            12.0,
+            type_token(12.0),
             Color::WHITE,
         );
     }
@@ -1482,10 +1508,10 @@ fn draw_sidebar(
 fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
     let app_pal = app_palette(app.kind);
     let pill_r = Rect::new(
-        l.accent_btn.x() - 8.0,
+        l.accent_btn.x() - space_token(8.0),
         16.0,
-        l.clear_btn.right() - l.accent_btn.x() + 16.0,
-        44.0,
+        l.clear_btn.right() - l.accent_btn.x() + space_token(16.0),
+        control_token(44.0),
     );
     p.rounded_rect(pill_r, radius_token(22.0), app_pal.content.with_alpha(255));
     p.border(pill_r, radius_token(22.0), stroke::HAIRLINE, app_pal.line);
@@ -1510,7 +1536,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             name,
             r.center().x,
             r.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             if active {
                 app_pal.on_accent
             } else {
@@ -1532,7 +1558,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         "Clear",
         r.center().x,
         r.center().y + 5.0,
-        13.0,
+        type_token(13.0),
         app_pal.ink,
         false,
     );
@@ -1558,28 +1584,28 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         accent_fill(app),
     );
     let hint = "Up/Down select  \u{b7}  Enter run  \u{b7}  Tab category  \u{b7}  Ctrl+S save  \u{b7}  Alt+1-8 fix  \u{b7}  Esc clear/close";
-    let hint_w = text.width(hint, 12.0);
+    let hint_w = text.width(hint, type_token(12.0));
     let show_hint = l.status_bar.width() > hint_w + 420.0;
     let status_max = if show_hint {
         l.status_bar.width() - hint_w - 64.0
     } else {
-        l.status_bar.width() - 48.0
+        l.status_bar.width() - space_token(48.0)
     };
     text.draw(
         p,
-        &text.fit(&app.status, 12.5, status_max.max(80.0)),
+        &text.fit(&app.status, type_token(12.5), status_max.max(80.0)),
         l.status_bar.x() + 34.0,
         l.status_bar.center().y + 4.5,
-        12.5,
+        type_token(12.5),
         pal.muted,
     );
     if show_hint {
         text.draw_right(
             p,
             hint,
-            l.status_bar.right() - 18.0,
+            l.status_bar.right() - space_token(18.0),
             l.status_bar.center().y + 4.5,
-            12.0,
+            type_token(12.0),
             pal.faint,
             false,
         );
@@ -1625,12 +1651,12 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         title,
         card.center().x,
         card.y() + 104.0,
-        19.0,
+        type_token(19.0),
         app_pal.ink,
         true,
     );
     for (i, line) in text
-        .wrap(body, 13.5, card.width() - 80.0, 3)
+        .wrap(body, type_token(13.5), card.width() - space_token(80.0), 3)
         .iter()
         .enumerate()
     {
@@ -1639,7 +1665,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             line,
             card.center().x,
             card.y() + 134.0 + i as f32 * 19.0,
-            13.5,
+            type_token(13.5),
             app_pal.muted,
             false,
         );
@@ -1673,7 +1699,9 @@ fn draw_confirm_dialog(
         Rect::new(0.0, 0.0, w, h),
         Color::BLACK.with_alpha(scrim_alpha::LIGHT),
     );
-    let dw = dialog::CONFIRM_MD.width.min(w - dialog::EDGE_MARGIN);
+    let dw = dialog::CONFIRM_MD
+        .width
+        .min(w - space_token(dialog::EDGE_MARGIN));
     let dh = dialog::CONFIRM_MD.height;
     let panel = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
     p.rounded_rect(panel, radius_token(18.0), app_pal.content.with_alpha(255));
@@ -1703,24 +1731,36 @@ fn draw_confirm_dialog(
     };
     text.draw_bold(
         p,
-        &text.fit(&title, 19.0, dw - 48.0),
-        panel.x() + 24.0,
+        &text.fit(&title, type_token(19.0), dw - space_token(48.0)),
+        panel.x() + space_token(24.0),
         panel.y() + 44.0,
-        19.0,
+        type_token(19.0),
         app_pal.ink,
     );
     let mut cy = panel.y() + 76.0;
-    for line in text.wrap(&body, 14.0, dw - 48.0, 4) {
-        text.draw(p, &line, panel.x() + 24.0, cy, 14.0, app_pal.muted);
+    for line in text.wrap(&body, type_token(14.0), dw - space_token(48.0), 4) {
+        text.draw(
+            p,
+            &line,
+            panel.x() + space_token(24.0),
+            cy,
+            type_token(14.0),
+            app_pal.muted,
+        );
         cy += 21.0;
     }
     let confirm = Rect::new(
-        panel.right() - 24.0 - 190.0,
-        panel.bottom() - 66.0,
+        panel.right() - space_token(24.0) - 190.0,
+        panel.bottom() - space_token(24.0) - 42.0,
         190.0,
-        42.0,
+        control_token(42.0),
     );
-    let cancel = Rect::new(confirm.x() - 12.0 - 110.0, confirm.y(), 110.0, 42.0);
+    let cancel = Rect::new(
+        confirm.x() - space_token(12.0) - 110.0,
+        confirm.y(),
+        110.0,
+        control_token(42.0),
+    );
     chrome::button(
         text,
         p,
@@ -1735,7 +1775,7 @@ fn draw_confirm_dialog(
         text,
         p,
         confirm,
-        &text.fit(&verb, 14.0, 170.0),
+        &text.fit(&verb, type_token(14.0), 170.0),
         Btn::Danger,
         pal,
         confirm.contains(app.hover),
@@ -1751,21 +1791,25 @@ fn draw_confirm_dialog(
 /// severity colour; the rest stay quiet chrome.
 fn chip_colors(tone: ChipTone, pal: &Pal) -> (Color, Color, Color) {
     match tone {
-        ChipTone::Scope => (pal.accent_soft, pal.accent.with_alpha(160), pal.accent_ink),
+        ChipTone::Scope => (
+            pal.accent_soft,
+            pal.accent.with_alpha(border_alpha::STANDARD),
+            pal.accent_ink,
+        ),
         ChipTone::Term | ChipTone::Phrase | ChipTone::Overflow => (pal.chip, pal.border, pal.muted),
         ChipTone::Exclusion => (
             pal.danger.with_alpha(wash_alpha::CHIP),
-            pal.danger.with_alpha(120),
+            pal.danger.with_alpha(border_alpha::CHIP_SOFT),
             pal.danger,
         ),
         ChipTone::Operator => (
             pal.warn.with_alpha(wash_alpha::CHIP),
-            pal.warn.with_alpha(120),
+            pal.warn.with_alpha(border_alpha::CHIP_SOFT),
             pal.warn,
         ),
         ChipTone::Conversion => (
             pal.good.with_alpha(wash_alpha::CHIP),
-            pal.good.with_alpha(120),
+            pal.good.with_alpha(border_alpha::CHIP_SOFT),
             pal.good,
         ),
         ChipTone::Error => (
@@ -1776,7 +1820,7 @@ fn chip_colors(tone: ChipTone, pal: &Pal) -> (Color, Color, Color) {
         ChipTone::Warning => (pal.warn.with_alpha(wash_alpha::TINT), pal.warn, pal.warn),
         ChipTone::Info => (
             pal.info.with_alpha(wash_alpha::CHIP),
-            pal.info.with_alpha(120),
+            pal.info.with_alpha(border_alpha::CHIP_SOFT),
             pal.info,
         ),
         ChipTone::Fix | ChipTone::Relaxation | ChipTone::Suggestion => {
@@ -1806,8 +1850,8 @@ fn draw_query_chips(
     if chips.is_empty() {
         return 0.0;
     }
-    let chip_h = 26.0;
-    let row_gap = 8.0;
+    let chip_h = control_token(26.0);
+    let row_gap = space_token(8.0);
     let mut cx = x;
     let mut cy = y;
     for chip in chips {
@@ -1817,8 +1861,8 @@ fn draw_query_chips(
         } else {
             chip.label.clone()
         };
-        let label = text.fit(&label, 12.5, width - 28.0);
-        let cw = text.width(&label, 12.5) + 24.0;
+        let label = text.fit(&label, type_token(12.5), width - space_token(28.0));
+        let cw = text.width(&label, type_token(12.5)) + space_token(24.0);
         if cx > x && cx + cw > x + width {
             cx = x;
             cy += chip_h + row_gap;
@@ -1835,16 +1879,16 @@ fn draw_query_chips(
             &label,
             cx + cw / 2.0,
             cy + 17.5,
-            12.5,
+            type_token(12.5),
             ink,
             chip.action.is_some(),
         );
         if chip.action.is_some() {
             app.hits.push(r, format!("qchip:{}", *action_index - 1));
         }
-        cx += cw + 8.0;
+        cx += cw + space_token(8.0);
     }
-    cy - y + chip_h + 10.0
+    cy - y + chip_h + space_token(10.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1879,7 +1923,7 @@ fn draw_list(
         ),
         x + w,
         y + 16.0,
-        12.0,
+        type_token(12.0),
         pal.faint,
         false,
     );
@@ -1892,8 +1936,15 @@ fn draw_list(
         // chips; only a query with neither keeps the old text.
         let mut cy = y + 62.0;
         if let Some(headline) = &chips.headline {
-            for line in text.wrap(headline, 14.5, w - 44.0, 3) {
-                text.draw_bold(p, &line, x + 22.0, cy, 14.5, pal.ink);
+            for line in text.wrap(headline, type_token(14.5), w - space_token(44.0), 3) {
+                text.draw_bold(
+                    p,
+                    &line,
+                    x + space_token(22.0),
+                    cy,
+                    type_token(14.5),
+                    pal.ink,
+                );
                 cy += 22.0;
             }
             cy += 6.0;
@@ -1905,9 +1956,9 @@ fn draw_list(
                 text,
                 p,
                 &recovery,
-                x + 22.0,
+                x + space_token(22.0),
                 cy - 14.0,
-                w - 44.0,
+                w - space_token(44.0),
                 pal,
                 &mut action_index,
             ) + 8.0;
@@ -1917,11 +1968,18 @@ fn draw_list(
         } else {
             "Nothing matches. Try fewer letters, a category prefix like file: or saved:, > for actions, or a calculation like 128*46. Clipboard and saved searches use their canonical stores unless opted out; sensitive entries are always hidden. Ctrl+S saves the current query."
         };
-        for line in text.wrap(hint, 14.0, w - 44.0, 6) {
+        for line in text.wrap(hint, type_token(14.0), w - space_token(44.0), 6) {
             if cy > y + h - 24.0 {
                 break;
             }
-            text.draw(p, &line, x + 22.0, cy, 14.0, pal.muted);
+            text.draw(
+                p,
+                &line,
+                x + space_token(22.0),
+                cy,
+                type_token(14.0),
+                pal.muted,
+            );
             cy += 21.0;
         }
         return;
@@ -1952,7 +2010,7 @@ fn draw_list(
                 r,
                 radius_token(12.0),
                 stroke::HAIRLINE,
-                pal.accent.with_alpha(160),
+                pal.accent.with_alpha(border_alpha::STANDARD),
             );
             p.rounded_rect(
                 Rect::new(r.x(), r.y() + 8.0, 4.0, r.height() - 16.0),
@@ -1972,7 +2030,7 @@ fn draw_list(
                 &format!("{}", i + 1),
                 x + 18.0,
                 cy + 32.0,
-                12.0,
+                type_token(12.0),
                 pal.faint,
                 false,
             );
@@ -1980,7 +2038,7 @@ fn draw_list(
         let disc = Point::new(x + 52.0, cy + 26.0);
         item_icon(text, p, item, disc, icon_token(34.0), pal, selected);
         // Title with matched-letter highlighting.
-        let title = text.fit(&item.title, 15.5, w - 300.0);
+        let title = text.fit(&item.title, type_token(15.5), w - 300.0);
         draw_highlighted(
             text,
             p,
@@ -1988,7 +2046,7 @@ fn draw_list(
             &scored.matched,
             x + 82.0,
             cy + 24.0,
-            15.5,
+            type_token(15.5),
             pal,
         );
         let mut subtitle = item.subtitle.clone();
@@ -2001,25 +2059,25 @@ fn draw_list(
         }
         text.draw(
             p,
-            &text.fit(&subtitle, 12.0, w - 300.0),
+            &text.fit(&subtitle, type_token(12.0), w - 300.0),
             x + 82.0,
             cy + 43.0,
-            12.0,
+            type_token(12.0),
             pal.muted,
         );
         // Right: category + honest status; verb on selection.
-        let right_x = x + w - 16.0;
+        let right_x = x + w - space_token(16.0);
         text.draw_right(
             p,
             item.category.singular(),
             right_x,
             cy + 21.0,
-            12.0,
+            type_token(12.0),
             pal.muted,
             true,
         );
         let status = item.status.label();
-        let sw = text.width(status, 11.0);
+        let sw = text.width(status, type_token(11.0));
         p.circle(
             Point::new(right_x - sw - 9.0, cy + 36.0),
             3.5,
@@ -2030,7 +2088,7 @@ fn draw_list(
             status,
             right_x,
             cy + 40.0,
-            11.0,
+            type_token(11.0),
             status_color(item.status, pal),
             false,
         );
@@ -2046,7 +2104,7 @@ fn draw_list(
             ),
             x + w / 2.0,
             y + h - 4.0,
-            11.5,
+            type_token(11.5),
             pal.faint,
             false,
         );
@@ -2114,9 +2172,9 @@ fn draw_preview(
         text.draw(
             p,
             "Select a result to preview it.",
-            x + 22.0,
+            x + space_token(22.0),
             y + 42.0,
-            14.0,
+            type_token(14.0),
             pal.muted,
         );
         return;
@@ -2125,22 +2183,23 @@ fn draw_preview(
     // Header: icon disc + heading + chips.
     let disc = Point::new(x + 42.0, y + 44.0);
     item_icon(text, p, item, disc, icon_token(48.0), pal, false);
-    let heading = text.fit(&item.preview.heading, 19.0, w - 110.0);
-    text.draw_bold(p, &heading, x + 80.0, y + 42.0, 19.0, pal.ink);
+    let heading = text.fit(&item.preview.heading, type_token(19.0), w - 110.0);
+    text.draw_bold(p, &heading, x + 80.0, y + 42.0, type_token(19.0), pal.ink);
     text.draw(
         p,
-        &text.fit(&item.subtitle, 12.5, w - 110.0),
+        &text.fit(&item.subtitle, type_token(12.5), w - 110.0),
         x + 80.0,
         y + 64.0,
-        12.5,
+        type_token(12.5),
         pal.muted,
     );
-    let mut chip_x = x + 22.0;
-    chip_x += chrome::chip(text, p, item.category.label(), chip_x, y + 84.0, pal) + 8.0;
+    let mut chip_x = x + space_token(22.0);
+    chip_x +=
+        chrome::chip(text, p, item.category.label(), chip_x, y + 84.0, pal) + space_token(8.0);
     let status = item.status.label();
-    let sw = text.width(status, 11.5) + 18.0;
+    let sw = text.width(status, type_token(11.5)) + space_token(18.0);
     p.rounded_rect(
-        Rect::new(chip_x, y + 84.0, sw, 22.0),
+        Rect::new(chip_x, y + 84.0, sw, control_token(22.0)),
         radius_token(11.0),
         status_color(item.status, pal).with_alpha(wash_alpha::STATUS),
     );
@@ -2149,10 +2208,10 @@ fn draw_preview(
         status,
         chip_x + 9.0,
         y + 99.5,
-        11.5,
+        type_token(11.5),
         status_color(item.status, pal),
     );
-    chip_x += sw + 8.0;
+    chip_x += sw + space_token(8.0);
     if scored.uses > 0 {
         chrome::chip(
             text,
@@ -2167,11 +2226,18 @@ fn draw_preview(
     // Body.
     let mut cy = y + 140.0;
     for para in &item.preview.body {
-        for line in text.wrap(para, 14.0, w - 44.0, 4) {
+        for line in text.wrap(para, type_token(14.0), w - space_token(44.0), 4) {
             if cy > y + h - 210.0 {
                 break;
             }
-            text.draw(p, &line, x + 22.0, cy, 14.0, pal.ink);
+            text.draw(
+                p,
+                &line,
+                x + space_token(22.0),
+                cy,
+                type_token(14.0),
+                pal.ink,
+            );
             cy += 20.0;
         }
         cy += 8.0;
@@ -2185,10 +2251,17 @@ fn draw_preview(
         .unwrap_or_default();
     if !note.is_empty() && cy < y + h - 300.0 {
         cy += 10.0;
-        chrome::heading(text, p, "Source", x + 22.0, cy, pal);
+        chrome::heading(text, p, "Source", x + space_token(22.0), cy, pal);
         cy += 22.0;
-        for line in text.wrap(&note, 12.5, w - 44.0, 3) {
-            text.draw(p, &line, x + 22.0, cy, 12.5, pal.muted);
+        for line in text.wrap(&note, type_token(12.5), w - space_token(44.0), 3) {
+            text.draw(
+                p,
+                &line,
+                x + space_token(22.0),
+                cy,
+                type_token(12.5),
+                pal.muted,
+            );
             cy += 18.0;
         }
         cy += 6.0;
@@ -2204,9 +2277,9 @@ fn draw_preview(
         text.draw(
             p,
             &format!("Provider: {}  ·  {rank_note}", item.provider),
-            x + 22.0,
+            x + space_token(22.0),
             cy,
-            12.5,
+            type_token(12.5),
             pal.faint,
         );
     }
@@ -2214,18 +2287,30 @@ fn draw_preview(
     // Metadata.
     let meta_y = y + h - 188.0;
     p.fill_rect(
-        Rect::new(x + 22.0, meta_y - 16.0, w - 44.0, 1.0),
+        Rect::new(
+            x + space_token(22.0),
+            meta_y - 16.0,
+            w - space_token(44.0),
+            1.0,
+        ),
         pal.border,
     );
     for (i, (label, value)) in item.preview.meta.iter().take(5).enumerate() {
         let ry = meta_y + i as f32 * 23.0;
-        text.draw(p, label, x + 22.0, ry, 12.5, pal.faint);
+        text.draw(
+            p,
+            label,
+            x + space_token(22.0),
+            ry,
+            type_token(12.5),
+            pal.faint,
+        );
         text.draw_right(
             p,
-            &text.fit(value, 12.5, w - 170.0),
-            x + w - 22.0,
+            &text.fit(value, type_token(12.5), w - 170.0),
+            x + w - space_token(22.0),
             ry,
-            12.5,
+            type_token(12.5),
             pal.muted,
             false,
         );
@@ -2252,11 +2337,11 @@ fn draw_preview(
         format!("{} - details  (Enter)", item.action.verb())
     };
     let bw = if app.can_undo {
-        w - 44.0 - 118.0
+        w - space_token(44.0) - space_token(10.0) - 108.0
     } else {
-        w - 44.0
+        w - space_token(44.0)
     };
-    let button_r = Rect::new(x + 22.0, by, bw, 42.0);
+    let button_r = Rect::new(x + space_token(22.0), by, bw, control_token(42.0));
     chrome::button(
         text,
         p,
@@ -2269,7 +2354,12 @@ fn draw_preview(
     );
     app.hits.push(button_r, "execute");
     if app.can_undo {
-        let undo_r = Rect::new(x + 22.0 + bw + 10.0, by, 108.0, 42.0);
+        let undo_r = Rect::new(
+            x + space_token(22.0) + bw + space_token(10.0),
+            by,
+            108.0,
+            control_token(42.0),
+        );
         chrome::button(
             text,
             p,
@@ -2757,9 +2847,14 @@ fn on_battery() -> bool {
         return false;
     };
     entries.flatten().any(|entry| {
+        // Bounded single-open read: a sysfs status is one
+        // word; a pathological entry must not be slurped
+        // whole or block maintenance on a special file.
         entry.file_name().to_string_lossy().starts_with("BAT")
-            && std::fs::read_to_string(entry.path().join("status"))
-                .map(|s| s.trim() == "Discharging")
+            && foundation::fs::read_bytes_bounded(&entry.path().join("status"), 64, true)
+                .ok()
+                .flatten()
+                .map(|b| String::from_utf8_lossy(&b).trim() == "Discharging")
                 .unwrap_or(false)
     })
 }
@@ -4208,6 +4303,67 @@ mod search6_tests {
     }
 
     #[test]
+    fn type_token_offset_preserves_nominal() {
+        use crabby_suite_ui::type_scale as ts;
+        // Pixel-identical to the literals at every density:
+        // type_token returns the nominal size (density scaling
+        // happens inside Text::width/draw).
+        for nominal in [
+            11.0, 12.0, 13.0, 13.5, 14.0, 15.0, 16.0, 17.0, 26.0, 32.0, 40.0,
+        ] {
+            assert_eq!(type_token(nominal), nominal);
+        }
+        // Exact token sizes resolve to the shared tokens.
+        assert_eq!(type_token(11.0), ts::MICRO);
+        assert_eq!(type_token(12.0), ts::CAPTION);
+        assert_eq!(type_token(13.5), ts::BODY_SM);
+        assert_eq!(type_token(14.0), ts::BODY);
+        assert_eq!(type_token(16.0), ts::TITLE);
+        assert_eq!(type_token(32.0), ts::DISPLAY);
+        // Invalid sizes fail closed to zero.
+        assert_eq!(type_token(f32::NAN), 0.0);
+        assert_eq!(type_token(f32::INFINITY), 0.0);
+        assert_eq!(type_token(0.0), 0.0);
+        assert_eq!(type_token(-13.0), 0.0);
+    }
+
+    #[test]
+    fn space_token_offset_preserves_nominal_and_scales() {
+        // Padding slider clamps at 60..=160, so build the
+        // 200%/50% equivalents by scaling the space tokens
+        // of the default metrics directly.
+        let at = |factor: f32| {
+            let mut m = crabby_suite_ui::UiDensity::default().metrics();
+            m.space_xs *= factor;
+            m.space_sm *= factor;
+            m.space_md *= factor;
+            m.space_lg *= factor;
+            m.space_xl *= factor;
+            m
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [8.0, 12.0, 16.0, 18.0, 24.0, 28.0, 48.0] {
+            assert_eq!(crabby_suite_ui::space_token_with(at(1.0), nominal), nominal);
+        }
+        // Padding-200 equivalent doubles, 50 halves, token
+        // and offset together.
+        assert_eq!(crabby_suite_ui::space_token_with(at(2.0), 18.0), 36.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(2.0), 48.0), 96.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(0.5), 18.0), 9.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(0.5), 48.0), 24.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), 0.0), 0.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), -8.0), 0.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(border_alpha::STANDARD, 160);
+        assert_eq!(ink_alpha::STRONG, 200);
+        assert_eq!(border_alpha::CHIP_SOFT, 120);
+    }
+
+    #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         let at = |radius_pct: u16| {
             crabby_suite_ui::UiDensity {
@@ -4391,5 +4547,33 @@ mod sidebar_token_tests {
             );
         }
         assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod control_token_tests {
+    #[test]
+    fn control_heights_preserve_nominal_and_scale() {
+        // Shared control.height.* bands pin the exact
+        // heights this app drew before adoption:
+        // pixel-identical at default density, scaling
+        // with the UI slider instead of freezing literals.
+        let at = |ui_scale_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                ui_scale_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [22.0, 24.0, 26.0, 32.0, 36.0, 42.0, 44.0] {
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(200), nominal),
+                nominal * 2.0
+            );
+        }
     }
 }

@@ -96,7 +96,7 @@ pub fn valid_date(text: &str) -> Result<(), String> {
 }
 
 pub fn money(cents: u64, currency: &str) -> String {
-    format!("{currency} {}.{:02}", cents / 100, cents % 100)
+    foundation::text::money(cents, currency)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,27 +309,26 @@ impl PreorderBook {
         if self.offers.len() > MAX_OFFERS || self.reservations.len() > MAX_RESERVATIONS {
             return Err("preorder book over bound; refusing".into());
         }
-        let mut seen: Vec<String> = Vec::new();
+        // Folded seen-sets instead of linear `contains` /
+        // prior-row rescans; error order is unchanged
+        // (offers, then duplicate-live, then per-reservation).
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for offer in &self.offers {
             offer.validate()?;
-            let key = offer.app_id.to_ascii_lowercase();
-            if seen.contains(&key) {
+            if !seen.insert(offer.app_id.to_ascii_lowercase()) {
                 return Err(format!(
                     "preorder offer {:?} repeats; refusing a duplicate",
                     offer.app_id
                 ));
             }
-            seen.push(key);
         }
         // One live reservation per app, as reserve()
         // enforces: a decoded book with two live rows makes
         // cancel/release ambiguous (first-match wins).
-        for (i, reservation) in self.reservations.iter().enumerate() {
+        let mut live: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for reservation in &self.reservations {
             if reservation.state == ReservationState::Reserved
-                && self.reservations[..i].iter().any(|r| {
-                    r.state == ReservationState::Reserved
-                        && r.app_id.eq_ignore_ascii_case(&reservation.app_id)
-                })
+                && !live.insert(reservation.app_id.to_ascii_lowercase())
             {
                 return Err(format!(
                     "preorder {:?} has duplicate live reservations; refusing",
@@ -339,11 +338,7 @@ impl PreorderBook {
         }
         for reservation in &self.reservations {
             reservation.validate()?;
-            if !self
-                .offers
-                .iter()
-                .any(|o| o.app_id.eq_ignore_ascii_case(&reservation.app_id))
-            {
+            if !seen.contains(&reservation.app_id.to_ascii_lowercase()) {
                 return Err(format!(
                     "reservation for {:?} has no recorded offer; refusing to guess one",
                     reservation.app_id
@@ -404,6 +399,7 @@ impl PreorderBook {
         let offer = self.get(app_id).ok_or_else(|| {
             format!("no preorder offer {app_id:?} recorded; refusing to guess one")
         })?;
+        offer.validate()?;
         if offer.state != OfferState::Open {
             return Err(format!(
                 "preorder offer {:?} is {}; only open offers can be reserved, refusing",
@@ -486,6 +482,7 @@ impl PreorderBook {
         let offer = self.get(app_id).ok_or_else(|| {
             format!("no preorder offer {app_id:?} recorded; refusing to guess one")
         })?;
+        offer.validate()?;
         let mut lines = vec![
             format!(
                 "Release plan for {:?} ({:?}): releases {}, state {}, price {}, deposit {}.",
@@ -604,6 +601,14 @@ impl PreorderBook {
     }
 
     pub fn decode(text: &str) -> Result<PreorderBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_PREORDER_BYTES {
+            return Err("preorder file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-preorder v1") {
             return Err("preorder file has an unknown header".into());
@@ -676,11 +681,7 @@ impl PreorderBook {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace(',', "%2C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_comma_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -720,6 +721,26 @@ pub fn load_preorder(dir: &Path) -> Result<Option<PreorderBook>, String> {
 
 pub fn save_preorder(dir: &Path, book: &PreorderBook) -> Result<PathBuf, String> {
     book.validate()?;
+    // Round-trip guard: validate() caps counts/fields, not
+    // encoded length, and spec-encoded fields containing
+    // '|' pass validate but fail decode. Never replace a
+    // good file with one the loader would refuse.
+    // Equality alone can be semantic (a version spelled
+    // 1.2 vs 1.2.0), so also require the byte fixed
+    // point, and write this checked `encoded` binding
+    // exactly rather than re-encoding at write time.
+    let encoded = book.encode();
+    if encoded.len() > MAX_PREORDER_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_PREORDER_BYTES}-byte load cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
+    match PreorderBook::decode(&encoded) {
+        Ok(round_trip) if round_trip == *book && round_trip.encode() == encoded => {}
+        Ok(_) => return Err("book does not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("book is invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = preorder_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -746,8 +767,7 @@ pub fn save_preorder(dir: &Path, book: &PreorderBook) -> Result<PathBuf, String>
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -838,5 +858,55 @@ mod tests {
             assert!(save_preorder(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        // One byte over the loader bound: refused by name
+        // before any header/record scanning, however the
+        // payload is framed.
+        let over = "x".repeat(MAX_PREORDER_BYTES + 1);
+        assert_eq!(
+            PreorderBook::decode(&over).unwrap_err(),
+            "preorder file is too large"
+        );
+        // Exactly at the bound is not a size refusal (it
+        // still fails as malformed content).
+        let at = "x".repeat(MAX_PREORDER_BYTES);
+        assert_ne!(
+            PreorderBook::decode(&at).unwrap_err(),
+            "preorder file is too large"
+        );
+    }
+    #[test]
+    fn chief1441_validate_duplicate_live_and_offer_lookup() {
+        let mut book = PreorderBook::demo();
+        book.validate().unwrap();
+        // Duplicate live reservation (case-variant app id)
+        // refuses before per-reservation validation.
+        if let Some(r) = book
+            .reservations
+            .iter()
+            .find(|r| r.state == ReservationState::Reserved)
+            .cloned()
+        {
+            let mut dup = r.clone();
+            dup.app_id = dup.app_id.to_ascii_uppercase();
+            book.reservations.push(dup);
+            assert!(book
+                .validate()
+                .unwrap_err()
+                .contains("duplicate live reservations"));
+        }
+    }
+
+    #[test]
+    fn chief1111_deposit_over_price_refuses_not_wraps() {
+        let mut book = PreorderBook::demo();
+        book.offers[0].deposit_cents = book.offers[0].price_cents + 1;
+        let app = book.offers[0].app_id.clone();
+        let reservations_before = book.reservations.len();
+        assert!(book.reserve(&app, "standard", false).is_err());
+        assert_eq!(book.reservations.len(), reservations_before);
+        assert!(book.release_plan(&app, "2026-12-28").is_err());
     }
 }

@@ -14,6 +14,7 @@
 //! beside one job; symlink / corrupt / oversized files are
 //! refused and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -284,17 +285,16 @@ impl EncryptionAuditBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} audit entries; refusing"));
         }
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for entry in &self.entries {
             entry.validate()?;
             let key = entry.job.to_ascii_lowercase();
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!(
                     "encryption audit job {:?} repeats; refusing a duplicate",
                     entry.job
                 ));
             }
-            seen.push(key);
         }
         Ok(())
     }
@@ -457,6 +457,14 @@ impl EncryptionAuditBook {
     }
 
     pub fn decode(text: &str) -> Result<EncryptionAuditBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_ENCRYPTION_AUDIT_BYTES {
+            return Err("encryption-audit file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-backup-encryption-audit v1") {
             return Err("encryption audit file has an unknown header".into());
@@ -622,6 +630,13 @@ pub fn save_encryption_audit(dir: &Path, book: &EncryptionAuditBook) -> Result<P
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err =
+            EncryptionAuditBook::decode(&"x".repeat(MAX_ENCRYPTION_AUDIT_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]

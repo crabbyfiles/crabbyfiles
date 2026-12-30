@@ -27,6 +27,8 @@
 //! may not escape the extension root, and every size/count is
 //! capped. Caps are subset limits, not spec behaviour.
 
+use std::collections::BTreeSet;
+
 use crate::url::{parse_absolute, ParsedUrl};
 
 /// Largest manifest accepted. Real manifests are a few KiB;
@@ -204,6 +206,10 @@ impl<'a> JsonParser<'a> {
     fn object(&mut self, depth: usize, path: &str) -> Result<Json, String> {
         self.pos += 1; // {
         let mut pairs: Vec<(String, Json)> = Vec::new();
+        // Seen keys indexed, so duplicate detection is a set
+        // lookup per key instead of a scan of every prior key
+        // (quadratic on a hostile many-key object).
+        let mut seen: BTreeSet<String> = BTreeSet::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -225,7 +231,7 @@ impl<'a> JsonParser<'a> {
             }
             let child = format!("{path}.{key}");
             let value = self.value(depth + 1, &child)?;
-            if pairs.iter().any(|(k, _)| *k == key) {
+            if seen.contains(&key) {
                 self.diagnostics.push(Diagnostic {
                     severity: Severity::Error,
                     path: child,
@@ -236,6 +242,7 @@ impl<'a> JsonParser<'a> {
                     ),
                 });
             } else {
+                seen.insert(key.clone());
                 pairs.push((key, value));
             }
             self.skip_ws();
@@ -346,10 +353,21 @@ impl<'a> JsonParser<'a> {
                 0x00..=0x1F => return Err(self.err("unescaped control character in string")),
                 _ => {
                     // Copy one UTF-8 scalar; the input is &str, so
-                    // sequences are already valid.
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                    // sequences are already valid. Decode only
+                    // that scalar's bytes: validating the whole
+                    // remaining input per char made a near-cap
+                    // string in a large manifest/ruleset
+                    // quadratic in input size.
+                    let width = match byte {
+                        0x00..=0x7f => 1,
+                        0xc0..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        _ => 4,
+                    };
+                    let end = (self.pos + width).min(self.bytes.len());
+                    let text = std::str::from_utf8(&self.bytes[self.pos..end])
                         .map_err(|_| self.err("invalid UTF-8"))?;
-                    let ch = rest
+                    let ch = text
                         .chars()
                         .next()
                         .ok_or_else(|| self.err("unterminated string"))?;
@@ -483,7 +501,7 @@ pub fn parse_match_pattern(raw: &str) -> Result<MatchPattern, String> {
     if raw.is_empty() {
         return Err("match pattern is empty".into());
     }
-    if raw.chars().count() > 2048 {
+    if raw.chars().take(2048 + 1).count() > 2048 {
         return Err("match pattern past the length cap".into());
     }
     if raw == "<all_urls>" {
@@ -1118,7 +1136,7 @@ pub(crate) fn validate_resource_path(raw: &str) -> Result<String, String> {
     if raw.is_empty() {
         return Err("resource path is empty".into());
     }
-    if raw.chars().count() > 1024 {
+    if raw.chars().take(1024 + 1).count() > 1024 {
         return Err("resource path past the length cap".into());
     }
     if raw.starts_with('/') || raw.starts_with('\\') {
@@ -1617,13 +1635,13 @@ pub fn parse_manifest(input: &str) -> ManifestReport {
     if m.name.trim().is_empty() {
         v.error("$.name", "\"name\" must not be empty");
     }
-    if m.name.chars().count() > 45 && msg_placeholders(&m.name).is_empty() {
+    if m.name.chars().take(45 + 1).count() > 45 && msg_placeholders(&m.name).is_empty() {
         v.warn("$.name", "name is over the 45-character store limit");
     }
     check_i18n(&mut v, &m.name.clone(), "$.name", has_locale);
     m.short_name = v.string_field(&root, "short_name", "$", false);
     if let Some(short) = &m.short_name {
-        if short.chars().count() > 12 && msg_placeholders(short).is_empty() {
+        if short.chars().take(12 + 1).count() > 12 && msg_placeholders(short).is_empty() {
             v.warn(
                 "$.short_name",
                 "short_name is over the recommended 12 characters",
@@ -1633,7 +1651,9 @@ pub fn parse_manifest(input: &str) -> ManifestReport {
     }
     m.description = v.string_field(&root, "description", "$", false);
     if let Some(description) = &m.description {
-        if description.chars().count() > 132 && msg_placeholders(description).is_empty() {
+        if description.chars().take(132 + 1).count() > 132
+            && msg_placeholders(description).is_empty()
+        {
             v.warn(
                 "$.description",
                 "description is over the 132-character store limit",
@@ -2100,7 +2120,7 @@ pub fn parse_manifest(input: &str) -> ManifestReport {
         for (name, spec) in pairs.iter().take(MAX_COMMANDS) {
             let path = format!("$.commands.{name}");
             if name.is_empty()
-                || name.chars().count() > 128
+                || name.chars().take(128 + 1).count() > 128
                 || name.chars().any(|c| c.is_control() || c.is_whitespace())
             {
                 v.error(&path, "command name must be one word of at most 128 chars");
@@ -2128,7 +2148,7 @@ pub fn parse_manifest(input: &str) -> ManifestReport {
             }
             def.description = v.string_field(spec, "description", &path, false);
             if let Some(desc) = &def.description {
-                if desc.chars().count() > 512 || desc.chars().any(char::is_control) {
+                if desc.chars().take(512 + 1).count() > 512 || desc.chars().any(char::is_control) {
                     v.error(
                         &format!("{path}.description"),
                         "command description past the length cap or carries controls",
@@ -2760,5 +2780,52 @@ mod tests {
         assert!(!report.is_valid());
         assert!(report.manifest.unwrap().permissions.len() <= MAX_PERMISSIONS);
         assert!(report.diagnostics.len() <= MAX_DIAGNOSTICS + 1);
+    }
+
+    #[test]
+    fn chief0541_long_strings_and_many_keys_stay_linear() {
+        // Regression: string() revalidated the whole remaining
+        // input with from_utf8 for every char, and duplicate-key
+        // detection scanned every prior key, so a hostile
+        // near-cap manifest/ruleset was quadratic in input size.
+        // Eight near-cap strings (~480 KiB total) plus a
+        // 4,000-key object must parse in one linear pass, keep
+        // multi-byte chars intact, and keep first-value-wins
+        // duplicate semantics.
+        let long = format!("\u{e9}{}", "a".repeat(60_000));
+        let mut json = String::from("{");
+        for i in 0..8 {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!("\"s{i}\":\"{long}\""));
+        }
+        json.push('}');
+        let (value, diagnostics) = parse_json(&json).expect("long strings parse");
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let obj = value.as_obj().expect("object");
+        assert_eq!(obj.len(), 8);
+        assert!(obj[0].1.as_str().unwrap().starts_with('\u{e9}'));
+        assert_eq!(obj[0].1.as_str().unwrap().chars().count(), 60_001);
+
+        let mut json = String::from("{");
+        for i in 0..4_000 {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!("\"k{i}\":{i}"));
+        }
+        json.push_str(",\"k0\":999}");
+        let (value, diagnostics) = parse_json(&json).expect("many keys parse");
+        let obj = value.as_obj().expect("object");
+        assert_eq!(obj.len(), 4_000);
+        // First value wins; the duplicate is an error diagnostic.
+        assert_eq!(obj[0].1, Json::Num("0".into()));
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("duplicate key")),
+            "{diagnostics:?}"
+        );
     }
 }

@@ -242,9 +242,9 @@ impl WidgetConfig {
     /// smuggle terminal escapes or direction-spoofing text onto
     /// a card, into the audit log, or back into the store.
     pub fn sanitised(mut self) -> Self {
-        self.title = cap(&clean_line(self.title.trim()), MAX_TITLE_CHARS);
-        self.location = cap(&clean_line(self.location.trim()), MAX_LOCATION_CHARS);
-        self.note = cap(&clean_note(self.note.trim()), MAX_NOTE_CHARS);
+        self.title = clean_line_capped(&self.title, MAX_TITLE_CHARS);
+        self.location = clean_line_capped(&self.location, MAX_LOCATION_CHARS);
+        self.note = clean_note_capped(&self.note, MAX_NOTE_CHARS);
         // Filter junk before capping (proof17): empty/spoof
         // to-dos must not consume the budget and hide real
         // ones, however many precede them. Stops once the
@@ -261,6 +261,55 @@ impl WidgetConfig {
         }
         self.todos = kept;
         self
+    }
+
+    /// Borrowed form of [`Self::sanitised_for_kind`]: builds
+    /// the capped config from `&self` without cloning a
+    /// forged megabyte title/note/to-do list first (the
+    /// cleaners scan a bounded prefix and cap output).
+    pub(crate) fn sanitised_borrowed(&self, kind: WidgetKind) -> Self {
+        let mut kept: Vec<TodoItem> = Vec::new();
+        if kind == WidgetKind::Notes {
+            for t in &self.todos {
+                let text = sanitised_todo_text(&t.text);
+                if !text.is_empty() {
+                    kept.push(TodoItem { text, done: t.done });
+                    if kept.len() >= MAX_TODOS {
+                        break;
+                    }
+                }
+            }
+        }
+        let defaults = WidgetConfig::for_kind(kind);
+        Self {
+            title: clean_line_capped(&self.title, MAX_TITLE_CHARS),
+            hour12: if kind == WidgetKind::Clock {
+                self.hour12
+            } else {
+                defaults.hour12
+            },
+            show_seconds: if kind == WidgetKind::Clock {
+                self.show_seconds
+            } else {
+                defaults.show_seconds
+            },
+            location: if kind == WidgetKind::Weather {
+                clean_line_capped(&self.location, MAX_LOCATION_CHARS)
+            } else {
+                defaults.location
+            },
+            units_celsius: if kind == WidgetKind::Weather {
+                self.units_celsius
+            } else {
+                defaults.units_celsius
+            },
+            note: if kind == WidgetKind::Notes {
+                clean_note_capped(&self.note, MAX_NOTE_CHARS)
+            } else {
+                defaults.note
+            },
+            todos: kept,
+        }
     }
 
     /// Sanitised with kind relevance: fields a kind cannot
@@ -289,25 +338,33 @@ impl WidgetConfig {
 /// or agent/screen-reader labels: same cleaning and cap the
 /// store/agent paths apply via `WidgetConfig::sanitised`.
 pub fn sanitise_title(title: &str) -> String {
-    cap(&clean_line(title.trim()), MAX_TITLE_CHARS)
+    clean_line_capped(title, MAX_TITLE_CHARS)
 }
 
 /// Cleaned/capped form of one to-do's text: the single
 /// definition persistence, the board and the agent API's
 /// verbatim-or-refuse check all share.
 pub(crate) fn sanitised_todo_text(text: &str) -> String {
-    cap(&clean_line(text.trim()), MAX_TODO_CHARS)
+    clean_line_capped(text, MAX_TODO_CHARS)
 }
 
+/// Examined-char budget for the capped cleaners below
+/// (media-text pattern): the output cap alone still walked
+/// and allocated the whole hostile field before `cap` cut
+/// it down. 16k examined chars is a generous junk-prefix
+/// budget for a 48-280 char field.
+/// Cap an already-cleaned short string (duplicate-title
+/// base), trimming whitespace the cut exposes (proof20).
 fn cap(s: &str, max_chars: usize) -> String {
-    // Trim trailing whitespace the cut may expose, so
-    // sanitising is idempotent: a capped title ending in a
-    // space failed validate() as "not sanitised" (proof20).
     s.chars()
         .take(max_chars)
         .collect::<String>()
         .trim_end()
         .to_string()
+}
+
+fn scan_budget(max_chars: usize) -> usize {
+    max_chars.saturating_mul(4).saturating_add(64).max(16_384)
 }
 
 /// Field caps, shared by persistence and the agent API.
@@ -340,30 +397,63 @@ fn is_forbidden_text_char(c: char) -> bool {
         | '\u{e0100}'..='\u{e01ef}')
 }
 
-fn clean_line(s: &str) -> String {
-    // Invisible format payload is stripped (joining the word it
-    // split); real separators (controls, line/paragraph breaks)
-    // become a word break.
-    s.chars()
-        .filter_map(|c| {
-            if matches!(c, '\u{2028}' | '\u{2029}') || c.is_control() {
-                Some(' ')
-            } else if is_forbidden_text_char(c) {
-                None
-            } else {
-                Some(c)
+/// Cleaned single line, capped at `max_chars` in the same
+/// bounded pass (was: clean the whole field into a fresh
+/// String + word Vec, then cap). Invisible format payload
+/// is stripped (joining the word it split); real separators
+/// (controls, line/paragraph breaks, whitespace runs) become
+/// one word break. Trailing whitespace the cut exposes is
+/// trimmed, so sanitising stays idempotent (proof20).
+fn clean_line_capped(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut out_chars = 0usize;
+    let mut pending_space = false;
+    for c in s.chars().take(scan_budget(max_chars)) {
+        if matches!(c, '\u{2028}' | '\u{2029}') || c.is_control() || c.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if is_forbidden_text_char(c) {
+            continue;
+        }
+        if pending_space {
+            if out_chars >= max_chars {
+                break;
             }
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+            out.push(' ');
+            out_chars += 1;
+            pending_space = false;
+        }
+        if out_chars >= max_chars {
+            break;
+        }
+        out.push(c);
+        out_chars += 1;
+    }
+    out.trim_end().to_string()
 }
 
-fn clean_note(s: &str) -> String {
-    s.chars()
-        .filter(|c| *c == '\n' || *c == '\t' || !is_forbidden_text_char(*c))
-        .collect()
+/// Cleaned note (newlines/tabs kept), capped in the same
+/// bounded pass as [`clean_line_capped`].
+fn clean_note_capped(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut out_chars = 0usize;
+    for c in s.chars().take(scan_budget(max_chars)) {
+        // Leading whitespace is trimmed (the old pre-trim,
+        // now inside the budget); interior newlines/tabs stay.
+        if out.is_empty() && c.is_whitespace() {
+            continue;
+        }
+        if c != '\n' && c != '\t' && is_forbidden_text_char(c) {
+            continue;
+        }
+        if out_chars >= max_chars {
+            break;
+        }
+        out.push(c);
+        out_chars += 1;
+    }
+    out.trim_end().to_string()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1495,5 +1585,42 @@ mod proof24_tests {
             board.move_by(id, 1).is_err(),
             "move_by acted on ambiguous twin"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof1711_tests {
+    use super::*;
+
+    #[test]
+    fn proof1711_sanitise_bounded_scan() {
+        // Hostile fields are cleaned+capped in one bounded
+        // pass: huge bodies, whitespace prefixes and spoof
+        // prefixes neither allocate whole nor hide the cap.
+        let cfg = WidgetConfig {
+            title: format!("{}Real Title{}", " ".repeat(100), "x".repeat(100_000)),
+            location: format!("{}Oslo", "\u{202e}".repeat(100)),
+            note: format!("\n\n  first\nsecond{}", "y".repeat(100_000)),
+            todos: vec![TodoItem {
+                text: format!("{}task", "\u{200b}".repeat(100)),
+                done: false,
+            }],
+            ..WidgetConfig::default()
+        }
+        .sanitised();
+        assert!(
+            cfg.title.chars().count() <= MAX_TITLE_CHARS,
+            "{:?}",
+            cfg.title
+        );
+        assert!(cfg.title.starts_with("Real Title"), "{:?}", cfg.title);
+        assert_eq!(cfg.location, "Oslo");
+        assert!(cfg.note.starts_with("first\nsecond"), "{:?}", cfg.note);
+        assert!(cfg.note.chars().count() <= MAX_NOTE_CHARS);
+        assert_eq!(cfg.todos[0].text, "task");
+        // Idempotent, including the leading-space note shape.
+        let again = cfg.clone().sanitised();
+        assert_eq!(again, cfg);
+        assert_eq!(sanitise_title(&" ".repeat(100_000)), "");
     }
 }

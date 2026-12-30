@@ -189,46 +189,20 @@ fn check_offset(offset_secs: i64) -> DeferResult<()> {
 /// Days since 1970-01-01 for a proleptic Gregorian date
 /// (Howard Hinnant's algorithm; exact for all inputs here).
 pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = i64::from((month + 9) % 12);
-    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    foundation::time::days_from_civil_any_month(year, month, day)
 }
 
 /// Inverse of [`days_from_civil`]: `(year, month, day)`.
 pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if month <= 2 { y + 1 } else { y }, month, day)
+    foundation::time::civil_from_days(days)
 }
 
 pub fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    foundation::time::is_leap_year(year)
 }
 
 pub fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
+    foundation::time::days_in_month(year, month)
 }
 
 /// Monday-first weekday for a day count (1970-01-01 was Thursday,
@@ -1813,13 +1787,29 @@ impl DeferralQueue {
 
     /// Same-target entries pending as both kinds.
     pub fn conflicts(&self) -> Vec<QueueConflict> {
+        // Group pending sends by target once: rescanning
+        // (and reallocating) the pending list per snooze
+        // was quadratic in queue size. Output order is
+        // unchanged: snoozes in queue order, then their
+        // sends in queue order.
+        let pending = self.pending();
+        let mut sends_by_target: std::collections::HashMap<&str, Vec<&DeferralEntry>> =
+            std::collections::HashMap::new();
+        for send in &pending {
+            if send.kind == DeferKind::SendLater {
+                sends_by_target
+                    .entry(send.target_id.as_str())
+                    .or_default()
+                    .push(send);
+            }
+        }
         let mut out = Vec::new();
-        for snooze in self.pending() {
+        for snooze in &pending {
             if snooze.kind != DeferKind::Snooze {
                 continue;
             }
-            for send in self.pending() {
-                if send.kind == DeferKind::SendLater && send.target_id == snooze.target_id {
+            if let Some(sends) = sends_by_target.get(snooze.target_id.as_str()) {
+                for send in sends {
                     out.push(QueueConflict {
                         target_id: snooze.target_id.clone(),
                         snooze_entry_id: snooze.id.clone(),
@@ -2723,6 +2713,56 @@ mod tests {
     }
 
     #[test]
+    fn chief0641_conflicts_grouped_order_preserved() {
+        // Grouped-by-target conflicts keep the old output
+        // order: snoozes in queue order, each with its
+        // sends in queue order; cancelled entries excluded.
+        let now = 1_797_595_200;
+        let mut q = DeferralQueue::new();
+        // Entries pushed directly: enqueue reschedules a
+        // same target+kind pair, but a loaded/merged queue
+        // can hold several, and conflicts() must report
+        // every pair in queue order.
+        for (seq, (id, target, kind)) in [
+            ("d1", "m2", DeferKind::SendLater),
+            ("s1", "m1", DeferKind::Snooze),
+            ("d2", "m1", DeferKind::SendLater),
+            ("s2", "m2", DeferKind::Snooze),
+            ("d3", "m1", DeferKind::SendLater),
+            ("s3", "m1", DeferKind::Snooze),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            q.entries.push(DeferralEntry {
+                id: id.into(),
+                target_id: target.into(),
+                kind,
+                due_unix: now + 3_600,
+                priority: DeferPriority::Normal,
+                created_unix: now,
+                seq: seq as u64,
+                state: DeferState::Pending,
+            });
+        }
+        let pairs: Vec<(String, String)> = q
+            .conflicts()
+            .iter()
+            .map(|c| (c.snooze_entry_id.clone(), c.send_entry_id.clone()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("s1".into(), "d2".into()),
+                ("s1".into(), "d3".into()),
+                ("s2".into(), "d1".into()),
+                ("s3".into(), "d2".into()),
+                ("s3".into(), "d3".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn queue_bursts_serialize_and_existing_queues() {
         let now = 1_797_595_200;
         let mut q = DeferralQueue::new();
@@ -2764,5 +2804,16 @@ mod tests {
         let unified = DeferralQueue::from_existing(&snoozed, &scheduled);
         let order: Vec<&str> = unified.pending().iter().map(|e| e.id.as_str()).collect();
         assert_eq!(order, vec!["send:draft1", "snooze:m1"]);
+    }
+
+    #[test]
+    fn delegated_days_in_month_pins_leap_and_invalid_months() {
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(days_in_month(1900, 2), 28);
+        assert_eq!(days_in_month(2000, 2), 29);
+        assert_eq!(days_in_month(2026, 4), 30);
+        assert_eq!(days_in_month(2026, 12), 31);
+        assert_eq!(days_in_month(2026, 0), 0);
+        assert_eq!(days_in_month(2026, 13), 0);
     }
 }

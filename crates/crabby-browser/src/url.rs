@@ -506,7 +506,7 @@ fn modifier_letter_ascii(c: char) -> Option<char> {
 /// layer of encoding stays encoded and is refused later
 /// by `host_is_valid`. Bracketed IPv6 hosts never pass
 /// through here (a `%` there is a zone id).
-fn decode_host_spelling(host: &str) -> Option<String> {
+pub(crate) fn decode_host_spelling(host: &str) -> Option<String> {
     let bytes = host.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;

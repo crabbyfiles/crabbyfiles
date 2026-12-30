@@ -1984,13 +1984,7 @@ pub struct CertTime {
 }
 
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
-    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    crate::time::days_from_civil(year, month, day)
 }
 
 fn parse_cert_time(der: &Der) -> Result<CertTime> {
@@ -2579,12 +2573,7 @@ pub fn verify_hostname(cert: &Certificate, hostname: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn unhex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
+    use crate::text::unhex;
     fn arr32(s: &str) -> [u8; 32] {
         unhex(s).try_into().unwrap()
     }

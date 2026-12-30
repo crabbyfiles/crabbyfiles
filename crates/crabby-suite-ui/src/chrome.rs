@@ -50,7 +50,24 @@ pub fn status_h() -> f32 {
 /// arithmetic apps spelled locally (status/title/row
 /// heights in archive, notes, store, pdf, task-manager).
 pub fn density_scaled(value: f32, canonical: f32, metric: f32) -> f32 {
-    value / canonical * metric
+    // Fail closed like every token helper: a NaN/inf/negative
+    // input (or a zero canonical divisor) must not mint
+    // non-finite or negative geometry for callers to lay out.
+    if !value.is_finite()
+        || !canonical.is_finite()
+        || !metric.is_finite()
+        || value < 0.0
+        || canonical <= 0.0
+        || metric < 0.0
+    {
+        return 0.0;
+    }
+    let scaled = value / canonical * metric;
+    if scaled.is_finite() && scaled >= 0.0 {
+        scaled
+    } else {
+        0.0
+    }
 }
 
 /// Typography scale (`type.*` tokens, logical px): `DISPLAY` =
@@ -206,11 +223,16 @@ pub fn hex(v: u32) -> Color {
 }
 
 pub fn theme_from_str(s: &str) -> Option<ThemeKind> {
-    match s.to_ascii_lowercase().as_str() {
-        "light" => Some(ThemeKind::Light),
-        "dark" => Some(ThemeKind::Dark),
-        "glass" => Some(ThemeKind::Glass),
-        _ => None,
+    // Case-insensitive compare without lowercasing (and
+    // allocating) a hostile megabyte-long "theme name" first.
+    if s.eq_ignore_ascii_case("light") {
+        Some(ThemeKind::Light)
+    } else if s.eq_ignore_ascii_case("dark") {
+        Some(ThemeKind::Dark)
+    } else if s.eq_ignore_ascii_case("glass") {
+        Some(ThemeKind::Glass)
+    } else {
+        None
     }
 }
 
@@ -239,7 +261,12 @@ pub(crate) fn is_spoof_char(c: char) -> bool {
 /// newline become a space so words do not fuse), bounded so a
 /// hostile label is not a memory sink.
 pub(crate) fn sanitize_at_text(s: &str) -> String {
+    // Bounded scan (media-text pattern): the 512-char output
+    // cap alone still walked an unbounded spoof-char prefix
+    // looking for kept characters. 16k examined chars is a
+    // generous junk-prefix budget for a label.
     s.chars()
+        .take(16_384)
         .filter_map(|c| match c {
             '\t' | '\n' | '\r' => Some(' '),
             c if is_spoof_char(c) => None,
@@ -295,32 +322,30 @@ impl Text {
         self.font.is_some()
     }
     pub fn width(&self, s: &str, size: f32) -> f32 {
-        // Invalid sizes measure as zero rather than NaN/negative
-        // widths that slip past every `<= max` fit guard.
-        if !valid_text_size(size) {
-            return 0.0;
-        }
-        let size = size * crate::density::current().text();
-        let w = self
-            .font
-            .as_ref()
-            .map(|f| f.measure(s, size))
-            .unwrap_or(s.len() as f32 * size * 0.55);
-        // A hostile string/font metric must not hand callers an
-        // infinite or NaN width to lay out against.
-        if w.is_finite() {
-            w.clamp(0.0, 10_000_000.0)
-        } else {
-            0.0
-        }
+        self.width_inner(s, size, false)
     }
     /// Measured width in the weight it will be drawn in
     /// (semibold is wider; fitting bold labels against regular
     /// metrics overflowed button padding).
     pub fn width_styled(&self, s: &str, size: f32, bold: bool) -> f32 {
+        self.width_inner(s, size, bold)
+    }
+    fn width_inner(&self, s: &str, size: f32, bold: bool) -> f32 {
+        // Invalid sizes measure as zero rather than NaN/negative
+        // widths that slip past every `<= max` fit guard.
         if !valid_text_size(size) {
             return 0.0;
         }
+        // Bounded scan, matching the draw/fit glyph cap: text
+        // past 16,384 chars cannot be painted, and measuring
+        // a hostile megabyte label whole (per row, per frame)
+        // is unbounded work. Past the cap the width saturates
+        // at the clamp instead of under-reporting a prefix.
+        const MAX_WIDTH_SCAN_CHARS: usize = 16_384;
+        let s = match s.char_indices().nth(MAX_WIDTH_SCAN_CHARS) {
+            Some(_) => return 10_000_000.0,
+            None => s,
+        };
         let size = size * crate::density::current().text();
         let font = if bold {
             self.font_bold.as_ref().or(self.font.as_ref())
@@ -330,6 +355,8 @@ impl Text {
         let w = font
             .map(|f| f.measure(s, size))
             .unwrap_or(s.len() as f32 * size * 0.55);
+        // A hostile string/font metric must not hand callers an
+        // infinite or NaN width to lay out against.
         if w.is_finite() {
             w.clamp(0.0, 10_000_000.0)
         } else {
@@ -423,17 +450,24 @@ impl Text {
                 continue;
             }
             let key = (ch, (ds * 16.0).round() as u32, real_bold);
-            if cache.len() >= 4096 && !cache.contains_key(&key) {
-                // Bound the glyph cache: hostile text at many
-                // sizes must not grow it for the process life.
-                cache.clear();
-            }
-            let (bmp, adv) = cache.entry(key).or_insert_with(|| {
+            // Bound the glyph cache without clear-all thrash:
+            // past 4,096 distinct glyphs the working set used
+            // to be evicted whole on every draw, so nothing
+            // ever hit. Overflow glyphs rasterize uncached.
+            let overflow;
+            let (bmp, adv) = if cache.len() >= 4096 && !cache.contains_key(&key) {
                 let gid = font.glyph_id(ch);
                 let adv = font.advance(gid) * size / font.units_per_em() as f32;
-                (font.rasterize(gid, ds), adv)
-            });
-            let adv = *adv;
+                overflow = (font.rasterize(gid, ds), adv);
+                (&overflow.0, overflow.1)
+            } else {
+                let (bmp, adv) = cache.entry(key).or_insert_with(|| {
+                    let gid = font.glyph_id(ch);
+                    let adv = font.advance(gid) * size / font.units_per_em() as f32;
+                    (font.rasterize(gid, ds), adv)
+                });
+                (&*bmp, *adv)
+            };
             p.glyph_at(
                 bmp,
                 pen + bmp.left as f32 / k,
@@ -456,69 +490,59 @@ impl Text {
     }
     /// Truncate with an ellipsis to fit `max` logical pixels.
     pub fn fit(&self, s: &str, size: f32, max: f32) -> String {
+        self.fit_inner(s, size, max, false)
+    }
+    /// [`Text::fit`] in the drawn weight.
+    pub fn fit_styled(&self, s: &str, size: f32, max: f32, bold: bool) -> String {
+        self.fit_inner(s, size, max, bold)
+    }
+    fn fit_inner(&self, s: &str, size: f32, max: f32, bold: bool) -> String {
         if !valid_text_size(size) || !max.is_finite() || max <= 0.0 {
             return String::new();
         }
-        if self.width(s, size) <= max {
+        // Incremental widths in one bounded pass: measuring
+        // the whole string up front (then re-measuring per
+        // char) made fit scan a hostile label end to end even
+        // when the box only had room for a few glyphs, and
+        // fit runs per row label per frame. Advance widths
+        // sum (no kerning in `measure`), so this matches.
+        // The scan cap matches the draw glyph cap: text past
+        // it cannot be painted anyway, so it truncates with
+        // an ellipsis instead of being measured forever.
+        const MAX_FIT_SCAN_CHARS: usize = 16_384;
+        let ellipsis_w = self.width_styled("…", size, bold);
+        let mut total_w = 0.0f32;
+        // Byte end of the longest prefix that still leaves
+        // room for the ellipsis (candidate char accounted:
+        // checking only `prefix + ellipsis` after the fact
+        // let the fitted string overflow by one glyph).
+        let mut fit_end = 0usize;
+        let mut overflow = false;
+        for (examined, (i, ch)) in s.char_indices().enumerate() {
+            if examined >= MAX_FIT_SCAN_CHARS {
+                overflow = true;
+                break;
+            }
+            let mut buf = [0u8; 4];
+            let ch_w = self.width_styled(ch.encode_utf8(&mut buf), size, bold);
+            if total_w + ch_w + ellipsis_w <= max {
+                fit_end = i + ch.len_utf8();
+            }
+            total_w += ch_w;
+            if total_w > max {
+                overflow = true;
+                break;
+            }
+        }
+        if !overflow {
             return s.into();
         }
         // The ellipsis itself must fit; a box narrower than it
         // gets no text rather than an overflowing glyph.
-        if self.width("…", size) > max {
+        if ellipsis_w > max {
             return String::new();
         }
-        // Incremental widths: re-measuring the whole trial
-        // string per char made fit O(n^2) cmap lookups, and
-        // fit runs per row label per frame. Advance widths
-        // sum (no kerning in `measure`), so this matches.
-        // Account for the candidate char too: checking only
-        // `out + ellipsis` let the fitted string overflow its
-        // box by one glyph (visual QA, v0.2 prep).
-        let ellipsis_w = self.width("…", size);
-        let mut out = String::new();
-        let mut out_w = 0.0f32;
-        for ch in s.chars() {
-            let mut buf = [0u8; 4];
-            let ch_w = self.width(ch.encode_utf8(&mut buf), size);
-            if out_w + ch_w + ellipsis_w > max {
-                break;
-            }
-            out_w += ch_w;
-            out.push(ch);
-        }
-        out.push('…');
-        out
-    }
-    /// [`Text::fit`] in the drawn weight.
-    pub fn fit_styled(&self, s: &str, size: f32, max: f32, bold: bool) -> String {
-        if !bold || self.font_bold.is_none() {
-            return self.fit(s, size, max);
-        }
-        if !valid_text_size(size) || !max.is_finite() || max <= 0.0 {
-            return String::new();
-        }
-        if self.width_styled(s, size, true) <= max {
-            return s.into();
-        }
-        if self.width_styled("…", size, true) > max {
-            return String::new();
-        }
-        // Incremental widths, exactly as `fit`: advance widths
-        // sum (no kerning in `measure`).
-        let ellipsis_w = self.width_styled("…", size, true);
-        let mut out = String::new();
-        let mut out_w = 0.0f32;
-        for ch in s.chars() {
-            let mut buf = [0u8; 4];
-            let ch_w = self.width_styled(ch.encode_utf8(&mut buf), size, true);
-            if out_w + ch_w + ellipsis_w > max {
-                break;
-            }
-            out_w += ch_w;
-            out.push(ch);
-        }
-        out.push('…');
-        out
+        format!("{}…", &s[..fit_end])
     }
     /// Draw `s` truncated with an ellipsis to fit `max` logical
     /// pixels ([`Text::fit`] + [`Text::draw`], the per-app
@@ -547,57 +571,96 @@ impl Text {
         // Caller-supplied cap, bounded: wrap output is lines of
         // UI text, not an allocation licence.
         let max_lines = max_lines.min(1024);
+        // Bounded input scan: output is at most 1024 lines, so
+        // examining unbounded input (a megabyte of spaces, one
+        // gigantic word in a gigantic box) is hostile work.
+        // Past the cap the text is truncated and the last kept
+        // line is ellipsis-marked, like the line cap.
+        const MAX_WRAP_SCAN_CHARS: usize = 131_072;
+        let (s, mut truncated) = match s.char_indices().nth(MAX_WRAP_SCAN_CHARS) {
+            Some((byte, _)) => (&s[..byte], true),
+            None => (s, false),
+        };
+        let space_w = self.width(" ", size);
+        // Width of `word`, stopping as soon as it exceeds
+        // `max_w` (the exact excess is never needed). Advance
+        // widths sum, as in `fit`.
+        let word_width = |word: &str| -> f32 {
+            let mut w = 0.0f32;
+            for ch in word.chars() {
+                let mut buf = [0u8; 4];
+                w += self.width(ch.encode_utf8(&mut buf), size);
+                if w > max_w {
+                    break;
+                }
+            }
+            w
+        };
         // One sentinel line past the cap proves content was
         // dropped, so the kept last line can be ellipsis-marked.
         let mut lines: Vec<String> = Vec::new();
-        for para in s.split('\n') {
+        'paras: for para in s.split('\n') {
             let mut cur = String::new();
+            let mut cur_w = 0.0f32;
             for word in para.split_whitespace() {
+                let mut word = word;
+                let mut word_w = word_width(word);
                 // A single word wider than the box (paths, URLs,
                 // hashes) is hard-broken across lines instead of
                 // overflowing the card/dialog (visual QA, v0.2).
-                let mut word = word;
-                while self.width(word, size) > max_w && max_w > 0.0 {
+                // Incremental head widths: cloning and
+                // re-measuring the growing head per char made
+                // this quadratic in the word length.
+                while word_w > max_w {
+                    let mut head_w = 0.0f32;
+                    let mut head_end = 0usize;
+                    for (i, ch) in word.char_indices() {
+                        let mut buf = [0u8; 4];
+                        let ch_w = self.width(ch.encode_utf8(&mut buf), size);
+                        if head_w + ch_w > max_w {
+                            break;
+                        }
+                        head_w += ch_w;
+                        head_end = i + ch.len_utf8();
+                    }
+                    if head_end == 0 {
+                        // One glyph wider than the box: keep the
+                        // word whole on its own line (below).
+                        break;
+                    }
                     if !cur.is_empty() {
                         lines.push(std::mem::take(&mut cur));
+                        cur_w = 0.0;
                         if lines.len() > max_lines {
-                            break;
+                            break 'paras;
                         }
                     }
-                    let mut head = String::new();
-                    for ch in word.chars() {
-                        let mut trial = head.clone();
-                        trial.push(ch);
-                        if self.width(&trial, size) > max_w {
-                            break;
-                        }
-                        head.push(ch);
-                    }
-                    if head.is_empty() {
-                        break;
-                    }
-                    let rest = &word[head.len()..];
-                    lines.push(head);
-                    word = rest;
+                    lines.push(word[..head_end].to_string());
+                    word = &word[head_end..];
                     if lines.len() > max_lines {
-                        break;
+                        break 'paras;
                     }
+                    word_w = word_width(word);
                 }
-                if lines.len() > max_lines {
-                    break;
-                }
-                let trial = if cur.is_empty() {
-                    word.to_string()
+                // Trial width from tracked widths, not a cloned
+                // `format!("{cur} {word}")` re-measured whole
+                // (quadratic over a long paragraph).
+                let trial_w = if cur.is_empty() {
+                    word_w
                 } else {
-                    format!("{cur} {word}")
+                    cur_w + space_w + word_w
                 };
-                if self.width(&trial, size) <= max_w || cur.is_empty() {
-                    cur = trial;
+                if trial_w <= max_w || cur.is_empty() {
+                    if !cur.is_empty() {
+                        cur.push(' ');
+                    }
+                    cur.push_str(word);
+                    cur_w = trial_w;
                 } else {
-                    lines.push(std::mem::take(&mut cur));
-                    cur = word.to_string();
+                    lines.push(std::mem::replace(&mut cur, word.to_string()));
+                    cur_w = word_w;
                     if lines.len() > max_lines {
-                        break;
+                        break 'paras;
                     }
                 }
             }
@@ -608,10 +671,11 @@ impl Text {
                 break;
             }
         }
-        let truncated = lines.len() > max_lines;
+        truncated = truncated || lines.len() > max_lines;
         lines.truncate(max_lines);
-        if lines.len() == max_lines {
-            if let Some(last) = lines.last_mut() {
+        let full = lines.len() == max_lines;
+        if let Some(last) = lines.last_mut() {
+            if full || truncated {
                 *last = self.fit(last, size, max_w);
                 // Content was dropped: say so with an ellipsis
                 // even when the last kept line fits on its own.
@@ -1223,9 +1287,26 @@ impl Hits {
         if !rect_is_finite(rect)
             || rect.width() <= 0.0
             || rect.height() <= 0.0
+            // Magnitude cap: a finite 2e38 rect clipped
+            // against itself minted infinite width, breaking
+            // the finite-bounds invariant for focus/AT.
+            || rect.x().abs() > 1_000_000.0
+            || rect.y().abs() > 1_000_000.0
+            || rect.width() > 1_000_000.0
+            || rect.height() > 1_000_000.0
             || id.is_empty()
-            || id.chars().count() > 512
-            || id.chars().any(is_spoof_char)
+            // 512 chars are at most 2048 UTF-8 bytes: reject
+            // longer ids in O(1), then count + spoof-check the
+            // rest in one bounded pass (was two full scans of
+            // a hostile id, the first unbounded).
+            || id.len() > 2048
+            || {
+                let mut n = 0usize;
+                id.chars().any(|c| {
+                    n += 1;
+                    n > 512 || is_spoof_char(c)
+                })
+            }
             || self.items.len() >= MAX_HITS
             || !self.ids.insert(id.clone())
         {
@@ -1251,7 +1332,24 @@ impl Hits {
     }
     pub fn push(&mut self, rect: Rect, id: impl Into<String>) {
         let id = id.into();
-        let meta = HitMeta::button(id.clone());
+        // Reject over-long ids before cloning one into the
+        // label: register's O(1) length gate ran only after
+        // this clone materialised a second hostile copy.
+        if id.len() > 2048 {
+            return;
+        }
+        let meta = HitMeta {
+            label: sanitize_at_text(&id),
+            role: ui::Role::Button,
+            checked: false,
+            selected: false,
+            disabled: false,
+            access_key: None,
+            group: None,
+            shortcut: None,
+            expanded: None,
+            level: None,
+        };
         self.register(rect, id, meta);
     }
     /// Register a hit with its accessible name/role/state. This
@@ -1288,6 +1386,10 @@ impl Hits {
         // frame, after clear) clips everything: treating it as
         // "all pre-mark" left hidden hits clickable.
         let mark = if mark > self.items.len() { 0 } else { mark };
+        // A non-finite/empty view fails closed: f32 max/min
+        // ignore NaN, so a NaN view used to clip nothing and
+        // hidden hits stayed clickable.
+        let view_ok = rect_is_finite(view) && view.width() > 0.0 && view.height() > 0.0;
         // In-place compaction (was two fresh Vecs + a rebuilt
         // id HashSet of clones on every call).
         let len = self.items.len();
@@ -1296,6 +1398,8 @@ impl Hits {
             let r = self.items[read].0;
             let kept = if read < mark {
                 Some(r)
+            } else if !view_ok {
+                None
             } else {
                 let x0 = r.x().max(view.x());
                 let y0 = r.y().max(view.y());
@@ -1934,27 +2038,65 @@ pub fn draw_os_header_ex(
     );
     // Title + subtitle, fitted clear of the switcher.
     let fit = |s: &str, size: f32, max: f32| -> String {
-        if max <= 0.0 || text_width("…", size) > max {
+        // Fail closed on non-finite max (NaN guards are all
+        // false, inf copied the whole hostile title), never
+        // pre-measure the whole string, and cap examined
+        // chars like Text::fit (zero-width chars never trip
+        // the width break).
+        if !max.is_finite() || max <= 0.0 {
             return String::new();
         }
-        if text_width(s, size) <= max {
+        let ellipsis_w = text_width("…", size);
+        if !ellipsis_w.is_finite() || ellipsis_w > max {
+            return String::new();
+        }
+        // Bounded whole-fit check first (<=16,384 chars), so
+        // a title that exactly fills max is not ellipsised.
+        let mut total_w = 0.0f32;
+        let mut fits = s.chars().nth(16_384).is_none();
+        if fits {
+            for ch in s.chars() {
+                let mut buf = [0u8; 4];
+                let ch_w = text_width(ch.encode_utf8(&mut buf), size);
+                if !ch_w.is_finite() || ch_w < 0.0 {
+                    fits = false;
+                    break;
+                }
+                total_w += ch_w;
+                if total_w > max {
+                    fits = false;
+                    break;
+                }
+            }
+        }
+        if fits {
             return s.to_string();
         }
-        // Incremental widths (advance widths sum), not a
-        // format+remeasure of the whole trial per char.
-        let ellipsis_w = text_width("…", size);
         let mut out = String::new();
         let mut out_w = 0.0f32;
-        for ch in s.chars() {
+        let mut truncated = false;
+        for ch in s.chars().take(16_384) {
             let mut buf = [0u8; 4];
             let ch_w = text_width(ch.encode_utf8(&mut buf), size);
+            if !ch_w.is_finite() || ch_w < 0.0 {
+                truncated = true;
+                break;
+            }
             if out_w + ch_w + ellipsis_w > max {
+                // Fits exactly without the ellipsis? Only if
+                // this is the last char; otherwise mark cut.
+                truncated = true;
                 break;
             }
             out_w += ch_w;
             out.push(ch);
         }
-        out.push('…');
+        if !truncated && s.chars().nth(16_384).is_some() {
+            truncated = true;
+        }
+        if truncated {
+            out.push('…');
+        }
         out
     };
     let max_w = (title_limit_x - 88.0).max(0.0);
@@ -2305,6 +2447,10 @@ fn button_impl(
 #[allow(dead_code)]
 pub fn chip(text: &Text, p: &mut Painter, label: &str, x: f32, y: f32, pal: &Pal) -> f32 {
     let m = crate::density::metrics();
+    // Fit hostile labels: an unfitted megabyte label made a
+    // 10Mpx chip and pushed chained UI offscreen.
+    let label = text.fit(label, type_scale::CAPTION, 320.0);
+    let label = label.as_str();
     let w = text.width(label, type_scale::CAPTION) + m.button_pad_x * 1.5;
     let r = Rect::new(x, y, w, m.chip_h);
     p.rounded_rect(r, m.pill_radius(), pal.chip);
@@ -2337,7 +2483,15 @@ pub fn tab_strip(
 ) -> f32 {
     let m = crate::density::metrics();
     let mut cx = x;
-    for (i, label) in tabs.iter().enumerate() {
+    // A tab strip is a handful of tabs, not a list surface:
+    // cap examined tabs so a forged slice cannot make every
+    // frame measure/draw/register unbounded tabs past the
+    // Hits registry cap.
+    for (i, label) in tabs.iter().take(256).enumerate() {
+        // One huge label must not push every later tab to
+        // x=10M (still focusable, never visible).
+        let fitted = text.fit(label, type_scale::BODY_SM, 240.0);
+        let label = &fitted.as_str();
         let w = text.width(label, type_scale::BODY_SM) + m.button_pad_x * 2.0;
         let r = Rect::new(cx, y, w, m.tab_h);
         let is_active = i == active;
@@ -2369,7 +2523,7 @@ pub fn tab_strip(
         hits.push_semantic(
             r,
             format!("tab:{i}"),
-            HitMeta::button(*label)
+            HitMeta::button(sanitize_at_text(tabs[i]))
                 .role(ui::Role::Tab)
                 .selected(is_active)
                 .group("Tabs"),
@@ -2428,6 +2582,8 @@ pub fn status_pill(
             let m = crate::density::metrics();
             // Dot + label insets from the spacing scale (were
             // bare 11/19/12 literals; identical at default).
+            let fitted = text.fit(label, type_scale::MICRO, 320.0);
+            let label = fitted.as_str();
             let w = text.width(label, type_scale::MICRO) + m.button_pad_x * 1.5 + m.space_md;
             let r = Rect::new(x, y, w, m.chip_h);
             p.rounded_rect(r, m.pill_radius(), ink.with_alpha(30));
@@ -2604,6 +2760,31 @@ pub fn active_pill(accent: Color) -> Color {
     c
 }
 
+/// Begin a rounded card: fill, then clip contents to the
+/// corner radius so rows/fields can never paint square
+/// corners over the card edge. Pair with `end_card`.
+/// (Previously byte-identical copies in the calculator,
+/// clipboard, clock, paint, terminal and text-editor
+/// chrome modules.)
+pub fn begin_card(p: &mut Painter, r: Rect, radius: f32, fill: Color, glass: bool) {
+    if glass && fill.a < 255 {
+        p.glass_panel(r, radius, fill, 7.0);
+    } else {
+        p.rounded_rect(r, radius, fill);
+    }
+    p.push_rounded_clip(r, render::CornerRadii::uniform(radius));
+}
+
+/// End a rounded card begun with `begin_card`: pop the
+/// clip, then stroke the hairline border.
+/// (Previously byte-identical copies in the calculator,
+/// clipboard, clock, paint, terminal and text-editor
+/// chrome modules.)
+pub fn end_card(p: &mut Painter, r: Rect, radius: f32, border: Color) {
+    p.pop_clip();
+    p.border(r, radius, 1.0, border);
+}
+
 /// Symlink-safe headless-render destination checks + write:
 /// refuses symlinked/non-regular destinations and symlinked
 /// parents (macOS /tmp|/var|/etc -> /private exempt).
@@ -2690,6 +2871,12 @@ pub fn theme_segment_rects(w: f32, header_h: f32, right_pad: f32) -> [Rect; 3] {
 /// error rather than clamping a typo into a screenshot.
 /// (Previously byte-identical copies in 32 app files.)
 pub fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    // Longest valid spelling is "5120x2880" (9 bytes):
+    // refuse longer input in O(1) instead of scanning a
+    // hostile digit flood.
+    if v.len() > 9 {
+        return None;
+    }
     let (w, h) = v.split_once('x')?;
     let parse = |t: &str| -> Option<u32> {
         if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
@@ -2805,6 +2992,56 @@ mod tests {
         ] {
             assert!(Color::WHITE.contrast_ratio(active_pill(a)) >= 4.5);
         }
+    }
+
+    #[test]
+    fn begin_card_fills_and_clips_to_radius() {
+        // Opaque fill paints the card interior; the pushed
+        // rounded clip then keeps later painting out of the
+        // square corners.
+        let mut fb = Framebuffer::new(40, 40);
+        {
+            let mut p = Painter::new(&mut fb);
+            begin_card(
+                &mut p,
+                Rect::new(4.0, 4.0, 32.0, 32.0),
+                12.0,
+                Color::rgb(200, 30, 30),
+                false,
+            );
+            p.fill_rect(Rect::new(0.0, 0.0, 40.0, 40.0), Color::rgb(30, 30, 200));
+            p.pop_clip();
+        }
+        let px = |x: u32, y: u32| fb.pixels()[(y * 40 + x) as usize];
+        assert_ne!(px(20, 20), 0, "card interior not painted");
+        assert_eq!(px(4, 4), 0, "clip leaked into the square corner");
+        assert_eq!(px(0, 0), 0, "painted outside the card");
+    }
+
+    #[test]
+    fn end_card_pops_clip_and_strokes_border() {
+        let mut fb = Framebuffer::new(40, 40);
+        {
+            let mut p = Painter::new(&mut fb);
+            begin_card(
+                &mut p,
+                Rect::new(4.0, 4.0, 32.0, 32.0),
+                12.0,
+                Color::rgb(200, 30, 30),
+                false,
+            );
+            end_card(
+                &mut p,
+                Rect::new(4.0, 4.0, 32.0, 32.0),
+                12.0,
+                Color::rgb(30, 200, 30),
+            );
+            // Clip popped: painting outside the card lands.
+            p.fill_rect(Rect::new(0.0, 0.0, 2.0, 2.0), Color::rgb(30, 30, 200));
+        }
+        let px = |x: u32, y: u32| fb.pixels()[(y * 40 + x) as usize];
+        assert_ne!(px(0, 0), 0, "clip not popped by end_card");
+        assert_eq!(px(20, 4), 0xff1e_c81e, "border not stroked");
     }
 
     #[test]
@@ -3609,5 +3846,226 @@ mod proof106_tests {
             assert!(is_spoof_char(c), "{c:?} must be format-spoof");
         }
         assert!(!(is_spoof_char('a')));
+    }
+}
+
+#[cfg(test)]
+mod proof1711_tests {
+    use super::*;
+
+    #[test]
+    fn proof1711_theme_and_sanitize_bounded() {
+        assert_eq!(theme_from_str("LiGhT"), Some(ThemeKind::Light));
+        assert_eq!(theme_from_str(&"x".repeat(1_000_000)), None);
+        // Spoof prefix past the scan budget: bounded, empty,
+        // not a whole-string walk looking for kept chars.
+        let junk = format!("{}Real", "\u{202e}".repeat(100_000));
+        assert_eq!(sanitize_at_text(&junk), "");
+        let junk = format!("{}Real", "\u{202e}".repeat(100));
+        assert_eq!(sanitize_at_text(&junk), "Real");
+    }
+
+    #[test]
+    fn proof1711_fit_and_wrap_bounded() {
+        let _guard = crate::density::TEST_DENSITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::density::set_current(crate::UiDensity::default());
+        let text = Text::load();
+        // Fits whole: returned verbatim, no ellipsis.
+        assert_eq!(text.fit("hello", 14.0, 10_000.0), "hello");
+        // Huge label, small box: ellipsis-truncated prefix.
+        let fitted = text.fit(&"x".repeat(1_000_000), 14.0, 60.0);
+        assert!(
+            fitted.ends_with('…') && fitted.chars().count() < 32,
+            "{fitted}"
+        );
+        assert!(text.width(&fitted, 14.0) <= 60.0);
+        // Box narrower than the ellipsis, label does not fit.
+        assert_eq!(text.fit("hello", 14.0, 1.0), "");
+        // Long single word hard-breaks; every line fits.
+        let lines = text.wrap(&"x".repeat(5_000), 13.0, 60.0, 4);
+        assert_eq!(lines.len(), 4);
+        assert!(
+            lines.iter().all(|l| text.width(l, 13.0) <= 60.0),
+            "{lines:?}"
+        );
+        assert!(lines[3].ends_with('…'), "{lines:?}");
+        // Input past the scan cap truncates with an ellipsis
+        // even when the line cap was not reached.
+        let lines = text.wrap(&"word ".repeat(100_000), 13.0, 10_000.0, 1024);
+        assert!(lines.last().is_some_and(|l| l.ends_with('…')), "{lines:?}");
+        // Ordinary wrap unchanged.
+        let lines = text.wrap("one two three four", 13.0, 60.0, 4);
+        assert_eq!(lines.join(" "), "one two three four");
+    }
+
+    #[test]
+    fn proof1711_hit_id_bounded() {
+        let mut h = Hits::default();
+        h.push(Rect::new(0.0, 0.0, 40.0, 40.0), "x".repeat(1_000_000));
+        h.push(Rect::new(0.0, 0.0, 40.0, 40.0), "y".repeat(513));
+        h.push(Rect::new(0.0, 0.0, 40.0, 40.0), "ok");
+        assert_eq!(h.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod proof2211_tests {
+    use super::*;
+
+    #[test]
+    fn proof2211_width_and_density_scaled_bounded() {
+        let _guard = crate::density::TEST_DENSITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::density::set_current(crate::UiDensity::default());
+        let text = Text::load();
+        // Past the 16,384-glyph draw cap width must not scan
+        // (or under-report) the whole hostile string: it
+        // saturates at the documented clamp.
+        assert_eq!(text.width(&" ".repeat(100_000), 14.0), 10_000_000.0);
+        assert_eq!(
+            text.width_styled(&" ".repeat(100_000), 14.0, true),
+            10_000_000.0
+        );
+        assert!(text.width("hello", 14.0) > 0.0);
+        // density_scaled fails closed like every token helper.
+        for (v, c, m) in [
+            (f32::NAN, 56.0, 56.0),
+            (52.0, 0.0, 56.0),
+            (52.0, -56.0, 56.0),
+            (52.0, 56.0, f32::INFINITY),
+            (52.0, 56.0, -56.0),
+            (-52.0, 56.0, 56.0),
+            (1.0e38, 1.0e-38, 1.0e38),
+        ] {
+            assert_eq!(density_scaled(v, c, m), 0.0, "{v} {c} {m}");
+        }
+        assert_eq!(density_scaled(52.0, 56.0, 56.0), 52.0);
+        // Render-size grammar is at most 9 bytes; a megabyte
+        // of digits is refused, not scanned.
+        assert_eq!(parse_render_size(&"9".repeat(1_000_000)), None);
+        assert_eq!(parse_render_size("1280x800"), Some((1280, 800)));
+    }
+
+    #[test]
+    fn proof2211_tab_strip_caps_tabs() {
+        let _guard = crate::density::TEST_DENSITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::density::set_current(crate::UiDensity::default());
+        let text = Text::load();
+        let pal = palette(ThemeKind::Light);
+        let mut fb = render::Framebuffer::new(640, 200);
+        let mut p = Painter::new(&mut fb);
+        let mut hits = Hits::default();
+        let tabs: Vec<&str> = vec!["Tab"; 100_000];
+        tab_strip(
+            &text,
+            &mut p,
+            10.0,
+            10.0,
+            &tabs,
+            0,
+            &pal,
+            Point::new(-1.0, -1.0),
+            &mut hits,
+        );
+        assert!(hits.len() <= 256, "tab hits {}", hits.len());
+    }
+
+    #[test]
+    fn proof2211_clip_nan_view_and_huge_rect_fail_closed() {
+        let mut hits = Hits::default();
+        hits.push(Rect::new(0.0, 0.0, 50.0, 20.0), "keep");
+        let mark = hits.mark();
+        hits.push(Rect::new(10.0, 0.0, 50.0, 20.0), "hidden");
+        hits.clip_from(mark, Rect::new(f32::NAN, 0.0, 100.0, 100.0));
+        assert_eq!(hits.len(), 1, "NaN view drops post-mark hits");
+        // Huge finite rects are refused at register, so clip
+        // cannot mint infinite width.
+        hits.push(Rect::new(2e38, 0.0, 2e38, 10.0), "huge");
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn proof2211_chip_and_tab_labels_fitted() {
+        let _guard = crate::density::TEST_DENSITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::density::set_current(crate::UiDensity::default());
+        let text = Text::load();
+        let pal = palette(ThemeKind::Light);
+        let mut fb = render::Framebuffer::new(640, 200);
+        let mut p = Painter::new(&mut fb);
+        let huge = "x".repeat(100_000);
+        let w = chip(&text, &mut p, &huge, 0.0, 0.0, &pal);
+        assert!(w < 400.0, "chip width {w}");
+        let w = status_pill(&text, &mut p, &huge, 0.0, 40.0, &pal, PillTone::Good);
+        assert!(w < 400.0, "pill width {w}");
+        let mut hits = Hits::default();
+        tab_strip(
+            &text,
+            &mut p,
+            0.0,
+            80.0,
+            &[huge.as_str(), "Second"],
+            0,
+            &pal,
+            Point::new(-1.0, -1.0),
+            &mut hits,
+        );
+        let second_x = hits
+            .entries()
+            .find(|(_, id, _)| *id == "tab:1")
+            .map(|(r, _, _)| r.x())
+            .unwrap();
+        assert!(second_x < 400.0, "second tab x {second_x}");
+    }
+
+    #[test]
+    fn proof2211_os_header_fit_bounded() {
+        let pal = palette(ThemeKind::Light);
+        let mut fb = render::Framebuffer::new(640, 200);
+        let captured = std::cell::RefCell::new(Vec::new());
+        let draw = |_p: &mut Painter, s: &str, _x: f32, _y: f32, _sz: f32, _c: Color| {
+            captured.borrow_mut().push(s.to_string());
+        };
+        let width = |s: &str, _sz: f32| s.chars().count() as f32 * 8.0;
+        let huge = "x".repeat(1_000_000);
+        let btns = [
+            Rect::new(400.0, 20.0, 60.0, 28.0),
+            Rect::new(462.0, 20.0, 60.0, 28.0),
+            Rect::new(524.0, 20.0, 60.0, 28.0),
+        ];
+        {
+            let mut p = Painter::new(&mut fb);
+            draw_os_header_ex(
+                &mut p,
+                640.0,
+                &huge,
+                &huge,
+                ThemeKind::Light,
+                &pal,
+                btns,
+                f32::INFINITY,
+                Some((
+                    "Refresh",
+                    Rect::new(f32::NAN, 0.0, f32::NAN, 28.0),
+                    false,
+                    false,
+                )),
+                &draw,
+                &width,
+            );
+        }
+        for s in captured.borrow().iter() {
+            assert!(
+                s.chars().count() <= 16_385,
+                "captured {} chars",
+                s.chars().count()
+            );
+        }
     }
 }

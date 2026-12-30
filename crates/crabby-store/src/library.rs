@@ -52,7 +52,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::state::StoreState;
-use crate::{format_bytes, hex_encode, Manifest, Version, MAX_ARTIFACT_BYTES};
+use crate::{format_bytes, hex_encode, Manifest, ManifestEntry, Version, MAX_ARTIFACT_BYTES};
 
 /// Global audit bounds: a planted store home must not make the
 /// audit scan/hash without limit. Hitting a bound yields an
@@ -400,34 +400,7 @@ fn parse_marker(text: &str, header: &str) -> Result<(String, Version, String, u6
 /// `fstat` on the opened handle, so the inode checked is the
 /// inode read — no stat-then-open race, no FIFO hang.
 fn open_regular_file(path: &Path) -> Result<fs::File, String> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        ))]
-        options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK (BSD)
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        )))]
-        options.custom_flags(0o400_000 | 0o4_000); // O_NOFOLLOW | O_NONBLOCK (Linux)
-    }
-    let file = options.open(path).map_err(|e| e.to_string())?;
-    let meta = file.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() {
-        return Err("not a regular file (FIFO/device/directory refused)".into());
-    }
-    Ok(file)
+    foundation::fs::open_regular_nofollow(path).map_err(|e| e.to_string())
 }
 
 /// Bounded marker read through the same single open: at most
@@ -471,13 +444,79 @@ fn hash_file(path: &Path) -> Result<(String, u64), String> {
     Ok((hex_encode(&hasher.finalize()), len))
 }
 
+/// Lazily built first-match indexes for one audit:
+/// current-install version by ASCII-folded app id and
+/// signed manifest entry by (folded app id, version).
+/// `audit_version_dir` previously rescanned every
+/// installed record and every manifest entry per
+/// finding (findings are capped at
+/// [`MAX_AUDIT_FINDINGS`], installed/manifest are
+/// caller-sized). First-match order is preserved:
+/// installed records in map order, manifest entries
+/// in manifest order. Built only on first use, so an
+/// audit that classifies nothing pays nothing.
+struct AuditIndexes<'a> {
+    state: &'a StoreState,
+    manifest: Option<&'a Manifest>,
+    current: std::cell::OnceCell<std::collections::HashMap<String, &'a Version>>,
+    signed: std::cell::OnceCell<
+        std::collections::HashMap<(String, [u64; 3], &'a [String]), &'a ManifestEntry>,
+    >,
+}
+
+impl<'a> AuditIndexes<'a> {
+    fn new(state: &'a StoreState, manifest: Option<&'a Manifest>) -> Self {
+        Self {
+            state,
+            manifest,
+            current: std::cell::OnceCell::new(),
+            signed: std::cell::OnceCell::new(),
+        }
+    }
+    fn current_version(&self, app_id: &str) -> Option<&'a Version> {
+        self.current
+            .get_or_init(|| {
+                let mut index =
+                    std::collections::HashMap::with_capacity(self.state.installed.len());
+                for (id, version) in &self.state.installed {
+                    index.entry(id.to_ascii_lowercase()).or_insert(version);
+                }
+                index
+            })
+            .get(&app_id.to_ascii_lowercase())
+            .copied()
+    }
+    fn signed_entry(&self, app_id: &str, version: &Version) -> Option<&'a ManifestEntry> {
+        let manifest = self.manifest?;
+        self.signed
+            .get_or_init(|| {
+                let mut index = std::collections::HashMap::with_capacity(manifest.entries.len());
+                for entry in &manifest.entries {
+                    index
+                        .entry((
+                            entry.app_id.to_ascii_lowercase(),
+                            entry.version.parts,
+                            entry.version.prerelease.as_slice(),
+                        ))
+                        .or_insert(entry);
+                }
+                index
+            })
+            .get(&(
+                app_id.to_ascii_lowercase(),
+                version.parts,
+                version.prerelease.as_slice(),
+            ))
+            .copied()
+    }
+}
+
 fn audit_version_dir(
     location: ArtifactLocation,
     app_id: &str,
     version: &Version,
     dir: &Path,
-    state: &StoreState,
-    manifest: Option<&Manifest>,
+    indexes: &AuditIndexes<'_>,
     hash_budget: &mut u64,
 ) -> LibraryFinding {
     let mut unknown_files = Vec::new();
@@ -573,11 +612,7 @@ fn audit_version_dir(
                     match hash_file(artifact.as_ref().unwrap()) {
                         Err(e) => Integrity::Corrupt(format!("cannot read artifact: {e}")),
                         Ok((actual_sha, actual_size)) => {
-                            let signed = manifest.and_then(|m| {
-                                m.entries.iter().find(|e| {
-                                    e.app_id.eq_ignore_ascii_case(app_id) && e.version == *version
-                                })
-                            });
+                            let signed = indexes.signed_entry(app_id, version);
                             if actual_size != m_size || actual_sha != m_sha {
                                 Integrity::Corrupt(format!(
                                     "marker says {} / {m_sha}, bytes are {} / {actual_sha}",
@@ -613,11 +648,7 @@ fn audit_version_dir(
     // superseded/orphan would make reclaim delete the live
     // install. (State decode already refuses case-variant
     // duplicates, so at most one entry can match.)
-    let current = state
-        .installed
-        .iter()
-        .find(|(id, _)| id.eq_ignore_ascii_case(app_id))
-        .map(|(_, v)| v);
+    let current = indexes.current_version(app_id);
     let refused = symlink || non_regular;
     // Unknown integrity (e.g. audit hash budget exhausted, or a
     // non-regular entry that was not read) is not evidence the
@@ -698,6 +729,7 @@ fn audit_library_capped(
     hash_budget_total: u64,
 ) -> LibraryAudit {
     let cap = cap.max(2);
+    let indexes = AuditIndexes::new(state, manifest);
     let mut findings = Vec::new();
     let mut truncated = false;
     let mut scanned: usize = 0;
@@ -821,8 +853,7 @@ fn audit_library_capped(
                         &app_id,
                         &version,
                         &dir,
-                        state,
-                        manifest,
+                        &indexes,
                         &mut hash_budget,
                     ),
                     None => unknown_finding(
@@ -976,6 +1007,14 @@ pub fn reclaim_library(
             .push("audit truncated at the global cap; reclaim refused".into());
         return report;
     }
+    // Folded (app id, version) index of the current
+    // installs, built lazily on the first reclaimable
+    // installed finding instead of rescanning every
+    // installed record per finding. Version equality is
+    // by parts+prerelease (`Version::cmp`), which is
+    // exactly the key below; the ASCII fold matches
+    // `eq_ignore_ascii_case`.
+    let mut current: Option<std::collections::HashSet<(String, [u64; 3], &[String])>> = None;
     for finding in audit.findings.iter().filter(|f| f.reclaimable) {
         // Defense in depth, independent of audit classification:
         // an installed directory that case-insensitively matches
@@ -983,8 +1022,22 @@ pub fn reclaim_library(
         // live install on a case-insensitive filesystem and is
         // never removed, however it was classified.
         if finding.location == ArtifactLocation::Installed
-            && state.installed.iter().any(|(id, v)| {
-                id.eq_ignore_ascii_case(&finding.app_id) && finding.version.as_ref() == Some(v)
+            && finding.version.as_ref().is_some_and(|version| {
+                current
+                    .get_or_insert_with(|| {
+                        state
+                            .installed
+                            .iter()
+                            .map(|(id, v)| {
+                                (id.to_ascii_lowercase(), v.parts, v.prerelease.as_slice())
+                            })
+                            .collect()
+                    })
+                    .contains(&(
+                        finding.app_id.to_ascii_lowercase(),
+                        version.parts,
+                        version.prerelease.as_slice(),
+                    ))
             })
         {
             report.failures.push(format!(
@@ -1201,6 +1254,57 @@ mod tests {
         let again = reclaim_library(&home, &state, Some(&signed));
         assert_eq!(again.removed.len(), 0);
         assert_eq!(again.reclaimed_bytes, 0);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn reclaim_never_removes_case_variant_of_current_install() {
+        // Hand-built state with case-variant duplicate
+        // records (decode refuses these, the pub map
+        // does not): the audit's first case-insensitive
+        // match names 0.1.3, so 0.1.4 classifies
+        // superseded -- but another record names 0.1.4
+        // as a current install, and on a
+        // case-insensitive filesystem that directory is
+        // live. Reclaim's defense must skip it.
+        let home = home("casevariant");
+        let app = "com.crabbyfiles.files";
+        install(&home, &entry(app, "0.1.3", b"old-bytes"), b"old-bytes");
+        install(&home, &entry(app, "0.1.4", b"new-bytes!"), b"new-bytes!");
+        let mut state = StoreState::default();
+        state
+            .installed
+            .insert("COM.CRABBYFILES.FILES".into(), v("0.1.3"));
+        state.installed.insert(app.into(), v("0.1.4"));
+        // Many unrelated installed records: the guard is
+        // an index lookup, not a first-match scan.
+        for i in 0..50 {
+            state
+                .installed
+                .insert(format!("com.example.app{i}"), v("1.0.0"));
+        }
+        let report = reclaim_library(&home, &state, None);
+        assert!(
+            home.join("install")
+                .join(app)
+                .join("0.1.4/artifact.bin")
+                .is_file(),
+            "{report:?}"
+        );
+        assert!(
+            home.join("install")
+                .join(app)
+                .join("0.1.3/artifact.bin")
+                .is_file(),
+            "{report:?}"
+        );
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|f| f.contains("matches the current install (case-insensitive)")),
+            "{report:?}"
+        );
         let _ = fs::remove_dir_all(&home);
     }
 

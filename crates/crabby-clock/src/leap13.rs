@@ -85,17 +85,8 @@ fn finite(v: f64) -> bool {
 /// (proof 36). A non-finite total keeps the plain sum's
 /// overflow behaviour instead of poisoning the
 /// compensation with NaN.
-fn compensated_add13((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
-    let total = sum + x;
-    if !total.is_finite() {
-        return (total, 0.0);
-    }
-    let error = if sum.abs() >= x.abs() {
-        (sum - total) + x
-    } else {
-        (x - total) + sum
-    };
-    (total, compensation + error)
+fn compensated_add13(state: (f64, f64), x: f64) -> (f64, f64) {
+    foundation::checksum::compensated_add_finite(state, x)
 }
 
 /// Compensated sum of an iterator of terms (proof 36).
@@ -125,7 +116,7 @@ fn norm360(deg: f64) -> f64 {
 /// entry point taking one re-validates it before doing
 /// year arithmetic on it.
 fn valid_civil(date: CivilDate) -> bool {
-    CivilDate::new(date.year, date.month, date.day) == Some(date)
+    crate::time::valid_civil_date(date)
 }
 
 /// Same for `Equatorial`'s public fields: re-run the

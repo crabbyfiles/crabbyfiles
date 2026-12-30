@@ -66,6 +66,12 @@ use crate::url::{is_local_host, parse_absolute};
 /// Hostile-input caps (labelled subset choices).
 pub const MAX_REPORTING_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_ENDPOINT_GROUPS_PER_ORIGIN: usize = 16;
+/// Total live endpoint groups / NEL policies across all
+/// origins. Per-origin caps alone let distinct origins
+/// accumulate groups without bound (each response from a
+/// new origin registered more, expiring up to a year out).
+pub const MAX_ENDPOINT_GROUPS_TOTAL: usize = 1024;
+pub const MAX_NEL_POLICIES_TOTAL: usize = 1024;
 pub const MAX_ENDPOINTS_PER_GROUP: usize = 8;
 pub const MAX_GROUP_NAME_CHARS: usize = 64;
 pub const MAX_ENDPOINT_URL_BYTES: usize = 2048;
@@ -381,6 +387,7 @@ pub enum DropReason {
     InvalidGroupName,
     ClockRegression,
     SampledOut,
+    CounterExhausted,
 }
 
 impl DropReason {
@@ -395,6 +402,7 @@ impl DropReason {
             DropReason::InvalidGroupName => "invalid endpoint group name",
             DropReason::ClockRegression => "clock regression refused",
             DropReason::SampledOut => "sampled out by policy fraction",
+            DropReason::CounterExhausted => "report id counter exhausted",
         }
     }
 }
@@ -456,7 +464,7 @@ pub struct ReportingStats {
 
 fn valid_group_name(name: &str) -> bool {
     !name.is_empty()
-        && name.chars().count() <= MAX_GROUP_NAME_CHARS
+        && name.chars().take(MAX_GROUP_NAME_CHARS + 1).count() <= MAX_GROUP_NAME_CHARS
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -526,7 +534,7 @@ pub fn normalize_origin(raw: &str) -> Option<String> {
 }
 
 fn cap_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
+    if text.chars().take(max + 1).count() <= max {
         text.to_string()
     } else {
         text.chars().take(max).collect()
@@ -559,9 +567,10 @@ pub fn redact_report_url(raw: &str, document_origin: &str) -> String {
     if has_control(raw) || raw.len() > MAX_ENDPOINT_URL_BYTES {
         return String::new();
     }
-    let lower = raw.to_ascii_lowercase();
     for scheme in ["data:", "blob:", "filesystem:"] {
-        if lower.starts_with(scheme) {
+        if raw.len() >= scheme.len()
+            && raw.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
+        {
             return scheme.trim_end_matches(':').to_string();
         }
     }
@@ -1128,24 +1137,20 @@ pub fn extract_csp_reporting(policy: &str) -> CspReporting {
     for directive in policy.split(';') {
         let mut parts = directive.split_whitespace();
         let Some(name) = parts.next() else { continue };
-        match name.to_ascii_lowercase().as_str() {
-            "report-to" if out.report_to_group.is_none() => {
-                if let Some(group) = parts.next() {
-                    if valid_group_name(group) {
-                        out.report_to_group = Some(group.to_string());
-                    }
+        if name.eq_ignore_ascii_case("report-to") && out.report_to_group.is_none() {
+            if let Some(group) = parts.next() {
+                if valid_group_name(group) {
+                    out.report_to_group = Some(group.to_string());
                 }
             }
-            "report-uri" => {
-                for uri in parts {
-                    if out.report_uris.len() < MAX_ENDPOINTS_PER_GROUP
-                        && !out.report_uris.iter().any(|u| u == uri)
-                    {
-                        out.report_uris.push(uri.to_string());
-                    }
+        } else if name.eq_ignore_ascii_case("report-uri") {
+            for uri in parts {
+                if out.report_uris.len() < MAX_ENDPOINTS_PER_GROUP
+                    && !out.report_uris.iter().any(|u| u == uri)
+                {
+                    out.report_uris.push(uri.to_string());
                 }
             }
-            _ => {}
         }
     }
     out
@@ -1404,6 +1409,35 @@ impl ReportingClient {
         }
         self.purge_expired(now_ms);
         for group in groups {
+            // Hand-built groups are re-validated like parsed
+            // and persisted ones: register_groups is a public
+            // entry point, and an unvalidated group (huge
+            // endpoint list, credentialed/non-https endpoint,
+            // unnormalized origin) would otherwise be stored
+            // and delivered to as-is.
+            let group_valid = normalize_origin(&group.origin).as_deref()
+                == Some(group.origin.as_str())
+                && valid_group_name(&group.name)
+                && !group.endpoints.is_empty()
+                && group.endpoints.len() <= MAX_ENDPOINTS_PER_GROUP
+                && group.expires_at_ms > group.declared_at_ms
+                && group.expires_at_ms - group.declared_at_ms
+                    <= MAX_GROUP_MAX_AGE_SECS.saturating_mul(1000)
+                && group.endpoints.iter().all(|endpoint| {
+                    endpoint.priority > 0
+                        && endpoint.weight > 0
+                        && validate_endpoint_url(&endpoint.url).as_deref()
+                            == Some(endpoint.url.as_str())
+                })
+                && group.endpoints.iter().enumerate().all(|(i, endpoint)| {
+                    !group.endpoints[..i].iter().any(|e| e.url == endpoint.url)
+                });
+            if !group_valid {
+                // Name not echoed: it is part of what may
+                // be invalid (unbounded hand-built string).
+                diagnostics.push(diag("endpoint group refused: invalid group"));
+                continue;
+            }
             if group.is_expired(now_ms) || group.endpoints.is_empty() {
                 diagnostics.push(diag(format!(
                     "endpoint group {} already expired or empty; not registered",
@@ -1417,6 +1451,13 @@ impl ReportingClient {
                 .find(|g| g.origin == group.origin && g.name == group.name)
             {
                 *existing = group;
+                continue;
+            }
+            if self.groups.len() >= MAX_ENDPOINT_GROUPS_TOTAL {
+                diagnostics.push(diag(format!(
+                    "endpoint group {} refused: total group cap",
+                    group.name
+                )));
                 continue;
             }
             let per_origin = self
@@ -1488,9 +1529,17 @@ impl ReportingClient {
             let (policy, diags) = parse_nel(header, origin, now_ms);
             report.diagnostics.extend(diags);
             if let Some(policy) = policy {
-                self.nel_policies.retain(|p| p.origin != policy.origin);
-                self.nel_policies.push(policy);
-                report.nel_policy_registered = true;
+                if !self.nel_policies.iter().any(|p| p.origin == policy.origin)
+                    && self.nel_policies.len() >= MAX_NEL_POLICIES_TOTAL
+                {
+                    report
+                        .diagnostics
+                        .push(diag("NEL policy refused: total policy cap".to_string()));
+                } else {
+                    self.nel_policies.retain(|p| p.origin != policy.origin);
+                    self.nel_policies.push(policy);
+                    report.nel_policy_registered = true;
+                }
             }
         }
         report
@@ -1512,20 +1561,20 @@ impl ReportingClient {
     /// the caller built the body by hand.
     pub fn enqueue(&mut self, input: ReportInput, now_ms: u64) -> EnqueueOutcome {
         if !self.tick(now_ms) {
-            self.stats.dropped += 1;
+            self.stats.dropped = self.stats.dropped.saturating_add(1);
             return EnqueueOutcome::Dropped {
                 reason: DropReason::ClockRegression,
             };
         }
         self.purge_expired(now_ms);
         let Some(origin) = normalize_origin(&input.origin) else {
-            self.stats.dropped += 1;
+            self.stats.dropped = self.stats.dropped.saturating_add(1);
             return EnqueueOutcome::Dropped {
                 reason: DropReason::InvalidOrigin,
             };
         };
         if !valid_group_name(&input.group) {
-            self.stats.dropped += 1;
+            self.stats.dropped = self.stats.dropped.saturating_add(1);
             return EnqueueOutcome::Dropped {
                 reason: DropReason::InvalidGroupName,
             };
@@ -1545,11 +1594,11 @@ impl ReportingClient {
                 } else {
                     DropReason::UnknownGroup
                 };
-                self.stats.dropped += 1;
+                self.stats.dropped = self.stats.dropped.saturating_add(1);
                 return EnqueueOutcome::Dropped { reason };
             }
             Some(group) if group.is_expired(now_ms) => {
-                self.stats.dropped += 1;
+                self.stats.dropped = self.stats.dropped.saturating_add(1);
                 return EnqueueOutcome::Dropped {
                     reason: DropReason::GroupExpired,
                 };
@@ -1568,23 +1617,32 @@ impl ReportingClient {
                 && now_ms.saturating_sub(r.queued_at_ms) <= REPORT_DEDUPE_WINDOW_MS
         }) {
             existing.coalesced_count = existing.coalesced_count.saturating_add(1);
-            self.stats.coalesced += 1;
+            self.stats.coalesced = self.stats.coalesced.saturating_add(1);
             return EnqueueOutcome::Coalesced {
                 id: existing.id,
                 count: existing.coalesced_count,
             };
         }
         if self.queue.len() >= MAX_QUEUED_REPORTS_TOTAL {
-            self.stats.dropped += 1;
+            self.stats.dropped = self.stats.dropped.saturating_add(1);
             return EnqueueOutcome::Dropped {
                 reason: DropReason::TotalQueueFull,
             };
         }
         if self.queue.iter().filter(|r| r.origin == origin).count() >= MAX_QUEUED_REPORTS_PER_ORIGIN
         {
-            self.stats.dropped += 1;
+            self.stats.dropped = self.stats.dropped.saturating_add(1);
             return EnqueueOutcome::Dropped {
                 reason: DropReason::OriginQueueFull,
+            };
+        }
+        // Reserve u64::MAX, never issued: saturating at MAX
+        // reissued it, and the persisted state then refused
+        // to reload (queued id >= next_id).
+        if self.next_id == u64::MAX {
+            self.stats.dropped = self.stats.dropped.saturating_add(1);
+            return EnqueueOutcome::Dropped {
+                reason: DropReason::CounterExhausted,
             };
         }
         let id = self.next_id;
@@ -1602,7 +1660,7 @@ impl ReportingClient {
             next_attempt_ms: now_ms,
             in_flight: false,
         });
-        self.stats.queued += 1;
+        self.stats.queued = self.stats.queued.saturating_add(1);
         EnqueueOutcome::Queued { id }
     }
 
@@ -1619,7 +1677,7 @@ impl ReportingClient {
         now_ms: u64,
     ) -> EnqueueOutcome {
         let Some(origin_norm) = normalize_origin(origin) else {
-            self.stats.dropped += 1;
+            self.stats.dropped = self.stats.dropped.saturating_add(1);
             return EnqueueOutcome::Dropped {
                 reason: DropReason::InvalidOrigin,
             };
@@ -1642,13 +1700,13 @@ impl ReportingClient {
             })
             .cloned();
         let Some(policy) = policy else {
-            self.stats.dropped += 1;
+            self.stats.dropped = self.stats.dropped.saturating_add(1);
             return EnqueueOutcome::Dropped {
                 reason: DropReason::UnknownGroup,
             };
         };
         if now_ms >= policy.expires_at_ms {
-            self.stats.dropped += 1;
+            self.stats.dropped = self.stats.dropped.saturating_add(1);
             return EnqueueOutcome::Dropped {
                 reason: DropReason::GroupExpired,
             };
@@ -1660,7 +1718,7 @@ impl ReportingClient {
         };
         let key = format!("{origin_norm}|{url}|{now_ms}|{success}");
         if !should_sample(fraction, &key) {
-            self.stats.dropped += 1;
+            self.stats.dropped = self.stats.dropped.saturating_add(1);
             return EnqueueOutcome::Dropped {
                 reason: DropReason::SampledOut,
             };
@@ -1857,18 +1915,18 @@ impl ReportingClient {
                 Some(200..=299) => {
                     remove_ids.push(*id);
                     report.delivered += 1;
-                    self.stats.delivered += 1;
+                    self.stats.delivered = self.stats.delivered.saturating_add(1);
                 }
                 Some(410) if group_gone => {
                     remove_ids.push(*id);
                     report.dropped += 1;
-                    self.stats.dropped += 1;
+                    self.stats.dropped = self.stats.dropped.saturating_add(1);
                 }
                 Some(429) | Some(500..=599) | None | Some(410) => {
                     if queued.attempts >= MAX_DELIVERY_ATTEMPTS {
                         remove_ids.push(*id);
                         report.dropped += 1;
-                        self.stats.dropped += 1;
+                        self.stats.dropped = self.stats.dropped.saturating_add(1);
                     } else {
                         let shift = queued.attempts.saturating_sub(1).min(16);
                         let backoff = DELIVERY_BACKOFF_BASE_MS
@@ -1878,13 +1936,13 @@ impl ReportingClient {
                             % (backoff / 4 + 1);
                         queued.next_attempt_ms = now_ms.saturating_add(backoff + jitter);
                         report.retry_scheduled += 1;
-                        self.stats.retry_scheduled += 1;
+                        self.stats.retry_scheduled = self.stats.retry_scheduled.saturating_add(1);
                     }
                 }
                 Some(_) => {
                     remove_ids.push(*id);
                     report.dropped += 1;
-                    self.stats.dropped += 1;
+                    self.stats.dropped = self.stats.dropped.saturating_add(1);
                 }
             }
         }
@@ -1896,12 +1954,18 @@ impl ReportingClient {
     pub fn purge_expired(&mut self, now_ms: u64) {
         let before_groups = self.groups.len();
         self.groups.retain(|g| !g.is_expired(now_ms));
-        self.stats.expired_groups += (before_groups - self.groups.len()) as u64;
+        self.stats.expired_groups = self
+            .stats
+            .expired_groups
+            .saturating_add((before_groups - self.groups.len()) as u64);
         self.nel_policies.retain(|p| now_ms < p.expires_at_ms);
         let before_queue = self.queue.len();
         self.queue
             .retain(|r| now_ms.saturating_sub(r.queued_at_ms) < REPORT_MAX_AGE_MS);
-        self.stats.expired_reports += (before_queue - self.queue.len()) as u64;
+        self.stats.expired_reports = self
+            .stats
+            .expired_reports
+            .saturating_add((before_queue - self.queue.len()) as u64);
     }
 
     /// Clear everything belonging to one origin (site-data
@@ -2313,8 +2377,9 @@ impl ReportingClient {
                     {
                         return None;
                     }
-                    if client.groups.iter().filter(|g| g.origin == origin).count()
-                        >= MAX_ENDPOINT_GROUPS_PER_ORIGIN
+                    if client.groups.len() >= MAX_ENDPOINT_GROUPS_TOTAL
+                        || client.groups.iter().filter(|g| g.origin == origin).count()
+                            >= MAX_ENDPOINT_GROUPS_PER_ORIGIN
                     {
                         return None;
                     }
@@ -2369,7 +2434,9 @@ impl ReportingClient {
                     if !valid_group_name(&report_to) {
                         return None;
                     }
-                    if client.nel_policies.iter().any(|p| p.origin == origin) {
+                    if client.nel_policies.len() >= MAX_NEL_POLICIES_TOTAL
+                        || client.nel_policies.iter().any(|p| p.origin == origin)
+                    {
                         return None;
                     }
                     let include_subdomains = match fields[3] {
@@ -2988,5 +3055,83 @@ mod tests {
             let text = client.serialize();
             assert!(ReportingClient::deserialize(&text).is_some());
         }
+    }
+
+    #[test]
+    fn chief1011_reporting_total_caps_validation_and_counter() {
+        // Hand-built invalid group refused at register time.
+        let mut client = ReportingClient::new();
+        let invalid = EndpointGroup {
+            origin: "https://example.com".into(),
+            name: "csp".into(),
+            endpoints: vec![ReportingEndpoint {
+                url: "https://user:pw@example.com/r".into(),
+                priority: 1,
+                weight: 1,
+            }],
+            include_subdomains: false,
+            declared_at_ms: 0,
+            expires_at_ms: 86_400_000,
+        };
+        let diags = client.register_groups(vec![invalid], 1_000);
+        assert_eq!(diags.len(), 1);
+        assert!(client.groups().is_empty());
+        // Total group cap across origins; replacing an
+        // existing group at the cap still works.
+        let mut client = ReportingClient::new();
+        let groups: Vec<EndpointGroup> = (0..MAX_ENDPOINT_GROUPS_TOTAL)
+            .map(|i| EndpointGroup {
+                origin: format!("https://o{i}.example"),
+                name: "csp".into(),
+                endpoints: vec![ReportingEndpoint {
+                    url: format!("https://o{i}.example/r"),
+                    priority: 1,
+                    weight: 1,
+                }],
+                include_subdomains: false,
+                declared_at_ms: 0,
+                expires_at_ms: 86_400_000,
+            })
+            .collect();
+        assert!(client.register_groups(groups, 1_000).is_empty());
+        assert_eq!(client.groups().len(), MAX_ENDPOINT_GROUPS_TOTAL);
+        let extra = EndpointGroup {
+            origin: "https://extra.example".into(),
+            name: "csp".into(),
+            endpoints: vec![ReportingEndpoint {
+                url: "https://extra.example/r".into(),
+                priority: 1,
+                weight: 1,
+            }],
+            include_subdomains: false,
+            declared_at_ms: 0,
+            expires_at_ms: 86_400_000,
+        };
+        assert_eq!(client.register_groups(vec![extra], 2_000).len(), 1);
+        assert_eq!(client.groups().len(), MAX_ENDPOINT_GROUPS_TOTAL);
+        // Counter: MAX-1 issues, MAX is reserved, state
+        // round-trips, further enqueues drop by name.
+        let mut client = client_with_group();
+        client.next_id = u64::MAX - 1;
+        assert_eq!(
+            enqueue_csp(&mut client, "https://blocked.example/", 2_000),
+            EnqueueOutcome::Queued { id: u64::MAX - 1 }
+        );
+        assert_eq!(
+            enqueue_csp(&mut client, "https://other.example/", 3_000),
+            EnqueueOutcome::Dropped {
+                reason: DropReason::CounterExhausted
+            }
+        );
+        let restored = ReportingClient::deserialize(&client.serialize()).unwrap();
+        assert_eq!(restored.queue_len(), 1);
+        // Crafted persisted stats at MAX saturate, not panic.
+        let mut client = client_with_group();
+        client.stats.dropped = u64::MAX;
+        assert!(matches!(
+            enqueue_csp(&mut client, "https://blocked.example/", 500),
+            EnqueueOutcome::Dropped { .. }
+        ));
+        assert_eq!(client.stats().dropped, u64::MAX);
     }
 }

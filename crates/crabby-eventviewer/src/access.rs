@@ -31,12 +31,26 @@ impl Role {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Node {
     pub role: Role,
     pub label: String,
     pub selected: bool,
     pub checked: Option<bool>,
+}
+
+/// Labels can carry event message/provider text (secrets
+/// included): Debug shows shape only, never the label itself.
+/// Use [`Node::describe`] for the deliberate, sanitized display.
+impl std::fmt::Debug for Node {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Node")
+            .field("role", &self.role)
+            .field("label_chars", &self.label.chars().take(4097).count())
+            .field("selected", &self.selected)
+            .field("checked", &self.checked)
+            .finish()
+    }
 }
 
 impl Node {
@@ -69,7 +83,10 @@ impl Node {
 /// defused so untrusted content cannot spoof node state that
 /// [`Node::describe`] appends itself.
 fn clean_field(s: &str, cap: usize) -> String {
-    let flat: String = crate::sanitize_log_text(s, cap)
+    // Redact before cap: a11y labels are a display sink, and
+    // capping first leaked the prefix of a quoted credential
+    // straddling the cap (provider/message/query alike).
+    let flat: String = crate::correlation::redact_capped(s, cap)
         .chars()
         .map(|c| {
             if matches!(c, '\n' | '\r' | '\t') {
@@ -149,10 +166,13 @@ pub fn describe_view(
         Role::List,
         format!(
             "Log sources, {} available",
-            sources.iter().take(500).filter(|s| s.available).count()
+            // Exact over the whole list: counting only the
+            // first 500 understated availability past the cap.
+            sources.iter().filter(|s| s.available).count()
         ),
     ));
     const MAX_SOURCE_NODES: usize = 500;
+    let mut source_selected_seen = false;
     for s in sources.iter().take(MAX_SOURCE_NODES) {
         // Source label/note are untrusted too (paths, platform
         // channel names, error text): sanitize, cap, flatten.
@@ -165,7 +185,11 @@ pub fn describe_view(
                 format!("{:?}, unavailable: {}", label, clean_field(&s.note, 256))
             },
         );
-        n.selected = s.id == current_source;
+        // Duplicate source ids mark only the first row, like
+        // duplicate event ids below: two "selected" sources
+        // would point a listener at the wrong target.
+        n.selected = !current_source.is_empty() && s.id == current_source && !source_selected_seen;
+        source_selected_seen |= n.selected;
         nodes.push(n);
     }
     if sources.len() > MAX_SOURCE_NODES {
@@ -178,12 +202,21 @@ pub fn describe_view(
             ),
         ));
     }
-    for (level, count) in level_counts {
+    // Canonical Level::ALL order, one checkbox per level: a
+    // hand-built counts array with a duplicated/missing level
+    // must not mint duplicate toggles or drop one silently
+    // (missing counts as 0, first duplicate wins).
+    for level in Level::ALL {
+        let count = level_counts
+            .iter()
+            .find(|(l, _)| *l == level)
+            .map(|(_, n)| *n)
+            .unwrap_or(0);
         let mut n = Node::new(
             Role::Checkbox,
             format!("Show {} events, {} in view", level.label(), count),
         );
-        n.checked = Some(level_on(*level));
+        n.checked = Some(level_on(level));
         nodes.push(n);
     }
     nodes.push(Node::new(
@@ -329,5 +362,89 @@ mod tests {
         let counts = crate::level_counts(&[]);
         let nodes = describe_view(&[], "", |_| true, &counts, "", &[], None);
         assert!(nodes.iter().any(|n| n.label.contains("No events match")));
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+    use crate::sample_source;
+
+    #[test]
+    fn duplicate_source_ids_select_first_only_and_count_is_exact() {
+        let mut sources: Vec<Source> = (0..501)
+            .map(|i| {
+                let mut s = sample_source();
+                s.id = format!("src{i}");
+                s.available = true;
+                s
+            })
+            .collect();
+        sources[1].id = "src0".into();
+        let counts = crate::level_counts(&[]);
+        let nodes = describe_view(&sources, "src0", |_| true, &counts, "", &[], None);
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.label == "Log sources, 501 available"),
+            "{nodes:?}"
+        );
+        let selected = nodes
+            .iter()
+            .filter(|n| n.role == Role::ListItem && n.selected)
+            .count();
+        assert_eq!(selected, 1);
+        // Empty current source selects nothing, even an
+        // empty-id source row.
+        sources[0].id = String::new();
+        let nodes = describe_view(&sources[..1], "", |_| true, &counts, "", &[], None);
+        assert!(!nodes.iter().any(|n| n.selected));
+    }
+
+    #[test]
+    fn level_checkboxes_canonical_despite_duplicate_counts() {
+        let counts = [
+            (Level::Error, 7),
+            (Level::Error, 9),
+            (Level::Info, 3),
+            (Level::Warn, 4),
+            (Level::Critical, 5),
+        ];
+        let nodes = describe_view(&[], "", |_| true, &counts, "", &[], None);
+        let boxes: Vec<&Node> = nodes.iter().filter(|n| n.role == Role::Checkbox).collect();
+        assert_eq!(boxes.len(), 5);
+        assert!(boxes[0].label.contains("Debug") && boxes[0].label.contains(", 0 in view"));
+        assert!(boxes
+            .iter()
+            .any(|n| n.label.contains("Error") && n.label.contains(", 7 in view")));
+        assert!(!boxes.iter().any(|n| n.label.contains(", 9 in view")));
+    }
+
+    #[test]
+    fn node_debug_redacts_label() {
+        let n = Node::new(Role::Text, "SECRETVALUE hunter2".into());
+        let dbg = format!("{n:?}");
+        assert!(!dbg.contains("SECRETVALUE"), "{dbg}");
+        assert!(dbg.contains("label_chars"), "{dbg}");
+    }
+}
+
+#[cfg(test)]
+mod mustfix_tests {
+    use super::*;
+    use crate::sample_events;
+
+    #[test]
+    fn event_label_redacts_quoted_secret_straddling_cap() {
+        let mut e = sample_events().remove(0);
+        e.provider = "svc password=hunter2secret".into();
+        e.message = format!(
+            "{} password=\"SECRETSTRADDLE{}\"",
+            "m ".repeat(240),
+            "x".repeat(400)
+        );
+        let label = event_label(&e);
+        assert!(!label.contains("hunter2secret"), "{label}");
+        assert!(!label.contains("SECRETSTRADDLE"), "{label}");
     }
 }

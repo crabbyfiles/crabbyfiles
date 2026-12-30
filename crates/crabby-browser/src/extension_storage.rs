@@ -424,9 +424,20 @@ impl ValueParser<'_> {
                 }
                 0x00..=0x1F => return Err(self.err("unescaped control character in string")),
                 _ => {
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                    // Decode only this scalar's bytes (input is
+                    // &str, already valid): validating the whole
+                    // remaining input per char made one long
+                    // stored string quadratic in its length.
+                    let width = match byte {
+                        0x00..=0x7f => 1,
+                        0xc0..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        _ => 4,
+                    };
+                    let end = (self.pos + width).min(self.bytes.len());
+                    let text = std::str::from_utf8(&self.bytes[self.pos..end])
                         .map_err(|_| self.err("invalid UTF-8"))?;
-                    let ch = rest
+                    let ch = text
                         .chars()
                         .next()
                         .ok_or_else(|| self.err("unterminated string"))?;
@@ -2240,5 +2251,23 @@ mod tests {
         store
             .provision("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", granted())
             .unwrap();
+    }
+
+    #[test]
+    fn chief0541_long_json_string_stays_linear() {
+        // Regression: the value parser's string() revalidated
+        // the whole remaining input with from_utf8 for every
+        // char, so one long stored string (state cap is
+        // 128 MiB) was quadratic in its length. A 400k-char
+        // string must parse in one linear pass with multi-byte
+        // chars intact, and duplicate keys still refuse.
+        let json = format!("\"\\u00e9{}\"", "a".repeat(400_000));
+        let value = StorageValue::from_json(&json).expect("long string parses");
+        let StorageValue::Str(text) = value else {
+            panic!("expected string value");
+        };
+        assert!(text.starts_with('\u{e9}'));
+        assert_eq!(text.chars().count(), 400_001);
+        assert!(StorageValue::from_json(r#"{"a":1,"a":2}"#).is_err());
     }
 }

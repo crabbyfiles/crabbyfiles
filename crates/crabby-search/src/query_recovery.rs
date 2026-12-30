@@ -248,7 +248,7 @@ fn echo(token: &str) -> String {
         .filter(|c| !c.is_control() && !is_format_char(*c))
         .take(MAX_ECHO_CHARS)
         .collect();
-    if token.chars().count() > MAX_ECHO_CHARS {
+    if crate::char_count_exceeds(token, MAX_ECHO_CHARS) {
         format!("{cleaned}…")
     } else {
         cleaned
@@ -285,12 +285,14 @@ fn classify(raw: &str) -> Term {
     let (operator, value) = if phrase {
         (None, body.to_string())
     } else if let Some((name, value)) = body.split_once(':') {
-        let name_lc = name.to_ascii_lowercase();
+        // Validate before folding (chief1441): a hostile
+        // 16k-char name was lowercased into a fresh String
+        // only to be rejected for a slash or a digit.
         if !name.is_empty()
-            && name.chars().all(|c| c.is_ascii_alphabetic())
+            && name.bytes().all(|b| b.is_ascii_alphabetic())
             && !body.contains(['/', '\\'])
         {
-            (Some(name_lc), value.to_string())
+            (Some(name.to_ascii_lowercase()), value.to_string())
         } else {
             (None, body.to_string())
         }
@@ -316,20 +318,31 @@ fn unquote(value: &str) -> &str {
 // reimplemented here so crabby-search does not depend on the
 // index internals; the corpus tests pin the shared cases.
 
+/// `strip_suffix` under ASCII case folding, borrowed:
+/// value validators used to lowercase the whole (up to
+/// 4k-char) operator value per call just to compare a
+/// two-letter suffix (chief1441). ASCII folding is the
+/// only folding those validators ever applied, so
+/// comparing in place is exact.
+fn strip_suffix_ascii_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let (head, tail) = s.split_at_checked(s.len().checked_sub(suffix.len())?)?;
+    tail.eq_ignore_ascii_case(suffix).then_some(head)
+}
+
 fn parse_size_value(s: &str) -> Option<u64> {
-    let s = s.trim().to_ascii_lowercase();
-    let (digits, mult): (&str, u128) = if let Some(d) = s.strip_suffix("tb") {
+    let s = s.trim();
+    let (digits, mult): (&str, u128) = if let Some(d) = strip_suffix_ascii_ci(s, "tb") {
         (d, 1024u128.pow(4))
-    } else if let Some(d) = s.strip_suffix("gb") {
+    } else if let Some(d) = strip_suffix_ascii_ci(s, "gb") {
         (d, 1024u128.pow(3))
-    } else if let Some(d) = s.strip_suffix("mb") {
+    } else if let Some(d) = strip_suffix_ascii_ci(s, "mb") {
         (d, 1024u128.pow(2))
-    } else if let Some(d) = s.strip_suffix("kb") {
+    } else if let Some(d) = strip_suffix_ascii_ci(s, "kb") {
         (d, 1024)
-    } else if let Some(d) = s.strip_suffix('b') {
+    } else if let Some(d) = strip_suffix_ascii_ci(s, "b") {
         (d, 1)
     } else {
-        (s.as_str(), 1)
+        (s, 1)
     };
     let (int_part, frac_part) = match digits.split_once('.') {
         Some((i, f)) => (i, f),
@@ -356,7 +369,8 @@ fn parse_size_value(s: &str) -> Option<u64> {
 /// (lower inclusive-ish bound, upper bound) for contradiction
 /// checks; strictness is folded in by nudging by one byte.
 fn size_bounds(s: &str) -> Option<(u64, u64)> {
-    let s = s.to_ascii_lowercase();
+    // No fold: prefixes are symbols and `parse_size_value`
+    // folds its suffix comparison in place (chief1441).
     if let Some((lo, hi)) = s.split_once("..") {
         let (lo, hi) = (parse_size_value(lo)?, parse_size_value(hi)?);
         return (lo <= hi).then_some((lo, hi));
@@ -380,7 +394,7 @@ fn size_bounds(s: &str) -> Option<(u64, u64)> {
         let v = parse_size_value(v)?;
         Some((v, v))
     } else {
-        let v = parse_size_value(&s)?;
+        let v = parse_size_value(s)?;
         Some((v, v))
     }
 }
@@ -431,25 +445,9 @@ fn shift_date(s: &str, delta: i64) -> String {
         s[5..7].parse().unwrap_or(1),
         s[8..10].parse().unwrap_or(1),
     );
-    // Civil-from-days / days-from-civil (Howard Hinnant's
-    // algorithms), exact for the full 0000..=9999 range.
-    let yy = if m <= 2 { y - 1 } else { y };
-    let era = yy.div_euclid(400);
-    let yoe = yy - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468 + delta;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
+    // Callers validate a real YYYY-MM-DD date first.
+    let days = foundation::time::days_from_civil(y, m as u32, d as u32) + delta;
+    let (y, m, d) = foundation::time::civil_from_days(days);
     if !(0..=9999).contains(&y) {
         return if delta > 0 {
             "9999-12-32".to_string()
@@ -461,7 +459,9 @@ fn shift_date(s: &str, delta: i64) -> String {
 }
 
 fn date_bounds(s: &str) -> Option<(String, String)> {
-    let s = s.to_ascii_lowercase();
+    // No fold: a real date is digits and dashes, so the
+    // lowercased copy this used to build was byte-identical
+    // on every path that returned it (chief1441).
     if let Some((lo, hi)) = s.split_once("..") {
         return (is_real_date(lo) && is_real_date(hi) && lo <= hi)
             .then(|| (lo.to_string(), hi.to_string()));
@@ -476,16 +476,17 @@ fn date_bounds(s: &str) -> Option<(String, String)> {
     if let Some(v) = s.strip_prefix('<') {
         return is_real_date(v).then(|| ("0000-01-01".to_string(), shift_date(v, -1)));
     }
-    is_real_date(&s).then(|| (s.clone(), s))
+    is_real_date(s).then(|| (s.to_string(), s.to_string()))
 }
 
 fn valid_date_value(s: &str) -> bool {
-    let s = s.to_ascii_lowercase();
-    match s.as_str() {
-        "today" | "yesterday" | "week" | "month" | "year" => return true,
-        _ => {}
+    if ["today", "yesterday", "week", "month", "year"]
+        .iter()
+        .any(|w| s.eq_ignore_ascii_case(w))
+    {
+        return true;
     }
-    if let Some(v) = s.strip_suffix('d') {
+    if let Some(v) = strip_suffix_ascii_ci(s, "d") {
         let digits = v.strip_prefix(['>', '<']).unwrap_or(v);
         if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
             return digits
@@ -499,7 +500,7 @@ fn valid_date_value(s: &str) -> bool {
     if let Some((lo, hi)) = s.split_once("..") {
         return is_real_date(lo) && is_real_date(hi) && lo <= hi;
     }
-    let v = s.strip_prefix(['>', '<']).unwrap_or(&s);
+    let v = s.strip_prefix(['>', '<']).unwrap_or(s);
     is_real_date(v)
 }
 
@@ -508,8 +509,10 @@ fn valid_date_value(s: &str) -> bool {
 /// cap is valid input that simply is not judged for
 /// disjointness; it must not be reported invalid.
 fn ext_value_valid(value: &str) -> bool {
+    // Emptiness and wildcard checks never needed the fold
+    // this used to allocate per call (chief1441).
     let mut any = false;
-    for ext in value.to_ascii_lowercase().split(';') {
+    for ext in value.split(';') {
         let ext = ext.trim_start_matches('.');
         if ext.is_empty() {
             continue;
@@ -551,10 +554,15 @@ fn ext_list(value: &str) -> Option<Vec<String>> {
 
 fn kind_of(value: &str) -> Option<bool> {
     // Some(true) = files only, Some(false) = folders only.
-    match value.to_ascii_lowercase().as_str() {
-        "file" | "files" => Some(true),
-        "folder" | "folders" | "dir" | "directory" => Some(false),
-        _ => None,
+    if value.eq_ignore_ascii_case("file") || value.eq_ignore_ascii_case("files") {
+        Some(true)
+    } else if ["folder", "folders", "dir", "directory"]
+        .iter()
+        .any(|w| value.eq_ignore_ascii_case(w))
+    {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -638,19 +646,33 @@ fn value_hint(op: &str) -> &'static str {
 // ------------------------------------------------------------ near-miss
 
 fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    if a.len().abs_diff(b.len()) > 2 {
+    // Bounded before collecting (chief1441): `a` is a
+    // user-typed operator name that can run to the whole
+    // 16k diagnose cap, and collecting it into a
+    // `Vec<char>` per known operator -- only to discover
+    // the length difference already rules it out -- was
+    // the near-miss check's hostile-input cost. Past the
+    // length window the answer is the same `usize::MAX`
+    // the collected version returned.
+    let b_len = b.chars().count();
+    let a_len = a.chars().take(b_len + 3).count();
+    if a_len.abs_diff(b_len) > 2 {
         return usize::MAX;
     }
+    // Both sides are now within two chars of a known
+    // operator name (<= 8 chars); DP rows are reused
+    // instead of allocating one Vec per row.
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur: Vec<usize> = vec![0; b.len() + 1];
     for (i, ca) in a.iter().enumerate() {
-        let mut cur = vec![i + 1];
+        cur[0] = i + 1;
         for (j, cb) in b.iter().enumerate() {
             let cost = usize::from(ca != cb);
-            cur.push((prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1));
+            cur[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1);
         }
-        prev = cur;
+        std::mem::swap(&mut prev, &mut cur);
     }
     prev[b.len()]
 }
@@ -663,8 +685,10 @@ fn nearest_operator(name: &str) -> Option<&'static str> {
     // operators. Require 3+ letters, one edit for short
     // names, two only once the name is long enough that
     // two edits still leave it recognisable.
-    let len = name.chars().count();
-    if len < 3 {
+    // Capped count: past the longest known operator plus
+    // the widest edit window, no operator can be near.
+    let len = name.chars().take(11).count();
+    if len < 3 || len > 10 {
         return None;
     }
     let max_dist = if len >= 4 { 2 } else { 1 };
@@ -705,8 +729,11 @@ fn diag(
 /// they describe a real surprise: only-negations, `*` alone).
 pub fn diagnose_query(raw: &str) -> Vec<QueryDiagnostic> {
     let mut out: Vec<QueryDiagnostic> = Vec::new();
-    let truncated = raw.chars().count() > MAX_DIAGNOSE_CHARS;
-    let bounded: String = raw.chars().take(MAX_DIAGNOSE_CHARS).collect();
+    // Borrowed prefix, not a collected copy: diagnosis
+    // runs per keystroke and the bounded text is only read
+    // (chief1441). The count guard that preceded it also
+    // scanned a hostile megabyte whole before rejecting.
+    let (bounded, truncated) = crate::bounded_char_prefix(raw, MAX_DIAGNOSE_CHARS);
     if truncated {
         push(
             &mut out,
@@ -719,7 +746,7 @@ pub fn diagnose_query(raw: &str) -> Vec<QueryDiagnostic> {
             ),
         );
     }
-    let raw_terms = split_terms(&bounded);
+    let raw_terms = split_terms(bounded);
     if raw_terms.len() > MAX_INDEX_TERMS {
         push(
             &mut out,
@@ -975,9 +1002,22 @@ fn diagnose_contradictions(terms: &[Term], out: &mut Vec<QueryDiagnostic>) {
     if out.len() >= MAX_DIAGNOSTICS {
         return;
     }
-    // kind:file + kind:folder (incl. file:/folder: markers).
+    // One pass over the terms (chief1441): kind, ext, size
+    // and date contradictions used to rescan the whole term
+    // list once each -- four passes, with a whole-value
+    // lowercase per date term -- on every keystroke. The
+    // diagnostics are still pushed in the same order.
     let mut want_files = false;
     let mut want_folders = false;
+    let mut ext_sets: Vec<Vec<String>> = Vec::new();
+    let mut lo = 0u64;
+    let mut hi = u64::MAX;
+    let mut size_filters = 0usize;
+    let mut dlo = "0000-01-01".to_string();
+    let mut dhi = "9999-12-31".to_string();
+    let mut date_filters = 0usize;
+    let mut today = false;
+    let mut yesterday = false;
     for t in terms.iter().filter(|t| !t.negated) {
         match t.operator.as_deref() {
             Some("kind") => match kind_of(&t.value) {
@@ -987,9 +1027,38 @@ fn diagnose_contradictions(terms: &[Term], out: &mut Vec<QueryDiagnostic>) {
             },
             Some("file") | Some("files") if t.value.is_empty() => want_files = true,
             Some("folder") | Some("folders") if t.value.is_empty() => want_folders = true,
+            Some("ext") => {
+                if let Some(set) = ext_list(&t.value) {
+                    ext_sets.push(set);
+                }
+            }
+            Some("size") => {
+                if let Some((a, b)) = size_bounds(&t.value) {
+                    lo = lo.max(a);
+                    hi = hi.min(b);
+                    size_filters += 1;
+                }
+            }
+            Some("dm") | Some("modified") => {
+                if t.value.eq_ignore_ascii_case("today") {
+                    today = true;
+                } else if t.value.eq_ignore_ascii_case("yesterday") {
+                    yesterday = true;
+                }
+                if let Some((a, b)) = date_bounds(&t.value) {
+                    if a > dlo {
+                        dlo = a;
+                    }
+                    if b < dhi {
+                        dhi = b;
+                    }
+                    date_filters += 1;
+                }
+            }
             _ => {}
         }
     }
+    // kind:file + kind:folder (incl. file:/folder: markers).
     if want_files && want_folders {
         push(
             out,
@@ -1003,16 +1072,18 @@ fn diagnose_contradictions(terms: &[Term], out: &mut Vec<QueryDiagnostic>) {
         );
     }
     // Disjoint ext: sets: one file has one extension.
-    let ext_sets: Vec<Vec<String>> = terms
-        .iter()
-        .filter(|t| !t.negated && t.operator.as_deref() == Some("ext"))
-        .filter_map(|t| ext_list(&t.value))
-        .collect();
     if ext_sets.len() > 1 {
-        let mut common: std::collections::HashSet<String> = ext_sets[0].iter().cloned().collect();
+        let mut common: Vec<String> = ext_sets[0].clone();
         for set in &ext_sets[1..] {
-            let set: std::collections::HashSet<&String> = set.iter().collect();
-            common.retain(|e| set.contains(e));
+            // The common set only shrinks; once it is small
+            // a linear probe beats building a hash set of
+            // the whole next ext list per filter.
+            if common.len() <= 8 {
+                common.retain(|e| set.contains(e));
+            } else {
+                let set: std::collections::HashSet<&String> = set.iter().collect();
+                common.retain(|e| set.contains(e));
+            }
             if common.is_empty() {
                 break;
             }
@@ -1031,19 +1102,6 @@ fn diagnose_contradictions(terms: &[Term], out: &mut Vec<QueryDiagnostic>) {
         }
     }
     // Empty size intersection.
-    let mut lo = 0u64;
-    let mut hi = u64::MAX;
-    let mut size_filters = 0usize;
-    for t in terms
-        .iter()
-        .filter(|t| !t.negated && t.operator.as_deref() == Some("size"))
-    {
-        if let Some((a, b)) = size_bounds(&t.value) {
-            lo = lo.max(a);
-            hi = hi.min(b);
-            size_filters += 1;
-        }
-    }
     if size_filters > 1 && lo > hi {
         push(
             out,
@@ -1057,30 +1115,6 @@ fn diagnose_contradictions(terms: &[Term], out: &mut Vec<QueryDiagnostic>) {
         );
     }
     // Empty absolute-date intersection, plus today+yesterday.
-    let mut dlo = "0000-01-01".to_string();
-    let mut dhi = "9999-12-31".to_string();
-    let mut date_filters = 0usize;
-    let mut today = false;
-    let mut yesterday = false;
-    for t in terms
-        .iter()
-        .filter(|t| !t.negated && matches!(t.operator.as_deref(), Some("dm") | Some("modified")))
-    {
-        match t.value.to_ascii_lowercase().as_str() {
-            "today" => today = true,
-            "yesterday" => yesterday = true,
-            _ => {}
-        }
-        if let Some((a, b)) = date_bounds(&t.value) {
-            if a > dlo {
-                dlo = a;
-            }
-            if b < dhi {
-                dhi = b;
-            }
-            date_filters += 1;
-        }
-    }
     if (date_filters >= 1 && dlo > dhi) || (today && yesterday) {
         push(
             out,
@@ -1120,11 +1154,10 @@ fn is_plain(term: &Term) -> bool {
 /// from the original, and de-duplicated; at most
 /// [`MAX_RELAXATIONS`] are returned, least-widening first.
 pub fn plan_relaxations(raw: &str) -> Vec<Relaxation> {
-    if raw.chars().count() > MAX_DIAGNOSE_CHARS {
+    if crate::char_count_exceeds(raw, MAX_DIAGNOSE_CHARS) {
         return Vec::new();
     }
-    let bounded: String = raw.chars().take(MAX_DIAGNOSE_CHARS).collect();
-    let raw_terms = split_terms(&bounded);
+    let raw_terms = split_terms(raw);
     if raw_terms.is_empty() {
         return Vec::new();
     }
@@ -1168,9 +1201,21 @@ pub fn plan_relaxations(raw: &str) -> Vec<Relaxation> {
             break;
         }
     }
-    // 2. Drop broken operators entirely.
-    if terms.iter().any(is_broken) {
-        let (kept, changed) = keep_where(&|t| !is_broken(t));
+    // 2. Drop broken operators entirely. Brokenness is
+    // judged once per term (chief1441): the any-check plus
+    // keep-where used to validate every operator value
+    // twice, folds and all.
+    let broken: Vec<bool> = terms.iter().map(is_broken).collect();
+    if broken.iter().any(|b| *b) {
+        let mut kept = Vec::new();
+        let mut changed = Vec::new();
+        for (t, is_broken_term) in terms.iter().zip(&broken) {
+            if *is_broken_term {
+                changed.push(t.raw.clone());
+            } else {
+                kept.push(t.raw.clone());
+            }
+        }
         offer(RelaxationKind::DropBrokenOperators, kept, changed);
     }
     // 3. Drop negations.
@@ -1236,31 +1281,33 @@ pub fn plan_relaxations(raw: &str) -> Vec<Relaxation> {
             } else {
                 None
             };
-            match phrase_text {
-                Some(text)
-                    if text.split_whitespace().count() > 1
-                        // Words that would become operators,
-                        // negations or OR syntax are literal
-                        // phrase text: emitting them bare is
-                        // not a widening rewrite, so keep the
-                        // phrase whole.
-                        && !text.split_whitespace().any(|w| {
-                            w.starts_with(['-', '!'])
-                                || w.contains('|')
-                                || w.split_once(':').is_some_and(|(op, _)| {
-                                    !op.is_empty()
-                                        && op.chars().all(|c| c.is_ascii_alphabetic())
-                                })
-                        }) =>
-                {
-                    changed.push(t.raw.clone());
-                    if t.operator.as_deref() == Some("content") {
-                        kept.extend(text.split_whitespace().map(|w| format!("content:{w}")));
-                    } else {
-                        kept.extend(text.split_whitespace().map(str::to_string));
-                    }
+            // Split once (chief1441): count, safety check
+            // and emission each re-split the phrase.
+            let words: Vec<&str> = match &phrase_text {
+                Some(text) => text.split_whitespace().collect(),
+                None => Vec::new(),
+            };
+            // Words that would become operators, negations
+            // or OR syntax are literal phrase text: emitting
+            // them bare is not a widening rewrite, so keep
+            // the phrase whole.
+            let splittable = words.len() > 1
+                && !words.iter().any(|w| {
+                    w.starts_with(['-', '!'])
+                        || w.contains('|')
+                        || w.split_once(':').is_some_and(|(op, _)| {
+                            !op.is_empty() && op.bytes().all(|b| b.is_ascii_alphabetic())
+                        })
+                });
+            if splittable {
+                changed.push(t.raw.clone());
+                if t.operator.as_deref() == Some("content") {
+                    kept.extend(words.iter().map(|w| format!("content:{w}")));
+                } else {
+                    kept.extend(words.iter().map(|w| w.to_string()));
                 }
-                _ => kept.push(t.raw.clone()),
+            } else {
+                kept.push(t.raw.clone());
             }
         }
         if !changed.is_empty() {
@@ -1725,5 +1772,113 @@ mod resume2_tests {
         );
         // Wildcards are still invalid at any length.
         assert!(kinds("ext:pdf;*").contains(&DiagnosticKind::InvalidOperatorValue));
+    }
+}
+
+#[cfg(test)]
+mod chief1441_tests {
+    use super::*;
+
+    #[test]
+    fn chief1441_fold_free_validators_match_folded_reference() {
+        for v in [
+            "1KB",
+            "1kb",
+            "1.5MB",
+            ">1GB",
+            "<=500KB",
+            "10KB..50MB",
+            "0",
+            ">0",
+            "<0",
+            "garbage",
+            "1.5.2mb",
+            "1tb",
+            "1b",
+            "1B",
+            "",
+            " 2 mb ",
+        ] {
+            assert_eq!(
+                size_bounds(v),
+                size_bounds(&v.to_ascii_lowercase()),
+                "{v:?}"
+            );
+        }
+        for v in [
+            "2026-01-01",
+            ">2026-01-01",
+            "<2026-12-31",
+            "2026-01-01..2026-02-01",
+            "2026-02-30",
+            "TODAY",
+            "Week",
+            "7D",
+            ">7d",
+            "36501d",
+            "garbage",
+            "2026-13-01",
+        ] {
+            assert_eq!(
+                valid_date_value(v),
+                valid_date_value(&v.to_ascii_lowercase()),
+                "{v:?}"
+            );
+            assert_eq!(
+                date_bounds(v),
+                date_bounds(&v.to_ascii_lowercase()),
+                "{v:?}"
+            );
+        }
+        for v in [
+            "file",
+            "FILE",
+            "Files",
+            "folder",
+            "FOLDERS",
+            "dir",
+            "Directory",
+            "x",
+        ] {
+            assert_eq!(kind_of(v), kind_of(&v.to_ascii_lowercase()), "{v:?}");
+        }
+        for v in ["pdf", "PDF;DOCX", ".pdf", "pdf;*", "*", "", ";", "p*f"] {
+            assert_eq!(
+                ext_value_valid(v),
+                ext_value_valid(&v.to_ascii_lowercase()),
+                "{v:?}"
+            );
+        }
+        // Uppercase operator values diagnose clean, exactly
+        // as the folded validators judged them.
+        assert!(diagnose_query("ext:PDF size:>1MB kind:FILE modified:WEEK").is_empty());
+        assert!(diagnose_query("ext:pdf ext:docx")
+            .iter()
+            .any(|d| { d.kind == DiagnosticKind::ContradictoryFilters }));
+    }
+
+    #[test]
+    fn chief1441_near_miss_and_truncation_stay_bounded() {
+        assert_eq!(nearest_operator("exts"), Some("ext"));
+        assert_eq!(nearest_operator("modifed"), Some("modified"));
+        assert_eq!(nearest_operator("e"), None);
+        assert_eq!(nearest_operator(&"a".repeat(16_000)), None);
+        assert_eq!(edit_distance(&"a".repeat(16_000), "ext"), usize::MAX);
+        assert_eq!(edit_distance("exts", "ext"), 1);
+        let long = format!("ext:pdf {}", "word ".repeat(5_000));
+        let diags = diagnose_query(&long);
+        assert!(diags.iter().all(|d| d.fix.is_none()));
+        assert!(plan_relaxations(&long).is_empty());
+        // Contradiction order: kind, ext, size, date.
+        let kinds: Vec<DiagnosticKind> =
+            diagnose_query("kind:file kind:folder ext:pdf ext:docx size:>10mb size:<1mb dm:>2026-02-01 dm:<2026-01-01")
+                .iter()
+                .map(|d| d.kind)
+                .collect();
+        assert_eq!(
+            kinds,
+            vec![DiagnosticKind::ContradictoryFilters; 4],
+            "{kinds:?}"
+        );
     }
 }

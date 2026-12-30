@@ -105,11 +105,7 @@ pub const MAX_VAR_SAMPLES: usize = 100_000;
 pub const MAX_PORTFOLIO_DIM: usize = 64;
 
 fn fin(v: f64) -> Option<f64> {
-    if v.is_finite() {
-        Some(v)
-    } else {
-        None
-    }
+    foundation::text::finite_or_none(v)
 }
 
 // ---------------------------------------------------------------------

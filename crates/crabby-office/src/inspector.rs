@@ -14,6 +14,7 @@
 //! corrupt / oversized files are refused and bounds refuse
 //! rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -24,7 +25,7 @@ pub const MAX_FINDINGS: usize = 500;
 pub const MAX_LABEL_CHARS: usize = 160;
 pub const MAX_COUNT: u64 = 1_000_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InspectorCategory {
     Metadata,
     Comments,
@@ -116,7 +117,8 @@ impl DocumentInspector {
                 "inspector already records {MAX_FINDINGS} findings; refusing"
             ));
         }
-        for (i, finding) in self.findings.iter().enumerate() {
+        let mut seen_findings: HashSet<(InspectorCategory, String)> = HashSet::new();
+        for finding in &self.findings {
             valid_label(&finding.detail, "finding detail")?;
             if finding.count == 0 || finding.count > MAX_COUNT {
                 return Err(format!(
@@ -124,9 +126,7 @@ impl DocumentInspector {
                     finding.count
                 ));
             }
-            if self.findings[..i].iter().any(|f| {
-                f.category == finding.category && f.detail.eq_ignore_ascii_case(&finding.detail)
-            }) {
+            if !seen_findings.insert((finding.category, finding.detail.to_ascii_lowercase())) {
                 return Err(format!(
                     "inspector already records {} {:?}; refusing a duplicate",
                     finding.category.token(),
@@ -259,8 +259,9 @@ impl DocumentInspector {
             return Err("inspector remove plan names no category; refusing".into());
         }
         let mut seen: Vec<InspectorCategory> = Vec::new();
+        let mut seen_set: HashSet<InspectorCategory> = HashSet::new();
         for category in categories {
-            if seen.contains(category) {
+            if seen_set.contains(category) {
                 return Err(format!(
                     "inspector remove plan repeats {}; refusing",
                     category.token()
@@ -273,6 +274,7 @@ impl DocumentInspector {
                     self.document
                 ));
             }
+            seen_set.insert(*category);
             seen.push(*category);
         }
         Ok(seen)
@@ -381,6 +383,14 @@ impl DocumentInspector {
     }
 
     pub fn decode(text: &str) -> Result<DocumentInspector, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_INSPECTOR_BYTES {
+            return Err("inspector file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-inspector v1") {
             return Err("inspector file has an unknown header".into());
@@ -428,10 +438,7 @@ pub fn parse_categories(spec: &str) -> Result<Vec<InspectorCategory>, String> {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -538,6 +545,12 @@ pub fn save_inspector(dir: &Path, inspector: &DocumentInspector) -> Result<PathB
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = DocumentInspector::decode(&"x".repeat(MAX_INSPECTOR_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]

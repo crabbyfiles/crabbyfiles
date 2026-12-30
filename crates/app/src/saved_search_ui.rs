@@ -272,16 +272,15 @@ impl App {
     /// index, scope-filtered the same way opening it is.
     fn saved_result_count(&self, collection: &crabby_core::Collection) -> Option<usize> {
         let index = self.index.as_ref()?;
-        let (_, total) = index.search_limit(&collection.query, 1);
+        // One exact counting scan (no capped hit collection
+        // to root-filter, which silently undercounted past
+        // the cap), with the same hybrid root membership as
+        // core Collection::evaluate_in.
         if collection.roots.is_empty() {
-            return Some(total);
+            return Some(index.count_matching(&collection.query, None));
         }
-        let (hits, _) = index.search_limit(&collection.query, usize::MAX.min(100_000));
-        Some(
-            hits.iter()
-                .filter(|e| collection.roots.iter().any(|root| e.path.starts_with(root)))
-                .count(),
-        )
+        let roots = crabby_core::RootSet::new(&collection.roots);
+        Some(index.count_matching(&collection.query, Some(&roots)))
     }
 
     pub(crate) fn draw_saved_search_manager(

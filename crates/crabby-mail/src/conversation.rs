@@ -20,18 +20,44 @@ use crate::{group_threads, MailStore, Message, MessageId, Thread};
 use std::collections::{HashMap, HashSet};
 
 pub const MAX_MUTED_THREADS: usize = 4_096;
+/// Examination budget for [`MuteList::deserialize`]: junk
+/// lines are filtered during the scan, so they cannot evict
+/// valid mutes the way taking the first `MAX_MUTED_THREADS`
+/// lines before filtering did — but the scan itself is
+/// capped, so a hostile store string is never walked whole.
+/// Tradeoff, stated plainly: valid mutes past this budget
+/// (16x the kept cap in lines, 16 MiB in bytes; a full
+/// legitimately-serialized list is ~7.5 MiB) are not
+/// recovered.
+pub const MAX_MUTE_EXAMINED_LINES: usize = 65_536;
+pub const MAX_MUTE_EXAMINED_BYTES: usize = 16 * 1024 * 1024;
 /// Longest a mute may run (a year; renew it if still noisy).
 pub const MAX_MUTE_SECS: i64 = 366 * 86_400;
+
+/// First-wins id index: `messages.iter().find(...)` returns the
+/// first message with an id, so the index must too.
+fn message_index<'a>(messages: &'a [Message]) -> HashMap<&'a str, &'a Message> {
+    let mut index: HashMap<&str, &Message> = HashMap::with_capacity(messages.len());
+    for m in messages {
+        index.entry(m.id.as_str()).or_insert(m);
+    }
+    index
+}
 
 /// Stable identity for a conversation: the normalized subject
 /// plus the sorted participant addresses, so the same thread
 /// keeps its mute across folders and new arrivals join it.
 pub fn thread_key(thread: &Thread, messages: &[Message]) -> String {
+    thread_key_indexed(thread, &message_index(messages))
+}
+
+fn thread_key_indexed(thread: &Thread, index: &HashMap<&str, &Message>) -> String {
+    let mut seen: HashSet<String> = HashSet::new();
     let mut participants: Vec<String> = Vec::new();
     for id in &thread.message_ids {
-        if let Some(m) = messages.iter().find(|m| &m.id == id) {
+        if let Some(m) = index.get(id.as_str()) {
             let email = m.from.email.to_ascii_lowercase();
-            if !participants.contains(&email) {
+            if seen.insert(email.clone()) {
                 participants.push(email);
             }
         }
@@ -87,7 +113,10 @@ impl MuteList {
             return false;
         }
         if let Some(until) = until_unix {
-            if until <= now_unix || until - now_unix > MAX_MUTE_SECS {
+            // Saturating: until=i64::MAX with now=i64::MIN
+            // must refuse, not overflow (panic in debug,
+            // wrap to a passing negative in release).
+            if until <= now_unix || until.saturating_sub(now_unix) > MAX_MUTE_SECS {
                 return false;
             }
         }
@@ -151,7 +180,37 @@ impl MuteList {
 
     pub fn deserialize(text: &str) -> MuteList {
         let mut list = MuteList::new();
-        for line in text.lines().take(MAX_MUTED_THREADS) {
+        let mut seen: HashSet<String> = HashSet::new();
+        // Examine-then-filter within the stated budget:
+        // slice the byte budget first (dropping a partial
+        // final line rather than inventing a mute from a
+        // truncated record), then filter junk/duplicates
+        // during the scan and stop once the kept cap fills.
+        // Floor the cut to a char boundary on the
+        // original string before slicing: slicing at the
+        // raw budget first panics when a multibyte char
+        // straddles it.
+        let mut cut = text.len().min(MAX_MUTE_EXAMINED_BYTES);
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let mut examined = &text[..cut];
+        if examined.len() < text.len() {
+            examined = match examined.rfind('\n') {
+                Some(at) => &examined[..at],
+                None => "",
+            };
+        }
+        for line in examined.lines().take(MAX_MUTE_EXAMINED_LINES) {
+            if list.items.len() >= MAX_MUTED_THREADS {
+                break;
+            }
+            // Refuse over-long lines before splitn scans
+            // them: a valid line is key (<=1024) + deadline
+            // + subject (kept to 200 chars).
+            if line.len() > 4_096 {
+                continue;
+            }
             let mut parts = line.splitn(3, '\t');
             let (Some(key), Some(until), Some(subject)) =
                 (parts.next(), parts.next(), parts.next())
@@ -169,7 +228,7 @@ impl MuteList {
                     Err(_) => continue,
                 }
             };
-            if !list.items.iter().any(|i| i.key == key) {
+            if seen.insert(key.to_string()) {
                 list.items.push(MutedThread {
                     key: key.to_string(),
                     subject: subject.chars().take(200).collect(),
@@ -210,18 +269,29 @@ pub fn summarize_conversations(
         .iter()
         .map(|a| a.trim().to_ascii_lowercase())
         .collect();
+    // One id index + one muted-key set for every thread: the
+    // per-member `messages.iter().find(...)` rescans (here and
+    // inside `thread_key`) made summarizing O(messages^2), and
+    // `is_muted` rescanned the mute list per thread.
+    let index = message_index(messages);
+    let muted_keys: HashSet<&str> = mutes
+        .items()
+        .iter()
+        .filter(|i| i.until_unix.map(|until| until > now_unix).unwrap_or(true))
+        .map(|i| i.key.as_str())
+        .collect();
     group_threads(&refs)
         .into_iter()
         .map(|thread| {
-            let key = thread_key(&thread, messages);
+            let key = thread_key_indexed(&thread, &index);
             let members: Vec<&Message> = thread
                 .message_ids
                 .iter()
-                .filter_map(|id| messages.iter().find(|m| &m.id == id))
+                .filter_map(|id| index.get(id.as_str()).copied())
                 .collect();
             let latest = members.iter().max_by_key(|m| m.date_unix);
             ConversationSummary {
-                muted: mutes.is_muted(&key, now_unix),
+                muted: muted_keys.contains(key.as_str()),
                 awaiting_reply: latest
                     .map(|m| m.is_unread() && !own.contains(&m.from.email.to_ascii_lowercase()))
                     .unwrap_or(false),
@@ -278,11 +348,12 @@ pub fn plan_conversation_action(
     messages: &[Message],
     action: ConversationAction,
 ) -> ConversationPlan {
+    let index = message_index(messages);
     let message_ids = thread
         .message_ids
         .iter()
         .filter(|id| {
-            let Some(m) = messages.iter().find(|m| &m.id == *id) else {
+            let Some(m) = index.get(id.as_str()) else {
                 return false;
             };
             match action {
@@ -642,5 +713,90 @@ mod tests {
         let store = demo_mailbox(1_700_000_000);
         let account_id = store.accounts[0].id.clone();
         let _ctx = FocusContext::from_store(&store, &account_id);
+    }
+
+    #[test]
+    fn indexed_lookup_keeps_first_duplicate_and_scales() {
+        // Duplicate ids: the old linear `find` returned the
+        // first match; the index must preserve that.
+        let messages = vec![
+            msg("dup", "first@example.com", "Plan", 100),
+            msg("dup", "second@example.com", "Plan", 200),
+        ];
+        let refs: Vec<&Message> = messages.iter().collect();
+        let threads = group_threads(&refs);
+        let key = thread_key(&threads[0], &messages);
+        assert!(key.contains("first@example.com"), "{key}");
+        assert!(!key.contains("second@example.com"), "{key}");
+
+        // Many single-message threads: summarize stays correct
+        // (and, with the index, linear instead of quadratic).
+        let many: Vec<Message> = (0..4_000)
+            .map(|i| {
+                msg(
+                    &format!("m{i}"),
+                    &format!("user{}@example.com", i % 50),
+                    &format!("Subject {i}"),
+                    1_000 + i as i64,
+                )
+            })
+            .collect();
+        let summaries = summarize_conversations(&many, &[], &MuteList::new(), 10_000);
+        assert_eq!(summaries.len(), 4_000);
+        assert!(summaries.iter().all(|s| s.message_count == 1));
+        assert!(summaries.iter().all(|s| !s.muted));
+    }
+
+    #[test]
+    fn mute_deserialize_junk_does_not_evict_valid_within_budget() {
+        // More junk lines than the kept cap, then a valid
+        // mute: filter-during-scan must still recover it.
+        let mut text = "junk\n".repeat(MAX_MUTED_THREADS + 1_000);
+        text.push_str("ok\t\tsubject");
+        let restored = MuteList::deserialize(&text);
+        assert_eq!(restored.len(), 1);
+        assert!(restored.is_muted("ok", 0));
+        // Duplicates likewise do not consume kept slots.
+        let mut text = "dup\t\ts\n".repeat(MAX_MUTED_THREADS + 1_000);
+        text.push_str("ok\t\tsubject");
+        let restored = MuteList::deserialize(&text);
+        assert_eq!(restored.len(), 2);
+        assert!(restored.is_muted("ok", 0));
+        // Past the examined-line budget the scan stops
+        // (documented tradeoff): the valid line is not read.
+        let mut text = "junk\n".repeat(MAX_MUTE_EXAMINED_LINES);
+        text.push_str("ok\t\tsubject");
+        assert!(MuteList::deserialize(&text).is_empty());
+        // One giant junk line past the byte budget: the
+        // valid line after it is outside the budget too.
+        let text = format!("{}\nok\t\tsubject", "x".repeat(MAX_MUTE_EXAMINED_BYTES));
+        assert!(MuteList::deserialize(&text).is_empty());
+    }
+
+    #[test]
+    fn mute_deserialize_multibyte_straddling_byte_budget_does_not_panic() {
+        // A multibyte char straddling the examined-byte
+        // budget: the cut must floor to a char boundary
+        // before slicing, dropping the partial final line
+        // rather than panicking inside the char.
+        let prefix = "ok\t\tsubject\n";
+        let filler = "x".repeat(MAX_MUTE_EXAMINED_BYTES - prefix.len() - 1);
+        let text = format!("{prefix}{filler}\u{e9}\nlate\t\tsubject");
+        let restored = MuteList::deserialize(&text);
+        assert_eq!(restored.len(), 1);
+        assert!(restored.is_muted("ok", 0));
+        assert!(!restored.is_muted("late", 0));
+    }
+
+    #[test]
+    fn mute_extreme_deadline_refused_not_overflow() {
+        let mut list = MuteList::new();
+        assert!(!list.mute("k", "s", Some(i64::MAX), i64::MIN));
+        assert!(list.is_empty());
+        // Over-long stored lines are skipped, valid ones kept.
+        let text = format!("{}\t\tsubject\nok\t\tsubject", "x".repeat(5_000));
+        let restored = MuteList::deserialize(&text);
+        assert_eq!(restored.len(), 1);
+        assert!(restored.is_muted("ok", 0));
     }
 }

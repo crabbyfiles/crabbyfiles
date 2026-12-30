@@ -29,8 +29,9 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    row_pitch, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha, HoverFades,
+    border_alpha, breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token,
+    ink_alpha, panel_size, radius_token, row_pitch, scrim_alpha, shadow_alpha, sidebar_token,
+    space_token, stroke, type_token, wash_alpha, HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -51,6 +52,7 @@ use crabby_lock::model::{
     UnavailableAuthenticator, UserAccount, SHAKE_DURATION_MS,
 };
 use crabby_lock::persist::{default_path, LockPrefs};
+use crabby_lock::shell::sanitize_redacted;
 use crabby_suite_ui::{app_palette, app_palette_with_accent, load_shared_accent, AccentChoice};
 
 /// Enforced idle seconds -> policy minutes (lock7):
@@ -59,6 +61,67 @@ use crabby_suite_ui::{app_palette, app_palette_with_accent, load_shared_accent, 
 /// overflow, wrap, nor truncate into a smaller timeout.
 /// 0 stays the caller's "never" case (handled there);
 /// here it maps to the 1-minute floor if reached.
+/// Sanitised, capped label for hostile display strings
+/// (lock8): user names/hints, media metadata, feed sources
+/// and status text reach the physical lock screen, so they
+/// get the same bidi/control/invisible stripping and char
+/// cap the shell tree and notification previews already
+/// apply — never a raw draw of an unbounded string.
+/// `fallback` stands in when nothing printable remains.
+fn display_text(raw: &str, max_chars: usize, fallback: &str) -> String {
+    // Redact-before-cap (depth2): sanitise wide, redact
+    // secret-shaped values, then cap — a secret straddling
+    // the cap is never drawn in part.
+    let clean = sanitize_redacted(raw, max_chars);
+    if clean.is_empty() {
+        fallback.to_string()
+    } else {
+        clean
+    }
+}
+
+/// Media byline from sanitised parts (lock8): empty or
+/// all-hostile artist/album values drop out instead of
+/// leaving a dangling separator, and each part is capped
+/// before joining so a hostile megabyte tag is never
+/// cloned whole into a format string every frame.
+fn media_byline(artist: &str, album: &str) -> String {
+    let parts: Vec<String> = [display_text(artist, 48, ""), display_text(album, 48, "")]
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        "Unknown artist".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// Switch-user chips shown (lock8): at most four, always
+/// including the selected account — the person unlocking
+/// must see their own chip selected even when they sit
+/// past the first four rows (chkpwd preselection included).
+fn switch_user_indices(user_count: usize, selected: usize) -> Vec<usize> {
+    if user_count <= 4 {
+        return (0..user_count).collect();
+    }
+    if selected < 4 || selected >= user_count {
+        return (0..4).collect();
+    }
+    vec![0, 1, 2, selected]
+}
+
+/// Sidebar battery label (lock8): a forged >100% reading
+/// is unknown, not a fact, and a missing percent is only
+/// "AC" when there is genuinely no battery.
+fn sidebar_battery_label(battery: &BatteryStatus) -> String {
+    match (battery.state, battery.percent) {
+        (BatteryState::NoBattery, _) => "AC".to_string(),
+        (_, Some(p)) if p <= 100 => format!("{p}%"),
+        _ => "unknown".to_string(),
+    }
+}
+
 fn enforced_idle_minutes(secs: i64) -> Option<u32> {
     let mins = secs.checked_add(59).map(|v| v / 60).unwrap_or(i64::MAX);
     Some(mins.clamp(1, 480) as u32)
@@ -137,7 +200,7 @@ use crabby_lock::time::{
     OffsetSource,
 };
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
+use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
 use render::framebuffer::{DamageRect, DamageSet};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
@@ -279,7 +342,7 @@ fn env_accent(raw: Option<std::ffi::OsString>) -> Result<Option<AccentChoice>, S
                 .map_err(|_| "CRABBY_LOCK_ACCENT is not valid UTF-8".to_string())?;
             AccentChoice::from_name(&v)
                 .map(Some)
-                .ok_or_else(|| format!("unknown CRABBY_LOCK_ACCENT {v:?} (coral|teal|navy)"))
+                .ok_or_else(|| "unknown CRABBY_LOCK_ACCENT (coral|teal|navy)".to_string())
         }
     }
 }
@@ -296,9 +359,7 @@ fn env_ui_state(raw: Option<std::ffi::OsString>) -> Result<Option<UiState>, Stri
                 "error" => Ok(Some(UiState::Error)),
                 "loading" => Ok(Some(UiState::Loading)),
                 "dialog" => Ok(Some(UiState::Dialog)),
-                _ => Err(format!(
-                    "unknown CRABBY_LOCK_STATE {v:?} (empty|error|loading|dialog)"
-                )),
+                _ => Err("unknown CRABBY_LOCK_STATE (empty|error|loading|dialog)".to_string()),
             }
         }
     }
@@ -306,11 +367,15 @@ fn env_ui_state(raw: Option<std::ffi::OsString>) -> Result<Option<UiState>, Stri
 
 fn parse_render_size(s: &str) -> Option<(u32, u32)> {
     let (w, h) = s.split_once('x')?;
-    if w.is_empty()
-        || h.is_empty()
-        || !w.bytes().all(|b| b.is_ascii_digit())
-        || !h.bytes().all(|b| b.is_ascii_digit())
-    {
+    // Canonical decimal only (depth2, parity with argv
+    // numbers): no leading zeros, no unbounded digit runs.
+    let canonical = |v: &str| {
+        !v.is_empty()
+            && v.len() <= 4
+            && v.bytes().all(|b| b.is_ascii_digit())
+            && (v == "0" || !v.starts_with('0'))
+    };
+    if !canonical(w) || !canonical(h) {
         return None;
     }
     let (w, h) = (w.parse().ok()?, h.parse().ok()?);
@@ -328,7 +393,7 @@ fn env_render_size(raw: Option<std::ffi::OsString>) -> Result<Option<(u32, u32)>
                 .into_string()
                 .map_err(|_| "CRABBY_LOCK_RENDER_SIZE is not valid UTF-8".to_string())?;
             parse_render_size(&v).map(Some).ok_or_else(|| {
-                format!("invalid CRABBY_LOCK_RENDER_SIZE {v:?} (WxH, 1000x720..3840x2160)")
+                "invalid CRABBY_LOCK_RENDER_SIZE (WxH, 1000x720..3840x2160)".to_string()
             })
         }
     }
@@ -354,6 +419,19 @@ struct Layout {
 }
 
 fn layout_content(w: f32, h: f32) -> Layout {
+    // Forged/degenerate geometry (depth2): NaN/inf/negative
+    // or absurd sizes clamp to a finite frame instead of
+    // propagating inf into rects, hits and damage.
+    let w = if w.is_finite() {
+        w.clamp(0.0, 16384.0)
+    } else {
+        0.0
+    };
+    let h = if h.is_finite() {
+        h.clamp(0.0, 16384.0)
+    } else {
+        0.0
+    };
     let sidebar_w = if w >= breakpoint::SIDEBAR_W {
         crabby_suite_ui::density_metrics()
             .sidebar_w
@@ -365,25 +443,35 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let mut nav = [Rect::ZERO; 4];
     for (i, r) in nav.iter_mut().enumerate() {
         *r = Rect::new(
-            16.0,
+            space_token(16.0),
             124.0 + i as f32 * row_pitch::NAV,
-            sidebar_w - 32.0,
-            42.0,
+            (sidebar_w - space_token(32.0)).max(0.0),
+            control_token(42.0),
         );
     }
-    let avail = (w - sidebar_w - 48.0).max(320.0);
+    let avail = (w - sidebar_w - space_token(48.0)).max(320.0);
     let content_w = avail.min(content::STANDARD);
-    let content_x = sidebar_w + 24.0 + (avail - content_w) / 2.0;
-    let refresh_btn = Rect::new(content_x + content_w - 84.0, 20.0, 84.0, 36.0);
-    let tx = refresh_btn.x() - 12.0 - 192.0;
+    let content_x = sidebar_w + space_token(24.0) + (avail - content_w) / 2.0;
+    let refresh_btn = Rect::new(
+        content_x + content_w - 84.0,
+        20.0,
+        84.0,
+        control_token(36.0),
+    );
+    let tx = refresh_btn.x() - space_token(12.0) - 192.0;
     let theme_btns = [
-        Rect::new(tx, 20.0, 64.0, 36.0),
-        Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
-        Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
+        Rect::new(tx, 20.0, 64.0, control_token(36.0)),
+        Rect::new(tx + 64.0, 20.0, 64.0, control_token(36.0)),
+        Rect::new(tx + 128.0, 20.0, 64.0, control_token(36.0)),
     ];
-    let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
-    let status_bar = Rect::new(content_x, h - 48.0, content_w, 36.0);
-    let avail_h = (h - 68.0 - 60.0).max(420.0);
+    let accent_btn = Rect::new(tx - 36.0 - space_token(12.0), 20.0, 36.0, 36.0);
+    let status_bar = Rect::new(
+        content_x,
+        (h - 36.0 - space_token(12.0)).max(0.0),
+        content_w,
+        36.0,
+    );
+    let avail_h = (h - 68.0 - space_token(12.0) - 36.0 - space_token(12.0)).max(420.0);
     let panel_h = avail_h.min(panel_size::PANEL_MAX_H);
     let panel_y = 68.0 + (avail_h - panel_h) / 2.0;
     Layout {
@@ -472,6 +560,24 @@ struct App {
     /// sensitivity classifier + display sanitiser, which a
     /// hover-damage repaint must not redo every frame.
     preview_cache: Option<(u64, NotificationPrivacy, Vec<NotificationPreview>)>,
+    /// Geometry of the unlocked dialog as last drawn
+    /// (lock8): settings hits are reachable post-unlock
+    /// only where they are actually visible, never through
+    /// the modal dialog covering them.
+    dialog_rect: Option<Rect>,
+    /// Press-release activation (depth2): the hit id armed
+    /// on MouseDown and when. Activation happens only on a
+    /// MouseUp over the same target; drag-off, chord,
+    /// focus/resize and stale presses cancel.
+    pressed: Option<(String, Instant)>,
+    /// Two-step confirm for the system-lock (power) action
+    /// (depth2): (armed at, generation). A second activation
+    /// executes only after a dwell, before expiry, and only
+    /// if no transition bumped the generation meanwhile.
+    power_confirm: Option<(Instant, u64)>,
+    /// Bumped on every hit-invalidating transition; binds
+    /// press/power-confirm state to the frame that armed it.
+    generation: u64,
 }
 
 impl App {
@@ -665,8 +771,7 @@ impl App {
             "Live feeds: no login users found in /etc/passwd. No auth backend; unlock fails closed."
                 .into()
         } else {
-            "Live feeds. No auth backend wired; unlock fails closed (see --auth=unix-chkpwd)."
-                .into()
+            "Live feeds. No auth backend wired; unlock fails closed (see the auth option).".into()
         };
         let mut app = Self {
             kind,
@@ -731,6 +836,10 @@ impl App {
             enforced_policy: enforced.from_file,
             feed_generation: 0,
             preview_cache: None,
+            dialog_rect: None,
+            pressed: None,
+            power_confirm: None,
+            generation: 0,
         };
         if !app.demo {
             app.refresh_media();
@@ -765,8 +874,16 @@ impl App {
             app.policy.privacy = enforced.preview_mode.notification_privacy();
             app.policy.show_media_controls = enforced.media_controls_on_lock;
         }
-        app.controller.policy = enforced.lockout_policy();
+        app.controller.set_lockout_policy(enforced.lockout_policy());
+        // Media collected before prefs/enforced policy were
+        // applied must not linger under a hide-media policy
+        // (lock8): player identity/metadata is media data.
+        app.purge_hidden_media();
         if let Some(reason) = app.controller.family_blocked_reason(now) {
+            // Gate reason is file-derived text (depth2):
+            // sanitise/redact/cap before retaining it in
+            // status/announcement state.
+            let reason = sanitize_redacted(&reason, 160);
             app.status = format!("Family limits: {reason}");
             app.controller.announcement =
                 format!("{reason} This window does not lock your session.");
@@ -813,6 +930,46 @@ impl App {
                 self.status = format!("Could not save lock preferences: {e}");
             }
         }
+    }
+
+    /// Drop live media state while policy hides it (lock8):
+    /// retaining title/artist/bus under a hide-media policy
+    /// leaves metadata in UI state and lets a later
+    /// re-enable act on a stale player. Demo sample media
+    /// is labelled simulation and survives its toggle.
+    fn purge_hidden_media(&mut self) {
+        if !self.demo && !self.policy.show_media_controls {
+            self.media = None;
+            self.mpris_bus = None;
+            self.media_source = "MPRIS: hidden by policy".into();
+        }
+    }
+
+    /// Hits describe the last drawn frame only (lock8):
+    /// after a transition that moves/removes controls
+    /// (phase, user, kind, feed identity, resize) the stale
+    /// registry must not stay clickable until the next
+    /// pacer frame rebuilds it.
+    fn invalidate_hits(&mut self) {
+        self.hits.clear();
+        self.dialog_rect = None;
+        // Transition (depth2): armed press/power-confirm
+        // state belongs to the old frame/identity and must
+        // not execute against the new one.
+        self.pressed = None;
+        self.power_confirm = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Focus loss / resize (depth2): a typed credential and
+    /// any armed press/confirm do not survive the surface
+    /// losing focus or changing geometry under the typist.
+    fn surface_transition_wipe(&mut self) {
+        self.controller.entry_clear();
+        self.entry_idle = None;
+        self.shake_started = None;
+        self.caps_lock = false;
+        self.invalidate_hits();
     }
 
     fn seed(&mut self, seed: SeedState, now: i64) {
@@ -884,6 +1041,14 @@ impl App {
     /// second roll is tracked by the caller.
     fn tick(&mut self) -> bool {
         let mut changed = false;
+        if self
+            .power_confirm
+            .is_some_and(|(armed, _)| armed.elapsed() > Duration::from_secs(6))
+        {
+            self.power_confirm = None;
+            self.status = "System lock confirmation expired; nothing was sent.".into();
+            changed = true;
+        }
         // Entry idle wipe (lock6).
         let entry_len = self.controller.entry.len();
         if entry_len == 0 {
@@ -894,8 +1059,13 @@ impl App {
                     if since.elapsed() >= Duration::from_secs(60) {
                         self.controller.entry_clear();
                         self.entry_idle = None;
+                        self.shake_started = None;
                         self.status =
                             "Entry cleared after 60 seconds idle; nothing was submitted.".into();
+                        // The announcement must not keep
+                        // claiming an entry that was wiped.
+                        self.controller.announcement =
+                            "Entry cleared after idle. Type to enter again.".into();
                         changed = true;
                     }
                 }
@@ -948,6 +1118,18 @@ impl App {
     /// user by id. Demo data is never refreshed from the OS.
     fn refresh_feeds(&mut self) {
         self.last_feed_refresh = Instant::now();
+        // Transition snapshot (lock8): identity/phase/kind/
+        // privacy changes below must clear UI residue
+        // (idle timer, shake, caps simulation, stale hits,
+        // looser-privacy previews), not just the entry.
+        let before = (
+            self.controller.phase,
+            self.controller.selected,
+            self.controller.entry.kind(),
+            self.controller.entry.len(),
+            self.policy.privacy,
+            self.policy.show_media_controls,
+        );
         let (users, users_source, current_user) = discover_users();
         self.users_source = users_source;
         if self.current_user != current_user {
@@ -967,7 +1149,20 @@ impl App {
         if self.controller.configured_methods() != Some(methods) {
             self.controller.set_configured_methods(methods);
         }
-        self.controller.policy = enforced.lockout_policy();
+        // Install through the sanitising setter (depth-2)
+        // only on an actual change: it wipes the entry and
+        // relocks, so an unchanged enforced policy must be
+        // a no-op, and the comparison is against the
+        // sanitised form the setter stores.
+        let want = enforced.lockout_policy();
+        let cap = want.max_secs.clamp(5, 86_400);
+        let cur = self.controller.policy;
+        if cur.free_attempts != want.free_attempts.min(20)
+            || cur.base_secs != want.base_secs.clamp(5, cap)
+            || cur.max_secs != cap
+        {
+            self.controller.set_lockout_policy(want);
+        }
         if enforced.from_file {
             self.policy.idle_minutes = if enforced.idle_timeout_secs == 0 {
                 None
@@ -1013,6 +1208,12 @@ impl App {
         let (notifications, source) = read_notifications();
         self.notifications = notifications;
         self.feed_generation = self.feed_generation.wrapping_add(1);
+        // The feed was replaced (lock8): previews of the
+        // old rows are secret residue, especially when the
+        // new feed is empty or privacy now hides content
+        // and cached_previews would never run to replace
+        // them. Drop them; the next draw recomputes.
+        self.preview_cache = None;
         self.notifications_source = source;
         let (battery, source) = read_battery();
         self.battery = battery;
@@ -1020,19 +1221,52 @@ impl App {
         let (network, source) = read_network();
         self.network = network;
         self.network_source = source;
+        self.purge_hidden_media();
+        if !before.5 && self.policy.show_media_controls && self.media.is_none() {
+            self.media_source = "MPRIS: checking session bus".into();
+            if let Some(t) = Instant::now().checked_sub(Duration::from_secs(2)) {
+                self.last_media_refresh = t;
+            }
+        }
+        let after = (
+            self.controller.phase,
+            self.controller.selected,
+            self.controller.entry.kind(),
+            self.controller.entry.len(),
+            self.policy.privacy,
+            self.policy.show_media_controls,
+        );
+        if after != before {
+            self.entry_idle = None;
+            if after.0 != before.0 || after.1 != before.1 || after.2 != before.2 {
+                self.shake_started = None;
+                self.caps_lock = false;
+                self.invalidate_hits();
+            }
+        }
     }
 
     /// Re-read the MPRIS player on the session bus. Absence is an
     /// honest empty state, not sample media.
     fn refresh_media(&mut self) {
         self.last_media_refresh = Instant::now();
+        // Hidden by policy (lock8): do not collect or retain
+        // player metadata at all in live mode.
+        if !self.demo && !self.policy.show_media_controls {
+            self.purge_hidden_media();
+            return;
+        }
+        let bus_before = self.mpris_bus.clone();
         if self.dbus.is_none() {
             match session_bus() {
                 Ok(conn) => self.dbus = Some(conn),
                 Err(e) => {
                     self.media = None;
                     self.mpris_bus = None;
-                    self.media_source = format!("MPRIS unavailable: {e}");
+                    self.media_source = sanitize_redacted(&format!("MPRIS unavailable: {e}"), 160);
+                    if bus_before.is_some() {
+                        self.invalidate_hits();
+                    }
                     return;
                 }
             }
@@ -1040,12 +1274,18 @@ impl App {
         let conn = self.dbus.as_mut().expect("just connected");
         match mpris_refresh(conn) {
             Ok(Some(player)) => {
+                // Bus names are player-chosen strings: cap
+                // and sanitise before they become a label.
                 self.media_source = format!(
                     "MPRIS: {}",
-                    player
-                        .bus_name
-                        .strip_prefix("org.mpris.MediaPlayer2.")
-                        .unwrap_or(&player.bus_name)
+                    display_text(
+                        player
+                            .bus_name
+                            .strip_prefix("org.mpris.MediaPlayer2.")
+                            .unwrap_or(&player.bus_name),
+                        64,
+                        "player"
+                    )
                 );
                 self.mpris_bus = Some(player.bus_name);
                 self.media = Some(player.session);
@@ -1059,8 +1299,14 @@ impl App {
                 self.dbus = None;
                 self.media = None;
                 self.mpris_bus = None;
-                self.media_source = format!("MPRIS unavailable: {e}");
+                self.media_source = sanitize_redacted(&format!("MPRIS unavailable: {e}"), 160);
             }
+        }
+        // Player identity changed (lock8): transport hits
+        // from the last frame must not act on the new (or
+        // vanished) player before a redraw.
+        if self.mpris_bus != bus_before {
+            self.invalidate_hits();
         }
     }
 
@@ -1120,7 +1366,7 @@ impl App {
                 self.status = format!("Sent {method} to the MPRIS player.");
                 self.refresh_media();
             }
-            Err(e) => self.status = format!("MPRIS {method} failed: {e}"),
+            Err(e) => self.status = sanitize_redacted(&format!("MPRIS {method} failed: {e}"), 160),
         }
     }
 
@@ -1133,7 +1379,14 @@ impl App {
             self.status = "This player does not offer volume control.".into();
             return;
         }
-        let Some(current) = self.media.as_ref().and_then(|m| m.volume) else {
+        // A forged >100% volume is unknown (lock8), not a
+        // base to step from: stepping would jump to 100%.
+        let Some(current) = self
+            .media
+            .as_ref()
+            .and_then(|m| m.volume)
+            .filter(|v| *v <= 100)
+        else {
             self.status = "This player does not report a volume.".into();
             return;
         };
@@ -1164,43 +1417,101 @@ impl App {
                 self.status = format!("MPRIS volume request sent ({next}%).");
                 self.refresh_media();
             }
-            Err(e) => self.status = format!("MPRIS volume failed: {e}"),
+            Err(e) => self.status = sanitize_redacted(&format!("MPRIS volume failed: {e}"), 160),
         }
     }
 
-    fn click(&mut self, pt: Point) {
-        if let Some(id) = self.hits.hit(pt).map(str::to_string) {
-            // The unlocked dialog is modal: hits registered
-            // for the panels beneath it must not activate
-            // (policy toggles behind it would persist).
-            // Post-unlock settings must be reachable (lock4):
-            // policy/a11y/theme/lock-request hits are the
-            // settings surface the unlocked state exists for;
-            // entry/user/unlock hits stay modal-blocked.
-            let settings_id = matches!(
-                id.as_str(),
-                "relock"
-                    | "lock-request"
-                    | "privacy-cycle"
-                    | "idle-prev"
-                    | "idle-next"
-                    | "toggle-suspend"
-                    | "toggle-lid"
-                    | "grace-cycle"
-                    | "toggle-media"
-                    | "toggle-switching"
-                    | "a11y-large"
-                    | "a11y-contrast"
-                    | "a11y-motion"
-                    | "a11y-announce"
-                    | "accent"
-                    | "refresh"
-            ) || id.starts_with("theme:");
-            if self.controller.phase != LockPhase::Locked && !settings_id {
-                return;
-            }
+    /// Hit id activatable at `pt` under the modal gates, or
+    /// None. Shared by press and release so both ends of a
+    /// click are judged against the same rules.
+    fn clickable_id(&self, pt: Point) -> Option<String> {
+        let id = self.hits.hit(pt)?.to_string();
+        // The unlocked dialog is modal: hits registered
+        // for the panels beneath it must not activate
+        // (policy toggles behind it would persist).
+        // Post-unlock settings must be reachable (lock4):
+        // policy/a11y/theme/lock-request hits are the
+        // settings surface the unlocked state exists for;
+        // entry/user/unlock hits stay modal-blocked.
+        let settings_id = matches!(
+            id.as_str(),
+            "relock"
+                | "lock-request"
+                | "privacy-cycle"
+                | "idle-prev"
+                | "idle-next"
+                | "toggle-suspend"
+                | "toggle-lid"
+                | "grace-cycle"
+                | "toggle-media"
+                | "toggle-switching"
+                | "a11y-large"
+                | "a11y-contrast"
+                | "a11y-motion"
+                | "a11y-announce"
+                | "accent"
+                | "refresh"
+        ) || id.starts_with("theme:");
+        if self.controller.phase != LockPhase::Locked && !settings_id {
+            return None;
+        }
+        // Modal geometry (lock8): a settings control
+        // covered by the unlocked dialog is not visible,
+        // so a click through the dialog must not toggle
+        // it; settings outside the dialog stay reachable.
+        // `relock` is the dialog's own button, exempt only
+        // inside the dialog rect that contains it.
+        if self.controller.phase != LockPhase::Locked
+            && id != "relock"
+            && self.dialog_rect.is_some_and(|r| r.contains(pt))
+        {
+            return None;
+        }
+        if id == "relock"
+            && self.controller.phase != LockPhase::Locked
+            && self.dialog_rect.is_some_and(|r| !r.contains(pt))
+        {
+            // A stale/forged relock hit outside the drawn
+            // dialog must not act as the dialog button.
+            return None;
+        }
+        Some(id)
+    }
+
+    /// MouseDown (depth2): arm only, never activate. A
+    /// chorded press (ctrl/alt/meta) arms nothing.
+    fn press(&mut self, pt: Point, modifiers: Modifiers) {
+        self.pressed = None;
+        if modifiers.ctrl || modifiers.alt || modifiers.meta {
+            return;
+        }
+        if let Some(id) = self.clickable_id(pt) {
+            self.pressed = Some((id, Instant::now()));
+        }
+    }
+
+    /// MouseUp (depth2): activate only when press and
+    /// release land on the same target, unchorded, and the
+    /// press is not stale. Drag-off cancels.
+    fn release(&mut self, pt: Point, modifiers: Modifiers) {
+        let Some((id, at)) = self.pressed.take() else {
+            return;
+        };
+        if modifiers.ctrl || modifiers.alt || modifiers.meta {
+            return;
+        }
+        if at.elapsed() > Duration::from_secs(10) {
+            return;
+        }
+        if self.clickable_id(pt).as_deref() == Some(id.as_str()) {
             self.activate(&id);
         }
+    }
+
+    /// Press+release at one point (tests / synthetic clicks).
+    fn click(&mut self, pt: Point) {
+        self.press(pt, Modifiers::NONE);
+        self.release(pt, Modifiers::NONE);
     }
 
     /// Route a text/paste event (lock4): an overlong paste
@@ -1209,6 +1520,13 @@ impl App {
     fn handle_text(&mut self, text: &str) {
         if self.controller.phase != LockPhase::Locked {
             return;
+        }
+        // Typing is activity (lock8): the idle timer is
+        // keyed by entry length, so backspace-and-retype at
+        // the same length must not inherit the old deadline
+        // and wipe a credential being actively edited.
+        if !text.is_empty() {
+            self.entry_idle = None;
         }
         if self.auth_chkpwd {
             let selected = self.controller.current_user().map(|u| u.id.as_str());
@@ -1229,6 +1547,18 @@ impl App {
             return;
         }
         let now = self.time.now_unix();
+        // Multi-character text is a paste: route it through
+        // the atomic model path (depth-2) so no partial
+        // paste can ever be submitted as a different
+        // credential.
+        if count > 1 {
+            if !self.controller.entry_push_str_at(text, now) {
+                self.status =
+                    "Entry contained a character that cannot be entered; entry cleared, nothing submitted."
+                        .into();
+            }
+            return;
+        }
         for c in text.chars().take(max) {
             if !self.controller.entry_push_at(c, now) {
                 // A refused character must not silently
@@ -1250,7 +1580,10 @@ impl App {
                 ) {
                     self.status = "Entry refused while locked out.".into();
                 } else if let Some(reason) = self.controller.family_blocked_reason(now) {
-                    self.status = format!("Entry refused: family limits ({reason}).");
+                    self.status = format!(
+                        "Entry refused: family limits ({}).",
+                        sanitize_redacted(&reason, 120)
+                    );
                 } else if let Some(reason) = self.controller.method_refusal() {
                     self.status = format!("Entry refused: {reason}");
                 } else if self.controller.current_user().is_none() {
@@ -1264,6 +1597,10 @@ impl App {
     }
 
     fn submit(&mut self) {
+        // Submit is activity (lock8): a too-short entry
+        // retained for correction gets a fresh idle window,
+        // and a cleared entry leaves no stale timer behind.
+        self.entry_idle = None;
         let now = self.time.now_unix();
         let result = if self.demo {
             let mut auth = DemoAuthenticator::new(
@@ -1338,7 +1675,7 @@ impl App {
                 "Already unlocked. This window does not lock your session.".into()
             }
             SubmitResult::FamilyBlocked { reason } => {
-                format!("Family limits: {reason}")
+                format!("Family limits: {}", sanitize_redacted(&reason, 160))
             }
             SubmitResult::MethodNotConfigured => self
                 .controller
@@ -1355,7 +1692,60 @@ impl App {
         // rewriting the prefs file then would clobber an
         // external change with stale in-memory state.
         let before = (self.policy, self.a11y);
+        // Transition snapshot (lock8) for UI residue below.
+        let state_before = (
+            self.controller.phase,
+            self.controller.selected,
+            self.controller.entry.kind(),
+            self.controller.entry.len(),
+        );
+        if id != "lock-request" {
+            // Intervening action (depth2): an armed power
+            // confirm does not survive other interactions.
+            self.power_confirm = None;
+        }
         self.activate_inner(id);
+        // Clear-on-transition (lock8): entry edits restart
+        // the idle window; phase/user/kind changes drop the
+        // shake, caps simulation and stale hits so none of
+        // them carry to the next person or field. Privacy
+        // changes drop previews computed under the old
+        // setting immediately, not at next draw.
+        let state_after = (
+            self.controller.phase,
+            self.controller.selected,
+            self.controller.entry.kind(),
+            self.controller.entry.len(),
+        );
+        if state_after != state_before {
+            self.entry_idle = None;
+            if state_after.0 != state_before.0
+                || state_after.1 != state_before.1
+                || state_after.2 != state_before.2
+            {
+                // A rejected submit sets the shake for the
+                // same user/field; only identity/phase/kind
+                // transitions clear it.
+                self.shake_started = None;
+                self.caps_lock = false;
+                self.invalidate_hits();
+            }
+        }
+        if self.policy.privacy != before.0.privacy {
+            self.preview_cache = None;
+        }
+        if self.policy.show_media_controls != before.0.show_media_controls {
+            self.purge_hidden_media();
+            if self.policy.show_media_controls && !self.demo && self.media.is_none() {
+                // Re-enabled after a purge: say checking,
+                // not the stale hidden label, and refresh
+                // on the next tick instead of in 2 s.
+                self.media_source = "MPRIS: checking session bus".into();
+                if let Some(t) = Instant::now().checked_sub(Duration::from_secs(2)) {
+                    self.last_media_refresh = t;
+                }
+            }
+        }
         if (self.policy, self.a11y) != before
             && !self.demo
             && self.controller.phase != LockPhase::Locked
@@ -1489,35 +1879,65 @@ impl App {
             }
             match d {
                 "back" => {
-                    self.controller.entry_backspace();
+                    let now = self.time.now_unix();
+                    self.controller.entry_backspace_at(now);
                 }
                 "clear" => self.controller.entry_clear(),
-                _ => {
-                    if let Some(c) = d.chars().next() {
-                        let now = self.time.now_unix();
-                        if !self.controller.entry_push_at(c, now)
-                            && matches!(
-                                self.controller.feedback(now),
-                                EntryFeedback::LockedOut { .. }
-                            )
-                        {
+                // Exact single digit only (lock8): a forged
+                // "pin:12" must not silently enter "1", and
+                // "pin:x" must not probe the entry gates.
+                _ if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
+                    let c = d.chars().next().expect("single digit");
+                    let now = self.time.now_unix();
+                    if !self.controller.entry_push_at(c, now) {
+                        // Refusal parity with keyboard text:
+                        // say why, never fail silently.
+                        if matches!(
+                            self.controller.feedback(now),
+                            EntryFeedback::LockedOut { .. }
+                        ) {
                             self.status = "Entry refused while locked out.".into();
+                        } else if let Some(reason) = self.controller.family_blocked_reason(now) {
+                            self.status = format!(
+                                "Entry refused: family limits ({}).",
+                                sanitize_redacted(&reason, 120)
+                            );
+                        } else if let Some(reason) = self.controller.method_refusal() {
+                            self.status = format!("Entry refused: {reason}");
+                        } else if self.controller.current_user().is_none() {
+                            self.status = "Entry refused: no user selected.".into();
+                        } else {
+                            self.status = "Entry refused for the selected user.".into();
                         }
                     }
                 }
+                _ => {}
             }
             return;
         }
         if let Some(n) = id.strip_prefix("user:") {
             if let Ok(i) = n.parse::<usize>() {
                 if self.policy.allow_user_switching && self.controller.select_user(i) {
-                    self.status = format!(
-                        "Switched to {}. Entry cleared; lockout counters are per user.",
-                        self.controller
-                            .current_user()
-                            .map(|u| u.display_name.as_str())
-                            .unwrap_or("")
-                    );
+                    // Sanitised, capped, and positionally
+                    // disambiguated (lock8): duplicate or
+                    // all-hostile names must not announce
+                    // identically or inject bidi into status.
+                    let name = self
+                        .controller
+                        .current_user()
+                        .map(|u| display_text(&u.display_name, 48, ""))
+                        .unwrap_or_default();
+                    self.status = if name.is_empty() {
+                        format!(
+                            "Switched to user {}. Entry cleared; lockout counters are per user.",
+                            i + 1
+                        )
+                    } else {
+                        format!(
+                            "Switched to {name} (user {}). Entry cleared; lockout counters are per user.",
+                            i + 1
+                        )
+                    };
                 }
             }
             return;
@@ -1533,15 +1953,37 @@ impl App {
                 };
             }
             "lock-request" => {
-                if self.demo {
-                    self.status =
-                        "Demo: logind lock request not sent. Run live to request a system lock."
-                            .into();
-                } else {
-                    self.status = match request_system_lock() {
-                        Ok(msg) => msg,
-                        Err(e) => e,
-                    };
+                // Power action (depth2): two-step confirm
+                // with dwell + generation binding. First
+                // activation only arms; a second executes
+                // only after 350ms (not a double-click), within
+                // 6s, and with no intervening transition.
+                match self.power_confirm {
+                    Some((armed, gen)) if gen == self.generation => {
+                        if armed.elapsed() < Duration::from_millis(350) {
+                            self.status =
+                                "Confirm system lock: release and click again to confirm.".into();
+                        } else if armed.elapsed() > Duration::from_secs(6) {
+                            self.power_confirm = Some((Instant::now(), self.generation));
+                            self.status =
+                                "Confirm system lock: click again within 6 seconds.".into();
+                        } else {
+                            self.power_confirm = None;
+                            self.status = if self.demo {
+                                "Demo: logind lock request not sent. Run live to request a system lock."
+                                    .into()
+                            } else {
+                                match request_system_lock() {
+                                    Ok(msg) => sanitize_redacted(&msg, 160),
+                                    Err(e) => sanitize_redacted(&e, 160),
+                                }
+                            };
+                        }
+                    }
+                    _ => {
+                        self.power_confirm = Some((Instant::now(), self.generation));
+                        self.status = "Confirm system lock: click again within 6 seconds.".into();
+                    }
                 }
             }
             "kind-toggle" if self.auth_chkpwd => {
@@ -1618,6 +2060,20 @@ impl App {
 /// field. Drawn after the card, before any text, at low alpha
 /// so contrast of the clock/avatar/field is preserved in
 /// Light, Dark and Glass. Pure painter shapes, no images.
+/// Exact row hits (depth2): register a hit only when the
+/// control rect lies fully inside its card/frame bounds.
+/// A control clipped by a short/narrow panel must not stay
+/// clickable where it is not visibly drawn.
+fn push_hit_inside(app: &mut App, rect: Rect, id: impl Into<String>, bounds: Rect) {
+    if rect.x() >= bounds.x() - 0.5
+        && rect.y() >= bounds.y() - 0.5
+        && rect.right() <= bounds.right() + 0.5
+        && rect.bottom() <= bounds.bottom() + 0.5
+    {
+        app.hits.push(rect, id.into());
+    }
+}
+
 fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
     let inset = Rect::new(
         card.x() + 1.0,
@@ -1657,11 +2113,11 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
     // clear of the clock and of the switch-user row below.
     for row in 0..5 {
         for col in 0..7 {
-            let dx = x + 24.0 + col as f32 * 16.0;
+            let dx = x + space_token(24.0) + col as f32 * 16.0;
             let dy = y + 56.0 + row as f32 * 16.0;
             p.circle(Point::new(dx, dy), 1.6, pal.ink.with_alpha(26));
             p.circle(
-                Point::new(x + w - 24.0 - col as f32 * 16.0, dy),
+                Point::new(x + w - space_token(24.0) - col as f32 * 16.0, dy),
                 1.6,
                 pal.ink.with_alpha(26),
             );
@@ -1669,8 +2125,8 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
     }
     // Accent keyline along the top edge.
     p.fill_rect(
-        Rect::new(x + 24.0, y + 1.0, w - 48.0, 2.0),
-        pal.accent.with_alpha(170),
+        Rect::new(x + space_token(24.0), y + 1.0, w - space_token(48.0), 2.0),
+        pal.accent.with_alpha(border_alpha::KEYLINE),
     );
     p.pop_clip();
 }
@@ -1682,7 +2138,12 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
 /// Caps Lock state everywhere, so clicking toggles a labelled
 /// simulation rather than pretending to sense the keyboard.
 fn draw_caps_chip(text: &Text, p: &mut Painter, field: Rect, caps_on: bool, pal: &Pal) -> Rect {
-    let chip = Rect::new(field.right() - 68.0, field.y() + 11.0, 56.0, 26.0);
+    let chip = Rect::new(
+        field.right() - 68.0,
+        field.y() + 11.0,
+        56.0,
+        control_token(26.0),
+    );
     if caps_on {
         p.rounded_rect(
             chip,
@@ -1695,7 +2156,7 @@ fn draw_caps_chip(text: &Text, p: &mut Painter, field: Rect, caps_on: bool, pal:
             "CAPS",
             chip.x() + 28.0,
             chip.y() + 18.0,
-            11.5,
+            type_token(11.5),
             pal.warn,
             true,
         );
@@ -1704,14 +2165,14 @@ fn draw_caps_chip(text: &Text, p: &mut Painter, field: Rect, caps_on: bool, pal:
             chip,
             radius_token(8.0),
             stroke::HAIRLINE,
-            pal.border.with_alpha(150),
+            pal.border.with_alpha(border_alpha::CHIP),
         );
         text.draw_center(
             p,
             "caps",
             chip.x() + 28.0,
             chip.y() + 18.0,
-            11.5,
+            type_token(11.5),
             pal.faint,
             false,
         );
@@ -1739,7 +2200,7 @@ fn draw_clipped(
     if app.a11y.high_contrast {
         pal.muted = pal.ink;
         pal.faint = pal.muted;
-        pal.border = pal.ink.with_alpha(160);
+        pal.border = pal.ink.with_alpha(border_alpha::STANDARD);
     }
     let glass = app.kind == ThemeKind::Glass;
     let l = layout_content(w, h);
@@ -1759,13 +2220,13 @@ fn draw_clipped(
         draw_sidebar(app, text, &mut p, &l, sidebar);
     }
     // Header: title/subtitle clamped clear of the command pill.
-    let title_max = (l.accent_btn.x() - l.content_x - 24.0).max(120.0);
+    let title_max = (l.accent_btn.x() - l.content_x - space_token(24.0)).max(120.0);
     text.draw_bold(
         &mut p,
-        &text.fit("Lock", 24.0, title_max),
+        &text.fit("Lock", type_token(24.0), title_max),
         l.content_x,
         40.0,
-        24.0,
+        type_token(24.0),
         app_pal.ink,
     );
     let subtitle = if app.demo {
@@ -1777,10 +2238,10 @@ fn draw_clipped(
     };
     text.draw(
         &mut p,
-        &text.fit(subtitle, 13.0, title_max),
+        &text.fit(subtitle, type_token(13.0), title_max),
         l.content_x,
         60.0,
-        13.0,
+        type_token(13.0),
         app_pal.muted,
     );
     draw_command_bar(app, text, &mut p, &l);
@@ -1800,7 +2261,7 @@ fn draw_clipped(
         &pal,
         glass,
     );
-    let rx = l.content_x + left_w + 16.0;
+    let rx = l.content_x + left_w + space_token(16.0);
     let rw = l.content_x + l.content_w - rx;
     draw_side_cards(app, text, &mut p, rx, l.panel_y, rw, l.panel_h, &pal, glass);
     if matches!(
@@ -1808,9 +2269,16 @@ fn draw_clipped(
         UiState::Empty | UiState::Error | UiState::Loading
     ) {
         draw_state(app, text, &mut p, &l);
+        // Overlay is modal (depth2): controls drawn beneath
+        // the state card must not stay clickable through it.
+        // The card itself has no actions (cancel-only by
+        // construction: nothing to activate).
+        app.hits.clear();
     }
     if app.controller.phase != LockPhase::Locked || app.ui_state == UiState::Dialog {
         draw_unlocked_dialog(app, text, &mut p, w, h, &pal);
+    } else {
+        app.dialog_rect = None;
     }
     draw_status_bar(app, text, &mut p, &l, &pal);
     if clip.is_some() {
@@ -1824,17 +2292,24 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, sidebar
     // small 18px crab mark, no tile, coral-active section.
     p.rounded_rect_gradient(sidebar, 0.0, app_pal.chrome, app_pal.chrome_bottom);
     chrome::crab_mark(p, Point::new(34.0, 36.0), icon_token(9.0), accent_fill(app));
-    text.draw(p, "Lock", 54.0, 42.0, 17.0, Color::WHITE);
+    text.draw(p, "Lock", 54.0, 42.0, type_token(17.0), Color::WHITE);
     text.draw(
         p,
         "Crabby lock screen",
-        28.0,
+        space_token(28.0),
         72.0,
-        12.5,
-        Color::WHITE.with_alpha(200),
+        type_token(12.5),
+        Color::WHITE.with_alpha(ink_alpha::STRONG),
     );
-    let white_a = Color::WHITE.with_alpha(200);
-    text.draw(p, "SECTIONS", 28.0, 112.0, 12.0, white_a);
+    let white_a = Color::WHITE.with_alpha(ink_alpha::STRONG);
+    text.draw(
+        p,
+        "SECTIONS",
+        space_token(28.0),
+        112.0,
+        type_token(12.0),
+        white_a,
+    );
     let media_label = if !app.policy.show_media_controls {
         "hidden by policy".to_string()
     } else if app.media.is_some() {
@@ -1858,14 +2333,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, sidebar
             false,
         ),
         ("Media", media_label, false),
-        (
-            "System status",
-            app.battery
-                .percent
-                .map(|v| format!("{v}%"))
-                .unwrap_or_else(|| "AC".into()),
-            false,
-        ),
+        ("System status", sidebar_battery_label(&app.battery), false),
     ];
     for (i, (label, count, active)) in rows.iter().enumerate() {
         let r = l.nav[i];
@@ -1884,13 +2352,20 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, sidebar
             Color::WHITE
         };
         p.circle(Point::new(r.x() + 24.0, r.center().y), 4.0, fg);
-        text.draw(p, label, r.x() + 42.0, r.center().y + 5.0, 14.0, fg);
+        text.draw(
+            p,
+            label,
+            r.x() + space_token(42.0),
+            r.center().y + 5.0,
+            type_token(14.0),
+            fg,
+        );
         text.draw_right(
             p,
             count,
-            r.right() - 16.0,
+            r.right() - space_token(16.0),
             r.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             if *active { fg } else { white_a },
             false,
         );
@@ -1912,17 +2387,28 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, sidebar
         ("Battery", app.battery_source.as_str()),
         ("Network", app.network_source.as_str()),
     ];
-    let base = sidebar.bottom() - 24.0 - sources.len() as f32 * 18.0 - 22.0;
-    text.draw(p, "SOURCES", 28.0, base, 11.5, white_a);
+    let base = sidebar.bottom() - space_token(24.0) - sources.len() as f32 * 18.0 - 22.0;
+    text.draw(
+        p,
+        "SOURCES",
+        space_token(28.0),
+        base,
+        type_token(11.5),
+        white_a,
+    );
     for (i, (label, source)) in sources.iter().enumerate() {
         let ry = base + 20.0 + i as f32 * 18.0;
         p.circle(Point::new(34.0, ry - 4.0), 4.0, app_pal.teal);
         text.draw(
             p,
-            &text.fit(&format!("{label}: {source}"), 11.5, sidebar.width() - 56.0),
-            48.0,
+            &text.fit(
+                &format!("{label}: {}", display_text(source, 80, "unknown")),
+                type_token(11.5),
+                sidebar.width() - space_token(56.0),
+            ),
+            space_token(48.0),
             ry,
-            11.5,
+            type_token(11.5),
             Color::WHITE,
         );
     }
@@ -1931,16 +2417,21 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, sidebar
 fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
     let app_pal = app_palette(app.kind);
     let pill_r = Rect::new(
-        l.accent_btn.x() - 8.0,
+        l.accent_btn.x() - space_token(8.0),
         16.0,
-        l.refresh_btn.right() - l.accent_btn.x() + 16.0,
-        44.0,
+        l.refresh_btn.right() - l.accent_btn.x() + space_token(16.0),
+        control_token(44.0),
     );
     p.rounded_rect(pill_r, radius_token(22.0), app_pal.content.with_alpha(255));
     p.border(pill_r, radius_token(22.0), stroke::HAIRLINE, app_pal.line);
     p.circle(l.accent_btn.center(), 10.0, accent_fill(app));
     p.circle_border(l.accent_btn.center(), 10.0, stroke::RING, app_pal.line);
-    app.hits.push(l.accent_btn, "accent");
+    push_hit_inside(
+        app,
+        l.accent_btn,
+        "accent",
+        Rect::new(l.content_x, 0.0, l.content_w, 68.0),
+    );
     for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
         let r = l.theme_btns[i];
         let kind = [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i];
@@ -1959,7 +2450,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             name,
             r.center().x,
             r.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             if active {
                 app_pal.on_accent
             } else {
@@ -1967,7 +2458,12 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             },
             active,
         );
-        app.hits.push(r, format!("theme:{}", name.to_lowercase()));
+        push_hit_inside(
+            app,
+            r,
+            format!("theme:{}", name.to_lowercase()),
+            Rect::new(l.content_x, 0.0, l.content_w, 68.0),
+        );
     }
     let r = l.refresh_btn;
     let fade = app.hover_fades.fade(
@@ -1982,11 +2478,16 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         "Refresh",
         r.center().x,
         r.center().y + 5.0,
-        13.0,
+        type_token(13.0),
         app_pal.ink,
         false,
     );
-    app.hits.push(r, "refresh");
+    push_hit_inside(
+        app,
+        r,
+        "refresh",
+        Rect::new(l.content_x, 0.0, l.content_w, 68.0),
+    );
 }
 
 fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal) {
@@ -2012,28 +2513,32 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
     } else {
         "Does not lock your session (logind request available)"
     };
-    let hint_w = text.width(hint, 12.0);
+    let hint_w = text.width(hint, type_token(12.0));
     let show_hint = l.status_bar.width() > hint_w + 420.0;
     let status_max = if show_hint {
-        l.status_bar.width() - hint_w - 64.0
+        l.status_bar.width() - hint_w - space_token(64.0)
     } else {
-        l.status_bar.width() - 48.0
+        l.status_bar.width() - space_token(48.0)
     };
     text.draw(
         p,
-        &text.fit(&app.status, 12.5, status_max.max(80.0)),
-        l.status_bar.x() + 34.0,
+        &text.fit(
+            &display_text(&app.status, 200, ""),
+            type_token(12.5),
+            status_max.max(80.0),
+        ),
+        l.status_bar.x() + space_token(34.0),
         l.status_bar.center().y + 4.5,
-        12.5,
+        type_token(12.5),
         pal.muted,
     );
     if show_hint {
         text.draw_right(
             p,
             hint,
-            l.status_bar.right() - 18.0,
+            l.status_bar.right() - space_token(18.0),
             l.status_bar.center().y + 4.5,
-            12.0,
+            type_token(12.0),
             pal.faint,
             false,
         );
@@ -2080,12 +2585,12 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         title,
         card.center().x,
         card.y() + 104.0,
-        19.0,
+        type_token(19.0),
         app_pal.ink,
         true,
     );
     for (i, line) in text
-        .wrap(body, 13.5, card.width() - 80.0, 3)
+        .wrap(body, type_token(13.5), card.width() - space_token(80.0), 3)
         .iter()
         .enumerate()
     {
@@ -2094,13 +2599,18 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             line,
             card.center().x,
             card.y() + 134.0 + i as f32 * 19.0,
-            13.5,
+            type_token(13.5),
             app_pal.muted,
             false,
         );
     }
     if app.ui_state == UiState::Loading {
-        let bar = Rect::new(card.center().x - 110.0, card.bottom() - 42.0, 220.0, 6.0);
+        let bar = Rect::new(
+            card.center().x - 110.0,
+            card.bottom() - 6.0 - space_token(36.0),
+            220.0,
+            6.0,
+        );
         p.rounded_rect(bar, 3.0, app_pal.line);
         p.rounded_rect(
             Rect::new(bar.x(), bar.y(), 88.0, 6.0),
@@ -2142,8 +2652,8 @@ fn draw_lock_panel(
     } else {
         "LIVE FEEDS"
     };
-    let cw = text.width(chip_label, 11.5) + 24.0;
-    let chip = Rect::new(x + 18.0, yy(14.0), cw, 24.0);
+    let cw = text.width(chip_label, type_token(11.5)) + space_token(24.0);
+    let chip = Rect::new(x + space_token(18.0), yy(14.0), cw, control_token(24.0));
     p.rounded_rect(
         chip,
         radius_token(11.0),
@@ -2153,19 +2663,24 @@ fn draw_lock_panel(
         chip,
         radius_token(11.0),
         stroke::HAIRLINE,
-        pal.accent.with_alpha(150),
+        pal.accent.with_alpha(border_alpha::CHIP),
     );
     text.draw_center(
         p,
         chip_label,
         chip.x() + cw / 2.0,
         yy(30.0),
-        11.5,
+        type_token(11.5),
         pal.accent_ink,
         true,
     );
     // 12/24h toggle, top-right.
-    let toggle = Rect::new(x + w - 18.0 - 94.0, yy(12.0), 94.0, 28.0);
+    let toggle = Rect::new(
+        x + w - space_token(18.0) - 94.0,
+        yy(12.0),
+        94.0,
+        control_token(28.0),
+    );
     chrome::button(
         text,
         p,
@@ -2174,9 +2689,9 @@ fn draw_lock_panel(
         Btn::Normal,
         pal,
         toggle.contains(app.hover),
-        12.0,
+        type_token(12.0),
     );
-    app.hits.push(toggle, "hour12");
+    push_hit_inside(app, toggle, "hour12", card);
 
     // Clock and date.
     let now = app.time.now_unix();
@@ -2186,7 +2701,7 @@ fn draw_lock_panel(
         &format_time(&local, app.hour12, false),
         cx,
         yy(82.0),
-        58.0 * sc * ts,
+        type_token(58.0) * sc * ts,
         pal.ink,
         true,
     );
@@ -2195,7 +2710,7 @@ fn draw_lock_panel(
         &format_date_long(&local),
         cx,
         yy(110.0),
-        16.0 * ts,
+        type_token(16.0) * ts,
         pal.muted,
         false,
     );
@@ -2204,7 +2719,7 @@ fn draw_lock_panel(
         &format!("Local time ({})", app.offset_source.label()),
         cx,
         yy(128.0),
-        11.5,
+        type_token(11.5),
         pal.faint,
         false,
     );
@@ -2219,28 +2734,53 @@ fn draw_lock_panel(
             center,
             36.0 * sc,
             stroke::FOCUS,
-            Color::WHITE.with_alpha(200),
+            Color::WHITE.with_alpha(border_alpha::RING),
         );
-        p.circle_border(center, 42.0 * sc, stroke::FINE, pal.accent.with_alpha(120));
+        p.circle_border(
+            center,
+            42.0 * sc,
+            stroke::FINE,
+            pal.accent.with_alpha(border_alpha::RING_SOFT),
+        );
         text.draw_center(
             p,
-            &user.initials(),
+            &display_text(&user.initials(), 4, "?"),
             cx,
             yy(182.0),
-            23.0,
+            type_token(23.0),
             pal.on_accent,
             true,
         );
         text.draw_center(
             p,
-            &user.display_name,
+            &text.fit(
+                &display_text(
+                    &user.display_name,
+                    48,
+                    &format!("User {}", app.controller.selected + 1),
+                ),
+                type_token(21.0) * ts,
+                (w - space_token(48.0)).max(80.0),
+            ),
             cx,
             yy(226.0),
-            21.0 * ts,
+            type_token(21.0) * ts,
             pal.ink,
             true,
         );
-        text.draw_center(p, &user.session_hint, cx, yy(246.0), 12.5, pal.muted, false);
+        text.draw_center(
+            p,
+            &text.fit(
+                &display_text(&user.session_hint, 80, ""),
+                type_token(12.5),
+                (w - space_token(48.0)).max(80.0),
+            ),
+            cx,
+            yy(246.0),
+            type_token(12.5),
+            pal.muted,
+            false,
+        );
     }
 
     // Credential field (opaque in every theme), danger-red
@@ -2250,7 +2790,12 @@ fn draw_lock_panel(
         .shake_started
         .map(|t| shake_offset_ms(t.elapsed().as_millis() as u64, app.a11y.reduce_motion))
         .unwrap_or(0.0);
-    let field = Rect::new(cx - 180.0 + shake, yy(258.0), 360.0, 48.0 * sc);
+    let field = Rect::new(
+        cx - 180.0 + shake,
+        yy(258.0),
+        360.0,
+        control_token(48.0) * sc,
+    );
     p.shadow(
         field,
         radius_token(10.0),
@@ -2270,25 +2815,29 @@ fn draw_lock_panel(
     p.circle_border(Point::new(lx, ly - 5.0), 7.0, stroke::CHECK, pal.muted);
     p.rounded_rect(Rect::new(lx - 9.0, ly - 5.0, 18.0, 15.0), 3.0, pal.muted);
     p.circle(Point::new(lx, ly + 2.0), 2.6, pal.paper);
-    let entry = &app.controller.entry;
-    if entry.is_empty() {
+    let entry_kind = app.controller.entry.kind();
+    let entry_empty = app.controller.entry.is_empty();
+    let entry_len = app.controller.entry.len();
+    if entry_empty {
         text.draw_center(
             p,
-            &if app.controller.method_refusal().is_some() {
+            &if app.controller.current_user().is_none() {
+                "No user available".to_string()
+            } else if app.controller.method_refusal().is_some() {
                 "Sign-in unavailable".to_string()
             } else {
-                format!("Enter {}", entry.kind().label())
+                format!("Enter {}", entry_kind.label())
             },
             cx + 14.0,
             field.y() + 31.0,
-            16.0,
+            type_token(16.0),
             pal.faint,
             false,
         );
     } else {
         // Masked dots are drawn shapes: the UI font has no
         // bullet glyph, and shapes scale cleanly.
-        let dots = entry.len().min(24);
+        let dots = entry_len.min(24);
         let spacing = 18.0;
         let start = cx + 14.0 - (dots as f32 - 1.0) * spacing / 2.0;
         for i in 0..dots {
@@ -2300,43 +2849,43 @@ fn draw_lock_panel(
         }
     }
     let caps_chip = draw_caps_chip(text, p, field, app.caps_lock, pal);
-    app.hits.push(caps_chip, "caps-toggle");
+    push_hit_inside(app, caps_chip, "caps-toggle", card);
     // Kind switch + demo reject toggle. The switch is only
     // offered when the other kind is actually configured
     // (demo is unrestricted); otherwise the label states
     // the configured method instead of inviting entry the
     // policy would refuse.
-    let kind_btn = Rect::new(cx - 180.0, yy(318.0), 176.0, 34.0);
-    if app.controller.method_allowed(entry.kind().other()) && !app.auth_chkpwd {
+    let kind_btn = Rect::new(cx - 180.0, yy(318.0), 176.0, control_token(34.0));
+    if app.controller.method_allowed(entry_kind.other()) && !app.auth_chkpwd {
         chrome::button(
             text,
             p,
             kind_btn,
-            &format!("Use {} instead", entry.kind().other().label()),
+            &format!("Use {} instead", entry_kind.other().label()),
             Btn::Normal,
             pal,
             kind_btn.contains(app.hover),
-            13.0,
+            type_token(13.0),
         );
-        app.hits.push(kind_btn, "kind-toggle");
+        push_hit_inside(app, kind_btn, "kind-toggle", card);
     } else {
         let label = match app.controller.configured_methods() {
             Some(m) if !m.any_collectable() => "No sign-in method configured".to_string(),
             _ if app.auth_chkpwd => "Password entry only (unix_chkpwd)".to_string(),
-            _ => format!("Sign-in method: {} only", entry.kind().label()),
+            _ => format!("Sign-in method: {} only", entry_kind.label()),
         };
         text.draw_center(
             p,
             &label,
             kind_btn.x() + kind_btn.width() / 2.0,
             kind_btn.y() + 22.0,
-            13.0,
+            type_token(13.0),
             pal.faint,
             false,
         );
     }
     if app.demo {
-        let r = Rect::new(cx + 4.0, yy(318.0), 176.0, 34.0);
+        let r = Rect::new(cx + 4.0, yy(318.0), 176.0, control_token(34.0));
         chrome::button(
             text,
             p,
@@ -2353,40 +2902,43 @@ fn draw_lock_panel(
             },
             pal,
             r.contains(app.hover),
-            13.0,
+            type_token(13.0),
         );
-        app.hits.push(r, "reject-toggle");
+        push_hit_inside(app, r, "reject-toggle", card);
     } else {
         text.draw(
             p,
             if app.auth_chkpwd {
-                "Auth: unix_chkpwd (current user)"
+                "Backend: unix_chkpwd (current user)"
             } else {
                 "Auth backend: none (fails closed)"
             },
             cx + 12.0,
             yy(340.0),
-            12.5,
+            type_token(12.5),
             pal.faint,
         );
     }
     // Announcement line (screen-reader text, shown when enabled).
     if app.a11y.announcements {
-        let announcement = match caps_lock_hint(app.caps_lock, entry.kind()) {
-            Some(hint) => format!("{} · {hint}.", app.controller.announcement),
-            None => app.controller.announcement.clone(),
+        let announcement = match caps_lock_hint(app.caps_lock, entry_kind) {
+            Some(hint) => format!(
+                "{} · {hint}.",
+                display_text(&app.controller.announcement, 160, "")
+            ),
+            None => display_text(&app.controller.announcement, 160, ""),
         };
-        let msg = text.fit(&announcement, 13.0 * ts, w - 48.0);
+        let msg = text.fit(&announcement, type_token(13.0) * ts, w - space_token(48.0));
         let (color, bold) = match feedback {
             EntryFeedback::Ready => (pal.muted, false),
             _ => (pal.danger, true),
         };
-        text.draw_center(p, &msg, cx, yy(372.0), 13.0 * ts, color, bold);
+        text.draw_center(p, &msg, cx, yy(372.0), type_token(13.0) * ts, color, bold);
     }
 
     // PIN pad or password keyboard hint.
     let pad_y = yy(380.0);
-    if entry.kind() == CredentialKind::Pin {
+    if entry_kind == CredentialKind::Pin {
         let labels = [
             "1", "2", "3", "4", "5", "6", "7", "8", "9", "Clear", "0", "Back",
         ];
@@ -2403,13 +2955,22 @@ fn draw_lock_panel(
             } else {
                 Btn::Normal
             };
-            chrome::button(text, p, r, label, style, pal, r.contains(app.hover), 17.0);
+            chrome::button(
+                text,
+                p,
+                r,
+                label,
+                style,
+                pal,
+                r.contains(app.hover),
+                type_token(17.0),
+            );
             let id = match *label {
                 "Clear" => "pin:clear".to_string(),
                 "Back" => "pin:back".to_string(),
                 d => format!("pin:{d}"),
             };
-            app.hits.push(r, id);
+            push_hit_inside(app, r, id, card);
         }
     } else {
         let panel = Rect::new(
@@ -2447,7 +3008,7 @@ fn draw_lock_panel(
                 line,
                 cx,
                 pad_y + (42.0 + i as f32 * 22.0) * sc,
-                13.5,
+                type_token(13.5),
                 pal.muted,
                 false,
             );
@@ -2470,7 +3031,7 @@ fn draw_lock_panel(
             &format!("Try again in {}", format_countdown(remaining)),
             cx,
             unlock.y() + 29.0,
-            15.0,
+            type_token(15.0),
             pal.muted,
             true,
         );
@@ -2487,25 +3048,59 @@ fn draw_lock_panel(
                 pressed: false,
                 focused: true,
             },
-            16.0,
+            type_token(16.0),
         );
-        app.hits.push(unlock, "unlock");
+        push_hit_inside(app, unlock, "unlock", card);
     }
 
-    // User switching row.
+    // User switching row. Content-fit (depth2): on a short
+    // panel the row would paint and hit outside the card;
+    // omit it (Tab switching still works) instead.
     let uy = yy(708.0 - 68.0);
-    text.draw(p, "Switch user", x + 28.0, uy + 22.0, 13.0, pal.muted);
-    let mut ux = x + 120.0;
-    for (i, u) in app.controller.users.iter().take(4).enumerate() {
-        let first = u.display_name.split_whitespace().next().unwrap_or("");
-        let label_owned = if u.sample && w >= breakpoint::LABEL_W {
+    if uy + control_token(34.0) > y + h {
+        return;
+    }
+    text.draw(
+        p,
+        "Switch user",
+        x + space_token(28.0),
+        uy + 22.0,
+        type_token(13.0),
+        pal.muted,
+    );
+    let mut ux = x + space_token(120.0);
+    // Chips are capped and panel-bounded (lock8): a hostile
+    // long first name must not push chips (and their hits)
+    // over the side cards, and the selected account is
+    // always among the shown chips.
+    let chip_indices = switch_user_indices(app.controller.users.len(), app.controller.selected);
+    let chip_budget = ((w
+        - space_token(120.0)
+        - space_token(28.0)
+        - space_token(8.0) * chip_indices.len().saturating_sub(1) as f32)
+        / chip_indices.len().max(1) as f32)
+        .max(64.0);
+    for i in chip_indices {
+        let u = &app.controller.users[i];
+        let clean = display_text(&u.display_name, 48, "");
+        let first = clean.split_whitespace().next().unwrap_or("");
+        let label_owned = if first.is_empty() {
+            format!("User {}", i + 1)
+        } else if u.sample && w >= breakpoint::LABEL_W {
             format!("{first} (sample)")
         } else {
             first.to_string()
         };
-        let label = label_owned.as_str();
-        let bw = text.width(label, 13.0) + 42.0;
-        let r = Rect::new(ux, uy, bw, 34.0);
+        let bw = (text.width(&label_owned, type_token(13.0)) + space_token(42.0)).min(chip_budget);
+        if ux + bw > x + w - space_token(20.0) {
+            break;
+        }
+        let label = text.fit(
+            &label_owned,
+            type_token(13.0),
+            (bw - space_token(38.0)).max(20.0),
+        );
+        let r = Rect::new(ux, uy, bw, control_token(34.0));
         let selected = i == app.controller.selected;
         let style = if selected {
             chrome::Btn::Selected
@@ -2532,19 +3127,19 @@ fn draw_lock_panel(
         );
         text.draw_center(
             p,
-            &u.initials(),
+            &display_text(&u.initials(), 4, "?"),
             ux + 16.0,
             uy + 21.0,
-            8.5,
+            type_token(8.5),
             Color::WHITE,
             true,
         );
         text.draw(
             p,
-            label,
-            ux + 30.0,
+            &label,
+            ux + space_token(30.0),
             uy + 22.0,
-            13.0,
+            type_token(13.0),
             if app.policy.allow_user_switching || selected {
                 pal.ink
             } else {
@@ -2552,28 +3147,28 @@ fn draw_lock_panel(
             },
         );
         if app.policy.allow_user_switching && !selected {
-            app.hits.push(r, format!("user:{i}"));
+            push_hit_inside(app, r, format!("user:{i}"), card);
         }
-        ux += bw + 8.0;
+        ux += bw + space_token(8.0);
     }
     text.draw_center(
         p,
         &text.fit(
             &format!(
                 "{} · {}",
-                app.users_source,
+                display_text(&app.users_source, 80, "unknown"),
                 if app.auth_chkpwd {
                     "secure buffer wiped on submit/clear"
                 } else {
                     "typed characters are never stored"
                 }
             ),
-            11.5,
-            w - 32.0,
+            type_token(11.5),
+            w - space_token(32.0),
         ),
         cx,
         yy(708.0 - 14.0),
-        11.5,
+        type_token(11.5),
         pal.faint,
         false,
     );
@@ -2600,24 +3195,36 @@ fn draw_side_cards(
     let notif_h = 204.0 * sc;
     let card = Rect::new(x, y, w, notif_h);
     chrome::card(p, card, pal, glass);
-    chrome::heading(text, p, "Notifications", x + 20.0, y + 30.0, pal);
+    chrome::heading(
+        text,
+        p,
+        "Notifications",
+        x + space_token(20.0),
+        y + 30.0,
+        pal,
+    );
     let priv_label = app.policy.privacy.label();
-    let pw = text.width(priv_label, 12.5) + 68.0;
-    let priv_btn = Rect::new(x + w - 20.0 - pw, y + 12.0, pw, 32.0);
+    let pw = text.width(priv_label, type_token(12.5)) + space_token(68.0);
+    let priv_btn = Rect::new(
+        x + w - space_token(20.0) - pw,
+        y + 12.0,
+        pw,
+        control_token(32.0),
+    );
     text.draw(
         p,
         &text.fit(
             &format!(
                 "{} waiting · {}",
                 app.notifications.len(),
-                app.notifications_source
+                display_text(&app.notifications_source, 80, "unknown")
             ),
-            12.0,
-            (priv_btn.x() - (x + 156.0) - 12.0).max(40.0),
+            type_token(12.0),
+            (priv_btn.x() - (x + space_token(156.0)) - space_token(12.0)).max(40.0),
         ),
-        x + 156.0,
+        x + space_token(156.0),
         y + 30.0,
-        12.0,
+        type_token(12.0),
         pal.faint,
     );
     chrome::button(
@@ -2628,9 +3235,9 @@ fn draw_side_cards(
         Btn::Normal,
         pal,
         priv_btn.contains(app.hover),
-        12.5,
+        type_token(12.5),
     );
-    app.hits.push(priv_btn, "privacy-cycle");
+    push_hit_inside(app, priv_btn, "privacy-cycle", card);
     if app.policy.privacy == NotificationPrivacy::HideAll {
         text.draw_center(
             p,
@@ -2640,7 +3247,7 @@ fn draw_side_cards(
             ),
             x + w / 2.0,
             y + 112.0,
-            15.0,
+            type_token(15.0),
             pal.muted,
             false,
         );
@@ -2649,7 +3256,7 @@ fn draw_side_cards(
             "Unlock to see them. Counts only are exposed to agents.",
             x + w / 2.0,
             y + 136.0,
-            12.5,
+            type_token(12.5),
             pal.faint,
             false,
         );
@@ -2658,12 +3265,16 @@ fn draw_side_cards(
             p,
             if app.demo {
                 "No sample notifications."
+            } else if app.notifications_source.contains("unavailable")
+                || app.notifications_source.contains("unreadable")
+            {
+                "Notifications could not be read (see source)."
             } else {
                 "No unread notifications in Crabby Shell history."
             },
             x + w / 2.0,
             y + 112.0,
-            14.0,
+            type_token(14.0),
             pal.muted,
             false,
         );
@@ -2671,10 +3282,15 @@ fn draw_side_cards(
         let previews = app.cached_previews();
         let mut ry = y + 54.0 * sc;
         for (n, preview) in app.notifications.iter().take(3).zip(previews.iter()) {
-            let row = Rect::new(x + 16.0, ry, w - 32.0, 44.0 * sc);
+            let row = Rect::new(
+                x + space_token(16.0),
+                ry,
+                w - space_token(32.0),
+                control_token(44.0) * sc,
+            );
             p.rounded_rect(row, radius_token(8.0), pal.chip);
             // App tile with initial.
-            let tile = Rect::new(row.x() + 9.0, ry + 7.0, 30.0, 30.0);
+            let tile = Rect::new(row.x() + space_token(9.0), ry + 7.0, 30.0, 30.0);
             p.rounded_rect(
                 tile,
                 radius_token(7.0),
@@ -2691,17 +3307,17 @@ fn draw_side_cards(
                 &initial,
                 tile.x() + 15.0,
                 ry + 28.0,
-                14.0,
+                type_token(14.0),
                 Color::WHITE,
                 true,
             );
             let title = preview.title.clone().unwrap_or_default();
             text.draw_bold(
                 p,
-                &text.fit(&title, 13.5, w - 220.0),
-                row.x() + 52.0,
+                &text.fit(&title, type_token(13.5), (w - space_token(220.0)).max(40.0)),
+                row.x() + space_token(52.0),
                 ry + 20.0,
-                13.5,
+                type_token(13.5),
                 pal.ink,
             );
             let sub = match &preview.body {
@@ -2710,28 +3326,28 @@ fn draw_side_cards(
             };
             text.draw(
                 p,
-                &text.fit(&sub, 12.0, w - 220.0),
-                row.x() + 52.0,
+                &text.fit(&sub, type_token(12.0), (w - space_token(220.0)).max(40.0)),
+                row.x() + space_token(52.0),
                 ry + 38.0,
-                12.0,
+                type_token(12.0),
                 pal.muted,
             );
             text.draw_right(
                 p,
                 &relative_age(n.at_unix, now),
-                row.x() + row.width() - 14.0,
+                row.x() + row.width() - space_token(14.0),
                 ry + 20.0,
-                11.5,
+                type_token(11.5),
                 pal.faint,
                 false,
             );
             if let Some(app_name) = &preview.app {
                 text.draw_right(
                     p,
-                    app_name,
-                    row.x() + row.width() - 14.0,
+                    &text.fit(app_name, type_token(11.5), space_token(180.0)),
+                    row.x() + row.width() - space_token(14.0),
                     ry + 38.0,
-                    11.5,
+                    type_token(11.5),
                     pal.faint,
                     false,
                 );
@@ -2741,25 +3357,26 @@ fn draw_side_cards(
     }
 
     // Media.
-    let media_y = y + notif_h + 12.0;
+    let media_y = y + notif_h + space_token(12.0);
     let media_h = 144.0 * sc;
     let card = Rect::new(x, media_y, w, media_h);
     chrome::card(p, card, pal, glass);
-    chrome::heading(text, p, "Media", x + 20.0, media_y + 28.0, pal);
+    chrome::heading(text, p, "Media", x + space_token(20.0), media_y + 28.0, pal);
     // The player identity is media data too (lock5): when
     // policy hides media controls it must not leak which
     // app is playing.
-    let media_source_label = if app.policy.show_media_controls {
-        app.media_source.as_str()
+    let media_source_owned = if app.policy.show_media_controls {
+        display_text(&app.media_source, 80, "unknown")
     } else {
-        "hidden by policy"
+        "hidden by policy".to_string()
     };
+    let media_source_label = media_source_owned.as_str();
     text.draw_right(
         p,
-        &text.fit(media_source_label, 11.5, w - 160.0),
-        x + w - 20.0,
+        &text.fit(media_source_label, type_token(11.5), w - space_token(160.0)),
+        x + w - space_token(20.0),
         media_y + 28.0,
-        11.5,
+        type_token(11.5),
         pal.faint,
         false,
     );
@@ -2767,23 +3384,27 @@ fn draw_side_cards(
         text.draw(
             p,
             "Media controls are hidden by policy.",
-            x + 20.0,
+            x + space_token(20.0),
             media_y + 62.0,
-            13.5,
+            type_token(13.5),
             pal.muted,
         );
     } else if app.media.is_none() {
         text.draw(
             p,
-            "No media player found. Start a player and it will appear here (MPRIS).",
-            x + 20.0,
+            if app.media_source.contains("unavailable") {
+                "Media source unavailable (see source label above)."
+            } else {
+                "No media player found. Start a player and it will appear here (MPRIS)."
+            },
+            x + space_token(20.0),
             media_y + 68.0,
-            13.5,
+            type_token(13.5),
             pal.muted,
         );
     } else if let Some(media) = app.media.clone() {
         // Album tile with drawn note.
-        let tile = Rect::new(x + 20.0, media_y + 42.0, 62.0, 62.0);
+        let tile = Rect::new(x + space_token(20.0), media_y + 42.0, 62.0, 62.0);
         p.rounded_rect(
             tile,
             radius_token(10.0),
@@ -2808,26 +3429,35 @@ fn draw_side_cards(
         );
         text.draw_bold(
             p,
-            &text.fit(&media.title, 16.0, w - 360.0),
-            x + 100.0,
+            &text.fit(
+                &display_text(&media.title, 80, "Untitled track"),
+                type_token(16.0),
+                (w - space_token(360.0)).max(40.0),
+            ),
+            x + space_token(100.0),
             media_y + 62.0,
-            16.0,
+            type_token(16.0),
             pal.ink,
         );
         text.draw(
             p,
             &text.fit(
-                &format!("{} · {}", media.artist, media.album),
-                13.0,
-                w - 360.0,
+                &media_byline(&media.artist, &media.album),
+                type_token(13.0),
+                (w - space_token(360.0)).max(40.0),
             ),
-            x + 100.0,
+            x + space_token(100.0),
             media_y + 84.0,
-            13.0,
+            type_token(13.0),
             pal.muted,
         );
         // Progress.
-        let bar = Rect::new(x + 100.0, media_y + 94.0, w - 100.0 - 190.0, 7.0);
+        let bar = Rect::new(
+            x + space_token(100.0),
+            media_y + 94.0,
+            w - space_token(100.0) - space_token(190.0),
+            7.0,
+        );
         p.rounded_rect(bar, 3.5, pal.chip);
         let frac = media.progress();
         if frac > 0.0 {
@@ -2844,16 +3474,16 @@ fn draw_side_cards(
                 format_media_time(media.position_secs),
                 format_media_time(media.duration_secs)
             ),
-            x + 100.0,
+            x + space_token(100.0),
             media_y + 120.0,
-            12.0,
+            type_token(12.0),
             pal.faint,
         );
         // Transport controls (drawn shapes).
         let controls_y = media_y + 48.0;
-        let mut bx = x + w - 20.0 - 52.0 * 3.0 - 16.0;
+        let mut bx = x + w - space_token(20.0) - 52.0 * 3.0 - space_token(16.0);
         for (id, kind) in [("media-prev", 0), ("media-play", 1), ("media-next", 2)] {
-            let r = Rect::new(bx, controls_y, 52.0, 44.0);
+            let r = Rect::new(bx, controls_y, 52.0, control_token(44.0));
             chrome::button(
                 text,
                 p,
@@ -2862,7 +3492,7 @@ fn draw_side_cards(
                 Btn::Normal,
                 pal,
                 r.contains(app.hover),
-                14.0,
+                type_token(14.0),
             );
             let c = Point::new(bx + 26.0, controls_y + 22.0);
             match kind {
@@ -2883,13 +3513,23 @@ fn draw_side_cards(
                     }
                 }
             }
-            app.hits.push(r, id);
-            bx += 60.0;
+            push_hit_inside(app, r, id, card);
+            bx += 52.0 + space_token(8.0);
         }
         // Volume.
         let vy = media_y + 102.0;
-        let plus = Rect::new(x + w - 58.0, vy, 38.0, 32.0);
-        let minus = Rect::new(x + w - 146.0, vy, 38.0, 32.0);
+        let plus = Rect::new(
+            x + w - space_token(20.0) - 38.0,
+            vy,
+            38.0,
+            control_token(32.0),
+        );
+        let minus = Rect::new(
+            x + w - space_token(20.0) - 126.0,
+            vy,
+            38.0,
+            control_token(32.0),
+        );
         chrome::button(
             text,
             p,
@@ -2898,7 +3538,7 @@ fn draw_side_cards(
             Btn::Normal,
             pal,
             minus.contains(app.hover),
-            15.0,
+            type_token(15.0),
         );
         chrome::button(
             text,
@@ -2908,7 +3548,7 @@ fn draw_side_cards(
             Btn::Normal,
             pal,
             plus.contains(app.hover),
-            15.0,
+            type_token(15.0),
         );
         // Plus drawn as shapes: the button font fit drops it.
         let pc = Point::new(plus.x() + plus.width() / 2.0, plus.y() + 16.0);
@@ -2924,44 +3564,51 @@ fn draw_side_cards(
             stroke::GLYPH_BOLD,
             pal.ink,
         );
-        app.hits.push(minus, "vol-down");
-        app.hits.push(plus, "vol-up");
+        push_hit_inside(app, minus, "vol-down", card);
+        push_hit_inside(app, plus, "vol-up", card);
         text.draw_center(
             p,
             &match media.volume {
-                Some(v) => format!("{v}%"),
-                None => "--".into(),
+                Some(v) if v <= 100 => format!("{v}%"),
+                _ => "--".into(),
             },
-            x + w - 83.0,
+            x + w - space_token(20.0) - 63.0,
             vy + 21.0,
-            13.0,
+            type_token(13.0),
             pal.muted,
             true,
         );
         text.draw_right(
             p,
             "Volume",
-            x + w - 154.0,
+            x + w - space_token(20.0) - 134.0,
             vy + 21.0,
-            12.0,
+            type_token(12.0),
             pal.faint,
             false,
         );
     }
 
     // Status + policy + accessibility.
-    let sy = media_y + media_h + 12.0;
+    let sy = media_y + media_h + space_token(12.0);
     let sh = y + h - sy;
     let card = Rect::new(x, sy, w, sh);
     chrome::card(p, card, pal, glass);
-    let col_w = (w - 56.0) / 2.0;
-    chrome::heading(text, p, "System status", x + 20.0, sy + 30.0, pal);
+    let col_w = (w - space_token(56.0)) / 2.0;
+    chrome::heading(
+        text,
+        p,
+        "System status",
+        x + space_token(20.0),
+        sy + 30.0,
+        pal,
+    );
     // Battery bar + label.
     let by = sy + 52.0 * sc;
-    let batt = Rect::new(x + 20.0, by, 64.0, 26.0);
+    let batt = Rect::new(x + space_token(20.0), by, 64.0, 26.0);
     p.border(batt, radius_token(5.0), stroke::GLYPH, pal.muted);
     p.fill_rect(Rect::new(batt.x() + 66.0, by + 7.0, 4.0, 12.0), pal.muted);
-    let fill_w = 60.0 * app.battery.percent.unwrap_or(0) as f32 / 100.0;
+    let fill_w = 60.0 * app.battery.percent.filter(|v| *v <= 100).unwrap_or(0) as f32 / 100.0;
     let fill_color = if app.battery.is_low() {
         pal.danger
     } else if app.battery.state == BatteryState::Charging {
@@ -2971,17 +3618,26 @@ fn draw_side_cards(
     };
     if fill_w > 0.0 {
         p.rounded_rect(
-            Rect::new(batt.x() + 2.0, by + 2.0, fill_w.max(2.0), 22.0),
+            Rect::new(
+                batt.x() + 2.0,
+                by + 2.0,
+                fill_w.max(2.0),
+                control_token(22.0),
+            ),
             radius_token(4.0),
             fill_color,
         );
     }
     text.draw(
         p,
-        &text.fit(&app.battery.label(), 13.0, col_w - 90.0),
-        x + 100.0,
+        &text.fit(
+            &app.battery.label(),
+            type_token(13.0),
+            col_w - space_token(90.0),
+        ),
+        x + space_token(100.0),
         by + 18.0,
-        13.0,
+        type_token(13.0),
         pal.ink,
     );
     // Network: signal bars + label.
@@ -2990,51 +3646,73 @@ fn draw_side_cards(
         let bh = 6.0 + i as f32 * 5.0;
         let on = app.network.kind == NetworkKind::Wifi && i < app.network.signal_bars;
         p.rounded_rect(
-            Rect::new(x + 20.0 + i as f32 * 11.0, ny + 24.0 - bh, 7.0, bh),
+            Rect::new(
+                x + space_token(20.0) + i as f32 * 11.0,
+                ny + 24.0 - bh,
+                7.0,
+                bh,
+            ),
             2.0,
             if on { pal.accent } else { pal.chip },
         );
     }
     text.draw(
         p,
-        &text.fit(&app.network.label(), 13.0, col_w - 80.0),
-        x + 72.0,
+        &text.fit(
+            &app.network.label(),
+            type_token(13.0),
+            col_w - space_token(80.0),
+        ),
+        x + space_token(72.0),
         ny + 18.0,
-        13.0,
+        type_token(13.0),
         pal.ink,
     );
     text.draw(
         p,
         &text.fit(
-            &format!("Battery: {}", app.battery_source),
-            11.5,
-            col_w - 8.0,
+            &format!(
+                "Battery: {}",
+                display_text(&app.battery_source, 80, "unknown")
+            ),
+            type_token(11.5),
+            col_w - space_token(8.0),
         ),
-        x + 20.0,
+        x + space_token(20.0),
         ny + 54.0 * sc,
-        11.5,
+        type_token(11.5),
         pal.faint,
     );
     text.draw(
         p,
         &text.fit(
-            &format!("Network: {}", app.network_source),
-            11.5,
-            col_w - 8.0,
+            &format!(
+                "Network: {}",
+                display_text(&app.network_source, 80, "unknown")
+            ),
+            type_token(11.5),
+            col_w - space_token(8.0),
         ),
-        x + 20.0,
+        x + space_token(20.0),
         ny + 72.0 * sc,
-        11.5,
+        type_token(11.5),
         pal.faint,
     );
     // Explicit logind lock request (request-only; the system
     // owns the real lock surface).
-    let lock_btn = Rect::new(x + 20.0, ny + 84.0 * sc, col_w - 8.0, 34.0);
+    let lock_btn = Rect::new(
+        x + space_token(20.0),
+        ny + 84.0 * sc,
+        col_w - space_token(8.0),
+        control_token(34.0),
+    );
     chrome::button(
         text,
         p,
         lock_btn,
-        if app.demo && col_w < 300.0 {
+        if app.power_confirm.is_some() {
+            "Confirm system lock"
+        } else if app.demo && col_w < 300.0 {
             "Request system lock (demo)"
         } else if app.demo {
             "Request system lock (demo: not sent)"
@@ -3044,26 +3722,35 @@ fn draw_side_cards(
         Btn::Normal,
         pal,
         lock_btn.contains(app.hover),
-        12.5,
+        type_token(12.5),
     );
-    app.hits.push(lock_btn, "lock-request");
+    if lock_btn.right() <= x + w && lock_btn.bottom() <= sy + sh {
+        app.hits.push(lock_btn, "lock-request");
+    }
     text.draw(
         p,
         "Agent API: read-only, no unlock action.",
-        x + 20.0,
+        x + space_token(20.0),
         ny + 136.0 * sc,
-        11.5,
+        type_token(11.5),
         pal.faint,
     );
 
     // Policy column.
-    let px = x + 36.0 + col_w;
+    let px = x + space_token(36.0) + col_w;
     chrome::heading(text, p, "Auto-lock policy", px, sy + 30.0, pal);
     let mut ry = sy + 42.0 * sc;
     // Idle timeout stepper.
-    text.draw(p, "Lock after idle", px, ry + 21.0, 13.0, pal.muted);
-    let minus = Rect::new(px + col_w - 158.0, ry, 36.0, 32.0);
-    let plus = Rect::new(px + col_w - 36.0, ry, 36.0, 32.0);
+    text.draw(
+        p,
+        "Lock after idle",
+        px,
+        ry + 21.0,
+        type_token(13.0),
+        pal.muted,
+    );
+    let minus = Rect::new(px + col_w - 158.0, ry, 36.0, control_token(32.0));
+    let plus = Rect::new(px + col_w - 36.0, ry, 36.0, control_token(32.0));
     chrome::button(
         text,
         p,
@@ -3072,7 +3759,7 @@ fn draw_side_cards(
         Btn::Normal,
         pal,
         minus.contains(app.hover),
-        15.0,
+        type_token(15.0),
     );
     chrome::button(
         text,
@@ -3082,7 +3769,7 @@ fn draw_side_cards(
         Btn::Normal,
         pal,
         plus.contains(app.hover),
-        15.0,
+        type_token(15.0),
     );
     let pc = Point::new(plus.x() + plus.width() / 2.0, plus.y() + 16.0);
     p.line(
@@ -3097,14 +3784,16 @@ fn draw_side_cards(
         stroke::GLYPH_BOLD,
         pal.ink,
     );
-    app.hits.push(minus, "idle-prev");
-    app.hits.push(plus, "idle-next");
+    if plus.right() <= x + w && plus.bottom() <= sy + sh {
+        app.hits.push(minus, "idle-prev");
+        app.hits.push(plus, "idle-next");
+    }
     text.draw_center(
         p,
         &app.policy.idle_label(),
         px + col_w - 79.0,
         ry + 21.0,
-        13.0,
+        type_token(13.0),
         pal.ink,
         true,
     );
@@ -3131,22 +3820,31 @@ fn draw_side_cards(
             "toggle-switching",
         ),
     ] {
-        text.draw(p, label, px, ry + 20.0, 13.0, pal.muted);
+        text.draw(p, label, px, ry + 20.0, type_token(13.0), pal.muted);
         draw_switch(
             app,
             p,
-            Rect::new(px + col_w - 52.0, ry + 2.0, 52.0, 28.0),
+            Rect::new(px + col_w - 52.0, ry + 2.0, 52.0, control_token(28.0)),
             on,
             pal,
         );
-        app.hits
-            .push(Rect::new(px + col_w - 52.0, ry + 2.0, 52.0, 28.0), id);
+        let switch_rect = Rect::new(px + col_w - 52.0, ry + 2.0, 52.0, control_token(28.0));
+        if switch_rect.right() <= x + w && switch_rect.bottom() <= sy + sh {
+            app.hits.push(switch_rect, id);
+        }
         ry += row_pitch::TOGGLE * sc;
     }
-    text.draw(p, "Require credential", px, ry + 21.0, 13.0, pal.muted);
+    text.draw(
+        p,
+        "Require credential",
+        px,
+        ry + 21.0,
+        type_token(13.0),
+        pal.muted,
+    );
     let grace_label = app.policy.grace_label();
-    let gw = text.width(&grace_label, 12.5) + 68.0;
-    let grace = Rect::new(px + col_w - gw, ry, gw, 32.0);
+    let gw = text.width(&grace_label, type_token(12.5)) + space_token(68.0);
+    let grace = Rect::new(px + col_w - gw, ry, gw, control_token(32.0));
     chrome::button(
         text,
         p,
@@ -3155,33 +3853,60 @@ fn draw_side_cards(
         Btn::Normal,
         pal,
         grace.contains(app.hover),
-        12.5,
+        type_token(12.5),
     );
-    app.hits.push(grace, "grace-cycle");
+    if grace.right() <= x + w && grace.bottom() <= sy + sh {
+        app.hits.push(grace, "grace-cycle");
+    }
 
     // Accessibility row across the bottom of the card.
     let ay = sy + sh - 70.0 * sc;
-    p.fill_rect(Rect::new(x + 20.0, ay - 14.0, w - 40.0, 1.0), pal.border);
-    chrome::heading(text, p, "Accessibility", x + 20.0, ay + 12.0, pal);
+    p.fill_rect(
+        Rect::new(
+            x + space_token(20.0),
+            ay - space_token(14.0),
+            w - space_token(40.0),
+            1.0,
+        ),
+        pal.border,
+    );
+    chrome::heading(
+        text,
+        p,
+        "Accessibility",
+        x + space_token(20.0),
+        ay + 12.0,
+        pal,
+    );
     text.draw_right(
         p,
         "Focus starts on the credential field",
-        x + w - 20.0,
+        x + w - space_token(20.0),
         ay + 12.0,
-        12.0,
+        type_token(12.0),
         pal.faint,
         false,
     );
-    let mut ax = x + 20.0;
-    let a11y_pad = if w < breakpoint::NARROW_W { 28.0 } else { 64.0 };
+    let mut ax = x + space_token(20.0);
+    let a11y_pad = if w < breakpoint::NARROW_W {
+        space_token(28.0)
+    } else {
+        space_token(64.0)
+    };
     for (label, on, id) in [
         ("Large text", app.a11y.large_text, "a11y-large"),
         ("High contrast", app.a11y.high_contrast, "a11y-contrast"),
         ("Reduce motion", app.a11y.reduce_motion, "a11y-motion"),
         ("Announcements", app.a11y.announcements, "a11y-announce"),
     ] {
-        let bw = text.width(label, 12.5) + a11y_pad;
-        let r = Rect::new(ax, ay + 22.0, bw, 34.0);
+        let bw = text.width(label, type_token(12.5)) + a11y_pad;
+        let r = Rect::new(ax, ay + 22.0, bw, control_token(34.0));
+        if r.right() > x + w - space_token(12.0) || r.bottom() > sy + sh {
+            // Exact row hits (depth2): a button that does
+            // not fit the card is neither drawn nor hit.
+            ax += bw + space_token(10.0);
+            continue;
+        }
         // Surface + centred label directly: chrome::button's
         // internal fit truncates these labels at laptop widths
         // even though the measured width fits.
@@ -3200,12 +3925,12 @@ fn draw_side_cards(
             label,
             r.center().x,
             r.center().y + 4.5,
-            12.5,
+            type_token(12.5),
             if on { pal.accent_ink } else { pal.ink },
             on,
         );
         app.hits.push(r, id);
-        ax += bw + 10.0;
+        ax += bw + space_token(10.0);
     }
 }
 
@@ -3248,9 +3973,20 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
         Rect::new(0.0, 0.0, w, h),
         Color::BLACK.with_alpha(scrim_alpha::LIGHT),
     );
-    let dw = dialog::UNLOCKED.width.min(w - dialog::EDGE_MARGIN);
-    let dh = dialog::UNLOCKED.height;
-    let r = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+    // Content-fit (depth2): both dimensions clamp inside
+    // the frame; a clipped dialog keeps its one action
+    // (Lock again) fully inside and drops body lines that
+    // no longer fit instead of painting/hitting off-frame.
+    let w = if w.is_finite() { w.max(0.0) } else { 0.0 };
+    let h = if h.is_finite() { h.max(0.0) } else { 0.0 };
+    let dw = dialog::UNLOCKED
+        .width
+        .min((w - space_token(dialog::EDGE_MARGIN)).max(0.0));
+    let dh = dialog::UNLOCKED
+        .height
+        .min((h - space_token(dialog::EDGE_MARGIN)).max(0.0));
+    let r = Rect::new(((w - dw) / 2.0).max(0.0), ((h - dh) / 2.0).max(0.0), dw, dh);
+    app.dialog_rect = Some(r);
     p.shadow(
         r,
         radius_token(14.0),
@@ -3273,14 +4009,18 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
     let verified = app.controller.phase == LockPhase::UnlockedVerified;
     text.draw_bold(
         p,
-        if verified {
-            "Verified by unix_chkpwd"
-        } else {
-            "Demo unlock accepted"
-        },
-        r.x() + 96.0,
+        &text.fit(
+            if verified {
+                "Verified by unix_chkpwd"
+            } else {
+                "Demo unlock accepted"
+            },
+            type_token(20.0),
+            (dw - space_token(112.0)).max(40.0),
+        ),
+        r.x() + space_token(96.0),
         r.y() + 52.0,
-        20.0,
+        type_token(20.0),
         Color::WHITE,
     );
     let lines: [&str; 7] = if verified {
@@ -3305,28 +4045,40 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
         ]
     };
     for (i, line) in lines.iter().enumerate() {
+        let ly = r.y() + 82.0 + i as f32 * 20.0;
+        if ly > r.bottom() - 42.0 - space_token(24.0) {
+            break;
+        }
         text.draw(
             p,
-            line,
-            r.x() + 96.0,
-            r.y() + 82.0 + i as f32 * 20.0,
-            13.5,
-            Color::WHITE.with_alpha(205),
+            &text.fit(line, type_token(13.5), (dw - space_token(112.0)).max(40.0)),
+            r.x() + space_token(96.0),
+            ly,
+            type_token(13.5),
+            Color::WHITE.with_alpha(ink_alpha::BODY),
         );
     }
-    let relock = Rect::new(r.x() + dw - 16.0 - 150.0, r.y() + dh - 58.0, 150.0, 42.0);
+    let relock_w = 150.0f32.min((dw - space_token(32.0)).max(0.0));
+    let relock = Rect::new(
+        r.x() + dw - space_token(16.0) - relock_w,
+        (r.y() + dh - 42.0 - space_token(16.0)).max(r.y()),
+        relock_w,
+        control_token(42.0).min(dh.max(0.0)),
+    );
     // Opaque accent button on the navy dialog.
     p.rounded_rect(relock, radius_token(9.0), pal.accent);
     text.draw_center(
         p,
         "Lock again",
-        relock.x() + 75.0,
+        relock.x() + relock_w / 2.0,
         relock.y() + 27.0,
-        15.0,
+        type_token(15.0),
         pal.on_accent,
         true,
     );
-    app.hits.push(relock, "relock");
+    if relock_w >= 80.0 && relock.height() >= 24.0 {
+        app.hits.push(relock, "relock");
+    }
 }
 
 // ---------- args + main ----------
@@ -3369,11 +4121,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         }
     }
     fn dup(seen: bool, name: &str) -> Result<(), String> {
-        if seen {
-            Err(format!("{name} given more than once"))
-        } else {
-            Ok(())
-        }
+        foundation::text::reject_duplicate(seen, name)
     }
     // Canonical decimal only (proof17): no `+` sign, no
     // leading zeros, no negative zero -- one spelling per
@@ -3386,6 +4134,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     }
     while let Some(arg) = it.next() {
         count += 1;
+        if count > 32 {
+            return Err("too many arguments".into());
+        }
         let (key, inline) = match arg.split_once('=') {
             Some((k, v)) => (k.to_string(), Some(v.to_string())),
             None => (arg.clone(), None),
@@ -3448,10 +4199,14 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             "--theme" => {
                 dup(a.theme.is_some(), "--theme")?;
                 let v = value(&mut it, "--theme", false)?;
-                a.theme = Some(
-                    chrome::theme_from_str(&v)
-                        .ok_or_else(|| "unknown theme (light|dark|glass)".to_string())?,
-                );
+                // Canonical spelling only (depth2): no
+                // case-folded aliases for explicit config.
+                a.theme = Some(match v.as_str() {
+                    "light" => ThemeKind::Light,
+                    "dark" => ThemeKind::Dark,
+                    "glass" => ThemeKind::Glass,
+                    _ => return Err("unknown theme (light|dark|glass)".into()),
+                });
             }
             "--render" => {
                 dup(a.render.is_some(), "--render")?;
@@ -3724,6 +4479,11 @@ fn render_path_from_env(
 ) -> Result<Option<std::path::PathBuf>, String> {
     // Relative env path = cwd-relative truncation target
     // (lock4); explicit CLI --render may stay relative.
+    if v.as_ref()
+        .is_some_and(|v| v.to_str().is_some_and(|s| !s.is_empty() && s.trim() != s))
+    {
+        return Err("CRABBY_LOCK_RENDER must be an absolute path".into());
+    }
     match v.filter(|v| !v.is_empty()).map(std::path::PathBuf::from) {
         Some(p) if !p.is_absolute() => Err("CRABBY_LOCK_RENDER must be an absolute path".into()),
         other => Ok(other),
@@ -3736,6 +4496,12 @@ fn render_path_from_env(
 fn prefs_path_from_env(
     v: Option<std::ffi::OsString>,
 ) -> Result<Option<std::path::PathBuf>, String> {
+    if v.as_ref().is_some_and(|v| {
+        v.to_str()
+            .is_some_and(|s| !s.trim().is_empty() && s.trim() != s)
+    }) {
+        return Err("CRABBY_LOCK_PREFS must be an absolute path".into());
+    }
     match v
         .filter(|v| !v.is_empty() && v.to_str().map_or(true, |s| !s.trim().is_empty()))
         .map(std::path::PathBuf::from)
@@ -3790,11 +4556,12 @@ fn framebuffer_geometry(w: u32, h: u32, scale: f32) -> (u32, u32, f32) {
 fn theme_from_env(v: Option<std::ffi::OsString>) -> Result<Option<ThemeKind>, String> {
     match v {
         None => Ok(None),
-        Some(v) => v
-            .to_str()
-            .and_then(chrome::theme_from_str)
-            .map(Some)
-            .ok_or_else(|| "CRABBY_LOCK_THEME must be light|dark|glass".to_string()),
+        Some(v) => match v.to_str() {
+            Some("light") => Ok(Some(ThemeKind::Light)),
+            Some("dark") => Ok(Some(ThemeKind::Dark)),
+            Some("glass") => Ok(Some(ThemeKind::Glass)),
+            _ => Err("CRABBY_LOCK_THEME must be light|dark|glass".to_string()),
+        },
     }
 }
 
@@ -3975,8 +4742,8 @@ fn main() {
         if hover_animating && app.controller.phase == LockPhase::Locked {
             for pt in [hover_prev, app.hover] {
                 damage.add_rect(DamageRect::new(
-                    (pt.x - 280.0) as i32,
-                    (pt.y - 48.0) as i32,
+                    (pt.x - 280.0).clamp(-32768.0, 32768.0) as i32,
+                    (pt.y - 48.0).clamp(-32768.0, 32768.0) as i32,
                     560,
                     96,
                 ));
@@ -3996,8 +4763,29 @@ fn main() {
                 break;
             }
             Some(Event::Resize { width, height }) => {
-                w = width;
-                h = height;
+                if width != w || height != h {
+                    w = width;
+                    h = height;
+                    // Geometry transition (depth2): hit
+                    // geometry is for the old size and a
+                    // typed credential does not survive the
+                    // surface changing under the typist.
+                    app.surface_transition_wipe();
+                }
+                pending.request_full();
+            }
+            Some(Event::Focus(false)) => {
+                // Focus loss (depth2): wipe the entry and
+                // cancel armed press/confirm state.
+                app.surface_transition_wipe();
+                pending.request_full();
+            }
+            Some(Event::PointerLeave) => {
+                app.pressed = None;
+            }
+            Some(Event::ScaleChanged { .. }) => {
+                app.pressed = None;
+                app.power_confirm = None;
                 pending.request_full();
             }
             Some(Event::MouseMove { x, y, .. }) => {
@@ -4010,8 +4798,8 @@ fn main() {
                 if app.controller.phase == LockPhase::Locked {
                     for pt in [old, app.hover] {
                         damage.add_rect(DamageRect::new(
-                            (pt.x - 280.0) as i32,
-                            (pt.y - 48.0) as i32,
+                            (pt.x - 280.0).clamp(-32768.0, 32768.0) as i32,
+                            (pt.y - 48.0).clamp(-32768.0, 32768.0) as i32,
                             560,
                             96,
                         ));
@@ -4023,46 +4811,94 @@ fn main() {
                 x,
                 y,
                 button: MouseButton::Left,
-                ..
+                modifiers,
             }) => {
-                app.click(Point::new(x as f32, y as f32));
+                // Press arms only (depth2); release on the
+                // same target activates.
+                app.press(Point::new(x as f32, y as f32), modifiers);
                 pending.request_full();
+            }
+            Some(Event::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers,
+            }) => {
+                app.release(Point::new(x as f32, y as f32), modifiers);
+                pending.request_full();
+            }
+            Some(Event::MouseDown { .. }) | Some(Event::MouseUp { .. }) => {
+                // Non-left buttons never arm or activate.
+                app.pressed = None;
+            }
+            Some(Event::Wheel { .. }) => {
+                // No scrollable surface: wheel deltas (finite
+                // or forged) move nothing and arm nothing.
             }
             Some(Event::Text(s)) => {
                 app.handle_text(&s);
                 pending.request_full();
             }
             Some(Event::Key {
-                key, pressed: true, ..
+                key,
+                pressed: true,
+                modifiers,
             }) => {
-                match key {
-                    PKey::Backspace => {
-                        if app.controller.phase == LockPhase::Locked {
-                            app.controller.entry_backspace();
+                // Chord guard (depth2): Ctrl/Alt/Meta chords
+                // (Ctrl+Enter, Alt+Tab, Cmd+Escape…) are not
+                // lock-screen keys and must not submit,
+                // switch user or clear/relock.
+                if !(modifiers.ctrl || modifiers.alt || modifiers.meta) {
+                    match key {
+                        PKey::Backspace => {
+                            if app.controller.phase == LockPhase::Locked {
+                                app.controller.entry_backspace();
+                                // Editing activity (lock8): same-
+                                // length retype gets a fresh idle
+                                // window, not the old deadline.
+                                app.entry_idle = None;
+                            }
                         }
-                    }
-                    PKey::Enter => {
-                        if app.controller.phase == LockPhase::Locked {
-                            app.submit();
+                        PKey::Enter => {
+                            if app.controller.phase == LockPhase::Locked {
+                                app.submit();
+                            }
                         }
-                    }
-                    PKey::Escape => {
-                        if app.controller.phase != LockPhase::Locked {
-                            app.activate("relock");
-                        } else {
-                            app.controller.entry_clear();
+                        PKey::Escape => {
+                            if app.controller.phase != LockPhase::Locked {
+                                app.activate("relock");
+                            } else {
+                                let had_entry = !app.controller.entry.is_empty();
+                                app.controller.entry_clear();
+                                app.entry_idle = None;
+                                app.shake_started = None;
+                                app.pressed = None;
+                                app.power_confirm = None;
+                                if had_entry {
+                                    app.controller.announcement =
+                                        "Entry cleared. Type to enter again.".into();
+                                    app.status = "Entry cleared; nothing was submitted.".into();
+                                }
+                            }
                         }
-                    }
-                    PKey::Tab => {
-                        if app.controller.phase == LockPhase::Locked
-                            && app.policy.allow_user_switching
-                        {
-                            let next = app.controller.selected.saturating_add(1)
-                                % app.controller.users.len().max(1);
-                            app.activate(&format!("user:{next}"));
+                        PKey::Tab => {
+                            if app.controller.phase == LockPhase::Locked
+                                && app.policy.allow_user_switching
+                                && !app.controller.users.is_empty()
+                            {
+                                // Shift+Tab steps backwards (exact
+                                // direction, not forward alias).
+                                let len = app.controller.users.len();
+                                let next = if modifiers.shift {
+                                    (app.controller.selected % len + len - 1) % len
+                                } else {
+                                    app.controller.selected.saturating_add(1) % len
+                                };
+                                app.activate(&format!("user:{next}"));
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
                 pending.request_full();
             }
@@ -4853,6 +5689,72 @@ mod lock6_tests {
     }
 
     #[test]
+    fn type_token_identity_and_token_equality() {
+        use crabby_suite_ui::type_scale as ts;
+        // Nominal sizes preserved exactly (token + offset).
+        for nominal in [
+            11.0, 12.0, 13.0, 13.5, 14.0, 15.0, 16.0, 17.0, 26.0, 32.0, 40.0,
+        ] {
+            assert_eq!(super::type_token(nominal), nominal);
+        }
+        // Exact token sizes name their token.
+        assert_eq!(super::type_token(11.0), ts::MICRO);
+        assert_eq!(super::type_token(12.0), ts::CAPTION);
+        assert_eq!(super::type_token(13.5), ts::BODY_SM);
+        assert_eq!(super::type_token(14.0), ts::BODY);
+        assert_eq!(super::type_token(16.0), ts::TITLE);
+        assert_eq!(super::type_token(32.0), ts::DISPLAY);
+        // Invalid sizes fail closed.
+        assert_eq!(super::type_token(f32::NAN), 0.0);
+        assert_eq!(super::type_token(0.0), 0.0);
+        assert_eq!(super::type_token(-12.0), 0.0);
+    }
+
+    #[test]
+    fn space_token_offset_preserves_nominal_and_scales() {
+        // Lock call sites use the per-app copy of the
+        // shared `space.*` token-plus-offset helper.
+        assert_eq!(
+            super::space_token(16.0),
+            crabby_suite_ui::space_token_with(crabby_suite_ui::density_metrics(), 16.0)
+        );
+        // The padding slider clamps to 60..=160, so build
+        // the 200%/50% equivalents by scaling the space
+        // tokens of the default metrics directly.
+        let at = |factor: f32| {
+            let mut m = crabby_suite_ui::UiDensity::default().metrics();
+            m.space_xs *= factor;
+            m.space_sm *= factor;
+            m.space_md *= factor;
+            m.space_lg *= factor;
+            m.space_xl *= factor;
+            m
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [8.0, 12.0, 16.0, 18.0, 24.0, 28.0, 48.0] {
+            assert_eq!(crabby_suite_ui::space_token_with(at(1.0), nominal), nominal);
+        }
+        // Padding scales token and offset together.
+        assert_eq!(crabby_suite_ui::space_token_with(at(2.0), 16.0), 32.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(2.0), 18.0), 36.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(0.5), 16.0), 8.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), f32::NAN), 0.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), 0.0), 0.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), -8.0), 0.0);
+    }
+
+    #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(super::border_alpha::KEYLINE, 170);
+        assert_eq!(super::border_alpha::CHIP, 150);
+        assert_eq!(super::border_alpha::STANDARD, 160);
+        assert_eq!(super::ink_alpha::STRONG, 200);
+        assert_eq!(super::border_alpha::RING, 200);
+        assert_eq!(super::border_alpha::RING_SOFT, 120);
+        assert_eq!(super::ink_alpha::BODY, 205);
+    }
+
+    #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         let at = |radius_pct: u16| {
             crabby_suite_ui::UiDensity {
@@ -5047,5 +5949,375 @@ mod sidebar_token_tests {
             );
         }
         assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod control_token_tests {
+    #[test]
+    fn control_heights_preserve_nominal_and_scale() {
+        // Shared control.height.* bands pin the exact
+        // heights this app drew before adoption:
+        // pixel-identical at default density, scaling
+        // with the UI slider instead of freezing literals.
+        let at = |ui_scale_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                ui_scale_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [22.0, 24.0, 26.0, 28.0, 32.0, 34.0, 36.0, 42.0, 44.0, 48.0] {
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(200), nominal),
+                nominal * 2.0
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod lock8_tests {
+    use super::*;
+
+    fn demo_app(seed: SeedState) -> App {
+        App::new(
+            ThemeKind::Light,
+            true,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            seed,
+            None,
+        )
+    }
+
+    #[test]
+    fn display_text_sanitises_caps_and_falls_back() {
+        assert_eq!(display_text("Al\u{202e}ice\u{200b}", 48, "?"), "Alice");
+        assert_eq!(display_text("\u{202e}\u{200b}", 48, "User 1"), "User 1");
+        assert_eq!(display_text(&"x".repeat(200), 10, "?").chars().count(), 10);
+        assert_eq!(media_byline("\u{202e}", ""), "Unknown artist");
+        assert_eq!(media_byline("Artist", "\u{200b}"), "Artist");
+        assert_eq!(media_byline("Artist", "Album"), "Artist · Album");
+    }
+
+    #[test]
+    fn switch_chips_always_include_selected() {
+        assert_eq!(switch_user_indices(3, 2), vec![0, 1, 2]);
+        assert_eq!(switch_user_indices(9, 1), vec![0, 1, 2, 3]);
+        assert_eq!(switch_user_indices(9, 7), vec![0, 1, 2, 7]);
+        assert_eq!(switch_user_indices(0, 0), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn sidebar_battery_label_is_honest_for_forged_values() {
+        let forged = BatteryStatus {
+            percent: Some(150),
+            state: BatteryState::Discharging,
+            minutes_remaining: None,
+        };
+        assert_eq!(sidebar_battery_label(&forged), "unknown");
+        let ac = BatteryStatus {
+            percent: None,
+            state: BatteryState::NoBattery,
+            minutes_remaining: None,
+        };
+        assert_eq!(sidebar_battery_label(&ac), "AC");
+        let unknown = BatteryStatus {
+            percent: None,
+            state: BatteryState::Unknown,
+            minutes_remaining: None,
+        };
+        assert_eq!(sidebar_battery_label(&unknown), "unknown");
+    }
+
+    #[test]
+    fn entry_editing_resets_idle_deadline() {
+        let mut app = demo_app(SeedState::Locked);
+        app.activate("pin:1");
+        app.activate("pin:2");
+        let old = Instant::now()
+            .checked_sub(Duration::from_secs(61))
+            .unwrap_or_else(Instant::now);
+        app.entry_idle = Some((2, old));
+        // Backspace is activity: the old deadline must not
+        // wipe the entry being edited.
+        app.activate("pin:back");
+        assert!(app.entry_idle.is_none());
+        app.entry_idle = Some((2, old));
+        app.handle_text("3");
+        assert_eq!(app.controller.entry.len(), 2);
+        assert!(app.entry_idle.is_none());
+        assert!(!app.tick());
+        assert_eq!(app.controller.entry.len(), 2);
+    }
+
+    #[test]
+    fn user_switch_clears_caps_shake_hits_and_sanitises_status() {
+        let mut app = demo_app(SeedState::Locked);
+        app.controller.users[1].display_name = "Guest\u{202e}X".into();
+        app.caps_lock = true;
+        app.shake_started = Some(Instant::now());
+        app.hits.push(Rect::new(0.0, 0.0, 50.0, 50.0), "unlock");
+        app.activate("user:1");
+        assert!(!app.caps_lock);
+        assert!(app.shake_started.is_none());
+        assert!(app.hits.is_empty(), "stale hits survived user switch");
+        assert!(app.status.contains("(user 2)"), "{}", app.status);
+        assert!(!app.status.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn privacy_cycle_drops_cached_previews_immediately() {
+        let mut app = demo_app(SeedState::Locked);
+        let _ = app.cached_previews();
+        assert!(app.preview_cache.is_some());
+        app.activate("privacy-cycle");
+        assert!(
+            app.preview_cache.is_none(),
+            "previews under the old privacy setting retained"
+        );
+    }
+
+    #[test]
+    fn settings_click_through_unlocked_dialog_is_blocked() {
+        let mut app = demo_app(SeedState::Unlocked);
+        app.dialog_rect = Some(Rect::new(100.0, 100.0, 300.0, 200.0));
+        app.hits
+            .push(Rect::new(150.0, 150.0, 80.0, 32.0), "privacy-cycle");
+        let before = app.policy.privacy;
+        app.click(Point::new(160.0, 160.0));
+        assert_eq!(app.policy.privacy, before, "click through dialog toggled");
+        // The same control outside the dialog stays reachable.
+        app.hits.clear();
+        app.hits
+            .push(Rect::new(500.0, 150.0, 80.0, 32.0), "privacy-cycle");
+        app.click(Point::new(510.0, 160.0));
+        assert_ne!(app.policy.privacy, before);
+    }
+
+    #[test]
+    fn forged_pin_ids_enter_nothing() {
+        let mut app = demo_app(SeedState::Locked);
+        app.activate("pin:12");
+        app.activate("pin:x");
+        app.activate("pin:");
+        assert_eq!(app.controller.entry.len(), 0);
+        app.activate("pin:1");
+        assert_eq!(app.controller.entry.len(), 1);
+    }
+
+    #[test]
+    fn unlock_transition_clears_hits_and_caps() {
+        let mut app = demo_app(SeedState::Pin);
+        app.caps_lock = true;
+        app.hits.push(Rect::new(0.0, 0.0, 50.0, 50.0), "pin:1");
+        app.activate("unlock");
+        assert_ne!(app.controller.phase, LockPhase::Locked);
+        assert!(app.hits.is_empty());
+        assert!(!app.caps_lock);
+    }
+
+    #[test]
+    fn hidden_media_is_purged_in_live_mode() {
+        let mut app = demo_app(SeedState::Locked);
+        app.demo = false;
+        app.policy.show_media_controls = false;
+        app.mpris_bus = Some("org.mpris.MediaPlayer2.secret".into());
+        app.refresh_media();
+        assert!(app.media.is_none());
+        assert!(app.mpris_bus.is_none());
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    fn demo_app(seed: SeedState) -> App {
+        App::new(
+            ThemeKind::Light,
+            true,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            seed,
+            None,
+        )
+    }
+
+    #[test]
+    fn press_release_same_target_only() {
+        let mut app = demo_app(SeedState::Locked);
+        app.hits.push(Rect::new(0.0, 0.0, 50.0, 50.0), "pin:1");
+        app.hits.push(Rect::new(100.0, 0.0, 50.0, 50.0), "pin:2");
+        // Press alone enters nothing.
+        app.press(Point::new(10.0, 10.0), Modifiers::NONE);
+        assert_eq!(app.controller.entry.len(), 0);
+        // Drag-off release on another target cancels.
+        app.release(Point::new(110.0, 10.0), Modifiers::NONE);
+        assert_eq!(app.controller.entry.len(), 0);
+        // Same-target release activates exactly once.
+        app.press(Point::new(10.0, 10.0), Modifiers::NONE);
+        app.release(Point::new(20.0, 20.0), Modifiers::NONE);
+        assert_eq!(app.controller.entry.len(), 1);
+        // Chorded press/release never activates.
+        let chord = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        app.press(Point::new(10.0, 10.0), chord);
+        app.release(Point::new(10.0, 10.0), Modifiers::NONE);
+        assert_eq!(app.controller.entry.len(), 1);
+        app.press(Point::new(10.0, 10.0), Modifiers::NONE);
+        app.release(Point::new(10.0, 10.0), chord);
+        assert_eq!(app.controller.entry.len(), 1);
+        // Stale press does not activate.
+        app.pressed = Some((
+            "pin:1".into(),
+            Instant::now()
+                .checked_sub(Duration::from_secs(11))
+                .unwrap_or_else(Instant::now),
+        ));
+        app.release(Point::new(10.0, 10.0), Modifiers::NONE);
+        assert_eq!(app.controller.entry.len(), 1);
+    }
+
+    #[test]
+    fn power_confirm_dwell_generation_and_intervening_action() {
+        let mut app = demo_app(SeedState::Locked);
+        // First activation only arms.
+        app.activate("lock-request");
+        assert!(app.power_confirm.is_some());
+        assert!(app.status.contains("Confirm system lock"), "{}", app.status);
+        // Immediate second activation is inside the dwell:
+        // still armed, not executed.
+        app.activate("lock-request");
+        assert!(app.power_confirm.is_some());
+        assert!(!app.status.contains("not sent"), "{}", app.status);
+        // After dwell, same generation: executes (demo: not sent).
+        app.power_confirm = Some((
+            Instant::now()
+                .checked_sub(Duration::from_millis(400))
+                .unwrap_or_else(Instant::now),
+            app.generation,
+        ));
+        app.activate("lock-request");
+        assert!(app.power_confirm.is_none());
+        assert!(app.status.contains("not sent"), "{}", app.status);
+        // Generation bump (transition) disarms.
+        app.activate("lock-request");
+        assert!(app.power_confirm.is_some());
+        app.invalidate_hits();
+        assert!(app.power_confirm.is_none());
+        // Intervening action disarms.
+        app.activate("lock-request");
+        app.activate("hour12");
+        assert!(app.power_confirm.is_none());
+        // Expired confirm re-arms instead of executing.
+        app.power_confirm = Some((
+            Instant::now()
+                .checked_sub(Duration::from_secs(7))
+                .unwrap_or_else(Instant::now),
+            app.generation,
+        ));
+        app.activate("lock-request");
+        assert!(app.power_confirm.is_some());
+        assert!(!app.status.contains("not sent"), "{}", app.status);
+        // Tick expires an armed confirm honestly.
+        app.power_confirm = Some((
+            Instant::now()
+                .checked_sub(Duration::from_secs(7))
+                .unwrap_or_else(Instant::now),
+            app.generation,
+        ));
+        assert!(app.tick());
+        assert!(app.power_confirm.is_none());
+        assert!(app.status.contains("expired"), "{}", app.status);
+    }
+
+    #[test]
+    fn focus_resize_wipe_entry_and_armed_state() {
+        let mut app = demo_app(SeedState::Pin);
+        assert!(!app.controller.entry.is_empty());
+        app.caps_lock = true;
+        app.pressed = Some(("unlock".into(), Instant::now()));
+        app.power_confirm = Some((Instant::now(), app.generation));
+        app.surface_transition_wipe();
+        assert!(app.controller.entry.is_empty());
+        assert!(!app.caps_lock);
+        assert!(app.pressed.is_none());
+        assert!(app.power_confirm.is_none());
+        assert!(app.hits.is_empty());
+    }
+
+    #[test]
+    fn env_and_argv_canonical_and_never_echo_values() {
+        assert_eq!(parse_render_size("01000x0720"), None);
+        assert_eq!(parse_render_size("10000x720"), None);
+        assert_eq!(parse_render_size("1000x720"), Some((1000, 720)));
+        for err in [
+            env_accent(Some("secretvalue".into())).unwrap_err(),
+            env_ui_state(Some("secretvalue".into())).unwrap_err(),
+            env_render_size(Some("secretvalue".into())).unwrap_err(),
+            theme_from_env(Some("Dark".into())).unwrap_err(),
+        ] {
+            assert!(!err.contains("secretvalue"), "{err}");
+        }
+        assert!(parse_args(vec!["--theme".into(), "Dark".into()]).is_err());
+        assert!(parse_args(vec!["--theme".into(), "dark".into()]).is_ok());
+        assert!(parse_args(vec!["--demo".into(); 33]).is_err());
+        assert!(render_path_from_env(Some("/tmp/x.png ".into())).is_err());
+        assert!(prefs_path_from_env(Some(" /tmp/x".into())).is_err());
+    }
+
+    #[test]
+    fn layout_degenerate_geometry_stays_finite() {
+        for (w, h) in [
+            (f32::NAN, f32::NAN),
+            (f32::INFINITY, -50.0),
+            (-100.0, 1.0e30),
+            (0.0, 0.0),
+        ] {
+            let l = layout_content(w, h);
+            for v in [
+                l.content_x,
+                l.content_w,
+                l.panel_y,
+                l.panel_h,
+                l.status_bar.x(),
+                l.status_bar.y(),
+                l.refresh_btn.x(),
+            ] {
+                assert!(v.is_finite(), "{w}x{h} -> {v}");
+            }
+            assert!(l.nav.iter().all(|r| r.width() >= 0.0));
+        }
+    }
+
+    #[test]
+    fn display_text_redacts_before_cap() {
+        let out = display_text("note password=hunter2hunter2", 20, "");
+        assert!(!out.contains("hunter"), "{out}");
+        assert_eq!(display_text("Secret Track", 48, "?"), "Secret Track");
+        // Residuals: physical display uses the same strong
+        // engine as the agent facade, not exact-key matching.
+        for (text, secret) in [
+            ("db_password=hunter2pw", "hunter2pw"),
+            ("x-api-key: abcdef123456", "abcdef123456"),
+            ("Cookie: session=abcdef123456", "abcdef123456"),
+            ("passphrase = correct horse", "correct horse"),
+            ("//alice:hunter2pw@example.com", "hunter2pw"),
+        ] {
+            let out = display_text(text, 48, "?");
+            assert!(!out.contains(secret), "{text} -> {out}");
+        }
     }
 }

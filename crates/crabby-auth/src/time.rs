@@ -63,27 +63,12 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
         _ => 31,
     };
     let d = d.clamp(1, month_len);
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
-    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    foundation::time::days_from_civil(y, m, d)
 }
 
 /// Civil date for days since 1970-01-01 (Hinnant inverse).
 pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z.clamp(-365_000_000, 365_000_000) + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
+    foundation::time::civil_from_days(z.clamp(-365_000_000, 365_000_000))
 }
 
 pub fn weekday_from_days(days: i64) -> u32 {
@@ -235,6 +220,12 @@ impl OffsetSource {
 /// -12:00..=+14:00. Truncating 3599s to 59 minutes would
 /// silently invent an offset nobody configured.
 pub fn parse_env_offset_secs(v: &str) -> Option<i32> {
+    // The longest canonical value is "-43200"; refuse
+    // anything longer before scanning or parsing it, so a
+    // hostile megabyte env value costs O(1) here.
+    if v.len() > 6 {
+        return None;
+    }
     let mag = v.strip_prefix('-').unwrap_or(v);
     if mag.is_empty()
         || !mag.bytes().all(|b| b.is_ascii_digit())
@@ -270,7 +261,13 @@ fn system_date_offset_min() -> Option<i32> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
+    let Some(mut stdout) = child.stdout.take() else {
+        // Never leak the child (zombie / still running) on
+        // an early return.
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     // Builder, not spawn: thread exhaustion must degrade to
     // UTC fallback, not panic the lock path.
@@ -598,6 +595,28 @@ mod auth5_tests {
         assert_eq!(
             OffsetSource::InvalidEnv.label(),
             "UTC fallback (CRABBY_TZ_OFFSET_SECS invalid)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod auth_depth_tests {
+    use super::*;
+
+    #[test]
+    fn auth_depth_env_offset_length_capped() {
+        // Canonical extremes still parse; anything longer
+        // than "-43200" is refused before scanning, however
+        // digit-shaped.
+        assert_eq!(parse_env_offset_secs("-43200"), Some(-720));
+        assert_eq!(parse_env_offset_secs("50400"), Some(840));
+        assert_eq!(parse_env_offset_secs("0"), Some(0));
+        assert_eq!(parse_env_offset_secs("-43260"), None);
+        assert_eq!(parse_env_offset_secs("050400"), None);
+        assert_eq!(parse_env_offset_secs(&"9".repeat(1_000_000)), None);
+        assert_eq!(
+            parse_env_offset_secs(&format!("-{}", "0".repeat(1_000_000))),
+            None
         );
     }
 }

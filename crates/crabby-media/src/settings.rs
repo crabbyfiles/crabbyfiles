@@ -224,11 +224,7 @@ fn is_canonical_lang_tag(tag: &str) -> bool {
 }
 
 fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        fallback
-    }
+    foundation::text::finite_clamp(v, lo, hi, fallback)
 }
 
 impl MediaSettings {

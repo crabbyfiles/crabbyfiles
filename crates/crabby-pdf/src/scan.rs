@@ -1032,7 +1032,7 @@ pub(crate) fn latin1(bytes: &[u8]) -> String {
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+    foundation::text::find_bytes(haystack, needle)
 }
 
 /// Scan-for-objects fallback: every uncompressed

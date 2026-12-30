@@ -91,6 +91,14 @@ impl Wishlist {
     }
 
     pub fn decode(text: &str) -> Result<Wishlist, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_WISHLIST_BYTES {
+            return Err("wishlist file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-wishlist v1") {
             return Err("wishlist file has an unknown header".into());
@@ -274,5 +282,18 @@ mod tests {
             assert!(save_wishlist(&home, &w).is_err());
         }
         let _ = fs::remove_dir_all(&home);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        let over = "x".repeat(MAX_WISHLIST_BYTES + 1);
+        assert_eq!(
+            Wishlist::decode(&over).unwrap_err(),
+            "wishlist file is too large"
+        );
+        let at = "x".repeat(MAX_WISHLIST_BYTES);
+        assert_ne!(
+            Wishlist::decode(&at).unwrap_err(),
+            "wishlist file is too large"
+        );
     }
 }

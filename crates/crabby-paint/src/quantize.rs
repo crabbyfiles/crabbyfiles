@@ -108,15 +108,11 @@ impl Rng {
     }
 
     fn below(&mut self, n: usize) -> usize {
-        if n == 0 {
-            0
-        } else {
-            (self.next_u64() % n as u64) as usize
-        }
+        foundation::checksum::below_with(n, || self.next_u64())
     }
 
     fn unit(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+        foundation::checksum::unit_f64(self.next_u64())
     }
 }
 

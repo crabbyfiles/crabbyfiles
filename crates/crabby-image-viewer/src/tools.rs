@@ -278,12 +278,8 @@ pub fn find_duplicate_groups(facts: &[PhotoFacts], max_distance: u32) -> Vec<Dup
     let facts = &deduped[..];
     let n = facts.len();
     let mut parent: Vec<usize> = (0..n).collect();
-    fn find(parent: &mut [usize], mut i: usize) -> usize {
-        while parent[i] != i {
-            parent[i] = parent[parent[i]];
-            i = parent[i];
-        }
-        i
+    fn find(parent: &mut [usize], i: usize) -> usize {
+        foundation::checksum::union_find(parent, i)
     }
     for i in 0..n {
         for j in (i + 1)..n {

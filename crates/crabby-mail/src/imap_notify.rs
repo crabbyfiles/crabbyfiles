@@ -334,7 +334,8 @@ impl NotifyRequest {
                 self.groups.len()
             ));
         }
-        let mut seen_filters: Vec<&'static str> = Vec::new();
+        let mut seen_filters: std::collections::HashSet<&'static str> =
+            std::collections::HashSet::new();
         let mut total_mailboxes = 0usize;
         for group in &self.groups {
             let keyword = group.filter.keyword();
@@ -343,7 +344,7 @@ impl NotifyRequest {
                     "NOTIFY SET repeats the {keyword} event group; merge its events into one group"
                 ));
             }
-            seen_filters.push(keyword);
+            seen_filters.insert(keyword);
             let mailboxes = group.filter.mailboxes();
             if matches!(
                 group.filter,
@@ -358,7 +359,8 @@ impl NotifyRequest {
                     "NOTIFY SET names more than {MAX_NOTIFY_MAILBOXES} mailboxes"
                 ));
             }
-            let mut seen_mailboxes: Vec<&str> = Vec::new();
+            let mut seen_mailboxes: std::collections::HashSet<&str> =
+                std::collections::HashSet::new();
             for mailbox in mailboxes {
                 if mailbox.is_empty() || mailbox.len() > MAX_NOTIFY_MAILBOX_BYTES {
                     return invalid(format!(
@@ -371,7 +373,7 @@ impl NotifyRequest {
                         "NOTIFY {keyword} group repeats mailbox {mailbox:?}"
                     ));
                 }
-                seen_mailboxes.push(mailbox);
+                seen_mailboxes.insert(mailbox);
             }
             if group.events.len() > MAX_NOTIFY_EVENTS_PER_GROUP {
                 return invalid(format!(
@@ -379,13 +381,14 @@ impl NotifyRequest {
                     group.events.len()
                 ));
             }
-            let mut seen_events: Vec<String> = Vec::new();
+            let mut seen_events: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for event in &group.events {
                 let name = event.kind.wire_name().to_string();
                 if seen_events.contains(&name) {
                     return invalid(format!("NOTIFY {keyword} group repeats event {name}"));
                 }
-                seen_events.push(name.clone());
+                seen_events.insert(name.clone());
                 if let NotifyEventKind::Vendor(vendor) = &event.kind {
                     validate_vendor_event(vendor)?;
                 }
@@ -413,44 +416,31 @@ impl NotifyRequest {
     /// validation error so two callers' intent is never
     /// silently fused.
     pub fn normalized(&self) -> NotifyRequest {
+        // Set membership, not Vec scans: normalized() runs
+        // on a not-yet-validated request, so its lists are
+        // uncapped and a linear dedupe was quadratic in
+        // groups x events/mailboxes/fetch attributes.
+        // First occurrence still wins, order is kept.
         let mut out = self.clone();
         for group in &mut out.groups {
-            let mut seen: Vec<String> = Vec::new();
-            group.events.retain(|event| {
-                let name = event.kind.wire_name().to_string();
-                if seen.contains(&name) {
-                    false
-                } else {
-                    seen.push(name);
-                    true
-                }
-            });
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            group
+                .events
+                .retain(|event| seen.insert(event.kind.wire_name().to_string()));
             for event in &mut group.events {
-                let mut seen_atts: Vec<String> = Vec::new();
-                event.fetch_atts.retain(|att| {
-                    let key = att.to_ascii_uppercase();
-                    if seen_atts.contains(&key) {
-                        false
-                    } else {
-                        seen_atts.push(key);
-                        true
-                    }
-                });
+                let mut seen_atts: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                event
+                    .fetch_atts
+                    .retain(|att| seen_atts.insert(att.to_ascii_uppercase()));
             }
             let mailboxes = match &mut group.filter {
                 NotifyFilter::Subtree(m) | NotifyFilter::Mailboxes(m) => Some(m),
                 _ => None,
             };
             if let Some(mailboxes) = mailboxes {
-                let mut seen: Vec<String> = Vec::new();
-                mailboxes.retain(|m| {
-                    if seen.contains(m) {
-                        false
-                    } else {
-                        seen.push(m.clone());
-                        true
-                    }
-                });
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                mailboxes.retain(|m| seen.insert(m.clone()));
             }
         }
         out
@@ -520,7 +510,7 @@ fn validate_fetch_atts(event: &NotifyEvent) -> MailResult<()> {
             event.fetch_atts.len()
         ));
     }
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for att in &event.fetch_atts {
         validate_fetch_att(att)?;
         let key = att.to_ascii_uppercase();
@@ -530,9 +520,9 @@ fn validate_fetch_atts(event: &NotifyEvent) -> MailResult<()> {
                 event.kind.wire_name()
             ));
         }
-        seen.push(key);
+        seen.insert(key);
     }
-    if !seen.iter().any(|a| a == "UID") {
+    if !seen.contains("UID") {
         return invalid(format!(
             "NOTIFY {} fetch attributes must include UID, or the notification cannot identify the message",
             event.kind.wire_name()
@@ -1194,6 +1184,53 @@ mod tests {
         );
         assert!(NotifyEventKind::parse("bad name").is_err());
         assert!(NotifyEventKind::parse("bad)").is_err());
+    }
+
+    #[test]
+    fn notify_normalized_dedupes_first_wins_uncapped() {
+        // normalized() runs before validation caps apply:
+        // duplicate events, fetch attributes (folded), and
+        // mailboxes dedupe with first occurrence and order
+        // kept, however many duplicates arrive.
+        let mut mailboxes: Vec<String> = (0..300).map(|i| format!("Box{i}")).collect();
+        mailboxes.extend((0..300).map(|i| format!("Box{i}")));
+        let req = NotifyRequest {
+            status: false,
+            groups: vec![NotifyGroup::new(
+                NotifyFilter::Mailboxes(mailboxes),
+                vec![
+                    NotifyEvent::message_new(&["UID", "flags", "FLAGS", "UID"]),
+                    NotifyEvent::message_new(&["UID"]),
+                    NotifyEvent::new(NotifyEventKind::MessageExpunge),
+                    NotifyEvent::new(NotifyEventKind::MessageExpunge),
+                ],
+            )],
+        };
+        let normalized = req.normalized();
+        let group = &normalized.groups[0];
+        assert_eq!(group.events.len(), 2);
+        assert_eq!(group.events[0].fetch_atts, ["UID", "flags"]);
+        match &group.filter {
+            NotifyFilter::Mailboxes(mailboxes) => {
+                assert_eq!(mailboxes.len(), 300);
+                assert_eq!(mailboxes[0], "Box0");
+                assert_eq!(mailboxes[299], "Box299");
+            }
+            other => panic!("unexpected filter {other:?}"),
+        }
+        // Validation still refuses duplicates by name.
+        let dup = NotifyRequest {
+            status: false,
+            groups: vec![NotifyGroup::new(
+                NotifyFilter::Mailboxes(vec!["INBOX".into(), "INBOX".into()]),
+                vec![],
+            )],
+        };
+        assert!(dup
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("repeats mailbox"));
     }
 
     #[test]

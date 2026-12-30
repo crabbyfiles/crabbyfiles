@@ -337,30 +337,22 @@ impl DesktopLayout {
     pub fn sorted_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.cells.keys().cloned().collect();
         let meta = &self.meta;
-        names.sort_by(|a, b| {
-            let (ma, mb) = (meta.get(a), meta.get(b));
-            let by_name = a
-                .to_lowercase()
-                .cmp(&b.to_lowercase())
-                .then_with(|| a.cmp(b));
-            match self.sort {
-                SortKey::Name => by_name,
-                SortKey::KindThenName => ma
-                    .map(|m| m.kind_rank)
-                    .unwrap_or(255)
-                    .cmp(&mb.map(|m| m.kind_rank).unwrap_or(255))
-                    .then(by_name),
-                SortKey::ModifiedDesc => mb
-                    .map(|m| m.modified_unix)
-                    .unwrap_or(0)
-                    .cmp(&ma.map(|m| m.modified_unix).unwrap_or(0))
-                    .then(by_name),
-                SortKey::SizeDesc => mb
-                    .map(|m| m.size_bytes)
-                    .unwrap_or(0)
-                    .cmp(&ma.map(|m| m.size_bytes).unwrap_or(0))
-                    .then(by_name),
-            }
+        let sort = self.sort;
+        // Cached key: the comparator lowercased both names on
+        // every comparison (eagerly, even when the primary
+        // key already decided). The primary key is folded
+        // into one i128 (descending orders negated, which is
+        // exact for i64/u64 inputs widened first); name order
+        // and the case-sensitive tiebreak are unchanged.
+        names.sort_by_cached_key(|name| {
+            let m = meta.get(name);
+            let primary: i128 = match sort {
+                SortKey::Name => 0,
+                SortKey::KindThenName => i128::from(m.map(|m| m.kind_rank).unwrap_or(255)),
+                SortKey::ModifiedDesc => -i128::from(m.map(|m| m.modified_unix).unwrap_or(0)),
+                SortKey::SizeDesc => -i128::from(m.map(|m| m.size_bytes).unwrap_or(0)),
+            };
+            (primary, name.to_lowercase(), name.clone())
         });
         names
     }
@@ -734,6 +726,26 @@ mod tests {
         assert_eq!(l.sorted_names(), vec!["b", "c", "a"]);
         l.sort = SortKey::SizeDesc;
         assert_eq!(l.sorted_names(), vec!["c", "a", "b"]);
+    }
+
+    #[test]
+    fn chief0041_sorted_names_cached_key_extremes() {
+        let mut l = DesktopLayout::new(4, 4);
+        let mut a = meta("apple");
+        a.modified_unix = i64::MIN;
+        a.size_bytes = u64::MAX;
+        let mut b = meta("Apple");
+        b.modified_unix = i64::MAX;
+        b.size_bytes = 0;
+        l.add(a).unwrap();
+        l.add(b).unwrap();
+        l.sort = SortKey::Name;
+        // Folded tie breaks case-sensitively, as before.
+        assert_eq!(l.sorted_names(), vec!["Apple", "apple"]);
+        l.sort = SortKey::ModifiedDesc;
+        assert_eq!(l.sorted_names(), vec!["Apple", "apple"]);
+        l.sort = SortKey::SizeDesc;
+        assert_eq!(l.sorted_names(), vec!["apple", "Apple"]);
     }
 
     #[test]

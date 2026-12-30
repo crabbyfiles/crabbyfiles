@@ -38,6 +38,7 @@
 //!   corrupt permissions block cannot take the profile
 //!   down with it -- but it also cannot smuggle a grant in.
 
+use crate::library::{contains_ascii_ci, query_tokens_ascii};
 use crate::url::{is_local_host, parse_absolute};
 
 /// Cap on stored site decisions across all origins/kinds.
@@ -580,18 +581,59 @@ impl SitePermissions {
     /// then kind. Expired rows are included and flagged so
     /// the user can see (and reset) what lapsed.
     pub fn site_rows(&self, query: &str, now: u64) -> Vec<SiteRow> {
-        let tokens: Vec<String> = query
-            .split_whitespace()
-            .map(|t| t.to_ascii_lowercase())
-            .collect();
-        let mut rows: Vec<SiteRow> = self
+        self.site_rows_window(query, now, 0, usize::MAX, true).1
+    }
+
+    /// [`Self::site_rows`] windowed: the total match count
+    /// plus only the `offset..offset + limit` rows in sort
+    /// order, cloning origins for those rows only. The
+    /// manager paints at most 8 rows and the agent returns
+    /// at most `MAX_RESULTS` unexpired ones
+    /// (`include_expired == false`); both previously
+    /// materialized every matching row -- up to the 2,000
+    /// entry cap -- per call/frame. Tokens are bounded
+    /// like every other manager/agent search (this was the
+    /// one tokenizer with no cap at all), and matching no
+    /// longer builds a lowercased haystack string per
+    /// entry: a whitespace-free token matches the old
+    /// "origin kind decision" haystack exactly when it
+    /// matches one of the three fields, ASCII-lowercased
+    /// as before.
+    pub fn site_rows_window(
+        &self,
+        query: &str,
+        now: u64,
+        offset: usize,
+        limit: usize,
+        include_expired: bool,
+    ) -> (usize, Vec<SiteRow>) {
+        let tokens = query_tokens_ascii(query);
+        let field_matches = |field: &str, token: &str| {
+            if field.is_ascii() && token.is_ascii() {
+                contains_ascii_ci(field, token)
+            } else {
+                field.to_ascii_lowercase().contains(token)
+            }
+        };
+        let mut matched: Vec<&PermissionEntry> = self
             .entries
             .iter()
+            .filter(|e| include_expired || !e.is_expired(now))
             .filter(|e| {
-                let hay = format!("{} {} {}", e.origin, e.kind.name(), e.decision.name())
-                    .to_ascii_lowercase();
-                tokens.iter().all(|t| hay.contains(t.as_str()))
+                tokens.iter().all(|t| {
+                    field_matches(&e.origin, t)
+                        || field_matches(e.kind.name(), t)
+                        || field_matches(e.decision.name(), t)
+                })
             })
+            .collect();
+        // Stable, same comparator as the old row sort.
+        matched.sort_by(|a, b| a.origin.cmp(&b.origin).then(a.kind.cmp(&b.kind)));
+        let total = matched.len();
+        let rows = matched
+            .into_iter()
+            .skip(offset)
+            .take(limit)
             .map(|e| SiteRow {
                 origin: e.origin.clone(),
                 kind: e.kind,
@@ -600,8 +642,7 @@ impl SitePermissions {
                 expired: e.is_expired(now),
             })
             .collect();
-        rows.sort_by(|a, b| a.origin.cmp(&b.origin).then(a.kind.cmp(&b.kind)));
-        rows
+        (total, rows)
     }
 
     /// Strict line format:
@@ -1307,5 +1348,54 @@ mod tests {
         let good = format!("crabby-permissions v1\ndefault\tcamera\tblock\n{site}");
         let store = SitePermissions::try_deserialize(&good).unwrap();
         assert_eq!(store.serialize(), good);
+    }
+
+    #[test]
+    fn chief1341_site_rows_window_bounded_tokens_equivalent() {
+        let mut store = SitePermissions::new();
+        for i in 0..30 {
+            assert!(store.set(
+                &format!("https://s{i:02}.example"),
+                PermissionKind::Camera,
+                Decision::Allow,
+                NOW,
+                None,
+            ));
+        }
+        // One expired row: included+flagged for the
+        // manager, excluded for the agent window.
+        assert!(store.set(
+            "https://old.example",
+            PermissionKind::Microphone,
+            Decision::Block,
+            NOW - 10_000,
+            Some(60),
+        ));
+        for query in ["", "camera", "EXAMPLE allow", "s07", "zzz", "old block"] {
+            let all = store.site_rows(query, NOW);
+            let (total, window) = store.site_rows_window(query, NOW, 2, 9, true);
+            assert_eq!(total, all.len(), "{query:?}");
+            assert_eq!(window, all[2.min(all.len())..all.len().min(11)].to_vec());
+            let (total, window) = store.site_rows_window(query, NOW, 0, 5, false);
+            let unexpired: Vec<_> = all.iter().filter(|r| !r.expired).collect();
+            assert_eq!(total, unexpired.len(), "{query:?}");
+            assert_eq!(
+                window.iter().collect::<Vec<_>>(),
+                unexpired[..unexpired.len().min(5)].to_vec()
+            );
+        }
+        // Token caps: a query past the token/scan bounds
+        // behaves as its bounded prefix, and a huge single
+        // token simply matches nothing instead of being
+        // copied and scanned whole per entry.
+        let many = std::iter::repeat_n("camera", 40)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(store.site_rows(&many, NOW).len(), 30);
+        let huge = "a".repeat(100_000);
+        assert!(store.site_rows(&huge, NOW).is_empty());
+        // ASCII semantics kept: a non-ASCII token is not
+        // Unicode-folded into a match.
+        assert!(store.site_rows("Ä", NOW).is_empty());
     }
 }

@@ -4006,7 +4006,9 @@ impl ExtensionApiHost {
                 };
                 if method == "setBadgeText" {
                     if let Some(text) = &text {
-                        if text.chars().count() > MAX_BADGE_TEXT_CHARS {
+                        if text.chars().take(MAX_BADGE_TEXT_CHARS + 1).count()
+                            > MAX_BADGE_TEXT_CHARS
+                        {
                             return Err(format!(
                                 "badge text exceeds {MAX_BADGE_TEXT_CHARS} characters"
                             ));
@@ -7934,9 +7936,11 @@ impl ExtensionApiHost {
         registry: &ExtensionRegistry,
         extension_id: &str,
         level: NotificationPermissionLevel,
-    ) -> Vec<ApiEventDelivery> {
-        let events = self.notifications.set_permission_level(extension_id, level);
-        self.notification_deliveries(registry, extension_id, &events)
+    ) -> Result<Vec<ApiEventDelivery>, String> {
+        let events = self
+            .notifications
+            .set_permission_level(extension_id, level)?;
+        Ok(self.notification_deliveries(registry, extension_id, &events))
     }
 
     /// Shell feed: navigation about to happen in a frame.
@@ -8387,7 +8391,7 @@ impl ExtensionApiHost {
                 ));
             }
             let badge_text = reader.field()?;
-            if badge_text.chars().count() > MAX_BADGE_TEXT_CHARS {
+            if badge_text.chars().take(MAX_BADGE_TEXT_CHARS + 1).count() > MAX_BADGE_TEXT_CHARS {
                 return Err("badge text past cap in extension API state".into());
             }
             let color_raw = reader.field()?;
@@ -10489,11 +10493,14 @@ mod tests {
                 .value,
             Some(s("granted"))
         );
-        let level_events = fx.host.set_notification_permission_level(
-            &fx.registry,
-            &nid,
-            crate::extension_notifications::NotificationPermissionLevel::Denied,
-        );
+        let level_events = fx
+            .host
+            .set_notification_permission_level(
+                &fx.registry,
+                &nid,
+                crate::extension_notifications::NotificationPermissionLevel::Denied,
+            )
+            .unwrap();
         assert!(level_events
             .iter()
             .any(|e| e.event == "notifications.onPermissionLevelChanged"));
@@ -10521,11 +10528,13 @@ mod tests {
                 .to_canonical_json(),
             "{}"
         );
-        fx.host.set_notification_permission_level(
-            &fx.registry,
-            &nid,
-            crate::extension_notifications::NotificationPermissionLevel::Granted,
-        );
+        fx.host
+            .set_notification_permission_level(
+                &fx.registry,
+                &nid,
+                crate::extension_notifications::NotificationPermissionLevel::Granted,
+            )
+            .unwrap();
 
         // Clear returns was-present; persistence round-trips
         // through host state and rejects tampering whole.

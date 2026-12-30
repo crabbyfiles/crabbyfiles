@@ -640,3 +640,60 @@ mod security6_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod security8_tests {
+    use super::*;
+
+    #[test]
+    fn hostile_locale_tags_fail_closed_to_english() {
+        for bad in [
+            "fr\u{202e}",
+            "fr\u{200b}",
+            "f\u{200b}r",
+            "\u{feff}fr",
+            "fr/FR",
+            "fr:FR",
+            "fr FR",
+            "\u{ff46}\u{ff52}", // fullwidth fr homoglyphs
+            "fra",
+            "fr\u{0}",
+        ] {
+            assert_eq!(Locale::from_tag(bad), Locale::En, "{bad:?}");
+        }
+        // Legitimate forms still resolve.
+        assert_eq!(Locale::from_tag("FR_fr.UTF-8@euro"), Locale::Fr);
+        assert_eq!(Locale::from_tag("de-DE-u-co-phonebk"), Locale::De);
+        assert_eq!(Locale::from_tag("es_419"), Locale::Es);
+        assert_eq!(Locale::from_tag("C.UTF-8@euro"), Locale::En);
+        assert_eq!(Locale::from_tag("POSIX.UTF-8"), Locale::En);
+        for locale in Locale::ALL {
+            assert_eq!(Locale::from_tag(locale.code()), locale);
+        }
+    }
+
+    #[test]
+    fn catalog_strings_carry_no_spoofing_characters() {
+        for (key, en, es, fr, de) in CATALOG {
+            assert!(key.len() <= 64 && key.is_ascii(), "{key}");
+            for text in [en, es, fr, de] {
+                assert!(text.chars().count() <= 200, "{key} oversized");
+                assert_eq!(text.trim(), *text, "{key} padded");
+                assert!(
+                    !text.chars().any(|c| c.is_control()
+                        || matches!(c,
+                            '\u{200b}'..='\u{200f}'
+                            | '\u{202a}'..='\u{202e}'
+                            | '\u{2060}'..='\u{2064}'
+                            | '\u{2066}'..='\u{2069}'
+                            | '\u{feff}'
+                            | '\u{2028}' | '\u{2029}')),
+                    "{key} carries a control/bidi/format character"
+                );
+                // No format placeholders: catalog text is drawn
+                // verbatim and must never look like a template.
+                assert!(!text.contains('{') && !text.contains('}'), "{key}");
+            }
+        }
+    }
+}

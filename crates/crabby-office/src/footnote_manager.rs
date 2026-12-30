@@ -10,6 +10,7 @@
 //! symlink / corrupt / oversized files are refused and
 //! bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -18,111 +19,14 @@ pub const MAX_BYTES: usize = 256 * 1024;
 pub const MAX_ENTRIES: usize = 500;
 
 fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
-    if text.trim().is_empty() || text.trim() != text {
-        return Err(format!("{what} is empty or padded"));
-    }
-    if text.chars().count() > max {
-        return Err(format!("{what} over {max} chars; refusing"));
-    }
-    // Canonical invisible/format set (incl. noncharacters):
-    // a recorded identity must not visually impersonate
-    // another or hide credential material from review.
-    let format = |c: char| {
-        (c as u32 & 0xffff) >= 0xfffe
-            || matches!(c,
-                '\u{00ad}' | '\u{034f}' | '\u{061c}'
-                | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
-                | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
-                | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
-                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
-                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-                | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
-    };
-    if text.chars().any(|c| {
-        c.is_control() || c == '|' || c == ';' || format(c) || (c.is_whitespace() && c != ' ')
-    }) {
-        return Err(format!("{what} holds control or format characters"));
-    }
-    // Credential scan on a normalized copy: fullwidth ASCII
-    // folded, lowercased, whitespace removed, so
-    // "password = x" and fullwidth spellings cannot slip a
-    // secret into a recorded model past the plain patterns.
-    let lower: String = text
-        .chars()
-        .map(|c| {
-            let u = c as u32;
-            if (0xff01..=0xff5e).contains(&u) {
-                char::from_u32(u - 0xfee0).unwrap_or(c)
-            } else {
-                c
-            }
-        })
-        .collect::<String>()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    for marker in [
-        "password=",
-        "password:",
-        "passwd=",
-        "passwd:",
-        "pwd=",
-        "pwd:",
-        "token=",
-        "token:",
-        "secret=",
-        "secret:",
-        "api_key=",
-        "api_key:",
-        "apikey=",
-        "apikey:",
-        "api-key=",
-        "api-key:",
-        "access_token",
-        "refresh_token",
-        "client_secret",
-        "authorization:",
-        "cookie:",
-        "privatekey",
-        "private_key",
-        "-----begin",
-        "bearer",
-    ] {
-        if lower.contains(marker) {
-            return Err(format!(
-                "{what} carries credential-shaped material; refusing to store secrets"
-            ));
-        }
-    }
-    // URL credentials, with or without a scheme: an authority
-    // carrying '@' (or an encoded separator) before the path.
-    for marker in ["://", "//"] {
-        if let Some(pos) = lower.find(marker) {
-            let authority = lower[pos + marker.len()..].split('/').next().unwrap_or("");
-            if authority.contains('@') || authority.contains("%40") {
-                return Err(format!(
-                    "{what} carries URL credentials; refusing to store secrets"
-                ));
-            }
-        }
-    }
-    Ok(())
+    foundation::text::valid_record_text(text, what, max)
 }
 #[allow(dead_code)]
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    foundation::text::parse_u64_field(text, what)
 }
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 fn unesc(text: &str) -> Result<String, String> {
     let bytes = text.as_bytes();
@@ -148,14 +52,7 @@ fn unesc(text: &str) -> Result<String, String> {
 }
 #[allow(dead_code)]
 fn one_of(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
-    if allowed.contains(&value) {
-        Ok(())
-    } else {
-        Err(format!(
-            "{what} {value:?} wants one of {}; refusing",
-            allowed.join("|")
-        ))
-    }
+    foundation::text::one_of_field(value, allowed, what)
 }
 
 pub const KINDS: [&str; 2] = ["footnote", "endnote"];
@@ -246,12 +143,10 @@ impl FootnoteManagerBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} notes; refusing"));
         }
-        for (i, entry) in self.entries.iter().enumerate() {
+        let mut seen_entries_id: HashSet<String> = HashSet::new();
+        for entry in &self.entries {
             entry.validate()?;
-            if self.entries[..i]
-                .iter()
-                .any(|e| e.id.eq_ignore_ascii_case(&entry.id))
-            {
+            if !seen_entries_id.insert(entry.id.to_ascii_lowercase()) {
                 return Err(format!(
                     "note {:?} is recorded twice; refusing duplicate",
                     entry.id
@@ -516,6 +411,14 @@ impl FootnoteManagerBook {
         out
     }
     pub fn decode(text: &str) -> Result<FootnoteManagerBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("footnote-manager file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-footnote-manager v1") {
             return Err("footnote file has an unknown header".into());
@@ -622,6 +525,12 @@ pub fn save_footnote_manager(dir: &Path, book: &FootnoteManagerBook) -> Result<P
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = FootnoteManagerBook::decode(&"x".repeat(MAX_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
     #[test]
     fn demo_audit_and_plan() {

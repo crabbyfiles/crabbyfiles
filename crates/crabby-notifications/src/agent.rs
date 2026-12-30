@@ -2,7 +2,10 @@
 //! center for agents and automation, following the suite
 //! pattern (crabby-clock / crabby-services): explicit
 //! permissions, confirmation for destructive control, and an
-//! audit entry for every attempt, allowed or refused.
+//! audit entry for every mutation and every refusal.
+//! Successful reads are deliberately not audited: a read
+//! flood must not evict mutation/refusal records from the
+//! bounded ring.
 //!
 //! Unlike per-app posting (default-allow, OS convention), the
 //! agent API is **deny-by-default**: every capability starts
@@ -26,7 +29,7 @@ use crate::model::{
 /// count the delivered summary, or — when `delivery` says
 /// blocked/suppressed/not-due — the entries still held, so
 /// a held flush never reports a dishonest zero.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DigestFlushReport {
     pub total: usize,
     pub critical: usize,
@@ -82,7 +85,24 @@ impl AgentPermissions {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl std::fmt::Debug for DigestFlushReport {
+    /// Counts only; `delivery` is a label string a forged
+    /// report could stuff with content, so it is counted,
+    /// not dumped.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DigestFlushReport")
+            .field("total", &self.total)
+            .field("critical", &self.critical)
+            .field("summary_id", &self.summary_id)
+            .field(
+                "delivery_chars",
+                &self.delivery.chars().take(10_000).count(),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuditEntry {
     pub at_unix: i64,
     pub action: String,
@@ -91,13 +111,39 @@ pub struct AuditEntry {
     pub undo_note: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl std::fmt::Debug for AuditEntry {
+    /// Redacted: details name apps/schedules/actions, so
+    /// `{:?}` in a log shows the verb and outcome with
+    /// detail/undo counted, never dumped.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("at_unix", &self.at_unix)
+            .field("action", &sanitize_text(&self.action, 64, false))
+            .field("detail_chars", &self.detail.chars().take(10_000).count())
+            .field("ok", &self.ok)
+            .field("undo_chars", &self.undo_note.chars().take(10_000).count())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct ActionInfo {
     pub name: &'static str,
     pub description: &'static str,
     pub allowed: bool,
     pub requires_confirmation: bool,
     pub reason: String,
+}
+
+impl std::fmt::Debug for ActionInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActionInfo")
+            .field("name", &self.name)
+            .field("allowed", &self.allowed)
+            .field("requires_confirmation", &self.requires_confirmation)
+            .field("reason_chars", &self.reason.chars().take(10_000).count())
+            .finish()
+    }
 }
 
 /// Counts an agent can act on without reading bodies. Still
@@ -113,7 +159,7 @@ pub struct Summary {
 }
 
 /// One row of [`AgentApi::list_redacted`]: no title, no body.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RedactedNotification {
     pub id: u64,
     pub app_id: String,
@@ -123,6 +169,23 @@ pub struct RedactedNotification {
     pub created_unix: i64,
     pub action_count: usize,
     pub has_body: bool,
+}
+
+impl std::fmt::Debug for RedactedNotification {
+    /// The row is metadata-only; Debug keeps it that way
+    /// (app id counted, not dumped).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedactedNotification")
+            .field("id", &self.id)
+            .field("app_id_chars", &self.app_id.chars().take(10_000).count())
+            .field("urgency", &self.urgency)
+            .field("read", &self.read)
+            .field("snoozed", &self.snoozed)
+            .field("created_unix", &self.created_unix)
+            .field("action_count", &self.action_count)
+            .field("has_body", &self.has_body)
+            .finish()
+    }
 }
 
 /// The facade owns the center and the grants. Both fields
@@ -176,8 +239,25 @@ impl AgentApi {
     }
 
     fn register_issued(&mut self, items: &[Notification]) {
+        // Index the registry by id once: rescanning it per
+        // item is items x registry comparisons on every
+        // snapshot call, even when no ids collide. Bucket
+        // order is registry order, so the exact-duplicate
+        // check sees the same candidates as the old scan.
+        let mut by_id: std::collections::HashMap<u64, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, issued) in self.issued_snapshots.iter().enumerate() {
+            by_id.entry(issued.id).or_default().push(i);
+        }
         for item in items.iter().filter(|n| !n.transient) {
-            if !self.issued_snapshots.contains(item) {
+            let duplicate = by_id
+                .get(&item.id)
+                .is_some_and(|bucket| bucket.iter().any(|&i| self.issued_snapshots[i] == *item));
+            if !duplicate {
+                by_id
+                    .entry(item.id)
+                    .or_default()
+                    .push(self.issued_snapshots.len());
                 self.issued_snapshots.push(item.clone());
             }
         }
@@ -316,10 +396,18 @@ impl AgentApi {
         // provenance: their provenance was consumed when they
         // came back, and refusing the whole retry would strand
         // the remainder. They are skipped, not re-restored.
+        // Live items indexed by id once (first match, as
+        // `center.get`): a linear get per snapshot item is
+        // snapshot x live comparisons.
+        let mut live_by_id: std::collections::HashMap<u64, &Notification> =
+            std::collections::HashMap::new();
+        for live in self.center.items() {
+            live_by_id.entry(live.id).or_insert(live);
+        }
         let snapshot: Vec<Notification> = snapshot
             .into_iter()
             .filter(|item| {
-                !self.center.get(item.id).is_some_and(|live| {
+                !live_by_id.get(&item.id).is_some_and(|live| {
                     live.app_id == item.app_id
                         && live.title == item.title
                         && live.body == item.body
@@ -327,52 +415,35 @@ impl AgentApi {
                 })
             })
             .collect();
-        // A snapshot taken before the app was blocked or its
-        // history purged must not resurrect the content:
-        // provenance proves it was once issued, not that it is
-        // still permitted.
-        if snapshot.iter().any(|item| {
-            self.center
-                .permission(&item.app_id)
-                .is_some_and(|perm| !perm.allowed || !perm.keep_history)
-                || (item.app_id == crate::model::DIGEST_APP_ID
-                    && self.center.permissions.iter().any(|perm| {
-                        (!perm.allowed || !perm.keep_history)
-                            && item
-                                .body
-                                .to_lowercase()
-                                .contains(&format!("({})", perm.app_id.to_lowercase()))
-                    }))
-        }) {
-            self.log(
-                now,
-                "restore_items",
-                "refused: app blocked or history off".into(),
-                false,
-                "no state changed",
-            );
-            return Err("restore refused: app is blocked or history is off".into());
+        // Provenance first, claiming registry indices (no
+        // clone of the registry or the snapshot): fabricated
+        // items refuse before any body scan below, where the
+        // blocked-app check lowercases digest bodies — on
+        // unproven megabyte bodies, per permission row, that
+        // was quadratic allocation work for a refusal. The
+        // same-id prefilter keeps exact equality (which
+        // compares bodies) off distinct-id pairs.
+        let mut claimed = vec![false; self.issued_snapshots.len()];
+        let mut claimed_indices: Vec<usize> = Vec::with_capacity(snapshot.len());
+        // Registry indexed by id once, buckets in registry
+        // order: the first unclaimed exact match is the
+        // same index the old whole-registry scan found,
+        // without snapshot x registry comparisons.
+        let mut issued_by_id: std::collections::HashMap<u64, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, issued) in self.issued_snapshots.iter().enumerate() {
+            issued_by_id.entry(issued.id).or_default().push(i);
         }
-        if snapshot
-            .iter()
-            .any(|item| item.transient || item.is_expired(Self::effective_now(now)))
-        {
-            self.issued_snapshots
-                .retain(|n| !n.transient && !n.is_expired(Self::effective_now(now)));
-            self.log(
-                now,
-                "restore_items",
-                "refused: transient or expired item".into(),
-                false,
-                "no state changed",
-            );
-            return Err("restore refused: transient or expired item".into());
-        }
-        let mut remaining = self.issued_snapshots.clone();
         for item in &snapshot {
-            match remaining.iter().position(|issued| issued == item) {
-                Some(pos) => {
-                    remaining.remove(pos);
+            match issued_by_id.get(&item.id).and_then(|bucket| {
+                bucket
+                    .iter()
+                    .copied()
+                    .find(|&i| !claimed[i] && self.issued_snapshots[i] == *item)
+            }) {
+                Some(i) => {
+                    claimed[i] = true;
+                    claimed_indices.push(i);
                 }
                 None => {
                     self.log(
@@ -386,6 +457,70 @@ impl AgentApi {
                 }
             }
         }
+        // A snapshot taken before the app was blocked or its
+        // history purged must not resurrect the content:
+        // provenance proves it was once issued, not that it is
+        // still permitted. Bodies here are proven-issued, so
+        // center-bounded; each digest body lowercases once.
+        // Permission verdicts cached per distinct app id
+        // (the lookup rescans the permission table and
+        // re-folds the id per item), and digest needles
+        // folded/formatted once instead of per digest item
+        // per permission row. Verdicts are the same
+        // `permission()` answers, computed once each.
+        let mut verdicts: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+        let mut digest_needles: Option<Vec<String>> = None;
+        let blocked = snapshot.iter().any(|item| {
+            let app_blocked = *verdicts.entry(item.app_id.as_str()).or_insert_with(|| {
+                self.center
+                    .permission(&item.app_id)
+                    .is_some_and(|perm| !perm.allowed || !perm.keep_history)
+            });
+            if app_blocked {
+                return true;
+            }
+            if item.app_id == crate::model::DIGEST_APP_ID {
+                let needles = digest_needles.get_or_insert_with(|| {
+                    self.center
+                        .permissions
+                        .iter()
+                        .filter(|perm| !perm.allowed || !perm.keep_history)
+                        .map(|perm| format!("({})", perm.app_id.to_lowercase()))
+                        .collect()
+                });
+                let body = item.body.to_lowercase();
+                return needles.iter().any(|needle| body.contains(needle.as_str()));
+            }
+            false
+        });
+        if blocked {
+            self.log(
+                now,
+                "restore_items",
+                "refused: app blocked or history off".into(),
+                false,
+                "no state changed",
+            );
+            return Err("restore refused: app is blocked or history is off".into());
+        }
+        // One effective instant for both expiry checks
+        // (was a wall-clock read per item).
+        let effective = Self::effective_now(now);
+        if snapshot
+            .iter()
+            .any(|item| item.transient || item.is_expired(effective))
+        {
+            self.issued_snapshots
+                .retain(|n| !n.transient && !n.is_expired(effective));
+            self.log(
+                now,
+                "restore_items",
+                "refused: transient or expired item".into(),
+                false,
+                "no state changed",
+            );
+            return Err("restore refused: transient or expired item".into());
+        }
         // Consume provenance only for items that actually
         // came back: a restore that restores nothing (inbox
         // full, ids already live) must not burn the snapshot,
@@ -396,15 +531,17 @@ impl AgentApi {
         let live_before: std::collections::HashSet<u64> =
             self.center.items().iter().map(|n| n.id).collect();
         let snapshot_empty = snapshot.is_empty();
-        // Bounded by the cap above (<= issued provenance).
-        let snapshot_copy = snapshot.clone();
+        let snapshot_ids: Vec<u64> = snapshot.iter().map(|n| n.id).collect();
         let restored = self.center.restore_items(snapshot);
-        for item in &snapshot_copy {
-            if !live_before.contains(&item.id) && self.center.get(item.id).is_some() {
-                if let Some(pos) = self.issued_snapshots.iter().position(|i| i == item) {
-                    self.issued_snapshots.remove(pos);
-                }
-            }
+        let mut consume: Vec<usize> = claimed_indices
+            .into_iter()
+            .zip(snapshot_ids)
+            .filter(|(_, id)| !live_before.contains(id) && self.center.get(*id).is_some())
+            .map(|(index, _)| index)
+            .collect();
+        consume.sort_unstable_by(|a, b| b.cmp(a));
+        for index in consume {
+            self.issued_snapshots.remove(index);
         }
         self.log(
             now,
@@ -602,7 +739,9 @@ impl AgentApi {
         self.gate_read("search", now)?;
         // An empty query would dump every body; require a real
         // query, bound its length, and cap the result set.
-        if query.trim().chars().take(257).count() > 256 {
+        // Byte guard first: trimming a megabyte of whitespace
+        // is a scan a guaranteed refusal should not pay.
+        if query.len() > 4096 || query.trim().chars().take(257).count() > 256 {
             self.log(
                 now,
                 "search",
@@ -640,11 +779,16 @@ impl AgentApi {
             .iter()
             .map(|n| RedactedNotification {
                 id: n.id,
-                app_id: n.app_id.clone(),
+                // Canonical identity, as every other verb
+                // addresses apps: a hand-built row's raw
+                // app_id must not carry control/bidi text or
+                // a case-variant twin into the redacted list.
+                app_id: canonical_app_id(&n.app_id)
+                    .unwrap_or_else(|_| sanitize_text(&n.app_id, 128, false).to_lowercase()),
                 urgency: n.urgency,
                 read: n.read,
                 snoozed: n.is_snoozed(now),
-                created_unix: n.created_unix,
+                created_unix: crate::model::clamp_timestamp(n.created_unix),
                 action_count: n.actions.len(),
                 has_body: !n.body.is_empty(),
             })
@@ -658,15 +802,19 @@ impl AgentApi {
 
     pub fn summary(&mut self, now: i64) -> Result<Summary, String> {
         self.gate_read("summary", now)?;
+        Ok(self.summary_inner(now))
+    }
+
+    fn summary_inner(&self, now: i64) -> Summary {
         let now = Self::read_now(now);
-        Ok(Summary {
+        Summary {
             live: self.center.items().len(),
             unread: self.center.unread(now),
             snoozed: self.center.snoozed_count(now),
             critical: self.center.critical_count(),
             history: self.center.history().len(),
             focus: self.center.effective_focus(),
-        })
+        }
     }
 
     /// Post a notification as an agent (deny-by-default,
@@ -777,7 +925,10 @@ impl AgentApi {
     /// Health probe: counts + focus only, no bodies. Still
     /// read-gated (counts leak activity).
     pub fn health(&mut self, now: i64) -> Result<String, String> {
-        let s = self.summary(now)?;
+        // Gate as "health", not via summary(): a refusal
+        // audited under the wrong verb misattributes it.
+        self.gate_read("health", now)?;
+        let s = self.summary_inner(now);
         Ok(format!(
             "ok live={} unread={} critical={} focus={}",
             s.live,
@@ -888,14 +1039,19 @@ impl AgentApi {
         let now = Self::effective_now(now);
         match self.center.invoke_action(id, action_id, now) {
             Ok(action) => {
+                // Sanitize before formatting: a hand-built
+                // action id/label must not allocate a megabyte
+                // audit string or return control/bidi text.
+                let action_id = sanitize_text(&action.id, 64, false);
                 self.log(
                     now,
                     "invoke_action",
-                    format!("id {id} action {:?}", action.id),
+                    format!("id {id} action {action_id:?}"),
                     true,
                     "app-side effect cannot be undone here",
                 );
-                Ok(action.label)
+                let label = sanitize_text(&action.label, 128, false);
+                Ok(if label.is_empty() { action_id } else { label })
             }
             Err(e) => {
                 self.log(now, "invoke_action", e.clone(), false, "no state changed");
@@ -968,6 +1124,7 @@ impl AgentApi {
             confirmed,
             now,
         )?;
+        let previous = self.center.focus;
         self.center.focus = mode;
         self.log(
             now,
@@ -978,7 +1135,7 @@ impl AgentApi {
                 self.center.effective_focus().label()
             ),
             true,
-            "set focus back to Off",
+            &format!("set focus back to {}", previous.label()),
         );
         Ok(())
     }
@@ -1009,7 +1166,7 @@ impl AgentApi {
                 .schedules
                 .schedules()
                 .iter()
-                .find(|s| crate::schedule::schedule_name_key(&s.name) == name_key)
+                .find(|s| crate::schedule::schedule_name_key_eq(&s.name, &name_key))
                 .is_some_and(|old| {
                     old.enabled
                         && (!schedule.enabled
@@ -1046,13 +1203,11 @@ impl AgentApi {
         now: i64,
     ) -> Result<bool, String> {
         let name_key = crate::schedule::schedule_name_key(name);
-        let weakening = name.len() <= 256
-            && self
-                .center
-                .schedules
-                .schedules()
-                .iter()
-                .any(|s| s.enabled && crate::schedule::schedule_name_key(&s.name) == name_key);
+        let weakening =
+            name.len() <= 256
+                && self.center.schedules.schedules().iter().any(|s| {
+                    s.enabled && crate::schedule::schedule_name_key_eq(&s.name, &name_key)
+                });
         self.gate(
             "remove_schedule",
             self.permissions.can_manage_focus,
@@ -1156,6 +1311,7 @@ impl AgentApi {
         } else {
             app_name
         };
+        let digest_marker = format!("({})", app_id.to_lowercase());
         let mut dropped = 0usize;
         if field == "digest" {
             match self.center.set_app_digest(&app_id, app_name, value) {
@@ -1192,18 +1348,14 @@ impl AgentApi {
                 self.issued_snapshots.retain(|n| {
                     n.app_id != app_id
                         && !(n.app_id == crate::model::DIGEST_APP_ID
-                            && n.body
-                                .to_lowercase()
-                                .contains(&format!("({})", app_id.to_lowercase())))
+                            && n.body.to_lowercase().contains(&digest_marker))
                 });
             }
             if field == "keep_history" && !value {
                 self.issued_snapshots.retain(|n| {
                     n.app_id != app_id
                         && !(n.app_id == crate::model::DIGEST_APP_ID
-                            && n.body
-                                .to_lowercase()
-                                .contains(&format!("({})", app_id.to_lowercase())))
+                            && n.body.to_lowercase().contains(&digest_marker))
                 });
                 self.center.purge_history_for_app(&app_id);
                 // The queued digest titles are retained copies
@@ -1358,6 +1510,18 @@ impl AgentApi {
                 format!("permission denied: agent may not {what}")
             }
         };
+        // Conditional confirmation (critical items, focus
+        // weakening): the catalog must not promise
+        // confirmation-free where the verb will demand it.
+        let conditional_reason = |granted: bool, what: &str, condition: &str| -> String {
+            if !granted {
+                format!("permission denied: agent may not {what}")
+            } else if p.require_confirmation {
+                format!("allowed; confirmation required for {condition}")
+            } else {
+                "allowed".into()
+            }
+        };
         let confirm_reason = |granted: bool, what: &str| -> String {
             if !granted {
                 format!("permission denied: agent may not {what}")
@@ -1419,17 +1583,17 @@ impl AgentApi {
             },
             ActionInfo {
                 name: "dismiss",
-                description: "Dismiss one notification by id into history",
+                description: "Dismiss one notification by id into history (critical needs confirmation)",
                 allowed: p.can_dismiss,
-                requires_confirmation: false,
-                reason: reason(p.can_dismiss, "dismiss notifications"),
+                requires_confirmation: p.require_confirmation,
+                reason: conditional_reason(p.can_dismiss, "dismiss notifications", "critical items"),
             },
             ActionInfo {
                 name: "snooze",
-                description: "Snooze one notification for N minutes",
+                description: "Snooze one notification for N minutes (critical needs confirmation)",
                 allowed: p.can_snooze,
-                requires_confirmation: false,
-                reason: reason(p.can_snooze, "snooze notifications"),
+                requires_confirmation: p.require_confirmation,
+                reason: conditional_reason(p.can_snooze, "snooze notifications", "critical items"),
             },
             ActionInfo {
                 name: "invoke_action",
@@ -1447,10 +1611,10 @@ impl AgentApi {
             },
             ActionInfo {
                 name: "set_focus",
-                description: "Set focus mode: off, do not disturb, or focus",
+                description: "Set focus mode: off, do not disturb, or focus (weakening needs confirmation)",
                 allowed: p.can_manage_focus,
                 requires_confirmation: p.require_confirmation,
-                reason: reason(p.can_manage_focus, "change focus mode"),
+                reason: conditional_reason(p.can_manage_focus, "change focus mode", "weakening focus"),
             },
             ActionInfo {
                 name: "list_schedules",
@@ -1461,17 +1625,17 @@ impl AgentApi {
             },
             ActionInfo {
                 name: "upsert_schedule",
-                description: "Add/replace a weekday focus schedule (work hours, weeknights)",
+                description: "Add/replace a weekday focus schedule (work hours, weeknights; weakening an enabled schedule needs confirmation)",
                 allowed: p.can_manage_focus,
                 requires_confirmation: p.require_confirmation,
-                reason: reason(p.can_manage_focus, "change focus mode"),
+                reason: conditional_reason(p.can_manage_focus, "change focus mode", "weakening an enabled schedule"),
             },
             ActionInfo {
                 name: "remove_schedule",
-                description: "Remove a focus schedule by name",
+                description: "Remove a focus schedule by name (removing an enabled schedule needs confirmation)",
                 allowed: p.can_manage_focus,
                 requires_confirmation: p.require_confirmation,
-                reason: reason(p.can_manage_focus, "change focus mode"),
+                reason: conditional_reason(p.can_manage_focus, "change focus mode", "removing an enabled schedule"),
             },
             ActionInfo {
                 name: "set_app_permission",
@@ -1531,10 +1695,10 @@ impl AgentApi {
             },
             ActionInfo {
                 name: "set_snoozed_until",
-                description: "Set or clear one notification's snooze deadline",
+                description: "Set or clear one notification's snooze deadline (hiding a critical item needs confirmation)",
                 allowed: p.can_snooze,
-                requires_confirmation: false,
-                reason: reason(p.can_snooze, "snooze notifications"),
+                requires_confirmation: p.require_confirmation,
+                reason: conditional_reason(p.can_snooze, "snooze notifications", "hiding critical items"),
             },
             ActionInfo {
                 name: "flush_digest",
@@ -2649,6 +2813,32 @@ mod notifications6_tests {
 #[cfg(test)]
 mod notifications7_tests {
     use super::*;
+    const NOW: i64 = 1_797_372_330;
+    fn api_all() -> AgentApi {
+        AgentApi::new(
+            Center::default(),
+            AgentPermissions {
+                can_read: true,
+                can_dismiss: true,
+                can_snooze: true,
+                can_invoke_actions: true,
+                can_manage_focus: true,
+                can_manage_permissions: true,
+                can_post: true,
+                require_confirmation: true,
+            },
+        )
+    }
+    fn api_with(perms: AgentPermissions) -> AgentApi {
+        let mut center = Center::default();
+        center
+            .post(NewNotification::new("mail", "Mail", "Hi", "body"), NOW)
+            .unwrap();
+        center
+            .post(NewNotification::new("chat", "Chat", "Yo", ""), NOW)
+            .unwrap();
+        AgentApi::new(center, perms)
+    }
 
     #[test]
     fn reserved_identities_not_impersonable_and_backdated_snooze_refused() {
@@ -2691,5 +2881,160 @@ mod notifications7_tests {
             crate::sound::SoundSettings::from_env_values(Some("50"), Some("bad device!"));
         assert_eq!(settings.volume_percent, 0);
         assert_eq!(settings.output_device.as_deref(), Some("invalid-device!"));
+    }
+
+    #[test]
+    fn debug_redacted_catalog_honest_and_health_audited_as_health() {
+        // DTO Debug never dumps content-bearing strings.
+        let entry = AuditEntry {
+            at_unix: NOW,
+            action: "dismiss".into(),
+            detail: "mail code 123456".into(),
+            ok: true,
+            undo_note: "secret undo".into(),
+        };
+        let dbg = format!("{entry:?}");
+        assert!(!dbg.contains("123456") && !dbg.contains("secret"), "{dbg}");
+        let row = RedactedNotification {
+            id: 1,
+            app_id: "mail".into(),
+            urgency: Urgency::Normal,
+            read: false,
+            snoozed: false,
+            created_unix: NOW,
+            action_count: 0,
+            has_body: true,
+        };
+        assert!(!format!("{row:?}").contains("mail"));
+        let report = DigestFlushReport {
+            total: 2,
+            critical: 1,
+            summary_id: Some(9),
+            delivery: "banner code 123456".into(),
+        };
+        assert!(!format!("{report:?}").contains("123456"));
+
+        // Conditional-confirmation verbs say so in the
+        // catalog instead of promising confirmation-free.
+        let mut api = api_all();
+        for name in [
+            "dismiss",
+            "snooze",
+            "set_snoozed_until",
+            "set_focus",
+            "upsert_schedule",
+            "remove_schedule",
+        ] {
+            let info = api.actions().into_iter().find(|a| a.name == name).unwrap();
+            assert!(info.requires_confirmation, "{name}");
+            assert!(
+                info.reason.contains("confirmation required"),
+                "{name}: {}",
+                info.reason
+            );
+        }
+        // Health refusal audits as health, not summary.
+        let mut denied = AgentApi::new(Center::default(), AgentPermissions::default());
+        assert!(denied.health(NOW).is_err());
+        assert_eq!(denied.audit[0].action, "health");
+        // Focus undo note names the actual previous mode.
+        api.set_focus(FocusMode::DoNotDisturb, false, NOW).unwrap();
+        api.set_focus(FocusMode::Off, true, NOW).unwrap();
+        assert!(
+            api.audit
+                .iter()
+                .any(|a| a.action == "set_focus" && a.undo_note.contains("Do not disturb")),
+            "{:?}",
+            api.audit.iter().map(|a| &a.undo_note).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn redacted_rows_canonical_and_forged_restore_refuses_before_body_scan() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_dismiss: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = api_with(perms);
+        // Hand-built row identity is canonicalized in the
+        // redacted list (case twin + control text).
+        let rows = api.list_redacted(NOW).unwrap();
+        assert!(rows.iter().all(|r| r.app_id == r.app_id.to_lowercase()));
+        assert!(rows
+            .iter()
+            .all(|r| (0..=crate::model::MAX_TIMESTAMP_UNIX).contains(&r.created_unix)));
+        // Fabricated digest summary with a huge body naming a
+        // blocked app: provenance refuses it (the blocked
+        // body scan never runs on unproven input), whole
+        // restore refused, nothing injected.
+        let snap = api.snapshot_items(NOW).unwrap();
+        let mut fake = snap[0].clone();
+        fake.id = 4242;
+        fake.app_id = crate::model::DIGEST_APP_ID.into();
+        fake.body = format!("(mail) {}", "x".repeat(1_000_000));
+        assert!(api.restore_items(vec![fake], true, NOW).is_err());
+        assert!(api.center.get(4242).is_none());
+        // Genuine snapshot still restores after dismiss, and
+        // provenance is consumed exactly once.
+        let item = snap.iter().find(|n| n.app_id == "mail").unwrap().clone();
+        assert!(api.dismiss(item.id, NOW).unwrap());
+        assert_eq!(api.restore_items(vec![item.clone()], true, NOW).unwrap(), 1);
+        assert!(api.dismiss(item.id, NOW).unwrap());
+        assert!(api.restore_items(vec![item], true, NOW).is_err());
+        // Oversized search query refuses without trimming it.
+        assert!(api.search(&" ".repeat(100_000), NOW).is_err());
+    }
+}
+
+#[cfg(test)]
+mod chief0641_tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_372_330;
+
+    #[test]
+    fn chief0641_issued_index_same_id_variants() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_dismiss: true,
+            can_snooze: true,
+            ..AgentPermissions::default()
+        };
+        let mut center = Center::default();
+        for i in 0..50 {
+            center
+                .post(
+                    NewNotification::new("mail", "Mail", &format!("T{i}"), "body"),
+                    NOW,
+                )
+                .unwrap();
+        }
+        let mut api = AgentApi::new(center, perms);
+        // Re-registering the same snapshot adds no duplicates.
+        let snap = api.snapshot_items(NOW).unwrap();
+        let again = api.snapshot_items(NOW).unwrap();
+        assert_eq!(snap.len(), 50);
+        assert_eq!(again.len(), 50);
+        assert_eq!(api.issued_snapshots.len(), 50);
+        // A same-id variant (snoozed) registers beside the
+        // original; both restore exactly once, in any order.
+        let original = snap.iter().find(|n| n.title == "T0").unwrap().clone();
+        api.set_snoozed_until(original.id, Some(NOW + 3600), NOW)
+            .unwrap();
+        let variant = api.get(original.id, NOW).unwrap().unwrap();
+        assert_ne!(variant, original);
+        assert_eq!(api.issued_snapshots.len(), 51);
+        assert!(api.dismiss(original.id, NOW).unwrap());
+        assert_eq!(api.restore_items(vec![variant], true, NOW).unwrap(), 1);
+        assert!(api.dismiss(original.id, NOW).unwrap());
+        assert_eq!(
+            api.restore_items(vec![original.clone()], true, NOW)
+                .unwrap(),
+            1
+        );
+        assert!(api.dismiss(original.id, NOW).unwrap());
+        // Provenance for both variants is now consumed.
+        assert!(api.restore_items(vec![original], true, NOW).is_err());
     }
 }

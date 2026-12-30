@@ -55,7 +55,7 @@ impl ScheduledSendQueue {
     pub fn schedule(&mut self, draft_id: &str, send_at_unix: i64, now_unix: i64) -> bool {
         if !bounded_id(draft_id)
             || send_at_unix <= now_unix
-            || send_at_unix - now_unix > MAX_SCHEDULE_AHEAD_SECS
+            || send_at_unix.saturating_sub(now_unix) > MAX_SCHEDULE_AHEAD_SECS
         {
             return false;
         }
@@ -169,15 +169,24 @@ impl SendLaterPreset {
 /// the wall hour by one — same honest limit as snooze).
 pub fn send_later_at(preset: SendLaterPreset, now_unix: i64, utc_offset_secs: i64) -> i64 {
     const DAY: i64 = 86_400;
-    let start = (now_unix + utc_offset_secs).div_euclid(DAY) * DAY - utc_offset_secs;
+    // Saturating throughout: extreme now/offset inputs
+    // (corrupt store, hostile caller) clamp at the i64
+    // ends instead of overflowing.
+    let start = now_unix
+        .saturating_add(utc_offset_secs)
+        .div_euclid(DAY)
+        .saturating_mul(DAY)
+        .saturating_sub(utc_offset_secs);
     match preset {
-        SendLaterPreset::Custom(t) => t.max(now_unix + 60),
-        SendLaterPreset::TomorrowMorning => start + DAY + 8 * 3600,
+        SendLaterPreset::Custom(t) => t.max(now_unix.saturating_add(60)),
+        SendLaterPreset::TomorrowMorning => start.saturating_add(DAY).saturating_add(8 * 3600),
         SendLaterPreset::NextWeekMorning => {
-            let days = (start + utc_offset_secs).div_euclid(DAY);
-            let weekday = (days + 3).rem_euclid(7); // Mon=0
+            let days = start.saturating_add(utc_offset_secs).div_euclid(DAY);
+            let weekday = days.saturating_add(3).rem_euclid(7); // Mon=0
             let until_monday = if weekday == 0 { 7 } else { 7 - weekday };
-            start + until_monday * DAY + 8 * 3600
+            start
+                .saturating_add(until_monday * DAY)
+                .saturating_add(8 * 3600)
         }
     }
 }
@@ -280,7 +289,7 @@ impl FollowUpQueue {
     pub fn watch(&mut self, follow: FollowUp) -> bool {
         if !bounded_id(&follow.message_id)
             || follow.remind_at_unix <= follow.sent_at_unix
-            || follow.remind_at_unix - follow.sent_at_unix > MAX_SCHEDULE_AHEAD_SECS
+            || follow.remind_at_unix.saturating_sub(follow.sent_at_unix) > MAX_SCHEDULE_AHEAD_SECS
             || follow.subject.len() > 512
         {
             return false;
@@ -488,15 +497,20 @@ impl SenderList {
         let Some(e) = normalize_sender_entry(entry) else {
             return false;
         };
-        if list.contains(&e) {
-            return true;
+        // Lists stay sorted (insertion point, not a
+        // re-sort per add): verdict() binary-searches
+        // them per message, where a linear scan was
+        // messages x rules (1024).
+        match list.binary_search(&e) {
+            Ok(_) => true,
+            Err(pos) => {
+                if list.len() >= MAX_SENDER_RULES {
+                    return false;
+                }
+                list.insert(pos, e);
+                true
+            }
         }
-        if list.len() >= MAX_SENDER_RULES {
-            return false;
-        }
-        list.push(e);
-        list.sort();
-        true
     }
 
     pub fn remove(&mut self, entry: &str) -> bool {
@@ -512,16 +526,23 @@ impl SenderList {
     pub fn verdict(&self, email: &str) -> SenderVerdict {
         let email = email.trim().to_ascii_lowercase();
         let domain = email.rsplit('@').next().unwrap_or("");
-        let exact_allow = self.allow.iter().any(|e| *e == email);
-        let exact_block = self.block.iter().any(|e| *e == email);
+        // Sorted-list membership (see `add`).
+        let exact_allow = self.allow.binary_search(&email).is_ok();
+        let exact_block = self.block.binary_search(&email).is_ok();
         if exact_allow {
             return SenderVerdict::Allowed;
         }
         if exact_block {
             return SenderVerdict::Blocked;
         }
-        let dom_allow = self.allow.iter().any(|e| e == domain);
-        let dom_block = self.block.iter().any(|e| e == domain);
+        let dom_allow = self
+            .allow
+            .binary_search_by(|e| e.as_str().cmp(domain))
+            .is_ok();
+        let dom_block = self
+            .block
+            .binary_search_by(|e| e.as_str().cmp(domain))
+            .is_ok();
         if dom_allow {
             SenderVerdict::Allowed
         } else if dom_block {
@@ -765,6 +786,42 @@ mod tests {
     }
 
     #[test]
+    fn chief0741_sender_list_sorted_binary_search_at_cap() {
+        // Sorted insertion + binary-search verdict:
+        // precedence and cap behaviour at 1024 rules,
+        // inserted in reverse order.
+        let mut list = SenderList::new();
+        for i in (0..MAX_SENDER_RULES).rev() {
+            assert!(list.block(&format!("user{i}@spam{i}.example")));
+        }
+        assert!(!list.block("overflow@spam.example"));
+        assert!(
+            list.block("user0@spam0.example"),
+            "duplicate still true at cap"
+        );
+        assert_eq!(
+            list.verdict("user512@spam512.example"),
+            SenderVerdict::Blocked
+        );
+        assert_eq!(
+            list.verdict("other@spam512.example"),
+            SenderVerdict::Neutral
+        );
+        assert!(list.allow("spam512.example"));
+        assert_eq!(
+            list.verdict("other@spam512.example"),
+            SenderVerdict::Allowed
+        );
+        // Exact block still beats the domain allow.
+        assert_eq!(
+            list.verdict("user512@spam512.example"),
+            SenderVerdict::Blocked
+        );
+        let back = SenderList::deserialize(&list.serialize());
+        assert_eq!(back, list);
+    }
+
+    #[test]
     fn sender_list_precedence_and_validation() {
         let mut list = SenderList::new();
         assert!(list.block("spam.example"));
@@ -836,5 +893,26 @@ mod tests {
             vec!["c".to_string(), "d".to_string()]
         );
         assert!(groups[1].key.starts_with("fp:"));
+    }
+
+    #[test]
+    fn extreme_instants_refused_not_overflow() {
+        let mut sends = ScheduledSendQueue::new();
+        assert!(!sends.schedule("d", i64::MAX, i64::MIN));
+        let mut follows = FollowUpQueue::new();
+        assert!(!follows.watch(FollowUp {
+            message_id: "m".into(),
+            message_id_header: None,
+            subject: "s".into(),
+            sent_at_unix: i64::MIN,
+            remind_at_unix: i64::MAX,
+        }));
+        // Presets saturate at the extremes instead of panicking.
+        let _ = send_later_at(SendLaterPreset::TomorrowMorning, i64::MAX, i64::MAX);
+        let _ = send_later_at(SendLaterPreset::NextWeekMorning, i64::MIN, i64::MIN);
+        assert_eq!(
+            send_later_at(SendLaterPreset::Custom(0), i64::MAX, 0),
+            i64::MAX
+        );
     }
 }

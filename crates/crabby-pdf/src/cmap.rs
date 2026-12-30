@@ -935,15 +935,10 @@ mod mutation_tests {
     struct XorShift(u64);
     impl XorShift {
         fn next(&mut self) -> u64 {
-            let mut x = self.0;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            self.0 = x;
-            x
+            foundation::checksum::xorshift64_next(&mut self.0)
         }
         fn below(&mut self, n: usize) -> usize {
-            (self.next() % n as u64) as usize
+            foundation::checksum::xorshift64_below(&mut self.0, n as u64) as usize
         }
     }
 

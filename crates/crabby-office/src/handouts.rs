@@ -401,6 +401,14 @@ impl HandoutsBook {
     }
 
     pub fn decode(text: &str) -> Result<HandoutsBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_HANDOUTS_BYTES {
+            return Err("handouts file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-handouts v1") {
             return Err("handouts file has an unknown header".into());
@@ -452,11 +460,7 @@ impl HandoutsBook {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace(',', "%2C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_comma_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -563,6 +567,12 @@ pub fn save_handouts(dir: &Path, book: &HandoutsBook) -> Result<PathBuf, String>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = HandoutsBook::decode(&"x".repeat(MAX_HANDOUTS_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]

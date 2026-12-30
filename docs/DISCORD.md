@@ -228,7 +228,7 @@ read-and-react for everyone else, discussion redirected to `#general`
 - **No @everyone pings** in `#dev-log`. Releases additionally get an
   `#announcements` post (that one may ping); the dev-log post links to
   it rather than duplicating it.
-- **Approval:** drafts are approved by Roshan before posting until the
+- **Approval:** drafts are approved by the owner before posting until the
   voice is trusted, per the guardrail in `MARKETING.md`.
 - **Weekly roll-up:** the week's dev-log posts feed the weekly
   changelog post; nothing important should exist only in Discord —

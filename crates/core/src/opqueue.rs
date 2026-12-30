@@ -1335,15 +1335,19 @@ fn interleave_by_parent(tasks: &mut Vec<FileTask>) {
     for group in &mut groups {
         group.reverse();
     }
-    let mut remaining: usize = groups.iter().map(|g| g.len()).sum();
-    let mut cursor = 0usize;
-    while remaining > 0 {
-        let group_index = cursor % groups.len();
+    // Round-robin over non-empty groups only: cycling a cursor
+    // through every group per task is O(groups x largest group)
+    // when sizes are skewed (many singletons plus one huge folder).
+    let mut live: std::collections::VecDeque<usize> = (0..groups.len())
+        .filter(|&i| !groups[i].is_empty())
+        .collect();
+    while let Some(group_index) = live.pop_front() {
         if let Some(task) = groups[group_index].pop() {
             tasks.push(task);
-            remaining -= 1;
         }
-        cursor += 1;
+        if !groups[group_index].is_empty() {
+            live.push_back(group_index);
+        }
     }
 }
 
@@ -1804,6 +1808,33 @@ mod tests {
         }
         stack.undo().unwrap();
         assert_eq!(std::fs::read(&src).unwrap(), b"bye");
+    }
+
+    #[test]
+    fn chief0211_interleave_by_parent_skewed_groups() {
+        fn task(item: usize, dest: &str) -> FileTask {
+            FileTask {
+                item,
+                src: PathBuf::from(format!("/src/{item}")),
+                dest: PathBuf::from(dest),
+                size: 1,
+                kind: TaskKind::Copy,
+            }
+        }
+        // One large group plus singletons: exact round-robin order,
+        // drained groups skipped without rescanning.
+        let mut tasks = vec![
+            task(0, "/a/0"),
+            task(1, "/a/1"),
+            task(2, "/a/2"),
+            task(3, "/a/3"),
+            task(4, "/a/4"),
+            task(5, "/b/0"),
+            task(6, "/c/0"),
+        ];
+        interleave_by_parent(&mut tasks);
+        let order: Vec<usize> = tasks.iter().map(|t| t.item).collect();
+        assert_eq!(order, [0, 5, 6, 1, 2, 3, 4]);
     }
 
     #[test]

@@ -11,7 +11,7 @@
 //! module — there is no credential vault in Crabby Browser yet,
 //! and pretending otherwise would be a security claim we cannot
 //! back. Fills are also refused on plaintext `http://` origins
-//! (localhost excepted, for local development) and wherever a
+//! (loopback excepted, for local development) and wherever a
 //! field says `autocomplete="off"`. Nothing leaves the device:
 //! there is no sync and no telemetry.
 
@@ -110,49 +110,74 @@ impl FieldInfo {
 /// name/id/label heuristics. Password-typed fields are always
 /// [`FieldKind::Password`], whatever the page claims.
 pub fn classify(field: &FieldInfo) -> FieldKind {
-    let ty = field.input_type.trim().to_ascii_lowercase();
-    if ty == "password" {
+    let ty = field.input_type.trim();
+    if ty.eq_ignore_ascii_case("password") {
         return FieldKind::Password;
     }
     // autocomplete may carry section/shipping prefixes; the last
     // token is the field token (WHATWG autofill grammar).
-    if let Some(token) = field
-        .autocomplete
-        .split_whitespace()
-        .last()
-        .map(|t| t.to_ascii_lowercase())
-    {
-        let kind = match token.as_str() {
-            "given-name" => Some(FieldKind::GivenName),
-            "family-name" => Some(FieldKind::FamilyName),
-            "name" => Some(FieldKind::FullName),
-            "email" => Some(FieldKind::Email),
-            "tel" | "tel-national" | "tel-country-code" => Some(FieldKind::Phone),
-            "street-address" | "address-line1" | "address-line2" => Some(FieldKind::StreetAddress),
-            "address-level2" => Some(FieldKind::City),
-            "address-level1" => Some(FieldKind::Region),
-            "postal-code" => Some(FieldKind::PostalCode),
-            "country" | "country-name" => Some(FieldKind::Country),
-            "username" => Some(FieldKind::Username),
-            "current-password" | "new-password" => Some(FieldKind::Password),
-            "one-time-code" => Some(FieldKind::OneTimeCode),
-            "cc-number" => Some(FieldKind::CardNumber),
-            "cc-exp" | "cc-exp-month" | "cc-exp-year" => Some(FieldKind::CardExpiry),
-            "cc-csc" => Some(FieldKind::CardCsc),
-            _ => None,
+    if let Some(token) = field.autocomplete.split_whitespace().last() {
+        let is = |words: &[&str]| words.iter().any(|w| token.eq_ignore_ascii_case(w));
+        let kind = if is(&["given-name"]) {
+            Some(FieldKind::GivenName)
+        } else if is(&["family-name"]) {
+            Some(FieldKind::FamilyName)
+        } else if is(&["name"]) {
+            Some(FieldKind::FullName)
+        } else if is(&["email"]) {
+            Some(FieldKind::Email)
+        } else if is(&["tel", "tel-national", "tel-country-code"]) {
+            Some(FieldKind::Phone)
+        } else if is(&["street-address", "address-line1", "address-line2"]) {
+            Some(FieldKind::StreetAddress)
+        } else if is(&["address-level2"]) {
+            Some(FieldKind::City)
+        } else if is(&["address-level1"]) {
+            Some(FieldKind::Region)
+        } else if is(&["postal-code"]) {
+            Some(FieldKind::PostalCode)
+        } else if is(&["country", "country-name"]) {
+            Some(FieldKind::Country)
+        } else if is(&["username"]) {
+            Some(FieldKind::Username)
+        } else if is(&["current-password", "new-password"]) {
+            Some(FieldKind::Password)
+        } else if is(&["one-time-code"]) {
+            Some(FieldKind::OneTimeCode)
+        } else if is(&["cc-number"]) {
+            Some(FieldKind::CardNumber)
+        } else if is(&["cc-exp", "cc-exp-month", "cc-exp-year"]) {
+            Some(FieldKind::CardExpiry)
+        } else if is(&["cc-csc"]) {
+            Some(FieldKind::CardCsc)
+        } else {
+            None
         };
         if let Some(k) = kind {
             return k;
         }
     }
-    match ty.as_str() {
-        "email" => return FieldKind::Email,
-        "tel" => return FieldKind::Phone,
-        _ => {}
+    if ty.eq_ignore_ascii_case("email") {
+        return FieldKind::Email;
     }
-    let hay = format!("{} {} {}", field.name, field.id, field.label)
-        .to_ascii_lowercase()
-        .replace(['-', '_'], " ");
+    if ty.eq_ignore_ascii_case("tel") {
+        return FieldKind::Phone;
+    }
+    // One allocation: fold ASCII case and `-`/`_` separators
+    // while building, instead of format + lowercase + replace.
+    let mut hay = String::with_capacity(field.name.len() + field.id.len() + field.label.len() + 2);
+    for (i, part) in [&field.name, &field.id, &field.label]
+        .into_iter()
+        .enumerate()
+    {
+        if i > 0 {
+            hay.push(' ');
+        }
+        hay.extend(part.chars().map(|c| match c {
+            '-' | '_' => ' ',
+            c => c.to_ascii_lowercase(),
+        }));
+    }
     let has = |words: &[&str]| words.iter().any(|w| hay.contains(w));
     // Sensitive first: a misread here must fail closed.
     if has(&["password", "passwd", "passcode"]) {
@@ -337,12 +362,20 @@ impl AutofillProfile {
     }
 
     pub fn deserialize(text: &str) -> AutofillProfile {
+        // chief1111: bound scan + per-value length; a hostile
+        // profile section must not materialize unbounded
+        // values that then ride into every fill plan.
+        let mut end = text.len().min(64 * 1024);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let text = &text[..end];
         let mut p = AutofillProfile::default();
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
-            let value = unescape(value);
+            let value: String = unescape(value).chars().take(4096).collect();
             match key.trim() {
                 "given_name" => p.given_name = value,
                 "family_name" => p.family_name = value,
@@ -433,19 +466,24 @@ pub struct PlannedFill {
 /// HTTP only for loopback (local development); everything else
 /// (file:, data:, internal pages) no.
 pub fn origin_allows_autofill(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        return true;
+    // chief1111: judge the parsed host, never a hand-split
+    // authority -- "[::1]@evil.example" and backslash
+    // spellings must not read as loopback.
+    let Some(parsed) = crate::url::parse_absolute(url.trim()) else {
+        return false;
+    };
+    match parsed.scheme.as_str() {
+        "https" => true,
+        // Shared loopback judgement (url::is_local_host), the
+        // same one the HTTPS-only exemption and permissions
+        // use: sub.localhost, the whole 127.0.0.0/8 block,
+        // 0.0.0.0 and IPv4-mapped ::ffff:127.0.0.1 all reach
+        // this machine, so refusing them here while the rest
+        // of the browser treats them as local was only a
+        // spelling lottery for local development.
+        "http" => crate::url::is_local_host(&parsed.host),
+        _ => false,
     }
-    if let Some(rest) = lower.strip_prefix("http://") {
-        let host = rest
-            .split(['/', ':', '?', '#'])
-            .next()
-            .unwrap_or("")
-            .trim_matches(|c| c == '[' || c == ']');
-        return matches!(host, "localhost" | "127.0.0.1" | "::1");
-    }
-    false
 }
 
 /// Build the per-field fill plan for a form on `page_url`. Pure:
@@ -466,7 +504,12 @@ pub fn plan_fill(
                 .autocomplete
                 .split_whitespace()
                 .any(|t| t.eq_ignore_ascii_case("off"));
-            let decision = if field.hidden {
+            // The type is authoritative even if the caller
+            // forgot the flag: a type=hidden field is the
+            // classic exfiltration trap either way.
+            let hidden = field.hidden
+                || field.input_type.trim().eq_ignore_ascii_case("hidden");
+            let decision = if hidden {
                 FillDecision::RefusedHidden
             } else if kind.is_sensitive() {
                 FillDecision::RefusedSensitive
@@ -494,6 +537,69 @@ pub fn plan_fill(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_deserialize_caps_and_ipv6_loopback() {
+        let text = format!("email={}\nusername=u", "x".repeat(100_000));
+        let p = AutofillProfile::deserialize(&text);
+        assert!(p.email.chars().count() <= 4096);
+        assert!(origin_allows_autofill("http://[::1]:8080/form"));
+        assert!(!origin_allows_autofill(
+            "http://localhost@evil.example/form"
+        ));
+        assert!(!origin_allows_autofill("http://[::2]/form"));
+        // Bracketed text before '@' is userinfo, not the host.
+        assert!(!origin_allows_autofill("http://[::1]@evil.example/form"));
+        assert!(!origin_allows_autofill(
+            "http://[::1]:8080@evil.example/form"
+        ));
+        // Browsers treat '\' as an authority delimiter like '/'.
+        assert!(!origin_allows_autofill(
+            "http://evil.example\\@localhost/form"
+        ));
+    }
+
+    #[test]
+    fn chief2211_autofill_loopback_spellings_match_is_local_host() {
+        // Every spelling url::is_local_host accepts reaches
+        // this machine; autofill must not deny a subset.
+        for url in [
+            "http://sub.localhost:8080/form",
+            "http://127.0.0.2/form",
+            "http://[::ffff:127.0.0.1]:8080/form",
+            "http://0.0.0.0:8080/form",
+            "http://localhost./form",
+        ] {
+            assert!(origin_allows_autofill(url), "{url}");
+        }
+        // Lookalikes that leave the machine stay refused.
+        for url in [
+            "http://localhost.evil.example/form",
+            "http://127.0.0.1.evil.example/form",
+            "http://[::ffff:8.8.8.8]/form",
+            "http://0.0.0.1/form",
+            "http://192.168.1.1/form",
+        ] {
+            assert!(!origin_allows_autofill(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn classify_and_origin_fold_case_without_changing_kind() {
+        let mut field = FieldInfo::default();
+        field.input_type = "PASSWORD".into();
+        assert_eq!(classify(&field), FieldKind::Password);
+        field.input_type = "text".into();
+        field.autocomplete = "section-x CC-NUMBER".into();
+        assert_eq!(classify(&field), FieldKind::CardNumber);
+        field.autocomplete = String::new();
+        field.name = "user-EMAIL_address".into();
+        assert_eq!(classify(&field), FieldKind::Email);
+        assert!(origin_allows_autofill("HTTPS://example.com/login"));
+        assert!(origin_allows_autofill("http://LOCALHOST:8080/login"));
+        assert!(!origin_allows_autofill("http://example.com/login"));
+        assert!(!origin_allows_autofill("file:///etc/passwd"));
+    }
 
     fn profile() -> AutofillProfile {
         AutofillProfile {
@@ -614,5 +720,17 @@ mod tests {
             AutofillProfile::default().masked_preview(),
             "No autofill profile saved"
         );
+    }
+
+    #[test]
+    fn hidden_input_type_refused_even_without_hidden_flag() {
+        let mut field = FieldInfo::new("email", "hidden");
+        field.autocomplete = "email".into();
+        assert!(!field.hidden);
+        let plan = plan_fill(&[field], &profile(), "https://example.com/");
+        assert_eq!(plan[0].decision, FillDecision::RefusedHidden);
+        let field = FieldInfo::new("email", " HIDDEN ");
+        let plan = plan_fill(&[field], &profile(), "https://example.com/");
+        assert_eq!(plan[0].decision, FillDecision::RefusedHidden);
     }
 }

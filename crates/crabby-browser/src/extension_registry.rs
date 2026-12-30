@@ -442,10 +442,14 @@ impl ExtensionRegistry {
                 session_rules: ext.session_rules.len(),
             })
             .collect();
+        // Compare ASCII-folded bytes in place; the old
+        // comparator allocated two lowercased names per
+        // comparison (O(n log n) allocations).
         out.sort_by(|a, b| {
             a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
+                .bytes()
+                .map(|c| c.to_ascii_lowercase())
+                .cmp(b.name.bytes().map(|c| c.to_ascii_lowercase()))
                 .then(a.id.cmp(&b.id))
         });
         out

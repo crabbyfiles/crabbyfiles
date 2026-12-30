@@ -6,7 +6,13 @@
 
 use crate::model::{Direction, LayoutKind, SnapZone};
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// Most bindings one registry will hold. The default keymap
+/// uses a few dozen; without a cap a hostile registration
+/// loop grows the registry (and every linear conflict scan)
+/// without bound.
+pub const MAX_SHORTCUTS: usize = 512;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Chord {
     pub ctrl: bool,
     pub alt: bool,
@@ -14,6 +20,27 @@ pub struct Chord {
     pub sup: bool,
     /// Canonical key name: "Tab", "Left", "1", "H", "Space", ...
     pub key: String,
+}
+
+impl std::fmt::Debug for Chord {
+    /// A forged key may be secret-shaped text pasted into a
+    /// chord; `format()` already refuses to echo it, and a
+    /// stray `{:?}` must not leak it either. Only a valid
+    /// key (canonicalised) is shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let key = if valid_key_name(&self.key) && !is_modifier_name(&self.key) {
+            canonical_key(&self.key)
+        } else {
+            "<invalid>".to_string()
+        };
+        f.debug_struct("Chord")
+            .field("ctrl", &self.ctrl)
+            .field("alt", &self.alt)
+            .field("shift", &self.shift)
+            .field("sup", &self.sup)
+            .field("key", &key)
+            .finish()
+    }
 }
 
 impl Chord {
@@ -228,7 +255,10 @@ fn canonical_key(k: &str) -> String {
     if k.len() > 16 {
         return String::new();
     }
-    match k.trim().to_ascii_lowercase().as_str() {
+    // No trim: a padded forged key (" tab ") is not the
+    // Tab key; parse rejects padded segments and the
+    // registry must not canonicalise them into a binding.
+    match k.to_ascii_lowercase().as_str() {
         "tab" => "Tab".into(),
         "space" => "Space".into(),
         "enter" | "return" => "Enter".into(),
@@ -338,12 +368,18 @@ impl ShortcutRegistry {
                 chord.key.chars().take(65).count()
             ));
         }
-        if let Some((_, existing)) = self.entries.iter().find(|(c, _)| c.canonical() == chord) {
+        // Stored chords are already canonical (register and
+        // rebind canonicalise on entry), so compare directly
+        // instead of allocating a canonical copy per entry.
+        if let Some((_, existing)) = self.entries.iter().find(|(c, _)| *c == chord) {
             return Err(format!(
                 "{} is already bound to {:?}",
                 chord.format(),
                 existing.describe()
             ));
+        }
+        if self.entries.len() >= MAX_SHORTCUTS {
+            return Err(format!("shortcut limit ({MAX_SHORTCUTS}) reached"));
         }
         self.entries.push((chord, action));
         Ok(())
@@ -373,7 +409,10 @@ impl ShortcutRegistry {
                 chord.key.chars().take(65).count()
             ));
         }
-        self.entries.retain(|(c, _)| c.canonical() != chord);
+        if self.entries.len() >= MAX_SHORTCUTS && !self.entries.iter().any(|(c, _)| *c == chord) {
+            return Err(format!("shortcut limit ({MAX_SHORTCUTS}) reached"));
+        }
+        self.entries.retain(|(c, _)| *c != chord);
         self.entries.push((chord, action));
         Ok(())
     }
@@ -381,7 +420,7 @@ impl ShortcutRegistry {
     pub fn unregister(&mut self, chord: &Chord) -> bool {
         let chord = chord.canonical();
         let before = self.entries.len();
-        self.entries.retain(|(c, _)| c.canonical() != chord);
+        self.entries.retain(|(c, _)| *c != chord);
         self.entries.len() != before
     }
 
@@ -389,7 +428,7 @@ impl ShortcutRegistry {
         let chord = chord.canonical();
         self.entries
             .iter()
-            .find(|(c, _)| c.canonical() == chord)
+            .find(|(c, _)| *c == chord)
             .map(|(_, a)| a)
     }
 
@@ -833,5 +872,71 @@ mod wm4_tests {
         // Ordinary chords are unchanged.
         assert_eq!(Chord::alt("Tab").format(), "Alt+Tab");
         assert_eq!(Chord::sup_shift("1").format(), "Super+Shift+1");
+    }
+}
+
+#[cfg(test)]
+mod wm_depth_tests {
+    use super::*;
+
+    #[test]
+    fn wm_depth_registry_cap_and_debug_redaction() {
+        let mut r = ShortcutRegistry::new();
+        // Fill with distinct valid chords: modifiers x keys.
+        let keys: Vec<String> = (0..26)
+            .map(|i| ((b'A' + i) as char).to_string())
+            .chain((0..10).map(|i| i.to_string()))
+            .chain((1..=24).map(|i| format!("F{i}")))
+            .collect();
+        let mut n = 0;
+        'outer: for mask in 0..16u8 {
+            for k in &keys {
+                if n >= MAX_SHORTCUTS {
+                    break 'outer;
+                }
+                r.register(
+                    Chord {
+                        ctrl: mask & 1 != 0,
+                        alt: mask & 2 != 0,
+                        sup: mask & 4 != 0,
+                        shift: mask & 8 != 0,
+                        key: k.clone(),
+                    },
+                    WmAction::NewWorkspace,
+                )
+                .unwrap();
+                n += 1;
+            }
+        }
+        assert_eq!(r.entries().len(), MAX_SHORTCUTS);
+        // A new chord past the cap is refused; rebinding an
+        // existing chord still works at the cap.
+        let extra = Chord {
+            ctrl: true,
+            alt: true,
+            sup: true,
+            shift: true,
+            key: "Menu".into(),
+        };
+        assert!(r.register(extra.clone(), WmAction::NewWorkspace).is_err());
+        assert!(r.rebind(extra, WmAction::NewWorkspace).is_err());
+        let existing = r.entries()[0].0.clone();
+        assert!(r.rebind(existing, WmAction::CloseWindow).is_ok());
+        assert_eq!(r.entries().len(), MAX_SHORTCUTS);
+        // Debug never echoes a forged secret-shaped key, and
+        // a padded forged key is not canonicalised into Tab.
+        let forged = Chord {
+            key: "hunter2-secret".into(),
+            ..Chord::new("Tab")
+        };
+        assert!(!format!("{forged:?}").contains("hunter2"));
+        let padded = Chord {
+            alt: true,
+            key: " tab ".into(),
+            ..Chord::new("Tab")
+        };
+        let mut r2 = ShortcutRegistry::defaults();
+        assert!(r2.lookup(&padded).is_none());
+        assert!(r2.register(padded, WmAction::NewWorkspace).is_err());
     }
 }

@@ -74,8 +74,12 @@ pub struct ProcessReport {
 /// forge report sections in a pasted bug report even with
 /// newlines stripped.
 fn clean(value: &str, cap: usize) -> String {
+    // Take cap + 1 chars before sanitising: collecting the
+    // whole hostile value first would allocate it unboundedly
+    // only to truncate it away.
     let sanitized: String = value
         .chars()
+        .take(cap.saturating_add(1))
         .map(|c| {
             if c.is_control()
                 || matches!(c,
@@ -221,7 +225,10 @@ pub fn build_process_report(
         None => out.push_str("not inspected\n"),
         Some(insp) if !insp.available => {
             out.push_str("unavailable on this platform/process\n");
-            for note in &insp.notes {
+            if insp.notes.len() > 64 {
+                truncated = true;
+            }
+            for note in insp.notes.iter().take(64) {
                 out.push_str(&format!("note: {}\n", clean(note, 512)));
             }
         }
@@ -355,7 +362,10 @@ pub fn build_process_report(
 
             if !insp.limits.is_empty() {
                 out.push_str("\n[limits]\n");
-                for limit in &insp.limits {
+                if insp.limits.len() > 256 {
+                    truncated = true;
+                }
+                for limit in insp.limits.iter().take(256) {
                     out.push_str(&format!(
                         "- {}: soft {} hard {}{}\n",
                         clean(&limit.name, MAX_NAME_CHARS),
@@ -369,14 +379,28 @@ pub fn build_process_report(
                     ));
                 }
             }
-            for note in &insp.notes {
+            if insp.notes.len() > 64 {
+                truncated = true;
+            }
+            for note in insp.notes.iter().take(64) {
                 out.push_str(&format!("note: {}\n", clean(note, 512)));
             }
         }
     }
 
-    let own: Vec<&Finding> = findings.iter().filter(|f| f.pid == Some(pid)).collect();
-    out.push_str(&format!("\n[health findings] {}\n", own.len()));
+    // Count all, render a bounded prefix: an injected
+    // findings slice must not grow the report unboundedly
+    // before the final size cap runs.
+    let own_total = findings.iter().filter(|f| f.pid == Some(pid)).count();
+    let own: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| f.pid == Some(pid))
+        .take(64)
+        .collect();
+    if own_total > own.len() {
+        truncated = true;
+    }
+    out.push_str(&format!("\n[health findings] {own_total}\n"));
     for finding in &own {
         out.push_str(&format!(
             "- {} {}: {}\n",
@@ -397,7 +421,7 @@ pub fn build_process_report(
         name,
         redacted: !options.include_paths,
         truncated,
-        findings: own.len(),
+        findings: own_total,
         text: out,
     })
 }
@@ -590,5 +614,40 @@ mod tests {
         assert!(!cleaned.contains('\u{feff}'));
         assert!(!cleaned.contains('\n'));
         assert!(cleaned.starts_with("app?gnp.exe??x?"));
+    }
+
+    #[test]
+    fn chief1141_report_caps_injected_listings() {
+        let rows = vec![row(42, 1, "app")];
+        let mut insp = ProcessInspection {
+            pid: 42,
+            available: true,
+            notes: (0..500).map(|i| format!("note{i}")).collect(),
+            limits: (0..500)
+                .map(|_| LimitInfo {
+                    name: "n".repeat(10_000),
+                    soft: "1".into(),
+                    hard: "2".into(),
+                    units: String::new(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        insp.name = "app".into();
+        let findings: Vec<Finding> = (0..500)
+            .map(|_| Finding {
+                severity: crate::insights::Severity::Warning,
+                code: "x",
+                message: "m".repeat(10_000),
+                pid: Some(42),
+                name: None,
+            })
+            .collect();
+        let report =
+            build_process_report(&rows, 42, Some(&insp), &findings, ReportOptions::default())
+                .unwrap();
+        assert!(report.truncated);
+        assert_eq!(report.findings, 500);
+        assert!(report.text.chars().count() <= MAX_REPORT_CHARS + 32);
     }
 }

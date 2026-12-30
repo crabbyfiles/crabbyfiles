@@ -230,16 +230,7 @@ pub fn client_id_from_env(provider: &CalendarOAuthProvider) -> Option<String> {
 }
 
 fn url_encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
+    foundation::text::url_encode(s)
 }
 
 /// Refresh-grant form body minting a calendar-scoped token.
@@ -300,15 +291,35 @@ impl MintedToken {
     }
 }
 
+/// Bounds for a hostile token endpoint: the whole
+/// response, each copied field, and the error echo.
+/// Tokens are refused whole past the cap, never truncated
+/// into a different credential; error text is truncated
+/// for display only. Real token responses are a few KiB.
+pub const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
+pub const MAX_TOKEN_BYTES: usize = 16 * 1024;
+pub const MAX_SCOPE_BYTES: usize = 4 * 1024;
+pub const MAX_OAUTH_ERROR_BYTES: usize = 256;
+pub const MAX_OAUTH_ERROR_DESCRIPTION_BYTES: usize = 1_024;
+
 /// Parse a token-endpoint JSON response (flat object).
 pub fn parse_token_response(json: &str, now_unix: i64) -> Result<MintedToken, String> {
-    if let Some(error) = json_string(json, "error") {
-        let description = json_string(json, "error_description").unwrap_or_default();
+    if json.len() > MAX_TOKEN_RESPONSE_BYTES {
+        return Err("token response exceeds size bound".to_string());
+    }
+    if let Some(error) = json_string(json, "error", MAX_OAUTH_ERROR_BYTES, true) {
+        let description = json_string(
+            json,
+            "error_description",
+            MAX_OAUTH_ERROR_DESCRIPTION_BYTES,
+            true,
+        )
+        .unwrap_or_default();
         return Err(format!("OAuth token error: {error} {description}")
             .trim()
             .to_string());
     }
-    let access_token = json_string(json, "access_token")
+    let access_token = json_string(json, "access_token", MAX_TOKEN_BYTES, false)
         .filter(|t| !t.is_empty())
         .ok_or_else(|| "token response carried no access_token".to_string())?;
     // Clamp a hostile/buggy expires_in: unchecked addition
@@ -318,13 +329,21 @@ pub fn parse_token_response(json: &str, now_unix: i64) -> Result<MintedToken, St
         .clamp(0, 30 * 24 * 3600);
     Ok(MintedToken {
         access_token,
-        refresh_token: json_string(json, "refresh_token").filter(|t| !t.is_empty()),
+        refresh_token: json_string(json, "refresh_token", MAX_TOKEN_BYTES, false)
+            .filter(|t| !t.is_empty()),
         expires_at_unix: now_unix.saturating_add(expires_in),
-        scope: json_string(json, "scope").unwrap_or_default(),
+        scope: json_string(json, "scope", MAX_SCOPE_BYTES, false).unwrap_or_default(),
     })
 }
 
-fn json_string(json: &str, key: &str) -> Option<String> {
+/// Bounded flat-JSON string field reader. Copies at most
+/// `max_bytes`: with `truncate` the copy stops there
+/// (display-only error text); without it an over-long
+/// value is refused whole (`None`) as soon as the cap is
+/// exceeded, without scanning or copying the rest of a
+/// hostile value. Handles \" and \ escapes; nested
+/// objects are not expected in token responses.
+fn json_string(json: &str, key: &str, max_bytes: usize, truncate: bool) -> Option<String> {
     let needle = format!("\"{key}\"");
     let at = json.find(&needle)? + needle.len();
     let rest = json[at..].trim_start().strip_prefix(':')?.trim_start();
@@ -332,16 +351,20 @@ fn json_string(json: &str, key: &str) -> Option<String> {
     let mut out = String::new();
     let mut chars = rest.chars();
     while let Some(c) = chars.next() {
-        match c {
+        let c = match c {
             '"' => return Some(out),
             '\\' => match chars.next()? {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                'r' => out.push('\r'),
-                other => out.push(other),
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                other => other,
             },
-            c => out.push(c),
+            c => c,
+        };
+        if out.len() + c.len_utf8() > max_bytes {
+            return if truncate { Some(out) } else { None };
         }
+        out.push(c);
     }
     None
 }
@@ -350,10 +373,16 @@ fn json_number(json: &str, key: &str) -> Option<i64> {
     let needle = format!("\"{key}\"");
     let at = json.find(&needle)? + needle.len();
     let rest = json[at..].trim_start().strip_prefix(':')?.trim_start();
+    // Bounded: an i64 needs at most 20 chars; a longer
+    // digit run is not a valid i64 (same bound as Mail).
     let digits: String = rest
         .chars()
+        .take(21)
         .take_while(|c| c.is_ascii_digit() || *c == '-')
         .collect();
+    if digits.len() > 20 {
+        return None;
+    }
     digits.parse::<i64>().ok()
 }
 
@@ -1012,6 +1041,37 @@ mod tests {
         assert!(vault.grant_revoked());
         assert!(vault.forget_in_keychain(&store).unwrap());
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn token_response_hostile_fields_bounded() {
+        // Same bounds as Mail's copy of this parser.
+        let json = format!(
+            "{{\"access_token\":\"{}\"}}",
+            "a".repeat(MAX_TOKEN_BYTES + 1)
+        );
+        assert!(parse_token_response(&json, 0).is_err());
+        let json = format!(
+            "{{\"access_token\":\"tok\",\"scope\":\"{}\"}}",
+            "s".repeat(MAX_SCOPE_BYTES + 1)
+        );
+        assert!(parse_token_response(&json, 0).unwrap().scope.is_empty());
+        let json = format!(
+            "{{\"error\":\"{}\",\"error_description\":\"{}\"}}",
+            "e".repeat(5_000),
+            "d".repeat(5_000)
+        );
+        let err = parse_token_response(&json, 0).unwrap_err();
+        assert!(
+            err.len() <= MAX_OAUTH_ERROR_BYTES + MAX_OAUTH_ERROR_DESCRIPTION_BYTES + 32,
+            "{}",
+            err.len()
+        );
+        let json = format!(
+            "{{\"access_token\":\"tok\",\"pad\":\"{}\"}}",
+            "p".repeat(MAX_TOKEN_RESPONSE_BYTES)
+        );
+        assert!(parse_token_response(&json, 0).is_err());
     }
 
     #[test]

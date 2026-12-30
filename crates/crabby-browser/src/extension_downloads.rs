@@ -412,7 +412,9 @@ pub enum DownloadChange {
 /// Validate a download URL. Returns the URL unchanged
 /// (Chrome records it as given) or refuses by name.
 pub fn validate_download_url(raw: &str) -> Result<String, String> {
-    if raw.is_empty() || raw.chars().count() > MAX_DOWNLOAD_URL_CHARS {
+    if raw.is_empty()
+        || raw.chars().take(MAX_DOWNLOAD_URL_CHARS + 1).count() > MAX_DOWNLOAD_URL_CHARS
+    {
         return Err("download URL is empty or past the size cap".into());
     }
     if raw.chars().any(|c| c.is_control() || c == ' ') {
@@ -459,7 +461,7 @@ pub fn validate_download_url(raw: &str) -> Result<String, String> {
 
 fn truncate(raw: &str) -> String {
     let mut out: String = raw.chars().take(64).collect();
-    if raw.chars().count() > 64 {
+    if raw.chars().take(64 + 1).count() > 64 {
         out.push_str("...");
     }
     out
@@ -469,7 +471,9 @@ fn truncate(raw: &str) -> String {
 /// `/`-separated, no absolute/drive/UNC/traversal segments,
 /// each segment sanitized. Returns the normalized path.
 pub fn validate_download_filename(raw: &str) -> Result<String, String> {
-    if raw.is_empty() || raw.chars().count() > MAX_DOWNLOAD_FILENAME_CHARS {
+    if raw.is_empty()
+        || raw.chars().take(MAX_DOWNLOAD_FILENAME_CHARS + 1).count() > MAX_DOWNLOAD_FILENAME_CHARS
+    {
         return Err("download filename is empty or past the size cap".into());
     }
     if raw.starts_with('/') || raw.starts_with('\\') {
@@ -487,7 +491,7 @@ pub fn validate_download_filename(raw: &str) -> Result<String, String> {
                 truncate(raw)
             ));
         }
-        if segment.chars().count() > 255 {
+        if segment.chars().take(255 + 1).count() > 255 {
             return Err("download filename segment past 255 characters".into());
         }
         let cleaned = sanitize_filename(segment);
@@ -808,6 +812,14 @@ impl ExtensionDownloads {
         options: &DownloadOptions,
         now_ms: i64,
     ) -> Result<(DownloadItem, Vec<DownloadChange>), String> {
+        // i64::MAX is the exhausted sentinel, never issued:
+        // crafted state at MAX made `next_id += 1` panic in
+        // debug / wrap to a negative id in release. State
+        // at MAX loads and refuses here, so issued state
+        // always round-trips.
+        if self.next_id == i64::MAX {
+            return Err("download id counter exhausted".into());
+        }
         let url = validate_download_url(&options.url)?;
         let method = match options.method.as_deref() {
             None => "GET".to_string(),
@@ -1375,16 +1387,28 @@ impl ExtensionDownloads {
                 return Err(format!("unknown orderBy key \"{key}\""));
             }
         }
+        // Fold the query tokens once, not once per item.
+        let query_tokens: Option<Vec<String>> = query
+            .query
+            .as_ref()
+            .map(|tokens| tokens.iter().map(|t| t.to_ascii_lowercase()).collect());
         let matches = |item: &DownloadItem| -> Result<bool, String> {
             if query.id.is_some_and(|id| id != item.id) {
                 return Ok(false);
             }
-            if let Some(tokens) = &query.query {
-                let haystack = format!("{} {} {}", item.url, item.final_url, item.filename)
-                    .to_ascii_lowercase();
+            if let Some(tokens) = &query_tokens {
+                let mut haystack = String::with_capacity(
+                    item.url.len() + item.final_url.len() + item.filename.len() + 2,
+                );
+                haystack.push_str(&item.url);
+                haystack.push(' ');
+                haystack.push_str(&item.final_url);
+                haystack.push(' ');
+                haystack.push_str(&item.filename);
+                haystack.make_ascii_lowercase();
                 if tokens
                     .iter()
-                    .any(|token| !haystack.contains(&token.to_ascii_lowercase()))
+                    .any(|token| !haystack.contains(token.as_str()))
                 {
                     return Ok(false);
                 }
@@ -2433,6 +2457,38 @@ mod tests {
                 url_regex: Some(junk),
                 ..DownloadQuery::default()
             });
+        }
+    }
+
+    #[test]
+    fn chief0841_download_id_exhaustion_fail_closed() {
+        let mut downloads = ExtensionDownloads::new();
+        downloads.next_id = i64::MAX - 1;
+        let (item, _) = downloads
+            .create(&options("https://e.example/a.zip"), 1_000)
+            .unwrap();
+        assert_eq!(item.id, i64::MAX - 1);
+        let mut restored = ExtensionDownloads::from_state(&downloads.save_state()).unwrap();
+        assert!(restored
+            .create(&options("https://e.example/b.zip"), 2_000)
+            .is_err());
+    }
+
+    #[test]
+    fn chief1011_download_crafted_next_id_refused_at_decode() {
+        // Decode already validates next_id >= 1 and every
+        // stored id < next_id: pin both, so the equality
+        // exhaustion guard is never the only defense.
+        let mut downloads = ExtensionDownloads::new();
+        downloads
+            .create(&options("https://e.example/a.zip"), 1_000)
+            .unwrap();
+        for crafted in [i64::MIN, -1, 0, 1] {
+            downloads.next_id = crafted;
+            assert!(
+                ExtensionDownloads::from_state(&downloads.save_state()).is_err(),
+                "next_id {crafted}"
+            );
         }
     }
 }

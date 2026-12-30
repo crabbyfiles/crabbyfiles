@@ -132,16 +132,26 @@ impl ReferrerPolicy {
     /// unrecognized values return `None` (caller keeps the
     /// inherited policy, per spec).
     pub fn parse_token(value: &str) -> Option<ReferrerPolicy> {
-        Some(match value.trim().to_ascii_lowercase().as_str() {
-            "no-referrer" => ReferrerPolicy::NoReferrer,
-            "no-referrer-when-downgrade" => ReferrerPolicy::NoReferrerWhenDowngrade,
-            "origin" => ReferrerPolicy::Origin,
-            "origin-when-cross-origin" => ReferrerPolicy::OriginWhenCrossOrigin,
-            "same-origin" => ReferrerPolicy::SameOrigin,
-            "strict-origin" => ReferrerPolicy::StrictOrigin,
-            "strict-origin-when-cross-origin" => ReferrerPolicy::StrictOriginWhenCrossOrigin,
-            "unsafe-url" => ReferrerPolicy::UnsafeUrl,
-            _ => return None,
+        let value = value.trim();
+        let is = |word: &str| value.eq_ignore_ascii_case(word);
+        Some(if is("no-referrer") {
+            ReferrerPolicy::NoReferrer
+        } else if is("no-referrer-when-downgrade") {
+            ReferrerPolicy::NoReferrerWhenDowngrade
+        } else if is("origin") {
+            ReferrerPolicy::Origin
+        } else if is("origin-when-cross-origin") {
+            ReferrerPolicy::OriginWhenCrossOrigin
+        } else if is("same-origin") {
+            ReferrerPolicy::SameOrigin
+        } else if is("strict-origin") {
+            ReferrerPolicy::StrictOrigin
+        } else if is("strict-origin-when-cross-origin") {
+            ReferrerPolicy::StrictOriginWhenCrossOrigin
+        } else if is("unsafe-url") {
+            ReferrerPolicy::UnsafeUrl
+        } else {
+            return None;
         })
     }
 
@@ -151,7 +161,9 @@ impl ReferrerPolicy {
     /// policy). `None` when nothing is recognized.
     pub fn parse_header(value: &str) -> Option<ReferrerPolicy> {
         let mut found = None;
-        for token in value.split(',').take(16) {
+        // chief1111: no token-count truncation -- a policy
+        // after 16 junk tokens is still the site's policy.
+        for token in value.split(',') {
             if let Some(policy) = ReferrerPolicy::parse_token(token) {
                 found = Some(policy);
             }
@@ -379,44 +391,40 @@ impl HstsStore {
                 Some((name, arg)) => (name.trim(), Some(arg.trim())),
                 None => (directive, None),
             };
-            match name.to_ascii_lowercase().as_str() {
-                "max-age" => {
-                    if max_age.is_some() {
-                        return false; // duplicate directive: invalid header
-                    }
-                    let Some(arg) = arg else { return false };
-                    let arg = arg
-                        .strip_prefix('"')
-                        .and_then(|a| a.strip_suffix('"'))
-                        .unwrap_or(arg);
-                    if arg.is_empty() || !arg.bytes().all(|b| b.is_ascii_digit()) {
-                        return false;
-                    }
-                    // Saturating parse: a 40-digit max-age is
-                    // clamped, not an overflow or a rejection.
-                    let mut secs: i64 = 0;
-                    for digit in arg.bytes() {
-                        secs = secs
-                            .saturating_mul(10)
-                            .saturating_add(i64::from(digit - b'0'));
-                        if secs >= MAX_HSTS_MAX_AGE_SECS {
-                            secs = MAX_HSTS_MAX_AGE_SECS;
-                            break;
-                        }
-                    }
-                    max_age = Some(secs);
+            if name.eq_ignore_ascii_case("max-age") {
+                if max_age.is_some() {
+                    return false; // duplicate directive: invalid header
                 }
-                "includesubdomains" => {
-                    if seen_include {
-                        return false;
-                    }
-                    seen_include = true;
-                    include_subdomains = true;
+                let Some(arg) = arg else { return false };
+                let arg = arg
+                    .strip_prefix('"')
+                    .and_then(|a| a.strip_suffix('"'))
+                    .unwrap_or(arg);
+                if arg.is_empty() || !arg.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
                 }
-                // `preload` and unknown directives are ignored
-                // (no preload list is shipped; see module docs).
-                _ => {}
+                // Saturating parse: a 40-digit max-age is
+                // clamped, not an overflow or a rejection.
+                let mut secs: i64 = 0;
+                for digit in arg.bytes() {
+                    secs = secs
+                        .saturating_mul(10)
+                        .saturating_add(i64::from(digit - b'0'));
+                    if secs >= MAX_HSTS_MAX_AGE_SECS {
+                        secs = MAX_HSTS_MAX_AGE_SECS;
+                        break;
+                    }
+                }
+                max_age = Some(secs);
+            } else if name.eq_ignore_ascii_case("includesubdomains") {
+                if seen_include {
+                    return false;
+                }
+                seen_include = true;
+                include_subdomains = true;
             }
+            // `preload` and unknown directives are ignored
+            // (no preload list is shipped; see module docs).
         }
         let Some(max_age) = max_age else {
             return false;
@@ -979,6 +987,18 @@ impl PermissionsPolicy {
             }
             total += value.len();
             if total > MAX_PERMISSIONS_POLICY_BYTES {
+                // chief1111: fail closed, not truncated-open:
+                // a restrictive member past the cap must not
+                // fall back to the `self` default.
+                for feature in DEFAULT_SELF_FEATURES {
+                    if let Some(slot) = policy.features.iter_mut().find(|(f, _)| f == feature) {
+                        slot.1 = Allowlist::List(Vec::new());
+                    } else {
+                        policy
+                            .features
+                            .push((feature.to_string(), Allowlist::List(Vec::new())));
+                    }
+                }
                 break;
             }
             for member in split_sf_members(value) {
@@ -1010,6 +1030,20 @@ impl PermissionsPolicy {
             slot.1 = allowlist;
         } else if self.features.len() < MAX_PERMISSIONS_FEATURES {
             self.features.push((name, allowlist));
+        } else if DEFAULT_SELF_FEATURES.contains(&name.as_str()) {
+            // Cap full of earlier (possibly junk) members: a
+            // sensitive feature's restriction must not be
+            // the one dropped, falling back to the self
+            // default the header tried to narrow. Evict the
+            // first non-sensitive member to make room.
+            if let Some(pos) = self
+                .features
+                .iter()
+                .position(|(f, _)| !DEFAULT_SELF_FEATURES.contains(&f.as_str()))
+            {
+                self.features.remove(pos);
+                self.features.push((name, allowlist));
+            }
         }
     }
 
@@ -1031,11 +1065,19 @@ impl PermissionsPolicy {
     /// wins; absent that, the feature's default allowlist
     /// for the known subset; unknown features are allowed.
     pub fn feature_allowed(&self, feature: &str, document_url: &str, target_url: &str) -> bool {
-        let feature = feature.trim().to_ascii_lowercase();
-        if let Some((_, allowlist)) = self.features.iter().find(|(f, _)| *f == feature) {
+        let feature = feature.trim();
+        // Stored feature names are lowercased at parse time.
+        if let Some((_, allowlist)) = self
+            .features
+            .iter()
+            .find(|(f, _)| f.eq_ignore_ascii_case(feature))
+        {
             return allowlist_allows(allowlist, document_url, target_url);
         }
-        if DEFAULT_SELF_FEATURES.contains(&feature.as_str()) {
+        if DEFAULT_SELF_FEATURES
+            .iter()
+            .any(|f| feature.eq_ignore_ascii_case(f))
+        {
             return allowlist_allows(
                 &Allowlist::List(vec![AllowItem::SelfOrigin]),
                 document_url,
@@ -1213,14 +1255,18 @@ impl XFrameOptions {
     pub fn from_headers(headers: &[(String, String)]) -> Option<XFrameOptions> {
         let mut found = None;
         for (name, value) in headers {
-            if !name.eq_ignore_ascii_case("x-frame-options") || value.len() > 256 {
+            if !name.eq_ignore_ascii_case("x-frame-options") {
                 continue;
             }
+            // chief1111: padding must not void the header
+            // ("DENY" + 300 spaces was ignored entirely).
             for token in value.split(',') {
-                match token.trim().to_ascii_uppercase().as_str() {
-                    "DENY" => return Some(XFrameOptions::Deny),
-                    "SAMEORIGIN" => found = Some(XFrameOptions::SameOrigin),
-                    _ => {}
+                let token = token.trim();
+                if token.eq_ignore_ascii_case("DENY") {
+                    return Some(XFrameOptions::Deny);
+                }
+                if token.eq_ignore_ascii_case("SAMEORIGIN") {
+                    found = Some(XFrameOptions::SameOrigin);
                 }
             }
         }
@@ -1289,6 +1335,30 @@ pub fn framing_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_truncations_fail_closed() {
+        let value = format!("origin, {}, no-referrer", vec!["junk"; 20].join(", "));
+        assert_eq!(
+            ReferrerPolicy::parse_header(&value),
+            Some(ReferrerPolicy::NoReferrer)
+        );
+        let headers = vec![(
+            "x-frame-options".to_string(),
+            format!("DENY{}", " ".repeat(300)),
+        )];
+        assert_eq!(
+            XFrameOptions::from_headers(&headers),
+            Some(XFrameOptions::Deny)
+        );
+        let junk = "x-junk=()".repeat(1200);
+        let headers = vec![(
+            "permissions-policy".to_string(),
+            format!("{junk}, camera=()"),
+        )];
+        let policy = PermissionsPolicy::from_headers(&headers);
+        assert!(!policy.feature_allowed("camera", "https://e.com/", "https://e.com/"));
+    }
 
     const NOW: i64 = 1_800_000_000;
 
@@ -1969,5 +2039,21 @@ mod tests {
             framing_block(doc, &no_csp, None, &["https://other.example/"]),
             None
         );
+    }
+
+    #[test]
+    fn chief1011_permissions_policy_cap_keeps_sensitive_restriction() {
+        // Junk members filling the feature cap must not push
+        // out a later sensitive restriction, which would
+        // fall back to the self default.
+        let mut header = String::new();
+        for i in 0..MAX_PERMISSIONS_FEATURES {
+            header.push_str(&format!("junk-{i}=*, "));
+        }
+        header.push_str("camera=()");
+        let policy = PermissionsPolicy::from_headers(&headers(&[("Permissions-Policy", &header)]));
+        let doc = "https://example.com/";
+        assert!(!policy.feature_allowed("camera", doc, doc));
+        assert!(policy.len() <= MAX_PERMISSIONS_FEATURES);
     }
 }

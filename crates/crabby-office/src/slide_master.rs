@@ -12,6 +12,7 @@
 //! atomic owner-only (0600); symlink / corrupt / oversized
 //! files are refused and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -116,9 +117,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    foundation::text::parse_u64_field(text, what)
 }
 pub const SLIDE_MASTER_FILE: &str = "slide-master.txt";
 
@@ -135,14 +134,21 @@ pub const PLACEHOLDERS: [&str; 6] = ["title", "body", "image", "footer", "date",
 fn valid_colour(text: &str, what: &str) -> Result<(), String> {
     let hex = text.strip_prefix('#').unwrap_or("");
     if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        // No echo: the rejected text is unbounded here.
         return Err(format!(
-            "slide master {what} colour {text:?} wants #RRGGBB; refusing"
+            "slide master {what} colour wants #RRGGBB; refusing"
         ));
     }
     Ok(())
 }
 fn luminance(colour: &str) -> f64 {
     let h = colour.trim_start_matches('#');
+    // Byte-slice only a validated #RRGGBB shape: slicing a
+    // short or multibyte colour panicked instead of
+    // treating it as black.
+    if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return 0.0;
+    }
     let ch = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).unwrap_or(0) as f64 / 255.0;
     let lin = |v: f64| {
         if v <= 0.03928 {
@@ -174,6 +180,18 @@ impl MasterLayout {
                 "slide master layout kind {:?} wants one of {}; refusing",
                 self.kind,
                 LAYOUT_KINDS.join("|")
+            ));
+        }
+        // At most one of each known placeholder: cap before
+        // the clone+sort duplicate check below, which a
+        // hand-built layout with millions of repeats would
+        // otherwise force first.
+        if self.placeholders.len() > PLACEHOLDERS.len() {
+            return Err(format!(
+                "slide master layout {:?} has {} placeholders, over the {} known placeholders; refusing",
+                self.name,
+                self.placeholders.len(),
+                PLACEHOLDERS.len()
             ));
         }
         for p in &self.placeholders {
@@ -279,12 +297,10 @@ impl SlideMasterBook {
         if self.layouts.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} layouts; refusing"));
         }
-        for (i, layout) in self.layouts.iter().enumerate() {
+        let mut seen_layouts_name: HashSet<String> = HashSet::new();
+        for layout in &self.layouts {
             layout.validate()?;
-            if self.layouts[..i]
-                .iter()
-                .any(|l| l.name.eq_ignore_ascii_case(&layout.name))
-            {
+            if !seen_layouts_name.insert(layout.name.to_ascii_lowercase()) {
                 return Err(format!(
                     "slide master layout {:?} is recorded twice; refusing",
                     layout.name
@@ -509,6 +525,14 @@ impl SlideMasterBook {
         out
     }
     pub fn decode(text: &str) -> Result<SlideMasterBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("slide-master file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-slide-master v1") {
             return Err("slide master file has an unknown header".into());
@@ -564,11 +588,7 @@ impl SlideMasterBook {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace(',', "%2C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_comma_field(text)
 }
 fn unesc(text: &str) -> Result<String, String> {
     let bytes = text.as_bytes();
@@ -671,6 +691,12 @@ pub fn save_slide_master(dir: &Path, book: &SlideMasterBook) -> Result<PathBuf, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = SlideMasterBook::decode(&"x".repeat(MAX_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
     #[test]
     fn master_audit_and_apply_plan() {
@@ -797,5 +823,19 @@ mod tests {
             book.deck = bad.into();
             assert!(book.validate().is_err(), "{bad:?} must refuse");
         }
+    }
+
+    #[test]
+    fn chief2211_placeholder_flood_and_colour_panics_refuse() {
+        let layout = MasterLayout {
+            name: "L".into(),
+            kind: "title-content".into(),
+            placeholders: vec!["title".to_string(); 100_000],
+            slides_using: 0,
+        };
+        assert!(layout.validate().is_err());
+        // Short/multibyte colours are black, never a panic.
+        assert_eq!(contrast_ratio("#\u{e9}\u{e9}", "#ffffff"), 21.0);
+        assert_eq!(contrast_ratio("", "#000000"), 1.0);
     }
 }

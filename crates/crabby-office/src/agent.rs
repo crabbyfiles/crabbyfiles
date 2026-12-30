@@ -996,7 +996,8 @@ fn build_agent_pivot(
     }
     // Bound the rectangle so a hostile range cannot make the
     // builder scan an unbounded grid.
-    let cells = u64::from(hi.col - lo.col + 1) * u64::from(hi.row - lo.row + 1);
+    let cells = (u64::from(hi.col) - u64::from(lo.col) + 1)
+        .saturating_mul(u64::from(hi.row) - u64::from(lo.row) + 1);
     if cells > 1_000_000 {
         return Err(format!(
             "pivot range covers {cells} cells, over the 1000000-cell agent limit"
@@ -1332,7 +1333,8 @@ impl OfficeAgent {
                     .get(*sheet)
                     .ok_or_else(|| format!("no sheet {sheet}"))?;
                 let (lo, hi) = parse_agent_range(range, false)?;
-                let cells = u64::from(hi.col - lo.col + 1) * u64::from(hi.row - lo.row + 1);
+                let cells = (u64::from(hi.col) - u64::from(lo.col) + 1)
+                    .saturating_mul(u64::from(hi.row) - u64::from(lo.row) + 1);
                 if cells > 100_000 {
                     return Err(format!(
                         "chart range covers {cells} cells, over the 100000-cell agent limit"

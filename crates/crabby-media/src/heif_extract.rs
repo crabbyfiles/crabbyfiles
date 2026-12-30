@@ -148,11 +148,11 @@ fn children(data: &[u8], mut at: usize, end: usize) -> Option<Vec<(&[u8], usize,
 }
 
 fn be_u16(data: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?))
+    foundation::checksum::be_u16(data, at)
 }
 
 fn be_u32(data: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
+    foundation::checksum::be_u32(data, at)
 }
 
 /// Whether the `ftyp` major/compatible brands name a

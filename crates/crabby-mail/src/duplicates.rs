@@ -116,12 +116,18 @@ fn member(m: &Message) -> DuplicateMember {
         subject: m.subject_display().to_string(),
         from: m.from.email.to_ascii_lowercase(),
         date_unix: m.date_unix,
-        size_bytes: m.body_text.len()
-            + m.body_html.as_ref().map(|h| h.len()).unwrap_or(0)
-            + m.attachments
-                .iter()
-                .map(|a| a.size_bytes as usize)
-                .sum::<usize>(),
+        // Attachment size_bytes is unvalidated metadata
+        // (imported/hostile); saturate instead of
+        // panicking in debug or wrapping in release,
+        // and clamp per-item so 32-bit usize cannot
+        // truncate a huge declared size to a small one.
+        size_bytes: m
+            .body_text
+            .len()
+            .saturating_add(m.body_html.as_ref().map(|h| h.len()).unwrap_or(0))
+            .saturating_add(m.attachments.iter().fold(0usize, |acc, a| {
+                acc.saturating_add(usize::try_from(a.size_bytes).unwrap_or(usize::MAX))
+            })),
         unread: m.is_unread(),
         flagged: m.flags.flagged,
         has_attachment: m.has_attachment(),
@@ -131,6 +137,10 @@ fn member(m: &Message) -> DuplicateMember {
 /// FNV-1a over the whitespace-normalized body: re-wrapped or
 /// re-quoted copies still hash alike, different bodies do not.
 pub fn normalized_body_hash(body: &str) -> String {
+    format!("{:016x}", normalized_body_hash_u64(body))
+}
+
+fn normalized_body_hash_u64(body: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut last_space = true;
     for ch in body.chars() {
@@ -143,15 +153,19 @@ pub fn normalized_body_hash(body: &str) -> String {
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         } else {
             last_space = false;
+            // Lower-case in place: collecting a String per
+            // character made hashing a large body allocate
+            // once per character.
             let mut buf = [0u8; 4];
-            for b in ch.to_lowercase().collect::<String>().as_bytes() {
-                hash ^= *b as u64;
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            for lower in ch.to_lowercase() {
+                for b in lower.encode_utf8(&mut buf).as_bytes() {
+                    hash ^= *b as u64;
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
             }
-            let _ = &mut buf;
         }
     }
-    format!("{hash:016x}")
+    hash
 }
 
 fn recommend(members: &[DuplicateMember]) -> (usize, String) {
@@ -182,10 +196,14 @@ fn recommend(members: &[DuplicateMember]) -> (usize, String) {
 /// repeated in a near-duplicate group.
 pub fn detect_duplicates(messages: &[Message]) -> DuplicateReport {
     let scanned = messages.len().min(MAX_DUPLICATE_SCAN);
+    // Compare against the pre-slice length: exactly at the
+    // cap nothing was truncated, and the sliced length can
+    // never exceed the cap.
+    let truncated = messages.len() > MAX_DUPLICATE_SCAN;
     let messages = &messages[..scanned];
     let mut report = DuplicateReport {
         scanned,
-        truncated: messages.len() >= MAX_DUPLICATE_SCAN,
+        truncated,
         ..DuplicateReport::default()
     };
 
@@ -220,7 +238,14 @@ pub fn detect_duplicates(messages: &[Message]) -> DuplicateReport {
         });
     }
 
-    let mut by_near: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    // Group by tuple first so the formatted key string is
+    // built once per distinct (subject, sender, body)
+    // instead of once per message, then merge by that
+    // formatted key: grouping identity has always been the
+    // `subject|sender|hash` string, so a `|` inside a
+    // subject or sender that makes two tuples format to
+    // one key still merges them, in input order.
+    let mut by_tuple: BTreeMap<(String, String, u64), Vec<usize>> = BTreeMap::new();
     for (i, m) in messages.iter().enumerate() {
         if grouped[i] {
             continue;
@@ -229,23 +254,38 @@ pub fn detect_duplicates(messages: &[Message]) -> DuplicateReport {
         if subject.is_empty() || m.body_text.trim().is_empty() {
             continue;
         }
-        let key = format!(
-            "{}|{}|{}",
+        let key = (
             subject,
             m.from.email.trim().to_ascii_lowercase(),
-            normalized_body_hash(&m.body_text)
+            normalized_body_hash_u64(&m.body_text),
         );
-        by_near.entry(key).or_default().push(i);
+        by_tuple.entry(key).or_default().push(i);
     }
-    for (key, idxs) in by_near {
+    let mut by_near: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for ((subject, sender, hash), idxs) in by_tuple {
+        by_near
+            .entry(format!("{subject}|{sender}|{hash:016x}"))
+            .or_default()
+            .extend(idxs);
+    }
+    for (key, mut idxs) in by_near {
+        if !idxs.is_sorted() {
+            idxs.sort_unstable();
+        }
         if idxs.len() < 2 {
             continue;
         }
         // Near groups need a plausible re-delivery shape: same
         // sender is in the key; also require dates within a
         // year so a yearly identical reminder is not flagged.
-        let dates: Vec<i64> = idxs.iter().map(|&i| messages[i].date_unix).collect();
-        let span = dates.iter().max().unwrap() - dates.iter().min().unwrap();
+        let (mut min_date, mut max_date) = (i64::MAX, i64::MIN);
+        for &i in &idxs {
+            min_date = min_date.min(messages[i].date_unix);
+            max_date = max_date.max(messages[i].date_unix);
+        }
+        // i128: hostile/imported dates at i64 extremes must
+        // not overflow the span into a false near-duplicate.
+        let span = i128::from(max_date) - i128::from(min_date);
         if span > 366 * 86_400 {
             continue;
         }
@@ -323,7 +363,15 @@ impl DuplicateReviewState {
     pub fn cycle_keep(&mut self, group: usize) {
         if let Some(g) = self.report.groups.get(group) {
             if !g.members.is_empty() {
-                self.keep_choices[group] = (self.keep_choices[group] + 1) % g.members.len();
+                // keep_choices is pub: it may be shorter
+                // than groups or hold usize::MAX. Grow to
+                // fit and wrap via modulo before adding,
+                // so neither indexing nor +1 can panic.
+                if self.keep_choices.len() <= group {
+                    self.keep_choices.resize(group + 1, 0);
+                }
+                let cur = self.keep_choices[group] % g.members.len();
+                self.keep_choices[group] = (cur + 1) % g.members.len();
                 self.confirm_apply = false;
             }
         }
@@ -407,6 +455,56 @@ mod tests {
     }
 
     #[test]
+    fn extreme_dates_do_not_overflow_span() {
+        // Hostile/imported dates at i64 extremes: the
+        // near-duplicate span check must not panic/wrap
+        // into grouping mail millennia apart.
+        let messages = vec![
+            msg("1", None, "Reminder", "renew now", i64::MIN),
+            msg("2", None, "Reminder", "renew now", i64::MAX),
+        ];
+        assert_eq!(detect_duplicates(&messages).groups.len(), 0);
+    }
+
+    #[test]
+    fn extreme_attachment_sizes_saturate_not_wrap() {
+        // Two metadata-only attachments declaring
+        // u64::MAX bytes: member size must saturate,
+        // never panic (debug) or wrap to a small size
+        // that would skew the keep recommendation.
+        let att = |name: &str| crate::Attachment {
+            filename: name.into(),
+            content_type: "application/octet-stream".into(),
+            size_bytes: u64::MAX,
+            data: Vec::new(),
+            mime_section: None,
+            transfer_encoding: None,
+        };
+        let mut a = msg("1", Some("<a@x>"), "Invoice", "pay", 100);
+        a.attachments = vec![att("a.bin"), att("b.bin")];
+        let b = msg("2", Some("<a@x>"), "Invoice", "pay", 200);
+        let report = detect_duplicates(&[a, b]);
+        assert_eq!(report.groups.len(), 1);
+        let huge = &report.groups[0].members[0];
+        assert_eq!(huge.size_bytes, usize::MAX);
+    }
+
+    #[test]
+    fn cycle_keep_tolerates_extreme_and_short_choices() {
+        let messages = vec![
+            msg("1", Some("<a@x>"), "Invoice", "pay", 100),
+            msg("2", Some("<a@x>"), "Invoice", "pay", 200),
+        ];
+        let mut state = DuplicateReviewState::new(detect_duplicates(&messages));
+        state.keep_choices = vec![usize::MAX];
+        state.cycle_keep(0);
+        assert_eq!(state.keep_choices[0], (usize::MAX % 2 + 1) % 2);
+        state.keep_choices = Vec::new();
+        state.cycle_keep(0);
+        assert_eq!(state.keep_choices, vec![1]);
+    }
+
+    #[test]
     fn review_plan_is_two_click_and_never_auto() {
         let messages = vec![
             msg("1", Some("<a@x>"), "Invoice", "pay", 100),
@@ -419,5 +517,70 @@ mod tests {
         assert_eq!(plan.message_ids, vec!["1".to_string()]);
         state.cycle_keep(0);
         assert_eq!(state.plan().message_ids, vec!["2".to_string()]);
+    }
+
+    #[test]
+    fn chief1441_body_hash_and_key_collision_exact() {
+        // Hash values pinned against the previous
+        // collect-per-char implementation, including
+        // multi-char lower-casing and whitespace folding.
+        fn reference(body: &str) -> String {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut last_space = true;
+            for ch in body.chars() {
+                if ch.is_whitespace() {
+                    if last_space {
+                        continue;
+                    }
+                    last_space = true;
+                    hash ^= b' ' as u64;
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                } else {
+                    last_space = false;
+                    for b in ch.to_lowercase().collect::<String>().as_bytes() {
+                        hash ^= *b as u64;
+                        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                }
+            }
+            format!("{hash:016x}")
+        }
+        for body in [
+            "",
+            "Hello  World\n",
+            "\u{130}STANBUL \u{df}",
+            "a\u{a0}b",
+            "Re: \u{212a}",
+        ] {
+            assert_eq!(normalized_body_hash(body), reference(body), "{body:?}");
+        }
+        // Grouping identity is the formatted
+        // `subject|sender|hash` string: a `|` in the subject
+        // of one copy and in the sender of the other formats
+        // to the same key and still merges, in input order.
+        let mut a = msg("1", None, "a|b", "same body", 100);
+        a.from = Address::new(None, "c@example.com");
+        let mut b = msg("2", None, "a", "same body", 200);
+        b.from = Address::new(None, "b|c@example.com");
+        let report = detect_duplicates(&[a, b]);
+        assert_eq!(report.near_groups, 1);
+        assert_eq!(report.groups.len(), 1);
+        let ids: Vec<&str> = report.groups[0]
+            .members
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(ids, ["1", "2"]);
+    }
+
+    #[test]
+    fn exactly_at_scan_cap_is_not_truncated() {
+        let messages = vec![msg("1", Some("a@x"), "S", "body", 100); MAX_DUPLICATE_SCAN];
+        let report = detect_duplicates(&messages);
+        assert_eq!(report.scanned, MAX_DUPLICATE_SCAN);
+        assert!(!report.truncated);
+        let mut over = messages;
+        over.push(msg("2", Some("b@x"), "S", "body", 100));
+        assert!(detect_duplicates(&over).truncated);
     }
 }

@@ -170,22 +170,7 @@ fn unfold(raw: &str) -> AlarmExtResult<Vec<String>> {
     Ok(lines)
 }
 
-fn unescape_text(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') | Some('N') => out.push('\n'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
+use crate::ics::unescape_text;
 
 fn escape_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -287,18 +272,9 @@ pub fn parse_extended_alarms(raw: &str) -> AlarmExtResult<Vec<ExtendedAlarm>> {
 }
 
 fn fold_line(line: &str, out: &mut String) {
-    // Fold at 75 octets on char boundaries (RFC 5545 3.1).
-    let mut col = 0usize;
-    for c in line.chars() {
-        let width = c.len_utf8();
-        if col + width > 75 {
-            out.push_str("\r\n ");
-            col = 1;
-        }
-        out.push(c);
-        col += width;
-    }
-    out.push_str("\r\n");
+    // Fold at 75 octets on char boundaries (RFC 5545 3.1):
+    // foundation's greedy 75/74-octet fold is the same split.
+    foundation::text::fold_line(line, out)
 }
 
 /// Serialize one alarm back to a `VALARM` component, preserving
@@ -806,5 +782,22 @@ mod tests {
         alarm.description = Some("x".repeat(200));
         let written = write_extended_alarm(&alarm);
         assert!(written.lines().all(|l| l.len() <= 75));
+    }
+
+    #[test]
+    fn delegated_fold_line_pins_75_octet_utf8_boundary() {
+        let line = format!("{}\u{e9}{}", "a".repeat(74), "b".repeat(80));
+        let mut out = String::new();
+        fold_line(&line, &mut out);
+        let physical: Vec<&str> = out.split("\r\n").collect();
+        assert_eq!(physical[0], "a".repeat(74));
+        assert!(physical[1].starts_with(" \u{e9}"));
+        assert!(physical.iter().all(|l| l.len() <= 75));
+        let mut empty = String::new();
+        fold_line("", &mut empty);
+        assert_eq!(empty, "\r\n");
+        let mut exact = String::new();
+        fold_line(&"x".repeat(75), &mut exact);
+        assert_eq!(exact, format!("{}\r\n", "x".repeat(75)));
     }
 }

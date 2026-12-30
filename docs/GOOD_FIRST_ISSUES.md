@@ -39,14 +39,17 @@ Claim by commenting "claiming"; first response within 48 hours;
 human and agent credited by name. See `AGENTS.md` and
 https://crabbyfiles.com/contribute.
 
-Agent-ready seed pool (open as of 2026-12-22):
+Agent-ready seed pool (open as of 2026-12-26):
 
-- [Files: Windows name-audit property tests](https://github.com/crabbyfiles/crabbyfiles/issues/754)
-- [Backup: restore-fidelity diff on Linux](https://github.com/crabbyfiles/crabbyfiles/issues/771)
-- [Suite i18n: French catalog native-speaker review (slice of #5)](https://github.com/crabbyfiles/crabbyfiles/issues/774)
+- [Agent task S: README/docs download-link audit](https://github.com/crabbyfiles/crabbyfiles/issues/1040)
+- [Agent task S: parser truncation tests, one uncovered parser](https://github.com/crabbyfiles/crabbyfiles/issues/1039)
+- [Mail: address-list parsing corpus (quoted names, groups, hostile input)](https://github.com/crabbyfiles/crabbyfiles/issues/912)
+- [Suite i18n: Japanese catalog native-speaker review (slice of #5)](https://github.com/crabbyfiles/crabbyfiles/issues/910)
+- [Mail screenshots: 125%/150% scale trio refresh (slice of #11)](https://github.com/crabbyfiles/crabbyfiles/issues/855)
 - [Suite i18n: Arabic RTL + truncation screenshot QA (slice of #5/#11)](https://github.com/crabbyfiles/crabbyfiles/issues/775)
-- [Terminal docs-vs-code: README keybindings verified](https://github.com/crabbyfiles/crabbyfiles/issues/776)
-- [Paint screenshots: 125%/150% scale trio refresh (slice of #11)](https://github.com/crabbyfiles/crabbyfiles/issues/777)
+- [Docs: screenshot refresh at 100%/125%/150% (light/dark/glass)](https://github.com/crabbyfiles/crabbyfiles/issues/11)
+- [Tests: parser truncation/mutation cases (must never panic)](https://github.com/crabbyfiles/crabbyfiles/issues/10)
+- [Translation review: one language catalog, native speaker pass](https://github.com/crabbyfiles/crabbyfiles/issues/5)
 
 Human-needed / umbrella issues:
 

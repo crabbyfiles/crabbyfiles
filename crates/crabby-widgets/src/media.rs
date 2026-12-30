@@ -30,6 +30,7 @@ pub const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
 pub const MPRIS_ROOT_IFACE: &str = "org.mpris.MediaPlayer2";
 pub const MPRIS_PLAYER_IFACE: &str = "org.mpris.MediaPlayer2.Player";
 const MAX_PLAYERS: usize = 16;
+#[cfg(test)]
 const MAX_NAMES: usize = 512;
 const MAX_PROPERTIES: usize = 128;
 const MAX_METADATA: usize = 64;
@@ -64,6 +65,9 @@ pub(crate) fn is_format_spoof(c: char) -> bool {
 }
 
 pub fn sanitize_media_text(text: &str, max_chars: usize) -> String {
+    // Caller cap clamped (weather pattern): usize::MAX is
+    // not an allocation licence for a display string.
+    let max_chars = max_chars.min(4096);
     let mut out = String::new();
     let mut out_chars = 0usize;
     let mut last_space = true;
@@ -198,6 +202,12 @@ impl MediaSession {
             ("album", &self.album),
             ("source", &self.source),
         ] {
+            // Byte-length precheck first: scanning/counting
+            // a forged megabyte field whole is the cost the
+            // char caps exist to prevent (4 bytes/char max).
+            if field.len() > MAX_TITLE_CHARS * 4 {
+                return Err(format!("media {name} is unbounded"));
+            }
             if field.chars().any(is_format_spoof) {
                 return Err(format!("media {name} contains control/format characters"));
             }
@@ -255,14 +265,17 @@ impl MediaSession {
     }
 
     pub fn artist_album_label(&self) -> String {
-        match (self.artist.trim(), self.album.trim()) {
-            ("", "") => self.source.clone(),
+        // Bounded: trim() on a forged megabyte of whitespace
+        // scans it whole, per card per frame.
+        let artist = sanitize_media_text(&self.artist, MAX_TITLE_CHARS);
+        let album = sanitize_media_text(&self.album, MAX_TITLE_CHARS);
+        match (artist.as_str(), album.as_str()) {
+            ("", "") => sanitize_media_text(&self.source, 128),
             (artist, "") => artist.to_string(),
             ("", album) => album.to_string(),
             (artist, album) => format!("{artist} — {album}"),
         }
     }
-
     /// PlayPause is live only when the player says the
     /// opposite transition is allowed.
     pub fn can_play_pause(&self) -> bool {
@@ -391,7 +404,11 @@ impl MediaState {
         match self {
             MediaState::NotConnected { .. } => "No media session".into(),
             MediaState::Loading => "Looking for players…".into(),
-            MediaState::Session(s) => s.title.clone(),
+            // Forged sessions bypass extraction sanitising:
+            // headline/detail must not clone/format megabyte
+            // fields whole (controls_enabled validates, the
+            // card headline did not).
+            MediaState::Session(s) => sanitize_media_text(&s.title, MAX_TITLE_CHARS),
         }
     }
 
@@ -399,14 +416,15 @@ impl MediaState {
         match self {
             MediaState::NotConnected { detail } => detail.clone(),
             MediaState::Loading => "Looking for MPRIS players on the D-Bus session bus…".into(),
-            MediaState::Session(s) => {
-                format!(
+            MediaState::Session(s) => sanitize_media_text(
+                &format!(
                     "{} · {} · {}",
                     s.state.label(),
-                    s.artist_album_label(),
-                    s.source
-                )
-            }
+                    sanitize_media_text(&s.artist_album_label(), MAX_TITLE_CHARS),
+                    sanitize_media_text(&s.source, 128)
+                ),
+                300,
+            ),
         }
     }
 
@@ -538,10 +556,13 @@ fn prop<'a>(entries: &[(&'a str, Option<&'a Value>)], key: &str) -> Option<Optio
     entries.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
 }
 
-fn prop_string(entries: &[(&str, Option<&Value>)], key: &str) -> Option<String> {
+/// Borrowed property string: cloning first copied a hostile
+/// megabyte title/status whole before sanitising or the
+/// length check could refuse it.
+fn prop_str<'a>(entries: &[(&'a str, Option<&'a Value>)], key: &str) -> Option<&'a str> {
     match prop(entries, key) {
-        Some(Some(Value::String(s))) => Some(s.clone()),
-        Some(Some(Value::ObjectPath(s))) => Some(s.clone()),
+        Some(Some(Value::String(s))) => Some(s.as_str()),
+        Some(Some(Value::ObjectPath(s))) => Some(s.as_str()),
         _ => None,
     }
 }
@@ -688,7 +709,7 @@ pub fn session_from_properties(
         return None;
     }
     let props = dict_entries(player_props, MAX_PROPERTIES);
-    let state = PlaybackState::from_mpris(&prop_string(&props, "PlaybackStatus")?)?;
+    let state = PlaybackState::from_mpris(&prop_str(&props, "PlaybackStatus")?)?;
     // Poisoned Metadata/title is an ambiguous track: no
     // session rather than a fabricated "Unknown title".
     // A non-dict Metadata or conflicting duplicate known
@@ -719,8 +740,8 @@ pub fn session_from_properties(
     if matches!(prop(&metadata, "xesam:title"), Some(None)) {
         return None;
     }
-    let raw_title = prop_string(&metadata, "xesam:title")
-        .map(|t| sanitize_media_text(&t, MAX_TITLE_CHARS))
+    let raw_title = prop_str(&metadata, "xesam:title")
+        .map(|t| sanitize_media_text(t, MAX_TITLE_CHARS))
         .unwrap_or_default();
     // Playing/Paused without Metadata (or a title in it) is
     // not a controllable session with an invented title
@@ -733,8 +754,8 @@ pub fn session_from_properties(
     } else {
         raw_title
     };
-    let album = prop_string(&metadata, "xesam:album")
-        .map(|t| sanitize_media_text(&t, MAX_TITLE_CHARS))
+    let album = prop_str(&metadata, "xesam:album")
+        .map(|t| sanitize_media_text(t, MAX_TITLE_CHARS))
         .unwrap_or_default();
     let duration_secs = prop_micros(&metadata, "mpris:length")
         .filter(|m| *m > 0)
@@ -756,15 +777,18 @@ pub fn session_from_properties(
     };
     // Never sanitise a track id into a different object path:
     // it is either already a strict object path or absent.
-    let track_id = prop_string(&metadata, "mpris:trackid").filter(|t| valid_track_id(t));
+    let track_id = prop_str(&metadata, "mpris:trackid")
+        .filter(|t| valid_track_id(t))
+        .map(str::to_string);
     // Duplicate Identity is ambiguous attribution
     // (proof24): serve no claimed identity, fall back to
     // the bus-name suffix.
     let identity = root_props
         .filter(|r| !has_duplicate_key(r, &["Identity"]))
         .map(|r| dict_entries(r, MAX_PROPERTIES))
-        .and_then(|root| prop_string(&root, "Identity"))
-        .map(|i| sanitize_media_text(&i, MAX_IDENTITY_CHARS))
+        .and_then(|root| {
+            prop_str(&root, "Identity").map(|i| sanitize_media_text(i, MAX_IDENTITY_CHARS))
+        })
         .filter(|i| !i.is_empty())
         .unwrap_or_else(|| {
             // Fall back to the bus-name suffix: still real
@@ -840,6 +864,22 @@ pub fn select_session(sessions: Vec<MediaSession>) -> Option<MediaSession> {
     best
 }
 
+/// Insert `name` into a sorted, deduplicated, capped
+/// smallest-N set, cloning only retained names. Collecting
+/// every valid name, sorting, then truncating materialised
+/// the whole hostile list for an 8/16-name result.
+fn retain_smallest(out: &mut Vec<String>, name: &str, cap: usize) {
+    match out.binary_search_by(|probe| probe.as_str().cmp(name)) {
+        Ok(_) => {}
+        Err(at) => {
+            if at < cap {
+                out.insert(at, name.to_string());
+                out.truncate(cap);
+            }
+        }
+    }
+}
+
 /// MPRIS player names from a ListNames reply: filtered,
 /// validated, deduplicated, sorted, capped.
 pub fn player_names_from_list_names(reply: &[Value]) -> Vec<String> {
@@ -853,21 +893,19 @@ pub fn player_names_from_list_names(reply: &[Value]) -> Vec<String> {
         if element != "s" {
             return names;
         }
-        // Collect every valid distinct name in the bounded
-        // scan, then sort+cap (proof19): capping in list
-        // order let valid-but-junk names crowd out the
-        // player that sorts into the kept set.
-        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        // Keep the smallest MAX_PLAYERS distinct names in
+        // the bounded scan (proof19 semantics: capping in
+        // list order let junk crowd out the player that
+        // sorts into the kept set), cloning only retained
+        // names instead of the whole reply.
         for item in items.iter().take(65_536) {
             if let Value::String(name) = unvariant(item) {
-                if valid_mpris_bus_name(name) && seen.insert(name.as_str()) {
-                    names.push(name.clone());
+                if valid_mpris_bus_name(name) {
+                    retain_smallest(&mut names, name, MAX_PLAYERS);
                 }
             }
         }
     }
-    names.sort();
-    names.truncate(MAX_PLAYERS);
     names
 }
 
@@ -1152,19 +1190,10 @@ const MAX_PLAYERS_QUERIED: usize = 8;
 const MAX_MEDIA_TEXT: usize = 200;
 
 fn clean_media_text(raw: &str) -> String {
-    let mut out = String::new();
-    let mut out_chars = 0usize;
-    for c in raw.chars().take(MAX_MEDIA_TEXT * 4 + 64) {
-        if is_format_spoof(c) {
-            continue;
-        }
-        if out_chars >= MAX_MEDIA_TEXT {
-            break;
-        }
-        out.push(c);
-        out_chars += 1;
-    }
-    out.trim().to_string()
+    // Same junk-prefix budget as the primary path: the old
+    // 864-char scan let spaces/format chars hide a real
+    // title entirely on this legacy seam.
+    sanitize_media_text(raw, MAX_MEDIA_TEXT)
 }
 
 /// Player bus names from a `ListNames` reply: well-formed
@@ -1172,15 +1201,15 @@ fn clean_media_text(raw: &str) -> String {
 /// hostile bus peer cannot make us query arbitrary destinations.
 pub fn mpris_player_names(names: &[String]) -> Vec<String> {
     // Same strict shape as valid_mpris_bus_name: suffix
-    // elements may not start with a digit or '-'.
-    let mut out: Vec<String> = names
-        .iter()
-        .filter(|n| valid_mpris_bus_name(n))
-        .cloned()
-        .collect();
-    out.sort();
-    out.dedup();
-    out.truncate(MAX_PLAYERS_QUERIED);
+    // elements may not start with a digit or '-'. Bounded
+    // smallest-N retention, as in
+    // player_names_from_list_names.
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        if valid_mpris_bus_name(name) {
+            retain_smallest(&mut out, name, MAX_PLAYERS_QUERIED);
+        }
+    }
     out
 }
 
@@ -1284,14 +1313,18 @@ pub fn session_from_mpris_properties(
             ("xesam:title", V::String(s)) => title = clean_media_text(s),
             ("xesam:album", V::String(s)) => album = clean_media_text(s),
             ("xesam:artist", V::Array { items, .. }) => {
+                // Filter before capping (primary-path
+                // proof20): junk entries must not consume
+                // the artist budget; scan stays bounded.
                 let names: Vec<String> = items
                     .iter()
-                    .take(8)
+                    .take(128)
                     .filter_map(|i| match i {
                         V::String(s) => Some(clean_media_text(s)),
                         _ => None,
                     })
                     .filter(|s| !s.is_empty())
+                    .take(3)
                     .collect();
                 artist = clean_media_text(&names.join(", "));
             }
@@ -1391,16 +1424,22 @@ fn mpris_current() -> Option<MediaState> {
         .ok()?;
     // Exactly one `as` reply; filter to player names before
     // any cap so junk names cannot crowd a player out.
+    // Keep the smallest queried set during the scan:
+    // taking the first MAX_NAMES valid names in bus order
+    // let fake players crowd out the one that sorts in
+    // (proof19 class, legacy seam).
     let names: Vec<String> = match reply.as_slice() {
-        [V::Array { element, items }] if element == "s" => items
-            .iter()
-            .take(65_536)
-            .filter_map(|i| match i {
-                V::String(s) if valid_mpris_bus_name(s) => Some(s.clone()),
-                _ => None,
-            })
-            .take(MAX_NAMES)
-            .collect(),
+        [V::Array { element, items }] if element == "s" => {
+            let mut kept: Vec<String> = Vec::new();
+            for item in items.iter().take(65_536) {
+                if let V::String(s) = item {
+                    if valid_mpris_bus_name(s) {
+                        retain_smallest(&mut kept, s, MAX_PLAYERS_QUERIED);
+                    }
+                }
+            }
+            kept
+        }
         _ => return None,
     };
     let mut best: Option<MediaSession> = None;
@@ -2916,5 +2955,26 @@ mod proof24_tests {
             s.position_secs, None,
             "malformed Position replaced by override"
         );
+    }
+
+    #[test]
+    fn proof2211_sanitize_and_player_names_bounded() {
+        // Caller cap is clamped: usize::MAX is not an
+        // allocation licence.
+        let out = sanitize_media_text(&"x".repeat(100_000), usize::MAX);
+        assert!(out.chars().count() <= 4096, "{}", out.chars().count());
+        assert_eq!(sanitize_media_text("Song", 200), "Song");
+        // Sorted/deduped/capped semantics preserved when the
+        // kept names arrive last among many junk names.
+        let mut names: Vec<String> = (0..5_000)
+            .map(|i| format!("org.mpris.MediaPlayer2.z{i:05}"))
+            .collect();
+        names.push("org.mpris.MediaPlayer2.aaa".into());
+        names.push("org.mpris.MediaPlayer2.aaa".into());
+        names.push("org.mpris.MediaPlayer2.aab".into());
+        let got = mpris_player_names(&names);
+        assert_eq!(got.len(), 8);
+        assert_eq!(got[0], "org.mpris.MediaPlayer2.aaa");
+        assert_eq!(got[1], "org.mpris.MediaPlayer2.aab");
     }
 }

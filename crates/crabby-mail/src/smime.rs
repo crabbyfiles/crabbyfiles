@@ -356,6 +356,12 @@ fn parse_time(tlv: Tlv<'_>) -> Option<i64> {
     let zone = &text[digits.len()..];
     let mut offset = 0i64;
     if zone.len() >= 5 && (zone.starts_with('+') || zone.starts_with('-')) {
+        // Require ASCII digits before slicing: a zone like
+        // "+a\u{e9}x" is 5 bytes with byte 3 inside the
+        // multibyte char, and zone[1..3] panicked.
+        if !zone.as_bytes()[1..5].iter().all(u8::is_ascii_digit) {
+            return None;
+        }
         let zh: i64 = zone[1..3].parse().ok()?;
         let zm: i64 = zone[3..5].parse().ok()?;
         offset = zh * 3600 + zm * 60;

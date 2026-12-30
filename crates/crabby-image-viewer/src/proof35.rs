@@ -115,12 +115,7 @@ mod tests {
         data[4..8].copy_from_slice(&0u32.to_le_bytes());
         data
     }
-    fn unhex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
+    use foundation::text::unhex;
     fn chunks_of(data: &[u8]) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         let mut pos = 12usize;

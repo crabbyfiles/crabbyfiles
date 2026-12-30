@@ -85,7 +85,7 @@ impl HotkeyChord {
     /// Parse "ctrl+shift+space", "Super+K", "alt+f2" etc.
     /// Modifier aliases: control, super/win/meta/cmd, option.
     pub fn parse(text: &str) -> Result<HotkeyChord, String> {
-        if text.chars().count() > 64 {
+        if crate::char_count_exceeds(text, 64) {
             return Err("hotkey chord is too long".into());
         }
         let mut chord = HotkeyChord {
@@ -130,7 +130,7 @@ impl HotkeyChord {
 
     pub fn validate(&self) -> Result<(), String> {
         if self.key.is_empty()
-            || self.key.chars().count() > 32
+            || crate::char_count_exceeds(&self.key, 32)
             || self
                 .key
                 .chars()
@@ -214,7 +214,7 @@ fn normalize_key(part: &str) -> String {
         {
             format!("F{}", lower[1..].parse::<u32>().unwrap_or(0))
         }
-        _ if part.chars().count() == 1 => part.to_ascii_uppercase(),
+        _ if part.chars().take(2).count() == 1 => part.to_ascii_uppercase(),
         _ => {
             // Named key: capitalize first letter, keep the rest.
             let mut chars = part.chars();
@@ -503,7 +503,9 @@ impl RecentQueries {
             if out.queries.len() >= MAX_RECENT_QUERIES {
                 break;
             }
-            if line.chars().count() > MAX_SEARCH_QUERY_CHARS * 3 {
+            if line.chars().take(MAX_SEARCH_QUERY_CHARS * 3 + 1).count()
+                > MAX_SEARCH_QUERY_CHARS * 3
+            {
                 continue;
             }
             // Only the escapes `serialize` emits, decoded in

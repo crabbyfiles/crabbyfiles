@@ -322,13 +322,8 @@ pub fn aes_gcm_decrypt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::unhex;
 
-    fn unhex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
     fn sample(len: usize, seed: u64) -> Vec<u8> {
         let mut state = seed;
         (0..len)

@@ -84,6 +84,11 @@ impl UninstallTxn {
         out
     }
     pub fn decode(text: &str) -> Result<Self, String> {
+        // Refuse oversized input by name before scanning:
+        // the journal loader caps reads at the same bound.
+        if text.len() as u64 > MAX_JOURNAL_BYTES {
+            return Err("uninstall journal is too large".into());
+        }
         // Canonical shape only, exactly as encode() writes it:
         // LF endings, a trailing newline, no blank lines, and
         // header / started-unix / fingerprint / removals in
@@ -115,25 +120,35 @@ impl UninstallTxn {
             .ok_or("uninstall journal missing fingerprint")?
             .to_string();
         let mut removals: Vec<(String, Version)> = Vec::new();
+        // Folded-id set instead of rescanning every prior
+        // removal per line (quadratic on a crafted journal);
+        // first-repeat error and order are unchanged.
+        let mut seen_apps: std::collections::HashSet<String> = std::collections::HashSet::new();
         for line in lines {
-            let fields: Vec<&str> = line.split('\t').collect();
+            // Count cap during the parse, not after retaining
+            // every removal a crafted journal names.
+            if removals.len() >= MAX_UNINSTALL_BATCH {
+                return Err("uninstall journal removal count out of range".into());
+            }
+            // Bounded split: the widest record has 3 fields.
+            let fields: Vec<&str> = line.split('\t').take(4).collect();
             match fields.as_slice() {
                 ["remove", app, version] => {
                     if !valid_app_id(app) {
-                        return Err(format!("uninstall journal bad app id {app:?}"));
+                        return Err("uninstall journal bad app id".into());
                     }
                     // Case-insensitive: app ids become directory
                     // names, and case variants are one app on
                     // case-insensitive filesystems.
-                    if removals.iter().any(|(a, _)| a.eq_ignore_ascii_case(app)) {
-                        return Err(format!("uninstall journal repeats {app:?}"));
+                    if !seen_apps.insert(app.to_ascii_lowercase()) {
+                        return Err("uninstall journal repeats an app id".into());
                     }
                     let version = Version::parse(version)
                         .filter(|v| v.raw == *version)
-                        .ok_or_else(|| format!("uninstall journal bad version {version:?}"))?;
+                        .ok_or("uninstall journal bad version")?;
                     removals.push((app.to_string(), version));
                 }
-                _ => return Err(format!("bad uninstall journal line {line:?}")),
+                _ => return Err("bad uninstall journal line".into()),
             }
         }
         let txn = Self {
@@ -309,10 +324,15 @@ fn preflight_target(home: &Path, app_id: &str, version: &Version) -> Result<(), 
 
 fn kept_counts(home: &Path, state: &StoreState, removed: &[(String, Version)]) -> (usize, usize) {
     let audit = audit_library(home, state, None);
+    // Exact-id set instead of rescanning `removed` per
+    // finding; duplicate removal rows and case-variant
+    // ids behave exactly as the linear scan did.
+    let removed_ids: std::collections::HashSet<&str> =
+        removed.iter().map(|(a, _)| a.as_str()).collect();
     let mut superseded = 0;
     let mut staged = 0;
     for f in &audit.findings {
-        if !removed.iter().any(|(a, _)| a == &f.app_id) {
+        if !removed_ids.contains(f.app_id.as_str()) {
             continue;
         }
         match f.role {
@@ -469,6 +489,24 @@ mod tests {
     use super::*;
     use crate::deps::{AppRelations, Dependency};
 
+    #[test]
+    fn journal_decode_bounds_echoes_and_removal_count() {
+        let head = format!("{HEADER}\nstarted-unix\t1\nfingerprint\tx\n");
+        let huge_app = "a".repeat(50_000);
+        let text = format!("{head}remove\t{huge_app}\t1.0.0\n");
+        let err = UninstallTxn::decode(&text).unwrap_err();
+        assert!(err.len() < 100, "{err}");
+        let text = format!("{head}{}\n", "\t".repeat(30_000));
+        let err = UninstallTxn::decode(&text).unwrap_err();
+        assert!(err.len() < 100, "{err}");
+        let mut text = head.clone();
+        for i in 0..=MAX_UNINSTALL_BATCH {
+            text.push_str(&format!("remove\tapp.{i}\t1.0.0\n"));
+        }
+        let err = UninstallTxn::decode(&text).unwrap_err();
+        assert!(err.contains("removal count"), "{err}");
+    }
+
     fn temp_home(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "crabby-store-uninstall-{tag}-{}-{}",
@@ -557,6 +595,32 @@ mod tests {
         assert_eq!(state.installed.len(), 1);
         assert!(state.installed.contains_key("app.c"));
         assert!(!uninstall_txn_path(&home).exists());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn kept_counts_exact_id_duplicates_and_case_variants() {
+        let home = temp_home("kept");
+        state_with(&home, &[("app.a", "1.0.0"), ("app.b", "1.0.0")]);
+        // Superseded copies kept for reclaim.
+        install_fixture(&home, "app.a", "0.9.0");
+        install_fixture(&home, "app.b", "0.9.0");
+        let state = load_state(&home).unwrap().unwrap();
+        let v = |s: &str| Version::parse(s).unwrap();
+        // Duplicate removal rows count once per finding;
+        // a case-variant id does not name app.b's copies.
+        let removed = vec![
+            ("app.a".to_string(), v("1.0.0")),
+            ("app.a".to_string(), v("1.0.0")),
+            ("APP.B".to_string(), v("1.0.0")),
+        ];
+        assert_eq!(kept_counts(&home, &state, &removed), (1, 0));
+        let removed = vec![
+            ("app.a".to_string(), v("1.0.0")),
+            ("app.b".to_string(), v("1.0.0")),
+        ];
+        assert_eq!(kept_counts(&home, &state, &removed), (2, 0));
+        assert_eq!(kept_counts(&home, &state, &[]), (0, 0));
         let _ = fs::remove_dir_all(home);
     }
 
@@ -912,5 +976,20 @@ mod tests {
         .is_err());
         assert!(home.join("install/app.a/1.0.0/artifact.bin").exists());
         let _ = fs::remove_dir_all(home);
+    }
+    #[test]
+    fn chief1441_journal_decode_oversized_and_repeat() {
+        let over = "x".repeat(MAX_JOURNAL_BYTES as usize + 1);
+        assert_eq!(
+            UninstallTxn::decode(&over).unwrap_err(),
+            "uninstall journal is too large"
+        );
+        let text = format!(
+            "{HEADER}\nstarted-unix\t1\nfingerprint\t{}\n\
+             remove\tcom.example.a\t1.0.0\n\
+             remove\tCOM.EXAMPLE.A\t2.0.0\n",
+            "b".repeat(64)
+        );
+        assert!(UninstallTxn::decode(&text).unwrap_err().contains("repeats"));
     }
 }

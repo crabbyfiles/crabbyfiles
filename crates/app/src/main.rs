@@ -933,6 +933,11 @@ struct App {
     /// execution needs the two-step Enter confirmation below.
     dup_rule: crabby_core::KeepRule,
     dup_plan: Option<crabby_core::DuplicatePlan>,
+    /// Removal paths of `dup_plan`, cached when the plan is
+    /// rebuilt so drawing keep/trash markers is a set probe
+    /// per visible row, not a whole-plan scan per row.
+    /// Cleared wherever `dup_plan` is cleared.
+    dup_remove_set: HashSet<PathBuf>,
     /// True after the first Enter in the duplicate view: the
     /// plan is shown as a confirmation prompt and a second Enter
     /// executes it. Any rule change or Esc disarms it.
@@ -1158,6 +1163,7 @@ impl App {
             dup_view: None,
             dup_rule: crabby_core::KeepRule::default(),
             dup_plan: None,
+            dup_remove_set: HashSet::new(),
             dup_confirm: false,
             dup_job: None,
             dup_detect: None,
@@ -2551,8 +2557,9 @@ fn search_rect(w: f32) -> Rect {
 /// size). Narrow windows shrink the cluster instead of letting
 /// it clip off the leading edge (#1333, ~610px): proportional
 /// down to 700px, uniform icon-only buttons below that, and
-/// only the four essential buttons below 520px (the rest stay
-/// reachable by their shortcuts/menus). Tabs reserve exactly
+/// only the four essential buttons plus the overflow
+/// ("More") button below 520px (the overflow menu carries
+/// the five hidden actions). Tabs reserve exactly
 /// this much, so tab strip and cluster never overlap.
 fn top_cluster_width(w: f32) -> f32 {
     if w >= 700.0 {
@@ -2560,7 +2567,7 @@ fn top_cluster_width(w: f32) -> f32 {
     } else if w >= 520.0 {
         9.0 * 42.0
     } else {
-        4.0 * 42.0
+        5.0 * 42.0
     }
 }
 /// "+" (new tab) button size: wider than the old 32px and the
@@ -3353,7 +3360,11 @@ impl App {
         if let Some(label) = self.archive_header_label() {
             text.draw(
                 p,
-                &text.fit(&label, 13.0, list_w - 140.0),
+                &text.fit(
+                    &label,
+                    13.0,
+                    header_text_rect(list_x, right, 128.0, false).width(),
+                ),
                 list_x + 18.0,
                 header_y + 25.0,
                 13.0,
@@ -3376,7 +3387,11 @@ impl App {
             );
             text.draw(
                 p,
-                &text.fit(&label, 13.0, list_w - 140.0),
+                &text.fit(
+                    &label,
+                    13.0,
+                    header_text_rect(list_x, right, 128.0, false).width(),
+                ),
                 list_x + 18.0,
                 header_y + 25.0,
                 13.0,
@@ -3423,7 +3438,18 @@ impl App {
                     ),
                     None => label,
                 };
-                let fitted = text.fit(&s, 13.0, (span.width - 16.0).max(8.0));
+                let budget = column_header_label_budget(
+                    span.width,
+                    span.column == crabby_core::detail_columns::DetailColumn::Name,
+                );
+                // No readable room (very narrow span): draw no
+                // label rather than an ellipsis spilling past
+                // the span toward the pill.
+                let fitted = if budget >= 12.0 {
+                    text.fit(&s, 13.0, budget)
+                } else {
+                    String::new()
+                };
                 let x = if span.column == crabby_core::detail_columns::DetailColumn::Name {
                     if rtl {
                         span.right() - 58.0 - text.width(&fitted, 13.0)
@@ -3438,18 +3464,20 @@ impl App {
                 // The primary sorted column reads in the accent,
                 // like the active tab/sidebar row; secondary levels
                 // read in plain text, unsorted columns muted.
-                text.draw(
-                    p,
-                    &fitted,
-                    x,
-                    header_y + 25.0,
-                    13.0,
-                    match level {
-                        Some(0) => t.accent,
-                        Some(_) => t.text,
-                        None => t.text_muted,
-                    },
-                );
+                if !fitted.is_empty() {
+                    text.draw(
+                        p,
+                        &fitted,
+                        x,
+                        header_y + 25.0,
+                        13.0,
+                        match level {
+                            Some(0) => t.accent,
+                            Some(_) => t.text,
+                            None => t.text_muted,
+                        },
+                    );
+                }
                 // Separator at the trailing edge (leading in
                 // RTL); the last column's edge is the pill reserve.
                 if i + 1 < spans.len() {
@@ -3471,12 +3499,19 @@ impl App {
                 ViewMode::Gallery => i18n::t("view.gallery_hint"),
                 ViewMode::List => String::new(),
             };
+            // Fit the hint clear of the Hidden pill: unfitted,
+            // the long Columns/Gallery hints ran under it at
+            // narrow widths (#1333).
+            let region = header_text_rect(list_x, right, explorer_depth::COLUMN_PILL_RESERVE, rtl);
+            let fitted = text.fit(&label, 13.0, region.width());
             let lx = if rtl {
-                right - 18.0 - text.width(&label, 13.0)
+                region.right() - text.width(&fitted, 13.0)
             } else {
-                list_x + 18.0
+                region.left()
             };
-            text.draw(p, &label, lx, header_y + 25.0, 13.0, t.text_muted);
+            if region.width() >= 12.0 {
+                text.draw(p, &fitted, lx, header_y + 25.0, 13.0, t.text_muted);
+            }
         }
         // Hidden-files toggle at header right (view switcher is in the
         // top bar: List / Grid / Columns / Gallery). In dual pane
@@ -3511,6 +3546,13 @@ impl App {
                     d.canvas_bottom
                 },
             );
+            // Fit inside the pill: a long locale label must
+            // not spill over the pill edge into the header.
+            let label = if self.hidden_toggle_visible() {
+                text.fit(&label, 12.0, (r.width() - 24.0 - 6.0).max(0.0))
+            } else {
+                text.fit(&label, 12.0, (r.width() - 12.0).max(0.0))
+            };
             let tw = text.width(&label, 12.0);
             if self.hidden_toggle_visible() {
                 icons::glyph(
@@ -4176,11 +4218,51 @@ impl App {
 }
 
 fn hidden_rect(right: f32, list_x: f32) -> Rect {
+    hidden_rect_for(right, list_x, i18n::is_rtl())
+}
+
+/// Pure form of `hidden_rect` (`rtl` passed in so header
+/// geometry is unit-testable without the global locale).
+fn hidden_rect_for(right: f32, list_x: f32, rtl: bool) -> Rect {
     let header_y = TABS_H + TOOLBAR_H;
-    if i18n::is_rtl() {
+    if rtl {
         Rect::new(list_x + 12.0, header_y + 6.0, 84.0, 26.0)
     } else {
         Rect::new(right - 96.0, header_y + 6.0, 84.0, 26.0)
+    }
+}
+
+/// Region header text (view hint, archive/network label) may
+/// occupy without reaching the header pill: `reserve` px are
+/// kept clear at the pill's edge (108 for the Hidden pill —
+/// the same reserve the details columns use — 128 for the
+/// wider Close/Disconnect pill), mirrored in RTL where the
+/// pill sits at the leading edge. Pure, so the no-overlap
+/// rule is unit-testable at narrow widths (#1333: the
+/// unfitted Columns/Gallery hint ran under the pill).
+fn header_text_rect(list_x: f32, right: f32, reserve: f32, rtl: bool) -> Rect {
+    let header_y = TABS_H + TOOLBAR_H;
+    if rtl {
+        let x = list_x + reserve;
+        Rect::new(x, header_y, (right - 18.0 - x).max(0.0), HEADER_H)
+    } else {
+        let x = list_x + 18.0;
+        Rect::new(x, header_y, (right - reserve - x).max(0.0), HEADER_H)
+    }
+}
+
+/// Width budget for a details-column header label inside its
+/// span. Name's label starts 58px into the span (clearing the
+/// row icon), so its budget is the span minus that offset and
+/// an 8px trailing pad; the old span-minus-16 budget let a
+/// fitted Name label spill past its span toward the Hidden
+/// pill at narrow widths. Other columns pad 8px per side.
+/// Pure, for geometry tests.
+fn column_header_label_budget(span_w: f32, is_name: bool) -> f32 {
+    if is_name {
+        (span_w - 58.0 - 8.0).max(0.0)
+    } else {
+        (span_w - 16.0).max(0.0)
     }
 }
 
@@ -4234,7 +4316,9 @@ pub(crate) fn menu_icon_for(id: &str) -> Option<MenuIcon> {
         "view-grid" => MenuIcon::Grid,
         "view-columns" => MenuIcon::Columns,
         "view-gallery" => MenuIcon::Gallery,
-        "toggle-terminal" => MenuIcon::Terminal,
+        "toggle-terminal" | "terminal" => MenuIcon::Terminal,
+        "preview" => MenuIcon::Eye,
+        "dual" => MenuIcon::Columns,
         "speed-test" => MenuIcon::Speed,
         "duplicates" => MenuIcon::Duplicates,
         "treemap" => MenuIcon::Treemap,
@@ -4716,7 +4800,10 @@ impl App {
                 self.note_folder_view_changed();
                 self.refilter();
             }
-            "toggle-terminal" => self.toggle_terminal(),
+            "toggle-terminal" | "terminal" => self.toggle_terminal(),
+            // Overflow-menu ids are the top-button ids.
+            "preview" => self.toggle_preview(),
+            "dual" => self.toggle_dual(),
             "compress-zip" => self.compress_selected(archive_ui::CompressFormat::Zip),
             "compress-targz" => self.compress_selected(archive_ui::CompressFormat::TarGz),
             "compress-7z" => self.compress_selected(archive_ui::CompressFormat::SevenZip),
@@ -4896,6 +4983,7 @@ impl App {
                             "view-grid" => self.set_view(ViewMode::Grid),
                             "view-columns" => self.set_view(ViewMode::Columns),
                             "view-gallery" => self.set_view(ViewMode::Gallery),
+                            "overflow" => self.open_top_overflow_menu(w, h, Some(text)),
                             _ => {}
                         }
                     }
@@ -7313,12 +7401,202 @@ mod perf_tests {
             }
         }
         // Full cluster at default width, compact at 610,
-        // essentials only at 400.
+        // essentials + overflow at 400.
         assert_eq!(App::top_buttons_for(1180.0, false).len(), 9);
         assert_eq!(top_cluster_width(1180.0), 664.0);
         assert_eq!(App::top_buttons_for(610.0, false).len(), 9);
         assert_eq!(top_cluster_width(610.0), 378.0);
-        assert_eq!(App::top_buttons_for(400.0, false).len(), 4);
+        assert_eq!(App::top_buttons_for(400.0, false).len(), 5);
+        assert_eq!(top_cluster_width(400.0), 210.0);
+    }
+
+    #[test]
+    fn chief2041_overflow_button_only_below_520() {
+        // #1333: below 520px the five hidden top actions move
+        // behind a visible overflow ("More") button; at/above
+        // 520px every action is its own button and there is no
+        // overflow button. Visible + hidden always cover all
+        // nine actions exactly once.
+        let all = [
+            "settings",
+            "terminal",
+            "dual",
+            "preview",
+            "theme",
+            "view-gallery",
+            "view-columns",
+            "view-grid",
+            "view-list",
+        ];
+        for rtl in [false, true] {
+            for w in [320.0, 400.0, 480.0, 519.0] {
+                let buttons = App::top_buttons_for(w, rtl);
+                let visible: Vec<&str> = buttons.iter().map(|(id, _)| *id).collect();
+                assert!(
+                    visible.contains(&"overflow"),
+                    "no overflow button rtl={rtl} w={w}: {visible:?}"
+                );
+                assert_eq!(
+                    crate::features::top_hidden_ids(w),
+                    crate::features::TOP_OVERFLOW_IDS.as_slice()
+                );
+                for id in all {
+                    let shown = visible.contains(&id);
+                    let hidden = crate::features::top_hidden_ids(w).contains(&id);
+                    assert!(shown ^ hidden, "{id} shown={shown} hidden={hidden} w={w}");
+                }
+                // Cluster reserve matches the drawn buttons.
+                let span: f32 = buttons.iter().map(|(_, r)| r.width() + 6.0).sum();
+                assert_eq!(span, top_cluster_width(w), "rtl={rtl} w={w}");
+            }
+            for w in [520.0, 610.0, 700.0, 1180.0] {
+                let buttons = App::top_buttons_for(w, rtl);
+                assert_eq!(buttons.len(), 9, "rtl={rtl} w={w}");
+                assert!(
+                    buttons.iter().all(|(id, _)| *id != "overflow"),
+                    "overflow button at/above 520px rtl={rtl} w={w}"
+                );
+                assert!(crate::features::top_hidden_ids(w).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn chief2041_overflow_menu_lists_exactly_hidden_actions() {
+        // The menu carries exactly the hidden actions (same
+        // ids as the buttons, so menu_action runs the same
+        // toggles), with checked state mirroring the buttons,
+        // and follows the shared menu conventions: Esc and
+        // outside click dismiss, Enter activates.
+        let mut app = App::new();
+        app.view = ViewMode::Gallery;
+        app.preview_open = true;
+        app.dual = false;
+        let entries = app.top_overflow_entries();
+        let ids: Vec<&str> = entries
+            .iter()
+            .map(|e| match e {
+                MenuEntry::Item(item) => item.id,
+                _ => panic!("overflow menu has a non-item entry"),
+            })
+            .collect();
+        assert_eq!(ids, crate::features::TOP_OVERFLOW_IDS);
+        let checked: Vec<bool> = entries
+            .iter()
+            .map(|e| match e {
+                MenuEntry::Item(item) => item.checked,
+                _ => unreachable!(),
+            })
+            .collect();
+        // preview on, dual off, terminal closed, columns off,
+        // gallery current.
+        assert_eq!(checked, [true, false, false, false, true]);
+
+        // Keyboard/AT path (no text measurer): menu opens
+        // on-window at 400px and Esc dismisses it.
+        app.win_w = 400.0;
+        app.open_top_overflow_menu(400.0, 600.0, None);
+        let menu = app.menu.as_mut().expect("overflow menu opened");
+        let bounds = menu.bounds();
+        assert!(
+            bounds.left() >= 0.0 && bounds.right() <= 400.0 && bounds.top() >= 0.0,
+            "menu off-window: {bounds:?}"
+        );
+        assert_eq!(menu.handle_key(MenuKey::Escape), MenuOutcome::Dismissed);
+        app.menu = None;
+        // Outside click dismisses; Enter activates the first
+        // (highlighted) hidden action.
+        app.open_top_overflow_menu(400.0, 600.0, None);
+        let menu = app.menu.as_mut().expect("overflow menu reopened");
+        assert_eq!(
+            menu.mouse_click(Point::new(4.0, 590.0)),
+            MenuOutcome::Dismissed
+        );
+        app.menu = None;
+        app.open_top_overflow_menu(400.0, 600.0, None);
+        let menu = app.menu.as_mut().expect("overflow menu reopened");
+        assert_eq!(
+            menu.handle_key(MenuKey::Enter),
+            MenuOutcome::Activated("preview")
+        );
+        app.menu = None;
+        // At/above 520px there is no overflow button to open.
+        app.open_top_overflow_menu(610.0, 600.0, None);
+        assert!(app.menu.is_none());
+    }
+
+    #[test]
+    fn chief2041_header_and_hidden_pill_never_overlap() {
+        // #1333: at very narrow widths the list header (column
+        // spans, Name label, view hint) must not run under the
+        // Hidden pill, in either direction, with the default
+        // or the full seven-column layout.
+        use crabby_core::detail_columns::{ColumnLayout, DetailColumn};
+        let header_y = TABS_H + TOOLBAR_H;
+        for rtl in [false, true] {
+            for w in [400.0, 480.0, 610.0] {
+                // Sidebar collapsed below 760px: listing spans
+                // the full window width.
+                let (list_x, right) = (sidebar_w(w), w);
+                assert_eq!(list_x, 0.0);
+                let pill = hidden_rect_for(right, list_x, rtl);
+                for layout in [ColumnLayout::default(), {
+                    let mut full = ColumnLayout::default();
+                    for column in DetailColumn::ALL {
+                        full.set_visible(column, true);
+                    }
+                    full
+                }] {
+                    let spans =
+                        layout.spans(list_x, right, explorer_depth::COLUMN_PILL_RESERVE, rtl);
+                    for span in &spans {
+                        let rect = Rect::new(span.x, header_y, span.width, HEADER_H);
+                        assert!(
+                            !rect.intersects(pill),
+                            "column {:?} under pill rtl={rtl} w={w}: {rect:?} vs {pill:?}",
+                            span.column
+                        );
+                        // The fitted label (offset + budget)
+                        // stays inside its span.
+                        let is_name = span.column == DetailColumn::Name;
+                        let budget = column_header_label_budget(span.width, is_name);
+                        let label_rect = if is_name && !rtl {
+                            Rect::new(span.x + 58.0, header_y, budget, HEADER_H)
+                        } else if is_name {
+                            Rect::new(span.right() - 58.0 - budget, header_y, budget, HEADER_H)
+                        } else {
+                            Rect::new(span.x + 8.0, header_y, budget, HEADER_H)
+                        };
+                        // Labels only draw with >=12px budget
+                        // (clipped-away spans draw nothing).
+                        if budget >= 12.0 {
+                            assert!(
+                                label_rect.left() >= span.x - 0.5
+                                    && label_rect.right() <= span.right() + 0.5,
+                                "label escapes span rtl={rtl} w={w}: {label_rect:?} vs {span:?}"
+                            );
+                            assert!(!label_rect.intersects(pill));
+                        }
+                    }
+                }
+                // View-hint region clears the Hidden pill; the
+                // archive/network label region clears the wider
+                // Close/Disconnect pill.
+                let hint =
+                    header_text_rect(list_x, right, explorer_depth::COLUMN_PILL_RESERVE, rtl);
+                assert!(
+                    !hint.intersects(pill),
+                    "hint under pill rtl={rtl} w={w}: {hint:?} vs {pill:?}"
+                );
+                assert!(hint.width() > 100.0, "hint region unusable w={w}");
+                let close_pill = Rect::new(right - 116.0, header_y + 6.0, 104.0, 26.0);
+                let label = header_text_rect(list_x, right, 128.0, false);
+                assert!(
+                    !label.intersects(close_pill),
+                    "label under close pill w={w}"
+                );
+            }
+        }
     }
 
     #[test]

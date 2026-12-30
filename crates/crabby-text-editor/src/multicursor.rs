@@ -817,11 +817,7 @@ impl MultiCursor {
 }
 
 fn clamp_boundary(text: &str, offset: usize) -> usize {
-    let mut o = offset.min(text.len());
-    while o > 0 && !text.is_char_boundary(o) {
-        o -= 1;
-    }
-    o
+    foundation::text::clamp_boundary(text, offset)
 }
 
 /// Multi-cursor horizontal steps are grapheme steps, like
@@ -1490,15 +1486,10 @@ mod proof_tests {
     struct Rng(u64);
     impl Rng {
         fn next(&mut self) -> u64 {
-            let mut x = self.0;
-            x ^= x >> 12;
-            x ^= x << 25;
-            x ^= x >> 27;
-            self.0 = x;
-            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            foundation::checksum::xorshift64star_next(&mut self.0)
         }
         fn below(&mut self, n: usize) -> usize {
-            (self.next() % n.max(1) as u64) as usize
+            foundation::checksum::below_max1(self.next(), n)
         }
     }
 

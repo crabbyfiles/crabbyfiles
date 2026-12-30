@@ -656,7 +656,16 @@ const STRINGS: &[(&str, [&str; 5])] = &[
     ("select_tabs_hint", ["Ctrl+click selects more tabs; Shift+click selects a range", "Ctrl+clic selecciona más pestañas; Mayús+clic selecciona un rango", "Ctrl+clic sélectionne plus d'onglets ; Maj+clic sélectionne une plage", "Strg+Klick wählt weitere Tabs; Umschalt+Klick wählt einen Bereich", "Ctrl+نقر يحدد المزيد؛ Shift+نقر يحدد نطاقًا"]),
 ];
 
-fn catalog() -> MessageCatalog {
+/// The chrome catalog, built once. `tr` runs per label per
+/// paint; rebuilding 140 keys x 5 locales (700 hash inserts
+/// plus plural forms) on every call made each label lookup
+/// allocate a whole catalog.
+fn catalog() -> &'static MessageCatalog {
+    static CATALOG: std::sync::OnceLock<MessageCatalog> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(build_catalog)
+}
+
+fn build_catalog() -> MessageCatalog {
     let mut catalog = MessageCatalog::new("en");
     for (key, values) in STRINGS {
         for ((locale, _), value) in LANGUAGES.iter().zip(values.iter()) {
@@ -957,5 +966,18 @@ mod tests {
         for (key, values) in STRINGS {
             assert!(values.iter().all(|v| !v.is_empty()), "{key}");
         }
+    }
+
+    #[test]
+    fn chief0641b_catalog_built_once_and_stable() {
+        // Same catalog instance across calls (no per-label
+        // rebuild), and lookups stay correct per locale.
+        assert!(std::ptr::eq(catalog(), catalog()));
+        for _ in 0..50 {
+            assert_eq!(tr(&Locale::parse("es"), "history"), "Historial");
+            assert_eq!(tr(&Locale::english(), "history"), "History");
+        }
+        assert_eq!(tabs_label(&Locale::english(), 1), "1 tab");
+        assert_eq!(tabs_label(&Locale::english(), 3), "3 tabs");
     }
 }

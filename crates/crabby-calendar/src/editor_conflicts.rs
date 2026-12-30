@@ -138,6 +138,20 @@ pub fn assess_proposed(
     let from = DateTime::midnight(proposed.start.date).add_days(-1);
     let to = proposed.end.add_days(i64::from(config.search_days) + 2);
     let planner_events = planner_events_from_store(store, from, to);
+    // Proposed attendees ASCII-folded once: membership in
+    // this set is exactly `eq_ignore_ascii_case` against
+    // the list, without rescanning it per stored attendee
+    // and per free-busy span.
+    let proposed_attendees: std::collections::HashSet<String> = proposed
+        .attendees
+        .iter()
+        .map(|a| a.to_ascii_lowercase())
+        .collect();
+    // First attendees list per event id, built lazily on
+    // the first conflict: a linear find over every stored
+    // event per conflicting occurrence was quadratic in
+    // occurrences x events.
+    let mut attendees_by_event: Option<std::collections::HashMap<&str, &[String]>> = None;
 
     for occ in &planner_events {
         if Some(occ.event_id.as_str()) == proposed.exclude_event_id.as_deref() {
@@ -153,14 +167,22 @@ pub fn assess_proposed(
         if overlap <= 0 {
             continue;
         }
-        let shared_attendees: Vec<String> = store
-            .events
-            .iter()
-            .find(|e| e.id == occ.event_id)
-            .map(|e| {
-                e.attendees
+        let attendees_by_event = attendees_by_event.get_or_insert_with(|| {
+            let mut by_id: std::collections::HashMap<&str, &[String]> =
+                std::collections::HashMap::with_capacity(store.events.len());
+            for event in &store.events {
+                by_id
+                    .entry(event.id.as_str())
+                    .or_insert(event.attendees.as_slice());
+            }
+            by_id
+        });
+        let shared_attendees: Vec<String> = attendees_by_event
+            .get(occ.event_id.as_str())
+            .map(|attendees| {
+                attendees
                     .iter()
-                    .filter(|a| proposed.attendees.iter().any(|p| p.eq_ignore_ascii_case(a)))
+                    .filter(|a| proposed_attendees.contains(&a.to_ascii_lowercase()))
                     .cloned()
                     .collect()
             })
@@ -182,10 +204,7 @@ pub fn assess_proposed(
         .sort_by_key(|c| (c.start, c.title.clone()));
 
     for (attendee, start, end) in attendee_freebusy {
-        if proposed
-            .attendees
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case(attendee))
+        if proposed_attendees.contains(&attendee.to_ascii_lowercase())
             && overlap_minutes(proposed.start, proposed.end, *start, *end) > 0
         {
             assessment
@@ -195,8 +214,13 @@ pub fn assess_proposed(
     }
 
     if assessment.has_conflicts() && !proposed.all_day {
-        assessment.suggestions =
-            suggest_slots(&planner_events, proposed, attendee_freebusy, config);
+        assessment.suggestions = suggest_slots(
+            &planner_events,
+            proposed,
+            &proposed_attendees,
+            attendee_freebusy,
+            config,
+        );
         if assessment.suggestions.is_empty() {
             assessment.note = format!(
                 "no free working-hours slot of this duration in the next {} day(s)",
@@ -213,6 +237,7 @@ pub fn assess_proposed(
 fn suggest_slots(
     planner_events: &[PlannerEvent],
     proposed: &ProposedEvent,
+    proposed_attendees: &std::collections::HashSet<String>,
     attendee_freebusy: &[(String, DateTime, DateTime)],
     config: &ConflictPlannerConfig,
 ) -> Vec<SlotSuggestion> {
@@ -235,11 +260,7 @@ fn suggest_slots(
     // Attendee busy spans block slots too: inject as pinned
     // busy events so the engine routes around them.
     for (i, (attendee, start, end)) in attendee_freebusy.iter().enumerate() {
-        if proposed
-            .attendees
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case(attendee))
-        {
+        if proposed_attendees.contains(&attendee.to_ascii_lowercase()) {
             events.push(PlannerEvent {
                 event_id: format!("__attendee_busy_{i}__"),
                 calendar_id: String::new(),
@@ -346,6 +367,40 @@ mod tests {
         assert!(
             !assess_proposed(&store, &free, &[], &ConflictPlannerConfig::default()).has_conflicts()
         );
+    }
+
+    #[test]
+    fn shared_attendees_case_insensitive_first_event_wins() {
+        // Shared attendees keep the stored event's order
+        // and duplicates, match ASCII-case-insensitively,
+        // and a duplicate event id resolves to the first
+        // stored event, as the old linear find did.
+        let mut first = event("1", "Standup", dt(15, 9, 30), dt(15, 10, 30));
+        first.attendees = vec![
+            "MAYA@example.com".into(),
+            "sam@example.com".into(),
+            "maya@example.com".into(),
+        ];
+        let mut second = event("1", "Standup copy", dt(15, 9, 30), dt(15, 10, 30));
+        second.attendees = vec!["other@example.com".into()];
+        let store = store_with(vec![first, second]);
+        let assessment = assess_proposed(
+            &store,
+            &proposed(dt(15, 10, 0), dt(15, 11, 0)),
+            &[("Maya@Example.com".into(), dt(15, 10, 0), dt(15, 12, 0))],
+            &ConflictPlannerConfig::default(),
+        );
+        assert_eq!(assessment.conflicts.len(), 2);
+        for hit in &assessment.conflicts {
+            assert_eq!(
+                hit.shared_attendees,
+                vec![
+                    "MAYA@example.com".to_string(),
+                    "maya@example.com".to_string()
+                ]
+            );
+        }
+        assert_eq!(assessment.attendee_busy.len(), 1);
     }
 
     #[test]

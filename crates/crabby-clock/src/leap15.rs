@@ -70,7 +70,7 @@ fn bounded_unix15(unix: i64) -> bool {
 }
 
 fn finite_in15(value: f64, lo: f64, hi: f64) -> bool {
-    value.is_finite() && value >= lo && value <= hi
+    foundation::text::finite_in(value, lo, hi)
 }
 
 /// One Neumaier (improved Kahan) compensated-addition
@@ -81,17 +81,8 @@ fn finite_in15(value: f64, lo: f64, hi: f64) -> bool {
 /// (proof 36). A non-finite total keeps the plain sum's
 /// overflow behaviour instead of poisoning the
 /// compensation with NaN.
-fn compensated_add15((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
-    let total = sum + x;
-    if !total.is_finite() {
-        return (total, 0.0);
-    }
-    let error = if sum.abs() >= x.abs() {
-        (sum - total) + x
-    } else {
-        (x - total) + sum
-    };
-    (total, compensation + error)
+fn compensated_add15(pair: (f64, f64), x: f64) -> (f64, f64) {
+    foundation::checksum::compensated_add_finite(pair, x)
 }
 
 /// Compensated sum of an iterator of terms (proof 36).
@@ -101,12 +92,7 @@ fn compensated_sum15(terms: impl Iterator<Item = f64>) -> f64 {
 }
 
 fn norm360_15(deg: f64) -> f64 {
-    let d = deg % 360.0;
-    if d < 0.0 {
-        d + 360.0
-    } else {
-        d
-    }
+    foundation::checksum::norm360(deg)
 }
 
 fn norm180_15(deg: f64) -> f64 {
@@ -2233,7 +2219,7 @@ pub fn oncalendar_next15(text: &str, after_unix: i64, offset_min: i32) -> Option
 // ---------------------------------------------------------------------
 
 fn valid_civil15(date: CivilDate) -> bool {
-    CivilDate::new(date.year, date.month, date.day) == Some(date)
+    crate::time::valid_civil_date(date)
 }
 
 /// Day count (days since 1970-01-01) of a Julian Day Number.

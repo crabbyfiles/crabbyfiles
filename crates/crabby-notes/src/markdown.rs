@@ -24,6 +24,8 @@
 //! canonical serializer: parse -> serialize -> parse is stable
 //! and serialize is idempotent on its own output.
 
+use crate::textfold::char_count_exceeds;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Span {
     pub text: String,
@@ -231,7 +233,7 @@ fn decode_scheme_entities(src: &str) -> String {
 /// embedded tab/newline, HTML entities in the scheme) are
 /// seen through before the decision.
 pub fn is_safe_link_target(href: &str) -> bool {
-    if href.chars().count() > MAX_LINK_DEST_CHARS {
+    if char_count_exceeds(href, MAX_LINK_DEST_CHARS) {
         return false;
     }
     if href
@@ -369,15 +371,14 @@ fn parse_inline_depth(src: &str, depth: usize, refs: &ReferenceDefs) -> Vec<Span
     // An emphasis delimiter escaped by an odd run of
     // backslashes (`\_`, `\*`, `\~`) is literal text and
     // must not close an emphasis span.
-    let is_escaped = |idx: usize| -> bool {
-        let mut backslashes = 0usize;
-        let mut j = idx;
-        while j > 0 && chars[j - 1] == '\\' {
-            backslashes += 1;
-            j -= 1;
-        }
-        backslashes % 2 == 1
-    };
+    // Escaped-ness in one pass: recounting the backslash
+    // run per delimiter was quadratic on a long run
+    // followed by many delimiters.
+    let mut escaped = vec![false; chars.len()];
+    for idx in 1..chars.len() {
+        escaped[idx] = chars[idx - 1] == '\\' && !escaped[idx - 1];
+    }
+    let is_escaped = |idx: usize| -> bool { escaped.get(idx).copied().unwrap_or(false) };
     for (idx, &c) in chars.iter().enumerate() {
         if matches!(c, ']' | ')' | '>' | '`' | '*' | '~' | '_') {
             if matches!(c, '*' | '~' | '_') && is_escaped(idx) {
@@ -391,6 +392,27 @@ fn parse_inline_depth(src: &str, depth: usize, refs: &ReferenceDefs) -> Vec<Span
             }
         }
     }
+    // Autolink precheck indexes: whitespace and `://`
+    // occurrence positions, so a `<` whose span cannot
+    // be an autolink is rejected by binary search
+    // instead of slicing and scanning the span (up to
+    // MAX_LINK_DEST_CHARS) per `<`.
+    let whitespace_positions: Vec<usize> = chars
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.is_whitespace())
+        .map(|(idx, _)| idx)
+        .collect();
+    let scheme_positions: Vec<usize> = chars
+        .windows(3)
+        .enumerate()
+        .filter(|(_, w)| *w == [':', '/', '/'])
+        .map(|(idx, _)| idx)
+        .collect();
+    let has_position_in = |list: &[usize], from: usize, to: usize| -> bool {
+        let at = list.partition_point(|&p| p < from);
+        list.get(at).is_some_and(|&p| p < to)
+    };
     // Paren matches, indexed once with a stack: a link
     // destination scan from each `](` rescanning to
     // end-of-text is quadratic on `[a]([a]([a](...` (every
@@ -399,23 +421,47 @@ fn parse_inline_depth(src: &str, depth: usize, refs: &ReferenceDefs) -> Vec<Span
     // match of the `(` after `]`, escaped parens skipped the
     // same way in both.
     let mut paren_match: std::collections::HashMap<usize, usize> = Default::default();
+    // Bracket matches the same way: `find_label_close`
+    // rescanned up to MAX_LABEL_CHARS per `[`, so a line
+    // of `[` repeated paid the cap per opener. The stack
+    // match of an opener is exactly the `]` that brings
+    // the local depth scan to zero (escaped brackets
+    // skipped identically); the length cap is then a
+    // distance check. Unescaped `>` positions likewise
+    // answer the angle-destination scan by binary
+    // search instead of rescanning up to
+    // MAX_LINK_DEST_CHARS per `[a](<`.
+    let mut bracket_match: std::collections::HashMap<usize, usize> = Default::default();
+    let mut angle_close_positions: Vec<usize> = Vec::new();
     {
-        let mut stack: Vec<usize> = Vec::new();
+        let mut paren_stack: Vec<usize> = Vec::new();
+        let mut bracket_stack: Vec<usize> = Vec::new();
         let mut i = 0usize;
         while i < chars.len() {
             match chars[i] {
                 '\\' if chars.get(i + 1).is_some_and(|c| c.is_ascii_punctuation()) => i += 1,
-                '(' => stack.push(i),
+                '(' => paren_stack.push(i),
                 ')' => {
-                    if let Some(open) = stack.pop() {
+                    if let Some(open) = paren_stack.pop() {
                         paren_match.insert(open, i);
                     }
                 }
+                '[' => bracket_stack.push(i),
+                ']' => {
+                    if let Some(open) = bracket_stack.pop() {
+                        bracket_match.insert(open, i);
+                    }
+                }
+                '>' => angle_close_positions.push(i),
                 _ => {}
             }
             i += 1;
         }
     }
+    let label_close = |opener: usize| -> Option<usize> {
+        let close = *bracket_match.get(&opener)?;
+        (close - opener - 1 <= MAX_LABEL_CHARS).then_some(close)
+    };
     let find = |from: usize, delim: &[char]| -> Option<usize> {
         let list = match delim {
             [c] => positions.get(c)?,
@@ -458,10 +504,16 @@ fn parse_inline_depth(src: &str, depth: usize, refs: &ReferenceDefs) -> Vec<Span
         }
         // ![alt](src) / ![alt][ref] inline image (before links).
         if c == '!' && chars.get(i + 1) == Some(&'[') {
-            if let Some(close) = find_label_close(&chars, i + 2) {
-                if let Some((dest, _title, end)) =
-                    link_destination(&chars, close, &slice(i + 2, close), refs, &paren_match)
-                {
+            if let Some(close) = label_close(i + 1) {
+                if let Some((dest, _title, end)) = link_destination(
+                    &chars,
+                    close,
+                    &slice(i + 2, close),
+                    refs,
+                    &paren_match,
+                    &bracket_match,
+                    &angle_close_positions,
+                ) {
                     flush(&mut spans, &mut buf);
                     let alt = unescape_punct(&slice(i + 2, close));
                     match safe_dest(&dest) {
@@ -491,11 +543,23 @@ fn parse_inline_depth(src: &str, depth: usize, refs: &ReferenceDefs) -> Vec<Span
                     i += 1;
                     continue;
                 }
+                // Prechecks on the indexes: slicing and
+                // scanning the span per `<` was quadratic
+                // on repeated `<... >` segments that fail
+                // only at the whitespace/scheme check.
+                let mailto = chars[i + 1..end].starts_with(&['m', 'a', 'i', 'l', 't', 'o', ':']);
+                if !mailto && !has_position_in(&scheme_positions, i + 1, end.saturating_sub(2)) {
+                    buf.push(c);
+                    i += 1;
+                    continue;
+                }
+                if has_position_in(&whitespace_positions, i + 1, end) {
+                    buf.push(c);
+                    i += 1;
+                    continue;
+                }
                 let inner = slice(i + 1, end);
-                if (inner.contains("://") || inner.starts_with("mailto:"))
-                    && !inner.contains(char::is_whitespace)
-                    && is_safe_link_target(&inner)
-                {
+                if is_safe_link_target(&inner) {
                     flush(&mut spans, &mut buf);
                     spans.push(Span {
                         text: inner.clone(),
@@ -637,7 +701,33 @@ fn parse_inline_depth(src: &str, depth: usize, refs: &ReferenceDefs) -> Vec<Span
                 // A wiki target is a note title (short field);
                 // slicing to a distant `]]` per `[[` is
                 // quadratic on `[[#[[#...]]`.
-                if end > i + 2 && end - i - 2 <= MAX_WIKI_LINK_CHARS {
+                // Target-empty precheck on the chars:
+                // slicing the whole inner span per `[[`
+                // was quadratic on `[[|[[|...]]` shapes
+                // whose target is empty and which therefore
+                // never consume the span. The target is the
+                // text before the first `|` (including the
+                // table-escaped `\|`, which the replace
+                // below turns into a separator) or `#`,
+                // trimmed; it is empty iff only whitespace
+                // precedes that separator.
+                let target_nonempty = {
+                    let mut nonempty = false;
+                    let mut k = i + 2;
+                    while k < end {
+                        match chars[k] {
+                            '|' | '#' => break,
+                            '\\' if chars.get(k + 1) == Some(&'|') => break,
+                            c if !c.is_whitespace() => {
+                                nonempty = true;
+                                break;
+                            }
+                            _ => k += 1,
+                        }
+                    }
+                    nonempty
+                };
+                if end > i + 2 && end - i - 2 <= MAX_WIKI_LINK_CHARS && target_nonempty {
                     let inner = slice(i + 2, end).replace("\\|", "|");
                     let (target_part, alias) = match inner.split_once('|') {
                         Some((t, a)) => (t, Some(a.trim().to_string())),
@@ -666,11 +756,17 @@ fn parse_inline_depth(src: &str, depth: usize, refs: &ReferenceDefs) -> Vec<Span
         }
         // [label](url) / [label][ref] / [label][] / [label]
         if c == '[' {
-            if let Some(close) = find_label_close(&chars, i + 1) {
+            if let Some(close) = label_close(i) {
                 if close > i + 1 {
-                    if let Some((dest, _title, end)) =
-                        link_destination(&chars, close, &slice(i + 1, close), refs, &paren_match)
-                    {
+                    if let Some((dest, _title, end)) = link_destination(
+                        &chars,
+                        close,
+                        &slice(i + 1, close),
+                        refs,
+                        &paren_match,
+                        &bracket_match,
+                        &angle_close_positions,
+                    ) {
                         flush(&mut spans, &mut buf);
                         let label = unescape_punct(&slice(i + 1, close));
                         match safe_dest(&dest) {
@@ -708,33 +804,27 @@ fn link_destination(
     label: &str,
     refs: &ReferenceDefs,
     paren_match: &std::collections::HashMap<usize, usize>,
+    bracket_match: &std::collections::HashMap<usize, usize>,
+    angle_close_positions: &[usize],
 ) -> Option<(String, Option<String>, usize)> {
     let slice = |a: usize, b: usize| -> String { chars[a..b].iter().collect() };
     match chars.get(close + 1) {
         Some('(') => {
             let end = if chars.get(close + 2) == Some(&'<') {
-                // Angle form: cap the `>` scan. A longer
-                // angle destination is already rejected as a
+                // Angle form: the first unescaped `>` past
+                // the `<`, by binary search over the
+                // precomputed positions. A longer angle
+                // destination is already rejected as a
                 // link target (MAX_LINK_DEST_CHARS) and no
-                // title fits inside `<>`, while an uncapped
-                // scan is quadratic on `[a](<[a](<...`.
+                // title fits inside `<>`, while rescanning
+                // to the cap per `[a](<` was quadratic.
                 let start = close + 2;
-                let mut i = start + 1;
-                let mut found = None;
-                while i < chars.len() && i - start <= MAX_LINK_DEST_CHARS + 2 {
-                    match chars[i] {
-                        '\\' if chars.get(i + 1).is_some_and(|c| c.is_ascii_punctuation()) => {
-                            i += 1
-                        }
-                        '>' => {
-                            found = (chars.get(i + 1) == Some(&')')).then_some(i + 1);
-                            break;
-                        }
-                        _ => {}
-                    }
-                    i += 1;
+                let at = angle_close_positions.partition_point(|&p| p <= start);
+                let gt = *angle_close_positions.get(at)?;
+                if gt - start > MAX_LINK_DEST_CHARS + 2 {
+                    return None;
                 }
-                found?
+                (chars.get(gt + 1) == Some(&')')).then_some(gt + 1)?
             } else {
                 // Plain form: the precomputed stack match of
                 // the `(` — same `)` the rescanning
@@ -745,7 +835,10 @@ fn link_destination(
             Some((dest, title, end + 1))
         }
         Some('[') => {
-            let ref_close = find_label_close(chars, close + 2)?;
+            let ref_close = *bracket_match.get(&(close + 1))?;
+            if ref_close - close - 2 > MAX_LABEL_CHARS {
+                return None;
+            }
             let raw_ref = slice(close + 2, ref_close);
             let key = normalize_ref_label(if raw_ref.trim().is_empty() {
                 label
@@ -1593,8 +1686,17 @@ pub fn excerpt(src: &str, max_chars: usize) -> String {
         .map(|b| b.plain_text())
         .find(|t| !t.trim().is_empty())
         .unwrap_or_default();
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.chars().count() <= max_chars {
+    // Stream the whitespace-collapse instead of collecting a
+    // Vec of words, and stop counting at the cap.
+    let mut collapsed = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    let text = collapsed;
+    if !char_count_exceeds(&text, max_chars) {
         return text;
     }
     let cut: String = text.chars().take(max_chars.saturating_sub(1)).collect();
@@ -1626,6 +1728,15 @@ mod tests {
             "<".repeat(50_000) + ">",
             "[[#".repeat(25_000) + "]]",
             "`".repeat(50_000),
+            // Failed label/angle/autolink/wiki scans whose
+            // caps multiplied per opener (chief1011):
+            // bracket/angle matches and autolink/wiki
+            // prechecks are indexed, not rescanned.
+            "[".repeat(50_000) + &"]".repeat(50_000),
+            "[a](<".repeat(20_000) + ">",
+            "<https://example.com/a b>".repeat(5_000),
+            "[[|".repeat(20_000) + "]]",
+            "\\".repeat(50_000) + &"*".repeat(50_000),
             "h ".repeat(25_000),
             "w ".repeat(25_000),
         ] {
@@ -1650,6 +1761,53 @@ mod tests {
         let sep = format!("|{}|", "---|".repeat(500));
         let blocks = parse_markdown(&format!("{header}\n{sep}\n| x |\n"));
         assert!(!matches!(blocks.first(), Some(Block::Table { .. })));
+    }
+
+    #[test]
+    fn chief1011_indexed_label_angle_autolink_semantics() {
+        // Nested/escaped labels resolve through the
+        // bracket-match index exactly as the depth scan
+        // did, including the label length cap.
+        let spans = parse_inline("[a [b] c](https://example.com) and [x\\]y](https://e.example)");
+        let links: Vec<(&str, &str)> = spans
+            .iter()
+            .filter_map(|s| s.link.as_deref().map(|l| (s.text.as_str(), l)))
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                ("a [b] c", "https://example.com"),
+                ("x]y", "https://e.example")
+            ]
+        );
+        let long_label = format!("[{}](https://example.com)", "a".repeat(MAX_LABEL_CHARS + 1));
+        // Over-cap label is not a link (the bare URL after
+        // `(` still autolinks as itself, as before).
+        assert!(parse_inline(&long_label)
+            .iter()
+            .all(|s| s.link.is_none() || s.text == "https://example.com"));
+        let at_cap = format!("[{}](https://example.com)", "a".repeat(MAX_LABEL_CHARS));
+        assert!(parse_inline(&at_cap).iter().any(|s| s.link.is_some()));
+        // Angle destinations with spaces/parens, escaped
+        // angle bracket, and a non-`)` after `>` failing.
+        let spans = parse_inline("![map](<attachments/map (2).png>)");
+        assert_eq!(spans[0].link.as_deref(), Some("attachments/map (2).png"));
+        assert!(spans[0].image);
+        let spans = parse_inline("[a](<b\\>c.png>)");
+        assert_eq!(spans[0].link.as_deref(), Some("b>c.png"));
+        assert!(parse_inline("[a](<b.png> x)")
+            .iter()
+            .all(|s| s.link.is_none()));
+        // Autolinks: scheme/mailto succeed, whitespace or
+        // no scheme stays literal.
+        let spans = parse_inline("<https://example.com> <mailto:a@b.example> <not a link> <plain>");
+        let links: Vec<&str> = spans.iter().filter_map(|s| s.link.as_deref()).collect();
+        assert_eq!(links, vec!["https://example.com", "mailto:a@b.example"]);
+        // Wiki empty-target shapes stay literal; a real
+        // target after them still links.
+        let spans = parse_inline("[[|alias]] [[#head]] [[Beta]]");
+        let links: Vec<&str> = spans.iter().filter_map(|s| s.link.as_deref()).collect();
+        assert_eq!(links, vec!["note:Beta"]);
     }
 
     #[test]
@@ -2072,12 +2230,7 @@ mod tests {
             "|pipe| ",
         ];
         let mut state: u64 = 0x8490_2026_1221;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut next = move || foundation::checksum::xorshift64_next(&mut state);
         for case in 0..64 {
             let mut src = String::new();
             if case % 4 == 0 {

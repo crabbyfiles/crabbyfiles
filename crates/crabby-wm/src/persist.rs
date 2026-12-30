@@ -96,15 +96,7 @@ fn parse_id(s: &str) -> Option<u64> {
 }
 
 fn canon_i64(s: &str) -> Option<i64> {
-    let digits = s.strip_prefix('-').unwrap_or(s);
-    if digits.is_empty()
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-        || (digits.len() > 1 && digits.starts_with('0'))
-        || s == "-0"
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_i64_option(s)
 }
 
 fn canon_i32(s: &str) -> Option<i32> {
@@ -354,7 +346,11 @@ pub fn serialize_wm(wm: &Wm) -> String {
             bool_tag(w.urgent)
         ));
     }
-    if let Some(f) = wm.focused.filter(|id| win_ids.contains(id)) {
+    // Hash membership (chief1141): scanning the emitted
+    // window Vec per MRU/z entry was 8192 x 1024 compares
+    // on a forged model.
+    let win_set: std::collections::HashSet<u64> = win_ids.iter().copied().collect();
+    if let Some(f) = wm.focused.filter(|id| win_set.contains(id)) {
         out.push_str(&format!("focused\t{f}\n"));
     }
     let ids = |v: &[u64]| {
@@ -362,7 +358,7 @@ pub fn serialize_wm(wm: &Wm) -> String {
         v.iter()
             .take(8192)
             .copied()
-            .filter(|id| win_ids.contains(id) && emitted.insert(*id))
+            .filter(|id| win_set.contains(id) && emitted.insert(*id))
             .take(MAX_RESTORED_WINDOWS)
             .map(|i| i.to_string())
             .collect::<Vec<_>>()
@@ -445,6 +441,10 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     // Singleton records: first wins; an appended duplicate must
     // not override policy/layout/focus/order, and is counted.
     let mut seen_singleton: Vec<&str> = Vec::new();
+    // Accepted window ids (chief1141): duplicate check
+    // was a linear scan per window record, quadratic at
+    // the 1024-window restore cap.
+    let mut accepted_window_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
 
     let all_lines: Vec<&str> = lines.collect();
     if all_lines.len() > 8192 {
@@ -679,7 +679,7 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                     report.dropped_lines += 1;
                     continue;
                 }
-                if wm.windows.iter().any(|w| w.id == id) {
+                if accepted_window_ids.contains(&id) {
                     report.duplicate_ids += 1;
                     continue;
                 }
@@ -704,6 +704,7 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
                         report.clamped_values += 1;
                     }
                 }
+                accepted_window_ids.insert(id);
                 wm.windows.push(Window {
                     id,
                     title,
@@ -784,13 +785,15 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     // kind is internally unique. Keep the first occurrence in
     // workspace -> monitor -> window order, drop later ones.
     {
-        let mut seen: Vec<u64> = Vec::new();
+        // Hash membership (chief1141): Vec contains per
+        // record was quadratic at the restore caps.
+        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut keep = |id: u64, report: &mut RestoreReport| {
             if seen.contains(&id) {
                 report.duplicate_ids += 1;
                 false
             } else {
-                seen.push(id);
+                seen.insert(id);
                 true
             }
         };
@@ -882,10 +885,15 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
         }
     }
     let win_ids: Vec<u64> = wm.windows.iter().map(|w| w.id).collect();
+    // Hash membership (chief1141): Vec contains per
+    // MRU/z entry and per appended window was quadratic
+    // at the restore caps (2048 refs x 1024 windows).
+    let win_set: std::collections::HashSet<u64> = win_ids.iter().copied().collect();
     let clean_ids = |ids: Vec<u64>, report: &mut RestoreReport| -> Vec<u64> {
         let mut out: Vec<u64> = Vec::new();
+        let mut kept: std::collections::HashSet<u64> = std::collections::HashSet::new();
         for id in ids {
-            if win_ids.contains(&id) && !out.contains(&id) {
+            if win_set.contains(&id) && kept.insert(id) {
                 out.push(id);
             } else {
                 report.dropped_refs += 1;
@@ -899,12 +907,14 @@ pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     // and in the MRU. Each append is a repair and counted:
     // blanked/truncated mru/z lists while windows exist are
     // damage, never a clean restore.
+    let mut in_z: std::collections::HashSet<u64> = wm.z_order.iter().copied().collect();
+    let mut in_mru: std::collections::HashSet<u64> = wm.mru.iter().copied().collect();
     for id in &win_ids {
-        if !wm.z_order.contains(id) {
+        if in_z.insert(*id) {
             wm.z_order.push(*id);
             report.dropped_refs += 1;
         }
-        if !wm.mru.contains(id) {
+        if in_mru.insert(*id) {
             wm.mru.push(*id);
             report.dropped_refs += 1;
         }
@@ -997,7 +1007,16 @@ pub(crate) fn refuse_symlinked_ancestors(path: &Path) -> std::io::Result<()> {
 /// there and the mode checks still apply.
 #[cfg(unix)]
 fn effective_uid() -> Option<u32> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    // Bounded single-open read: /proc/self/status is a few
+    // KiB; never slurp a pathological host file whole, and
+    // refuse truncated content rather than guess the uid.
+    let bytes = foundation::fs::read_bytes_bounded(
+        std::path::Path::new("/proc/self/status"),
+        64 * 1024,
+        true,
+    )
+    .ok()??;
+    let status = String::from_utf8(bytes).ok()?;
     status.lines().find_map(|l| {
         l.strip_prefix("Uid:")
             .and_then(|rest| rest.split_whitespace().nth(1))
@@ -1435,6 +1454,12 @@ pub fn load_wm(path: &Path) -> (Wm, RestoreReport) {
                 if md.mode() & 0o022 != 0 {
                     return corrupt();
                 }
+                // Hardlinked, like the save/render destination
+                // refusal: another name for this inode means
+                // someone else is steering the session path.
+                if md.nlink() != 1 {
+                    return corrupt();
+                }
                 // Owner check where the effective uid is
                 // readable without libc (/proc on Linux);
                 // elsewhere the mode check still applies.
@@ -1498,8 +1523,10 @@ pub fn workspace_overview(wm: &Wm) -> Vec<WorkspaceCard> {
     let focused = wm
         .focused
         .and_then(|id| windows.iter().find(|w| w.id == id));
+    let mut seen_ws: std::collections::HashSet<u64> = std::collections::HashSet::new();
     wm.workspaces
         .iter()
+        .filter(|ws| seen_ws.insert(ws.id))
         .take(MAX_WORKSPACES)
         .map(|ws| {
             let (window_count, urgent_count) = counts.get(&ws.id).copied().unwrap_or_default();
@@ -1534,8 +1561,13 @@ pub fn alt_tab_filter(wm: &Wm, query: &str) -> Vec<u64> {
     // label the user actually sees. Inputs are capped
     // before the walk and lookups go through an index.
     let windows = &wm.windows[..wm.windows.len().min(8192)];
-    let win_by_id: std::collections::HashMap<u64, &Window> =
-        windows.iter().map(|w| (w.id, w)).collect();
+    // First record wins for a duplicated id, as everywhere
+    // else in the model; `collect` let the last twin's
+    // title/app decide the match for the shared id.
+    let mut win_by_id: std::collections::HashMap<u64, &Window> = std::collections::HashMap::new();
+    for w in windows {
+        win_by_id.entry(w.id).or_insert(w);
+    }
     let mut seen = std::collections::HashSet::new();
     wm.mru
         .iter()
@@ -1548,7 +1580,7 @@ pub fn alt_tab_filter(wm: &Wm, query: &str) -> Vec<u64> {
                     || sanitize_display_text(&w.title, MAX_TITLE_CHARS)
                         .to_lowercase()
                         .contains(&q)
-                    || sanitize_display_text(&w.app, MAX_TITLE_CHARS)
+                    || sanitize_display_text(&w.app, MAX_APP_CHARS)
                         .to_lowercase()
                         .contains(&q)
             }
@@ -1595,6 +1627,68 @@ mod tests {
         assert_eq!(back.windows.len(), wm.windows.len());
         assert_eq!(back.focused, wm.focused);
         assert_eq!(back.mru, wm.mru);
+    }
+
+    #[test]
+    fn chief1141_persist_at_caps_preserves_order_and_counts() {
+        // Serialize: 1024 windows, MRU/z padded to the
+        // 8192 scan cap with dead/duplicate refs after the
+        // real ids. Emitted lists are exactly the real ids.
+        let mut wm = demo_wm();
+        let proto = wm.windows[0].clone();
+        wm.windows.clear();
+        for i in 0..MAX_RESTORED_WINDOWS as u64 {
+            let mut w = proto.clone();
+            w.id = 1000 + i;
+            wm.windows.push(w);
+        }
+        let ids: Vec<u64> = (1000..1000 + MAX_RESTORED_WINDOWS as u64).collect();
+        wm.focused = Some(ids[0]);
+        wm.mru = ids.iter().rev().copied().collect();
+        wm.mru.resize(8192, 999_999);
+        wm.z_order = ids.clone();
+        wm.z_order.resize(8192, ids[0]);
+        let text = serialize_wm(&wm);
+        let join = |v: &[u64]| v.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+        assert!(text.contains(&format!("focused\t{}\n", ids[0])));
+        assert!(text.contains(&format!(
+            "mru\t{}\n",
+            join(&ids.iter().rev().copied().collect::<Vec<_>>())
+        )));
+        assert!(text.contains(&format!("z\t{}\n", join(&ids))));
+
+        // Deserialize: 1023 windows + a duplicate record +
+        // a cross-kind id (workspace 10), MRU padded with
+        // dead refs, empty z.
+        let mut text = format!(
+            "{WM_SESSION_HEADER}\npolicy\tclick\nlayout\t8\t8\t550\t1\n\
+             workspace\t10\tCode\tGrid\n\
+             monitor\t20\tMain\t0\t0\t1920\t1080\t0\t0\t1920\t1040\t1000\t1\t10\n"
+        );
+        let win_line = |id: u64| {
+            format!(
+                "window\t{id}\tT\tx\t10\t20\tnormal\tnormal\tfloating\t\
+                 0\t0\t800\t600\t0\t0\t800\t600\t0\t0\t0\t0\t0\n"
+            )
+        };
+        let real: Vec<u64> = (100..1123).collect();
+        for id in &real {
+            text.push_str(&win_line(*id));
+        }
+        text.push_str(&win_line(100)); // duplicate record
+        text.push_str(&win_line(10)); // cross-kind collision
+                                      // 1500 refs keeps the line under the 8192-byte cap.
+        let mut mru: Vec<u64> = real.clone();
+        mru.resize(1500, 9999);
+        text.push_str(&format!("mru\t{}\nz\t\n", join(&mru)));
+        let (back, report) = deserialize_wm(&text);
+        assert_eq!(back.windows.len(), 1023);
+        assert_eq!(back.mru, real);
+        assert_eq!(back.z_order, real);
+        assert_eq!(report.duplicate_ids, 2, "{report:?}");
+        // MRU dead refs (1500-1023) + z appends (1023).
+        assert_eq!(report.dropped_refs, 477 + 1023, "{report:?}");
+        assert_eq!(report.dropped_lines, 0, "{report:?}");
     }
 
     #[test]
@@ -2431,5 +2525,66 @@ mod wm5_tests {
         let m = &back.monitors[0];
         assert_eq!(m.work_area.clamped_inside(m.rect), m.work_area);
         assert!(report.clamped_values > 0);
+    }
+}
+
+#[cfg(test)]
+mod wm_depth_d_tests {
+    use super::*;
+    use crate::model::demo_wm;
+
+    #[test]
+    fn wm_depth_d_alt_tab_first_twin_and_app_cap_overview_dedupe() {
+        let mut wm = demo_wm();
+        let first = wm.mru[0];
+        // A duplicated record (same id) with a unique title
+        // must not make the shared id match that title.
+        let mut twin = wm.window(first).unwrap().clone();
+        twin.title = "Zebraunique".into();
+        wm.windows.push(twin);
+        assert!(!alt_tab_filter(&wm, "zebraunique").contains(&first));
+        // App matching is capped at the app label cap, not
+        // the title cap: text past it is not visible.
+        let mut wm = demo_wm();
+        let id = wm.mru[0];
+        for w in &mut wm.windows {
+            w.title = String::new();
+            w.app = format!("{}needle", "a".repeat(MAX_APP_CHARS));
+        }
+        assert!(!alt_tab_filter(&wm, "needle").contains(&id));
+        // Duplicate workspace records yield one card, first wins.
+        let mut wm = demo_wm();
+        let cards = workspace_overview(&wm).len();
+        let mut dup = wm.workspaces[0].clone();
+        dup.name = "Twinname".into();
+        wm.workspaces.push(dup);
+        let overview = workspace_overview(&wm);
+        assert_eq!(overview.len(), cards);
+        assert!(!overview.iter().any(|c| c.name == "Twinname"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wm_depth_d_load_refuses_hardlinked_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-wm-depth-d-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("session.txt");
+        std::fs::write(&path, serialize_wm(&Wm::new())).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (_wm, report) = load_wm(&path);
+        assert!(report.is_clean(), "{report:?}");
+        std::fs::hard_link(&path, dir.join("other.txt")).unwrap();
+        let (_wm, report) = load_wm(&path);
+        assert!(!report.is_clean(), "hardlinked session loaded clean");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -26,6 +26,7 @@ pub struct PinGroup {
 
 pub const MAX_PIN_GROUPS: usize = 24;
 pub const MAX_GROUP_NAME_CHARS: usize = 48;
+pub const MAX_GROUP_APPS: usize = 256;
 
 /// Ordered pin groups. An app id lives in at most one group;
 /// pinned apps in no group are "ungrouped" and render first.
@@ -42,7 +43,7 @@ fn valid_group_name(name: &str) -> Result<&str, String> {
     if name.is_empty() {
         return Err("group name is empty".into());
     }
-    if name.chars().count() > MAX_GROUP_NAME_CHARS {
+    if name.chars().take(MAX_GROUP_NAME_CHARS + 1).count() > MAX_GROUP_NAME_CHARS {
         return Err(format!(
             "group name is longer than {MAX_GROUP_NAME_CHARS} characters"
         ));
@@ -52,6 +53,11 @@ fn valid_group_name(name: &str) -> Result<&str, String> {
         .any(|c| c.is_control() || (c.is_whitespace() && c != ' ') || crate::is_format_spoof(c))
     {
         return Err("group name contains control or format characters".into());
+    }
+    // "Work  Files" vs "Work Files" must not be two groups
+    // that render as one.
+    if name.contains("  ") {
+        return Err("group name contains consecutive spaces".into());
     }
     Ok(name)
 }
@@ -72,11 +78,9 @@ impl StartLayout {
         if self.groups.len() >= MAX_PIN_GROUPS {
             return Err(format!("at most {MAX_PIN_GROUPS} pin groups"));
         }
-        if self
-            .groups
-            .iter()
-            .any(|g| g.name.eq_ignore_ascii_case(name))
-        {
+        // Fold the candidate once, not once per group.
+        let folded = name.to_lowercase();
+        if self.groups.iter().any(|g| g.name.to_lowercase() == folded) {
             return Err(format!("a group named {name:?} already exists"));
         }
         self.groups.push(PinGroup {
@@ -87,22 +91,24 @@ impl StartLayout {
     }
 
     pub fn rename_group(&mut self, index: usize, name: &str) -> Result<(), String> {
+        // Index first: renaming a group that does not exist is
+        // that error, not a name-collision error.
+        if index >= self.groups.len() {
+            return Err(format!("no pin group {index}"));
+        }
         // Same validation as create: a rename must not smuggle
         // in a name persistence would silently drop.
         let name = valid_group_name(name)?;
+        let folded = name.to_lowercase();
         if self
             .groups
             .iter()
             .enumerate()
-            .any(|(i, g)| i != index && g.name.eq_ignore_ascii_case(name))
+            .any(|(i, g)| i != index && g.name.to_lowercase() == folded)
         {
             return Err(format!("a group named {name:?} already exists"));
         }
-        let group = self
-            .groups
-            .get_mut(index)
-            .ok_or_else(|| format!("no pin group {index}"))?;
-        group.name = name.to_string();
+        self.groups[index].name = name.to_string();
         Ok(())
     }
 
@@ -120,11 +126,22 @@ impl StartLayout {
     /// the one-group invariant always holds.
     pub fn move_app(&mut self, app_id: &str, group: Option<usize>) -> Result<(), String> {
         if crate::persist::clean_app_id(app_id).is_none() {
-            return Err(format!("invalid app id {app_id:?}"));
+            return Err(format!(
+                "invalid app id {:?}",
+                app_id.chars().take(64).collect::<String>()
+            ));
         }
         if let Some(g) = group {
             if g >= self.groups.len() {
                 return Err(format!("no pin group {g}"));
+            }
+            // Already home: keep its position instead of
+            // silently reordering it to the end.
+            if self.group_of(app_id) == Some(g) {
+                return Ok(());
+            }
+            if self.groups[g].app_ids.len() >= MAX_GROUP_APPS {
+                return Err(format!("a pin group holds at most {MAX_GROUP_APPS} apps"));
             }
         }
         for g in &mut self.groups {
@@ -149,10 +166,11 @@ impl StartLayout {
 
     /// Pinned ids in no group, in pin order.
     pub fn ungrouped<'a>(&self, pinned: &'a [String]) -> Vec<&'a str> {
+        let mut seen = std::collections::HashSet::new();
         pinned
             .iter()
             .map(String::as_str)
-            .filter(|id| self.group_of(id).is_none())
+            .filter(|id| seen.insert(*id) && self.group_of(id).is_none())
             .collect()
     }
 
@@ -161,10 +179,34 @@ impl StartLayout {
     /// Called on load so a stale prefs file cannot resurrect
     /// unpinned apps inside a folder.
     pub fn prune(&mut self, pinned: &[String]) -> usize {
+        let pinned_set: std::collections::HashSet<&str> =
+            pinned.iter().map(String::as_str).collect();
         let mut removed = 0;
+        // One-home invariant and name validity are reimposed
+        // here: pub fields / a crafted prefs file may violate
+        // both, and prune is the load-time repair point.
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        self.groups.retain(|g| {
+            let keep = valid_group_name(&g.name).is_ok_and(|n| n == g.name)
+                && seen_names.insert(g.name.to_lowercase());
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
+        if self.groups.len() > MAX_PIN_GROUPS {
+            removed += self.groups.len() - MAX_PIN_GROUPS;
+            self.groups.truncate(MAX_PIN_GROUPS);
+        }
         for g in &mut self.groups {
             let before = g.app_ids.len();
-            g.app_ids.retain(|id| pinned.iter().any(|p| p == id));
+            g.app_ids.retain(|id| {
+                pinned_set.contains(id.as_str())
+                    && crate::persist::clean_app_id(id).is_some()
+                    && seen_ids.insert(id.clone())
+            });
+            g.app_ids.truncate(MAX_GROUP_APPS);
             removed += before - g.app_ids.len();
         }
         let before = self.groups.len();
@@ -175,18 +217,36 @@ impl StartLayout {
     /// Serialize as `group\t<escaped name>\t<id,id,...>` lines
     /// (the LauncherPrefs file format extension).
     pub fn serialize_lines(&self) -> String {
+        // Only writer-shaped lines leave here, even if pub
+        // fields were filled directly: an id containing a
+        // comma/tab/newline must never inject extra ids or
+        // store records, and an invalid group name is dropped
+        // rather than escaped into a different group.
         let mut out = String::new();
-        for g in &self.groups {
-            out.push_str(&format!(
-                "group\t{}\t{}\n",
-                escape(&g.name),
-                g.app_ids.join(",")
-            ));
+        let mut seen_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for g in self.groups.iter().take(MAX_PIN_GROUPS) {
+            if !valid_group_name(&g.name).is_ok_and(|n| n == g.name)
+                || !seen_names.insert(g.name.to_lowercase())
+            {
+                continue;
+            }
+            let ids: Vec<&str> = g
+                .app_ids
+                .iter()
+                .map(String::as_str)
+                .filter(|id| crate::persist::clean_app_id(id).is_some() && seen_ids.insert(id))
+                .take(MAX_GROUP_APPS)
+                .collect();
+            out.push_str(&format!("group\t{}\t{}\n", escape(&g.name), ids.join(",")));
         }
         out
     }
 
     pub fn parse_line(line: &str) -> Option<PinGroup> {
+        if line.chars().take(8_193).count() > 8_192 {
+            return None;
+        }
         let mut parts = line.split('\t');
         if parts.next()? != "group" {
             return None;
@@ -198,22 +258,20 @@ impl StartLayout {
         if parts.next().is_some() {
             return None; // extra field: not a line we wrote
         }
-        if name.is_empty()
-            || name != name.trim_matches(' ')
-            || name.chars().count() > MAX_GROUP_NAME_CHARS
-            || name.chars().any(|c| {
-                c.is_control() || (c.is_whitespace() && c != ' ') || crate::is_format_spoof(c)
-            })
-        {
+        if !valid_group_name(&name).is_ok_and(|n| n == name) {
             return None;
         }
         let app_ids = if ids.is_empty() {
             Vec::new()
         } else {
             let mut v: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             for id in ids.split(',') {
+                if v.len() >= MAX_GROUP_APPS {
+                    return None; // more ids than the writer emits
+                }
                 let id = crate::persist::clean_app_id(id)?;
-                if v.contains(&id) {
+                if !seen.insert(id.clone()) {
                     return None; // duplicate id: not a line we wrote
                 }
                 v.push(id);
@@ -225,11 +283,23 @@ impl StartLayout {
 }
 
 fn escape(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace('\t', "%09")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
-        .replace(',', "%2C")
+    // One pass, one allocation (was five replace passes,
+    // each rescanning and reallocating the whole string).
+    // Output is byte-identical: '%' is escaped in the same
+    // pass that introduces the other escapes, so introduced
+    // '%' characters are never re-escaped.
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '\t' => out.push_str("%09"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            ',' => out.push_str("%2C"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Strict inverse of `escape`: only the five uppercase escapes
@@ -271,13 +341,13 @@ pub enum RecommendedKind {
 /// A recent file supplied by the caller (Explorer recent
 /// store / shell). `path` is display + open target; this crate
 /// never reads it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RecentFile {
     pub path: String,
     pub opened_unix: i64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct RecommendedItem {
     pub kind: RecommendedKind,
     /// App id or file path.
@@ -286,6 +356,35 @@ pub struct RecommendedItem {
     pub subtitle: String,
     pub at_unix: i64,
     pub score: i64,
+}
+
+impl std::fmt::Debug for RecentFile {
+    /// Full paths are user data; logs get the basename only.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let base = self.path.rsplit(['/', '\\']).next().unwrap_or("");
+        f.debug_struct("RecentFile")
+            .field("path", &crate::launch::safe_label(base))
+            .field("opened_unix", &self.opened_unix)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for RecommendedItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecommendedItem")
+            .field("kind", &self.kind)
+            .field(
+                "id",
+                &match self.kind {
+                    RecommendedKind::App => self.id.as_str(),
+                    RecommendedKind::File => "<path>",
+                },
+            )
+            .field("title", &crate::launch::safe_label(&self.title))
+            .field("at_unix", &self.at_unix)
+            .field("score", &self.score)
+            .finish()
+    }
 }
 
 /// Merge recent apps and recent files into one Recommended
@@ -300,15 +399,27 @@ pub fn recommended(
     limit: usize,
     hide_pinned: bool,
 ) -> Vec<RecommendedItem> {
+    if now_unix <= 0 || limit == 0 {
+        return Vec::new();
+    }
+    let limit = limit.min(256);
     let mut out: Vec<RecommendedItem> = Vec::new();
     for (id, usage) in &reg.usage {
-        if usage.last_launched_unix <= 0 {
+        if usage.last_launched_unix <= 0 || usage.launches == 0 {
             continue;
         }
         if hide_pinned && reg.is_pinned(id) {
             continue;
         }
         let Some(app) = reg.get(id) else { continue };
+        if app.name.trim().is_empty()
+            || app
+                .name
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_spoof(c))
+        {
+            continue;
+        }
         let at = usage.last_launched_unix.min(now_unix);
         // Recency dominates; launches break near-ties.
         let score = at.saturating_add((usage.launches.min(50) as i64) * 60);
@@ -321,8 +432,16 @@ pub fn recommended(
             score,
         });
     }
-    for f in recent_files {
+    // Bounded scan and path shape: a Recommended file item is
+    // an open target, so a URL/scheme or padded/trailing-slash
+    // path (displayed as one file, opened as another) is
+    // skipped, not repaired.
+    for f in recent_files.iter().take(4_096) {
         if f.path.trim().is_empty()
+            || f.path.trim() != f.path
+            || f.path.chars().take(4_097).count() > 4_096
+            || f.path.contains("://")
+            || f.path.ends_with(['/', '\\'])
             || f.opened_unix <= 0
             || f.path
                 .chars()
@@ -347,11 +466,24 @@ pub fn recommended(
             score: at,
         });
     }
-    out.sort_by(|a, b| b.score.cmp(&a.score).then(a.title.cmp(&b.title)));
+    out.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then(a.title.cmp(&b.title))
+            .then(a.id.cmp(&b.id))
+    });
     // Duplicates need not be adjacent after sorting (same file
     // opened at different times); keep the newest of each.
-    let mut seen = std::collections::HashSet::new();
-    out.retain(|item| seen.insert((item.kind, item.id.clone())));
+    // Keep-mask first so dedup borrows ids instead of
+    // cloning every one into the seen set.
+    let keep: Vec<bool> = {
+        let mut seen = std::collections::HashSet::new();
+        out.iter()
+            .map(|item| seen.insert((item.kind, item.id.as_str())))
+            .collect()
+    };
+    let mut keep = keep.into_iter();
+    out.retain(|_| keep.next().unwrap_or(false));
     out.truncate(limit);
     out
 }
@@ -363,15 +495,18 @@ pub fn recommended(
 /// under '#', which sorts first.
 pub fn letter_index(names: &[&str]) -> Vec<(char, usize)> {
     let mut out: Vec<(char, usize)> = Vec::new();
+    let mut seen: std::collections::HashSet<char> = std::collections::HashSet::new();
     for (i, name) in names.iter().enumerate() {
         let key = name
             .trim_start()
             .chars()
             .next()
-            .filter(|c| c.is_alphabetic())
+            // A format-spoof initial groups under '#', never
+            // under the letter it pretends to start with.
+            .filter(|c| c.is_alphabetic() && !crate::is_format_spoof(*c))
             .and_then(|c| c.to_uppercase().next())
             .unwrap_or('#');
-        if !out.iter().any(|(k, _)| *k == key) {
+        if seen.insert(key) {
             out.push((key, i));
         }
     }
@@ -414,7 +549,7 @@ impl StartFocus {
                 (StartSection::AllApps, all_apps),
                 (StartSection::UserPower, 2),
             ],
-            cols: cols.max(1),
+            cols: cols.clamp(1, 256),
         }
     }
 
@@ -436,11 +571,14 @@ impl StartFocus {
         if order.is_empty() {
             return self.section;
         }
-        let pos = order.iter().position(|s| *s == self.section).unwrap_or(0);
-        let next = if forward {
-            (pos + 1) % order.len()
-        } else {
-            (pos + order.len() - 1) % order.len()
+        // Current section may be empty (pub field / counts
+        // changed): enter at the first/last live section
+        // instead of skipping one.
+        let next = match order.iter().position(|s| *s == self.section) {
+            Some(pos) if forward => (pos + 1) % order.len(),
+            Some(pos) => (pos + order.len() - 1) % order.len(),
+            None if forward => 0,
+            None => order.len() - 1,
         };
         self.section = order[next];
         self.index = 0;
@@ -457,7 +595,12 @@ impl StartFocus {
         self.index
     }
     pub fn move_left(&mut self) -> usize {
-        self.index = self.index.saturating_sub(1);
+        let n = self.count(self.section);
+        self.index = if n > 0 {
+            self.index.min(n - 1).saturating_sub(1)
+        } else {
+            0
+        };
         self.index
     }
     pub fn move_down(&mut self) -> usize {
@@ -472,7 +615,12 @@ impl StartFocus {
         self.index
     }
     pub fn move_up(&mut self) -> usize {
-        self.index = self.index.saturating_sub(self.cols);
+        let n = self.count(self.section);
+        self.index = if n > 0 {
+            self.index.min(n - 1).saturating_sub(self.cols)
+        } else {
+            0
+        };
         self.index
     }
 }
@@ -746,5 +894,128 @@ mod proof137_tests {
         assert!(layout.create_group("\u{a0}Work").is_err());
         assert!(layout.create_group("My\u{a0}Work").is_err());
         assert!(layout.create_group(" Work ").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    #[test]
+    fn depth_serialize_cannot_inject_records() {
+        // Pub fields filled directly with hostile values:
+        // serialize emits only writer-shaped lines.
+        let layout = StartLayout {
+            groups: vec![
+                PinGroup {
+                    name: "Work".into(),
+                    app_ids: vec![
+                        "suite:files".into(),
+                        "a,b".into(),
+                        "x\ngroup\tEvil\tsuite:mail".into(),
+                        "suite:files".into(),
+                    ],
+                },
+                PinGroup {
+                    name: "Bad\u{1b}[31m".into(),
+                    app_ids: vec!["suite:mail".into()],
+                },
+                PinGroup {
+                    name: "work".into(),
+                    app_ids: vec!["suite:notes".into()],
+                },
+            ],
+        };
+        let text = layout.serialize_lines();
+        assert_eq!(text, "group\tWork\tsuite:files\n", "{text:?}");
+        assert!(StartLayout::parse_line("group\tWork  Files\ta").is_none());
+        let ids: Vec<String> = (0..=MAX_GROUP_APPS).map(|i| format!("app:{i}")).collect();
+        let many = format!("group\tWork\t{}", ids.join(","));
+        assert!(StartLayout::parse_line(&many).is_none());
+    }
+
+    #[test]
+    fn depth_group_name_and_move_rules() {
+        let mut layout = StartLayout::new();
+        assert!(layout.create_group("Work  Files").is_err());
+        let g = layout.create_group("Café").unwrap();
+        assert!(layout.create_group("CAFÉ").is_err());
+        assert!(layout.rename_group(99, "Café").is_err());
+        layout.move_app("suite:files", Some(g)).unwrap();
+        layout.move_app("suite:mail", Some(g)).unwrap();
+        layout.move_app("suite:files", Some(g)).unwrap();
+        assert_eq!(layout.groups[g].app_ids, vec!["suite:files", "suite:mail"]);
+        // Full group refuses a new app.
+        layout.groups[g].app_ids = (0..MAX_GROUP_APPS).map(|i| format!("app:{i}")).collect();
+        assert!(layout.move_app("suite:notes", Some(g)).is_err());
+    }
+
+    #[test]
+    fn depth_prune_reimposes_one_home() {
+        let mut layout = StartLayout {
+            groups: vec![
+                PinGroup {
+                    name: "A".into(),
+                    app_ids: vec!["suite:files".into(), "suite:mail".into()],
+                },
+                PinGroup {
+                    name: "B".into(),
+                    app_ids: vec!["suite:files".into(), "suite:notes".into()],
+                },
+                PinGroup {
+                    name: "Bad\u{202e}".into(),
+                    app_ids: vec!["suite:clock".into()],
+                },
+            ],
+        };
+        let pinned: Vec<String> = ["suite:files", "suite:mail", "suite:notes", "suite:clock"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        layout.prune(&pinned);
+        assert_eq!(layout.groups.len(), 2);
+        assert_eq!(layout.group_of("suite:files"), Some(0));
+        assert_eq!(layout.groups[1].app_ids, vec!["suite:notes"]);
+    }
+
+    #[test]
+    fn depth_recommended_bounds_and_redaction() {
+        let reg = Registry::with_suite();
+        let files = vec![
+            RecentFile {
+                path: "https://example.com/x.pdf".into(),
+                opened_unix: 100,
+            },
+            RecentFile {
+                path: " /docs/padded.pdf".into(),
+                opened_unix: 100,
+            },
+            RecentFile {
+                path: "/docs/".into(),
+                opened_unix: 100,
+            },
+            RecentFile {
+                path: "/home/u/secret-report.pdf".into(),
+                opened_unix: 100,
+            },
+        ];
+        let rec = recommended(&reg, &files, 1_000, 10, false);
+        assert_eq!(rec.len(), 1, "{rec:?}");
+        assert!(!format!("{:?}", rec[0]).contains("/home/u"));
+        assert!(recommended(&reg, &files, 0, 10, false).is_empty());
+        assert!(recommended(&reg, &files, 1_000, 0, false).is_empty());
+    }
+
+    #[test]
+    fn depth_focus_clamps_and_enters_live_section() {
+        let mut focus = StartFocus::new(6, 0, 20, 3);
+        focus.section = StartSection::Recommended; // empty
+        focus.index = 999;
+        assert_eq!(focus.tab(true), StartSection::Search);
+        focus.section = StartSection::Pinned;
+        focus.index = 999;
+        assert_eq!(focus.move_left(), 4);
+        focus.index = 999;
+        assert_eq!(focus.move_up(), 2);
     }
 }

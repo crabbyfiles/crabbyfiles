@@ -39,6 +39,7 @@
 //!   encryption + key destruction is the real answer there, and the
 //!   UI says so.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -109,7 +110,7 @@ pub fn validate_bare_name(name: &str) -> ToolResult<()> {
 }
 
 fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    foundation::text::is_sha256_hex(s)
 }
 
 fn parse_u64_strict(s: &str) -> Option<u64> {
@@ -546,7 +547,9 @@ pub fn validate_manifest(m: &SplitManifest) -> ToolResult<()> {
     let mut sorted: Vec<&(u32, u64, String, String)> = m.parts.iter().collect();
     sorted.sort_by_key(|p| p.0);
     let mut total: u64 = 0;
-    let mut seen_files: Vec<&str> = Vec::new();
+    // Set-backed duplicate check: MAX_PARTS is 100k, a Vec
+    // scan per part is quadratic on a hostile manifest.
+    let mut seen_files: HashSet<&str> = HashSet::with_capacity(sorted.len());
     for (i, (index, size, hash, file)) in sorted.iter().enumerate() {
         if *index != i as u32 + 1 {
             return Err(ToolError::Refused(format!(
@@ -560,12 +563,11 @@ pub fn validate_manifest(m: &SplitManifest) -> ToolResult<()> {
             )));
         }
         validate_bare_name(file)?;
-        if seen_files.contains(&file.as_str()) {
+        if !seen_files.insert(file.as_str()) {
             return Err(ToolError::Refused(format!(
                 "manifest lists part file {file:?} twice"
             )));
         }
-        seen_files.push(file.as_str());
         total = total
             .checked_add(*size)
             .ok_or_else(|| ToolError::Refused("manifest part sizes overflow u64".into()))?;
@@ -733,26 +735,29 @@ pub fn plan_join(any_part: &Path, options: &JoinOptions) -> ToolResult<JoinPlan>
     };
     let manifest = match &manifest_path {
         Some(p) => {
-            // Bounded, regular-file-only read: a FIFO/device at
-            // the manifest path must not hang planning, and a
-            // huge file must not be slurped whole.
-            let meta = fs::metadata(p)?;
-            if !meta.is_file() {
-                return Err(ToolError::Refused(format!(
-                    "{} is not a regular file",
-                    p.display()
-                )));
-            }
-            if meta.len() > MAX_MANIFEST_BYTES as u64 {
-                return Err(ToolError::Refused(format!(
-                    "manifest is {} bytes (max {MAX_MANIFEST_BYTES})",
-                    meta.len()
-                )));
-            }
-            let mut text = String::new();
-            File::open(p)?
-                .take(MAX_MANIFEST_BYTES as u64 + 1)
-                .read_to_string(&mut text)?;
+            // Bounded, regular-file-only single-open read: a
+            // FIFO/device swapped in after a metadata check
+            // must not hang planning, and a huge or growing
+            // file must not be slurped whole; the cap is
+            // enforced from bytes actually read.
+            let bytes = match foundation::fs::read_bytes_bounded(p, MAX_MANIFEST_BYTES as u64, true)
+            {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    return Err(ToolError::Refused(format!(
+                        "manifest exceeds {MAX_MANIFEST_BYTES} bytes (max {MAX_MANIFEST_BYTES})"
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    return Err(ToolError::Refused(format!(
+                        "{} is not a regular file",
+                        p.display()
+                    )));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let text = String::from_utf8(bytes)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
             Some(parse_manifest(&text)?)
         }
         None => None,
@@ -980,8 +985,11 @@ fn validate_plan(plan: &JoinPlan) -> ToolResult<()> {
             plan.total_size
         )));
     }
-    for (i, part) in plan.parts.iter().enumerate() {
-        if plan.parts[..i].contains(part) {
+    // Set-backed (was a prefix rescan per part, quadratic
+    // at MAX_PARTS); first duplicate still reports first.
+    let mut seen_parts: HashSet<&Path> = HashSet::with_capacity(plan.parts.len());
+    for part in &plan.parts {
+        if !seen_parts.insert(part.as_path()) {
             return Err(ToolError::Refused(format!(
                 "plan lists part {} twice",
                 part.display()
@@ -1389,10 +1397,15 @@ impl EraseReport {
 /// canonicalized path, so a symlinked folder into `/etc` is
 /// refused even though its spelling looks innocent.
 fn is_system_path(path: &Path) -> bool {
-    let text = path.to_string_lossy().replace('\\', "/");
-    let lower = text.to_ascii_lowercase();
+    // Component-wise ASCII-insensitive match against the
+    // system roots, without building lowercased/normalized
+    // copies of the whole path (and a format! per root).
+    // Normalization is the old lexical one: backslashes are
+    // separators, empty/`.` components drop, `..` pops.
+    let text = path.to_string_lossy();
+    let rooted = text.starts_with('/') || text.starts_with('\\');
     let mut parts: Vec<&str> = Vec::new();
-    for part in lower.split('/') {
+    for part in text.split(['/', '\\']) {
         match part {
             "" | "." => {}
             ".." => {
@@ -1401,33 +1414,44 @@ fn is_system_path(path: &Path) -> bool {
             other => parts.push(other),
         }
     }
-    let normalized = if lower.starts_with('/') {
-        format!("/{}", parts.join("/"))
-    } else {
-        parts.join("/")
-    };
-    const ROOTS: &[&str] = &[
-        "/etc",
-        "/usr",
-        "/bin",
-        "/sbin",
-        "/boot",
-        "/sys",
-        "/proc",
-        "/dev",
-        "/system",
-        "/library",
-        "/private/etc",
-        "/private/var/db",
-        "c:/windows",
-        "c:/program files",
-        "c:/program files (x86)",
+    if parts.is_empty() {
+        // "/" (or a path normalizing to it) is a system path;
+        // a bare relative "." / "" is not.
+        return rooted;
+    }
+    const ROOTS: &[&[&str]] = &[
+        &["etc"],
+        &["usr"],
+        &["bin"],
+        &["sbin"],
+        &["boot"],
+        &["sys"],
+        &["proc"],
+        &["dev"],
+        &["system"],
+        &["library"],
+        &["private", "etc"],
+        &["private", "var", "db"],
+        &["c:", "windows"],
+        &["c:", "program files"],
+        &["c:", "program files (x86)"],
     ];
-    normalized == "/"
-        || normalized.is_empty() && lower.starts_with('/')
-        || ROOTS
-            .iter()
-            .any(|r| normalized == *r || normalized.starts_with(&format!("{r}/")))
+    ROOTS.iter().any(|root| {
+        // Unix roots anchor at "/"; the drive roots anchor
+        // at a leading drive component (so "/c:/windows",
+        // which the old string form never matched, does not).
+        let anchored = if root[0].ends_with(':') {
+            !rooted
+        } else {
+            rooted
+        };
+        anchored
+            && parts.len() >= root.len()
+            && parts[..root.len()]
+                .iter()
+                .zip(root.iter())
+                .all(|(part, want)| part.eq_ignore_ascii_case(want))
+    })
 }
 
 #[cfg(unix)]
@@ -1643,7 +1667,14 @@ pub fn secure_erase(
     // while leaving files behind.
     let mut files: Vec<PathBuf> = Vec::new();
     let mut dirs: Vec<PathBuf> = Vec::new();
+    // Membership sets beside the ordered lists: the old
+    // `contains` per entry was quadratic at
+    // MAX_ERASE_ENTRIES. Order/dedup semantics unchanged.
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    // Canonicalized once, not once per selected path.
+    let home_canonical = home.as_deref().and_then(|h| fs::canonicalize(h).ok());
     for path in paths {
         let canonical = fs::canonicalize(path).ok();
         let system = is_system_path(path)
@@ -1651,8 +1682,8 @@ pub fn secure_erase(
             || canonical
                 .as_deref()
                 .is_some_and(|c| c.components().count() <= 1)
-            || match (&canonical, &home) {
-                (Some(c), Some(h)) => fs::canonicalize(h).ok().as_ref() == Some(c),
+            || match (&canonical, &home_canonical) {
+                (Some(c), Some(h)) => h == c,
                 _ => false,
             };
         if system {
@@ -1671,7 +1702,7 @@ pub fn secure_erase(
             }
             let mut stack = vec![path.clone()];
             while let Some(dir) = stack.pop() {
-                if !dirs.contains(&dir) {
+                if seen_dirs.insert(dir.clone()) {
                     dirs.push(dir.clone());
                 }
                 for entry in fs::read_dir(&dir)? {
@@ -1685,7 +1716,7 @@ pub fn secure_erase(
                     match entry.file_type() {
                         Ok(t) if t.is_dir() => stack.push(p),
                         Ok(_) => {
-                            if !files.contains(&p) {
+                            if seen_files.insert(p.clone()) {
                                 files.push(p);
                             }
                         }
@@ -1693,7 +1724,7 @@ pub fn secure_erase(
                     }
                 }
             }
-        } else if !files.contains(path) {
+        } else if seen_files.insert(path.clone()) {
             files.push(path.clone());
         }
         if files.len() + dirs.len() > MAX_ERASE_ENTRIES {
@@ -2392,5 +2423,77 @@ mod chief1725_tests {
             );
         }
         assert!(parse_manifest(&mk("x.bin", "x.bin.001")).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod chief1611_tests {
+    use super::*;
+
+    #[test]
+    fn system_path_judgement_unchanged() {
+        for path in [
+            "/etc/passwd",
+            "/USR/lib",
+            "/proc/version",
+            "/PROC/1/mem",
+            "/private/var/db/x",
+            "C:/Windows/System32",
+            "c:\\Program Files (x86)\\App",
+            "/",
+            "/..",
+        ] {
+            assert!(is_system_path(Path::new(path)), "{path}");
+        }
+        for path in [
+            "/usr2/lib",
+            "etc/passwd",
+            "windows/system32",
+            "/c:/windows",
+            "c:windows",
+            ".",
+            "",
+            "/home/user/etc",
+        ] {
+            assert!(!is_system_path(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn large_manifest_and_plan_duplicate_checks_unchanged() {
+        let hash = "ab".repeat(32);
+        let parts: Vec<(u32, u64, String, String)> = (1..=5_000u32)
+            .map(|i| (i, 1, hash.clone(), format!("part-{i:05}")))
+            .collect();
+        let manifest = SplitManifest {
+            original_name: "big.bin".into(),
+            size: 5_000,
+            sha256_hex: hash.clone(),
+            parts,
+        };
+        assert!(validate_manifest(&manifest).is_ok());
+        let mut dup = manifest.clone();
+        dup.parts[4_999].3 = "part-00001".into();
+        let err = validate_manifest(&dup).unwrap_err().to_string();
+        assert!(err.contains("twice"), "{err}");
+
+        let plan = JoinPlan {
+            original_name: "big.bin".into(),
+            dest: PathBuf::from("/tmp/big.bin"),
+            parts: (0..5_000)
+                .map(|i| PathBuf::from(format!("/tmp/p{i}")))
+                .collect(),
+            part_sizes: vec![1; 5_000],
+            total_size: 5_000,
+            manifest: None,
+            manifest_path: None,
+            problems: Vec::new(),
+            notes: Vec::new(),
+        };
+        assert!(validate_plan(&plan).is_ok());
+        let mut dup_plan = plan.clone();
+        dup_plan.parts[4_999] = dup_plan.parts[0].clone();
+        let err = validate_plan(&dup_plan).unwrap_err().to_string();
+        assert!(err.contains("twice"), "{err}");
     }
 }

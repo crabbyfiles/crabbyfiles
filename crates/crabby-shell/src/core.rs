@@ -307,14 +307,18 @@ pub fn taskbar_overflow(
         return (items.to_vec(), Vec::new());
     }
     let mut visible_idx: Vec<usize> = (0..capacity).collect();
+    // Displaceable slots as a stack (chief0211): the old
+    // rposition rescan per focused/urgent overflow item cost
+    // O(overflow * capacity). A displaced slot now holds a
+    // focused/urgent item, so it never becomes displaceable
+    // again and popping the last displaceable slot is
+    // exactly the old rposition result.
+    let mut displaceable: Vec<usize> = (0..capacity)
+        .filter(|&j| !items[j].focused && !items[j].urgent)
+        .collect();
     for (i, item) in items.iter().enumerate().skip(capacity) {
         if item.focused || item.urgent {
-            // Displace the last visible item that is neither
-            // focused nor urgent.
-            if let Some(pos) = visible_idx
-                .iter()
-                .rposition(|&j| !items[j].focused && !items[j].urgent)
-            {
+            if let Some(pos) = displaceable.pop() {
                 visible_idx[pos] = i;
             }
         }
@@ -323,7 +327,9 @@ pub fn taskbar_overflow(
     let mut visible = Vec::new();
     let mut overflow = Vec::new();
     for (i, item) in items.iter().enumerate() {
-        if visible_idx.contains(&i) {
+        // Sorted indices: binary search, not a linear
+        // contains per item (chief0211).
+        if visible_idx.binary_search(&i).is_ok() {
             visible.push(item.clone());
         } else {
             overflow.push(item.clone());
@@ -768,12 +774,6 @@ impl DesktopLayout {
         Self::default()
     }
 
-    fn occupied(&self, cell: (u16, u16), except: Option<&str>) -> bool {
-        self.positions
-            .iter()
-            .any(|(id, pos)| *pos == cell && Some(id.as_str()) != except)
-    }
-
     /// Place `id` at (col,row) inside a cols x rows grid. On
     /// collision (or out of bounds) the nearest free cell in
     /// column-major order from the requested cell is used, so
@@ -792,11 +792,31 @@ impl DesktopLayout {
         }
         let start = (col.min(cols - 1), row.min(rows - 1));
         let total = cols as usize * rows as usize;
+        // Occupied-cell set built once (chief0211): the old
+        // per-step occupied() rescan cost O(cells scanned *
+        // positions), and cols/rows are u16, so a hostile
+        // grid could amplify a handful of icons into billions
+        // of comparisons. With the set, the scan stops at the
+        // first free cell after at most (occupied run + 1)
+        // steps, and a full grid refuses up front.
+        // In-grid cells only: a saved position outside this
+        // grid never blocks a cell in it, and must not count
+        // toward the full-grid refusal below.
+        let occupied: std::collections::HashSet<(u16, u16)> = self
+            .positions
+            .iter()
+            .filter(|(other, _)| other.as_str() != id)
+            .map(|(_, pos)| *pos)
+            .filter(|(c, r)| *c < cols && *r < rows)
+            .collect();
+        if occupied.len() >= total {
+            return None;
+        }
         let start_idx = start.0 as usize * rows as usize + start.1 as usize;
         for step in 0..total {
             let idx = (start_idx + step) % total;
             let cell = ((idx / rows as usize) as u16, (idx % rows as usize) as u16);
-            if !self.occupied(cell, Some(id)) {
+            if !occupied.contains(&cell) {
                 self.positions.insert(id.to_string(), cell);
                 return Some(cell);
             }
@@ -821,8 +841,11 @@ impl DesktopLayout {
     /// how many were pruned.
     pub fn prune(&mut self, existing: &[&str]) -> usize {
         let before = self.positions.len();
+        // Membership set (chief0211): the slice contains per
+        // saved position was O(positions * existing).
+        let existing: std::collections::HashSet<&str> = existing.iter().copied().collect();
         self.positions
-            .retain(|id, _| existing.contains(&id.as_str()));
+            .retain(|id, _| existing.contains(id.as_str()));
         before - self.positions.len()
     }
 
@@ -834,19 +857,20 @@ impl DesktopLayout {
             return 0;
         }
         let ids: Vec<String> = self.positions.keys().cloned().collect();
-        let mut seen: Vec<(u16, u16)> = Vec::new();
+        // Hash set, not a Vec contains per icon (chief0211).
+        let mut seen: std::collections::HashSet<(u16, u16)> = std::collections::HashSet::new();
         let mut moved = 0;
         for id in ids {
             let (col, row) = self.positions[&id];
             if col < cols && row < rows && !seen.contains(&(col, row)) {
-                seen.push((col, row));
+                seen.insert((col, row));
             } else {
                 // Temporarily remove so place() can search.
                 self.positions.remove(&id);
                 if let Some(cell) =
                     self.place(&id, col.min(cols - 1), row.min(rows - 1), cols, rows)
                 {
-                    seen.push(cell);
+                    seen.insert(cell);
                     moved += 1;
                 }
             }
@@ -863,7 +887,15 @@ impl DesktopLayout {
     /// draws and hit-tests, so a saved layout survives a
     /// smaller screen without stacking icons.
     pub fn resolve_cells(&self, ids: &[&str], cols: u16, rows: u16) -> Vec<Option<(u16, u16)>> {
-        let mut taken: Vec<(u16, u16)> = Vec::new();
+        // Taken set + monotonic cursor (chief0211): the old
+        // code rescanned the whole cols x rows grid (u16 x
+        // u16, hostile-amplifiable) with a Vec contains per
+        // cell, for every unplaced id. Taken only grows, so
+        // the first free cell in column-major order never
+        // moves backwards: resuming the cursor where the
+        // last assignment stopped visits each taken cell at
+        // most once and assigns the identical cells.
+        let mut taken: std::collections::HashSet<(u16, u16)> = std::collections::HashSet::new();
         let mut out: Vec<Option<(u16, u16)>> = vec![None; ids.len()];
         if cols == 0 || rows == 0 {
             return out;
@@ -871,25 +903,25 @@ impl DesktopLayout {
         for (i, id) in ids.iter().enumerate() {
             if let Some(&(col, row)) = self.positions.get(*id) {
                 if col < cols && row < rows && !taken.contains(&(col, row)) {
-                    taken.push((col, row));
+                    taken.insert((col, row));
                     out[i] = Some((col, row));
                 }
             }
         }
+        let total = cols as usize * rows as usize;
+        let mut cursor = 0usize;
         for cell in out.iter_mut() {
             if cell.is_none() {
-                let mut found = None;
-                'scan: for col in 0..cols {
-                    for row in 0..rows {
-                        if !taken.contains(&(col, row)) {
-                            found = Some((col, row));
-                            break 'scan;
-                        }
+                while cursor < total {
+                    let c = (
+                        (cursor / rows as usize) as u16,
+                        (cursor % rows as usize) as u16,
+                    );
+                    cursor += 1;
+                    if taken.insert(c) {
+                        *cell = Some(c);
+                        break;
                     }
-                }
-                if let Some(c) = found {
-                    taken.push(c);
-                    *cell = Some(c);
                 }
             }
         }
@@ -3061,12 +3093,27 @@ impl LaunchHistory {
     /// how many were pruned. An empty installed list prunes
     /// nothing (discovery failure must not wipe history).
     pub fn prune(&mut self, installed_execs: &[&str]) -> usize {
-        if installed_execs.is_empty() {
+        if installed_execs.is_empty() || self.records.is_empty() {
+            // Nothing stored: do not walk the installed list.
             return 0;
         }
+        // At most MAX_LAUNCH_HISTORY record execs can match,
+        // so one pass over the installed list against that set
+        // replaces a slice rescan per record (records x
+        // installed). Exact-match semantics unchanged.
+        let record_execs: std::collections::HashSet<&str> =
+            self.records.iter().map(|r| r.exec.as_str()).collect();
+        let mut matched: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for exec in installed_execs {
+            if record_execs.contains(exec) {
+                matched.insert(exec);
+                if matched.len() == record_execs.len() {
+                    break;
+                }
+            }
+        }
         let before = self.records.len();
-        self.records
-            .retain(|r| installed_execs.contains(&r.exec.as_str()));
+        self.records.retain(|r| matched.contains(r.exec.as_str()));
         before - self.records.len()
     }
 
@@ -4476,5 +4523,98 @@ mod proof26_tests {
             inbox.audit().is_empty(),
             "no audit entry for a refused decide"
         );
+    }
+
+    #[test]
+    fn chief0211_taskbar_displacement_and_layout_index_semantics() {
+        // Displacement pops the last displaceable slot each
+        // time: urgent/focused overflow items at 6, 8, 9
+        // displace slots 3, 2, 1 of a 4-wide bar.
+        let mut items: Vec<TaskbarItem> = (0..10)
+            .map(|i| TaskbarItem::new(&format!("app{i}"), "x"))
+            .collect();
+        items[6].urgent = true;
+        items[8].focused = true;
+        items[9].urgent = true;
+        let (visible, overflow) = taskbar_overflow(&items, 4);
+        let ids: Vec<&str> = visible.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["app0", "app6", "app8", "app9"]);
+        assert_eq!(overflow.len(), 6);
+        // No displaceable slot: priority overflow stays out.
+        let mut items: Vec<TaskbarItem> = (0..3)
+            .map(|i| TaskbarItem::new(&format!("app{i}"), "x"))
+            .collect();
+        items[0].focused = true;
+        items[1].urgent = true;
+        items[2].urgent = true;
+        let (visible, overflow) = taskbar_overflow(&items, 2);
+        assert_eq!(visible.len(), 2);
+        assert_eq!(overflow[0].id, "app2");
+
+        // Out-of-grid saved cells never block (or fill) the
+        // grid being placed into.
+        let mut l = DesktopLayout::new();
+        l.positions.insert("x".into(), (9, 9));
+        assert_eq!(l.place("y", 0, 0, 1, 1), Some((0, 0)));
+        assert_eq!(l.place("z", 0, 0, 1, 1), None, "grid genuinely full");
+        // Contested saved cell: first id wins, the rest take
+        // free cells in column-major order.
+        let mut l = DesktopLayout::new();
+        l.positions.insert("a".into(), (0, 1));
+        l.positions.insert("b".into(), (0, 1));
+        assert_eq!(
+            l.resolve_cells(&["a", "b", "c", "d"], 2, 2),
+            vec![Some((0, 1)), Some((0, 0)), Some((1, 0)), Some((1, 1))]
+        );
+        assert_eq!(
+            l.resolve_cells(&["a", "b", "c", "d", "e"], 2, 2)[4],
+            None,
+            "full grid leaves the extra id unplaced"
+        );
+        assert_eq!(l.prune(&["a"]), 1);
+        assert!(l.positions.contains_key("a"));
+    }
+}
+
+#[cfg(test)]
+mod chief0741_tests {
+    use super::*;
+
+    #[test]
+    fn chief0741_launch_history_prune_matched_set() {
+        let mut h = LaunchHistory::new();
+        for exec in ["files", "mail", "gone"] {
+            assert!(h.record(exec, 100));
+        }
+        // Empty installed list prunes nothing (discovery
+        // failure must not wipe history).
+        assert_eq!(h.prune(&[]), 0);
+        assert_eq!(h.len(), 3);
+        // Matches at the end of a huge installed list, with
+        // duplicates and a padded look-alike that must not
+        // match (exact exec strings only).
+        let mut installed: Vec<String> = (0..20_000).map(|i| format!("other{i}")).collect();
+        installed.push(" mail ".into());
+        installed.push("files".into());
+        installed.push("files".into());
+        let refs: Vec<&str> = installed.iter().map(|s| s.as_str()).collect();
+        assert_eq!(h.prune(&refs), 2);
+        assert_eq!(h.records()[0].exec, "files");
+    }
+}
+
+#[cfg(test)]
+mod chief1011_tests {
+    use super::*;
+
+    #[test]
+    fn chief1011_empty_history_prune() {
+        // Empty stored history prunes nothing, however large
+        // the installed list (early return, no walk).
+        let installed: Vec<String> = (0..20_000).map(|i| format!("app{i}")).collect();
+        let refs: Vec<&str> = installed.iter().map(|s| s.as_str()).collect();
+        let mut h = LaunchHistory::new();
+        assert_eq!(h.prune(&refs), 0);
+        assert_eq!(h.len(), 0);
     }
 }

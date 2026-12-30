@@ -21,6 +21,8 @@
 //! entry's offset/count against the store, string termination,
 //! and payload decompression under the extraction budget.
 
+use std::collections::HashMap;
+
 use crate::archive::{ArchiveError, ExtractionBudget, ExtractionLimits, Result};
 use crate::containers::ContainerEntry;
 
@@ -217,6 +219,16 @@ fn parse_header(data: &[u8], at: usize) -> Result<(Header, usize)> {
         .filter(|&end| end <= data.len())
         .ok_or(invalid("rpm header store out of bounds"))?;
     let mut entries = Vec::with_capacity(nindex);
+    // String-array validation memo: offset -> (largest string
+    // count already validated there, end position). Thousands of entries can
+    // declare arrays over the same store strings; validating
+    // each from scratch rescans them per entry. A cumulative
+    // scanned-bytes budget bounds shifted-offset variants the
+    // memo cannot share: distinct strings scan at most the
+    // store once, so 16x the store is generous headroom for
+    // legitimately overlapping references.
+    let mut validated_strings: HashMap<usize, (u32, usize)> = HashMap::new();
+    let mut string_scan_budget = hsize.saturating_mul(16).saturating_add(64 * 1024);
     for i in 0..nindex {
         let at_entry = index_start + i * 16;
         let tag = u32be(data, at_entry)?;
@@ -253,24 +265,38 @@ fn parse_header(data: &[u8], at: usize) -> Result<(Header, usize)> {
             None => {
                 // Strings: `count` NUL-terminated strings starting
                 // at offset, all inside the store.
-                let mut pos = offset;
-                for _ in 0..count.max(1) {
-                    let tail = data
-                        .get(store_start + pos..store_end)
-                        .ok_or(invalid("rpm header string out of bounds"))?;
-                    let len = tail
-                        .iter()
-                        .position(|&b| b == 0)
-                        .ok_or(invalid("unterminated rpm header string"))?;
-                    if len > MAX_STRING_BYTES {
-                        return Err(ArchiveError::LimitExceeded(
-                            "rpm header string too long".to_string(),
-                        ));
+                let want = count.max(1);
+                let (done, resume) = validated_strings
+                    .get(&offset)
+                    .copied()
+                    .unwrap_or((0, offset));
+                if done < want {
+                    let mut pos = resume;
+                    for _ in done..want {
+                        let tail = data
+                            .get(store_start + pos..store_end)
+                            .ok_or(invalid("rpm header string out of bounds"))?;
+                        let len = tail
+                            .iter()
+                            .position(|&b| b == 0)
+                            .ok_or(invalid("unterminated rpm header string"))?;
+                        if len > MAX_STRING_BYTES {
+                            return Err(ArchiveError::LimitExceeded(
+                                "rpm header string too long".to_string(),
+                            ));
+                        }
+                        string_scan_budget =
+                            string_scan_budget.checked_sub(len + 1).ok_or_else(|| {
+                                ArchiveError::LimitExceeded(
+                                    "rpm header string validation budget exceeded".to_string(),
+                                )
+                            })?;
+                        pos += len + 1;
                     }
-                    pos += len + 1;
-                }
-                if pos > hsize {
-                    return Err(invalid("rpm header string out of bounds"));
+                    if pos > hsize {
+                        return Err(invalid("rpm header string out of bounds"));
+                    }
+                    validated_strings.insert(offset, (want, pos));
                 }
             }
         }
@@ -482,10 +508,10 @@ pub fn rpm_payload(data: &[u8]) -> Result<Vec<u8>> {
     let compressor = package.info.payload_compressor.as_deref().unwrap_or("gzip");
     let inner = match compressor {
         "gzip" => crate::tar::gunzip_capped(payload, cap)?,
-        "bzip2" => crate::bzip2::decode_bzip2(payload)?,
-        "xz" => crate::xz::decode_xz(payload)?,
-        "lzma" => crate::lzma::decode_lzma_alone(payload)?,
-        "zstd" => crate::zstd::decode_zstd(payload)?,
+        "bzip2" => crate::bzip2::decode_bzip2_capped(payload, cap)?,
+        "xz" => crate::xz::decode_xz_capped(payload, cap)?,
+        "lzma" => crate::lzma::decode_lzma_alone_capped(payload, cap)?,
+        "zstd" => crate::zstd::decode_zstd_capped(payload, cap)?,
         "lz4" => crate::lz4::decode_lz4_capped(payload, cap)?,
         "none" | "" => payload.to_vec(),
         _ => return Err(ArchiveError::Unsupported("rpm payload compressor")),
@@ -774,5 +800,56 @@ mod tests {
                 let _ = list_rpm(&mutated);
             }
         }
+    }
+
+    #[test]
+    fn chief0541_rpm_shared_string_arrays_memoized_and_budgeted() {
+        fn raw_header(store: &[u8], entries: &[(u32, u32, u32)]) -> Vec<u8> {
+            // (tag, offset, count), all TYPE_STRING_ARRAY.
+            let mut out = HEADER_MAGIC.to_vec();
+            out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+            out.extend_from_slice(&(store.len() as u32).to_be_bytes());
+            for &(tag, offset, count) in entries {
+                out.extend_from_slice(&tag.to_be_bytes());
+                out.extend_from_slice(&TYPE_STRING_ARRAY.to_be_bytes());
+                out.extend_from_slice(&offset.to_be_bytes());
+                out.extend_from_slice(&count.to_be_bytes());
+            }
+            out.extend_from_slice(store);
+            out
+        }
+        // 20k entries over the same 1000-string array (plus
+        // growing counts at the same offset): validates once.
+        let store = b"x\0".repeat(1000);
+        let mut entries: Vec<(u32, u32, u32)> = (0..20_000).map(|i| (1000 + i, 0, 1000)).collect();
+        entries.push((99_999, 0, 500));
+        let data = raw_header(&store, &entries);
+        let (parsed, _) = parse_header(&data, 0).unwrap();
+        assert_eq!(parsed.entries.len(), 20_001);
+
+        // Shifted offsets the memo cannot share are bounded by
+        // the cumulative scan budget, refused as a limit.
+        let entries: Vec<(u32, u32, u32)> =
+            (0..2000).map(|i| (1000 + i, (i % 100) * 2, 900)).collect();
+        let data = raw_header(&store, &entries);
+        assert!(matches!(
+            parse_header(&data, 0),
+            Err(ArchiveError::LimitExceeded(_))
+        ));
+
+        // Error identity is unchanged for a plain bad array:
+        // unterminated and out-of-bounds keep their messages.
+        let data = raw_header(b"no-nul", &[(1000, 0, 1)]);
+        assert!(parse_header(&data, 0)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("unterminated"));
+        let data = raw_header(b"x\0", &[(1000, 50, 1)]);
+        assert!(parse_header(&data, 0)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("out of bounds"));
     }
 }

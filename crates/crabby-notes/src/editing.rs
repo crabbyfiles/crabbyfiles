@@ -68,11 +68,7 @@ impl EditorBuffer {
 
     /// Move the cursor to a byte index, clamped to a char boundary.
     pub fn set_cursor(&mut self, byte: usize) {
-        let mut at = byte.min(self.text.len());
-        while at > 0 && !self.text.is_char_boundary(at) {
-            at -= 1;
-        }
-        self.cursor = at;
+        self.cursor = clamp_boundary(&self.text, byte);
         self.coalescing = false;
     }
 
@@ -92,7 +88,9 @@ impl EditorBuffer {
         if s.is_empty() {
             return;
         }
-        let single = s.chars().count() == 1 && s != "\n";
+        // Bounded: a huge paste must not be counted whole to
+        // learn it is not a single character.
+        let single = s.chars().take(2).count() == 1 && s != "\n";
         self.snapshot(single);
         self.text.insert_str(self.cursor, s);
         self.cursor += s.len();
@@ -210,19 +208,53 @@ impl EditorBuffer {
     /// Move up/down one line, keeping the char column where the
     /// target line is long enough.
     pub fn move_vertical(&mut self, delta: i32) {
-        let col = self.cursor_column();
-        let lines: Vec<&str> = self.text.split('\n').collect();
-        let cur = self.cursor_line() as i32;
-        let target = (cur + delta).clamp(0, lines.len() as i32 - 1) as usize;
-        if target == cur as usize {
+        // Walk newline-to-newline from the cursor's line
+        // instead of collecting every line of the buffer
+        // (and recounting lines/column from the top) on each
+        // arrow-key press. Extreme deltas clamp at the
+        // first/last line exactly as before; the walk stops
+        // there, so i32::MAX costs no more than the buffer.
+        if delta == 0 {
             return;
         }
-        let mut byte = 0usize;
-        for line in &lines[..target] {
-            byte += line.len() + 1;
+        let line_start = self.line_start();
+        let col = self.text[line_start..self.cursor].chars().count();
+        let mut target_start = line_start;
+        if delta > 0 {
+            for _ in 0..delta {
+                match self.text[target_start..].find('\n') {
+                    Some(offset) => target_start += offset + 1,
+                    None => break, // clamp on the last line
+                }
+            }
+        } else {
+            for _ in 0..delta.unsigned_abs() {
+                if target_start == 0 {
+                    break; // clamp on the first line
+                }
+                // Start of the previous line: the newline
+                // before this line's start, then the one
+                // before that.
+                let prev_end = target_start - 1;
+                target_start = self.text[..prev_end]
+                    .rfind('\n')
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+            }
         }
-        let take: usize = lines[target].chars().take(col).map(|c| c.len_utf8()).sum();
-        self.cursor = byte + take;
+        if target_start == line_start {
+            return;
+        }
+        let target_end = self.text[target_start..]
+            .find('\n')
+            .map(|offset| target_start + offset)
+            .unwrap_or(self.text.len());
+        let take: usize = self.text[target_start..target_end]
+            .chars()
+            .take(col)
+            .map(|c| c.len_utf8())
+            .sum();
+        self.cursor = target_start + take;
         self.coalescing = false;
     }
 
@@ -233,7 +265,7 @@ impl EditorBuffer {
         self.redo
             .push((std::mem::replace(&mut self.text, text), self.cursor));
         trim_history(&mut self.redo);
-        self.cursor = cursor.min(self.text.len());
+        self.cursor = clamp_boundary(&self.text, cursor);
         self.coalescing = false;
         true
     }
@@ -245,7 +277,7 @@ impl EditorBuffer {
         self.undo
             .push((std::mem::replace(&mut self.text, text), self.cursor));
         trim_history(&mut self.undo);
-        self.cursor = cursor.min(self.text.len());
+        self.cursor = clamp_boundary(&self.text, cursor);
         self.coalescing = false;
         true
     }
@@ -262,11 +294,30 @@ impl EditorBuffer {
 /// Drop oldest snapshots until the count and byte budgets
 /// hold; always keep the newest snapshot.
 fn trim_history(history: &mut Vec<(String, usize)>) {
-    let mut bytes: usize = history.iter().map(|(t, _)| t.len()).sum();
-    while history.len() > 1 && (history.len() > MAX_UNDO || bytes > MAX_UNDO_BYTES) {
-        bytes -= history[0].0.len();
-        history.remove(0);
+    let mut bytes: usize = history
+        .iter()
+        .map(|(t, _)| t.len())
+        .fold(0usize, usize::saturating_add);
+    // Count how many oldest snapshots the budgets drop, then
+    // drain once: remove(0) in a loop shifted the whole Vec
+    // per dropped snapshot. The drop count is exactly the
+    // old loop's iteration count (always keep the newest).
+    let mut drop = 0;
+    while history.len() - drop > 1 && (history.len() - drop > MAX_UNDO || bytes > MAX_UNDO_BYTES) {
+        bytes -= history[drop].0.len();
+        drop += 1;
     }
+    history.drain(..drop);
+}
+
+/// Byte index clamped into `text` on a char boundary
+/// (the same walk `set_cursor` always did).
+fn clamp_boundary(text: &str, byte: usize) -> usize {
+    let mut at = byte.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
 }
 
 fn prev_boundary(text: &str, at: usize) -> usize {
@@ -362,6 +413,16 @@ mod tests {
     }
 
     #[test]
+    fn move_vertical_extreme_delta_clamps() {
+        let mut b = EditorBuffer::new("one\ntwo\nthree");
+        b.set_cursor(5); // line 1: 1 + i32::MAX overflows i32
+        b.move_vertical(i32::MAX);
+        assert_eq!(b.cursor_line(), 2);
+        b.move_vertical(i32::MIN);
+        assert_eq!(b.cursor_line(), 0);
+    }
+
+    #[test]
     fn reset_clears_history() {
         let mut b = EditorBuffer::new("old");
         b.insert("!");
@@ -390,5 +451,48 @@ mod tests {
         big.insert("\n");
         assert!(big.can_undo());
         assert!(big.undo());
+    }
+
+    #[test]
+    fn trim_history_drops_oldest_keeps_newest_pinned() {
+        // Count budget: MAX_UNDO + 5 snapshots drop to the
+        // newest MAX_UNDO, in order.
+        let mut history: Vec<(String, usize)> =
+            (0..MAX_UNDO + 5).map(|i| (format!("snap{i}"), i)).collect();
+        trim_history(&mut history);
+        assert_eq!(history.len(), MAX_UNDO);
+        assert_eq!(history[0].0, "snap5");
+        assert_eq!(history[MAX_UNDO - 1].0, format!("snap{}", MAX_UNDO + 4));
+        // Byte budget: oldest drop until under budget, but
+        // the newest snapshot is always kept however large.
+        let big = "x".repeat(MAX_UNDO_BYTES);
+        let mut history = vec![
+            ("old".to_string(), 0),
+            (big.clone(), 1),
+            ("newest".to_string(), 2),
+        ];
+        trim_history(&mut history);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].0, "newest");
+        let mut history = vec![(big, 0)];
+        trim_history(&mut history);
+        assert_eq!(history.len(), 1, "single snapshot always kept");
+        let mut history: Vec<(String, usize)> = Vec::new();
+        trim_history(&mut history);
+        assert!(history.is_empty());
+    }
+
+    #[test]
+    fn clamp_boundary_and_undo_cursor_stay_on_boundaries() {
+        assert_eq!(clamp_boundary("a\u{e9}b", 2), 1);
+        assert_eq!(clamp_boundary("a\u{e9}b", usize::MAX), 4);
+        let mut buf = EditorBuffer::new("a\u{e9}b");
+        buf.set_cursor(2);
+        assert_eq!(buf.cursor(), 1);
+        buf.insert("x");
+        assert!(buf.undo());
+        assert!(buf.text().is_char_boundary(buf.cursor()));
+        assert!(buf.redo());
+        assert!(buf.text().is_char_boundary(buf.cursor()));
     }
 }

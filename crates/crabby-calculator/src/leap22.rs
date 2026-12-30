@@ -201,7 +201,7 @@ fn scaled_expm1(ln_ratio: crate::numeric::ScaledFloat) -> Option<crate::numeric:
 }
 
 fn all_finite(xs: &[f64]) -> bool {
-    xs.iter().all(|v| v.is_finite())
+    foundation::text::all_finite(xs)
 }
 
 /// Standard normal pdf.

@@ -64,7 +64,7 @@ fn valid_id(text: &str, what: &str) -> Result<(), String> {
 }
 
 pub fn money(cents: u64, currency: &str) -> String {
-    format!("{currency} {}.{:02}", cents / 100, cents % 100)
+    foundation::text::money(cents, currency)
 }
 
 /// Dotted numeric version compare: true when `have` is at
@@ -275,39 +275,40 @@ impl AddonsBook {
         if self.addons.len() > MAX_ADDONS || self.ownership.len() > MAX_ADDONS {
             return Err("addons book over bound; refusing".into());
         }
-        let mut seen: Vec<String> = Vec::new();
+        // Folded-id sets instead of linear `contains`
+        // probes and a per-record rescan of every addon
+        // (the cap above bounds this at 500 + 500, but the
+        // quadratic shape also ran on every save/load
+        // validation). Error precedence is unchanged:
+        // per addon, its own validation before the
+        // duplicate check; per ownership record, id
+        // validity, then existence, then duplicate.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for addon in &self.addons {
             addon.validate()?;
-            let key = addon.id.to_ascii_lowercase();
-            if seen.contains(&key) {
+            if !seen.insert(addon.id.to_ascii_lowercase()) {
                 return Err(format!(
                     "addon {:?} repeats; refusing a duplicate",
                     addon.id
                 ));
             }
-            seen.push(key);
         }
-        let mut owned_seen: Vec<String> = Vec::new();
+        let mut owned_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for record in &self.ownership {
             valid_id(&record.addon_id, "addon id")?;
-            if !self
-                .addons
-                .iter()
-                .any(|a| a.id.eq_ignore_ascii_case(&record.addon_id))
-            {
+            let key = record.addon_id.to_ascii_lowercase();
+            if !seen.contains(&key) {
                 return Err(format!(
                     "ownership for {:?} has no recorded addon; refusing to guess one",
                     record.addon_id
                 ));
             }
-            let key = record.addon_id.to_ascii_lowercase();
-            if owned_seen.contains(&key) {
+            if !owned_seen.insert(key) {
                 return Err(format!(
                     "ownership for {:?} repeats; refusing a duplicate",
                     record.addon_id
                 ));
             }
-            owned_seen.push(key);
         }
         Ok(())
     }
@@ -343,6 +344,19 @@ impl AddonsBook {
             .iter()
             .find(|o| o.addon_id.eq_ignore_ascii_case(addon_id))
             .map(|o| o.state)
+    }
+
+    /// Folded-id ownership index for passes that look up
+    /// many addons (quote, listing): first record wins,
+    /// exactly as `ownership_of`'s linear `find`.
+    fn ownership_index(&self) -> std::collections::HashMap<String, OwnershipState> {
+        let mut index = std::collections::HashMap::with_capacity(self.ownership.len());
+        for record in &self.ownership {
+            index
+                .entry(record.addon_id.to_ascii_lowercase())
+                .or_insert(record.state);
+        }
+        index
     }
 
     /// Record or move ownership. Legal: none -> wishlist/
@@ -418,11 +432,21 @@ impl AddonsBook {
             ));
         }
         let mut lines = vec![format!("Complete-the-collection quote for {app_id:?}:")];
+        // Indexed lookups: ownership was rescanned per
+        // addon and the per-currency totals per missing
+        // addon (a hand-built book is not capped here, so
+        // both were quadratic). First-match ownership,
+        // first-seen currency order, and the overflow
+        // point are unchanged.
+        let ownership = self.ownership_index();
         let mut totals: Vec<(String, u64, usize)> = Vec::new();
+        let mut total_index: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
         let mut missing = 0usize;
         let mut unavailable = 0usize;
         for addon in &mine {
-            let owned = self.ownership_of(&addon.id) == Some(OwnershipState::Owned);
+            let owned =
+                ownership.get(&addon.id.to_ascii_lowercase()) == Some(&OwnershipState::Owned);
             if owned {
                 lines.push(format!("  owned: {} ({:?})", addon.id, addon.title));
             } else if addon.state != AddonState::Listed {
@@ -441,14 +465,18 @@ impl AddonsBook {
                     addon.title,
                     money(addon.price_cents, &addon.currency)
                 ));
-                match totals.iter_mut().find(|(c, _, _)| *c == addon.currency) {
-                    Some((_, total, count)) => {
-                        *total = total.checked_add(addon.price_cents).ok_or_else(|| {
-                            "collection quote total overflow; refusing".to_string()
-                        })?;
-                        *count += 1;
+                match total_index.get(addon.currency.as_str()) {
+                    Some(&i) => {
+                        totals[i].1 =
+                            totals[i].1.checked_add(addon.price_cents).ok_or_else(|| {
+                                "collection quote total overflow; refusing".to_string()
+                            })?;
+                        totals[i].2 += 1;
                     }
-                    None => totals.push((addon.currency.clone(), addon.price_cents, 1)),
+                    None => {
+                        total_index.insert(addon.currency.clone(), totals.len());
+                        totals.push((addon.currency.clone(), addon.price_cents, 1));
+                    }
                 }
             }
         }
@@ -523,21 +551,24 @@ impl AddonsBook {
     }
 
     pub fn summary(&self) -> String {
+        // One pass per list instead of three filtered
+        // recounts.
+        let listed = self
+            .addons
+            .iter()
+            .filter(|a| a.state == AddonState::Listed)
+            .count();
+        let (mut owned, mut wishlist) = (0usize, 0usize);
+        for record in &self.ownership {
+            match record.state {
+                OwnershipState::Owned => owned += 1,
+                OwnershipState::Wishlist => wishlist += 1,
+                OwnershipState::Refunded => {}
+            }
+        }
         format!(
-            "addons: {} recorded ({} listed), {} owned, {} wishlist",
-            self.addons.len(),
-            self.addons
-                .iter()
-                .filter(|a| a.state == AddonState::Listed)
-                .count(),
-            self.ownership
-                .iter()
-                .filter(|o| o.state == OwnershipState::Owned)
-                .count(),
-            self.ownership
-                .iter()
-                .filter(|o| o.state == OwnershipState::Wishlist)
-                .count()
+            "addons: {} recorded ({listed} listed), {owned} owned, {wishlist} wishlist",
+            self.addons.len()
         )
     }
 
@@ -546,11 +577,17 @@ impl AddonsBook {
         if self.addons.is_empty() {
             lines.push("No addons recorded yet.".into());
         }
+        // Indexed ownership when more than one row is
+        // shown; a single row keeps the direct first-match
+        // scan and builds no index.
+        let shown = self.addons.len().min(max);
+        let ownership = (shown > 1).then(|| self.ownership_index());
         for addon in self.addons.iter().take(max) {
-            let ownership = self
-                .ownership_of(&addon.id)
-                .map(|s| s.key())
-                .unwrap_or("not owned");
+            let state = match &ownership {
+                Some(index) => index.get(&addon.id.to_ascii_lowercase()).copied(),
+                None => self.ownership_of(&addon.id),
+            };
+            let ownership = state.map(|s| s.key()).unwrap_or("not owned");
             lines.push(format!("{} [{ownership}]", addon.line()));
         }
         lines.push("Recorded locally only: nothing is bought, granted or installed.".into());
@@ -598,6 +635,14 @@ impl AddonsBook {
     }
 
     pub fn decode(text: &str) -> Result<AddonsBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_ADDONS_BYTES {
+            return Err("addons file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-addons v1") {
             return Err("addons file has an unknown header".into());
@@ -643,6 +688,12 @@ impl AddonsBook {
                 if state.key() != parts[1] {
                     return Err(format!("addons record {line:?} is not canonical"));
                 }
+                if book.ownership.len() >= MAX_ADDONS {
+                    // Refuse during the scan, as record_addon
+                    // does for addons, instead of building an
+                    // unbounded ownership list for validate().
+                    return Err("addons book over bound; refusing".into());
+                }
                 book.ownership.push(Ownership {
                     addon_id: unesc(parts[0])?,
                     state,
@@ -657,11 +708,7 @@ impl AddonsBook {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace(',', "%2C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_comma_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -701,6 +748,26 @@ pub fn load_addons(dir: &Path) -> Result<Option<AddonsBook>, String> {
 
 pub fn save_addons(dir: &Path, book: &AddonsBook) -> Result<PathBuf, String> {
     book.validate()?;
+    // Round-trip guard: validate() caps counts/fields, not
+    // encoded length, and spec-encoded fields containing
+    // '|' pass validate but fail decode. Never replace a
+    // good file with one the loader would refuse.
+    // Equality alone can be semantic (a version spelled
+    // 1.2 vs 1.2.0), so also require the byte fixed
+    // point, and write this checked `encoded` binding
+    // exactly rather than re-encoding at write time.
+    let encoded = book.encode();
+    if encoded.len() > MAX_ADDONS_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_ADDONS_BYTES}-byte load cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
+    match AddonsBook::decode(&encoded) {
+        Ok(round_trip) if round_trip == *book && round_trip.encode() == encoded => {}
+        Ok(_) => return Err("book does not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("book is invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = addons_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -727,8 +794,7 @@ pub fn save_addons(dir: &Path, book: &AddonsBook) -> Result<PathBuf, String> {
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -822,6 +888,161 @@ mod tests {
     }
 
     #[test]
+    fn indexed_validate_quote_lines_preserve_precedence_and_scale() {
+        let addon = |id: &str, currency: &str, price: u64, state: AddonState| Addon {
+            id: id.into(),
+            app_id: "com.example.app".into(),
+            title: format!("Title {id}"),
+            kind: AddonKind::Dlc,
+            price_cents: price,
+            currency: currency.into(),
+            requires_version: "1.0".into(),
+            state,
+        };
+        // Validate precedence: an invalid duplicate reports
+        // its own invalidity, a valid duplicate reports the
+        // duplicate before a later invalid row, ownership
+        // existence precedes ownership duplication.
+        let mut bad_dup = addon("X", "USD", 1, AddonState::Listed);
+        bad_dup.currency = "usd".into();
+        let book = AddonsBook {
+            addons: vec![addon("x", "USD", 1, AddonState::Listed), bad_dup],
+            ownership: Vec::new(),
+        };
+        assert!(book.validate().unwrap_err().contains("currency"));
+        let mut bad_later = addon("y", "USD", 1, AddonState::Listed);
+        bad_later.currency = "usd".into();
+        let book = AddonsBook {
+            addons: vec![
+                addon("x", "USD", 1, AddonState::Listed),
+                addon("X", "USD", 1, AddonState::Listed),
+                bad_later,
+            ],
+            ownership: Vec::new(),
+        };
+        assert!(book.validate().unwrap_err().contains("repeats"));
+        let book = AddonsBook {
+            addons: vec![addon("x", "USD", 1, AddonState::Listed)],
+            ownership: vec![
+                Ownership {
+                    addon_id: "ghost".into(),
+                    state: OwnershipState::Owned,
+                },
+                Ownership {
+                    addon_id: "GHOST".into(),
+                    state: OwnershipState::Owned,
+                },
+            ],
+        };
+        assert!(book.validate().unwrap_err().contains("no recorded addon"));
+        let book = AddonsBook {
+            addons: vec![addon("x", "USD", 1, AddonState::Listed)],
+            ownership: vec![
+                Ownership {
+                    addon_id: "x".into(),
+                    state: OwnershipState::Owned,
+                },
+                Ownership {
+                    addon_id: "X".into(),
+                    state: OwnershipState::Wishlist,
+                },
+            ],
+        };
+        assert!(book.validate().unwrap_err().contains("ownership"));
+        // Quote: first ownership record wins, totals in
+        // first-seen currency order.
+        let book = AddonsBook {
+            addons: vec![
+                addon("a1", "USD", 100, AddonState::Listed),
+                addon("a2", "EUR", 200, AddonState::Listed),
+                addon("a3", "USD", 300, AddonState::Listed),
+                addon("a4", "GBP", 400, AddonState::Retired),
+            ],
+            ownership: vec![
+                Ownership {
+                    addon_id: "A1".into(),
+                    state: OwnershipState::Owned,
+                },
+                Ownership {
+                    addon_id: "a1".into(),
+                    state: OwnershipState::Wishlist,
+                },
+                Ownership {
+                    addon_id: "a2".into(),
+                    state: OwnershipState::Wishlist,
+                },
+            ],
+        };
+        let quote = book.collection_quote("COM.EXAMPLE.APP").unwrap().join("\n");
+        assert!(quote.contains("owned: a1"), "{quote}");
+        let eur = quote.find("Total to complete: EUR").unwrap();
+        let usd = quote.find("Total to complete: USD").unwrap();
+        assert!(eur < usd, "{quote}");
+        assert!(quote.contains("1 addon(s) unavailable"), "{quote}");
+        // Summary counts ownership records, duplicate
+        // rows included, as before.
+        assert_eq!(
+            book.summary(),
+            "addons: 4 recorded (3 listed), 1 owned, 2 wishlist"
+        );
+        let lines = book.lines(2);
+        assert_eq!(lines.len(), 4);
+        assert!(lines[1].ends_with("[owned]"), "{lines:?}");
+        assert!(lines[2].ends_with("[wishlist]"), "{lines:?}");
+        assert_eq!(book.lines(0).len(), 2);
+        assert_eq!(book.lines(1).len(), 3);
+        // Overflow still refuses at the same addon.
+        let book = AddonsBook {
+            addons: vec![
+                addon("big1", "USD", u64::MAX, AddonState::Listed),
+                addon("big2", "USD", 1, AddonState::Listed),
+            ],
+            ownership: Vec::new(),
+        };
+        assert!(book
+            .collection_quote("com.example.app")
+            .unwrap_err()
+            .contains("overflow"));
+        // Large N: hand-built book past the recorded cap
+        // (quote/lines/summary do not validate), 20,000
+        // addons and ownership rows.
+        let book = AddonsBook {
+            addons: (0..20_000)
+                .map(|i| {
+                    addon(
+                        &format!("addon{i:05}"),
+                        if i % 2 == 0 { "USD" } else { "EUR" },
+                        100,
+                        AddonState::Listed,
+                    )
+                })
+                .collect(),
+            ownership: (0..20_000)
+                .map(|i| Ownership {
+                    addon_id: format!("ADDON{i:05}"),
+                    state: if i % 2 == 0 {
+                        OwnershipState::Owned
+                    } else {
+                        OwnershipState::Wishlist
+                    },
+                })
+                .collect(),
+        };
+        assert_eq!(
+            book.summary(),
+            "addons: 20000 recorded (20000 listed), 10000 owned, 10000 wishlist"
+        );
+        let quote = book.collection_quote("com.example.app").unwrap().join("\n");
+        // Odd (EUR) addons are the missing half.
+        assert!(
+            quote.contains("Total to complete: EUR 10000.00 for 10000 addon(s)"),
+            "{quote}"
+        );
+        assert!(!quote.contains("Total to complete: USD"), "{quote}");
+        assert_eq!(book.lines(20_000).len(), 20_002);
+    }
+
+    #[test]
     fn encode_decode_corrupt_and_persistence_0600() {
         let book = AddonsBook::demo();
         assert_eq!(AddonsBook::decode(&book.encode()).unwrap(), book);
@@ -849,5 +1070,37 @@ mod tests {
             assert!(save_addons(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        // One byte over the loader bound: refused by name
+        // before any header/record scanning, however the
+        // payload is framed.
+        let over = "x".repeat(MAX_ADDONS_BYTES + 1);
+        assert_eq!(
+            AddonsBook::decode(&over).unwrap_err(),
+            "addons file is too large"
+        );
+        // Exactly at the bound is not a size refusal (it
+        // still fails as malformed content).
+        let at = "x".repeat(MAX_ADDONS_BYTES);
+        assert_ne!(
+            AddonsBook::decode(&at).unwrap_err(),
+            "addons file is too large"
+        );
+    }
+    #[test]
+    fn chief1441_decode_ownership_over_bound_refuses() {
+        // More ownership records than the bound refuse
+        // during decode with validate()'s message, instead
+        // of building the whole list first.
+        let mut text = String::from("crabby-store-addons v1\n");
+        for i in 0..=MAX_ADDONS {
+            text.push_str(&format!("ownership: addon-{i}|owned\n"));
+        }
+        assert_eq!(
+            AddonsBook::decode(&text).unwrap_err(),
+            "addons book over bound; refusing"
+        );
     }
 }

@@ -429,7 +429,7 @@ fn find_endobj(data: &[u8], from: usize) -> Option<usize> {
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+    foundation::text::find_bytes(haystack, needle)
 }
 
 fn skip_ws(data: &[u8], mut i: usize) -> usize {

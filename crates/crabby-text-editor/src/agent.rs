@@ -3968,7 +3968,7 @@ fn audit_title(title: &str) -> String {
 }
 
 fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    foundation::text::is_word_char(c)
 }
 
 /// Visit non-overlapping matches of `query` in `text` with the

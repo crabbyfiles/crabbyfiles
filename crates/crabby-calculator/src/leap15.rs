@@ -93,7 +93,7 @@ fn fin(v: f64) -> bool {
 }
 
 fn all_finite(v: &[f64]) -> bool {
-    v.iter().all(|x| x.is_finite())
+    foundation::text::all_finite(v)
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {

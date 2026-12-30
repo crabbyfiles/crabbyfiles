@@ -399,7 +399,10 @@ fn rows34(app: &App, dialog: &Leap34Dialog) -> (Vec<Row34>, String) {
         }
         Leap34Dialog::Forecast(_) => {
             let forecasts = folder_forecasts(&app.store, now, None);
-            let total: u64 = forecasts.iter().map(|f| f.bytes).sum();
+            let total: u64 = forecasts
+                .iter()
+                .map(|f| f.bytes)
+                .fold(0u64, u64::saturating_add);
             let badge = format!("{} bytes stored locally", total);
             let rows = forecasts
                 .iter()

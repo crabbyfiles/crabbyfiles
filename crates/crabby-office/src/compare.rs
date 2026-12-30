@@ -49,6 +49,12 @@ pub const MAX_WORD_DIFF_WORDS: usize = 2_000;
 /// Word-similarity permille at/above which a removed+added
 /// pair inside a hunk is reported as one modified block.
 pub const MODIFY_SIMILARITY_PERMILLE: u32 = 400;
+/// Most inverted-index posting visits one hunk pairing may
+/// spend. Past it, remaining added blocks stay plain Added
+/// (counted in `pairings_skipped`) instead of the pairing
+/// scan growing with removed x added x words inside the
+/// block/char caps.
+pub const MAX_PAIR_WORD_OPS: usize = 8_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangeKind {
@@ -111,6 +117,9 @@ pub struct CompareReport {
     pub similarity_permille: u32,
     /// Modified pairs whose word diff was skipped for size.
     pub word_diffs_skipped: usize,
+    /// Added blocks left unpaired because the hunk pairing
+    /// work budget ran out (reported as plain Added).
+    pub pairings_skipped: usize,
 }
 
 impl CompareReport {
@@ -167,13 +176,17 @@ fn block_sig(block: &Block) -> BlockSig {
             ),
         },
         Block::Table(t) => {
+            // Actual cells per row, not the first row's
+            // width: a ragged hand-built table's extra cells
+            // are part of its identity, never silently
+            // dropped from the signature.
             let mut text = String::new();
-            for r in 0..t.rows() {
-                for c in 0..t.cols() {
+            for row in &t.cells {
+                for (c, cell) in row.iter().enumerate() {
                     if c > 0 {
                         text.push('\t');
                     }
-                    text.push_str(t.get(r, c).unwrap_or(""));
+                    text.push_str(cell);
                 }
                 text.push('\n');
             }
@@ -192,14 +205,56 @@ fn sigs(doc: &Document, label: &str) -> Result<Vec<BlockSig>, String> {
             doc.blocks.len()
         ));
     }
-    let sigs: Vec<BlockSig> = doc.blocks.iter().map(block_sig).collect();
-    let chars: usize = sigs.iter().map(|s| s.text.chars().count()).sum();
-    if chars > MAX_COMPARE_CHARS {
-        return Err(format!(
-            "{label} document text {chars} chars, over the {MAX_COMPARE_CHARS} compare cap"
-        ));
+    // Char budget judged on the source text (separators
+    // included, so a table of millions of empty cells is
+    // bounded too) before any signature string is
+    // materialised; counting stops just past the cap
+    // instead of walking a hostile megabyte run whole.
+    let mut chars = 0usize;
+    let charge = |text: &str, chars: &mut usize| -> bool {
+        let room = MAX_COMPARE_CHARS + 1 - (*chars).min(MAX_COMPARE_CHARS + 1);
+        *chars += text.chars().take(room).count();
+        *chars > MAX_COMPARE_CHARS
+    };
+    for block in &doc.blocks {
+        let over = match block {
+            Block::Para(p) => p.runs.iter().any(|r| charge(&r.text, &mut chars)),
+            // Charge max(cells, 1) per row: an empty row
+            // still materialises its newline in the
+            // signature, so millions of empty rows must
+            // not bypass the cap.
+            Block::Table(t) => t.cells.iter().any(|row| {
+                row.is_empty() && {
+                    chars += 1;
+                    chars > MAX_COMPARE_CHARS
+                } || row.iter().any(|cell| {
+                    chars += 1; // separator / cell slot
+                    chars > MAX_COMPARE_CHARS || charge(cell, &mut chars)
+                })
+            }),
+        };
+        if over {
+            return Err(format!(
+                "{label} document text over the {MAX_COMPARE_CHARS} compare cap"
+            ));
+        }
     }
-    Ok(sigs)
+    Ok(doc.blocks.iter().map(block_sig).collect())
+}
+
+fn word_counts<'a>(text: &'a str) -> (std::collections::HashMap<&'a str, usize>, usize) {
+    let mut map: std::collections::HashMap<&'a str, usize> = std::collections::HashMap::new();
+    let mut len = 0usize;
+    for w in text.split_whitespace() {
+        *map.entry(w).or_default() += 1;
+        len += 1;
+    }
+    (map, len)
+}
+
+fn intern<'a>(text: &'a str, ids: &mut std::collections::HashMap<&'a str, u32>) -> u32 {
+    let next = ids.len() as u32;
+    *ids.entry(text).or_insert(next)
 }
 
 /// LCS alignment as (left, right) index pairs, monotone.
@@ -207,11 +262,16 @@ fn sigs(doc: &Document, label: &str) -> Result<Vec<BlockSig>, String> {
 /// pairs surface as `FormattingOnly` rows.
 fn align(left: &[BlockSig], right: &[BlockSig]) -> Vec<(usize, usize)> {
     let (n, m) = (left.len(), right.len());
+    // Intern texts once: comparing block strings inside the
+    // O(n*m) table re-walks shared prefixes per cell.
+    let mut ids: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    let left_ids: Vec<u32> = left.iter().map(|s| intern(&s.text, &mut ids)).collect();
+    let right_ids: Vec<u32> = right.iter().map(|s| intern(&s.text, &mut ids)).collect();
     // dp[i][j] = LCS length of left[i..], right[j..].
     let mut dp = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            dp[i][j] = if left[i].text == right[j].text {
+            dp[i][j] = if left_ids[i] == right_ids[j] {
                 dp[i + 1][j + 1] + 1
             } else {
                 dp[i + 1][j].max(dp[i][j + 1])
@@ -221,7 +281,7 @@ fn align(left: &[BlockSig], right: &[BlockSig]) -> Vec<(usize, usize)> {
     let mut pairs = Vec::new();
     let (mut i, mut j) = (0, 0);
     while i < n && j < m {
-        if left[i].text == right[j].text {
+        if left_ids[i] == right_ids[j] {
             pairs.push((i, j));
             i += 1;
             j += 1;
@@ -265,15 +325,22 @@ fn word_similarity_permille(a: &str, b: &str) -> u32 {
 
 /// Bounded word LCS diff; `None` past the word cap.
 fn word_diff(a: &str, b: &str) -> Option<Vec<WordSpan>> {
-    let (wa, wb) = (words(a), words(b));
+    // Collect one past the cap only: a block at the char cap
+    // can hold a million words, and materialising them all
+    // to refuse the diff defeats the cap.
+    let wa: Vec<&str> = a.split_whitespace().take(MAX_WORD_DIFF_WORDS + 1).collect();
+    let wb: Vec<&str> = b.split_whitespace().take(MAX_WORD_DIFF_WORDS + 1).collect();
     if wa.len() > MAX_WORD_DIFF_WORDS || wb.len() > MAX_WORD_DIFF_WORDS {
         return None;
     }
+    let mut ids: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    let wa_ids: Vec<u32> = wa.iter().map(|w| intern(w, &mut ids)).collect();
+    let wb_ids: Vec<u32> = wb.iter().map(|w| intern(w, &mut ids)).collect();
     let (n, m) = (wa.len(), wb.len());
     let mut dp = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            dp[i][j] = if wa[i] == wb[j] {
+            dp[i][j] = if wa_ids[i] == wb_ids[j] {
                 dp[i + 1][j + 1] + 1
             } else {
                 dp[i + 1][j].max(dp[i][j + 1])
@@ -298,7 +365,7 @@ fn word_diff(a: &str, b: &str) -> Option<Vec<WordSpan>> {
     };
     let (mut i, mut j) = (0, 0);
     while i < n && j < m {
-        if wa[i] == wb[j] {
+        if wa_ids[i] == wb_ids[j] {
             push(WordSpan::Same(wa[i].into()), &mut spans);
             i += 1;
             j += 1;
@@ -328,25 +395,88 @@ fn word_diff(a: &str, b: &str) -> Option<Vec<WordSpan>> {
 /// deletion next to an edit is not misread as editing the
 /// deleted block and deleting the edited one; leftovers are
 /// plain deletions/insertions.
+///
+/// Similarity candidates come from an inverted word index
+/// (word counts precomputed once per block), never a
+/// removed x added scan re-splitting both texts per pair.
+/// Posting visits are budgeted; past the budget the
+/// remaining added blocks stay unpaired and are counted in
+/// the returned skipped total.
 fn pair_hunk(
     left: &[BlockSig],
     right: &[BlockSig],
     removed: &[usize],
     added: &[usize],
-) -> Vec<(usize, usize)> {
+) -> (Vec<(usize, usize)>, usize) {
     if removed.len() == added.len() {
-        return removed.iter().copied().zip(added.iter().copied()).collect();
+        return (
+            removed.iter().copied().zip(added.iter().copied()).collect(),
+            0,
+        );
+    }
+    use std::collections::HashMap;
+    let removed_counts: Vec<(HashMap<&str, usize>, usize)> = removed
+        .iter()
+        .map(|&l| word_counts(&left[l].text))
+        .collect();
+    // word -> (removed slot, count in that block)
+    let mut index: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
+    let mut empty_removed: Vec<usize> = Vec::new();
+    for (k, (map, len)) in removed_counts.iter().enumerate() {
+        if *len == 0 {
+            empty_removed.push(k);
+        }
+        for (w, c) in map {
+            index.entry(w).or_default().push((k, *c));
+        }
     }
     let mut used: Vec<bool> = vec![false; removed.len()];
+    let mut empty_cursor = 0usize;
     let mut pairs = Vec::new();
-    for &r in added {
-        let mut best: Option<(usize, u32)> = None;
-        for (k, &l) in removed.iter().enumerate() {
-            if used[k] {
-                continue;
+    let mut work = 0usize;
+    let mut skipped = 0usize;
+    for (pos, &r) in added.iter().enumerate() {
+        let (added_counts, added_len) = word_counts(&right[r].text);
+        if added_len == 0 {
+            // Empty/empty similarity is 1000 by definition.
+            // Empty blocks only ever pair with empty ones,
+            // in order: a cursor, not a rescan per block.
+            if let Some(&k) = empty_removed.get(empty_cursor) {
+                empty_cursor += 1;
+                used[k] = true;
+                pairs.push((removed[k], r));
             }
-            let sim = word_similarity_permille(&left[l].text, &right[r].text);
-            if sim >= MODIFY_SIMILARITY_PERMILLE && best.is_none_or(|(_, bs)| sim > bs) {
+            continue;
+        }
+        // Multiset intersection size per candidate removed
+        // block, accumulated only over shared words.
+        let mut common: HashMap<usize, usize> = HashMap::new();
+        let mut over_budget = false;
+        for (w, added_c) in &added_counts {
+            if let Some(postings) = index.get(w) {
+                work = work.saturating_add(postings.len());
+                if work > MAX_PAIR_WORD_OPS {
+                    over_budget = true;
+                    break;
+                }
+                for &(k, removed_c) in postings {
+                    if !used[k] {
+                        *common.entry(k).or_default() += (*added_c).min(removed_c);
+                    }
+                }
+            }
+        }
+        if over_budget {
+            skipped = added.len() - pos;
+            break;
+        }
+        let mut best: Option<(usize, u32)> = None;
+        for (k, common_n) in common {
+            let sim =
+                ((common_n as u128 * 1000) / added_len.max(removed_counts[k].1) as u128) as u32;
+            if sim >= MODIFY_SIMILARITY_PERMILLE
+                && best.is_none_or(|(bk, bs)| sim > bs || (sim == bs && k < bk))
+            {
                 best = Some((k, sim));
             }
         }
@@ -356,7 +486,7 @@ fn pair_hunk(
         }
     }
     pairs.sort_unstable();
-    pairs
+    (pairs, skipped)
 }
 
 /// Compare two Writer documents block by block. Pure; mutates
@@ -367,6 +497,7 @@ pub fn compare_documents(left: &Document, right: &Document) -> Result<CompareRep
     let pairs = align(&ls, &rs);
     let mut rows = Vec::new();
     let mut word_diffs_skipped = 0usize;
+    let mut pairings_skipped = 0usize;
     let (mut li, mut ri) = (0usize, 0usize);
     // Walk hunks between aligned pairs (plus a sentinel).
     let mut anchors: Vec<(usize, usize)> = pairs.clone();
@@ -374,7 +505,8 @@ pub fn compare_documents(left: &Document, right: &Document) -> Result<CompareRep
     for (ai, aj) in anchors {
         let removed: Vec<usize> = (li..ai).collect();
         let added: Vec<usize> = (ri..aj).collect();
-        let pairs_hunk = pair_hunk(&ls, &rs, &removed, &added);
+        let (pairs_hunk, skipped) = pair_hunk(&ls, &rs, &removed, &added);
+        pairings_skipped += skipped;
         let paired_left: std::collections::HashSet<usize> =
             pairs_hunk.iter().map(|(l, _)| *l).collect();
         let paired_right: std::collections::HashSet<usize> =
@@ -469,6 +601,7 @@ pub fn compare_documents(left: &Document, right: &Document) -> Result<CompareRep
         similarity_permille: (((unchanged + formatting_only) as u128 * 1000) / larger as u128)
             as u32,
         word_diffs_skipped,
+        pairings_skipped,
         rows,
     })
 }
@@ -586,7 +719,7 @@ fn side_view(base: &[BlockSig], side: &[BlockSig]) -> SideView {
         // Paired blocks = edit of that base block; unpaired
         // added blocks are insertions anchored at ai; unpaired
         // removed blocks stay deleted (state None).
-        let pairs_hunk = pair_hunk(base, side, &removed, &added);
+        let (pairs_hunk, _skipped) = pair_hunk(base, side, &removed, &added);
         let paired_right: std::collections::HashSet<usize> =
             pairs_hunk.iter().map(|(_, r)| *r).collect();
         for &(l, r) in &pairs_hunk {
@@ -854,5 +987,75 @@ mod tests {
             .map(|i| Block::Para(Paragraph::new(format!("block {i}"))))
             .collect();
         assert!(compare_documents(&big, &doc(&["x"])).is_err());
+    }
+
+    #[test]
+    fn chief2211_disjoint_hunk_pairing_is_bounded_and_ragged_table_identity() {
+        // 2,000 vs 1,999 disjoint blocks: no pair clears the
+        // similarity threshold; pairing must not rescan
+        // removed x added with per-pair splitting.
+        let left_texts: Vec<String> = (0..2000)
+            .map(|i| {
+                (0..50)
+                    .map(|j| format!("l{i}w{j}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        let right_texts: Vec<String> = (0..1999)
+            .map(|i| {
+                (0..50)
+                    .map(|j| format!("r{i}w{j}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        let mut left = Document::new("l");
+        left.blocks = left_texts
+            .iter()
+            .map(|s| Block::Para(Paragraph::new(s.clone())))
+            .collect();
+        let mut right = Document::new("r");
+        right.blocks = right_texts
+            .iter()
+            .map(|s| Block::Para(Paragraph::new(s.clone())))
+            .collect();
+        let report = compare_documents(&left, &right).unwrap();
+        assert_eq!(report.modified, 0);
+        assert_eq!(report.pairings_skipped, 0);
+        // Ragged table extra cells are identity, not dropped.
+        let mut a = Document::new("a");
+        let mut ta = crate::writer::Table::new(1, 1);
+        ta.cells = vec![vec!["x".into(), "extra".into()]];
+        a.blocks = vec![Block::Table(ta)];
+        let mut b = Document::new("b");
+        let mut tb = crate::writer::Table::new(1, 1);
+        tb.cells = vec![vec!["x".into()]];
+        b.blocks = vec![Block::Table(tb)];
+        assert!(!compare_documents(&a, &b).unwrap().is_identical());
+    }
+
+    #[test]
+    fn remy_2532_empty_table_rows_charge_against_char_cap() {
+        // One block, no cells at all: each empty row still
+        // costs its signature newline, so MAX+1 empty rows
+        // refuse instead of materialising an unbounded
+        // signature past the char cap.
+        let mut a = Document::new("a");
+        let mut ta = crate::writer::Table::new(1, 1);
+        ta.cells = vec![Vec::new(); MAX_COMPARE_CHARS + 1];
+        a.blocks = vec![Block::Table(ta)];
+        let err = compare_documents(&a, &doc(&["x"])).unwrap_err();
+        assert!(err.contains("compare cap"), "{err}");
+        // Exactly at the cap is accepted (identical docs).
+        let mut b = Document::new("b");
+        let mut tb = crate::writer::Table::new(1, 1);
+        tb.cells = vec![Vec::new(); MAX_COMPARE_CHARS];
+        b.blocks = vec![Block::Table(tb)];
+        let mut c = Document::new("c");
+        let mut tc = crate::writer::Table::new(1, 1);
+        tc.cells = vec![Vec::new(); MAX_COMPARE_CHARS];
+        c.blocks = vec![Block::Table(tc)];
+        assert!(compare_documents(&b, &c).unwrap().is_identical());
     }
 }

@@ -857,12 +857,12 @@ impl App {
             "fb:updates-manual" => self.fb.updates = UpdateChannel::Manual,
             _ => {
                 if let Some(v) = id.strip_prefix("fb:theme:") {
-                    let (theme, kind) = match v {
-                        "dark" => (ThemeChoice::Dark, ThemeKind::Dark),
-                        "glass" => (ThemeChoice::Glass, ThemeKind::Glass),
-                        _ => (ThemeChoice::Light, ThemeKind::Light),
+                    let kind = chrome::theme_from_str(v).unwrap_or(ThemeKind::Light);
+                    self.fb.theme = match kind {
+                        ThemeKind::Light => ThemeChoice::Light,
+                        ThemeKind::Dark => ThemeChoice::Dark,
+                        ThemeKind::Glass => ThemeChoice::Glass,
                     };
-                    self.fb.theme = theme;
                     self.kind = kind;
                 } else if let Some(v) = id.strip_prefix("fb:accent:") {
                     self.fb.accent = v.parse().unwrap_or(0);

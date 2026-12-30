@@ -971,6 +971,9 @@ pub fn run_daemon_loop(
 // invalid jobs are hard errors.
 
 pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
+    if text.len() as u64 > MAX_JOBS_FILE_BYTES {
+        return crate::invalid("jobs file text is too large; refusing to parse it");
+    }
     let mut jobs: Vec<BackupJob> = Vec::new();
     let mut current: Option<BackupJob> = None;
     let mut seen_destination = false;
@@ -1014,6 +1017,9 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
             crate::BackupError::Invalid(format!("jobs file line {}: {msg}", lineno + 1))
         };
         if key == "job" {
+            if jobs.len() + usize::from(current.is_some()) >= MAX_JOBS {
+                return Err(err("too many jobs in jobs file"));
+            }
             finish(&mut jobs, &mut current, seen_destination, &mut seen_job_ids)?;
             seen_destination = false;
             seen_singletons.clear();
@@ -1050,7 +1056,7 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
         if !matches!(key, "source" | "exclude" | "depends" | "signing-key-file")
             && !seen_singletons.insert(key)
         {
-            return Err(err(&format!("duplicate key {key:?}")));
+            return Err(err(&format!("duplicate key {:?}", crate::preview(key))));
         }
         match key {
             "name" => {
@@ -1062,6 +1068,9 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
             "source" => {
                 if value.is_empty() {
                     return Err(err("source needs a path"));
+                }
+                if job.sources.len() >= crate::MAX_JOB_SOURCES {
+                    return Err(err("job has too many sources"));
                 }
                 if !seen_sources.insert(value.to_string()) {
                     return Err(err("duplicate source path"));
@@ -1108,6 +1117,9 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
                 if value.is_empty() {
                     return Err(err("exclude needs a pattern"));
                 }
+                if job.excludes.len() >= crate::MAX_JOB_EXCLUDES {
+                    return Err(err("job has too many exclude patterns"));
+                }
                 if !seen_excludes.insert(value.to_string()) {
                     return Err(err("duplicate exclude pattern"));
                 }
@@ -1136,6 +1148,9 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
             "depends" => {
                 if value.is_empty() || value.contains(char::is_whitespace) {
                     return Err(err("depends needs one job id"));
+                }
+                if job.orchestration.depends_on.len() >= 64 {
+                    return Err(err("job has too many depends entries"));
                 }
                 if !seen_depends.insert(value.to_string()) {
                     return Err(err("duplicate depends entry"));
@@ -1169,7 +1184,7 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
                 job.orchestration.est_secs =
                     crate::parse_canonical_u64(value).ok_or_else(|| err("bad est-secs"))?;
             }
-            other => return Err(err(&format!("unknown key {other:?}"))),
+            other => return Err(err(&format!("unknown key {:?}", crate::preview(other)))),
         }
     }
     finish(&mut jobs, &mut current, seen_destination, &mut seen_job_ids)?;
@@ -1206,7 +1221,7 @@ fn parse_schedule(value: &str) -> std::result::Result<Schedule, ()> {
             .and_then(|v| u8::try_from(v).ok())
             .ok_or(())
     };
-    let parts: Vec<&str> = value.split_whitespace().collect();
+    let parts: Vec<&str> = value.split_whitespace().take(4).collect();
     let schedule = match parts.as_slice() {
         ["manual"] => Schedule::Manual,
         ["hourly"] => Schedule::Hourly,
@@ -1241,6 +1256,8 @@ fn parse_schedule(value: &str) -> std::result::Result<Schedule, ()> {
 /// or runaway file is refused by size instead of being read
 /// into memory whole.
 pub const MAX_JOBS_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Most jobs one jobs file may carry.
+pub const MAX_JOBS: usize = 4096;
 
 /// Load + parse a jobs file. A missing file is an error here
 /// (callers that treat it as optional check existence first);

@@ -14,6 +14,7 @@
 //! owner-only (0600); symlink / corrupt / oversized files
 //! are refused and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -284,22 +285,24 @@ impl SubtotalsBook {
         for row in &self.rows {
             row.validate()?;
         }
-        let mut seen: Vec<String> = Vec::new();
+        // Fold row groups once: rescanning every row per
+        // outline group was O(groups * rows).
+        let row_groups: HashSet<String> = self
+            .rows
+            .iter()
+            .map(|r| r.group.to_ascii_lowercase())
+            .collect();
+        let mut seen: HashSet<String> = HashSet::new();
         for group in &self.outline {
             group.validate()?;
             let key = group.group.to_ascii_lowercase();
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!(
                     "outline group {:?} repeats; refusing a duplicate",
                     group.group
                 ));
             }
-            seen.push(key);
-            if !self
-                .rows
-                .iter()
-                .any(|r| r.group.eq_ignore_ascii_case(&group.group))
-            {
+            if !row_groups.contains(&group.group.to_ascii_lowercase()) {
                 return Err(format!(
                     "outline group {:?} has no data rows; refusing to outline nothing",
                     group.group
@@ -403,24 +406,34 @@ impl SubtotalsBook {
         Ok(line)
     }
 
+    /// Groups in first-appearance order (display name is
+    /// the first spelling seen), each with its rows in
+    /// sheet order. One pass with a folded-key index:
+    /// rescanning every row per group (and every group
+    /// per row) was O(rows * groups) with a case-fold
+    /// compare per pair.
+    fn grouped_rows(&self) -> Vec<(String, Vec<&DataRow>)> {
+        let mut groups: Vec<(String, Vec<&DataRow>)> = Vec::new();
+        let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for row in &self.rows {
+            match index.get(&row.group.to_ascii_lowercase()) {
+                Some(&i) => groups[i].1.push(row),
+                None => {
+                    index.insert(row.group.to_ascii_lowercase(), groups.len());
+                    groups.push((row.group.clone(), vec![row]));
+                }
+            }
+        }
+        groups
+    }
+
     /// Group keys in first-appearance order with their
     /// subtotal under the book function.
     pub fn subtotals(&self) -> Vec<(String, usize, f64)> {
-        let mut order: Vec<String> = Vec::new();
-        for row in &self.rows {
-            if !order.iter().any(|g| g.eq_ignore_ascii_case(&row.group)) {
-                order.push(row.group.clone());
-            }
-        }
-        order
+        self.grouped_rows()
             .into_iter()
-            .map(|group| {
-                let values: Vec<f64> = self
-                    .rows
-                    .iter()
-                    .filter(|r| r.group.eq_ignore_ascii_case(&group))
-                    .map(|r| r.value)
-                    .collect();
+            .map(|(group, rows)| {
+                let values: Vec<f64> = rows.iter().map(|r| r.value).collect();
                 let total = self.function.apply(&values);
                 (group, values.len(), total)
             })
@@ -435,20 +448,22 @@ impl SubtotalsBook {
     /// Visible-row plan: detail rows of collapsed groups
     /// are hidden in the plan; subtotal rows always show.
     pub fn visible_plan(&self) -> Vec<String> {
+        // First outline entry per folded group, as the old
+        // per-group `find` returned.
+        let mut outline_by_group: std::collections::HashMap<String, &OutlineGroup> =
+            std::collections::HashMap::new();
+        for group in &self.outline {
+            outline_by_group
+                .entry(group.group.to_ascii_lowercase())
+                .or_insert(group);
+        }
         let mut lines = Vec::new();
-        for (group, count, total) in self.subtotals() {
-            let outline = self
-                .outline
-                .iter()
-                .find(|g| g.group.eq_ignore_ascii_case(&group));
+        for (group, rows) in self.grouped_rows() {
+            let outline = outline_by_group.get(&group.to_ascii_lowercase()).copied();
             let collapsed = outline.map(|g| g.collapsed).unwrap_or(false);
             let level = outline.map(|g| g.level).unwrap_or(1);
             if !collapsed {
-                for row in self
-                    .rows
-                    .iter()
-                    .filter(|r| r.group.eq_ignore_ascii_case(&group))
-                {
+                for row in &rows {
                     lines.push(format!(
                         "{}  {} = {}",
                         "  ".repeat(level as usize),
@@ -457,12 +472,14 @@ impl SubtotalsBook {
                     ));
                 }
             }
+            let values: Vec<f64> = rows.iter().map(|r| r.value).collect();
+            let total = self.function.apply(&values);
             lines.push(format!(
                 "{}{} {} ({} row(s){}) = {}",
                 "  ".repeat(level.saturating_sub(1) as usize),
                 group,
                 self.function.key(),
-                count,
+                rows.len(),
                 if collapsed { ", collapsed" } else { "" },
                 fmt_num(total)
             ));
@@ -575,6 +592,14 @@ impl SubtotalsBook {
     }
 
     pub fn decode(text: &str) -> Result<SubtotalsBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_SUBTOTALS_BYTES {
+            return Err("subtotals file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-subtotals v1") {
             return Err("subtotals file has an unknown header".into());
@@ -650,11 +675,7 @@ pub fn fmt_num(value: f64) -> String {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace(',', "%2C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_comma_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -714,6 +735,18 @@ pub fn load_subtotals(dir: &Path) -> Result<Option<SubtotalsBook>, String> {
 
 pub fn save_subtotals(dir: &Path, book: &SubtotalsBook) -> Result<PathBuf, String> {
     book.validate()?;
+    // Encode and size-check before touching disk: a
+    // cap-legal book can encode past the load cap
+    // (escape expansion / multibyte text), and saving it
+    // would brick the sidecar -- load would refuse the
+    // file save just wrote.
+    let encoded = book.encode();
+    if encoded.len() > MAX_SUBTOTALS_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_SUBTOTALS_BYTES}-byte file cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = subtotals_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -740,8 +773,7 @@ pub fn save_subtotals(dir: &Path, book: &SubtotalsBook) -> Result<PathBuf, Strin
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -761,6 +793,12 @@ pub fn save_subtotals(dir: &Path, book: &SubtotalsBook) -> Result<PathBuf, Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = SubtotalsBook::decode(&"x".repeat(MAX_SUBTOTALS_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]
@@ -886,5 +924,30 @@ mod tests {
             book.sheet = bad.into();
             assert!(book.validate().is_err(), "{bad:?} must refuse");
         }
+    }
+
+    #[test]
+    fn subtotals_case_variant_groups_first_spelling_pin() {
+        let book = SubtotalsBook::parse_spec(
+            "S",
+            "sum",
+            "r1:North:1;r2:NORTH:2;r3:south:4;r4:North:8",
+            "north:1:yes",
+        )
+        .unwrap();
+        assert_eq!(
+            book.subtotals(),
+            vec![
+                ("North".to_string(), 3, 11.0),
+                ("south".to_string(), 1, 4.0)
+            ]
+        );
+        let plan = book.visible_plan().join("\n");
+        assert!(
+            plan.contains("North sum (3 row(s), collapsed) = 11"),
+            "{plan}"
+        );
+        assert!(!plan.contains("r1"), "collapsed rows hidden: {plan}");
+        assert!(plan.contains("r3"), "{plan}");
     }
 }

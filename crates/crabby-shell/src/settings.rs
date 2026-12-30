@@ -1233,14 +1233,23 @@ pub fn parse_passwd(text: &str) -> Vec<Account> {
         if f.len() < 4 {
             continue;
         }
-        let name_claimed = !claimed_names.insert(f[0]);
+        // Only identities that could ever be accepted need
+        // claiming (chief1111): an empty/control/whitespace
+        // name and an out-of-range uid are rejected on every
+        // later row too, so claiming them only grew the sets
+        // with the hostile file. Claimed uids are now
+        // bounded by the accepted 1000..60000 range; valid
+        // names from malformed rows still claim, as before.
+        let name_claimed = !f[0].is_empty()
+            && !f[0].chars().any(|c| c.is_control() || c.is_whitespace())
+            && !claimed_names.insert(f[0]);
         let ids = match (canonical(f[2]), canonical(f[3])) {
             (Some(uid), Some(gid)) => Some((uid, gid)),
             _ => None,
         };
         let uid_claimed = match ids {
-            Some((uid, _)) => !claimed_uids.insert(uid),
-            None => false,
+            Some((uid, _)) if (1000..60000).contains(&uid) => !claimed_uids.insert(uid),
+            _ => false,
         };
         if f.len() != 7 || name_claimed || uid_claimed {
             continue;
@@ -1267,6 +1276,15 @@ pub fn parse_passwd(text: &str) -> Vec<Account> {
             home: f[5].to_string(),
             shell: shell.to_string(),
         });
+        // Bounded collection: the 512 cap used to apply only
+        // after collecting (and allocating) every accepted
+        // row in a hostile file. Accepted uids are unique
+        // (claimed above), so periodically keeping the 512
+        // smallest uids is exactly the final sort+truncate.
+        if out.len() >= 1024 {
+            out.sort_by_key(|a| a.uid);
+            out.truncate(512);
+        }
     }
     out.sort_by_key(|a| a.uid);
     out.truncate(512);
@@ -1361,6 +1379,11 @@ pub fn format_uptime(secs: u64) -> String {
 
 /// Printer names from CUPS `printers.conf` (`<Printer name>` blocks).
 pub fn parse_cups_printers(text: &str) -> Vec<String> {
+    // Seen-set beside the Vec: the caller caps the file at
+    // 4 MiB but not the printer count, so a per-line scan of
+    // `out` was quadratic in unique names. First occurrence
+    // wins, order and case-sensitivity unchanged.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -1370,7 +1393,10 @@ pub fn parse_cups_printers(text: &str) -> Vec<String> {
         {
             if let Some(name) = rest.strip_suffix('>') {
                 let name = name.trim();
-                if !name.is_empty() && !out.iter().any(|n: &String| n == name) {
+                // Contains-then-insert: a duplicate line must
+                // not allocate a String just to be dropped.
+                if !name.is_empty() && !seen.contains(name) {
+                    seen.insert(name.to_string());
                     out.push(name.to_string());
                 }
             }
@@ -1393,6 +1419,9 @@ pub fn parse_lpoptions_default(text: &str) -> Option<String> {
 /// The first id in a `;`-separated list is the effective default.
 pub fn parse_mimeapps(text: &str) -> Vec<(String, String)> {
     let mut in_defaults = false;
+    // Seen-set: 1 MiB of short unique mime keys made the
+    // per-line `out` scan quadratic. First default wins.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -1413,8 +1442,11 @@ pub fn parse_mimeapps(text: &str) -> Vec<(String, String)> {
             // Duplicate mime keys: first default wins
             // (proof30); consumers must not see a twin that a
             // last-wins reader would resolve differently.
-            if !k.trim().is_empty() && !id.is_empty() && !out.iter().any(|(m, _)| m == k.trim()) {
-                out.push((k.trim().to_string(), id.to_string()));
+            let k = k.trim();
+            // Contains-then-insert, as in parse_cups_printers.
+            if !k.is_empty() && !id.is_empty() && !seen.contains(k) {
+                seen.insert(k.to_string());
+                out.push((k.to_string(), id.to_string()));
             }
         }
     }
@@ -1657,12 +1689,25 @@ pub fn parse_controllers(text: &str) -> Vec<String> {
         "joystick",
         "8bitdo",
     ];
+    // Seen-set: 4 MiB of short unique controller names made
+    // the per-line `out` scan quadratic. First wins, original
+    // name kept (lowercase is only for keyword matching).
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out = Vec::new();
     for line in text.lines() {
         if let Some(rest) = line.trim().strip_prefix("N: Name=") {
             let name = rest.trim().trim_matches('"');
+            // Dedup before lowercasing: a duplicate name needs
+            // no keyword scan or allocation. A non-controller
+            // name is not marked seen, exactly as before (it
+            // was never in `out`), so a later identical line
+            // is judged the same way.
+            if seen.contains(name) {
+                continue;
+            }
             let lower = name.to_ascii_lowercase();
-            if KEYS.iter().any(|k| lower.contains(k)) && !out.iter().any(|n: &String| n == name) {
+            if KEYS.iter().any(|k| lower.contains(k)) {
+                seen.insert(name.to_string());
                 out.push(name.to_string());
             }
         }
@@ -1912,9 +1957,8 @@ pub fn snapshot() -> Snapshot {
         }
     }
     // Printers (CUPS).
-    let cups_conf =
-        crate::read_text_capped(Path::new("/etc/cups/printers.conf"), 4 * 1024 * 1024)
-            .unwrap_or_default();
+    let cups_conf = crate::read_text_capped(Path::new("/etc/cups/printers.conf"), 4 * 1024 * 1024)
+        .unwrap_or_default();
     let printers = parse_cups_printers(&cups_conf);
     let system_default_printer = [
         home.join(".cups/lpoptions"),
@@ -1922,8 +1966,7 @@ pub fn snapshot() -> Snapshot {
     ]
     .iter()
     .find_map(|p| {
-        crate::read_text_capped(p, 1024 * 1024)
-            .and_then(|t| parse_lpoptions_default(&t))
+        crate::read_text_capped(p, 1024 * 1024).and_then(|t| parse_lpoptions_default(&t))
     });
     // Startup entries (user autostart; system count for context).
     let mut autostart = Vec::new();
@@ -1937,7 +1980,8 @@ pub fn snapshot() -> Snapshot {
             }
         }
     }
-    autostart.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    // Cached key (chief0941): fold once per entry, not per comparison.
+    autostart.sort_by_cached_key(|a| a.name.to_lowercase());
     let autostart_system_count = sorted_dir_names(Path::new("/etc/xdg/autostart"))
         .iter()
         .filter(|f| f.ends_with(".desktop"))
@@ -2027,17 +2071,16 @@ pub fn snapshot() -> Snapshot {
         .ok()
         .filter(|v| !v.trim().is_empty())
         .or_else(|| {
-            crate::read_text_capped(Path::new("/etc/locale.conf"), 64 * 1024)
-                .and_then(|t| {
-                    t.lines().find_map(|l| {
-                        l.trim()
-                            .strip_prefix("LANG=")
-                            .map(|v| v.trim().trim_matches('"').to_string())
-                    })
+            crate::read_text_capped(Path::new("/etc/locale.conf"), 64 * 1024).and_then(|t| {
+                t.lines().find_map(|l| {
+                    l.trim()
+                        .strip_prefix("LANG=")
+                        .map(|v| v.trim().trim_matches('"').to_string())
                 })
+            })
         });
-    let keymap = crate::read_text_capped(Path::new("/etc/vconsole.conf"), 64 * 1024)
-        .and_then(|t| {
+    let keymap =
+        crate::read_text_capped(Path::new("/etc/vconsole.conf"), 64 * 1024).and_then(|t| {
             t.lines().find_map(|l| {
                 l.trim()
                     .strip_prefix("KEYMAP=")
@@ -3770,11 +3813,7 @@ pub fn is_system_plan_id(id: &str) -> bool {
 }
 
 fn on_off(b: bool) -> &'static str {
-    if b {
-        "on"
-    } else {
-        "off"
-    }
+    foundation::text::on_off(b)
 }
 
 /// Bluetooth radio effectively on: stored preference and not
@@ -5223,11 +5262,9 @@ pub fn set_default_app_mimes(mimes: &[&str], desktop_id: &str) -> std::io::Resul
     // Present-but-unreadable/oversize must not fall back to
     // empty and be overwritten, wiping every other default;
     // only a missing mimeapps.list starts empty.
-    let Some(mut text) = crate::read_text_capped(&path, 1024 * 1024).or_else(|| {
-        std::fs::symlink_metadata(&path)
-            .is_err()
-            .then(String::new)
-    }) else {
+    let Some(mut text) = crate::read_text_capped(&path, 1024 * 1024)
+        .or_else(|| std::fs::symlink_metadata(&path).is_err().then(String::new))
+    else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "mimeapps.list unreadable or oversize; refusing to overwrite it",
@@ -5246,11 +5283,9 @@ pub fn reset_default_apps() -> std::io::Result<()> {
     // Present-but-unreadable/oversize must not fall back to
     // empty and be overwritten, wiping every other default;
     // only a missing mimeapps.list starts empty.
-    let Some(mut text) = crate::read_text_capped(&path, 1024 * 1024).or_else(|| {
-        std::fs::symlink_metadata(&path)
-            .is_err()
-            .then(String::new)
-    }) else {
+    let Some(mut text) = crate::read_text_capped(&path, 1024 * 1024)
+        .or_else(|| std::fs::symlink_metadata(&path).is_err().then(String::new))
+    else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "mimeapps.list unreadable or oversize; refusing to overwrite it",
@@ -6896,20 +6931,7 @@ pub fn parse_bool(value: &str) -> Option<bool> {
 }
 
 fn json_str(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    foundation::text::json_quote(s)
 }
 
 #[cfg(test)]
@@ -8801,5 +8823,133 @@ mod proof28_tests {
             ],
             "duplicate mime default kept: {out:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod chief0741_tests {
+    use super::*;
+
+    #[test]
+    fn chief0741_snapshot_dedup_first_wins_at_scale() {
+        // Unique-heavy inputs (the quadratic shape) keep
+        // first-seen order; duplicates and case variants
+        // behave exactly as the old linear scans did.
+        let mut cups = String::new();
+        for i in 0..20_000 {
+            cups.push_str(&format!("<Printer p{i}>\n"));
+        }
+        cups.push_str("<Printer p0>\n<Printer P0>\n<DefaultPrinter p1>\n");
+        let printers = parse_cups_printers(&cups);
+        assert_eq!(printers.len(), 20_001);
+        assert_eq!(printers[0], "p0");
+        assert_eq!(printers[20_000], "P0");
+
+        let mut mime = String::from("[Default Applications]\n");
+        for i in 0..20_000 {
+            mime.push_str(&format!("a{i}/x=app{i}.desktop;other.desktop\n"));
+        }
+        mime.push_str("a0/x=evil.desktop\n");
+        let defaults = parse_mimeapps(&mime);
+        assert_eq!(defaults.len(), 20_000);
+        assert_eq!(defaults[0], ("a0/x".to_string(), "app0".to_string()));
+
+        let mut dev = String::new();
+        for i in 0..20_000 {
+            dev.push_str(&format!("N: Name=\"Xbox pad {i}\"\n"));
+        }
+        dev.push_str("N: Name=\"Xbox pad 0\"\nN: Name=\"Keyboard\"\nN: Name=\"Keyboard\"\n");
+        let controllers = parse_controllers(&dev);
+        assert_eq!(controllers.len(), 20_000);
+        assert_eq!(controllers[0], "Xbox pad 0");
+    }
+}
+
+#[cfg(test)]
+mod chief1011_tests {
+    use super::*;
+
+    #[test]
+    fn chief1011_controller_case_variant_dedupe() {
+        // Controller dedupe is exact-name: case variants are
+        // distinct rows (both kept, original spelling), exact
+        // duplicates collapse to the first, and a
+        // non-controller name is never marked seen (a later
+        // identical line is judged the same way). CUPS/mimeapps
+        // duplicate lines likewise keep the first only.
+        let text = "N: Name=\"Xbox Pad\"\n\
+                    N: Name=\"XBOX PAD\"\n\
+                    N: Name=\"Xbox Pad\"\n\
+                    N: Name=\"Keyboard\"\n\
+                    N: Name=\"Keyboard\"\n\
+                    N: Name=\"xbox pad\"\n";
+        assert_eq!(
+            parse_controllers(text),
+            ["Xbox Pad", "XBOX PAD", "xbox pad"]
+        );
+        assert_eq!(
+            parse_cups_printers("<Printer A>\n<Printer A>\n<Printer a>\n"),
+            ["A", "a"]
+        );
+        assert_eq!(
+            parse_mimeapps(
+                "[Default Applications]\ntext/html=a.desktop\ntext/html=b.desktop\nText/Html=c.desktop\n"
+            ),
+            [
+                ("text/html".to_string(), "a".to_string()),
+                ("Text/Html".to_string(), "c".to_string())
+            ]
+        );
+        // Bounded passwd collection: 512 smallest uids win,
+        // however many accepted rows follow.
+        let mut text = String::new();
+        for i in (0..5_000u32).rev() {
+            text.push_str(&format!(
+                "u{i}:x:{}:{}:U:/home/u{i}:/bin/bash\n",
+                1000 + i,
+                1000 + i
+            ));
+        }
+        let accounts = parse_passwd(&text);
+        assert_eq!(accounts.len(), 512);
+        assert_eq!(accounts[0].uid, 1000);
+        assert_eq!(accounts[511].uid, 1511);
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_passwd_claimed_identities() {
+        // A valid name on a malformed/out-of-range row still
+        // claims the name; a duplicate in-range uid claims
+        // against the later row; out-of-range uids never
+        // become acceptable by repetition.
+        let text = "claimed:x:10:10:C:/home/c:/bin/bash\n\
+                    claimed:x:1000:1000:C:/home/c:/bin/bash\n\
+                    first:x:1001:1001:F:/home/f:/bin/bash\n\
+                    second:x:1001:1001:S:/home/s:/bin/bash\n\
+                    low:x:10:10:L:/home/l:/bin/bash\n\
+                    low2:x:10:10:L:/home/l:/bin/bash\n";
+        let accounts = parse_passwd(text);
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].name, "first");
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5b_tests {
+    use super::*;
+
+    #[test]
+    fn chief1541_json_str_delegates_to_foundation() {
+        assert_eq!(
+            json_str("a\"b\\c\nd\te\u{1}f"),
+            "\"a\\\"b\\\\c\\nd\\te\\u0001f\""
+        );
+        assert_eq!(json_str(""), "\"\"");
+        assert_eq!(json_str("plain"), foundation::text::json_quote("plain"));
     }
 }

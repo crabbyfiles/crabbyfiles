@@ -38,7 +38,10 @@ pub(crate) fn load_image_thumb(entry: &Entry, max_w: u32, max_h: u32) -> Option<
     if entry.is_dir || !is_image_ext(&entry.extension) || entry.size > 64 * 1024 * 1024 {
         return None;
     }
-    let bytes = std::fs::read(&entry.path).ok()?;
+    // Cap from bytes read, not listing-time size: a FIFO named
+    // like an image (size 0) or a grown/swapped file must not
+    // hang or slurp on the thumbnail worker.
+    let bytes = foundation::fs::read_bytes_bounded(&entry.path, 64 * 1024 * 1024, true).ok()??;
     let img = decode_image(&bytes).ok()?;
     Some(img.thumbnail(max_w, max_h))
 }
@@ -241,7 +244,10 @@ impl App {
     /// deepest columns are always on screen.
     pub(crate) fn column_layout(&self, w: f32, h: f32) -> (Vec<(usize, Rect)>, Option<Rect>) {
         let area = self.content_rect(w, h);
-        let show_preview = self.selected_entries().len() == 1 && !self.selected_entries()[0].is_dir;
+        // One scan/clone of the selection, not two: this runs
+        // per frame and per click/wheel in columns view.
+        let selected = self.selected_entries();
+        let show_preview = selected.len() == 1 && !selected[0].is_dir;
         let mut widths: Vec<f32> = self.columns.iter().map(|_| COL_W).collect();
         if show_preview {
             widths.push(PREVIEW_COL_W);

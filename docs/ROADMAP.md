@@ -79,14 +79,14 @@ One loved app beats five unknown ones.
 
 Work: real-hardware proof (Windows profile indexer retest, Mac,
 Wayland compositor, LAN nearby-share), signed builds (grow visibility
-→ reapply SignPath Foundation; no paid signing without Roshan),
+→ reapply SignPath Foundation; no paid signing without the owner),
 first-run polish, glass material, ecosystem collaboration
 (`docs/ECOSYSTEM.md`), honest marketing cadence, reply to every
 issue/comment/DM same day.
 
 **Gate to Phase 1:** signed Windows build **and** a stranger feedback
 loop (issues/PRs from people we don't know), or an explicit decision
-by Roshan that traction evidence is sufficient if signing stays
+by the owner that traction evidence is sufficient if signing stays
 blocked by visibility rules despite real users.
 
 ### Phase 1 — Crabby suite
@@ -227,5 +227,5 @@ Reputation compounds; spam destroys it. Rules:
 - Add C/C++ dependencies, telemetry, ads, accounts, or dark patterns.
 - Buy stars/downloads/reviews, spam communities, or bypass platform
   restrictions (filters, Show HN limits, AI-code bans).
-- Spend money (signing, ads, hardware) without Roshan's approval.
+- Spend money (signing, ads, hardware) without the owner's approval.
 - Promise dates. Gates, evidence, then the next phase.

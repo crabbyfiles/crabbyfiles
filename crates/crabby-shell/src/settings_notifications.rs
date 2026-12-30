@@ -1213,6 +1213,20 @@ impl NotificationsSettings {
                 "focus schedule",
             );
         }
+        // Folded profile-id index (chief1111): profile()
+        // rescans the pub profile list per schedule (and
+        // again for manual/session below), so a forged
+        // over-cap profile list made validate quadratic
+        // even though the profile loop itself breaks.
+        // eq_ignore_ascii_case against the trimmed query is
+        // exactly folded-set membership.
+        let profile_ids: std::collections::HashSet<String> = self
+            .focus
+            .profiles
+            .iter()
+            .map(|p| p.id.to_ascii_lowercase())
+            .collect();
+        let known_profile = |id: &str| profile_ids.contains(&id.trim().to_ascii_lowercase());
         for schedule in &self.focus.schedules {
             if schedules_over_cap {
                 break;
@@ -1224,7 +1238,7 @@ impl NotificationsSettings {
                     format!("invalid schedule id {:?}", schedule.id),
                 ));
             }
-            if self.focus.profile(&schedule.profile_id).is_none() {
+            if !known_profile(&schedule.profile_id) {
                 errors.push(ConfigError::new(
                     format!("{base}.profile"),
                     format!(
@@ -1309,7 +1323,7 @@ impl NotificationsSettings {
         // unknown id is still refused here.
         if self.focus.manual_dnd_until_unix.is_some() {
             if let Some(id) = &self.focus.manual_profile_id {
-                if self.focus.profile(id).is_none() {
+                if !known_profile(id) {
                     errors.push(ConfigError::new(
                         "focus.manual_profile",
                         format!("manual do not disturb references unknown profile {id:?}"),
@@ -1318,7 +1332,7 @@ impl NotificationsSettings {
             }
         }
         if let Some(session) = &self.focus.active_session {
-            if self.focus.profile(&session.profile_id).is_none() {
+            if !known_profile(&session.profile_id) {
                 errors.push(ConfigError::new(
                     "focus.session.profile",
                     format!(
@@ -1405,10 +1419,16 @@ impl NotificationsSettings {
         for profile in &mut self.focus.profiles {
             profile.id = profile.id.trim().to_ascii_lowercase();
             profile.name = profile.name.trim().to_string();
+            // Set membership (chief1111): allowed lists are
+            // uncapped per profile, so the Vec contains scan
+            // was quadratic; output is sorted below either
+            // way, first spelling kept.
+            let mut seen_allowed: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             let mut allowed: Vec<String> = Vec::new();
             for app_id in &profile.allowed_app_ids {
                 let key = app_id.trim().to_ascii_lowercase();
-                if !allowed.contains(&key) {
+                if seen_allowed.insert(key.clone()) {
                     allowed.push(key);
                 }
             }
@@ -1983,11 +2003,16 @@ impl NotificationsSettings {
             // record is built (and case-alias duplicates are
             // caught as duplicates).
             let raw_key = key.trim();
+            // Fold once per line (chief0211): the prefix test
+            // re-folded the whole key per prefix (up to three
+            // allocations for a hostile long key) and folded
+            // a fourth time on a match.
+            let folded_key = raw_key.to_ascii_lowercase();
             let key = if ["app.", "focus.", "schedule."]
                 .iter()
-                .any(|p| raw_key.to_ascii_lowercase().starts_with(p))
+                .any(|p| folded_key.starts_with(p))
             {
-                raw_key.to_ascii_lowercase()
+                folded_key
             } else {
                 raw_key.to_string()
             };
@@ -3228,12 +3253,7 @@ fn run_argv(
 }
 
 fn last_line(text: &str) -> String {
-    text.trim()
-        .lines()
-        .last()
-        .unwrap_or("no output")
-        .trim()
-        .to_string()
+    foundation::text::last_line_or_no_output(text)
 }
 
 /// Notification text hygiene: strip control characters, cap length.
@@ -3249,11 +3269,30 @@ pub fn clean_notification_text(text: &str, max_chars: usize) -> String {
 }
 
 pub fn xml_escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    // Single pass (the replace chain rescanned and
+    // reallocated five times), and XML-1.0-invalid
+    // characters (controls, U+FFFE/U+FFFF) become
+    // U+FFFD: raw, they make LoadXml
+    // reject the whole toast, and as character references
+    // they are still invalid. Tab/LF/CR are valid XML and
+    // pass through, unlike the fontconfig escaper.
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                || matches!(c, '\u{fffe}' | '\u{ffff}') =>
+            {
+                out.push('\u{fffd}')
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Escape for a PowerShell single-quoted string literal.
@@ -5404,5 +5443,90 @@ mod lock_badges_evaluate_tests {
         let d = s.evaluate(&locked_request());
         assert!(d.update_badge);
         assert_eq!(d.badge_label.as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn chief0211_config_dynamic_key_fold_semantics() {
+        // Case-variant dynamic keys canonicalize to one
+        // record; a case-variant duplicate key still errors.
+        let text = "version=1\nAPP.Foo.enabled=false\napp.foo.show_on_lock_screen=false\n";
+        let s = NotificationsSettings::from_config_text(text).unwrap();
+        assert_eq!(s.apps.len(), 1);
+        assert!(!s.apps[0].enabled);
+        assert!(!s.apps[0].show_on_lock_screen);
+        let dup = "version=1\napp.Foo.enabled=false\nAPP.foo.enabled=true\n";
+        assert!(NotificationsSettings::from_config_text(dup).is_err());
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_normalized_allowed_and_profile_index() {
+        let mut s = NotificationsSettings::default();
+        let mut profile = FocusProfile::new("work", "Work", FocusKind::Work);
+        profile.allowed_app_ids = (0..5000).map(|i| format!(" App{} ", i % 50)).collect();
+        s.focus.profiles.push(profile);
+        // Schedule references the profile padded/upper-case:
+        // known, exactly as profile() answered.
+        s.focus.schedules.push(FocusSchedule {
+            id: "s1".into(),
+            profile_id: " WORK ".into(),
+            enabled: false,
+            weekdays_mask: 0x1f,
+            start: TimeOfDay::from_minutes(540).unwrap(),
+            end: TimeOfDay::from_minutes(1020).unwrap(),
+        });
+        let errors = s.validate();
+        assert!(
+            !errors
+                .iter()
+                .any(|e| e.message.contains("unknown focus profile")),
+            "{errors:?}"
+        );
+        let s = s.normalized();
+        assert_eq!(s.focus.profiles[0].allowed_app_ids.len(), 50);
+        assert_eq!(s.focus.profiles[0].allowed_app_ids[0], "app0");
+        // Unknown profile still refused.
+        let mut s = NotificationsSettings::default();
+        s.focus.schedules.push(FocusSchedule {
+            id: "s1".into(),
+            profile_id: "ghost".into(),
+            enabled: false,
+            weekdays_mask: 0x1f,
+            start: TimeOfDay::from_minutes(540).unwrap(),
+            end: TimeOfDay::from_minutes(1020).unwrap(),
+        });
+        assert!(s
+            .validate()
+            .iter()
+            .any(|e| e.message.contains("unknown focus profile")));
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5b_tests {
+    use super::*;
+
+    #[test]
+    fn chief1541_xml_escape_invalid_controls_become_replacement() {
+        // XML-1.0-invalid controls (incl. VT/FF/DEL) must not
+        // reach LoadXml raw; tab/LF/CR are valid XML and stay.
+        assert_eq!(
+            xml_escape("\u{1}\u{b}\u{c}\u{7f}<&>\"'\t\n\r"),
+            "\u{fffd}\u{fffd}\u{fffd}\u{fffd}&lt;&amp;&gt;&quot;&apos;\t\n\r"
+        );
+        // U+FFFE/U+FFFF are not control characters but are
+        // invalid XML 1.0 (BMP Char range ends at U+FFFD):
+        // they must become U+FFFD too (Remy #2433).
+        assert_eq!(xml_escape("a\u{fffe}b\u{ffff}c"), "a\u{fffd}b\u{fffd}c");
+        let script = windows_toast_script("Mail", "Hi\u{1}there", "body\u{2}");
+        assert!(
+            !script.contains('\u{1}') && !script.contains('\u{2}'),
+            "{script}"
+        );
+        assert!(script.contains("Hi\u{fffd}there"), "{script}");
     }
 }

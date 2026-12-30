@@ -157,7 +157,10 @@ pub fn sanitize_card_title(raw: &str, fallback: &str) -> String {
     let mut out = String::new();
     let mut out_chars = 0usize;
     let mut last_space = true; // also trims leading space
-    for c in raw.chars() {
+                               // Bounded scan (media pattern): spoof/control chars are
+                               // skipped before the output cap check, so an unbounded
+                               // junk prefix was walked whole.
+    for c in raw.chars().take(16_384) {
         if (c.is_control() && !c.is_whitespace()) || is_format_spoof_card(c) {
             continue;
         }
@@ -184,7 +187,9 @@ pub fn sanitize_card_title(raw: &str, fallback: &str) -> String {
     }
     let out = out.trim_end().to_string();
     if out.is_empty() {
-        fallback.to_string()
+        // The fallback is a card title too: same cap, cut on
+        // a char boundary.
+        fallback.chars().take(MAX_CARD_TITLE_CHARS).collect()
     } else {
         out
     }
@@ -2069,5 +2074,20 @@ mod proof20_tests {
             parse_notes_store(dangling_nb).is_err(),
             "dangling notebook loaded clean"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof1711_tests {
+    use super::*;
+
+    #[test]
+    fn proof1711_card_title_bounded() {
+        let junk = format!("{}Real", "\u{202e}".repeat(100_000));
+        assert_eq!(sanitize_card_title(&junk, "Fallback"), "Fallback");
+        // Fallback itself is capped on a char boundary.
+        let long_fallback = "é".repeat(500);
+        let out = sanitize_card_title("", &long_fallback);
+        assert_eq!(out.chars().count(), MAX_CARD_TITLE_CHARS);
     }
 }

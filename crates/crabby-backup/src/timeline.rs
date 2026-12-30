@@ -41,6 +41,20 @@ use crate::{BackupError, FileEntry, Result, SnapshotManifest};
 /// Most snapshots one timeline will index. Above any real job's
 /// retention; a spliced input past it is refused, not indexed
 /// into unbounded memory.
+/// Lowercase `text`, borrowing it when folding is the
+/// identity for every char (checked per char, so expanding
+/// or context-sensitive folds still take the owned path).
+fn lower_cow(text: &str) -> std::borrow::Cow<'_, str> {
+    if text
+        .chars()
+        .any(|c| c.to_lowercase().ne(std::iter::once(c)))
+    {
+        std::borrow::Cow::Owned(text.to_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
 pub const MAX_TIMELINE_SNAPSHOTS: usize = 100_000;
 /// Most results a bounded query (search, largest changes,
 /// deleted files) returns unless the caller asks for fewer.
@@ -467,7 +481,7 @@ impl Timeline {
         }
         let mut paths: Vec<(String, usize)> = versions
             .into_iter()
-            .filter(|(path, _)| needle.is_empty() || path.to_lowercase().contains(&needle))
+            .filter(|(path, _)| needle.is_empty() || lower_cow(path).contains(needle.as_str()))
             .map(|(path, n)| (path.to_string(), n))
             .collect();
         paths.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -499,7 +513,7 @@ impl Timeline {
         let needle = query.to_lowercase();
         m.files
             .iter()
-            .filter(|f| f.rel_path.to_lowercase().contains(&needle))
+            .filter(|f| lower_cow(&f.rel_path).contains(needle.as_str()))
             .take(limit.min(MAX_TIMELINE_RESULTS))
             .cloned()
             .collect()
@@ -540,11 +554,13 @@ impl Timeline {
         {
             let folded: std::collections::HashSet<String> =
                 m.files.iter().map(|f| f.rel_path.to_lowercase()).collect();
+            // Index exact target paths once: scanning
+            // `m.files` per current key was quadratic.
+            let exact: std::collections::HashSet<&str> =
+                m.files.iter().map(|f| f.rel_path.as_str()).collect();
             for path in current.keys() {
                 crate::check_rel_path(path)?;
-                if !m.files.iter().any(|f| &f.rel_path == path)
-                    && folded.contains(&path.to_lowercase())
-                {
+                if !exact.contains(path.as_str()) && folded.contains(lower_cow(path).as_ref()) {
                     return Err(BackupError::Invalid(format!(
                         "current path {path:?} case-collides with a target path; refusing ambiguous delete"
                     )));

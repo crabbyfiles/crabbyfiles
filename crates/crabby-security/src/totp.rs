@@ -150,23 +150,29 @@ pub fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
     let mut inner = Vec::with_capacity(BLOCK + data.len());
     inner.extend(key_block.iter().map(|b| b ^ 0x36));
     inner.extend_from_slice(data);
-    let inner_hash = sha512(&inner);
+    let mut inner_hash = sha512(&inner);
     let mut outer = Vec::with_capacity(BLOCK + 64);
     outer.extend(key_block.iter().map(|b| b ^ 0x5c));
     outer.extend_from_slice(&inner_hash);
     let result = sha512(&outer);
-    // Key-derived pads must not linger in freed heap.
-    for buf in [&mut key_block[..], &mut inner[..], &mut outer[..]] {
-        for b in buf.iter_mut() {
-            // SAFETY: uniquely borrowed byte.
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
-    }
+    // Key-derived pads and the inner hash must not linger in
+    // freed heap (spare capacity is exact by construction).
+    wipe_bytes(&mut key_block);
+    wipe_bytes(&mut inner);
+    wipe_bytes(&mut outer);
+    wipe_bytes(&mut inner_hash);
     result
 }
 
 pub const MAX_SECRET_LEN: usize = 256;
-pub const MAX_VERIFY_WINDOW: u64 = 10;
+/// Largest drift window (steps each side) verification will
+/// honor, however large a window the caller asks for. Two
+/// steps already tolerates a badly skewed clock; the old cap
+/// of 10 accepted 21 distinct codes at once at a 30s period
+/// (a code stayed valid ~10 minutes and each guess had 21
+/// chances), which is a guessing oracle, not drift tolerance.
+/// Production verification asks for 1.
+pub const MAX_VERIFY_WINDOW: u64 = 2;
 pub const MAX_URI_LEN: usize = 4096;
 /// Longest period accepted for a *new* enrollment
 /// ([`TotpAccount::new`] and therefore otpauth parsing): a
@@ -183,16 +189,24 @@ pub const MAX_ENROLL_PERIOD_SECS: u64 = 120;
 pub(crate) const MAX_STORED_PERIOD_SECS: u64 = 3600;
 
 /// Predictable-secret shape refused at enrollment: fewer
-/// than five distinct bytes, or a short-period repetition.
+/// than five distinct bytes, a short-period repetition, or a
+/// constant-step arithmetic progression (sequential bytes
+/// have plenty of distinct values and no short period, but
+/// no entropy either).
 pub(crate) fn degenerate_secret(secret: &[u8]) -> bool {
     let mut distinct = [false; 256];
     for b in secret {
         distinct[*b as usize] = true;
     }
     let distinct_count = distinct.iter().filter(|d| **d).count();
-    let periodic = (1..=4usize)
+    let periodic = (1..=8usize)
         .any(|p| secret.len() > p && secret.iter().enumerate().all(|(i, b)| *b == secret[i % p]));
-    distinct_count < 5 || periodic
+    let arithmetic = secret.len() >= 10
+        && secret.windows(2).all(|w| {
+            i16::from(w[1]) - i16::from(w[0]) == i16::from(secret[1]) - i16::from(secret[0])
+        })
+        && secret[1] != secret[0];
+    distinct_count < 5 || periodic || arithmetic
 }
 
 fn validate_digits(digits: u32) -> TotpResult<()> {
@@ -205,7 +219,10 @@ fn validate_digits(digits: u32) -> TotpResult<()> {
 }
 
 /// HOTP (RFC 4226): HMAC over the 8-byte big-endian counter,
-/// dynamic truncation, reduced modulo 10^digits.
+/// dynamic truncation, reduced modulo 10^digits. Raw
+/// primitive: the 80-bit floor is enforced, but degenerate
+/// (predictable) secrets are only refused at enrollment
+/// ([`TotpAccount::new`]), not here.
 pub fn hotp(
     secret: &[u8],
     counter: u64,
@@ -224,18 +241,26 @@ pub fn hotp(
     let counter_bytes = counter.to_be_bytes();
     // Dynamic truncation needs the last nibble + 4 bytes; both
     // digests are >= 32 bytes, so index math is identical.
+    // The MAC is secret-derived; wipe it after truncation
+    // instead of leaving it in a dead stack slot.
     let truncated: u32 = match algorithm {
         TotpAlgorithm::Sha1 => {
-            let mac = hmac_sha1(secret, &counter_bytes);
-            truncate(&mac)
+            let mut mac = hmac_sha1(secret, &counter_bytes);
+            let value = truncate(&mac);
+            wipe_bytes(&mut mac);
+            value
         }
         TotpAlgorithm::Sha256 => {
-            let mac = hmac_sha256(secret, &counter_bytes);
-            truncate(&mac)
+            let mut mac = hmac_sha256(secret, &counter_bytes);
+            let value = truncate(&mac);
+            wipe_bytes(&mut mac);
+            value
         }
         TotpAlgorithm::Sha512 => {
-            let mac = hmac_sha512(secret, &counter_bytes);
-            truncate(&mac)
+            let mut mac = hmac_sha512(secret, &counter_bytes);
+            let value = truncate(&mac);
+            wipe_bytes(&mut mac);
+            value
         }
     };
     let modulus = 10u32.pow(digits);
@@ -255,6 +280,10 @@ fn truncate(mac: &[u8]) -> u32 {
 }
 
 /// Counter for a Unix time and period (RFC 6238 §4.2, T0 = 0).
+/// A zero period is treated as 1s so this pure helper cannot
+/// divide by zero; every validating entry point
+/// ([`totp_at`], enrollment, verify) rejects a zero period
+/// outright instead of relying on this fallback.
 pub fn counter_at(unix_secs: u64, period_secs: u64) -> u64 {
     unix_secs / period_secs.max(1)
 }
@@ -283,7 +312,9 @@ pub fn totp_at(
     )
 }
 
-/// Seconds until the current code rolls over (for UI countdowns).
+/// Seconds until the current code rolls over (for UI
+/// countdowns). Zero period: same defensive 1s fallback as
+/// [`counter_at`]; validating entry points reject it.
 pub fn seconds_remaining(unix_secs: u64, period_secs: u64) -> u64 {
     let period = period_secs.max(1);
     period - (unix_secs % period)
@@ -338,6 +369,23 @@ pub fn base32_decode(text: &str) -> TotpResult<Vec<u8>> {
         return Err(TotpError::InvalidSecret(
             "base32 padding is not canonical".into(),
         ));
+    }
+    // Separators only between groups: a leading, trailing or
+    // doubled space/hyphen/tab (or one immediately before the
+    // padding) is a respelling no service prints, and
+    // accepting it multiplies the spellings of one secret
+    // that string comparisons elsewhere must recognize.
+    {
+        let bytes = body.as_bytes();
+        let is_sep = |b: u8| matches!(b, b' ' | b'-' | b'\t');
+        if bytes.first().is_some_and(|b| is_sep(*b))
+            || bytes.last().is_some_and(|b| is_sep(*b))
+            || bytes.windows(2).any(|w| is_sep(w[0]) && is_sep(w[1]))
+        {
+            return Err(TotpError::InvalidSecret(
+                "base32 separators are not canonical".into(),
+            ));
+        }
     }
     // Padding, when present, must be exactly the canonical
     // count for the body length (mod 8: 2->6, 4->4, 5->3, 7->1,
@@ -469,6 +517,12 @@ fn percent_decode_plus(text: &str, plus_is_space: bool) -> TotpResult<String> {
                 }
                 let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
                     .map_err(|_| TotpError::InvalidUri("bad % escape".into()))?;
+                // from_str_radix accepts a leading '+': "%+1"
+                // is not a percent escape and must not decode
+                // to a control byte another parser rejects.
+                if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(TotpError::InvalidUri("bad % escape".into()));
+                }
                 let value = u8::from_str_radix(hex, 16)
                     .map_err(|_| TotpError::InvalidUri("bad % escape".into()))?;
                 out.push(value);
@@ -505,6 +559,13 @@ fn parse_canonical_u64(value: &str) -> Option<u64> {
 
 /// One enrolled TOTP account. The secret is wiped on drop
 /// (best-effort, same caveat as the vault) and never debugged.
+/// There is deliberately no `Clone`: cloning would duplicate
+/// the secret. The public fields are the enrolled identity
+/// and parameters — mutating them after enrollment changes
+/// the replay/throttle binding (persisted state then fails
+/// closed as foreign) and can make [`Self::to_otpauth_uri`]
+/// emit a URI enrollment would refuse; treat them as
+/// read-only and re-enroll to change them.
 pub struct TotpAccount {
     pub issuer: String,
     pub account: String,
@@ -560,6 +621,31 @@ pub enum VerifyOutcome {
 /// accounting for a consumed code.
 fn persist_acceptance(path: &std::path::Path, state: &[u8]) -> TotpResult<()> {
     crate::write_atomic_private(path, state).map_err(TotpError::AcceptedNotPersisted)
+}
+
+/// Persist a previously accepted counter *before* evaluating
+/// a new guess (memory-ahead merge). Failure here is a
+/// pre-evaluation [`TotpError::ReplayState`], not
+/// [`TotpError::AcceptedNotPersisted`]: the current code was
+/// not consumed, so callers may refund its throttle
+/// reservation — no guess was evaluated, so refunding opens
+/// no guessing oracle.
+fn persist_before_evaluation(path: &std::path::Path, state: &[u8]) -> TotpResult<()> {
+    crate::write_atomic_private(path, state).map_err(|e| {
+        TotpError::ReplayState(format!(
+            "previously accepted counter could not be persisted; refusing to evaluate a new code: {e}"
+        ))
+    })
+}
+
+/// Drift window actually honored: at most
+/// [`MAX_VERIFY_WINDOW`] steps and at most 120s of drift
+/// each side, whatever the caller asked for. A legacy stored
+/// period over 120s therefore gets a zero window — drift
+/// tolerance never extends a long-lived code further. One
+/// helper for both verify paths so they cannot diverge.
+fn clamped_window(window: u64, period_secs: u64) -> u64 {
+    window.min(MAX_VERIFY_WINDOW).min(120 / period_secs.max(1))
 }
 
 impl TotpAccount {
@@ -796,9 +882,16 @@ impl TotpAccount {
             }
             // Case variants of known keys must not be silently
             // ignored while defaults enroll instead.
-            if ["secret", "issuer", "algorithm", "digits", "period"]
-                .iter()
-                .any(|k| k.eq_ignore_ascii_case(&key) && *k != key)
+            if [
+                "secret",
+                "issuer",
+                "algorithm",
+                "digits",
+                "period",
+                "counter",
+            ]
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(&key) && *k != key)
             {
                 return Err(TotpError::InvalidUri(
                     "otpauth parameter name has wrong case".into(),
@@ -830,8 +923,17 @@ impl TotpAccount {
                     period_secs = parse_canonical_u64(&value)
                         .ok_or_else(|| TotpError::InvalidUri("period is not a number".into()))?
                 }
-                // Unknown parameters (image, etc.) are ignored,
-                // matching mainstream authenticator behavior.
+                // A `counter` parameter means this payload is
+                // HOTP, not TOTP: ignoring it would enroll a
+                // time-based generator the issuer never issued.
+                "counter" => {
+                    return Err(TotpError::InvalidUri(
+                        "counter parameter indicates HOTP, not TOTP".into(),
+                    ))
+                }
+                // Other unknown parameters (image, etc.) are
+                // ignored, matching mainstream authenticator
+                // behavior.
                 _ => {}
             }
         }
@@ -875,6 +977,11 @@ impl TotpAccount {
 
     /// Serialize back to an `otpauth://` URI (for QR display /
     /// migration). Contains the secret: treat like a password.
+    /// A stored legacy account whose period exceeds the
+    /// enrollment cap serializes faithfully, but
+    /// [`Self::from_otpauth_uri`] will refuse to re-enroll it —
+    /// migration of such an entry needs a new secret/period,
+    /// not a URI round-trip.
     pub fn to_otpauth_uri(&self) -> String {
         let label = if self.issuer.is_empty() {
             percent_encode(&self.account)
@@ -948,13 +1055,8 @@ impl TotpAccount {
         }
         // An unbounded window is a CPU denial of service and a
         // guessing oracle; clamp counters and total drift
-        // (window * period <= 300s). New enrollments cap the
-        // period at MAX_ENROLL_PERIOD_SECS, and a legacy stored
-        // period over 300s gets a zero window, so drift
-        // tolerance never extends a long-lived code further.
-        let window = window
-            .min(MAX_VERIFY_WINDOW)
-            .min(300 / self.period_secs.max(1));
+        // (see `clamped_window`).
+        let window = clamped_window(window, self.period_secs);
         // `cleaned` and each `expected` are live codes: reserve
         // once (no realloc copies) and wipe both, spare
         // capacity included, on every exit.
@@ -1034,7 +1136,12 @@ impl TotpAccount {
     /// existing state would reset replay protection. The file
     /// records the current guard (usually "none accepted") and
     /// is MAC-bound to this account + secret; it contains
-    /// neither the secret nor any code.
+    /// neither the secret nor any code. If the final parent
+    /// sync fails, the state file is already in place and only
+    /// its crash-durability is unconfirmed: the error says so
+    /// via the sync failure, a retry of initialization will
+    /// refuse the existing file, and verification can proceed
+    /// against it.
     pub fn initialize_replay_state(&self, path: &std::path::Path) -> TotpResult<()> {
         let _lock = ReplayLock::acquire(path)?;
         match std::fs::symlink_metadata(path) {
@@ -1115,9 +1222,7 @@ impl TotpAccount {
         // 10_000 steps at a legacy 3600s period is ~416 days
         // of Replay, and a raw window=u64::MAX disabled the
         // check entirely. Allowance: ~3.5 days past now.
-        let clamped_window = window
-            .min(MAX_VERIFY_WINDOW)
-            .min(300 / self.period_secs.max(1));
+        let clamped_window = clamped_window(window, self.period_secs);
         let future_steps = (300_000 / self.period_secs.max(1)).max(clamped_window + 1);
         if persisted.is_some_and(|last| last > current.saturating_add(future_steps)) {
             return Err(TotpError::ReplayState(
@@ -1132,10 +1237,10 @@ impl TotpAccount {
         // the account stays usable and replay stays refused.
         match (self.last_accepted_counter, persisted) {
             (Some(memory), Some(disk)) if memory > disk => {
-                persist_acceptance(path, &self.encode_replay_state())?;
+                persist_before_evaluation(path, &self.encode_replay_state())?;
             }
             (Some(_), None) => {
-                persist_acceptance(path, &self.encode_replay_state())?;
+                persist_before_evaluation(path, &self.encode_replay_state())?;
             }
             _ => self.restore_last_accepted_counter(persisted)?,
         }
@@ -1197,8 +1302,10 @@ impl TotpAccount {
         // and corruption is detected instead of parsed loosely.
         let mut mac_input = b"crabby-totp-replay-v1\0".to_vec();
         mac_input.extend_from_slice(body.as_bytes());
-        let mac = hmac_sha256(&self.secret, &mac_input);
-        format!("{body}mac={}\n", hex_encode(&mac)).into_bytes()
+        let mut mac = hmac_sha256(&self.secret, &mac_input);
+        let state = format!("{body}mac={}\n", hex_encode(&mac)).into_bytes();
+        wipe_bytes(&mut mac);
+        state
     }
 
     fn decode_replay_state(&self, bytes: &[u8]) -> TotpResult<Option<u64>> {
@@ -1242,12 +1349,16 @@ impl TotpAccount {
                 None => return Err(corrupt("bad counter")),
             }
         };
-        let mac = hex_decode_32(mac_hex).ok_or_else(|| corrupt("bad MAC"))?;
+        let mut mac = hex_decode_32(mac_hex).ok_or_else(|| corrupt("bad MAC"))?;
         let body =
             format!("CRABBY-TOTP-REPLAY-v1\nbinding={binding_hex}\nlast-accepted={counter_text}\n");
         let mut mac_input = b"crabby-totp-replay-v1\0".to_vec();
         mac_input.extend_from_slice(body.as_bytes());
-        if !constant_time_eq(&mac, &hmac_sha256(&self.secret, &mac_input)) {
+        let mut expected = hmac_sha256(&self.secret, &mac_input);
+        let mac_ok = constant_time_eq(&mac, &expected);
+        wipe_bytes(&mut mac);
+        wipe_bytes(&mut expected);
+        if !mac_ok {
             return Err(corrupt("MAC mismatch"));
         }
         Ok(counter)
@@ -1259,7 +1370,7 @@ impl TotpAccount {
 pub const MAX_REPLAY_STATE_LEN: usize = 512;
 
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    foundation::text::hex_encode(bytes)
 }
 
 fn hex_decode_32(text: &str) -> Option<[u8; 32]> {
@@ -1310,6 +1421,7 @@ pub(crate) fn claim_lock_dir(dir: &std::path::Path) -> Result<String, String> {
         return Err(format!("cannot mint lock owner token: {e}"));
     }
     let token = format!("{}-{}", std::process::id(), hex_encode(&random));
+    wipe_bytes(&mut random);
     let owner_path = dir.join(LOCK_OWNER_FILE);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -1319,7 +1431,18 @@ pub(crate) fn claim_lock_dir(dir: &std::path::Path) -> Result<String, String> {
         opts.mode(0o600);
     }
     match opts.open(&owner_path) {
-        Ok(mut file) => match file.write_all(token.as_bytes()) {
+        Ok(mut file) => match (|| -> std::io::Result<()> {
+            // Exact 0600 regardless of umask, via the handle:
+            // a hostile umask (0777) would otherwise create an
+            // unreadable owner file and every drop would leave
+            // a stale lock behind.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(token.as_bytes())
+        })() {
             Ok(()) => Ok(token),
             Err(e) => {
                 drop(file);
@@ -1347,12 +1470,23 @@ pub(crate) fn release_lock_dir(dir: &std::path::Path, token: &str) {
     // delete: check-then-delete on the live path can land on a
     // successor's lock (operator cleared ours as stale, a new
     // verifier re-acquired, our removes delete theirs). The
-    // trash name is unique per release; a token mismatch
-    // renames back when the live path is still free.
+    // Trash name is unpredictable per release: a predictable
+    // pid+counter name lets a same-directory writer plant a
+    // non-empty directory there first and wedge every release
+    // into leaving a stale lock. (Not derived from the owner
+    // token — the name is visible in the parent listing.)
+    // A token mismatch renames back when the live path is
+    // still free.
     static RELEASE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = RELEASE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut random = [0u8; 16];
+    let suffix = match foundation::tls::fill_random(&mut random) {
+        Ok(()) => hex_encode(&random),
+        Err(_) => format!("{}-{n}", std::process::id()),
+    };
+    wipe_bytes(&mut random);
     let mut trash_os = dir.as_os_str().to_os_string();
-    trash_os.push(format!(".release-{}-{n}", std::process::id()));
+    trash_os.push(format!(".release-{suffix}"));
     let trash = std::path::PathBuf::from(trash_os);
     if std::fs::rename(dir, &trash).is_err() {
         return;
@@ -1380,10 +1514,12 @@ fn lock_owner_matches(dir: &std::path::Path, token: &str) -> bool {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(0o400_000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
     }
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    // Other Unix (macOS/BSD values): without these a planted
+    // symlink is followed and a planted FIFO hangs Drop.
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0100 | 0x0004);
+        opts.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
     }
     let read = opts.open(&owner_path).and_then(|file| {
         if !file.metadata().is_ok_and(|m| m.is_file()) {
@@ -1414,6 +1550,18 @@ struct ReplayLock {
 
 impl ReplayLock {
     fn acquire(state_path: &std::path::Path) -> TotpResult<Self> {
+        // The state path must name a file: ".", "..", "/" or a
+        // trailing-slash directory would put the `.lock`
+        // directory inside that directory instead of beside a
+        // state file (and create directories as a side effect
+        // of a typo'd path).
+        let raw = state_path.as_os_str().to_string_lossy();
+        if state_path.file_name().is_none() || raw.ends_with('/') || raw.ends_with('\\') {
+            return Err(TotpError::ReplayState(format!(
+                "replay state path {} does not name a file; refusing",
+                state_path.display()
+            )));
+        }
         crate::ensure_parent_dir(state_path).map_err(TotpError::ReplayState)?;
         let mut lock_os = state_path.as_os_str().to_os_string();
         lock_os.push(".lock");
@@ -1427,6 +1575,29 @@ impl ReplayLock {
             }
             match builder.create(&dir) {
                 Ok(()) => {
+                    // Exact 0700 regardless of umask (a hostile
+                    // umask would make the just-created lock
+                    // directory unusable and claim would fail).
+                    // Only chmod a plain directory, never a
+                    // symlink swapped in meanwhile.
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let plain_dir = std::fs::symlink_metadata(&dir)
+                            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+                        if !plain_dir
+                            || std::fs::set_permissions(
+                                &dir,
+                                std::fs::Permissions::from_mode(0o700),
+                            )
+                            .is_err()
+                        {
+                            let _ = std::fs::remove_dir(&dir);
+                            return Err(TotpError::ReplayState(
+                                "cannot secure replay lock directory; refusing to verify".into(),
+                            ));
+                        }
+                    }
                     let token = claim_lock_dir(&dir).map_err(TotpError::ReplayState)?;
                     return Ok(Self { dir, token });
                 }
@@ -1455,12 +1626,15 @@ impl Drop for ReplayLock {
 }
 
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for i in 0..a.len() {
-        diff |= a[i] ^ b[i];
+    // No length early-exit: fold the length difference in
+    // and always scan the longer input, so timing reveals
+    // only the lengths (never the matching prefix).
+    let mut diff: usize = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+        diff = std::hint::black_box(diff);
     }
     diff == 0
 }
@@ -1468,6 +1642,17 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1141_percent_decode_rejects_plus_hex_escape() {
+        // from_str_radix accepts a leading '+': "%+1" decoded
+        // to a control byte instead of refusing the escape.
+        assert!(percent_decode("%+1").is_err());
+        assert!(percent_decode("%+f").is_err());
+        assert!(percent_decode("a%+1b").is_err());
+        assert_eq!(percent_decode("%41%7a").unwrap(), "Az");
+        assert_eq!(percent_decode("%2B").unwrap(), "+");
+    }
 
     // RFC 6238 Appendix B secrets.
     const SECRET_SHA256: &[u8] = b"12345678901234567890123456789012";
@@ -2392,5 +2577,199 @@ mod security7_tests {
         );
         release_lock_dir(&dir, "successor-token");
         assert!(!dir.exists());
+    }
+}
+
+#[cfg(test)]
+mod security8_tests {
+    use super::*;
+
+    fn account() -> TotpAccount {
+        TotpAccount::new(
+            "Example Bank",
+            "alice",
+            b"12345678901234567890123456789012".to_vec(),
+            TotpAlgorithm::Sha256,
+            8,
+            30,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn verify_window_capped_at_two_steps_and_120s_drift() {
+        assert_eq!(MAX_VERIFY_WINDOW, 2);
+        assert_eq!(clamped_window(u64::MAX, 30), 2);
+        assert_eq!(clamped_window(u64::MAX, 60), 2);
+        assert_eq!(clamped_window(u64::MAX, 120), 1);
+        assert_eq!(clamped_window(u64::MAX, 3600), 0);
+        // Code for counter 1 presented at counter 5 (t=150)
+        // with an absurd requested window: outside the capped
+        // ±2 window, so rejected — not accepted as drift.
+        let mut acct = account();
+        let old_code = acct.code_at(59).unwrap();
+        assert_eq!(
+            acct.verify(&old_code, 150, u64::MAX),
+            VerifyOutcome::Rejected
+        );
+        // Two steps of drift still verifies.
+        let mut acct = account();
+        let code = acct.code_at(59).unwrap();
+        assert_eq!(
+            acct.verify(&code, 119, u64::MAX),
+            VerifyOutcome::Accepted { counter: 1 }
+        );
+    }
+
+    #[test]
+    fn enrollment_refuses_periodic_and_sequential_secrets() {
+        for secret in [
+            b"abcd1234abcd1234abcd".to_vec(),
+            b"abcdefghijklmnopqrst".to_vec(),
+            b"tsrqponmlkjihgfedcba".to_vec(),
+        ] {
+            assert!(
+                TotpAccount::new(
+                    "Bank",
+                    "alice",
+                    secret.clone(),
+                    TotpAlgorithm::Sha256,
+                    6,
+                    30
+                )
+                .is_err(),
+                "degenerate secret must not enroll"
+            );
+            // Stored legacy entries with the same secret still load.
+            assert!(TotpAccount::from_stored(
+                "Bank",
+                "alice",
+                secret,
+                TotpAlgorithm::Sha256,
+                6,
+                30
+            )
+            .is_ok());
+        }
+    }
+
+    #[test]
+    fn base32_separator_spellings_are_canonical() {
+        assert_eq!(base32_decode("GEZD-GNBV").unwrap(), b"12345");
+        for bad in [
+            "-GEZDGNBV",
+            "GEZDGNBV-",
+            "GEZD--GNBV",
+            "GEZD  GNBV",
+            "MY-======",
+            "MY ======",
+        ] {
+            assert!(base32_decode(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn otpauth_counter_parameter_is_not_silently_ignored() {
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        for uri in [
+            format!("otpauth://totp/Bank:alice?secret={secret}&counter=0"),
+            format!("otpauth://totp/Bank:alice?secret={secret}&Counter=0"),
+        ] {
+            assert!(TotpAccount::from_otpauth_uri(&uri).is_err(), "{uri}");
+        }
+        // Genuinely unknown parameters (image) remain ignored.
+        assert!(TotpAccount::from_otpauth_uri(&format!(
+            "otpauth://totp/Bank:alice?secret={secret}&image=https%3A%2F%2Fexample.com%2Fi.png"
+        ))
+        .is_ok());
+    }
+
+    #[test]
+    fn replay_state_path_must_name_a_file() {
+        let mut acct = account();
+        assert!(acct
+            .initialize_replay_state(std::path::Path::new("."))
+            .is_err());
+        assert!(acct
+            .verify_persistent(std::path::Path::new(".."), "46119246", 59, 1)
+            .is_err());
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-totp-path-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let trailing = format!("{}/", dir.display());
+        assert!(acct
+            .initialize_replay_state(std::path::Path::new(&trailing))
+            .is_err());
+        assert!(
+            !dir.join(".lock").exists(),
+            "lock must not be created inside the named directory"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_release_not_wedged_by_planted_predictable_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-totp-release-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("replay.state");
+        let lock = ReplayLock::acquire(&state).unwrap();
+        // Plant non-empty directories at every predictable
+        // pid+counter release name the old scheme could pick.
+        for n in 0..64 {
+            let planted = dir.join(format!(
+                "replay.state.lock.release-{}-{n}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&planted).unwrap();
+            std::fs::write(planted.join("keep"), b"x").unwrap();
+        }
+        drop(lock);
+        assert!(
+            !dir.join("replay.state.lock").exists(),
+            "release was wedged by a planted predictable trash name"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_before_evaluation_is_pre_evaluation_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-totp-persist-before-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let err = persist_before_evaluation(&blocker.join("replay.state"), b"state").unwrap_err();
+        assert!(matches!(err, TotpError::ReplayState(_)), "{err:?}");
+        assert!(err.to_string().contains("refusing to evaluate"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn constant_time_eq_length_and_content() {
+        assert!(constant_time_eq(b"46119246", b"46119246"));
+        assert!(!constant_time_eq(b"46119246", b"46119247"));
+        assert!(!constant_time_eq(b"4611924", b"46119246"));
+        assert!(!constant_time_eq(b"46119246", b"4611924"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"", b"0"));
     }
 }

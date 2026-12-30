@@ -16,6 +16,7 @@
 //! oversized files are refused and bounds refuse rather
 //! than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -98,17 +99,16 @@ impl SetJob {
                 self.sources.len()
             ));
         }
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for source in &self.sources {
             valid_label(source, "source")?;
             let key = source.to_ascii_lowercase();
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!(
                     "backup set job {:?} repeats source {source:?}; refusing",
                     self.name
                 ));
             }
-            seen.push(key);
         }
         if self.exclusions > MAX_EXCLUSIONS {
             return Err(format!(
@@ -173,17 +173,16 @@ impl BackupSet {
                 self.jobs.len()
             ));
         }
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for job in &self.jobs {
             job.validate()?;
             let key = job.name.to_ascii_lowercase();
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!(
                     "backup set {:?} repeats job {:?}; refusing",
                     self.name, job.name
                 ));
             }
-            seen.push(key);
         }
         Ok(())
     }
@@ -393,24 +392,22 @@ impl BackupSets {
                 self.sets.len()
             ));
         }
-        let mut set_names: Vec<String> = Vec::new();
-        let mut job_names: Vec<String> = Vec::new();
+        let mut set_names: HashSet<String> = HashSet::new();
+        let mut job_names: HashSet<String> = HashSet::new();
         for set in &self.sets {
             set.validate()?;
             let key = set.name.to_ascii_lowercase();
-            if set_names.contains(&key) {
+            if !set_names.insert(key) {
                 return Err(format!("backup sets repeat set {:?}; refusing", set.name));
             }
-            set_names.push(key);
             for job in &set.jobs {
                 let key = job.name.to_ascii_lowercase();
-                if job_names.contains(&key) {
+                if !job_names.insert(key) {
                     return Err(format!(
                         "backup sets repeat job {:?} across sets; refusing",
                         job.name
                     ));
                 }
-                job_names.push(key);
             }
         }
         Ok(())
@@ -651,6 +648,14 @@ impl BackupSets {
     }
 
     pub fn decode(text: &str) -> Result<BackupSets, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BACKUP_SETS_BYTES {
+            return Err("backup-set file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-backup-sets v1") {
             return Err("backup sets file has an unknown header".into());
@@ -772,6 +777,13 @@ impl Json {
             Some('{') => {
                 *pos += 1;
                 let mut entries: Vec<(String, Json)> = Vec::new();
+                // Duplicate-key membership set: rescanning the
+                // entries per key was quadratic in the key
+                // count, and a hostile import object can carry
+                // tens of thousands of tiny keys inside the
+                // byte cap. The refusal (and its position,
+                // before the value is parsed) is unchanged.
+                let mut seen_keys: HashSet<String> = HashSet::new();
                 Json::skip_ws(chars, pos);
                 if chars.get(*pos) == Some(&'}') {
                     *pos += 1;
@@ -783,7 +795,7 @@ impl Json {
                         Json::Str(key) => key,
                         _ => return Err("backup set import object key wants a string".into()),
                     };
-                    if entries.iter().any(|(k, _)| k == &key) {
+                    if !seen_keys.insert(key.clone()) {
                         return Err(format!("backup set import repeats field {key:?}; refusing"));
                     }
                     Json::skip_ws(chars, pos);
@@ -850,23 +862,60 @@ impl Json {
                                 Some('b') => out.push('\u{0008}'),
                                 Some('f') => out.push('\u{000c}'),
                                 Some('u') => {
-                                    let hex: String = chars.iter().skip(*pos + 1).take(4).collect();
                                     // Hex digits only: from_str_radix
                                     // accepts a leading `+`, a spelling
                                     // JSON never emits (proof100).
-                                    if hex.len() != 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit())
-                                    {
+                                    let hex4 = |at: usize| -> Option<u32> {
+                                        // Direct slice, not skip(at):
+                                        // skip walked from the start
+                                        // per escape, making a string
+                                        // of \uXXXX escapes quadratic
+                                        // in the 256 KiB import.
+                                        let digits = chars.get(at..at + 4)?;
+                                        if !digits.iter().all(|c| c.is_ascii_hexdigit()) {
+                                            return None;
+                                        }
+                                        digits.iter().fold(Some(0u32), |acc, c| {
+                                            acc.map(|v| v * 16 + c.to_digit(16).unwrap_or(0))
+                                        })
+                                    };
+                                    let code = hex4(*pos + 1)
+                                        .ok_or("backup set import has a bad unicode escape")?;
+                                    if (0xD800..0xDC00).contains(&code) {
+                                        // High surrogate: standard JSON
+                                        // encoders (e.g. ensure_ascii)
+                                        // spell every non-BMP character
+                                        // as a surrogate pair, so a pair
+                                        // must decode to that character;
+                                        // a lone half refuses by name
+                                        // instead of becoming U+FFFD.
+                                        if chars.get(*pos + 5) != Some(&'\\')
+                                            || chars.get(*pos + 6) != Some(&'u')
+                                        {
+                                            return Err("backup set import unicode escape is a lone surrogate".into());
+                                        }
+                                        let low = hex4(*pos + 7)
+                                            .ok_or("backup set import has a bad unicode escape")?;
+                                        if !(0xDC00..0xE000).contains(&low) {
+                                            return Err("backup set import unicode escape is a lone surrogate".into());
+                                        }
+                                        let scalar =
+                                            0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                        out.push(char::from_u32(scalar).ok_or(
+                                            "backup set import unicode escape is not a character",
+                                        )?);
+                                        *pos += 10;
+                                    } else if (0xDC00..0xE000).contains(&code) {
                                         return Err(
-                                            "backup set import has a bad unicode escape".into()
+                                            "backup set import unicode escape is a lone surrogate"
+                                                .into(),
                                         );
+                                    } else {
+                                        out.push(char::from_u32(code).ok_or(
+                                            "backup set import unicode escape is not a character",
+                                        )?);
+                                        *pos += 4;
                                     }
-                                    let code = u32::from_str_radix(&hex, 16).map_err(|_| {
-                                        "backup set import has a bad unicode escape".to_string()
-                                    })?;
-                                    out.push(char::from_u32(code).ok_or(
-                                        "backup set import unicode escape is not a character",
-                                    )?);
-                                    *pos += 4;
                                 }
                                 _ => return Err("backup set import string has a bad escape".into()),
                             }
@@ -1079,6 +1128,12 @@ pub fn save_backup_sets(dir: &Path, book: &BackupSets) -> Result<PathBuf, String
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = BackupSets::decode(&"x".repeat(MAX_BACKUP_SETS_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]
@@ -1149,6 +1204,64 @@ mod tests {
         assert!(BackupSet::import_json("{\"format\": true}").is_err());
         assert!(BackupSet::import_json(&format!("{json} junk")).is_err());
         assert!(BackupSet::parse_spec("S;J|~/Documents|/media/x?token=<redacted>").is_err());
+    }
+
+    #[test]
+    fn chief1111_unicode_escapes_linear_and_exact() {
+        // 40k escapes: the old skip(at) hex reader was
+        // quadratic here; value must still decode exactly.
+        let json = format!("\"{}\"", "\\u0041".repeat(40_000));
+        match Json::parse(&json).unwrap() {
+            Json::Str(s) => assert_eq!(s, "A".repeat(40_000)),
+            _ => panic!("expected string"),
+        }
+        assert!(Json::parse(r#""\u00""#).is_err());
+        assert!(Json::parse(r#""\u00zz""#).is_err());
+        assert!(Json::parse(r#""\ud800""#).is_err());
+    }
+
+    #[test]
+    fn chief0541_import_json_duplicate_key_after_many_keys_refuses() {
+        // Duplicate detection is by membership set now; a
+        // repeat after many distinct keys (and inside a
+        // nested object) still refuses by name, before the
+        // repeated value is even parsed.
+        let mut json = String::from("{");
+        for i in 0..2000 {
+            json.push_str(&format!("\"k{i}\": {i},"));
+        }
+        json.push_str("\"k7\": not-json}");
+        let err = BackupSet::import_json(&json).unwrap_err();
+        assert!(err.contains("repeats field \"k7\""), "{err}");
+        let nested = "{\"outer\": {\"a\": 1, \"b\": 2, \"a\": 3}}";
+        let err = BackupSet::import_json(nested).unwrap_err();
+        assert!(err.contains("repeats field \"a\""), "{err}");
+    }
+
+    #[test]
+    fn import_json_surrogate_pairs_decode_and_lone_halves_refuse() {
+        let json = BackupSets::demo()
+            .get("Home machines")
+            .unwrap()
+            .export_json()
+            .unwrap();
+        // A standard encoder spelling a non-BMP character as a
+        // surrogate pair imports as that character.
+        let paired = json.replace("Home machines", r"Home \ud83d\ude00");
+        let set = BackupSet::import_json(&paired).unwrap();
+        assert_eq!(set.name, "Home \u{1F600}");
+        // Lone halves, a high half followed by a non-low
+        // escape, and a truncated pair all refuse.
+        for bad in [
+            r"Home \ud83d",
+            r"Home \ude00",
+            r"Home \ud83d\u0041",
+            r"Home \ud83d\ude0",
+            r"Home \ud83dx",
+        ] {
+            let text = json.replace("Home machines", bad);
+            assert!(BackupSet::import_json(&text).is_err(), "name {bad:?}");
+        }
     }
 
     #[test]

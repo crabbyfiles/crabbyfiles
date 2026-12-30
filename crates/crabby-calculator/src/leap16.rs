@@ -117,7 +117,7 @@ fn finite(x: f64) -> bool {
 }
 
 fn all_finite(xs: &[f64]) -> bool {
-    xs.iter().all(|x| x.is_finite())
+    foundation::text::all_finite(xs)
 }
 
 /// Absolute pivot / feasibility tolerance for the simplex.

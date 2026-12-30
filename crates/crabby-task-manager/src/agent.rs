@@ -398,6 +398,15 @@ impl AgentApi {
         // sampler already caps below these limits.
         snapshot.procs.truncate(crate::bounded::MAX_PROCESSES);
         snapshot.cores.truncate(1_024);
+        // Bound per-process strings too, at the sampler's own
+        // caps: count caps alone leave search/redact/clone
+        // verbs allocating a hostile megabyte name/cmdline.
+        for proc in &mut snapshot.procs {
+            proc.name = crate::bounded::truncate_chars(&proc.name, crate::bounded::MAX_NAME_CHARS);
+            proc.user = crate::bounded::truncate_chars(&proc.user, crate::bounded::MAX_USER_CHARS);
+            proc.cmdline =
+                crate::bounded::truncate_chars(&proc.cmdline, crate::bounded::MAX_CMDLINE_CHARS);
+        }
         if let Some(e) = &snapshot.sampler_error {
             snapshot.sampler_error = Some(crate::bounded::truncate_chars(e, 512));
         }
@@ -494,6 +503,25 @@ impl AgentApi {
     /// it, each call scans the live autostart directories.
     pub fn with_startup_scan(mut self, mut scan: StartupScan) -> Self {
         scan.entries.truncate(8_192);
+        for entry in &mut scan.entries {
+            entry.id = crate::bounded::truncate_chars(&entry.id, crate::bounded::MAX_NAME_CHARS);
+            entry.name =
+                crate::bounded::truncate_chars(&entry.name, crate::bounded::MAX_NAME_CHARS);
+            entry.comment =
+                crate::bounded::truncate_chars(&entry.comment, crate::bounded::MAX_NAME_CHARS);
+            entry.exec =
+                crate::bounded::truncate_chars(&entry.exec, crate::bounded::MAX_CMDLINE_CHARS);
+            entry.icon =
+                crate::bounded::truncate_chars(&entry.icon, crate::bounded::MAX_NAME_CHARS);
+            entry.only_show_in.truncate(64);
+            entry.not_show_in.truncate(64);
+            for desktop in entry.only_show_in.iter_mut().chain(&mut entry.not_show_in) {
+                *desktop = crate::bounded::truncate_chars(desktop, 64);
+            }
+        }
+        if let Some(note) = &scan.note {
+            scan.note = Some(crate::bounded::truncate_chars(note, 512));
+        }
         self.startup_scan = Some(scan);
         self
     }
@@ -509,6 +537,18 @@ impl AgentApi {
         tracker.disk_rates.truncate(1_024);
         snapshot.net.truncate(1_024);
         snapshot.disks.truncate(1_024);
+        for rate in &mut tracker.net_rates {
+            rate.name = crate::bounded::truncate_chars(&rate.name, crate::bounded::MAX_NAME_CHARS);
+        }
+        for rate in &mut tracker.disk_rates {
+            rate.name = crate::bounded::truncate_chars(&rate.name, crate::bounded::MAX_NAME_CHARS);
+        }
+        for dev in &mut snapshot.net {
+            dev.name = crate::bounded::truncate_chars(&dev.name, crate::bounded::MAX_NAME_CHARS);
+        }
+        for disk in &mut snapshot.disks {
+            disk.name = crate::bounded::truncate_chars(&disk.name, crate::bounded::MAX_NAME_CHARS);
+        }
         self.resources = Some((tracker, snapshot));
         self
     }
@@ -2934,5 +2974,17 @@ mod tests {
         for verb in ["process_inspector", "set_efficiency_mode", "set_affinity"] {
             assert!(names.contains(&verb), "missing {verb}");
         }
+    }
+
+    #[test]
+    fn chief1141_injected_strings_bounded_at_ingestion() {
+        let snap = SystemSnapshot {
+            procs: vec![proc(42, 1, &"n".repeat(100_000), &"c".repeat(100_000))],
+            ..Default::default()
+        };
+        let api = AgentApi::new(snap, AgentPermissions::default());
+        assert!(api.snapshot.procs[0].name.chars().count() <= 257);
+        assert!(api.snapshot.procs[0].cmdline.chars().count() <= 4_097);
+        assert!(api.rows[0].proc.name.chars().count() <= 257);
     }
 }

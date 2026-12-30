@@ -215,12 +215,8 @@ pub fn duplicate_groups(ids_hashes: &[(u64, u64)], max_distance: u32) -> Vec<Vec
     let ids_hashes = &deduped[..];
     let n = ids_hashes.len();
     let mut parent: Vec<usize> = (0..n).collect();
-    fn find(parent: &mut [usize], mut i: usize) -> usize {
-        while parent[i] != i {
-            parent[i] = parent[parent[i]];
-            i = parent[i];
-        }
-        i
+    fn find(parent: &mut [usize], i: usize) -> usize {
+        foundation::checksum::union_find(parent, i)
     }
     for i in 0..n {
         for j in (i + 1)..n {

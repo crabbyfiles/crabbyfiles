@@ -68,6 +68,53 @@ pub const MAX_SNAPSHOT_TABS: usize = 500;
 pub const MAX_FORM_FIELDS: usize = 50;
 pub const MAX_FORM_NAME_CHARS: usize = 128;
 pub const MAX_FORM_VALUE_CHARS: usize = 4_096;
+/// Judgement bounds, fail closed: a name/label/autocomplete
+/// component past this many bytes is dropped whole rather
+/// than judged by prefix (a prefix judgement is the cap
+/// bug), and one judgement operation (see
+/// `FormJudgementBudget`) judges at most this many
+/// component bytes in total, charged before normalization
+/// or classification runs, so a hostile page with many or
+/// long-labelled fields cannot stall snapshot capture --
+/// and cannot multiply the bound by the tab or block
+/// count by spreading the flood across field sets either.
+/// Both are far above legitimate field metadata (stored
+/// names cap at 128 chars).
+const MAX_FORM_JUDGED_COMPONENT_BYTES: usize = 4_096;
+const MAX_FORM_JUDGED_TOTAL_BYTES: usize = 256 * 1024;
+/// Small fields judge from a separate, smaller operation
+/// allowance: a field whose judged bytes (components plus
+/// the capped value copy) fit this bound is cheap to
+/// normalize and classify, so an ordinary ASCII neighbour
+/// still persists after a long-label flood exhausts the
+/// main allowance above. The allowance is itself bounded
+/// operation-wide and every field charges its overhead
+/// against it, so a flood of small fields is bounded too
+/// -- the two lanes together bound total non-DP judgement
+/// work per operation.
+const MAX_FORM_JUDGED_CHEAP_FIELD_BYTES: usize = 256;
+const MAX_FORM_JUDGED_CHEAP_TOTAL_BYTES: usize = 64 * 1024;
+/// Bound on confusable-wildcard DP work per judgement
+/// operation, in DP cells (joined chars x hint
+/// positions, summed over hints that pass the
+/// exact-frequency skip in `joined_contains_secret` and
+/// over every field the operation judges). The estimate
+/// is charged before scanning, so a candidate/exact
+/// flood past the bound drops whole (fail closed, like
+/// the byte bounds above) instead of being scanned, and
+/// later fields that would need DP work drop whole once
+/// the aggregate is exhausted; wholly non-Latin labels
+/// skip every hint and never charge it, and fields
+/// needing no DP work are still judged in full. The
+/// budget is threaded through every synchronous entry
+/// point that judges more than one field set -- one
+/// `sanitize_form_fields` call, one `capture_snapshot`
+/// across all its windows/tabs, one snapshot-file load
+/// across all its blocks, one `plan_restore` across all
+/// its tabs -- because a per-call bound alone would let
+/// an exact-rich flood multiply the work by the field,
+/// tab, or block count under the other budgets.
+const MAX_FORM_SECRET_DP_CELLS: usize = 256 * 1024;
 const MAX_RESTORE_BYTES: usize = 16 * 1024 * 1024;
 /// Default periodic snapshot cadence for the host scheduler.
 pub const DEFAULT_SNAPSHOT_INTERVAL_SECS: i64 = 30;
@@ -175,66 +222,680 @@ const SAFE_FORM_KINDS: [&str; 6] = ["text", "search", "textarea", "select", "che
 
 /// Name fragments that mark a field as secret-bearing even
 /// when its type/autocomplete look innocent. Fail closed.
-const SECRET_NAME_HINTS: [&str; 24] = [
+/// Stored in joined form (no separators): judgement matches
+/// them against the joined judgement form, so "pass word",
+/// "pass-word", "passWord" and "password" are one shape.
+const SECRET_NAME_HINTS: [&str; 26] = [
     "password",
     "passwd",
     "passcode",
+    "passphrase",
     "secret",
     "token",
-    "api key",
     "apikey",
     "otp",
     "totp",
     "2fa",
     "verification",
-    "security code",
+    "securitycode",
     "cvv",
     "cvc",
-    "card number",
-    "credit card",
+    "cardnumber",
+    "ccnumber",
+    "creditcard",
+    "debitcard",
     "ssn",
-    "social security",
-    "pin code",
-    "auth code",
-    "session id",
-    "private key",
-    "seed phrase",
-    "recovery code",
+    "socialsecurity",
+    "pincode",
+    "authcode",
+    "sessionid",
+    "privatekey",
+    "seedphrase",
+    "recoverycode",
 ];
 
-fn safe_form_kind(input_type: &str) -> Option<&'static str> {
-    let ty = input_type.trim().to_ascii_lowercase();
-    // An empty type is a text input in HTML.
-    let ty = if ty.is_empty() { "text" } else { ty.as_str() };
-    SAFE_FORM_KINDS.iter().copied().find(|k| *k == ty)
+/// Characters that carry no judgement meaning of their own:
+/// format/invisible controls (ZWSP, ZWNJ, ZWJ, bidi marks,
+/// word joiner, variation selectors incl. VS16 and the
+/// supplement, soft hyphen, BOM, fillers) and combining
+/// marks. Dropping them before matching means inserting one
+/// inside a keyword cannot split it past the filter; the
+/// stored/display form is untouched (this is judgement-only
+/// normalization, so legitimate ZWJ text still displays).
+fn judgement_ignored(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0100}'..='\u{e01ef}'
+            // Combining marks, common blocks.
+            | '\u{300}'..='\u{36f}'
+            | '\u{483}'..='\u{489}'
+            | '\u{591}'..='\u{5bd}'
+            | '\u{5bf}'
+            | '\u{5c1}'..='\u{5c2}'
+            | '\u{5c4}'..='\u{5c7}'
+            | '\u{610}'..='\u{61a}'
+            | '\u{64b}'..='\u{65f}'
+            | '\u{670}'
+            | '\u{6d6}'..='\u{6dc}'
+            | '\u{e31}'
+            | '\u{e34}'..='\u{e3a}'
+            | '\u{e47}'..='\u{e4e}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}'
+            | '\u{3099}'..='\u{309a}'
+            | '\u{fe20}'..='\u{fe2f}'
+            // Modifier letters (spacing modifiers, modifier
+            // capitals/small letters, tone letters): they
+            // decorate a neighbouring letter, so dropping
+            // them means "pass\u{2b0}word" judges as the
+            // keyword it visually splits.
+            | '\u{2b0}'..='\u{2ff}'
+            | '\u{1d2c}'..='\u{1d6a}'
+            | '\u{a700}'..='\u{a71f}'
+    )
 }
 
-fn field_is_form_safe(name: &str, input: &FormFieldInput) -> Option<&'static str> {
-    if input.hidden || name.is_empty() {
+/// Confusable-skeleton fold for one already-lowercased
+/// character: visually identical or near-identical
+/// spellings of an ASCII letter/digit judge as that ASCII
+/// character, so a homoglyph "password" (Cyrillic/Greek
+/// lookalikes, accented Latin, circled/math/small-cap
+/// compatibility letters) cannot persist a secret.
+/// Returns the ASCII replacement, or `None` to keep the
+/// character as itself. Judgement-only; stored/display
+/// text is unchanged, and scripts with no Latin
+/// lookalikes (CJK, Hebrew, Arabic, ...) are untouched.
+fn skeleton_fold(c: char) -> Option<&'static str> {
+    // Compatibility blocks with arithmetic layouts.
+    let cp = c as u32;
+    let ascii = |b: u8| -> Option<&'static str> {
+        // SAFETY of the trick: every byte produced below
+        // is an ASCII letter/digit; leak-free lookup via a
+        // static table instead of formatting.
+        const TABLE: [&str; 62] = [
+            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f", "g",
+            "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x",
+            "y", "z", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O",
+            "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+        ];
+        let idx = match b {
+            b'0'..=b'9' => (b - b'0') as usize,
+            b'a'..=b'z' => 10 + (b - b'a') as usize,
+            b'A'..=b'Z' => 36 + (b - b'A') as usize,
+            _ => return None,
+        };
+        Some(TABLE[idx])
+    };
+    match cp {
+        // Fullwidth ASCII letters/digits (punctuation stays
+        // a separator in the judgement form).
+        0xff10..=0xff19 | 0xff21..=0xff3a | 0xff41..=0xff5a => {
+            return ascii((cp - 0xff01 + 0x21) as u8)
+        }
+        // Circled / parenthesized small letters.
+        0x24d0..=0x24e9 => return ascii(b'a' + (cp - 0x24d0) as u8),
+        0x249c..=0x24b5 => return ascii(b'a' + (cp - 0x249c) as u8),
+        // Squared / negative-circled / negative-squared
+        // capitals (lowercasing may leave these unchanged).
+        0x1f130..=0x1f149 => return ascii(b'a' + (cp - 0x1f130) as u8),
+        0x1f150..=0x1f169 => return ascii(b'a' + (cp - 0x1f150) as u8),
+        0x1f170..=0x1f189 => return ascii(b'a' + (cp - 0x1f170) as u8),
+        // Circled digits.
+        0x2460..=0x2468 => return ascii(b'1' + (cp - 0x2460) as u8),
+        0x24ea => return Some("0"),
+        _ => {}
+    }
+    // Mathematical alphanumeric blocks: thirteen styles,
+    // each 26 capitals + 26 small letters (a few reserved
+    // slots fold anyway, harmlessly). Input is already
+    // lowercased, so the small-letter half is the norm.
+    const MATH_BLOCKS: [u32; 13] = [
+        0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0, 0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
+        0x1d608, 0x1d63c, 0x1d670,
+    ];
+    for start in MATH_BLOCKS {
+        if (start..start + 52).contains(&cp) {
+            return ascii(b'a' + ((cp - start) % 26) as u8);
+        }
+    }
+    // Mathematical digits: five styles of ten.
+    if (0x1d7ce..0x1d7ce + 50).contains(&cp) {
+        return ascii(b'0' + ((cp - 0x1d7ce) % 10) as u8);
+    }
+    Some(match c {
+        // Latin-1 and Latin Extended: accented/decorated
+        // letters fold to their base letter. Ligatures
+        // fold to the first letter (judgement only), so
+        // "p\u{e6}ssword" judges as the keyword it reads as.
+        'à'..='å'
+        | 'æ'
+        | 'ā'
+        | 'ă'
+        | 'ą'
+        | 'ǎ'
+        | 'ȁ'
+        | 'ȃ'
+        | 'ạ'
+        | 'ả'
+        | 'ấ'
+        | 'ầ'
+        | 'ẩ'
+        | 'ẫ'
+        | 'ậ'
+        | 'ắ'
+        | 'ằ'
+        | 'ẳ'
+        | 'ẵ'
+        | 'ặ'
+        | 'ª'
+        | 'ɑ' => "a",
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+        'ď' | 'đ' | 'ð' => "d",
+        'è'..='ë'
+        | 'ē'
+        | 'ĕ'
+        | 'ė'
+        | 'ę'
+        | 'ě'
+        | 'ȅ'
+        | 'ȇ'
+        | 'ẹ'
+        | 'ẻ'
+        | 'ẽ'
+        | 'ế'
+        | 'ề'
+        | 'ể'
+        | 'ễ'
+        | 'ệ'
+        | 'ɛ' => "e",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+        'ĥ' | 'ħ' => "h",
+        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ǐ' | 'ȉ' | 'ȋ' | 'ị' | 'ỉ' | 'ɪ' => {
+            "i"
+        }
+        'ĳ' => "ij",
+        'ĵ' => "j",
+        'ķ' | 'ĸ' => "k",
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' | 'ℓ' => "l",
+        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'ŋ' => "n",
+        'ò'..='ö'
+        | 'ø'
+        | 'ō'
+        | 'ŏ'
+        | 'ő'
+        | 'œ'
+        | 'ơ'
+        | 'ǒ'
+        | 'ȍ'
+        | 'ȏ'
+        | 'ọ'
+        | 'ỏ'
+        | 'ố'
+        | 'ồ'
+        | 'ổ'
+        | 'ỗ'
+        | 'ộ'
+        | 'ớ'
+        | 'ờ'
+        | 'ở'
+        | 'ỡ'
+        | 'ợ'
+        | 'ɔ' => "o",
+        'ŕ' | 'ŗ' | 'ř' => "r",
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ș' | 'ſ' => "s",
+        'ß' => "ss",
+        'ţ' | 'ť' | 'ŧ' | 'ț' => "t",
+        'ù'..='ü'
+        | 'ũ'
+        | 'ū'
+        | 'ŭ'
+        | 'ů'
+        | 'ű'
+        | 'ų'
+        | 'ư'
+        | 'ǔ'
+        | 'ȕ'
+        | 'ȗ'
+        | 'ụ'
+        | 'ủ'
+        | 'ứ'
+        | 'ừ'
+        | 'ử'
+        | 'ữ'
+        | 'ự' => "u",
+        'ŵ' => "w",
+        'ý' | 'ÿ' | 'ŷ' | 'ỳ' | 'ỵ' | 'ỷ' | 'ỹ' => "y",
+        'ź' | 'ż' | 'ž' => "z",
+        'þ' => "p",
+        'ƒ' => "f",
+        // Cyrillic lookalikes.
+        'а' => "a",
+        'е' | 'ё' | 'є' => "e",
+        'о' => "o",
+        'р' => "p",
+        'с' => "c",
+        'у' => "y",
+        'х' => "x",
+        'і' | 'ї' => "i",
+        'ј' => "j",
+        'ѕ' => "s",
+        'һ' => "h",
+        'ԁ' => "d",
+        'ԝ' => "w",
+        'ԛ' => "q",
+        // Greek lookalikes.
+        'α' => "a",
+        'β' => "b",
+        'ε' => "e",
+        'η' => "n",
+        'ι' | 'ί' | 'ϊ' => "i",
+        'κ' => "k",
+        'ν' => "v",
+        'ο' | 'ό' => "o",
+        'ρ' => "p",
+        'τ' => "t",
+        'υ' | 'ύ' | 'ϋ' => "u",
+        'χ' => "x",
+        'ω' => "w",
+        'ϲ' => "c",
+        'ϳ' => "j",
+        'Ϲ' => "c",
+        // Armenian / Georgian single lookalikes.
+        'օ' => "o",
+        'ա' => "a",
+        // Small-cap letters (phonetic extensions).
+        'ᴀ' => "a",
+        'ʙ' => "b",
+        'ᴄ' => "c",
+        'ᴅ' => "d",
+        'ᴇ' => "e",
+        'ꜰ' => "f",
+        'ɢ' => "g",
+        'ʜ' => "h",
+        'ᴊ' => "j",
+        'ᴋ' => "k",
+        'ʟ' => "l",
+        'ᴍ' => "m",
+        'ɴ' => "n",
+        'ᴏ' => "o",
+        'ᴘ' => "p",
+        'ꞯ' => "q",
+        'ʀ' => "r",
+        'ꜱ' => "s",
+        'ᴛ' => "t",
+        'ᴜ' => "u",
+        'ᴠ' => "v",
+        'ᴡ' => "w",
+        'ʏ' => "y",
+        'ᴢ' => "z",
+        // Letterlike symbols.
+        'ℯ' => "e",
+        'ℊ' => "g",
+        'ℴ' => "o",
+        'ℂ' => "c",
+        'ℍ' => "h",
+        'ℕ' => "n",
+        'ℙ' => "p",
+        'ℚ' => "q",
+        'ℝ' => "r",
+        'ℤ' => "z",
+        _ => return None,
+    })
+}
+
+/// A non-ASCII alphabetic character. Category-generative
+/// on purpose: enumerating the scripts/blocks that contain
+/// Latin lookalikes is a finite table, and one substitution
+/// from the next block out (Deseret, Osage, Adlam, a
+/// modifier letter outside the dropped ranges, a
+/// compatibility ligature) split the keyword past every
+/// sink. Any non-ASCII letter is therefore a wildcard
+/// candidate in secret-hint matching (below); the
+/// at-least-half-exact guard there is what keeps wholly
+/// non-Latin labels persisting, not the candidate set.
+fn confusable_candidate(c: char) -> bool {
+    !c.is_ascii() && c.is_alphabetic()
+}
+
+/// Whether the joined judgement form contains a secret
+/// hint: exact substring, leetspeak/digit-split spellings
+/// ("passw0rd", "pass1word"), a hint split by inserted
+/// confusable-candidate letters ("pass<modifier>word"), or
+/// a hint window where candidate letters stand in for one
+/// or two hint characters each ("p<Deseret>ssword",
+/// "pa<ff-ligature>word", "pass<ff-ligature>ord") and at
+/// least half the hint matches exactly -- so one or a few
+/// homoglyph substitutions count, but a wholly non-Latin
+/// label (no exact positions) never matches. Ligatures
+/// stay candidates rather than folding to their expansion:
+/// folding "pa\u{fb00}word" to "paffword" would mismatch
+/// the hint it visually spells, while the wildcard covers
+/// the one-or-two characters it stands in for.
+fn joined_contains_secret(joined: &str, dp_cells: &mut usize) -> bool {
+    if SECRET_NAME_HINTS.iter().any(|h| joined.contains(h)) {
+        return true;
+    }
+    let leet: String = joined
+        .chars()
+        .map(|c| match c {
+            '0' => 'o',
+            '1' => 'l',
+            '3' => 'e',
+            '4' => 'a',
+            '5' => 's',
+            '7' => 't',
+            '8' => 'b',
+            c => c,
+        })
+        .collect();
+    if SECRET_NAME_HINTS.iter().any(|h| leet.contains(h)) {
+        return true;
+    }
+    let nodigit: String = joined.chars().filter(|c| !c.is_ascii_digit()).collect();
+    if SECRET_NAME_HINTS.iter().any(|h| nodigit.contains(h)) {
+        return true;
+    }
+    if !joined.chars().any(confusable_candidate) {
+        return false;
+    }
+    // Inserted-candidate split: removing candidate letters
+    // rejoins the keyword. A wholly non-Latin label strips
+    // to (near) nothing and cannot match this way.
+    let stripped: String = joined
+        .chars()
+        .filter(|c| !confusable_candidate(*c))
+        .collect();
+    if SECRET_NAME_HINTS.iter().any(|h| stripped.contains(h)) {
+        return true;
+    }
+    let chars: Vec<char> = joined.chars().collect();
+    let candidate: Vec<bool> = chars.iter().map(|c| confusable_candidate(*c)).collect();
+    // Exact-frequency skip: an alignment's exact positions
+    // consume distinct joined chars equal to the hint chars
+    // they match, so no alignment can beat
+    // sum_c min(freq(c), count_hint(c)) exact matches. A
+    // hint below the at-least-half-exact guard on that
+    // bound cannot match anywhere and is not scanned --
+    // a wholly non-Latin label (the benign case the
+    // wildcard must keep) skips every hint this way
+    // instead of paying a DP per start position.
+    let mut freq = [0usize; 128];
+    for c in &chars {
+        if c.is_ascii() {
+            freq[*c as usize] += 1;
+        }
+    }
+    for hint in SECRET_NAME_HINTS {
+        let hint = hint.as_bytes();
+        let mut possible_exact = 0usize;
+        for (i, b) in hint.iter().enumerate() {
+            if hint[..i].contains(b) {
+                continue;
+            }
+            let in_hint = hint.iter().filter(|x| *x == b).count();
+            possible_exact += freq[*b as usize].min(in_hint);
+        }
+        if possible_exact * 2 < hint.len() {
+            continue;
+        }
+        // Charge the scan before running it, against the
+        // aggregate budget shared by every field in this
+        // judgement operation: past the work bound the field
+        // drops whole (fail closed) rather than stalling
+        // capture on a flood that is exact-rich enough to
+        // pass the skip above, and the exhausted total
+        // makes later DP-needing fields drop on their
+        // first charge without scanning.
+        *dp_cells = dp_cells.saturating_add(chars.len() * (hint.len() + 1));
+        if *dp_cells > MAX_FORM_SECRET_DP_CELLS {
+            return true;
+        }
+        // Single-pass alignment DP. best[j] = most exact
+        // matches of any alignment of a suffix ending at
+        // the previous joined char to hint[..j], -1 if
+        // unreachable. Candidate transitions consume one
+        // joined char and 1 or 2 hint chars with no exact
+        // credit; exact transitions consume one of each
+        // with credit; a new alignment may start at every
+        // char. Merging alignments that end at the same
+        // position and j by keeping the most exact is
+        // sound: future transitions add the same credit
+        // to either, and if the kept alignment completes
+        // all-exact where a discarded one would have
+        // completed with a candidate, the kept window is
+        // the hint verbatim and the exact-substring check
+        // above already matched. A match needs the whole
+        // hint aligned, at least one candidate used
+        // (exact < hint length), and at least half the
+        // hint exact. Work is O(joined x hint) per hint
+        // with a flat stack array -- no per-start table.
+        debug_assert!(hint.len() < 16);
+        let mut best = [-1i32; 16];
+        for (i, c) in chars.iter().enumerate() {
+            let mut next = [-1i32; 16];
+            if *c == hint[0] as char {
+                next[1] = next[1].max(1);
+            }
+            if candidate[i] {
+                next[1] = next[1].max(0);
+                next[2] = next[2].max(0);
+            }
+            for j in 0..hint.len() {
+                let exact = best[j];
+                if exact < 0 {
+                    continue;
+                }
+                if *c == hint[j] as char {
+                    next[j + 1] = next[j + 1].max(exact + 1);
+                }
+                if candidate[i] {
+                    next[j + 1] = next[j + 1].max(exact);
+                    if j + 2 <= hint.len() {
+                        next[j + 2] = next[j + 2].max(exact);
+                    }
+                }
+            }
+            let exact = next[hint.len()];
+            if exact >= 0 && (exact as usize) < hint.len() && exact as usize * 2 >= hint.len() {
+                return true;
+            }
+            best = next;
+        }
+    }
+    false
+}
+
+/// The form a name/label/autocomplete value is judged in:
+/// full length within the judgement bounds (never the
+/// capped stored prefix, so a keyword past the storage
+/// cap or split by it still counts), lowercased,
+/// format/combining/modifier characters dropped,
+/// confusable/compatibility spellings skeleton-folded to
+/// ASCII (see [`skeleton_fold`]), every separator
+/// (punctuation, symbols, whitespace, controls) folded to
+/// one space, and camelCase boundaries split
+/// ("creditCard" -> "credit card", "PINCode" -> "pin
+/// code"). Matching then runs on both this spaced form
+/// (the autofill classifier) and its joined form (the
+/// secret hints), so no separator, boundary, or homoglyph
+/// spelling of a keyword survives.
+fn judgement_form(text: &str) -> String {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Prev {
+        None,
+        Lower,
+        Upper,
+        Other,
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut prev = Prev::None;
+    let mut chars = text.chars().peekable();
+    while let Some(raw) = chars.next() {
+        if judgement_ignored(raw) {
+            continue;
+        }
+        let class = if raw.is_lowercase() {
+            Prev::Lower
+        } else if raw.is_uppercase() {
+            Prev::Upper
+        } else {
+            Prev::Other
+        };
+        // Camel boundary: lower/digit -> upper, or the last
+        // capital of an acronym run before a lowercase
+        // ("PINCode" splits before "Code", not "PIN C ode").
+        let acronym_end = prev == Prev::Upper
+            && class == Prev::Upper
+            && chars
+                .peek()
+                .is_some_and(|next| !judgement_ignored(*next) && next.is_lowercase());
+        // Lowercase first, then skeleton-fold: uppercase
+        // compatibility/Cyrillic/Greek letters lowercase to
+        // the small forms the fold table names. A character
+        // that produces nothing judgement-worthy (separator,
+        // symbol, punctuation) folds to one space.
+        let mut produced = false;
+        for lower in raw.to_lowercase() {
+            if judgement_ignored(lower) {
+                continue;
+            }
+            if let Some(folded) = skeleton_fold(lower) {
+                if !produced
+                    && ((prev == Prev::Lower && class == Prev::Upper) || acronym_end)
+                    && !out.is_empty()
+                    && !out.ends_with(' ')
+                {
+                    out.push(' ');
+                }
+                out.push_str(folded);
+                produced = true;
+            } else if lower.is_alphanumeric() {
+                if !produced
+                    && ((prev == Prev::Lower && class == Prev::Upper) || acronym_end)
+                    && !out.is_empty()
+                    && !out.ends_with(' ')
+                {
+                    out.push(' ');
+                }
+                out.push(lower);
+                produced = true;
+            }
+        }
+        if produced {
+            prev = class;
+        } else {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            prev = Prev::None;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn safe_form_kind(input_type: &str) -> Option<&'static str> {
+    let ty = input_type.trim();
+    // An empty type is a text input in HTML.
+    let ty = if ty.is_empty() { "text" } else { ty };
+    SAFE_FORM_KINDS
+        .iter()
+        .copied()
+        .find(|k| ty.eq_ignore_ascii_case(k))
+}
+
+fn field_is_form_safe(
+    stored_name: &str,
+    input: &FormFieldInput,
+    dp_cells: &mut usize,
+) -> Option<&'static str> {
+    if input.hidden || stored_name.is_empty() {
+        return None;
+    }
+    // Fail-closed judgement bound: an over-long component
+    // drops the field whole. Judging only a prefix would
+    // reopen the cap bug; judging unbounded length lets a
+    // hostile label stall capture. Length checks are O(1).
+    if input.name.len() > MAX_FORM_JUDGED_COMPONENT_BYTES
+        || input.label.len() > MAX_FORM_JUDGED_COMPONENT_BYTES
+        || input.autocomplete.len() > MAX_FORM_JUDGED_COMPONENT_BYTES
+        || input.input_type.len() > 64
+    {
         return None;
     }
     let kind = safe_form_kind(&input.input_type)?;
-    let autocomplete = input.autocomplete.trim().to_ascii_lowercase();
-    if autocomplete.split_whitespace().any(|t| t == "off") {
+    // Judge the full-length raw name/label/autocomplete in
+    // normalized form. Judging only the capped stored name
+    // or a capped label let a keyword past (or split by)
+    // the cap persist a secret; judging raw autocomplete
+    // let format characters split "current-password" and
+    // the "off" opt-out.
+    let name = judgement_form(&input.name);
+    let label = judgement_form(&input.label);
+    // Autocomplete tokens are rebuilt from their judgement
+    // forms ("current-pass\u{200b}word" -> "current
+    // password" -> "current-password", "o\u{200b}ff" ->
+    // "off") so the classifier and the opt-out see the
+    // token the page meant, not its split spelling.
+    let mut autocomplete = String::new();
+    for token in input.autocomplete.split_whitespace() {
+        let judged = judgement_form(token);
+        if judged.is_empty() {
+            continue;
+        }
+        if judged == "off" || judged.split(' ').any(|part| part == "off") {
+            return None;
+        }
+        if !autocomplete.is_empty() {
+            autocomplete.push(' ');
+        }
+        autocomplete.push_str(&judged.replace(' ', "-"));
+    }
+    if autocomplete.replace(['-', ' '], "") == "off" {
         return None;
     }
-    // Reuse the autofill classifier: sensitive kinds and
-    // personal-data kinds are never draft state we persist.
+    // Reuse the autofill classifier on the judged forms:
+    // sensitive kinds and personal-data kinds are never
+    // draft state we persist.
     let info = FieldInfo {
-        name: input.name.clone(),
+        name: name.clone(),
         id: String::new(),
         input_type: input.input_type.clone(),
-        autocomplete: input.autocomplete.clone(),
-        label: input.label.clone(),
+        autocomplete: autocomplete.clone(),
+        label: label.clone(),
         hidden: input.hidden,
     };
     if classify(&info) != FieldKind::Unknown {
         return None;
     }
-    let hay = format!("{} {}", input.name, input.label)
-        .to_ascii_lowercase()
-        .replace(['-', '_'], " ");
-    if SECRET_NAME_HINTS.iter().any(|h| hay.contains(h)) {
+    // Secret hints match the joined judgement form, so any
+    // separator/camel/format spelling of a keyword counts.
+    // Fail closed: a benign phrase whose joined form happens
+    // to contain a hint is dropped, exactly as a name
+    // containing "secret" always was.
+    let joined: String = [&name, &label, &autocomplete]
+        .into_iter()
+        .flat_map(|part| part.chars())
+        .filter(|c| *c != ' ' && *c != '-')
+        .collect();
+    if joined_contains_secret(&joined, dp_cells) {
         return None;
     }
     Some(kind)
@@ -244,11 +905,112 @@ fn field_is_form_safe(name: &str, input: &FormFieldInput) -> Option<&'static str
 /// allowlisted kinds, no secrets, no personal-data fields,
 /// capped names/values, one entry per field name (last wins,
 /// matching how a re-rendered form would read).
+/// Aggregate judgement budget for one judgement
+/// operation: confusable-wildcard DP cells (see
+/// `MAX_FORM_SECRET_DP_CELLS`) plus total judged bytes
+/// in the main and small-field lanes (see
+/// `MAX_FORM_JUDGED_TOTAL_BYTES`). Entry points that
+/// judge field set after field set (`capture_snapshot`,
+/// snapshot load, `plan_restore`) create one and thread
+/// it through every sanitize / revalidation they run,
+/// so no bound can be multiplied by the tab or block
+/// count. Judged bytes are charged before normalization
+/// or classification, so exhausting the budget stops
+/// that work too, not only the DP scan.
+#[derive(Default)]
+struct FormJudgementBudget {
+    dp_cells: usize,
+    judged_bytes: usize,
+    cheap_judged_bytes: usize,
+}
+
+impl FormJudgementBudget {
+    /// Whether a field charging `charge` judged bytes
+    /// fits its lane, without consuming it. Revalidation
+    /// peeks before cloning the stored value, so an
+    /// exhausted budget refuses the clone as well as the
+    /// judgement.
+    fn judgement_fits(&self, charge: usize, cheap: bool) -> bool {
+        let (used, cap) = if cheap {
+            (self.cheap_judged_bytes, MAX_FORM_JUDGED_CHEAP_TOTAL_BYTES)
+        } else {
+            (self.judged_bytes, MAX_FORM_JUDGED_TOTAL_BYTES)
+        };
+        used.checked_add(charge).is_some_and(|total| total <= cap)
+    }
+
+    /// Charge a field's judged bytes to its lane; false
+    /// (drop whole, fail closed) past the lane bound. A
+    /// refused charge consumes nothing, so a smaller
+    /// later field that fits the remainder still judges.
+    fn charge_judgement(&mut self, charge: usize, cheap: bool) -> bool {
+        if !self.judgement_fits(charge, cheap) {
+            return false;
+        }
+        if cheap {
+            self.cheap_judged_bytes += charge;
+        } else {
+            self.judged_bytes += charge;
+        }
+        true
+    }
+}
+
 pub fn sanitize_form_fields(inputs: &[FormFieldInput]) -> Vec<SafeFormField> {
+    sanitize_form_fields_with_budget(inputs, &mut FormJudgementBudget::default())
+}
+
+fn sanitize_form_fields_with_budget(
+    inputs: &[FormFieldInput],
+    budget: &mut FormJudgementBudget,
+) -> Vec<SafeFormField> {
     let mut out: Vec<SafeFormField> = Vec::new();
+    // Total judgement budget, operation-wide in `budget`:
+    // every examined field charges a fixed overhead plus
+    // its judged component bytes before any normalization
+    // or classification runs, so neither many fields nor
+    // long labels -- on one tab or spread across every
+    // tab/block of the operation -- can make capture scan
+    // unbounded hostile metadata. Past a lane bound the
+    // field drops whole (fail closed); fields already
+    // kept stay, and small fields judge from their own
+    // lane so an ASCII neighbour survives a long-label
+    // flood. An over-long component drops in O(1) and
+    // charges only the overhead to the small-field lane.
+    // The DP budget in the same aggregate is charged per
+    // field in `joined_contains_secret`; once exhausted,
+    // later fields needing DP work drop whole while
+    // fields needing none are still judged in full.
     for input in inputs {
+        if input.name.len() > MAX_FORM_JUDGED_COMPONENT_BYTES
+            || input.label.len() > MAX_FORM_JUDGED_COMPONENT_BYTES
+            || input.autocomplete.len() > MAX_FORM_JUDGED_COMPONENT_BYTES
+            || input.input_type.len() > 64
+        {
+            budget.charge_judgement(64, true);
+            continue;
+        }
+        // The value copy is charged too (bounded by the
+        // stored-value cap, so a long value cannot make
+        // many duplicate fields copy unbounded text under
+        // the metadata budget alone).
+        let judged = input.name.len()
+            + input.label.len()
+            + input.autocomplete.len()
+            + input.input_type.len()
+            + input.value.len().min(MAX_FORM_VALUE_CHARS * 4);
+        if !budget.charge_judgement(64 + judged, judged <= MAX_FORM_JUDGED_CHEAP_FIELD_BYTES) {
+            continue;
+        }
         let name: String = clean_display_text(&input.name, MAX_FORM_NAME_CHARS);
-        let Some(kind) = field_is_form_safe(&name, input) else {
+        // Once the kept-field cap is full, a field whose
+        // stored name is not already kept can never be
+        // kept, so it is not judged at all. A duplicate
+        // name still judges and replaces (last wins).
+        if out.len() >= MAX_FORM_FIELDS && !out.iter().any(|f| f.name == name) {
+            continue;
+        }
+        let Some(kind) = field_is_form_safe(&name, input, &mut budget.dp_cells) else {
             continue;
         };
         let field = SafeFormField {
@@ -268,8 +1030,37 @@ pub fn sanitize_form_fields(inputs: &[FormFieldInput]) -> Vec<SafeFormField> {
 
 /// Re-validate a stored form field on load/plan: the file is
 /// untrusted, so a tampered `form` line naming a password
-/// field is dropped exactly as at capture.
-fn revalidate_form_field(field: &SafeFormField) -> Option<SafeFormField> {
+/// field is dropped exactly as at capture. A stored name
+/// caps at `MAX_FORM_NAME_CHARS` and a stored value at
+/// `MAX_FORM_VALUE_CHARS`, so anything longer is tampered
+/// and drops whole before judgement -- a multi-KiB
+/// exact-rich name never reaches the confusable DP at
+/// all. The char counts are themselves bounded
+/// (`take(cap + 1)`), so refusing costs O(cap), not
+/// O(tampered length). The DP budget is the caller's
+/// operation aggregate, shared across every field the
+/// load/plan revalidates.
+fn revalidate_form_field(
+    field: &SafeFormField,
+    budget: &mut FormJudgementBudget,
+) -> Option<SafeFormField> {
+    // Peek the operation budget before cloning the stored
+    // name/value into an input: once it is exhausted the
+    // field drops whole without paying the copy either.
+    // The charge mirrors `sanitize_form_fields_with_budget`
+    // (overhead plus name/kind plus the capped value copy;
+    // label and autocomplete are empty for stored fields),
+    // which charges it for real below.
+    let judged =
+        field.name.len() + field.kind.len() + field.value.len().min(MAX_FORM_VALUE_CHARS * 4);
+    if !budget.judgement_fits(64 + judged, judged <= MAX_FORM_JUDGED_CHEAP_FIELD_BYTES) {
+        return None;
+    }
+    if field.name.chars().take(MAX_FORM_NAME_CHARS + 1).count() > MAX_FORM_NAME_CHARS
+        || field.value.chars().take(MAX_FORM_VALUE_CHARS + 1).count() > MAX_FORM_VALUE_CHARS
+    {
+        return None;
+    }
     let input = FormFieldInput {
         name: field.name.clone(),
         input_type: field.kind.to_string(),
@@ -277,7 +1068,9 @@ fn revalidate_form_field(field: &SafeFormField) -> Option<SafeFormField> {
         checked: field.checked,
         ..Default::default()
     };
-    sanitize_form_fields(&[input]).into_iter().next()
+    sanitize_form_fields_with_budget(&[input], budget)
+        .into_iter()
+        .next()
 }
 
 /// The URL form a snapshot may hold and a restore may open:
@@ -286,7 +1079,10 @@ fn revalidate_form_field(field: &SafeFormField) -> Option<SafeFormField> {
 /// `data:`/`javascript:`/everything else is refused.
 pub fn validate_restore_url(url: &str, allow_file: bool) -> Option<String> {
     let normalized = storable_url(url, true)?;
-    if !allow_file && normalized.to_ascii_lowercase().starts_with("file:") {
+    if !allow_file
+        && normalized.len() >= 5
+        && normalized.as_bytes()[..5].eq_ignore_ascii_case(b"file:")
+    {
         return None;
     }
     Some(normalized)
@@ -436,6 +1232,11 @@ pub fn capture_snapshot(
 ) -> SessionSnapshot {
     let mut out_windows: Vec<WindowSnapshot> = Vec::new();
     let mut total_tabs = 0usize;
+    // One judgement budget for the whole capture: an
+    // exact-rich form flood on every tab cannot multiply
+    // the per-sanitize bounds (judged bytes or DP cells)
+    // by the tab count (500 tabs).
+    let mut form_budget = FormJudgementBudget::default();
     for capture in windows.iter().take(MAX_WINDOWS) {
         if capture.private {
             continue;
@@ -474,7 +1275,9 @@ pub fn capture_snapshot(
                 private: false,
                 back: stack(&tab.back),
                 forward: stack(&tab.forward),
-                form: extras.map_or_else(Vec::new, |e| sanitize_form_fields(&e.form)),
+                form: extras.map_or_else(Vec::new, |e| {
+                    sanitize_form_fields_with_budget(&e.form, &mut form_budget)
+                }),
             });
             total_tabs += 1;
         }
@@ -734,6 +1537,13 @@ impl SnapshotStore {
     }
     /// Allocate the id for the next captured snapshot.
     pub fn alloc_snapshot_id(&mut self) -> u64 {
+        // chief1111: MAX is the exhausted sentinel and 0
+        // means exhausted; saturating at MAX reused it as a
+        // duplicate snapshot id on every later capture.
+        if self.next_id >= u64::MAX {
+            self.next_id = u64::MAX;
+            return 0;
+        }
         let id = self.next_id.max(1);
         self.next_id = id.saturating_add(1);
         id
@@ -810,7 +1620,8 @@ impl SnapshotStore {
         now_unix: i64,
         policy: RetentionPolicy,
     ) -> PruneReport {
-        if snapshot.is_empty() {
+        if snapshot.is_empty() || snapshot.id == u64::MAX {
+            // chief1111: MAX id would saturate next_id.
             return PruneReport {
                 removed_ids: Vec::new(),
                 kept: self.snapshots.len(),
@@ -1105,10 +1916,22 @@ pub fn plan_restore(snapshot: &SessionSnapshot, selection: &RestoreSelection) ->
         .collect();
     let mut seen_global: Vec<String> = Vec::new();
     let mut planned_total = 0usize;
+    // One judgement budget for the whole plan:
+    // revalidating an exact-rich form on every tab cannot
+    // multiply the per-sanitize bound by the tab count.
+    let mut form_budget = FormJudgementBudget::default();
 
-    let plan_tab = |window_id: u64,
-                    tab: &TabSnapshot,
-                    selection: &RestoreSelection|
+    // `include_form` is false for open tabs: their form
+    // is revalidated only once the tab is accepted (see
+    // below), so tabs skipped by selection, dedupe,
+    // already-open, or the tab cap never pay judgement.
+    // Recently-closed tabs are always included (bounded
+    // per window), so they judge inline.
+    let mut plan_tab = |window_id: u64,
+                        tab: &TabSnapshot,
+                        selection: &RestoreSelection,
+                        include_form: bool,
+                        form_budget: &mut FormJudgementBudget|
      -> Result<PlannedTab, SkipReason> {
         if tab.private {
             return Err(SkipReason::PrivateTab);
@@ -1147,12 +1970,21 @@ pub fn plan_restore(snapshot: &SessionSnapshot, selection: &RestoreSelection) ->
             },
             back: stack(&tab.back),
             forward: stack(&tab.forward),
-            form: if selection.include_form_state {
-                tab.form
-                    .iter()
-                    .filter_map(revalidate_form_field)
-                    .take(MAX_FORM_FIELDS)
-                    .collect()
+            form: if include_form && selection.include_form_state {
+                // Examine at most the stored-field cap: a
+                // captured/loaded tab holds at most
+                // MAX_FORM_FIELDS fields, so examining
+                // more only lets a tampered in-memory
+                // snapshot multiply revalidation work by
+                // its field count. The DP budget is the
+                // plan-wide aggregate.
+                let mut form = Vec::new();
+                for field in tab.form.iter().take(MAX_FORM_FIELDS) {
+                    if let Some(field) = revalidate_form_field(field, form_budget) {
+                        form.push(field);
+                    }
+                }
+                form
             } else {
                 Vec::new()
             },
@@ -1202,9 +2034,9 @@ pub fn plan_restore(snapshot: &SessionSnapshot, selection: &RestoreSelection) ->
                 skip(&mut plan, SkipReason::NotSelected);
                 continue;
             }
-            match plan_tab(window.id, tab, selection) {
+            match plan_tab(window.id, tab, selection, false, &mut form_budget) {
                 Err(reason) => skip(&mut plan, reason),
-                Ok(planned) => {
+                Ok(mut planned) => {
                     if already_open.contains(&planned.url) {
                         skip(&mut plan, SkipReason::AlreadyOpen);
                     } else if selection.dedupe == DedupeMode::WithinWindow
@@ -1221,6 +2053,18 @@ pub fn plan_restore(snapshot: &SessionSnapshot, selection: &RestoreSelection) ->
                         seen_window.push(planned.url.clone());
                         seen_global.push(planned.url.clone());
                         planned_total += 1;
+                        // Accepted: only now pay form
+                        // revalidation, examining at most
+                        // the stored-field cap under the
+                        // plan-wide judgement budget.
+                        if selection.include_form_state {
+                            for field in tab.form.iter().take(MAX_FORM_FIELDS) {
+                                if let Some(field) = revalidate_form_field(field, &mut form_budget)
+                                {
+                                    planned.form.push(field);
+                                }
+                            }
+                        }
                         accepted.push((index, planned));
                     }
                 }
@@ -1240,7 +2084,7 @@ pub fn plan_restore(snapshot: &SessionSnapshot, selection: &RestoreSelection) ->
                 .closed_tabs
                 .iter()
                 .take(MAX_RECENTLY_CLOSED)
-                .filter_map(|tab| plan_tab(window.id, tab, selection).ok())
+                .filter_map(|tab| plan_tab(window.id, tab, selection, true, &mut form_budget).ok())
                 .collect()
         } else {
             Vec::new()
@@ -1550,17 +2394,48 @@ impl SnapshotStore {
     /// form fields are dropped tab/field-wise. Never panics,
     /// never returns a private tab.
     pub fn deserialize(text: &str) -> LoadedStore {
-        let text = &text[..text.len().min(MAX_RESTORE_BYTES)];
+        // Bound the input on a char boundary (as in
+        // session::deserialize): a multi-byte char straddling
+        // the cap in a hostile store must not panic; the
+        // doc above promises "never panics".
+        let mut end = text.len().min(MAX_RESTORE_BYTES);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let text = &text[..end];
         let mut store = SnapshotStore::new();
         let mut report = LoadReport::default();
+        // One judgement budget for the whole load, across
+        // every snapshot block: exact-rich tampered form
+        // lines cannot multiply the bound by the block
+        // count.
+        let mut form_budget = FormJudgementBudget::default();
         let mut block: Option<String> = None;
         for line in text.lines() {
             if let Some(current) = &mut block {
                 if let Some(sum) = line.strip_prefix("snapshot-end\t") {
                     let block_text = block.take().unwrap();
                     let expected = u64::from_str_radix(sum.trim(), 16).ok();
-                    if expected == Some(checksum(block_text.as_bytes())) {
-                        match parse_snapshot_block(&block_text, &mut report) {
+                    // A block past the store cap, or a
+                    // duplicate id, is dropped without
+                    // parsing: its form lines must not pay
+                    // revalidation for a snapshot that can
+                    // never be stored. The id peeks from
+                    // the header line only.
+                    let header_id = block_text
+                        .lines()
+                        .next()
+                        .and_then(|header| header.split('\t').nth(1))
+                        .and_then(|id| id.parse::<u64>().ok())
+                        .filter(|id| *id != 0);
+                    let unstoreable = header_id.is_some_and(|id| {
+                        store.snapshots.len() >= MAX_SNAPSHOTS
+                            || store.snapshots.iter().any(|s| s.id == id)
+                    });
+                    if unstoreable {
+                        report.snapshots_dropped += 1;
+                    } else if expected == Some(checksum(block_text.as_bytes())) {
+                        match parse_snapshot_block(&block_text, &mut report, &mut form_budget) {
                             Some(snapshot)
                                 if !snapshot.is_empty()
                                     && store.snapshots.len() < MAX_SNAPSHOTS
@@ -1623,6 +2498,21 @@ impl SnapshotStore {
             report.snapshots_dropped += 1;
         }
         store.snapshots.sort_by_key(|s| (s.created_unix, s.id));
+        if store.next_id == u64::MAX || store.snapshots.iter().any(|s| s.id == u64::MAX) {
+            // chief1111: renumber crafted MAX ids (remapping
+            // the run marker) so allocation cannot reuse MAX.
+            let mut remap = std::collections::HashMap::new();
+            for (i, snapshot) in store.snapshots.iter_mut().enumerate() {
+                remap.insert(snapshot.id, (i + 1) as u64);
+                snapshot.id = (i + 1) as u64;
+            }
+            if let Some(marker) = &mut store.running {
+                if let Some(id) = marker.snapshot_id {
+                    marker.snapshot_id = remap.get(&id).copied();
+                }
+            }
+            store.next_id = store.snapshots.len() as u64 + 1;
+        }
         LoadedStore { store, report }
     }
 
@@ -1632,7 +2522,7 @@ impl SnapshotStore {
     pub fn load_from(dir: &Path) -> std::io::Result<LoadedStore> {
         fn read_bounded(path: &Path) -> std::io::Result<String> {
             use std::io::Read;
-            let file = std::fs::File::open(path)?;
+            let file = foundation::fs::open_regular_nonblocking(path, false)?;
             let mut buf = Vec::new();
             file.take(MAX_RESTORE_BYTES as u64 + 1)
                 .read_to_end(&mut buf)?;
@@ -1694,7 +2584,11 @@ impl SnapshotStore {
 
 /// Parse one checksum-verified block. Still fully sanitized:
 /// the checksum detects corruption, it does not confer trust.
-fn parse_snapshot_block(text: &str, report: &mut LoadReport) -> Option<SessionSnapshot> {
+fn parse_snapshot_block(
+    text: &str,
+    report: &mut LoadReport,
+    form_budget: &mut FormJudgementBudget,
+) -> Option<SessionSnapshot> {
     let mut lines = text.lines();
     let header: Vec<&str> = lines.next()?.split('\t').collect();
     if header.len() != 5 || header[0] != "snapshot-begin" {
@@ -1710,8 +2604,15 @@ fn parse_snapshot_block(text: &str, report: &mut LoadReport) -> Option<SessionSn
         clean_shutdown: header[4] == "1",
         windows: Vec::new(),
     };
-    // (window index, is_closed, tab index) for stack/form lines.
-    let mut attach: Option<(usize, bool, usize)> = None;
+    // (window index, is_closed, tab index, form lines
+    // examined for that tab) for stack/form lines. The
+    // examined count caps revalidation per tab at the
+    // stored-field cap: a written tab holds at most
+    // MAX_FORM_FIELDS form lines, so further lines are
+    // tampered and skipped unjudged instead of letting
+    // thousands of exact-rich lines in the file cap
+    // each pay a judgement.
+    let mut attach: Option<(usize, bool, usize, usize)> = None;
     let mut total_tabs = 0usize;
     for line in lines {
         if line.is_empty() {
@@ -1817,10 +2718,10 @@ fn parse_snapshot_block(text: &str, report: &mut LoadReport) -> Option<SessionSn
                 };
                 bucket.push(tab);
                 total_tabs += 1;
-                attach = Some((window_index, is_closed, bucket.len() - 1));
+                attach = Some((window_index, is_closed, bucket.len() - 1, 0));
             }
             "back" | "forward" if fields.len() == 3 => {
-                let Some((wi, is_closed, ti)) = attach else {
+                let Some((wi, is_closed, ti, _)) = attach else {
                     report.lines_skipped += 1;
                     continue;
                 };
@@ -1848,10 +2749,15 @@ fn parse_snapshot_block(text: &str, report: &mut LoadReport) -> Option<SessionSn
                 }
             }
             "form" if fields.len() == 5 => {
-                let Some((wi, is_closed, ti)) = attach else {
+                let Some((wi, is_closed, ti, examined)) = attach else {
                     report.lines_skipped += 1;
                     continue;
                 };
+                if examined >= MAX_FORM_FIELDS {
+                    report.lines_skipped += 1;
+                    continue;
+                }
+                attach = Some((wi, is_closed, ti, examined + 1));
                 let kind = SAFE_FORM_KINDS.iter().copied().find(|k| *k == fields[2]);
                 let Some(kind) = kind else {
                     report.lines_skipped += 1;
@@ -1869,7 +2775,7 @@ fn parse_snapshot_block(text: &str, report: &mut LoadReport) -> Option<SessionSn
                 };
                 // A tampered form line naming a secret field
                 // is dropped here, exactly as at capture.
-                let Some(field) = revalidate_form_field(&field) else {
+                let Some(field) = revalidate_form_field(&field, form_budget) else {
                     report.lines_skipped += 1;
                     continue;
                 };
@@ -1914,6 +2820,848 @@ fn parse_snapshot_block(text: &str, report: &mut LoadReport) -> Option<SessionSn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_form_secret_cleaned_name_judged() {
+        let fields = sanitize_form_fields(&[FormFieldInput {
+            name: "pass\u{200b}word".into(),
+            input_type: "text".into(),
+            value: "hunter2".into(),
+            autocomplete: String::new(),
+            label: String::new(),
+            hidden: false,
+            checked: None,
+        }]);
+        assert!(fields.is_empty(), "{fields:?}");
+    }
+
+    #[test]
+    fn form_secret_judged_full_length_and_normalized() {
+        // Every spelling here persisted a secret before:
+        // keywords past or split by the 128-char storage
+        // cap, separator/camel/format-split keywords, and
+        // split autocomplete tokens. Judgement is now on
+        // the full-length normalized name+label+
+        // autocomplete, so all of them drop.
+        let dropped: Vec<FormFieldInput> = [
+            // Keyword past the cap in the label / name, and
+            // split by the cap.
+            FormFieldInput {
+                name: "x".into(),
+                label: format!("{} password", "a".repeat(128)),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: format!("{}password", "a".repeat(128)),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: format!("{}pass\u{200b}word", "a".repeat(124)),
+                ..Default::default()
+            },
+            // Separator, camelCase and format-character
+            // spellings of joined keywords.
+            FormFieldInput {
+                name: "pass word".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "pass\u{200d}word".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "pass\u{fe0f}word".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "pass\u{301}word".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "creditCard".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "credit.card".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "cardNumber".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "privateKey".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "passphrase".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "passPhrase".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "PINCode".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "apiKey".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "seed_phrase".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "x".into(),
+                label: "Enter your pass phrase".into(),
+                ..Default::default()
+            },
+            // Split autocomplete: sensitive token and the
+            // "off" opt-out, in format/camel spellings.
+            FormFieldInput {
+                name: "x".into(),
+                autocomplete: "current-pass\u{200b}word".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "x".into(),
+                autocomplete: "currentPassword".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "x".into(),
+                autocomplete: "o\u{200b}ff".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "x".into(),
+                autocomplete: "o-ff".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "x".into(),
+                autocomplete: "o ff".into(),
+                ..Default::default()
+            },
+            // Personal-data keywords past the cap and in
+            // camelCase judge through the classifier too.
+            FormFieldInput {
+                name: "x".into(),
+                label: format!("{} email", "a".repeat(128)),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "givenName".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "emailAddress".into(),
+                ..Default::default()
+            },
+        ]
+        .into_iter()
+        .map(|mut f| {
+            f.input_type = "text".into();
+            f.value = "hunter2".into();
+            f
+        })
+        .collect();
+        for input in &dropped {
+            let fields = sanitize_form_fields(std::slice::from_ref(input));
+            assert!(fields.is_empty(), "persisted {input:?} -> {fields:?}");
+        }
+        // Benign neighbours still persist, and a benign
+        // over-cap name is still stored capped.
+        let kept = sanitize_form_fields(&[
+            FormFieldInput {
+                name: "comment".into(),
+                input_type: "textarea".into(),
+                label: "Your comment".into(),
+                value: "draft".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "passage".into(),
+                input_type: "text".into(),
+                label: "Favourite passage".into(),
+                value: "draft".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "word_count".into(),
+                input_type: "text".into(),
+                label: "Word count".into(),
+                value: "draft".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "b".repeat(200),
+                input_type: "text".into(),
+                value: "draft".into(),
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(kept.len(), 4, "{kept:?}");
+        assert_eq!(kept[3].name.chars().count(), MAX_FORM_NAME_CHARS);
+    }
+
+    #[test]
+    fn form_secret_homoglyph_spellings_drop_and_judgement_is_bounded() {
+        // Confusable/modifier/compatibility spellings of a
+        // secret keyword judge as the keyword: Cyrillic and
+        // Greek lookalikes, accented Latin, modifier-letter
+        // splits, circled/math-bold/small-cap letters, an
+        // Armenian lookalike the skeleton table also names,
+        // leetspeak and digit splits.
+        let dropped_names = [
+            "p\u{430}ssword",
+            "p\u{3b1}ssword",
+            "t\u{3bf}ken",
+            "s\u{435}cret",
+            "\u{43e}tp",
+            "p\u{101}ssword",
+            "passw\u{f8}rd",
+            "p\u{e6}ssword",
+            "pass\u{2b0}word",
+            "pass\u{2e2}word",
+            "\u{24df}\u{24d0}\u{24e2}\u{24e2}\u{24e6}\u{24de}\u{24e1}\u{24d3}",
+            "\u{1d429}\u{1d41a}\u{1d42c}\u{1d42c}\u{1d430}\u{1d428}\u{1d42b}\u{1d41d}",
+            "\u{1d18}\u{1d00}\u{a731}\u{a731}\u{1d21}\u{1d0f}\u{280}\u{1d05}",
+            "t\u{585}ken",
+            // One substitution from blocks the old finite
+            // candidate table did not name, modifier splits
+            // outside the dropped ranges, and compatibility
+            // ligatures standing in for one/two hint chars.
+            "p\u{10428}ssword",
+            "p\u{104d8}ssword",
+            "p\u{118c0}ssword",
+            "p\u{10570}ssword",
+            "p\u{10d00}ssword",
+            "p\u{1e900}ssword",
+            "p\u{16a00}ssword",
+            "t\u{10428}ken",
+            "\u{10428}tp",
+            "pass\u{107a5}word",
+            "pass\u{ab70}word",
+            "pass\u{1d9c}word",
+            "pass\u{fb00}ord",
+            "pa\u{fb00}word",
+            "passw0rd",
+            "pass1word",
+        ];
+        for name in dropped_names {
+            let fields = sanitize_form_fields(&[FormFieldInput {
+                name: name.into(),
+                input_type: "text".into(),
+                value: "hunter2".into(),
+                ..Default::default()
+            }]);
+            assert!(fields.is_empty(), "persisted homoglyph name {name:?}");
+        }
+        // Homoglyph label and autocomplete drop too.
+        for input in [
+            FormFieldInput {
+                name: "x".into(),
+                input_type: "text".into(),
+                label: "p\u{10428}ssword".into(),
+                value: "hunter2".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "x".into(),
+                input_type: "text".into(),
+                autocomplete: "current-p\u{430}ssword".into(),
+                value: "hunter2".into(),
+                ..Default::default()
+            },
+        ] {
+            assert!(sanitize_form_fields(&[input]).is_empty());
+        }
+        // Benign non-ASCII neighbours still persist,
+        // including wholly Cyrillic/Greek labels (no exact
+        // hint positions, so the wildcard never matches).
+        let kept = sanitize_form_fields(&[
+            FormFieldInput {
+                name: "cafe".into(),
+                input_type: "text".into(),
+                label: "caf\u{e9}".into(),
+                value: "draft".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "note".into(),
+                input_type: "text".into(),
+                label: "\u{5907}\u{6ce8}".into(),
+                value: "draft".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "comment_ru".into(),
+                input_type: "text".into(),
+                label:
+                    "\u{43a}\u{43e}\u{43c}\u{43c}\u{435}\u{43d}\u{442}\u{430}\u{440}\u{438}\u{439}"
+                        .into(),
+                value: "draft".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "comment_el".into(),
+                input_type: "text".into(),
+                label: "\u{3cc}\u{3bd}\u{3bf}\u{3bc}\u{3b1}".into(),
+                value: "draft".into(),
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(kept.len(), 4, "{kept:?}");
+        // Judgement bounds fail closed: a 1,000,000-char
+        // label and 200 x 10,000-char labels drop whole in
+        // O(1) per field; a benign label at the bound still
+        // persists, one past it drops.
+        let huge = sanitize_form_fields(&[FormFieldInput {
+            name: "comment".into(),
+            input_type: "text".into(),
+            label: "a".repeat(1_000_000),
+            value: "draft".into(),
+            ..Default::default()
+        }]);
+        assert!(huge.is_empty());
+        let many: Vec<FormFieldInput> = (0..200)
+            .map(|i| FormFieldInput {
+                name: format!("field{i}"),
+                input_type: "text".into(),
+                label: "a".repeat(10_000),
+                value: "draft".into(),
+                ..Default::default()
+            })
+            .collect();
+        assert!(sanitize_form_fields(&many).is_empty());
+        let at_bound = sanitize_form_fields(&[FormFieldInput {
+            name: "comment".into(),
+            input_type: "text".into(),
+            label: "a".repeat(MAX_FORM_JUDGED_COMPONENT_BYTES),
+            value: "draft".into(),
+            ..Default::default()
+        }]);
+        assert_eq!(at_bound.len(), 1);
+        let past_bound = sanitize_form_fields(&[FormFieldInput {
+            name: "comment".into(),
+            input_type: "text".into(),
+            label: "a".repeat(MAX_FORM_JUDGED_COMPONENT_BYTES + 1),
+            value: "draft".into(),
+            ..Default::default()
+        }]);
+        assert!(past_bound.is_empty());
+        // Total budget: enough judged bytes of dropped
+        // long-label fields exhaust the main lane and
+        // later long-label fields drop whole rather than
+        // being judged; a small ASCII neighbour still
+        // judges from the bounded small-field lane.
+        let mut flood: Vec<FormFieldInput> = (0..100)
+            .map(|i| FormFieldInput {
+                name: format!("password{i}"),
+                input_type: "text".into(),
+                label: "a".repeat(4_000),
+                value: "hunter2".into(),
+                ..Default::default()
+            })
+            .collect();
+        flood.push(FormFieldInput {
+            name: "comment".into(),
+            input_type: "text".into(),
+            value: "draft".into(),
+            ..Default::default()
+        });
+        let kept = sanitize_form_fields(&flood);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].name, "comment");
+        // At the kept-field cap, new names are unkeepable
+        // and unjudged, but a duplicate name still replaces.
+        let mut capped: Vec<FormFieldInput> = (0..MAX_FORM_FIELDS)
+            .map(|i| FormFieldInput {
+                name: format!("field{i}"),
+                input_type: "text".into(),
+                value: "draft".into(),
+                ..Default::default()
+            })
+            .collect();
+        capped.push(FormFieldInput {
+            name: "brand_new".into(),
+            input_type: "text".into(),
+            value: "draft".into(),
+            ..Default::default()
+        });
+        capped.push(FormFieldInput {
+            name: "field0".into(),
+            input_type: "text".into(),
+            value: "updated".into(),
+            ..Default::default()
+        });
+        let capped = sanitize_form_fields(&capped);
+        assert_eq!(capped.len(), MAX_FORM_FIELDS);
+        assert_eq!(capped[0].value, "updated");
+        assert!(capped.iter().all(|f| f.name != "brand_new"));
+    }
+
+    #[test]
+    fn form_secret_candidate_flood_dp_is_bounded() {
+        // Candidate flood at the component and total
+        // bounds: 64 duplicate fields (duplicates judge
+        // even at the kept cap) each with an at-bound
+        // 4,096-byte wholly Cyrillic label. The
+        // exact-frequency skip means hints the joined
+        // form cannot half-match are never scanned, so
+        // the benign non-Latin label still persists and
+        // capture does not stall on a DP per start
+        // position per hint.
+        let started = std::time::Instant::now();
+        let flood: Vec<FormFieldInput> = (0..64)
+            .map(|_| FormFieldInput {
+                name: "comment".into(),
+                input_type: "text".into(),
+                label: "\u{436}".repeat(MAX_FORM_JUDGED_COMPONENT_BYTES / 2),
+                value: "draft".into(),
+                ..Default::default()
+            })
+            .collect();
+        let kept = sanitize_form_fields(&flood);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        // Exact-rich candidate flood: every hint passes
+        // the frequency skip, so the DP work bound is
+        // what stops the scan -- charged before scanning
+        // and dropped whole (fail closed), not judged by
+        // a prefix and not scanned unbounded.
+        let mixed_flood = sanitize_form_fields(&[FormFieldInput {
+            name: "comment".into(),
+            input_type: "text".into(),
+            label: "abcdefghijklmnopqrstuvwxyz\u{436}".repeat(140),
+            value: "draft".into(),
+            ..Default::default()
+        }]);
+        assert!(mixed_flood.is_empty(), "{mixed_flood:?}");
+        // Aggregate bound: exact-rich fields each just
+        // under the per-field cell cap, multiplied to
+        // the total byte budget (225 duplicates, 1,080-
+        // char labels). The DP budget is per sanitize
+        // call, not per field, so the first field is
+        // scanned and kept and every later duplicate
+        // drops whole on the exhausted aggregate instead
+        // of replacing it (last-wins) after a full scan
+        // each.
+        let aggregate: Vec<FormFieldInput> = (0..225)
+            .map(|i| FormFieldInput {
+                name: "comment".into(),
+                input_type: "text".into(),
+                label: "abcdefghijklmnopqrstuvwxyz\u{436}".repeat(40),
+                value: format!("draft{i}"),
+                ..Default::default()
+            })
+            .collect();
+        let kept = sanitize_form_fields(&aggregate);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].value, "draft0", "{kept:?}");
+        // Once the aggregate is exhausted a later
+        // distinct exact-rich field drops whole too,
+        // while fields needing no DP work (plain ASCII,
+        // wholly non-Latin skipping every hint) are
+        // still judged in full and persist.
+        let exact_rich = |name: &str| FormFieldInput {
+            name: name.into(),
+            input_type: "text".into(),
+            label: "abcdefghijklmnopqrstuvwxyz\u{436}".repeat(40),
+            value: "draft".into(),
+            ..Default::default()
+        };
+        let kept = sanitize_form_fields(&[
+            exact_rich("comment"),
+            exact_rich("other"),
+            FormFieldInput {
+                name: "note".into(),
+                input_type: "text".into(),
+                label: "hello".into(),
+                value: "draft".into(),
+                ..Default::default()
+            },
+            FormFieldInput {
+                name: "memo".into(),
+                input_type: "text".into(),
+                label: "\u{436}".repeat(64),
+                value: "draft".into(),
+                ..Default::default()
+            },
+        ]);
+        let names: Vec<&str> = kept.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["comment", "note", "memo"], "{kept:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "candidate flood judgement took {:?}",
+            started.elapsed()
+        );
+        // The same mixed shape well under the work bound
+        // is scanned and persists: the bound drops only
+        // floods, not ordinary mixed-script labels.
+        let mixed = sanitize_form_fields(&[FormFieldInput {
+            name: "comment".into(),
+            input_type: "text".into(),
+            label: "abcdefghijklmnopqrstuvwxyz\u{436}".repeat(10),
+            value: "draft".into(),
+            ..Default::default()
+        }]);
+        assert_eq!(mixed.len(), 1, "{mixed:?}");
+    }
+
+    #[test]
+    fn form_secret_dp_budget_aggregate_across_capture_parse_plan() {
+        // The DP budget is per judgement operation, not
+        // per sanitize call: exact-rich fields on every
+        // tab (capture/plan) or in every block (load)
+        // cannot multiply the bound by the tab/block
+        // count. Fields needing no DP work (plain ASCII)
+        // still persist after exhaustion.
+        let started = std::time::Instant::now();
+        let exact_rich_label = "abcdefghijklmnopqrstuvwxyz\u{436}".repeat(40);
+        let note_input = || FormFieldInput {
+            name: "note".into(),
+            input_type: "text".into(),
+            label: "hello".into(),
+            value: "draft".into(),
+            ..Default::default()
+        };
+
+        // Capture: 50 tabs, each with one exact-rich
+        // field that alone nearly exhausts the budget
+        // plus an ASCII neighbour. Only the first tab
+        // keeps the exact-rich field.
+        // Session::new starts with one tab, so 49 opens = 50 tabs.
+        let urls: Vec<String> = (0..49).map(|i| format!("https://t{i}.example/")).collect();
+        let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let session = session_with(&url_refs);
+        let extras: Vec<TabExtras> = (0..50)
+            .map(|_| TabExtras {
+                form: vec![
+                    FormFieldInput {
+                        name: "comment".into(),
+                        input_type: "text".into(),
+                        label: exact_rich_label.clone(),
+                        value: "draft".into(),
+                        ..Default::default()
+                    },
+                    note_input(),
+                ],
+                ..Default::default()
+            })
+            .collect();
+        let mut capture = WindowCapture::new(1, &session);
+        capture.extras = &extras;
+        let snap = capture_snapshot(1, 100, SnapshotTrigger::Periodic, &[capture]);
+        let tabs = &snap.windows[0].tabs;
+        assert_eq!(tabs.len(), 50);
+        let names = |tab: &TabSnapshot| tab.form.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&tabs[0]), ["comment", "note"], "{:?}", tabs[0].form);
+        for tab in &tabs[1..] {
+            assert_eq!(names(tab), ["note"], "{:?}", tab.form);
+        }
+
+        // Plan: a tampered in-memory snapshot whose tabs
+        // each carry an exact-rich stored name (within
+        // the 128-char stored cap, so it reaches the DP)
+        // plus an ASCII neighbour. The plan-wide budget
+        // exhausts partway; later tabs keep only the
+        // neighbour. Over-cap stored names/values drop
+        // before judgement, and fields past the examined
+        // cap are never judged.
+        let exact_rich_name = "abcdefghijklmnopqrstuvwxyz\u{436}".repeat(4);
+        let stored = |name: &str, value: &str| SafeFormField {
+            name: name.into(),
+            kind: "text",
+            value: value.into(),
+            checked: None,
+        };
+        let mut snap = snapshot(2, 100, &url_refs);
+        for tab in &mut snap.windows[0].tabs {
+            tab.form = vec![stored(&exact_rich_name, "draft"), stored("note", "draft")];
+        }
+        snap.windows[0].tabs[0].form.push(stored(
+            &"abcdefghijklmnopqrstuvwxyz\u{436}".repeat(145),
+            "draft",
+        ));
+        snap.windows[0].tabs[0]
+            .form
+            .push(stored("memo", &"x".repeat(MAX_FORM_VALUE_CHARS + 1)));
+        let mut unexamined = vec![stored("password", "hunter2"); MAX_FORM_FIELDS];
+        unexamined.push(stored("note", "draft"));
+        snap.windows[0].tabs[1].form = unexamined;
+        let plan = plan_restore(&snap, &RestoreSelection::default());
+        let planned = &plan.windows[0].tabs;
+        assert_eq!(planned.len(), 50);
+        let exact_kept = planned
+            .iter()
+            .filter(|t| t.form.iter().any(|f| f.name == exact_rich_name))
+            .count();
+        assert!((1..50).contains(&exact_kept), "exact_kept={exact_kept}");
+        // Every tab but the examined-cap tab keeps its
+        // ASCII neighbour; over-cap name/value dropped.
+        let notes = planned
+            .iter()
+            .filter(|t| t.form.iter().any(|f| f.name == "note"))
+            .count();
+        assert_eq!(notes, 49);
+        assert!(planned[0].form.iter().all(|f| f.name != "memo"));
+        assert!(planned[1].form.is_empty(), "{:?}", planned[1].form);
+
+        // Load: two blocks of 50 tabs each with the
+        // exact-rich stored name plus a neighbour, and
+        // one tab flooded with 400 exact-rich form
+        // lines past the stored name cap. One budget
+        // spans the whole load, so the second block
+        // keeps no exact-rich field; the flood lines
+        // drop (over-cap refusal + examined cap) and
+        // the neighbour before them persists.
+        let mut text = String::new();
+        for (id, created) in [(9u64, 100i64), (10, 101)] {
+            let mut block = format!(
+                "snapshot-begin\t{id}\t{created}\tperiodic\t0\n\
+                 window\t1\t1\t0\t0\t1280\t800\t0\t0\n"
+            );
+            for i in 0..50 {
+                block.push_str(&format!(
+                    "tab\t{}\t{}\t0\t1.00\t0\t0\t0\thttps://t{i}.example/\tT\n\
+                     form\t{exact_rich_name}\ttext\t-\tdraft\n\
+                     form\tnote\ttext\t-\tdraft\n",
+                    i + 1,
+                    u8::from(i == 0),
+                ));
+            }
+            if id == 9 {
+                block.push_str(
+                    "tab\t99\t0\t0\t1.00\t0\t0\t0\thttps://flood.example/\tF\n\
+                     form\tnote\ttext\t-\tdraft\n",
+                );
+                let long_name = "abcdefghijklmnopqrstuvwxyz\u{436}".repeat(145);
+                for _ in 0..400 {
+                    block.push_str(&format!("form\t{long_name}\ttext\t-\tdraft\n"));
+                }
+            }
+            let sum = checksum(block.as_bytes());
+            block.push_str(&format!("snapshot-end\t{sum:016x}\n"));
+            text.push_str(&block);
+        }
+        let loaded = SnapshotStore::deserialize(&text);
+        assert_eq!(loaded.report.snapshots_loaded, 2);
+        assert!(loaded.report.lines_skipped >= 400, "{:?}", loaded.report);
+        let count_exact = |snap: &SessionSnapshot| {
+            snap.windows[0]
+                .tabs
+                .iter()
+                .filter(|t| t.form.iter().any(|f| f.name == exact_rich_name))
+                .count()
+        };
+        let count_notes = |snap: &SessionSnapshot| {
+            snap.windows[0]
+                .tabs
+                .iter()
+                .filter(|t| t.form.iter().any(|f| f.name == "note"))
+                .count()
+        };
+        let first = &loaded.store.snapshots[0];
+        let second = &loaded.store.snapshots[1];
+        assert!(
+            (1..50).contains(&count_exact(first)),
+            "{}",
+            count_exact(first)
+        );
+        assert_eq!(count_notes(first), 51);
+        assert_eq!(count_exact(second), 0);
+        assert_eq!(count_notes(second), 50);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "aggregate DP judgement took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn form_judgement_budget_bounds_non_dp_work_across_operation() {
+        // The judged-byte budget is operation-wide, not
+        // per sanitize call, and is charged before
+        // normalization/classify: spreading a long-label
+        // flood across tabs or blocks cannot multiply
+        // the non-DP judgement work. Small ASCII
+        // neighbours judge from their own bounded lane
+        // and persist in every scenario.
+        let exact_rich_label = "abcdefghijklmnopqrstuvwxyz\u{436}".repeat(40);
+        let note_input = || FormFieldInput {
+            name: "note".into(),
+            input_type: "text".into(),
+            label: "hello".into(),
+            value: "draft".into(),
+            ..Default::default()
+        };
+
+        // Capture at the tab cap: 500 tabs, each with
+        // 20 duplicate exact-rich fields (within the old
+        // per-tab byte budget, ~5.4 MB judged across the
+        // capture) plus an ASCII neighbour after them.
+        // The operation budget exhausts early; every tab
+        // still keeps its neighbour.
+        // Five windows of 100 tabs (one window caps
+        // below the snapshot tab cap).
+        let urls: Vec<String> = (0..99).map(|i| format!("https://t{i}.example/")).collect();
+        let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let sessions: Vec<Session> = (0..5).map(|_| session_with(&url_refs)).collect();
+        let extras: Vec<TabExtras> = (0..100)
+            .map(|_| {
+                let mut form: Vec<FormFieldInput> = (0..20)
+                    .map(|_| FormFieldInput {
+                        name: "comment".into(),
+                        input_type: "text".into(),
+                        label: exact_rich_label.clone(),
+                        value: "draft".into(),
+                        ..Default::default()
+                    })
+                    .collect();
+                form.push(note_input());
+                TabExtras {
+                    form,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let captures: Vec<WindowCapture> = sessions
+            .iter()
+            .enumerate()
+            .map(|(i, session)| {
+                let mut capture = WindowCapture::new(i as u64 + 1, session);
+                capture.extras = &extras;
+                capture
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let snap = capture_snapshot(1, 100, SnapshotTrigger::Periodic, &captures);
+        let tabs: Vec<&TabSnapshot> = snap.windows.iter().flat_map(|w| &w.tabs).collect();
+        assert_eq!(tabs.len(), MAX_SNAPSHOT_TABS);
+        assert!(
+            tabs.iter().all(|t| t.form.iter().any(|f| f.name == "note")),
+            "ASCII neighbour must persist on every tab"
+        );
+        let comment_tabs = tabs
+            .iter()
+            .filter(|t| t.form.iter().any(|f| f.name == "comment"))
+            .count();
+        assert!(
+            comment_tabs < MAX_SNAPSHOT_TABS / 10,
+            "comment_tabs={comment_tabs}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "capture flood judgement took {:?}",
+            started.elapsed()
+        );
+
+        // Plan with a small tab cap: 100 tampered tabs
+        // each carrying 49 exact-rich stored fields with
+        // at-cap values plus a neighbour. Only the one
+        // accepted tab pays revalidation; skipped tabs
+        // are never judged.
+        let exact_rich_name = "abcdefghijklmnopqrstuvwxyz\u{436}".repeat(4);
+        let stored = |name: &str, value: String| SafeFormField {
+            name: name.into(),
+            kind: "text",
+            value,
+            checked: None,
+        };
+        let plan_urls: Vec<String> = (0..99).map(|i| format!("https://p{i}.example/")).collect();
+        let plan_refs: Vec<&str> = plan_urls.iter().map(String::as_str).collect();
+        let mut snap = snapshot(2, 100, &plan_refs);
+        for tab in &mut snap.windows[0].tabs {
+            tab.form = (0..49)
+                .map(|_| stored(&exact_rich_name, "x".repeat(MAX_FORM_VALUE_CHARS)))
+                .collect();
+            tab.form.push(stored("note", "draft".into()));
+        }
+        let selection = RestoreSelection {
+            max_tabs: 1,
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let plan = plan_restore(&snap, &selection);
+        assert_eq!(plan.windows[0].tabs.len(), 1);
+        assert!(
+            plan.windows[0].tabs[0]
+                .form
+                .iter()
+                .any(|f| f.name == "note"),
+            "{:?}",
+            plan.windows[0].tabs[0].form
+        );
+        assert_eq!(plan.skipped.len(), 99);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "plan flood judgement took {:?}",
+            started.elapsed()
+        );
+
+        // Load past the snapshot cap: 25 blocks, each
+        // with an exact-rich form line plus a neighbour;
+        // blocks past the cap carry a full tab of
+        // exact-rich lines. Past-cap blocks drop without
+        // parsing, so their lines never pay revalidation.
+        let mut text = String::new();
+        for id in 1..=25u64 {
+            let mut block = format!(
+                "snapshot-begin\t{id}\t100\tperiodic\t0\n\
+                 window\t1\t1\t0\t0\t1280\t800\t0\t0\n\
+                 tab\t1\t1\t0\t1.00\t0\t0\t0\thttps://t{id}.example/\tT\n\
+                 form\t{exact_rich_name}\ttext\t-\tdraft\n\
+                 form\tnote\ttext\t-\tdraft\n"
+            );
+            if id > MAX_SNAPSHOTS as u64 {
+                for _ in 0..MAX_FORM_FIELDS {
+                    block.push_str(&format!(
+                        "form\t{exact_rich_name}\ttext\t-\t{}\n",
+                        "x".repeat(MAX_FORM_VALUE_CHARS)
+                    ));
+                }
+            }
+            let sum = checksum(block.as_bytes());
+            block.push_str(&format!("snapshot-end\t{sum:016x}\n"));
+            text.push_str(&block);
+        }
+        let started = std::time::Instant::now();
+        let loaded = SnapshotStore::deserialize(&text);
+        assert_eq!(loaded.report.snapshots_loaded, MAX_SNAPSHOTS);
+        assert_eq!(loaded.report.snapshots_dropped, 5);
+        assert!(
+            loaded.store.snapshots.iter().all(|snap| snap.windows[0]
+                .tabs
+                .iter()
+                .all(|t| t.form.iter().any(|f| f.name == "note"))),
+            "ASCII neighbour must persist in every loaded block"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "load flood judgement took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn chief1111_alloc_exhaustion_never_reuses_max() {
+        let mut store = SnapshotStore::new();
+        store.next_id = u64::MAX;
+        assert_eq!(store.alloc_snapshot_id(), 0);
+        assert_eq!(store.alloc_snapshot_id(), 0);
+        store.next_id = u64::MAX - 1;
+        assert_eq!(store.alloc_snapshot_id(), u64::MAX - 1);
+        assert_eq!(store.alloc_snapshot_id(), 0);
+        let report = store.add_snapshot(
+            snapshot(u64::MAX, 1, &["https://a.example/"]),
+            2,
+            RetentionPolicy::default(),
+        );
+        assert_eq!(report.kept, 0);
+    }
     use crate::session::NavEntry;
 
     fn session_with(urls: &[&str]) -> Session {
@@ -1922,6 +3670,19 @@ mod tests {
             session.open_tab(NavEntry::new(*url, "Title"), false);
         }
         session
+    }
+
+    #[test]
+    fn deserialize_multibyte_straddling_size_cap_does_not_panic() {
+        // Regression: `&text[..MAX_RESTORE_BYTES]` panicked
+        // when a multi-byte char straddled the cap, despite
+        // the "never panics" contract. 'é' occupies bytes
+        // cap-1..cap+1 here.
+        let mut text = "a".repeat(MAX_RESTORE_BYTES - 1);
+        text.push('é');
+        text.push('x');
+        let loaded = SnapshotStore::deserialize(&text);
+        assert!(loaded.store.snapshots.is_empty());
     }
 
     fn snapshot(id: u64, created: i64, urls: &[&str]) -> SessionSnapshot {

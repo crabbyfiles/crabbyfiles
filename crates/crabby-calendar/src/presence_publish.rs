@@ -16,6 +16,7 @@ use crate::datetime::{Date, DateTime};
 use crate::model::CalendarStore;
 use crate::presence::{focus_blocks_between, PresenceProfile, WorkingLocation};
 use crate::sharing::write_freebusy;
+use crate::textfold::char_count_exceeds;
 
 pub const MAX_PUBLISH_HORIZON_DAYS: i64 = 90;
 pub const MAX_PUBLISH_AUDIENCE_CHARS: usize = 200;
@@ -193,9 +194,13 @@ fn ics_escape(s: &str) -> String {
 }
 
 fn utc_stamp(dt: DateTime) -> String {
-    format!(
-        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
-        dt.date.year, dt.date.month, dt.date.day, dt.time.hour, dt.time.minute, dt.time.second
+    foundation::time::utc_stamp(
+        dt.date.year,
+        dt.date.month,
+        dt.date.day,
+        dt.time.hour,
+        dt.time.minute,
+        dt.time.second,
     )
 }
 
@@ -237,7 +242,7 @@ pub fn plan_presence_publish(
     if audience.is_empty() {
         refusals.push("name the audience before publishing".into());
     }
-    if audience.chars().count() > MAX_PUBLISH_AUDIENCE_CHARS {
+    if char_count_exceeds(&audience, MAX_PUBLISH_AUDIENCE_CHARS) {
         refusals.push("audience name too long".into());
     }
     if let Some(expires) = policy.expires_unix {

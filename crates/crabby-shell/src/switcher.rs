@@ -871,12 +871,11 @@ impl SwitcherSession {
         }
     }
 
-    fn matches_filter(&self, w: &WindowEntry) -> bool {
-        if self.filter.is_empty() {
-            return true;
+    fn matches_filter(&self, w: &WindowEntry, folded_filter: Option<&str>) -> bool {
+        match folded_filter {
+            None => true,
+            Some(f) => w.title.to_lowercase().contains(f) || w.app.to_lowercase().contains(f),
         }
-        let f = self.filter.to_lowercase();
-        w.title.to_lowercase().contains(&f) || w.app.to_lowercase().contains(&f)
     }
 
     fn rebuild_tiles(&mut self) {
@@ -888,15 +887,26 @@ impl SwitcherSession {
         let mut ordered: Vec<&WindowEntry> = Vec::new();
         match self.prefs.order {
             SwitcherOrder::Mru => {
+                // First window per id (the old find) and the
+                // already-ordered id set (the old any scan):
+                // duplicate MRU ids and duplicate window ids
+                // still yield exactly one tile, the first
+                // window with that id.
+                let mut first_by_id: std::collections::HashMap<u64, &WindowEntry> =
+                    Default::default();
+                for w in &self.windows {
+                    first_by_id.entry(w.id).or_insert(w);
+                }
+                let mut ordered_ids: std::collections::HashSet<u64> = Default::default();
                 for id in &self.mru {
-                    if let Some(w) = self.windows.iter().find(|w| w.id == *id) {
-                        if !ordered.iter().any(|o| o.id == w.id) {
+                    if let Some(w) = first_by_id.get(id) {
+                        if ordered_ids.insert(w.id) {
                             ordered.push(w);
                         }
                     }
                 }
                 for w in &self.windows {
-                    if !ordered.iter().any(|o| o.id == w.id) {
+                    if ordered_ids.insert(w.id) {
                         ordered.push(w);
                     }
                 }
@@ -904,20 +914,28 @@ impl SwitcherSession {
             SwitcherOrder::Creation => ordered.extend(self.windows.iter()),
             SwitcherOrder::Alphabetical => {
                 ordered.extend(self.windows.iter());
-                let mru_pos =
-                    |id: u64| self.mru.iter().position(|m| *m == id).unwrap_or(usize::MAX);
-                ordered.sort_by(|a, b| {
-                    a.app
-                        .to_lowercase()
-                        .cmp(&b.app.to_lowercase())
-                        .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-                        .then(mru_pos(a.id).cmp(&mru_pos(b.id)))
+                // First MRU position per id, and a cached key
+                // so each app/title is lowercased once, not
+                // per comparison. The stable sort and the
+                // (app, title, MRU) key order are unchanged.
+                let mut mru_pos: std::collections::HashMap<u64, usize> = Default::default();
+                for (i, id) in self.mru.iter().enumerate() {
+                    mru_pos.entry(*id).or_insert(i);
+                }
+                ordered.sort_by_cached_key(|w| {
+                    (
+                        w.app.to_lowercase(),
+                        w.title.to_lowercase(),
+                        mru_pos.get(&w.id).copied().unwrap_or(usize::MAX),
+                    )
                 });
             }
         }
+        // Fold the filter once, not once per window.
+        let folded_filter = (!self.filter.is_empty()).then(|| self.filter.to_lowercase());
         let visible: Vec<&WindowEntry> = ordered
             .into_iter()
-            .filter(|w| self.in_scope(w) && self.matches_filter(w))
+            .filter(|w| self.in_scope(w) && self.matches_filter(w, folded_filter.as_deref()))
             .collect();
         self.tiles = match self.prefs.grouping {
             SwitcherGrouping::Flat => visible
@@ -940,19 +958,32 @@ impl SwitcherSession {
                 // own tile instead of merging unrelated
                 // windows into one phantom app group.
                 let mut tiles: Vec<SwitcherTile> = Vec::new();
+                // First tile per trimmed app key (the old
+                // find over tiles) plus the (tile, window id)
+                // pairs already grouped (the old group_ids
+                // contains scan). Orphan (empty-key) windows
+                // are never indexed, so each still gets its
+                // own tile.
+                let mut tile_by_app: std::collections::HashMap<&str, usize> = Default::default();
+                let mut grouped_ids: std::collections::HashSet<(usize, u64)> = Default::default();
                 for w in visible {
                     let key = w.app.trim();
                     let existing = if key.is_empty() {
                         None
                     } else {
-                        tiles.iter_mut().find(|t| t.app.trim() == key)
+                        tile_by_app.get(key).copied()
                     };
-                    if let Some(t) = existing {
-                        if !t.group_ids.contains(&w.id) {
-                            t.group_ids.push(w.id);
+                    if let Some(idx) = existing {
+                        if grouped_ids.insert((idx, w.id)) {
+                            tiles[idx].group_ids.push(w.id);
                         }
-                        t.urgent |= w.urgent;
+                        tiles[idx].urgent |= w.urgent;
                     } else {
+                        let idx = tiles.len();
+                        if !key.is_empty() {
+                            tile_by_app.entry(key).or_insert(idx);
+                        }
+                        grouped_ids.insert((idx, w.id));
                         tiles.push(SwitcherTile {
                             window_id: w.id,
                             title: w.title.clone(),
@@ -2323,5 +2354,114 @@ mod proof25_tests {
             group_ids: vec![],
         };
         assert!(tile.a11y_label(usize::MAX, usize::MAX).contains("of"));
+    }
+}
+
+#[cfg(test)]
+mod chief2141_lane3_tests {
+    use super::*;
+
+    fn win(id: u64, title: &str, app: &str) -> WindowEntry {
+        WindowEntry {
+            id,
+            title: title.into(),
+            app: app.into(),
+            workspace: Some(0),
+            sticky: false,
+            minimized: false,
+            urgent: false,
+        }
+    }
+    fn begin(windows: Vec<WindowEntry>, mru: Vec<u64>, prefs: SwitcherPrefs) -> SwitcherSession {
+        SwitcherSession::begin(windows, mru, 0, None, prefs, false, 1_000).unwrap()
+    }
+    fn tile_ids(s: &SwitcherSession) -> Vec<u64> {
+        s.tiles().iter().map(|t| t.window_id).collect()
+    }
+
+    #[test]
+    fn mru_duplicates_and_missing_append_in_snapshot_order() {
+        let windows = vec![
+            win(1, "A", "a"),
+            win(2, "B", "b"),
+            win(2, "B duplicate", "b"),
+            win(3, "C", "c"),
+            win(4, "D", "d"),
+        ];
+        // Duplicate MRU id and unknown id are skipped;
+        // windows missing from MRU append in snapshot
+        // order, and the duplicate window id never appears
+        // (the first window with the id is the tile).
+        let s = begin(windows, vec![3, 3, 99, 1], SwitcherPrefs::default());
+        assert_eq!(tile_ids(&s), [3, 1, 2, 4]);
+        assert_eq!(s.tiles()[2].title, "B");
+    }
+
+    #[test]
+    fn alphabetical_ties_use_first_mru_position_then_stable() {
+        let windows = vec![
+            win(1, "Same", "Beta"),
+            win(2, "Zulu", "alpha"),
+            win(3, "apple", "Alpha"),
+            win(4, "Same", "beta"),
+            win(5, "Apple", "Alpha"),
+            win(6, "Same", "gamma"),
+            win(7, "Same", "gamma"),
+        ];
+        let prefs = SwitcherPrefs {
+            order: SwitcherOrder::Alphabetical,
+            ..SwitcherPrefs::default()
+        };
+        // alpha/apple: 5 (MRU 1) before 3 (missing);
+        // alpha/zulu next; beta/same: 4 (MRU 0) before 1
+        // (MRU 2; the later duplicate MRU entry for 4 does
+        // not move it); gamma ties with no MRU keep
+        // snapshot order.
+        let s = begin(windows, vec![4, 5, 1, 4], prefs);
+        assert_eq!(tile_ids(&s), [5, 3, 2, 4, 1, 6, 7]);
+    }
+
+    #[test]
+    fn filter_folds_case_for_title_and_app() {
+        let windows = vec![
+            win(1, "Files - Home", "crabbyfiles"),
+            win(2, "Terminal", "terminal"),
+            win(3, "Notes", "FilePad"),
+        ];
+        let mut s = begin(windows, vec![1, 2, 3], SwitcherPrefs::default());
+        for c in "FILE".chars() {
+            s.handle_key(SwitcherKey::Char(c), 1_100);
+        }
+        // Title match (1) and app-only match (3), MRU order.
+        assert_eq!(tile_ids(&s), [1, 3]);
+    }
+
+    #[test]
+    fn by_app_trimmed_key_orphans_and_duplicate_ids() {
+        let mut dup = win(2, "Mail duplicate", "mail");
+        dup.urgent = true;
+        let windows = vec![
+            win(1, "Inbox", " mail "),
+            win(2, "Sent", "mail"),
+            win(3, "Orphan one", ""),
+            win(4, "Orphan two", "  "),
+            dup,
+            win(5, "Drafts", "mail"),
+        ];
+        let prefs = SwitcherPrefs {
+            order: SwitcherOrder::Creation,
+            grouping: SwitcherGrouping::ByApp,
+            ..SwitcherPrefs::default()
+        };
+        let s = begin(windows, Vec::new(), prefs);
+        // One mail tile (first tile's app spelling kept);
+        // the duplicate window id report is dropped whole
+        // at begin (first report wins, its urgent flag does
+        // not merge); orphans each get their own tile.
+        assert_eq!(s.tiles().len(), 3);
+        assert_eq!(s.tiles()[0].app, " mail ");
+        assert_eq!(s.tiles()[0].group_ids, [1, 2, 5]);
+        assert!(!s.tiles()[0].urgent);
+        assert_eq!(tile_ids(&s), [1, 3, 4]);
     }
 }

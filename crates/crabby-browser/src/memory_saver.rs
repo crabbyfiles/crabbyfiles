@@ -402,10 +402,8 @@ impl TabSignals {
         }
     }
     fn is_internal(&self) -> bool {
-        self.url
-            .trim_start()
-            .to_ascii_lowercase()
-            .starts_with("crabby://")
+        let url = self.url.trim_start();
+        url.len() >= 9 && url.as_bytes()[..9].eq_ignore_ascii_case(b"crabby://")
     }
 }
 
@@ -440,13 +438,19 @@ pub struct SiteException {
 
 impl SiteException {
     pub fn matches_host(&self, host: &str) -> bool {
-        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        // In-place fold; a pattern carrying ASCII uppercase
+        // never matched the lowered host and still does not
+        // (patterns are normalized lowercased at intake).
+        let host = host.trim().trim_end_matches('.');
         if let Some(suffix) = self.pattern.strip_prefix("*.") {
-            host.len() > suffix.len() + 1
-                && host.ends_with(suffix)
+            !suffix.bytes().any(|b| b.is_ascii_uppercase())
+                && host.len() > suffix.len() + 1
+                && host.as_bytes()[host.len() - suffix.len()..]
+                    .eq_ignore_ascii_case(suffix.as_bytes())
                 && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
         } else {
-            host == self.pattern
+            !self.pattern.bytes().any(|b| b.is_ascii_uppercase())
+                && host.eq_ignore_ascii_case(&self.pattern)
         }
     }
     fn specificity(&self) -> (bool, usize) {
@@ -474,7 +478,7 @@ pub fn normalize_exception_pattern(input: &str) -> Option<String> {
         return None;
     }
     if let Some(pos) = text.find("://") {
-        text = text[pos + 3..].to_string();
+        text.drain(..pos + 3);
     }
     // Path/query/fragment off first so an '@' or ':' inside
     // them cannot confuse the authority parse.

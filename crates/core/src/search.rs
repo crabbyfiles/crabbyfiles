@@ -30,7 +30,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::entry::{format_date_utc, now_unix};
+use crate::entry::{format_date_utc, lower_cow, now_unix};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexEntry {
@@ -104,13 +104,27 @@ impl SearchIndex {
         // refreshes of existing entries rather than additions.
         let collect_cap = max_entries.saturating_add(self.entries.len());
         let (collected, mut truncated) = collect_tree(root, collect_cap);
+        // Hash path -> slot for a large batch: scanning every
+        // stored entry per collected entry is quadratic on a
+        // big tree (and on re-indexing into a big index). Small
+        // batches keep the scan, which beats cloning every
+        // stored path into a map. First slot wins, matching the
+        // scan if duplicates ever exist.
+        let mut slots = (collected.len() >= 64).then(|| path_slots(&self.entries));
         let mut added = 0usize;
         for entry in collected {
-            if let Some(slot) = self.entries.iter_mut().find(|e| e.path == entry.path) {
-                *slot = entry;
+            let existing = match &slots {
+                Some(slots) => slots.get(&entry.path).copied(),
+                None => self.entries.iter().position(|e| e.path == entry.path),
+            };
+            if let Some(slot) = existing {
+                self.entries[slot] = entry;
             } else if added >= max_entries {
                 truncated = true;
             } else {
+                if let Some(slots) = &mut slots {
+                    slots.insert(entry.path.clone(), self.entries.len());
+                }
                 self.entries.push(entry);
                 added += 1;
             }
@@ -146,13 +160,23 @@ impl SearchIndex {
                 .retain(|e| !e.path.starts_with(root) || seen.contains(e.path.as_path()));
             stats.removed = before - self.entries.len();
         }
+        // Same batch index as add_tree_capped: a refresh of a
+        // large tree must not rescan the whole index per entry.
+        let mut slots = (collected.len() >= 64).then(|| path_slots(&self.entries));
         for entry in collected {
-            if let Some(slot) = self.entries.iter_mut().find(|e| e.path == entry.path) {
-                if *slot != entry {
+            let existing = match &slots {
+                Some(slots) => slots.get(&entry.path).copied(),
+                None => self.entries.iter().position(|e| e.path == entry.path),
+            };
+            if let Some(slot) = existing {
+                if self.entries[slot] != entry {
                     stats.updated += 1;
-                    *slot = entry;
+                    self.entries[slot] = entry;
                 }
             } else {
+                if let Some(slots) = &mut slots {
+                    slots.insert(entry.path.clone(), self.entries.len());
+                }
                 self.entries.push(entry);
                 stats.added += 1;
             }
@@ -212,10 +236,7 @@ impl SearchIndex {
                         continue;
                     }
                     if let Some(t) = text.as_deref() {
-                        if negated
-                            .iter()
-                            .any(|phrase| text_matches_phrases(t, &[phrase]))
-                        {
+                        if text_matches_any_phrase(t, &negated) {
                             continue;
                         }
                     }
@@ -246,6 +267,18 @@ pub struct RefreshStats {
     /// The walk hit its cap; removals were skipped, so deleted
     /// entries may still be present.
     pub truncated: bool,
+}
+
+/// Path -> first slot holding it, for batch merges into
+/// [`SearchIndex`]. Keys are cloned once per stored entry;
+/// callers only build this for batches large enough that the
+/// quadratic scan it replaces would cost far more.
+fn path_slots(entries: &[IndexEntry]) -> std::collections::HashMap<PathBuf, usize> {
+    let mut slots = std::collections::HashMap::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        slots.entry(entry.path.clone()).or_insert(i);
+    }
+    slots
 }
 
 /// Walk a tree collecting entries (symlinked dirs not followed,
@@ -592,6 +625,16 @@ fn content_term(phrase: &str, allow_content: bool) -> Term {
 /// `|report`); every recognised-but-invalid shape is
 /// [`Term::Never`].
 fn parse_term(raw: &str, allow_content: bool) -> Option<Term> {
+    parse_term_depth(raw, allow_content, 0)
+}
+
+/// Depth-capped term parser: leading `!`/paren/OR nesting
+/// recursed per character (stack risk) and rescanned the
+/// remainder at every level (quadratic in term length).
+fn parse_term_depth(raw: &str, allow_content: bool, depth: usize) -> Option<Term> {
+    if depth > 32 {
+        return Some(Term::Never);
+    }
     if raw.is_empty() {
         return None;
     }
@@ -604,7 +647,7 @@ fn parse_term(raw: &str, allow_content: bool) -> Option<Term> {
     if parts.len() > 1 {
         let terms: Vec<Term> = parts
             .iter()
-            .filter_map(|part| parse_term(part, false))
+            .filter_map(|part| parse_term_depth(part, false, depth + 1))
             .collect();
         return Some(match terms.len() {
             0 => Term::Never,
@@ -618,13 +661,13 @@ fn parse_term(raw: &str, allow_content: bool) -> Option<Term> {
         if inner.is_empty() {
             return Some(Term::Never);
         }
-        return parse_term(inner, false);
+        return parse_term_depth(inner, false, depth + 1);
     }
     if let Some(rest) = raw.strip_prefix('!') {
         if rest.is_empty() {
             return Some(Term::Never);
         }
-        return Some(match parse_term(rest, allow_content) {
+        return Some(match parse_term_depth(rest, allow_content, depth + 1) {
             // Negating an invalid operator stays invalid:
             // `!size:garbage` must not match everything.
             Some(Term::Never) | None => Term::Never,
@@ -641,6 +684,9 @@ fn parse_term(raw: &str, allow_content: bool) -> Option<Term> {
     }
     if let Some(exts) = lower.strip_prefix("ext:") {
         let mut list: Vec<String> = Vec::new();
+        // A hostile term can carry thousands of `ext:a;a;a;...`
+        // parts; dedup by hash, not by rescanning the list.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for ext in exts.split(';') {
             let ext = ext.trim_start_matches('.');
             if ext.is_empty() {
@@ -649,10 +695,16 @@ fn parse_term(raw: &str, allow_content: bool) -> Option<Term> {
             if ext.contains('*') || ext.contains('?') {
                 return Some(Term::Never);
             }
-            if !list.iter().any(|e| e == ext) {
+            if seen.insert(ext) {
                 list.push(ext.to_string());
             }
         }
+        // Sorted for binary-search membership per entry (a
+        // long ext: list over a large index must not be a
+        // linear scan per entry). Membership is the only
+        // observable: reordered ext: terms are the same
+        // constraint and now also collapse as duplicates.
+        list.sort_unstable();
         return Some(if list.is_empty() {
             Term::Never
         } else {
@@ -744,6 +796,12 @@ pub fn parse_query(text: &str) -> Query {
 /// on hostile patterns like `*a*a*a*...b` against a long name
 /// and recurses as deep as pattern+name.
 fn wildcard_match(pattern: &str, text: &str) -> bool {
+    // ASCII fast path: bytes are chars, so the same greedy
+    // matcher runs with no Vec<char> allocation per entry --
+    // this runs once per index entry per wildcard term.
+    if pattern.is_ascii() && text.is_ascii() {
+        return wildcard_match_bytes(pattern.as_bytes(), text.as_bytes());
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -772,6 +830,32 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Byte twin of [`wildcard_match`] for ASCII pattern+text,
+/// where byte and char indices coincide exactly.
+fn wildcard_match_bytes(p: &[u8], t: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((star_pi, star_ti)) = star {
+            pi = star_pi + 1;
+            ti = star_ti + 1;
+            star = Some((star_pi, star_ti + 1));
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 /// Borrowed fields a query matches against, so other index types
 /// (e.g. the persistent file index) can reuse the operators.
 pub(crate) struct MatchFields<'a> {
@@ -783,37 +867,63 @@ pub(crate) struct MatchFields<'a> {
     pub extension: &'a str,
 }
 
-impl Term {
-    fn matches(&self, entry: &IndexEntry) -> bool {
-        self.matches_fields(&MatchFields {
-            name: &entry.name,
-            path: &entry.path,
-            is_dir: entry.is_dir,
-            size: entry.size,
-            modified_unix: entry.modified_unix,
-            extension: &entry.extension,
-        })
-    }
+/// Per-entry values shared across every term of one query
+/// evaluation, computed lazily: a query of only `ext:`/`size:`
+/// terms over a 100k-entry index must not lowercase (allocate)
+/// every name, and a multi-term query lowercases a name / formats
+/// its date at most once instead of once per term (and again per
+/// `!`/`|` recursion).
+#[derive(Default)]
+struct MatchCache {
+    name_lower: Option<String>,
+    day: Option<String>,
+    /// Lowercased, backslash-normalized path, shared by
+    /// every `path:` term (incl. negated/OR recursion)
+    /// instead of recomputed per term per entry.
+    path_normalized: Option<String>,
+}
 
-    pub(crate) fn matches_fields(&self, entry: &MatchFields) -> bool {
-        // Unicode case folding, matching the query side:
-        // `café` must find `CAFÉ`, not only ASCII-folded names.
-        let name_lower = entry.name.to_lowercase();
+impl Term {
+    fn matches_cached(&self, entry: &MatchFields, cache: &mut MatchCache) -> bool {
         match self {
-            Term::Substring(s) => name_lower.contains(s),
-            Term::Wildcard(p) => wildcard_match(p, &name_lower),
-            Term::PathSubstring(s) => entry
-                .path
-                .to_string_lossy()
-                .to_lowercase()
-                .replace('\\', "/")
-                .contains(s),
+            // Unicode case folding, matching the query side:
+            // `café` must find `CAFÉ`, not only ASCII-folded names.
+            Term::Substring(term) => cache
+                .name_lower
+                .get_or_insert_with(|| entry.name.to_lowercase())
+                .contains(term.as_str()),
+            Term::Wildcard(pattern) => wildcard_match(
+                pattern,
+                cache
+                    .name_lower
+                    .get_or_insert_with(|| entry.name.to_lowercase()),
+            ),
+            Term::PathSubstring(term) => cache
+                .path_normalized
+                .get_or_insert_with(|| {
+                    let lossy = entry.path.to_string_lossy();
+                    let lower = lower_cow(&lossy);
+                    // `replace` allocates even with nothing to
+                    // replace; only pay for it when a backslash
+                    // is actually present. Identical either way.
+                    if lower.contains('\\') {
+                        lower.replace('\\', "/")
+                    } else {
+                        lower.into_owned()
+                    }
+                })
+                .contains(term.as_str()),
             // Negated content is deferred to the caller's content
             // check (like positive content); every other negated
             // term inverts its inner match.
-            Term::Not(inner) => matches!(**inner, Term::Content(_)) || !inner.matches_fields(entry),
-            Term::Or(parts) => parts.iter().any(|t| t.matches_fields(entry)),
-            Term::Ext(exts) => exts.iter().any(|e| e == entry.extension),
+            Term::Not(inner) => {
+                matches!(**inner, Term::Content(_)) || !inner.matches_cached(entry, cache)
+            }
+            Term::Or(parts) => parts.iter().any(|t| t.matches_cached(entry, cache)),
+            // Sorted at parse time; binary-search membership.
+            Term::Ext(exts) => exts
+                .binary_search_by(|e| e.as_str().cmp(entry.extension))
+                .is_ok(),
             Term::Size(filter) => match filter {
                 SizeFilter::GreaterThan(v) => entry.size > *v,
                 SizeFilter::LessThan(v) => entry.size < *v,
@@ -823,12 +933,16 @@ impl Term {
                 SizeFilter::Range(lo, hi) => entry.size >= *lo && entry.size <= *hi,
             },
             Term::Modified(filter) => {
-                let day = format_date_utc(entry.modified_unix);
+                let day = cache
+                    .day
+                    .get_or_insert_with(|| format_date_utc(entry.modified_unix));
                 match filter {
-                    DateFilter::On(d) => &day == d,
-                    DateFilter::After(d) => &day > d,
-                    DateFilter::Before(d) => &day < d,
-                    DateFilter::Range(lo, hi) => &day >= lo && &day <= hi,
+                    DateFilter::On(d) => day == d,
+                    DateFilter::After(d) => day.as_str() > d.as_str(),
+                    DateFilter::Before(d) => day.as_str() < d.as_str(),
+                    DateFilter::Range(lo, hi) => {
+                        day.as_str() >= lo.as_str() && day.as_str() <= hi.as_str()
+                    }
                 }
             }
             Term::FoldersOnly => entry.is_dir,
@@ -845,11 +959,24 @@ impl Term {
 
 impl Query {
     pub fn matches(&self, entry: &IndexEntry) -> bool {
-        self.terms.iter().all(|t| t.matches(entry))
+        self.matches_fields(&MatchFields {
+            name: &entry.name,
+            path: &entry.path,
+            is_dir: entry.is_dir,
+            size: entry.size,
+            modified_unix: entry.modified_unix,
+            extension: &entry.extension,
+        })
     }
 
     pub(crate) fn matches_fields(&self, fields: &MatchFields) -> bool {
-        self.terms.iter().all(|t| t.matches_fields(fields))
+        // One cache for the whole query: name lowercase and
+        // formatted date are computed at most once per entry,
+        // however many terms (or `!`/`|` branches) need them.
+        let mut cache = MatchCache::default();
+        self.terms
+            .iter()
+            .all(|t| t.matches_cached(fields, &mut cache))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1113,6 +1240,28 @@ pub(crate) fn text_matches_phrases(text: &str, phrases: &[&[String]]) -> bool {
     })
 }
 
+/// Does `text` contain any phrase? Tokenizes once for the
+/// whole set (negated phrases previously re-tokenized the
+/// full text per phrase).
+pub(crate) fn text_matches_any_phrase(text: &str, phrases: &[&[String]]) -> bool {
+    if phrases.is_empty() {
+        return false;
+    }
+    let tokens = tokenize_content(text);
+    phrases.iter().any(|phrase| {
+        !phrase.is_empty()
+            && tokens.windows(phrase.len()).any(|window| {
+                window
+                    .iter()
+                    .zip(phrase.iter())
+                    .all(|(t, want)| &t.term == want)
+                    && window
+                        .windows(2)
+                        .all(|pair| pair[1].position == pair[0].position + 1)
+            })
+    })
+}
+
 /// Extensions whose contents are indexed (text, code, markdown,
 /// config, data). Extensionless files are sniffed instead.
 const TEXT_EXTENSIONS: &[&str] = &[
@@ -1267,7 +1416,7 @@ pub(crate) fn read_text_file(path: &Path, max_bytes: u64) -> Option<String> {
     // guarantee against a file growing (or a special file
     // reporting a small size) between check and read.
     let mut bytes = Vec::new();
-    fs::File::open(path)
+    foundation::fs::open_regular_nonblocking(path, true)
         .ok()?
         .take(max_bytes + 1)
         .read_to_end(&mut bytes)
@@ -1658,6 +1807,50 @@ mod tests {
         );
         assert!(names(index.search("folder:")).contains(&"empty-folder".to_string()));
         assert!(names(index.search("empty: file:")).contains(&"notes.txt".to_string()));
+    }
+
+    #[test]
+    fn ext_sorted_membership_and_path_cache_semantics() {
+        let (_dir, index) = sample_index();
+        // Long ext list: match buried among many, duplicates
+        // and case variants collapse, order does not matter.
+        // (Kept under MAX_QUERY_TERM_CHARS: past the cap the
+        // whole term is Never by design.)
+        let mut exts: Vec<String> = (0..200).map(|i| format!("e{i}")).collect();
+        exts.push("PDF".into());
+        exts.push("pdf".into());
+        exts.extend((0..200).rev().map(|i| format!("e{i}")));
+        let query = format!("ext:{}", exts.join(";"));
+        assert_eq!(
+            names(index.search(&query)),
+            ["report-2026.pdf", "report-draft.pdf"]
+        );
+        assert_eq!(names(index.search("ext:png;jpg")), ["cat.jpg", "dog.png"]);
+        // Reordered ext terms are the same constraint and
+        // collapse as duplicates.
+        assert_eq!(
+            parse_query("ext:jpg;png ext:png;jpg"),
+            parse_query("ext:png;jpg")
+        );
+        // Empty / wildcard ext still matches nothing.
+        assert!(index.search("ext:;").is_empty());
+        assert!(index.search("ext:*").is_empty());
+        assert!(index.search("ext:zzz").is_empty());
+        // Multiple path terms share the normalized path:
+        // backslashes, case, negation, and OR all agree.
+        let fields = MatchFields {
+            name: "Report.PDF",
+            path: Path::new(r"C:\Users\Demo\Report.PDF"),
+            is_dir: false,
+            size: 1,
+            modified_unix: 0,
+            extension: "pdf",
+        };
+        assert!(parse_query(r"path:users/demo path:report.pdf").matches_fields(&fields));
+        assert!(parse_query(r"path:USERS\DEMO !path:secret").matches_fields(&fields));
+        assert!(!parse_query("path:demo !path:report").matches_fields(&fields));
+        assert!(parse_query("(path:secret|path:demo) path:report").matches_fields(&fields));
+        assert!(!parse_query("path:demo path:secret").matches_fields(&fields));
     }
 
     #[test]
@@ -2106,5 +2299,124 @@ mod tests {
         assert!(index.remove_path(Path::new("/elsewhere/outside.txt")));
         assert!(!index.remove_path(Path::new("/elsewhere/outside.txt")));
         assert_eq!(index.remove_subtree(&dir.path().join("sub")), 1);
+    }
+
+    #[test]
+    fn large_batch_add_and_refresh_merge_by_path() {
+        // >64 collected entries exercises the hash-slot batch
+        // merge in both add_tree_capped and refresh_tree_capped.
+        let dir = TempDir::new("search-large-batch");
+        for n in 0..150 {
+            dir.write(&format!("sub/f{n:03}.txt"), b"x");
+        }
+        let mut index = SearchIndex::new();
+        let (added, truncated) = index.add_tree_capped(dir.path(), usize::MAX);
+        assert_eq!((added, truncated), (151, false)); // 150 files + sub/
+                                                      // Re-adding the same large tree refreshes in place.
+        let (added, truncated) = index.add_tree_capped(dir.path(), usize::MAX);
+        assert_eq!((added, truncated), (0, false));
+        assert_eq!(index.len(), 151);
+        // Capped re-add: refreshes are not additions, so a zero
+        // cap still truncates nothing when every path exists.
+        let (added, truncated) = index.add_tree_capped(dir.path(), 0);
+        assert_eq!((added, truncated), (0, false));
+        // Refresh after edits: 3 resized, 2 deleted, 1 created.
+        for n in 0..3 {
+            dir.write(&format!("sub/f{n:03}.txt"), b"longer body");
+        }
+        for n in 3..5 {
+            fs::remove_file(dir.path().join(format!("sub/f{n:03}.txt"))).unwrap();
+        }
+        dir.write("sub/new.txt", b"new");
+        let stats = index.refresh_tree(dir.path());
+        assert_eq!(stats.removed, 2, "{stats:?}");
+        assert_eq!(stats.added, 1, "{stats:?}");
+        assert!(stats.updated >= 3, "{stats:?}");
+        assert_eq!(index.len(), 150);
+        assert_eq!(index.search("f000.txt")[0].size, 11);
+        assert!(index.search("f003.txt").is_empty());
+        assert_eq!(index.search("new.txt").len(), 1);
+        // No path is ever duplicated by the batch merge.
+        let mut paths: Vec<_> = index.search("ext:txt").iter().map(|e| &e.path).collect();
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths.len(), 149);
+    }
+
+    #[test]
+    fn wildcard_ascii_fast_path_matches_char_semantics() {
+        for (pattern, text, want) in [
+            ("*.pdf", "report.pdf", true),
+            ("*.pdf", "report.txt", false),
+            ("rep?rt*", "report-final", true),
+            ("*a*a*a*b", "aaaaaaaaaaaaaaaaaaaa", false),
+            ("*a*a*a*b", "aaaab", true),
+            ("?", "", false),
+            ("*", "", true),
+            ("", "", true),
+            ("", "x", false),
+            ("a**c", "abbbc", true),
+            ("a**c", "abbbd", false),
+        ] {
+            assert_eq!(
+                wildcard_match(pattern, text),
+                want,
+                "{pattern:?} vs {text:?}"
+            );
+        }
+        // Non-ASCII still takes the char path (? = one char).
+        assert!(wildcard_match("caf?", "café"));
+        assert!(!wildcard_match("caf?", "cafe\u{301}"));
+        // Hostile ext: list dedups to one term, order kept.
+        let q = parse_query(&format!("ext:{}", vec!["pdf"; 500].join(";")));
+        assert_eq!(q.terms.len(), 1);
+        assert!(q.matches(&entry("a.pdf")));
+        assert!(!q.matches(&entry("a.txt")));
+    }
+
+    #[test]
+    fn chief1441_shared_match_cache_semantics() {
+        // lower_cow is exactly to_lowercase, borrowed or not.
+        for text in ["already-lower.txt", "CAFÉ.PDF", "İstanbul", ""] {
+            assert_eq!(
+                crate::entry::lower_cow(text).as_ref(),
+                text.to_lowercase().as_str()
+            );
+        }
+        assert!(matches!(
+            crate::entry::lower_cow("plain.txt"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let mut e = entry("CAFÉ-report.PDF");
+        e.modified_unix = 1_768_435_200; // 2026-01-15 UTC
+                                         // Name + ext + two date terms + negated + OR branch in
+                                         // one query (shared lowercase/date cache path).
+        assert!(parse_query(
+            "café ext:pdf dm:2026-01-15 dm:2026-01-01..2026-02-01 !draft (café|thé)"
+        )
+        .matches(&e));
+        assert!(!parse_query("café dm:2026-01-16").matches(&e));
+        assert!(!parse_query("café !report").matches(&e));
+        // Filter-only query: no name term needed to match.
+        assert!(parse_query("ext:pdf size:>1kb kind:file").matches(&e));
+        assert!(!parse_query("ext:txt size:>1kb").matches(&e));
+        // Path term: backslashes in the stored path match a
+        // forward-slash query term, case-insensitively.
+        let mut win = entry("Report.PDF");
+        win.path = PathBuf::from("C:\\Users\\Report.PDF");
+        assert!(parse_query("path:users/report").matches(&win));
+        assert!(!parse_query("path:users/other").matches(&win));
+        let mut unix = entry("report.pdf");
+        unix.path = PathBuf::from("/home/user/report.pdf");
+        assert!(parse_query("path:home/user").matches(&unix));
+    }
+
+    #[test]
+    fn chief1011_query_depth_capped() {
+        let deep = format!("{}report", "!".repeat(4000));
+        assert_eq!(parse_term(&deep, true), Some(Term::Never));
+        let parens = format!("{}report{}", "(".repeat(2000), ")".repeat(2000));
+        assert_eq!(parse_term(&parens, true), Some(Term::Never));
+        assert!(parse_term("!!report", true).is_some());
     }
 }

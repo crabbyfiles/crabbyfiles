@@ -4,7 +4,7 @@ Three different signatures get conflated under "code signing".
 They have different keys, different owners, and different blockers.
 **Today CrabbyFiles has none of the three**, and release notes must
 keep saying builds are unsigned until that changes. Nothing in
-this document authorizes spending: every paid step needs Roshan's
+this document authorizes spending: every paid step needs the owner's
 explicit approval first.
 
 Run the read-only report any time:
@@ -77,14 +77,14 @@ Current state: unsigned. Options, in the order already decided:
    a different answer; reapply when the visibility evidence is
    materially stronger.
 2. **Azure Trusted Signing** (paid, Microsoft): previously quoted
-   at $9.99/month; **Roshan has not approved paying**, so this is
+   at $9.99/month; **the owner has not approved paying**, so this is
    parked. Before any purchase, re-verify current pricing,
    identity-validation requirements, and eligibility (region /
    organization vs individual) on Microsoft's site — do not rely
    on the old quote.
 3. **Traditional OV/EV certificate** (paid, CA-issued): most
    expensive and slowest (hardware token / cloud HSM for EV);
-   only if the first two fail and Roshan approves the spend.
+   only if the first two fail and the owner approves the spend.
 
 Readiness already in tree: the Inno Setup installer
 (`packaging/windows/crabbyfiles.iss`) is per-user, silent-install
@@ -158,6 +158,6 @@ against the repo. It never invents a URL or hash. Then
 - Seeds and signing credentials never enter the repo, logs, or
   chat; CI gets them as secrets, the readiness script prints
   presence only.
-- No paid signing step without Roshan's explicit spend approval.
+- No paid signing step without the owner's explicit spend approval.
 - Until a signature exists, say "unsigned" plainly wherever users
   download (release notes, installer notes, store UI).

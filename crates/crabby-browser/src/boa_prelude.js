@@ -708,7 +708,7 @@ if(!__CB_ALLOWS_EVAL__){const blocked=()=>{throw new EvalError("Content Security
   function makeStorage(which) {
     return {
       getItem(k) { return __H.storage_get(which, String(k)); },
-      setItem(k, v) { __H.storage_set(which, String(k), String(v)); },
+      setItem(k, v) { if (!__H.storage_set(which, String(k), String(v))) throw new DOMException("storage quota exceeded (5 MiB)", "QuotaExceededError"); },
       removeItem(k) { __H.storage_remove(which, String(k)); },
       clear() { __H.storage_clear(which); },
       key() { return null; }, length: 0

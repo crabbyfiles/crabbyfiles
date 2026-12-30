@@ -36,6 +36,7 @@
 //!   It does not encrypt anything; `.crabenc` stays the
 //!   confidentiality layer.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -186,6 +187,9 @@ impl ManifestSignature {
         )
     }
     pub fn from_text(text: &str) -> Result<Self> {
+        if text.len() as u64 > MAX_SIGNATURE_BYTES {
+            return invalid("signature sidecar is too large; refusing to parse it");
+        }
         let mut lines = text.lines();
         if lines.next() != Some(SIG_HEADER) {
             return invalid("signature sidecar header is not crabby-backup-manifest-sig v1");
@@ -208,10 +212,16 @@ impl ManifestSignature {
         for line in lines {
             let (k, v) = line
                 .split_once('\t')
-                .ok_or_else(|| BackupError::Invalid(format!("bad signature line {line:?}")))?;
+                .ok_or_else(|| {
+                    BackupError::Invalid(format!(
+                        "bad signature line {:?}",
+                        crate::preview(line)
+                    ))
+                })?;
             if ORDER.get(next) != Some(&k) {
                 return invalid(format!(
-                    "signature field {k:?} out of order, duplicate or unknown"
+                    "signature field {:?} out of order, duplicate or unknown",
+                    crate::preview(k)
                 ));
             }
             next += 1;
@@ -767,6 +777,7 @@ pub fn plan_key_rotation(job: &BackupJob, new_public_key: [u8; 32]) -> RotationP
     let new_key_id = key_id(&new_public_key);
     let mut rows = Vec::new();
     let mut current_key_ids: Vec<String> = Vec::new();
+    let mut seen_key_ids: HashSet<String> = HashSet::new();
     let mut unsigned = 0usize;
     let mut problems = Vec::new();
     let mut fingerprint_lines: Vec<String> = vec![
@@ -826,7 +837,7 @@ pub fn plan_key_rotation(job: &BackupJob, new_public_key: [u8; 32]) -> RotationP
             }
         };
         if let Some(id) = &current_key_id {
-            if !current_key_ids.contains(id) {
+            if seen_key_ids.insert(id.clone()) {
                 current_key_ids.push(id.clone());
             }
         }

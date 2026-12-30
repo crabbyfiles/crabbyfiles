@@ -112,12 +112,7 @@ fn valid_pair(a: &Canvas, b: &Canvas) -> Option<(usize, usize)> {
 }
 
 fn channels(color: u32) -> (u8, u8, u8, u8) {
-    (
-        (color >> 24) as u8,
-        (color >> 16) as u8,
-        (color >> 8) as u8,
-        color as u8,
-    )
+    foundation::text::argb_channels(color)
 }
 
 fn luma(color: u32) -> f64 {
@@ -188,15 +183,11 @@ impl Rng {
         x.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
     fn below(&mut self, n: usize) -> usize {
-        if n == 0 {
-            0
-        } else {
-            (self.next_u64() % n as u64) as usize
-        }
+        foundation::checksum::below_with(n, || self.next_u64())
     }
     /// Uniform in [0, 1).
     fn unit(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+        foundation::checksum::unit_f64(self.next_u64())
     }
 }
 
@@ -2875,12 +2866,8 @@ impl Dendrogram {
         }
         // Union-find replaying the first n-k merges.
         let mut parent: Vec<usize> = (0..self.n).collect();
-        fn find(parent: &mut [usize], mut x: usize) -> usize {
-            while parent[x] != x {
-                parent[x] = parent[parent[x]];
-                x = parent[x];
-            }
-            x
+        fn find(parent: &mut [usize], x: usize) -> usize {
+            foundation::checksum::union_find(parent, x)
         }
         // Representative leaf for each cluster id.
         let mut rep: Vec<usize> = (0..self.n).collect();

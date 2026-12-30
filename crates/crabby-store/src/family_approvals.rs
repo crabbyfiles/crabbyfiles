@@ -19,76 +19,22 @@ pub const MAX_BYTES: usize = 256 * 1024;
 pub const MAX_ENTRIES: usize = 500;
 
 fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
-    if text.trim().is_empty() || text.trim() != text {
-        return Err(format!("{what} is empty or padded"));
-    }
-    if text.chars().count() > max {
-        return Err(format!("{what} over {max} chars; refusing"));
-    }
-    if text
-        .chars()
-        .any(|c| c.is_control() || crate::is_format_char(c) || c == '|' || c == ';')
-    {
-        return Err(format!("{what} holds control or separator characters"));
-    }
-    let lower = text.to_ascii_lowercase();
-    for marker in [
-        "password=",
-        "password:",
-        "token=",
-        "secret=",
-        "api_key=",
-        "apikey=",
-        "private key",
-        "bearer ",
-    ] {
-        if lower.contains(marker) {
-            return Err(format!(
-                "{what} carries credential-shaped material; refusing to store secrets"
-            ));
-        }
-    }
-    // URL userinfo (scheme://user:pass@host) is credential-shaped.
-    if let Some(pos) = lower.find("://") {
-        let rest = &lower[pos + 3..];
-        let authority = rest.split('/').next().unwrap_or("");
-        if authority.contains('@') {
-            return Err(format!(
-                "{what} carries URL credentials; refusing to store secrets"
-            ));
-        }
-    }
-    Ok(())
+    foundation::text::valid_store_text(text, what, max)
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    crate::parse_canonical_u64(text)
-        .ok_or_else(|| format!("{what} wants a canonical number, got {text:?}"))
+    foundation::text::parse_canonical_u64_field(text, what)
 }
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 fn unesc(text: &str) -> Result<String, String> {
     crate::unesc_canonical(text, false)
 }
 fn one_of(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
-    if allowed.contains(&value) {
-        Ok(())
-    } else {
-        Err(format!(
-            "{what} {value:?} wants one of {}; refusing",
-            allowed.join("|")
-        ))
-    }
+    foundation::text::one_of_field(value, allowed, what)
 }
 fn bounded(value: u64, max: u64, what: &str) -> Result<(), String> {
-    if value > max {
-        Err(format!("{what} {value} over {max}; refusing"))
-    } else {
-        Ok(())
-    }
+    foundation::text::bounded_field(value, max, what)
 }
 
 pub const ROLES: [&str; 3] = ["parent", "guardian", "admin"];
@@ -194,9 +140,10 @@ impl FamilyApprovalsBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} approvals; refusing"));
         }
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for e in &self.entries {
             e.validate()?;
-            if self.entries[..i].iter().any(|x| x.id == e.id) {
+            if !seen.insert(e.id.as_str()) {
                 return Err(format!(
                     "approval {:?} is recorded twice; refusing duplicate",
                     e.id
@@ -371,6 +318,23 @@ impl FamilyApprovalsBook {
         if self.entries.is_empty() {
             lines.push("empty: no family purchase approvals recorded".into());
         }
+        // Duplicate-pending facts indexed once instead of
+        // three full rescans per pending entry (quadratic);
+        // the emitted line, its position in the output and
+        // the first-match id semantics are unchanged.
+        let mut pending_counts: std::collections::HashMap<(&str, &str), usize> =
+            std::collections::HashMap::new();
+        let mut pending_first: std::collections::HashMap<(&str, &str), usize> =
+            std::collections::HashMap::new();
+        let mut id_first: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for (i, x) in self.entries.iter().enumerate() {
+            id_first.entry(x.id.as_str()).or_insert(i);
+            if x.state == "pending" {
+                let key = (x.profile.as_str(), x.app.as_str());
+                *pending_counts.entry(key).or_insert(0) += 1;
+                pending_first.entry(key).or_insert(i);
+            }
+        }
         for e in &self.entries {
             if e.state == "pending" && self.as_of_day > e.expiry_day {
                 lines.push(format!(
@@ -400,16 +364,15 @@ impl FamilyApprovalsBook {
                 ));
             }
             if e.state == "pending"
-                && self
-                    .entries
-                    .iter()
-                    .filter(|x| x.state == "pending" && x.profile == e.profile && x.app == e.app)
-                    .count()
+                && pending_counts
+                    .get(&(e.profile.as_str(), e.app.as_str()))
+                    .copied()
+                    .unwrap_or(0)
                     > 1
-                && self.entries.iter().position(|x| x.id == e.id)
-                    == self.entries.iter().position(|x| {
-                        x.state == "pending" && x.profile == e.profile && x.app == e.app
-                    })
+                && id_first.get(e.id.as_str()).copied()
+                    == pending_first
+                        .get(&(e.profile.as_str(), e.app.as_str()))
+                        .copied()
             {
                 lines.push(format!(
                     "duplicate-pending: {} has more than one pending request for {}",
@@ -491,6 +454,14 @@ impl FamilyApprovalsBook {
         out
     }
     pub fn decode(text: &str) -> Result<FamilyApprovalsBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("family_approvals file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-family-approvals v1") {
             return Err("family_approvals file has an unknown header".into());
@@ -553,6 +524,26 @@ pub fn load_family_approvals(dir: &Path) -> Result<Option<FamilyApprovalsBook>, 
 }
 pub fn save_family_approvals(dir: &Path, book: &FamilyApprovalsBook) -> Result<PathBuf, String> {
     book.validate()?;
+    // Round-trip guard: validate() caps counts/fields, not
+    // encoded length, and spec-encoded fields containing
+    // '|' pass validate but fail decode. Never replace a
+    // good file with one the loader would refuse.
+    // Equality alone can be semantic (a version spelled
+    // 1.2 vs 1.2.0), so also require the byte fixed
+    // point, and write this checked `encoded` binding
+    // exactly rather than re-encoding at write time.
+    let encoded = book.encode();
+    if encoded.len() > MAX_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_BYTES}-byte load cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
+    match FamilyApprovalsBook::decode(&encoded) {
+        Ok(round_trip) if round_trip == *book && round_trip.encode() == encoded => {}
+        Ok(_) => return Err("book does not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("book is invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = family_approvals_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -579,8 +570,7 @@ pub fn save_family_approvals(dir: &Path, book: &FamilyApprovalsBook) -> Result<P
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -680,5 +670,53 @@ mod tests {
             assert!(save_family_approvals(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        // One byte over the loader bound: refused by name
+        // before any header/record scanning, however the
+        // payload is framed.
+        let over = "x".repeat(MAX_BYTES + 1);
+        assert_eq!(
+            FamilyApprovalsBook::decode(&over).unwrap_err(),
+            "family_approvals file is too large"
+        );
+        // Exactly at the bound is not a size refusal (it
+        // still fails as malformed content).
+        let at = "x".repeat(MAX_BYTES);
+        assert_ne!(
+            FamilyApprovalsBook::decode(&at).unwrap_err(),
+            "family_approvals file is too large"
+        );
+    }
+    #[test]
+    fn chief1441_findings_duplicate_pending_once() {
+        // Two pending for same profile+app: exactly one
+        // duplicate-pending line, at the first such entry.
+        let book = FamilyApprovalsBook::parse_spec(
+            "family",
+            "21010",
+            "req-1|kid|crabby-media|parent|pending|21008|21020|100;\
+             req-2|kid|crabby-media|parent|pending|21009|21020|100;\
+             req-3|kid|crabby-paint|parent|pending|21009|21020|100",
+        )
+        .unwrap();
+        let f = book.findings();
+        assert_eq!(
+            f.iter()
+                .filter(|l| l.starts_with("duplicate-pending:"))
+                .count(),
+            1,
+            "{f:?}"
+        );
+        assert!(f.contains(
+            &"duplicate-pending: kid has more than one pending request for crabby-media"
+                .to_string()
+        ));
+        // Duplicate id still refuses in validate.
+        let mut book = FamilyApprovalsBook::demo();
+        let dup = book.entries[0].clone();
+        book.entries.push(dup);
+        assert!(book.validate().unwrap_err().contains("is recorded twice"));
     }
 }

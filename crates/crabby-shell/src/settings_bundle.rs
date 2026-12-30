@@ -1495,8 +1495,16 @@ pub fn parse_history(text: &str) -> Vec<HistoryEntry> {
     // is taken, not the head: history is append-only, so the
     // newest entries are at the end and a head-take would
     // freeze the panel on the oldest 800 lines forever.
-    let lines: Vec<&str> = text.lines().collect();
-    let tail = &lines[lines.len().saturating_sub(MAX_HISTORY_ENTRIES * 4)..];
+    // Ring of the last cap*4 lines (chief1111): collecting
+    // every line reference first materialised a planted
+    // multi-MB log whole before the tail was taken.
+    let mut tail: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
+    for line in text.lines() {
+        if tail.len() >= MAX_HISTORY_ENTRIES * 4 {
+            tail.pop_front();
+        }
+        tail.push_back(line);
+    }
     tail.iter()
         .filter_map(|line| {
             let mut parts = line.splitn(3, '\t');
@@ -2664,5 +2672,25 @@ mod proof26_tests {
             import_preview(&current, &long).is_err(),
             "overlong string inside an inline table in an array imported clean"
         );
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_parse_history_keeps_newest_tail() {
+        let mut text = String::new();
+        for i in 0..5000 {
+            text.push_str(&format!("{i}\tkey{i}\tvalue{i}\n"));
+        }
+        let entries = parse_history(&text);
+        assert_eq!(entries.len(), MAX_HISTORY_ENTRIES * 4);
+        assert_eq!(
+            entries[0].id,
+            format!("key{}", 5000 - MAX_HISTORY_ENTRIES * 4)
+        );
+        assert_eq!(entries[entries.len() - 1].id, "key4999");
     }
 }

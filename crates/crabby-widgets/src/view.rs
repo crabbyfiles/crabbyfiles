@@ -65,6 +65,7 @@ const COMPACT_W: f32 = 400.0;
 /// to their own full-width row under place/headline, so the
 /// place name is never squeezed under a chip.
 fn weather_chip_layout(w: f32) -> (f32, [(f32, f32); 3]) {
+    let w = if w.is_finite() { w.max(0.0) } else { 0.0 };
     if w >= COMPACT_W {
         let widths = [118.0, 72.0, 88.0];
         let total: f32 = widths.iter().sum::<f32>() + 16.0;
@@ -106,6 +107,7 @@ struct MediaTransport {
 }
 
 fn media_transport_layout(w: f32) -> MediaTransport {
+    let w = if w.is_finite() { w.max(0.0) } else { 0.0 };
     if w >= 420.0 {
         let cx = w / 2.0;
         MediaTransport {
@@ -122,7 +124,11 @@ fn media_transport_layout(w: f32) -> MediaTransport {
         // Chip slots are >=58px so labels survive the
         // shared button's 32px of horizontal padding.
         let slots = [20.0, 58.0, 32.0, 58.0, 20.0, 60.0];
-        let scale = (w / slots.iter().sum::<f32>()).min(1.0);
+        let scale = if w.is_finite() {
+            (w / slots.iter().sum::<f32>()).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let used: f32 = slots.iter().sum::<f32>() * scale;
         let gap = ((w - used) / 5.0).max(0.0);
         let mut x = 0.0;
@@ -155,6 +161,8 @@ enum ClockLayout {
 }
 
 fn clock_layout(w: f32, h: f32) -> ClockLayout {
+    let w = if w.is_finite() { w.max(0.0) } else { 0.0 };
+    let h = if h.is_finite() { h.max(0.0) } else { 0.0 };
     if w < 240.0 {
         ClockLayout::Digital
     } else if w < 420.0 && h > 230.0 {
@@ -176,6 +184,11 @@ fn clock_layout(w: f32, h: f32) -> ClockLayout {
 /// is ~142px; the unscaled row is 202px and spilled left
 /// over the neighbouring card).
 fn edit_button_widths(card_w: f32) -> [f32; 6] {
+    let card_w = if card_w.is_finite() {
+        card_w.max(0.0)
+    } else {
+        0.0
+    };
     let base = if card_w < 360.0 {
         [22.0, 22.0, 44.0, 36.0, 36.0, 22.0]
     } else {
@@ -194,10 +207,22 @@ fn edit_button_widths(card_w: f32) -> [f32; 6] {
 /// Calendar prev/Today/next widths; compact on narrow cards
 /// so the month title keeps room beside them.
 fn calendar_nav_widths(w: f32) -> [f32; 3] {
-    if w < 340.0 {
+    let w = if w.is_finite() { w.max(0.0) } else { 0.0 };
+    // Scale to the content width: a small card at the
+    // 640px minimum is ~109.5px, narrower than the fixed
+    // 116px nav, which spilled hits over the neighbour.
+    let base = if w < 340.0 {
         [20.0, 68.0, 20.0]
     } else {
         [26.0, 68.0, 26.0]
+    };
+    let total: f32 = base.iter().sum::<f32>() + 8.0;
+    let avail = if w.is_finite() { w.max(0.0) } else { 0.0 };
+    if total <= avail {
+        base
+    } else {
+        let scale = ((avail - 8.0).max(0.0) / base.iter().sum::<f32>()).max(0.0);
+        base.map(|bw| bw * scale)
     }
 }
 
@@ -1042,7 +1067,7 @@ fn draw_weather(
     };
     for (i, (label, id, style)) in [
         (units, format!("w-units:{}", widget.id), Btn::Op),
-        ("Place", format!("w-config:{}", widget.id), Btn::Normal),
+        ("Place", format!("w-place:{}", widget.id), Btn::Normal),
         ("Refresh", format!("w-refresh:{}", widget.id), Btn::Normal),
     ]
     .into_iter()
@@ -1933,5 +1958,36 @@ mod tests {
         // Month title keeps at least 140px beside the nav.
         assert!(MEDIUM_640 - total - 8.0 >= 140.0);
         assert_eq!(calendar_nav_widths(MEDIUM_1280), [26.0, 68.0, 26.0]);
+    }
+
+    #[test]
+    fn proof2211_small_geometry_stays_inside_card() {
+        // Calendar nav fits a small card and degenerates
+        // safely at zero/negative/NaN widths.
+        for w in [109.5, 50.0, 0.0, -10.0, f32::NAN] {
+            let widths = calendar_nav_widths(w);
+            let total: f32 = widths.iter().sum::<f32>() + 8.0;
+            assert!(
+                widths.iter().all(|x| x.is_finite() && *x >= 0.0),
+                "{w} {widths:?}"
+            );
+            if w.is_finite() && w > 0.0 {
+                assert!(total <= w + 0.01, "{w}: nav {total}");
+            }
+        }
+        assert_eq!(calendar_nav_widths(800.0), [26.0, 68.0, 26.0]);
+        for w in [0.0, -100.0, f32::NAN, f32::INFINITY] {
+            let t = media_transport_layout(w);
+            for v in [
+                t.prev_cx,
+                t.seek_back.1,
+                t.play_cx,
+                t.seek_fwd.1,
+                t.next_cx,
+                t.stop.1,
+            ] {
+                assert!(v.is_finite() && v >= 0.0, "{w}: {v}");
+            }
+        }
     }
 }

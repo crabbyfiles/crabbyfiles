@@ -53,6 +53,16 @@ pub const DEFAULT_ROUNDS: u32 = 200_000;
 /// because a clamped entry would not verify as written.
 pub const MIN_ROUNDS: u32 = 1_000;
 pub const MAX_ROUNDS: u32 = 999_999_999;
+/// Verify-side rounds bound. The `rounds=` value in a
+/// presented shadow field is hostile input: at the
+/// libxcrypt maximum (999,999,999) one verification would
+/// burn roughly a thousand seconds of CPU, so a crafted
+/// entry is a denial of service against any caller that
+/// verifies it. Entries above this bound (10× the rounds
+/// [`hash_password`] writes; no stock Debian entry comes
+/// close) verify as `false` without hashing. Hashing with
+/// an explicitly caller-chosen count is unchanged.
+pub const MAX_VERIFY_ROUNDS: u32 = 2_000_000;
 /// Salt length in characters; 16 is the `$6$` maximum.
 pub const SALT_CHARS: usize = 16;
 /// Password byte cap, matching `helper::MAX_SECRET_BYTES`
@@ -366,7 +376,9 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// without an explicit `rounds=` (absent means the
 /// libxcrypt default of 5000). Anything malformed —
 /// including a locked (`!`-prefixed) entry, an out-of-range
-/// round count, or a hash field that is not exactly the
+/// round count (above [`MAX_VERIFY_ROUNDS`] included: the
+/// presented count is hostile input, not a work order), or
+/// a hash field that is not exactly the
 /// 86-character encoding — verifies as `false`, never as
 /// an error a caller could mistake for a match. The final
 /// comparison is constant-time over the encoded hash.
@@ -397,7 +409,7 @@ pub fn verify_password(password: &[u8], shadow_field: &str) -> bool {
         }
         None => (5_000, rest),
     };
-    if check_rounds(rounds).is_err() {
+    if check_rounds(rounds).is_err() || rounds > MAX_VERIFY_ROUNDS {
         return false;
     }
     let Some((salt, encoded)) = rest.split_once('$') else {
@@ -547,5 +559,20 @@ mod tests {
             // The plaintext never appears in the entry.
             assert!(!entry.contains("correct-horse"));
         }
+    }
+
+    #[test]
+    fn chief1241_verify_refuses_hostile_rounds_without_hashing() {
+        let encoded = "a".repeat(86);
+        // At the libxcrypt maximum and just past the verify
+        // bound: refused immediately (this test returning
+        // at all is the proof no hashing happened).
+        for rounds in [MAX_VERIFY_ROUNDS + 1, MAX_ROUNDS, u32::MAX] {
+            let field = format!("$6$rounds={rounds}$saltstring${encoded}");
+            assert!(!verify_password(b"Hello world!", &field), "rounds={rounds}");
+        }
+        // A real entry at ordinary rounds still verifies.
+        let field = hash_password_with_salt(b"Hello world!", b"saltstring", 5_000).unwrap();
+        assert!(verify_password(b"Hello world!", &field));
     }
 }

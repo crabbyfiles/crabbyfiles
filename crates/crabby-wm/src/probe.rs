@@ -61,7 +61,7 @@ pub struct DrmOutput {
     pub mode: Option<(u32, u32)>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct SessionProbe {
     pub kind: SessionKind,
     pub display: Option<String>,
@@ -69,6 +69,28 @@ pub struct SessionProbe {
     pub desktop: Option<String>,
     pub compositor: Option<String>,
     pub drm_outputs: Vec<DrmOutput>,
+}
+
+impl std::fmt::Debug for SessionProbe {
+    /// wm9: display/desktop/compositor are environment-
+    /// controlled text; a stray `{:?}` must not echo them
+    /// into a log. Kind and DRM outputs stay visible.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionProbe")
+            .field("kind", &self.kind)
+            .field("display", &self.display.as_ref().map(|_| "<redacted>"))
+            .field(
+                "wayland_display",
+                &self.wayland_display.as_ref().map(|_| "<redacted>"),
+            )
+            .field("desktop", &self.desktop.as_ref().map(|_| "<redacted>"))
+            .field(
+                "compositor",
+                &self.compositor.as_ref().map(|_| "<redacted>"),
+            )
+            .field("drm_outputs", &self.drm_outputs)
+            .finish()
+    }
 }
 
 impl SessionProbe {
@@ -90,8 +112,13 @@ impl SessionProbe {
                 parts.push(format!("compositor: {c}"));
             }
         }
-        let connected = self.drm_outputs.iter().filter(|o| o.connected).count();
-        if !self.drm_outputs.is_empty() {
+        // wm9: forged output lists are capped before the
+        // count scan, and an over-cap list says so instead
+        // of presenting a prefix count as exact.
+        if self.drm_outputs.len() > MAX_DRM_OUTPUTS {
+            parts.push("DRM outputs truncated".to_string());
+        } else if !self.drm_outputs.is_empty() {
+            let connected = self.drm_outputs.iter().filter(|o| o.connected).count();
             parts.push(format!("{connected} DRM output(s) connected"));
         }
         parts.join(" · ")
@@ -134,24 +161,58 @@ fn valid_x_display(s: &str) -> bool {
     if s.is_empty() || s.len() > 255 {
         return false;
     }
-    let Some((host, rest)) = s.split_once(':') else {
-        return false;
+    // wm9: the full X display grammar is
+    // [protocol/][host]:display[.screen] — `unix/:0`,
+    // `tcp/host:0` and `[::1]:0` are real displays the old
+    // host-only check classified as no session at all.
+    let (protocol, rest) = match s.split_once('/') {
+        Some((proto, rest)) if matches!(proto, "unix" | "tcp") => (Some(proto), rest),
+        Some(_) => return false,
+        None => (None, s),
     };
-    if rest.contains(':')
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-        || host.starts_with(['.', '-'])
-        || host.ends_with(['.', '-'])
-        || host.contains("..")
-    {
-        return false;
-    }
-    match rest.split_once('.') {
+    // Split host from :display, honouring a bracketed IPv6
+    // host (whose colons are not the display separator).
+    let (host, display_part) = if let Some(bracketed) = rest.strip_prefix('[') {
+        let Some((addr, tail)) = bracketed.split_once(']') else {
+            return false;
+        };
+        let Some(display) = tail.strip_prefix(':') else {
+            return false;
+        };
+        if addr.is_empty()
+            || !addr.contains(':')
+            || !addr
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+            || addr.contains(":::")
+        {
+            return false;
+        }
+        ("", display)
+    } else {
+        let Some((host, display)) = rest.split_once(':') else {
+            return false;
+        };
+        if display.contains(':')
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            || host.starts_with(['.', '-'])
+            || host.ends_with(['.', '-'])
+            || host.contains("..")
+            // tcp needs a host; unix may omit it.
+            || (protocol == Some("tcp") && host.is_empty())
+        {
+            return false;
+        }
+        (host, display)
+    };
+    let _ = host;
+    match display_part.split_once('.') {
         Some((display, screen)) => {
             !screen.contains('.') && canonical_number(display) && canonical_number(screen)
         }
-        None => canonical_number(rest),
+        None => canonical_number(display_part),
     }
 }
 
@@ -427,13 +488,27 @@ fn scan_compositor(proc_root: &Path) -> Option<String> {
 }
 
 fn scan_compositor_for_uid(proc_root: &Path, own_uid: Option<u32>) -> Option<String> {
+    scan_compositor_for_uid_capped(proc_root, own_uid, MAX_PROC_ENTRIES)
+}
+
+fn scan_compositor_for_uid_capped(
+    proc_root: &Path,
+    own_uid: Option<u32>,
+    cap: usize,
+) -> Option<String> {
     // Unknown own uid establishes nothing (wm5): without
     // it another user's compositor could be reported as
     // this session's.
     let own_uid = own_uid?;
     let mut found: Option<String> = None;
     let entries = std::fs::read_dir(proc_root).ok()?;
-    for entry in entries.flatten().take(MAX_PROC_ENTRIES) {
+    for (scanned, entry) in entries.flatten().enumerate() {
+        // wm9: past the cap the scan is truncated; a lone
+        // compositor in the prefix may have a distinct
+        // twin past it, so it is ambiguous, not definitive.
+        if scanned >= cap {
+            return None;
+        }
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
@@ -859,6 +934,109 @@ mod wm4_tests {
                 .map(|(bytes, _)| bytes.is_empty())
                 .unwrap_or(true));
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod wm9_tests {
+    use super::*;
+
+    #[test]
+    fn wm9_x_display_protocol_and_ipv6_forms() {
+        for good in [
+            ":0",
+            "unix/:0",
+            "unix/host:1.0",
+            "tcp/host.example:10.0",
+            "[::1]:0",
+            "tcp/[2001:db8::1]:2",
+        ] {
+            assert!(valid_x_display(good), "{good} rejected");
+        }
+        for bad in [
+            "evil/:0",
+            "tcp/:0",
+            "unix/:0:1",
+            "[::1]0",
+            "[]:0",
+            "[gggg]:0",
+            "[::1]:",
+            "host:0/evil",
+            "/:0",
+        ] {
+            assert!(!valid_x_display(bad), "{bad} accepted");
+        }
+    }
+
+    #[test]
+    fn wm9_debug_redacts_environment_text() {
+        let probe = SessionProbe {
+            kind: SessionKind::X11,
+            display: Some("secret-host:0".into()),
+            wayland_display: Some("secret-socket".into()),
+            desktop: Some("SecretDesktop".into()),
+            compositor: Some("SecretCompositor".into()),
+            drm_outputs: Vec::new(),
+        };
+        let out = format!("{probe:?}");
+        for secret in [
+            "secret-host",
+            "secret-socket",
+            "SecretDesktop",
+            "SecretCompositor",
+        ] {
+            assert!(!out.contains(secret), "Debug leaked {secret}: {out}");
+        }
+        assert!(out.contains("<redacted>"));
+    }
+
+    #[test]
+    fn wm9_summary_caps_forged_drm_outputs() {
+        let probe = SessionProbe {
+            kind: SessionKind::X11,
+            display: None,
+            wayland_display: None,
+            desktop: None,
+            compositor: None,
+            drm_outputs: (0..100_000)
+                .map(|i| DrmOutput {
+                    connector: format!("card0-X-{i}"),
+                    connected: true,
+                    mode: None,
+                })
+                .collect(),
+        };
+        let out = probe.summary();
+        assert!(out.contains("truncated"), "{out}");
+        assert!(!out.contains("100000"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wm9_compositor_scan_truncation_is_ambiguous() {
+        let root = std::env::temp_dir().join(format!(
+            "crabby-wm-probe-wm9-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        for pid in ["100", "101", "102"] {
+            let dir = root.join(pid);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("comm"), "sway\n").unwrap();
+        }
+        let own = owner_uid(&root);
+        // Within cap: the sole compositor is definitive.
+        assert_eq!(
+            scan_compositor_for_uid_capped(&root, own, 16).as_deref(),
+            Some("sway")
+        );
+        // Truncated scan: even a found compositor is not
+        // definitive — a distinct one may sit past the cap.
+        assert_eq!(scan_compositor_for_uid_capped(&root, own, 1), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

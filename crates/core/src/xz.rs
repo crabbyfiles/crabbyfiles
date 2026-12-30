@@ -14,11 +14,14 @@
 //! it is available raw via [`crate::lzma`].)
 
 use crate::archive::{crc32, ArchiveError, Result};
-use crate::lzma::{decode_lzma2, encode_lzma2, lzma2_dict_prop};
+use crate::lzma::{decode_lzma2_capped, encode_lzma2, lzma2_dict_prop};
 use crate::sha256::sha256;
 
 const MAGIC: [u8; 6] = [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00];
 const FILTER_DELTA: u64 = 0x03;
+/// Cumulative decoded-output cap across blocks and concatenated
+/// streams, mirroring the other single-file decoders.
+const MAX_OUTPUT: u64 = 4 << 30;
 const FILTER_LZMA2: u64 = 0x21;
 
 pub fn is_xz(data: &[u8]) -> bool {
@@ -150,16 +153,17 @@ struct Filter {
     props: Vec<u8>,
 }
 
-/// Apply one filter in the decoding direction. `expected` is the
-/// block uncompressed size when this filter produces the final block
-/// output and the size is known.
-fn apply_filter(filter: &Filter, input: &[u8], expected: Option<u64>) -> Result<(Vec<u8>, usize)> {
+/// Apply one filter in the decoding direction. `cap` is an upper
+/// bound on this filter's output (the tighter of the declared
+/// block uncompressed size and the remaining cumulative cap);
+/// exact-size verification happens on the final block output.
+fn apply_filter(filter: &Filter, input: &[u8], cap: u64) -> Result<(Vec<u8>, usize)> {
     match filter.id {
         FILTER_LZMA2 => {
             if filter.props.len() != 1 {
                 return Err(ArchiveError::Invalid("xz lzma2 filter properties"));
             }
-            decode_lzma2(input, Some(filter.props[0]), expected)
+            decode_lzma2_capped(input, Some(filter.props[0]), cap)
         }
         FILTER_DELTA => {
             if filter.props.len() != 1 {
@@ -184,7 +188,7 @@ struct BlockRecord {
 
 /// Decode one xz stream starting at `pos`; returns decoded bytes and
 /// the position just past the stream footer.
-fn decode_stream(data: &[u8], start: usize) -> Result<(Vec<u8>, usize)> {
+fn decode_stream(data: &[u8], start: usize, max_output: u64) -> Result<(Vec<u8>, usize)> {
     let mut cur = Cursor { data, pos: start };
     if cur.bytes(6)? != MAGIC {
         return Err(ArchiveError::Invalid("xz magic"));
@@ -261,18 +265,35 @@ fn decode_stream(data: &[u8], start: usize) -> Result<(Vec<u8>, usize)> {
             }
             None => available,
         };
-        // Decode filters in reverse listing order.
+        if uncompressed_size.is_some_and(|size| size > max_output.saturating_sub(out.len() as u64))
+        {
+            return Err(ArchiveError::LimitExceeded(
+                "xz output exceeds limit".to_string(),
+            ));
+        }
+        // Decode filters in reverse listing order. Every filter
+        // gets the tighter of the declared block uncompressed
+        // size and the remaining cumulative cap as an output
+        // upper bound, so an over-cap block is refused during
+        // decoding instead of after materializing against the
+        // decoder's multi-GiB default; the exact declared size
+        // is verified on the final block output below. (All
+        // supported filters are length-preserving or the
+        // compressor itself, so the bound is valid at each
+        // stage.)
+        let remaining_cap = max_output.saturating_sub(out.len() as u64);
+        let filter_cap = uncompressed_size
+            .map(|size| size.min(remaining_cap))
+            .unwrap_or(remaining_cap);
         let mut current: Vec<u8> = Vec::new();
         let mut consumed = 0usize;
         for (i, filter) in filters.iter().rev().enumerate() {
-            let is_final = i == filters.len() - 1;
-            let expected = if is_final { uncompressed_size } else { None };
             if i == 0 {
-                let (decoded, used) = apply_filter(filter, input, expected)?;
+                let (decoded, used) = apply_filter(filter, input, filter_cap)?;
                 current = decoded;
                 consumed = used;
             } else {
-                let (decoded, _) = apply_filter(filter, &current, expected)?;
+                let (decoded, _) = apply_filter(filter, &current, filter_cap)?;
                 current = decoded;
             }
         }
@@ -293,6 +314,11 @@ fn decode_stream(data: &[u8], start: usize) -> Result<(Vec<u8>, usize)> {
         let padding = (4 - (consumed % 4)) % 4;
         if cur.bytes(padding)?.iter().any(|&b| b != 0) {
             return Err(ArchiveError::Invalid("xz block padding nonzero"));
+        }
+        if current.len() as u64 > remaining_cap {
+            return Err(ArchiveError::LimitExceeded(
+                "xz output exceeds limit".to_string(),
+            ));
         }
         let stored_check = cur.bytes(check.size())?;
         check.verify(&current, stored_check)?;
@@ -352,13 +378,21 @@ fn decode_stream(data: &[u8], start: usize) -> Result<(Vec<u8>, usize)> {
 /// Decode an xz file: one or more concatenated streams separated by
 /// stream padding (zero bytes, multiple of four).
 pub fn decode_xz(data: &[u8]) -> Result<Vec<u8>> {
+    decode_xz_capped(data, MAX_OUTPUT)
+}
+
+/// [`decode_xz`] with a cumulative output cap enforced across
+/// blocks and concatenated streams (a declared block size past
+/// the remaining cap refuses before that block decodes).
+pub fn decode_xz_capped(data: &[u8], max_output: u64) -> Result<Vec<u8>> {
     if !is_xz(data) {
         return Err(ArchiveError::Invalid("not an xz stream"));
     }
     let mut out = Vec::new();
     let mut pos = 0;
     while pos < data.len() {
-        let (decoded, next) = decode_stream(data, pos)?;
+        let remaining = max_output.saturating_sub(out.len() as u64);
+        let (decoded, next) = decode_stream(data, pos, remaining)?;
         out.extend_from_slice(&decoded);
         pos = next;
         // Stream padding.
@@ -594,5 +628,25 @@ mod tests {
         let mut bad = data.clone();
         bad.extend_from_slice(b"junk");
         assert!(decode_xz(&bad).is_err());
+    }
+
+    #[test]
+    fn chief1011_xz_cumulative_cap() {
+        let one = encode_xz(b"hello hello hello", 1 << 20, true).unwrap();
+        assert_eq!(decode_xz_capped(&one, 17).unwrap(), b"hello hello hello");
+        assert!(decode_xz_capped(&one, 16).is_err());
+        let mut two = one.clone();
+        two.extend_from_slice(&one);
+        assert!(decode_xz_capped(&two, 20).is_err());
+        assert_eq!(decode_xz_capped(&two, 34).unwrap().len(), 34);
+    }
+
+    #[test]
+    fn chief1111_xz_cap_binds_unknown_size_block() {
+        // Capped decode refuses past the cap even though the
+        // block's declared sizes are not trusted to do it.
+        let data = encode_xz(&vec![b'x'; 100_000], 1 << 20, true).unwrap();
+        assert!(decode_xz_capped(&data, 99_999).is_err());
+        assert_eq!(decode_xz_capped(&data, 100_000).unwrap().len(), 100_000);
     }
 }

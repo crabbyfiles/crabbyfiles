@@ -78,7 +78,6 @@ const MAX_LIST_JOIN: usize = 16;
 /// a closed pipe (`--list-windows | head -1`) is a clean
 /// exit, not a panic. `println!` panics on EPIPE.
 fn emit_line(w: &mut dyn std::io::Write, text: &str) {
-    use std::io::Write as _;
     let _ = writeln!(w, "{text}");
 }
 
@@ -121,10 +120,12 @@ struct ConfirmClose {
     id: u64,
     title: String,
     app: String,
-    expires_at_unix: i64,
+    /// Monotonic deadline: a wall-clock set-back must not
+    /// extend a close confirmation past its TTL.
+    expires_at: std::time::Instant,
 }
 
-const CONFIRM_CLOSE_TTL_SECS: i64 = 120;
+const CONFIRM_CLOSE_TTL_SECS: u64 = 120;
 
 /// Tile window for the Alt-Tab switcher: `tiles` entries
 /// around `index`, so the selection is always visible even
@@ -136,6 +137,17 @@ fn alt_tab_window(order_len: usize, index: usize, tiles: usize) -> (usize, usize
     let index = index.min(order_len - 1);
     let start = index.saturating_sub(tiles / 2).min(order_len - tiles);
     (start, start + tiles)
+}
+
+/// Workspace rows that fit the sidebar budget (48px each),
+/// at least one: rows past the budget were drawn (and hit-
+/// registered) over the layout/view/probe sections and the
+/// status bar, so invisible rows stayed clickable.
+fn capped_sidebar_rows(total: usize, budget_px: f32) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    ((budget_px / 48.0).floor() as usize).clamp(1, total)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -318,7 +330,7 @@ impl App {
                 id,
                 title: win.title.clone(),
                 app: win.app.clone(),
-                expires_at_unix: crabby_wm::now_unix() + CONFIRM_CLOSE_TTL_SECS,
+                expires_at: std::time::Instant::now() + Duration::from_secs(CONFIRM_CLOSE_TTL_SECS),
             });
         }
     }
@@ -330,7 +342,7 @@ impl App {
         let Some(confirm) = &self.confirm_close else {
             return false;
         };
-        let valid = crabby_wm::now_unix() <= confirm.expires_at_unix
+        let valid = std::time::Instant::now() <= confirm.expires_at
             && self
                 .wm
                 .window(confirm.id)
@@ -384,13 +396,18 @@ impl App {
 
     fn commit_alt_tab(&mut self) {
         if let Some(session) = self.alt_tab.take() {
-            if let Some(id) = self.wm.alt_tab_commit(&session) {
-                let title = self
-                    .wm
-                    .window(id)
-                    .map(|w| clean_label(&w.title))
-                    .unwrap_or_default();
-                self.status = format!("Switched to model window {title} (model only).");
+            match self.wm.alt_tab_commit(&session) {
+                Some(id) => {
+                    let title = self
+                        .wm
+                        .window(id)
+                        .map(|w| clean_label(&w.title))
+                        .unwrap_or_default();
+                    self.status = format!("Switched to model window {title} (model only).");
+                }
+                None => {
+                    self.status = "Alt-Tab: no model window to switch to; focus unchanged.".into();
+                }
             }
         }
         self.view = View::Tiling;
@@ -431,6 +448,16 @@ impl App {
             }
             return;
         }
+        // The switcher is modal over the canvas: any other
+        // control (sidebar, layout, window actions) cancels
+        // the session instead of leaving it stale behind the
+        // new state for a later Enter to commit.
+        if self.alt_tab.is_some() && !id.starts_with("win:") {
+            self.alt_tab = None;
+            if self.view == View::AltTab {
+                self.view = View::Tiling;
+            }
+        }
         if let Some(name) = id.strip_prefix("theme:") {
             if let Some(k) = chrome::theme_from_str(name) {
                 self.kind = k;
@@ -438,19 +465,28 @@ impl App {
             }
             return;
         }
-        if let Some(n) = id.strip_prefix("ws:") {
+        // Overview cards use `ws-card:`: sharing `ws:` with
+        // the sidebar row made the card's hit a duplicate
+        // registration, so overview cards were dead clicks.
+        if let Some(n) = id
+            .strip_prefix("ws-card:")
+            .or_else(|| id.strip_prefix("ws:"))
+        {
             if let Some(ws) = canonical_hit_id(n) {
                 let primary = self.primary_id();
-                if self.wm.switch_workspace(primary, ws).is_ok() {
-                    let name = self
-                        .wm
-                        .workspace(ws)
-                        .map(|w| clean_label(&w.name))
-                        .unwrap_or_default();
-                    self.status = format!(
-                        "Model workspace {name} shown on the primary display (model only)."
-                    );
-                    self.view = View::Tiling;
+                match self.wm.switch_workspace(primary, ws) {
+                    Ok(()) => {
+                        let name = self
+                            .wm
+                            .workspace(ws)
+                            .map(|w| clean_label(&w.name))
+                            .unwrap_or_default();
+                        self.status = format!(
+                            "Model workspace {name} shown on the primary display (model only)."
+                        );
+                        self.view = View::Tiling;
+                    }
+                    Err(e) => self.status = clean_label(&e),
                 }
             }
             return;
@@ -458,8 +494,12 @@ impl App {
         if let Some(n) = id.strip_prefix("layout:") {
             if let Some(layout) = LayoutKind::from_label(n) {
                 let ws = self.active_workspace();
-                if self.wm.set_layout(ws, layout).is_ok() {
-                    self.status = format!("Layout: {} (model windows reflowed).", layout.label());
+                match self.wm.set_layout(ws, layout) {
+                    Ok(()) => {
+                        self.status =
+                            format!("Layout: {} (model windows reflowed).", layout.label());
+                    }
+                    Err(e) => self.status = clean_label(&e),
                 }
             }
             return;
@@ -499,6 +539,8 @@ impl App {
                         .map(|w| clean_label(&w.title))
                         .unwrap_or_default();
                     self.status = format!("Focused model window {title} (model only).");
+                } else {
+                    self.status = "That model window cannot be focused now.".into();
                 }
             }
             return;
@@ -547,12 +589,17 @@ impl App {
                         .wm
                         .window(wid)
                         .is_some_and(|w| w.placement == Placement::Floating);
-                    let _ = self.wm.set_floating(wid, !floating);
-                    self.status = if floating {
-                        "Model window returned to the tiling layout.".into()
-                    } else {
-                        "Model window is floating now; model tiles reflowed around it.".into()
-                    };
+                    match self.wm.set_floating(wid, !floating) {
+                        Ok(()) => {
+                            self.status = if floating {
+                                "Model window returned to the tiling layout.".into()
+                            } else {
+                                "Model window is floating now; model tiles reflowed around it."
+                                    .into()
+                            };
+                        }
+                        Err(e) => self.status = clean_label(&e),
+                    }
                 }
             }
             "act:min" => self.with_focused(
@@ -599,8 +646,18 @@ impl App {
             "act:newws" => match self.wm.create_workspace("") {
                 Ok(ws) => {
                     let primary = self.primary_id();
-                    let _ = self.wm.switch_workspace(primary, ws);
-                    self.status = "New model workspace created and shown (model only).".into();
+                    match self.wm.switch_workspace(primary, ws) {
+                        Ok(()) => {
+                            self.status =
+                                "New model workspace created and shown (model only).".into();
+                        }
+                        Err(e) => {
+                            self.status = format!(
+                                "New model workspace created but not shown: {}",
+                                clean_label(&e)
+                            );
+                        }
+                    }
                 }
                 Err(e) => self.status = clean_label(&e),
             },
@@ -653,10 +710,21 @@ impl App {
                     self.status = "Alt-Tab cancelled; focus unchanged.".into();
                 }
             }
-            PKey::Left => self.focus_dir(Direction::Left),
-            PKey::Right => self.focus_dir(Direction::Right),
-            PKey::Up => self.focus_dir(Direction::Up),
-            PKey::Down => self.focus_dir(Direction::Down),
+            // Modified arrows are host chords (word nav,
+            // workspace switching), not focus moves; and
+            // arrows must not move focus behind the switcher.
+            PKey::Left if !alt && !ctrl && !meta && self.alt_tab.is_none() => {
+                self.focus_dir(Direction::Left)
+            }
+            PKey::Right if !alt && !ctrl && !meta && self.alt_tab.is_none() => {
+                self.focus_dir(Direction::Right)
+            }
+            PKey::Up if !alt && !ctrl && !meta && self.alt_tab.is_none() => {
+                self.focus_dir(Direction::Up)
+            }
+            PKey::Down if !alt && !ctrl && !meta && self.alt_tab.is_none() => {
+                self.focus_dir(Direction::Down)
+            }
             // Char actions are unmodified keys only:
             // Ctrl/Meta/Alt chords belong to the host
             // session, not to this model surface.
@@ -1043,7 +1111,15 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32, pal: &Pal, 
     app.hits.push(new_r, "act:newws");
     y += 26.0;
     let active = app.active_workspace();
-    for ws in app.wm.workspaces.clone() {
+    // Reserve room for layout/view/policy/probe below.
+    let budget =
+        h - chrome::status_h() - 14.0 - y - (6.0 + 22.0 + 86.0 + 22.0 + 90.0 + 48.0 + 60.0);
+    let total_ws = app.wm.workspaces.len();
+    let mut shown_ws = capped_sidebar_rows(total_ws, budget);
+    if shown_ws < total_ws && shown_ws > 1 {
+        shown_ws -= 1; // room for the "+N more" note
+    }
+    for ws in app.wm.workspaces.clone().into_iter().take(shown_ws) {
         let row = Rect::new(x, y, w, 42.0);
         let is_active = ws.id == active;
         let shown_elsewhere = app
@@ -1083,6 +1159,17 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32, pal: &Pal, 
         );
         app.hits.push(row, format!("ws:{}", ws.id));
         y += 48.0;
+    }
+    if total_ws > shown_ws {
+        text.draw(
+            p,
+            &format!("+{} more workspace(s) in Overview", total_ws - shown_ws),
+            x + 12.0,
+            y + 14.0,
+            11.0,
+            muted,
+        );
+        y += 20.0;
     }
 
     y += 6.0;
@@ -1479,7 +1566,7 @@ fn draw_overview(app: &mut App, text: &Text, p: &mut Painter, area: Rect, pal: &
             let r = map_rect(win.rect, work, preview.inset(6.0, 6.0, 6.0, 6.0));
             draw_mini_window(app, text, p, win, r, pal, glass, false);
         }
-        app.hits.push(card, format!("ws:{}", ws.id));
+        app.hits.push(card, format!("ws-card:{}", ws.id));
     }
 }
 
@@ -1776,9 +1863,22 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     pal.muted,
                 );
                 let mut cx = main_x + 112.0;
-                for win in &minimized {
+                for (i, win) in minimized.iter().enumerate() {
                     let label = text.fit(&clean_label(&win.title), 12.0, 220.0);
                     let cw = text.width(&label, 12.0) + 26.0;
+                    // Chips past the main column were drawn
+                    // off-window with unreachable hits.
+                    if cx + cw > main_x + main_w {
+                        text.draw(
+                            &mut p,
+                            &format!("+{} more", minimized.len() - i),
+                            cx,
+                            strip_y + 17.5,
+                            12.0,
+                            pal.muted,
+                        );
+                        break;
+                    }
                     let chip = Rect::new(cx, strip_y, cw, 26.0);
                     p.rounded_rect(chip, 13.0, pal.chip);
                     p.border(chip, 13.0, 1.0, pal.border);
@@ -2321,13 +2421,13 @@ fn run_wayland_list_windows() -> i32 {
                     clean_label(out.name.as_deref().unwrap_or("(unnamed)"))
                 );
             }
-            let output_index: std::collections::HashMap<u32, usize> = snap
-                .outputs
-                .iter()
-                .take(MAX_LIST_ROWS)
-                .enumerate()
-                .map(|(i, o)| (o.id, i))
-                .collect();
+            // First printed row wins for a duplicated output
+            // id; `collect` mapped to the last twin.
+            let mut output_index: std::collections::HashMap<u32, usize> =
+                std::collections::HashMap::new();
+            for (i, o) in snap.outputs.iter().take(MAX_LIST_ROWS).enumerate() {
+                output_index.entry(o.id).or_insert(i);
+            }
             for (i, top) in snap.toplevels.iter().take(MAX_LIST_ROWS).enumerate() {
                 let mut flags = Vec::new();
                 if top.activated {
@@ -3101,6 +3201,28 @@ fn write_render_png(path: &std::path::Path, png: &[u8]) -> std::io::Result<()> {
     Err(last_err.unwrap_or_else(|| std::io::Error::other("could not create temp render file")))
 }
 
+/// Unknown `CRABBY_WM_*` env name (a typo must not silently
+/// launch the GUI). Byte-prefix check so a non-UTF-8 name
+/// with the prefix is not silently ignored either; the raw
+/// name is never echoed (it may carry a pasted secret).
+fn is_unknown_wm_env(name: &std::ffi::OsStr) -> bool {
+    const KNOWN_WM_ENV: [&str; 5] = [
+        "CRABBY_WM_THEME",
+        "CRABBY_WM_VIEW",
+        "CRABBY_WM_RENDER",
+        "CRABBY_WM_EWMH_CONTROL",
+        "CRABBY_WM_WAYLAND_CONTROL",
+    ];
+    #[cfg(unix)]
+    let has_prefix = {
+        use std::os::unix::ffi::OsStrExt;
+        name.as_bytes().starts_with(b"CRABBY_WM_")
+    };
+    #[cfg(not(unix))]
+    let has_prefix = name.to_str().is_some_and(|n| n.starts_with("CRABBY_WM_"));
+    has_prefix && !KNOWN_WM_ENV.iter().any(|k| name == *k)
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -3119,22 +3241,10 @@ fn main() {
     // Unknown CRABBY_WM_* names are usage errors (wm5):
     // a typo like CRABBY_WM_RENDR must not silently launch
     // the GUI instead of rendering.
-    const KNOWN_WM_ENV: [&str; 5] = [
-        "CRABBY_WM_THEME",
-        "CRABBY_WM_VIEW",
-        "CRABBY_WM_RENDER",
-        "CRABBY_WM_EWMH_CONTROL",
-        "CRABBY_WM_WAYLAND_CONTROL",
-    ];
     for (name, _) in std::env::vars_os() {
-        if let Some(name) = name.to_str() {
-            if name.starts_with("CRABBY_WM_") && !KNOWN_WM_ENV.contains(&name) {
-                errln!(
-                    "crabby-wm: unknown environment variable {}",
-                    clean_label(name)
-                );
-                std::process::exit(2);
-            }
+        if is_unknown_wm_env(&name) {
+            errln!("crabby-wm: unknown CRABBY_WM_* environment variable (name not echoed)");
+            std::process::exit(2);
         }
     }
     // Validate all CRABBY_WM_* env before dispatching any
@@ -3313,14 +3423,39 @@ fn main() {
             _ => {}
         }
         if dirty {
-            let scale = window.scale_factor();
-            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+            let (pw, ph, scale) = framebuffer_geometry(w, h, window.scale_factor());
+            let mut fb = Framebuffer::new(pw, ph);
             draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
             dirty = false;
         }
     }
+}
+
+/// Physical framebuffer geometry for a logical window
+/// size and platform scale factor (chief1141, mirroring
+/// crabby-lock): a non-finite/non-positive scale falls
+/// back to 1.0, and the effective scale is capped so
+/// each physical dimension is at most 16384 and the
+/// total at most 64M pixels, whatever the window/scale
+/// claim — the raw cast allocated an unbounded
+/// framebuffer (or a 0-sized one for NaN scale).
+fn framebuffer_geometry(w: u32, h: u32, scale: f32) -> (u32, u32, f32) {
+    const MAX_DIM: f64 = 16384.0;
+    const MAX_PIXELS: f64 = 64.0 * 1024.0 * 1024.0;
+    let scale = if scale.is_finite() && scale > 0.0 {
+        f64::from(scale)
+    } else {
+        1.0
+    };
+    let (lw, lh) = (f64::from(w.max(1)), f64::from(h.max(1)));
+    let cap = (MAX_DIM / lw)
+        .min(MAX_DIM / lh)
+        .min((MAX_PIXELS / (lw * lh)).sqrt());
+    let scale = scale.min(cap);
+    let pw = ((lw * scale) as u32).clamp(1, MAX_DIM as u32);
+    let ph = ((lh * scale) as u32).clamp(1, MAX_DIM as u32);
+    (pw, ph, scale as f32)
 }
 
 #[cfg(test)]
@@ -3329,6 +3464,34 @@ mod cli_tests {
 
     fn parse(argv: &[&str]) -> Result<Args, String> {
         parse_args_from(argv.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn chief1141_framebuffer_geometry_validates_scale_and_clamps() {
+        assert_eq!(framebuffer_geometry(1280, 820, 2.0), (2560, 1640, 2.0));
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -2.0] {
+            assert_eq!(
+                framebuffer_geometry(1280, 820, bad),
+                (1280, 820, 1.0),
+                "scale {bad}"
+            );
+        }
+        for (w, h, scale) in [
+            (1280, 820, 1.0e30),
+            (u32::MAX, u32::MAX, 1.0),
+            (100_000, 100_000, 4.0),
+            (0, 0, 2.0),
+            (1, u32::MAX, 8.0),
+        ] {
+            let (pw, ph, eff) = framebuffer_geometry(w, h, scale);
+            assert!((1..=16384).contains(&pw), "{w}x{h}@{scale} -> {pw}x{ph}");
+            assert!((1..=16384).contains(&ph), "{w}x{h}@{scale} -> {pw}x{ph}");
+            assert!(
+                u64::from(pw) * u64::from(ph) <= 64 * 1024 * 1024,
+                "{w}x{h}@{scale} -> {pw}x{ph}"
+            );
+            assert!(eff.is_finite() && eff > 0.0, "{w}x{h}@{scale} eff {eff}");
+        }
     }
 
     #[test]
@@ -3664,7 +3827,8 @@ mod wm3_tests {
         assert!(app.wm.window(id).is_some() && app.confirm_close.is_none());
         // Expired: cancel, no close.
         app.arm_close(id);
-        app.confirm_close.as_mut().unwrap().expires_at_unix = crabby_wm::now_unix() - 1;
+        app.confirm_close.as_mut().unwrap().expires_at =
+            std::time::Instant::now() - Duration::from_secs(1);
         app.activate("dialog:confirm");
         assert!(app.wm.window(id).is_some() && app.confirm_close.is_none());
         // Fresh arm + plain Enter closes.
@@ -3959,5 +4123,58 @@ mod wm5_tests {
         assert!(resolve_env(&args, get(&[("CRABBY_WM_VIEW", "bogus")])).is_err());
         assert!(resolve_env(&args, get(&[("CRABBY_WM_RENDER", "")])).is_err());
         assert!(resolve_env(&args, get(&[("CRABBY_WM_THEME", "light")])).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod wm_depth_d_tests {
+    use super::*;
+
+    #[test]
+    fn wm_depth_d_overview_card_and_alt_tab_stale_and_arrow_chords() {
+        let mut app = App::new_demo(ThemeKind::Light, View::Overview, false);
+        let start = app.active_workspace();
+        let other = app
+            .wm
+            .workspaces
+            .iter()
+            .map(|w| w.id)
+            .find(|id| *id != start)
+            .unwrap();
+        // Overview card hit id (distinct from the sidebar
+        // row's `ws:` registration) switches workspace.
+        app.activate(&format!("ws-card:{other}"));
+        assert_eq!(app.active_workspace(), other);
+        // A sidebar/control action cancels a live switcher
+        // instead of leaving it for a later Enter to commit.
+        app.begin_alt_tab();
+        assert!(app.alt_tab.is_some());
+        app.activate(&format!("ws:{start}"));
+        assert!(app.alt_tab.is_none(), "stale switcher survived ws switch");
+        let focused = app.wm.focused;
+        app.key(PKey::Enter, false, false, false, false);
+        assert_eq!(app.wm.focused, focused);
+        // Modified arrows are host chords, not focus moves.
+        app.key(PKey::Right, false, false, true, false);
+        assert_eq!(app.wm.focused, focused);
+        app.key(PKey::Right, false, true, false, false);
+        assert_eq!(app.wm.focused, focused);
+    }
+
+    #[test]
+    fn wm_depth_d_sidebar_rows_capped_and_unknown_env() {
+        assert_eq!(capped_sidebar_rows(12, 48.0 * 3.0), 3);
+        assert_eq!(capped_sidebar_rows(12, 0.0), 1);
+        assert_eq!(capped_sidebar_rows(2, 48.0 * 10.0), 2);
+        assert_eq!(capped_sidebar_rows(0, 100.0), 0);
+        assert!(!is_unknown_wm_env(std::ffi::OsStr::new("CRABBY_WM_THEME")));
+        assert!(is_unknown_wm_env(std::ffi::OsStr::new("CRABBY_WM_RENDR")));
+        assert!(!is_unknown_wm_env(std::ffi::OsStr::new("HOME")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bad = std::ffi::OsString::from_vec(b"CRABBY_WM_\xff".to_vec());
+            assert!(is_unknown_wm_env(&bad));
+        }
     }
 }

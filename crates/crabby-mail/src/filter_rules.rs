@@ -1166,6 +1166,20 @@ impl FilterRuleSet {
     /// report as not simulated). Nothing is mutated.
     pub fn evaluate(&self, msg: &Message, folders: &[Folder]) -> FilterEvaluation {
         let diagnostics = self.validate();
+        self.evaluate_with_diagnostics(msg, folders, &diagnostics)
+    }
+
+    /// [`FilterRuleSet::evaluate`] with validation already
+    /// done. Validation includes cross-rule conflict
+    /// analysis (rules^2 x conditions^2); re-running it per
+    /// message made a bounded batch pay it thousands of
+    /// times for an unchanged rule set.
+    fn evaluate_with_diagnostics(
+        &self,
+        msg: &Message,
+        folders: &[Folder],
+        diagnostics: &[RuleDiagnostic],
+    ) -> FilterEvaluation {
         // Set-level errors (no rule id, e.g. too many rules)
         // stop the whole set: an over-limit set runs nothing
         // rather than silently running past its bound.
@@ -1326,11 +1340,12 @@ impl FilterRuleSet {
         folders: &[Folder],
     ) -> (Vec<FilterEvaluation>, bool) {
         let truncated = messages.len() > MAX_BATCH_MESSAGES;
+        let diagnostics = self.validate();
         (
             messages
                 .iter()
                 .take(MAX_BATCH_MESSAGES)
-                .map(|m| self.evaluate(m, folders))
+                .map(|m| self.evaluate_with_diagnostics(m, folders, &diagnostics))
                 .collect(),
             truncated,
         )
@@ -1599,9 +1614,20 @@ impl FilterRuleSet {
                 format!("too many rules (max {MAX_FILTER_RULES})"),
             ));
         }
+        // Analysis is bounded to the caps: a crafted
+        // persisted set can hold unbounded rules /
+        // conditions / actions (store decode does not cap
+        // them), and analysing all of them made validate()
+        // quadratic (rule pairs x condition pairs) with an
+        // unbounded diagnostics vector. Past-cap rules /
+        // conditions / actions already carry their cap
+        // error, and a set-level error stops evaluation
+        // entirely, so deeper analysis of the excess
+        // cannot change any verdict.
+        let analysed_rules = &self.rules[..self.rules.len().min(MAX_FILTER_RULES)];
         let mut ids = std::collections::HashSet::new();
         let mut names = std::collections::HashSet::new();
-        for rule in &self.rules {
+        for rule in analysed_rules {
             let id = rule.id.as_str();
             if id.trim().is_empty() || id.chars().count() > 128 {
                 out.push(RuleDiagnostic::error(
@@ -1649,12 +1675,15 @@ impl FilterRuleSet {
                     format!("too many actions (max {MAX_FILTER_ACTIONS})"),
                 ));
             }
-            for cond in &rule.conditions {
+            let analysed_conditions =
+                &rule.conditions[..rule.conditions.len().min(MAX_FILTER_CONDITIONS)];
+            let analysed_actions = &rule.actions[..rule.actions.len().min(MAX_FILTER_ACTIONS)];
+            for cond in analysed_conditions {
                 validate_condition(cond, id, 0, &mut out);
             }
             // Duplicate conditions/actions.
-            for (i, c) in rule.conditions.iter().enumerate() {
-                if rule.conditions[..i]
+            for (i, c) in analysed_conditions.iter().enumerate() {
+                if analysed_conditions[..i]
                     .iter()
                     .any(|prev| conditions_equivalent(prev, c))
                 {
@@ -1664,8 +1693,8 @@ impl FilterRuleSet {
                     ));
                 }
             }
-            for (i, a) in rule.actions.iter().enumerate() {
-                if rule.actions[..i]
+            for (i, a) in analysed_actions.iter().enumerate() {
+                if analysed_actions[..i]
                     .iter()
                     .any(|prev| actions_equivalent(prev, a))
                 {
@@ -1674,7 +1703,7 @@ impl FilterRuleSet {
                         format!("duplicate action: {}", a.describe()),
                     ));
                 }
-                for b in &rule.actions[..i] {
+                for b in &analysed_actions[..i] {
                     if let Some(what) = contradictory_actions(a, b) {
                         out.push(RuleDiagnostic::warning(
                             Some(id),
@@ -1686,7 +1715,7 @@ impl FilterRuleSet {
                 }
             }
             // Action payload checks.
-            for action in &rule.actions {
+            for action in analysed_actions {
                 match action {
                     FilterAction::Tag(t) | FilterAction::RemoveTag(t) => {
                         if t.trim().is_empty()
@@ -1717,7 +1746,7 @@ impl FilterRuleSet {
                             ));
                         }
                         let mut seen_to = std::collections::HashSet::new();
-                        for addr in to {
+                        for addr in &to[..to.len().min(MAX_FORWARD_RECIPIENTS)] {
                             if !seen_to.insert(fold_case(addr.trim())) {
                                 out.push(RuleDiagnostic::warning(
                                     Some(id),
@@ -1766,7 +1795,7 @@ impl FilterRuleSet {
                 let mut date_hi = i64::MAX;
                 let mut auth_missing = false;
                 let mut auth_present = false;
-                for c in &rule.conditions {
+                for c in analysed_conditions {
                     match c {
                         FilterCondition::SizeAtLeast(n) => size_lo = size_lo.max(*n),
                         FilterCondition::SizeAtMost(n) => size_hi = size_hi.min(*n),
@@ -1828,7 +1857,7 @@ impl FilterRuleSet {
                     }),
                 ];
                 for (field, pick) in bool_fields {
-                    let values: Vec<bool> = rule.conditions.iter().filter_map(pick).collect();
+                    let values: Vec<bool> = analysed_conditions.iter().filter_map(pick).collect();
                     if values.contains(&true) && values.contains(&false) {
                         out.push(RuleDiagnostic::warning(
                             Some(id),
@@ -1836,8 +1865,7 @@ impl FilterRuleSet {
                         ));
                     }
                 }
-                let verdicts: Vec<AuthVerdict> = rule
-                    .conditions
+                let verdicts: Vec<AuthVerdict> = analysed_conditions
                     .iter()
                     .filter_map(|c| match c {
                         FilterCondition::AuthVerdictIs(v) => Some(*v),
@@ -1850,11 +1878,10 @@ impl FilterRuleSet {
                         "auth verdict conditions contradict; rule can never match",
                     ));
                 }
-                let no_attachment = rule
-                    .conditions
+                let no_attachment = analysed_conditions
                     .iter()
                     .any(|c| matches!(c, FilterCondition::HasAttachment(false)));
-                let attachment_detail = rule.conditions.iter().any(|c| {
+                let attachment_detail = analysed_conditions.iter().any(|c| {
                     matches!(
                         c,
                         FilterCondition::AttachmentName(_)
@@ -1862,12 +1889,10 @@ impl FilterRuleSet {
                             | FilterCondition::AttachmentSizeAtLeast(_)
                     ) || matches!(c, FilterCondition::AttachmentCountAtLeast(n) if *n >= 1)
                 });
-                let wants_attachment = rule
-                    .conditions
+                let wants_attachment = analysed_conditions
                     .iter()
                     .any(|c| matches!(c, FilterCondition::HasAttachment(true)));
-                let zero_attachments = rule
-                    .conditions
+                let zero_attachments = analysed_conditions
                     .iter()
                     .any(|c| matches!(c, FilterCondition::AttachmentCountAtMost(0)));
                 if (no_attachment && attachment_detail) || (wants_attachment && zero_attachments) {
@@ -1876,10 +1901,9 @@ impl FilterRuleSet {
                         "attachment conditions contradict; rule can never match",
                     ));
                 }
-                for c in &rule.conditions {
+                for c in analysed_conditions {
                     if let FilterCondition::Not(inner) = c {
-                        if rule
-                            .conditions
+                        if analysed_conditions
                             .iter()
                             .any(|other| conditions_equivalent(other, inner))
                         {
@@ -1908,7 +1932,12 @@ impl FilterRuleSet {
             .filter(|d| d.severity == DiagnosticSeverity::Error)
             .filter_map(|d| d.rule_id.clone())
             .collect();
-        let ordered = self.ordered();
+        // Cross-rule analysis over the analysed slice
+        // only (see the cap note above): ordered() would
+        // sort and pair-check every crafted rule.
+        let mut ordered: Vec<&FilterRule> = analysed_rules.iter().collect();
+        // Same stable priority order as ordered().
+        ordered.sort_by_key(|r| r.priority);
         for (i, a) in ordered.iter().enumerate() {
             if !a.enabled || error_ids.contains(&a.id) {
                 continue;
@@ -2064,11 +2093,22 @@ impl FilterRuleSet {
         message_id: &str,
         options: ApplyOptions,
     ) -> Result<ApplyReport, String> {
+        let diagnostics = self.validate();
+        self.apply_with_diagnostics(store, message_id, options, &diagnostics)
+    }
+
+    fn apply_with_diagnostics(
+        &self,
+        store: &mut MailStore,
+        message_id: &str,
+        options: ApplyOptions,
+        diagnostics: &[RuleDiagnostic],
+    ) -> Result<ApplyReport, String> {
         let msg = store
             .message(message_id)
             .cloned()
             .ok_or_else(|| format!("no message with id {message_id}"))?;
-        let evaluation = self.evaluate(&msg, &store.folders);
+        let evaluation = self.evaluate_with_diagnostics(&msg, &store.folders, diagnostics);
         let mut report = ApplyReport {
             forward_plans: evaluation.forward_plans.clone(),
             evaluation,
@@ -2195,8 +2235,9 @@ impl FilterRuleSet {
             .collect();
         let mut touched = 0;
         let mut lines = Vec::new();
+        let diagnostics = self.validate();
         for id in ids {
-            if let Ok(report) = self.apply(store, &id, options) {
+            if let Ok(report) = self.apply_with_diagnostics(store, &id, options, &diagnostics) {
                 if !report.evaluation.matched_rule_ids.is_empty() {
                     touched += 1;
                     lines.extend(report.executed);
@@ -2954,6 +2995,36 @@ mod tests {
             actions: acts,
             ..FilterRule::new(id, id)
         }
+    }
+
+    #[test]
+    fn chief1111_validate_bounded_on_crafted_oversize_set() {
+        // Crafted persisted set far past every cap:
+        // validate() must stay bounded (cap errors only,
+        // no rule-pair / condition-pair blowup, no
+        // unbounded diagnostics).
+        let rules: Vec<FilterRule> = (0..5000)
+            .map(|i| {
+                rule(
+                    &format!("r{i}"),
+                    10,
+                    vec![FilterCondition::IsUnread(true); 500],
+                    vec![FilterAction::MarkRead; 100],
+                )
+            })
+            .collect();
+        let set = FilterRuleSet::new(rules);
+        let diags = set.validate();
+        assert!(
+            diags.iter().any(|d| d.message.contains("too many rules")),
+            "{diags:?}"
+        );
+        // Diagnostics bounded by analysed caps, not by the
+        // crafted counts (5000 rules x 500 conditions).
+        assert!(diags.len() < 100_000, "{}", diags.len());
+        // A set-level error still stops evaluation.
+        let eval = set.evaluate(&msg(), &[]);
+        assert!(eval.matched_rule_ids.is_empty());
     }
 
     #[test]

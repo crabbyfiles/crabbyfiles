@@ -2,7 +2,12 @@
 //! readout with display-manager filtering, XDG desktop-session
 //! discovery, masked password/PIN entry with lockout/backoff,
 //! power-menu plan+confirm, language/keyboard picker model,
-//! accessibility settings) and a read-only semantic agent API.
+//! accessibility settings) and a read-only semantic agent API
+//! (no login/unlock action; agent-visible labels are
+//! secret-redacted wide before their length caps, with a
+//! shrinkage tail guard, and tree labels are rebuilt from
+//! the raw readout rather than trusted after the tree's
+//! own cap).
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`) is
 //! a greeter preview window on the shared Crabby UI engine.
@@ -13,9 +18,10 @@
 //! only, and the default authenticator fails closed while the
 //! demo stub verifies nothing and is labelled everywhere. The
 //! binary's explicit `--greetd` mode (requires `GREETD_SOCK`)
-//! is the real greeter path: typed answers live in a wiped
-//! secure buffer, are relayed to greetd/PAM, and on success the
-//! selected session's `Exec` argv is handed to greetd
+//! is the real greeter path: typed answers live in a wiped,
+//! kind-locked secure buffer bound to the exact user/session
+//! they were typed for, are relayed to greetd/PAM, and on
+//! success the selected session's `Exec` argv is handed to greetd
 //! `start_session`; power actions then go to logind after
 //! confirmation. Live (non-demo) accessibility toggles launch
 //! allowlisted tools and keyboard changes apply via
@@ -86,7 +92,12 @@ mod tests {
     #[test]
     fn now_unix_cast_saturates() {
         assert_eq!(saturating_unix_secs(0), 0);
+        assert_eq!(saturating_unix_secs(1), 1);
+        assert_eq!(saturating_unix_secs(i64::MAX as u64 - 1), i64::MAX - 1);
         assert_eq!(saturating_unix_secs(i64::MAX as u64), i64::MAX);
+        // One past the representable range saturates, never
+        // wraps negative (which would expire every deadline).
+        assert_eq!(saturating_unix_secs(i64::MAX as u64 + 1), i64::MAX);
         assert_eq!(saturating_unix_secs(u64::MAX), i64::MAX);
     }
 }

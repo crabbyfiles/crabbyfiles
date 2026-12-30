@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 
 use crate::digest::{DigestPolicy, DigestStatus};
 use crate::model::{
-    sanitize_actions, sanitize_text, Center, DigestOutcome, NewNotification, PostOutcome,
-    SoundDecision, MAX_TITLE_CHARS,
+    canonical_app_id, canonical_opt_text, sanitize_actions, sanitize_text, Center, DigestOutcome,
+    NewNotification, PostOutcome, SoundDecision, MAX_BODY_CHARS, MAX_TITLE_CHARS,
 };
 use crate::persist;
 
@@ -93,6 +93,12 @@ pub fn default_store_path_from_checked(
         let Some(text) = p.to_str() else {
             return false;
         };
+        // Cap before scanning/sanitizing: a hostile env value
+        // must not be copied whole just to be refused. No
+        // real store base approaches PATH_MAX.
+        if text.len() > 4096 {
+            return false;
+        }
         if text.len() <= 1
             || text.ends_with('/')
             || text.ends_with('\\')
@@ -150,16 +156,15 @@ pub fn post_coalescing(
     now_unix: i64,
 ) -> Result<PostOutcome, String> {
     if new.replaces_id.is_none() {
-        if let Some(group) = &new.group_key {
+        // Identity fields match in canonical form only:
+        // truncating/sanitizing a long or zero-width key
+        // onto a stored one would coalesce distinct
+        // notifications. Non-canonical group = no fold.
+        if let Some(group) = canonical_opt_text(new.group_key.as_deref()) {
             let app_id = sanitize_text(&new.app_id, 128, false);
             let app_name = sanitize_text(&new.app_name, 60, false);
-            let group = sanitize_text(group, 128, false);
             let title = sanitize_text(&new.title, MAX_TITLE_CHARS, false);
-            let category = new
-                .category
-                .as_deref()
-                .map(|c| sanitize_text(c, 128, false))
-                .filter(|c| !c.is_empty());
+            let category = canonical_opt_text(new.category.as_deref());
             // `sanitize_actions` only ever scans the first 64
             // candidates, so clone no more than that.
             // Bound each string before cloning: 64 actions
@@ -174,13 +179,18 @@ pub fn post_coalescing(
                     })
                     .collect(),
             );
-            let sound_name = new
-                .sound_name
-                .as_deref()
-                .map(|n| sanitize_text(n, 128, false))
-                .filter(|n| !n.is_empty());
-            let hit = center.items().iter().find(|n| {
-                n.app_id == app_id
+            let sound_name = canonical_opt_text(new.sound_name.as_deref());
+            // An identity/group/title that sanitizes to empty
+            // names nothing: never fold into a hand-grown row
+            // carrying empty fields (center.post will refuse
+            // the post itself with an honest error).
+            let hit = (!app_id.is_empty()
+                && !app_name.is_empty()
+                && !group.is_empty()
+                && !title.is_empty())
+            .then(|| {
+                center.items().iter().find(|n| {
+                    n.app_id == app_id
                     && n.app_name == app_name
                     && n.group_key.as_deref() == Some(group.as_str())
                     && n.title == title
@@ -214,7 +224,9 @@ pub fn post_coalescing(
                     // live-only content or make a persistent
                     // item vanish from store/history.
                     && n.transient == new.transient
-            });
+                })
+            })
+            .flatten();
             if let Some(existing) = hit {
                 new.replaces_id = Some(existing.id);
             }
@@ -246,9 +258,12 @@ impl<'a> Poster<'a> {
     pub fn new(center: &'a mut Center, app_id: &str, app_name: &str) -> Self {
         Self {
             center,
-            // Bounded at construction: a Poster cannot carry
-            // megabyte/control-laden identity strings around.
-            app_id: sanitize_text(app_id, 128, false),
+            // Canonical identity or empty (post then errors):
+            // sanitizing a spoofed id (`ma\u{200b}il`) would
+            // silently impersonate the real app's permission
+            // row, bypassing center.post's canonical check.
+            // Bounded at construction either way.
+            app_id: canonical_app_id(app_id).unwrap_or_default(),
             app_name: sanitize_text(app_name, 60, false),
         }
     }
@@ -313,10 +328,47 @@ pub fn post_to_store_with_offset(
 /// (DST-aware zone or fixed offset).
 pub fn post_to_store_with_clock(
     store: &Path,
-    new: NewNotification,
+    mut new: NewNotification,
     now_unix: i64,
     clock: &crate::tz::LocalClock,
 ) -> Result<PostOutcome, String> {
+    // Validate + bound before acquiring the lock (which
+    // creates the parent directory and lock file): a garbage
+    // post must leave no residue, and the retry loop below
+    // clones `new` per attempt, so hostile megabyte fields
+    // are capped to exactly what `center.post` would store
+    // before any clone. Identity is canonicalized, never
+    // sanitize-repaired onto another app.
+    new.app_id = canonical_app_id(&new.app_id)?;
+    if new.app_id == crate::model::DIGEST_APP_ID || new.app_id == "crabby-agent" {
+        return Err("app id is reserved".into());
+    }
+    new.app_name = sanitize_text(&new.app_name, 60, false);
+    new.title = sanitize_text(&new.title, MAX_TITLE_CHARS, false);
+    if new.app_name.is_empty() {
+        return Err("notification needs an app id and name".into());
+    }
+    if new.title.is_empty() {
+        return Err("notification title is empty".into());
+    }
+    new.body = sanitize_text(&new.body, MAX_BODY_CHARS, true);
+    // Identity fields are exact-or-drop, never truncated:
+    // two group keys differing past 128 chars (or by a
+    // zero-width char) must not collapse onto one stored
+    // key and coalesce. `center.post` applies the same
+    // canonicalization; doing it here bounds the clones.
+    new.category = canonical_opt_text(new.category.as_deref());
+    new.group_key = canonical_opt_text(new.group_key.as_deref());
+    new.sound_name = canonical_opt_text(new.sound_name.as_deref());
+    new.actions = new
+        .actions
+        .into_iter()
+        .take(64)
+        .map(|a| crate::model::NotificationAction {
+            id: a.id.chars().take(256).collect(),
+            label: a.label.chars().take(256).collect(),
+        })
+        .collect();
     // Serialize load-post-save on the store lock: no
     // cooperating poster/GUI/server can rename the store
     // between our load and our save, so the old
@@ -394,15 +446,20 @@ fn with_store<T>(
     save: bool,
     mut f: impl FnMut(&mut Center) -> Result<T, String>,
 ) -> Result<T, String> {
+    if !save {
+        // Read-only: no lock, no parent/lock-file creation.
+        // Rename is atomic, so an unlocked load sees a
+        // complete old or new store (as digest status does).
+        let mut center = persist::load_if_present(store)?.unwrap_or_default();
+        center.set_clock(now_unix, clock);
+        return f(&mut center);
+    }
     let _lock = persist::acquire_store_lock(store)?;
     for _attempt in 0..3 {
         let before = persist::store_fingerprint(store)?;
         let mut center = persist::load_if_present(store)?.unwrap_or_default();
         center.set_clock(now_unix, clock);
         let out = f(&mut center)?;
-        if !save {
-            return Ok(out);
-        }
         if persist::store_fingerprint(store)? != before {
             continue;
         }
@@ -455,9 +512,6 @@ pub fn set_digest_policy_in_store(
     })
 }
 
-/// Set one app's digest opt-in/opt-out in a store (CLI
-/// `--digest-opt-out` / `--digest-opt-in`). Returns how
-/// many queued entries the opt-out dropped.
 /// Set one app's sound on/off in the shared store (the
 /// `--sound-off`/`--sound-on` CLI path). Future posts only;
 /// live items keep their recorded decision.
@@ -468,11 +522,17 @@ pub fn set_app_sound_in_store(
     now_unix: i64,
     clock: &crate::tz::LocalClock,
 ) -> Result<(), String> {
+    // Canonicalize before the lock creates parent/lock
+    // residue for an id that can never name a row.
+    let app_id = canonical_app_id(app_id)?;
     with_store(store, now_unix, clock, true, |center| {
-        center.set_app_sound(app_id, app_id, enabled)
+        center.set_app_sound(&app_id, &app_id, enabled)
     })
 }
 
+/// Set one app's digest opt-in/opt-out in a store (CLI
+/// `--digest-opt-out` / `--digest-opt-in`). Returns how
+/// many queued entries the opt-out dropped.
 pub fn set_app_digest_in_store(
     store: &Path,
     app_id: &str,
@@ -480,8 +540,9 @@ pub fn set_app_digest_in_store(
     now_unix: i64,
     clock: &crate::tz::LocalClock,
 ) -> Result<usize, String> {
+    let app_id = canonical_app_id(app_id)?;
     with_store(store, now_unix, clock, true, |center| {
-        center.set_app_digest(app_id, app_id, enabled)
+        center.set_app_digest(&app_id, &app_id, enabled)
     })
 }
 
@@ -556,6 +617,62 @@ mod tests {
         let line = store_summary_line(&store, NOW + 20).unwrap();
         assert!(line.contains("live=3"), "{line}");
         assert!(line.contains("focus=dnd"), "{line}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn long_or_zero_width_identity_never_collapses() {
+        // Regression: bound_opt truncated category/group/
+        // sound at 128 (and stripped zero-width chars), so
+        // keys differing past 128 coalesced onto one item.
+        // Identity is exact-or-drop now.
+        let dir = std::env::temp_dir().join(format!("crabby-notify-ident-{}", std::process::id()));
+        let store = dir.join("notifications.crabby");
+        let prefix = "g".repeat(128);
+        let a = post_to_store(
+            &store,
+            NewNotification::new("mail", "Mail", "Job", "a")
+                .group(&format!("{prefix}-a"))
+                .category(&format!("{prefix}-a"))
+                .sound_name(&format!("{prefix}-a")),
+            NOW,
+        )
+        .unwrap();
+        let b = post_to_store(
+            &store,
+            NewNotification::new("mail", "Mail", "Job", "b")
+                .group(&format!("{prefix}-b"))
+                .category(&format!("{prefix}-b"))
+                .sound_name(&format!("{prefix}-b")),
+            NOW + 10,
+        )
+        .unwrap();
+        assert_ne!(a.id, b.id, "distinct long keys must not coalesce");
+        // Zero-width variant of a stored key must not fold
+        // into it either.
+        let c1 = post_to_store(
+            &store,
+            NewNotification::new("mail", "Mail", "Job2", "a").group("job-1"),
+            NOW + 20,
+        )
+        .unwrap();
+        let c2 = post_to_store(
+            &store,
+            NewNotification::new("mail", "Mail", "Job2", "b").group("job-\u{200b}1"),
+            NOW + 30,
+        )
+        .unwrap();
+        assert_ne!(c1.id, c2.id);
+        let center = persist::load(&store).unwrap();
+        assert_eq!(center.items().len(), 4);
+        // Over-long identity fields dropped whole, not
+        // truncated onto the 128-char prefix.
+        assert!(center
+            .items()
+            .iter()
+            .all(|n| n.group_key.as_deref() != Some(prefix.as_str())
+                && n.category.as_deref() != Some(prefix.as_str())
+                && n.sound_name.as_deref() != Some(prefix.as_str())));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -900,5 +1017,75 @@ mod store_env_and_coalescing_hardening_tests {
             !second.replaced,
             "sounding repost folded into suppressed item"
         );
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_372_330;
+
+    #[test]
+    fn poster_spoofed_identity_cannot_impersonate_app() {
+        let mut center = Center::default();
+        center.permission_mut("mail", "Mail").allowed = false;
+        let mut poster = Poster::new(&mut center, "ma\u{200b}il", "Mail");
+        assert!(poster.post("Hi", "b", NOW).is_err());
+        assert!(poster.center.items().is_empty());
+        assert!(!poster.center.permission("mail").unwrap().allowed);
+        // Canonical case variant still posts as the same app.
+        let mut poster = Poster::new(&mut center, "MAIL", "Mail");
+        let out = poster.post("Hi", "b", NOW).unwrap();
+        assert!(out.id.is_none(), "blocked app stays suppressed: {out:?}");
+    }
+
+    #[test]
+    fn invalid_cross_process_posts_leave_no_residue() {
+        let dir = std::env::temp_dir().join(format!("crabby-notify-depth2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = dir.join("nested/notifications.crabby");
+        let clock = crate::tz::LocalClock::FixedOffsetMin(0);
+        for new in [
+            NewNotification::new("ma\u{200b}il", "Mail", "Hi", "b"),
+            NewNotification::new("crabby-digest", "Digest", "Hi", "b"),
+            NewNotification::new("mail", "Mail", "  ", "b"),
+            NewNotification::new("mail", "", "Hi", "b"),
+        ] {
+            assert!(post_to_store_with_clock(&store, new, NOW, &clock).is_err());
+            assert!(!dir.exists(), "invalid post created {}", dir.display());
+        }
+        assert!(set_app_sound_in_store(&store, "ma\u{200b}il", false, NOW, &clock).is_err());
+        assert!(set_app_digest_in_store(&store, "", false, NOW, &clock).is_err());
+        assert!(!dir.exists(), "invalid app id created {}", dir.display());
+        // Read-only with_store: no lock/parent creation either.
+        let count = with_store(&store, NOW, &clock, false, |center| {
+            Ok(center.items().len())
+        })
+        .unwrap();
+        assert_eq!(count, 0);
+        assert!(!dir.exists(), "read-only check created {}", dir.display());
+    }
+
+    #[test]
+    fn huge_store_base_and_whitespace_group_refused_or_stacked() {
+        let huge = PathBuf::from(format!("/{}", "a".repeat(100_000)));
+        assert_eq!(default_store_path_from(None, Some(huge), None), None);
+        // A group key that sanitizes to empty never coalesces.
+        let mut center = Center::default();
+        let first = post_coalescing(
+            &mut center,
+            NewNotification::new("mail", "Mail", "Syncing", "10%").group("  "),
+            NOW,
+        )
+        .unwrap();
+        let second = post_coalescing(
+            &mut center,
+            NewNotification::new("mail", "Mail", "Syncing", "90%").group("  "),
+            NOW + 10,
+        )
+        .unwrap();
+        assert!(!second.replaced);
+        assert_ne!(first.id, second.id);
     }
 }

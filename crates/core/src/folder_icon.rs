@@ -217,7 +217,7 @@ pub fn resolve_icon_path(dir: &Path, icon: &IconRef) -> Result<PathBuf> {
 /// it will be drawn at; 0 means the largest entry).
 pub fn load_folder_icon(dir: &Path, icon: &IconRef, target: u32) -> Result<FolderIcon> {
     let path = resolve_icon_path(dir, icon)?;
-    let file = fs::File::open(&path)
+    let file = foundation::fs::open_regular_nonblocking(&path, true)
         .map_err(|e| FolderIconError::Io(format!("{}: {e}", path.display())))?;
     let mut bytes = Vec::new();
     // Read one byte past the cap so a file that grew between the
@@ -603,6 +603,21 @@ fn decode_dib_at(
         if masks.0 == 0 || masks.1 == 0 || masks.2 == 0 {
             return corrupt("DIB bitfield mask is zero");
         }
+        // A channel mask must be one contiguous run of bits.
+        // A scattered mask (e.g. 0x8000_0001) is not a channel;
+        // scaling it would silently wrap/clamp into a garbage
+        // color, so refuse it by name instead.
+        let contiguous = |mask: u32| {
+            let run = u64::from(mask >> mask.trailing_zeros());
+            run & (run + 1) == 0
+        };
+        if !contiguous(masks.0)
+            || !contiguous(masks.1)
+            || !contiguous(masks.2)
+            || (masks.3 != 0 && !contiguous(masks.3))
+        {
+            return corrupt("DIB bitfield mask is not contiguous");
+        }
     }
 
     // Palette for indexed depths. Core-header entries are 3 bytes
@@ -765,15 +780,17 @@ fn apply_masks(value: u32, masks: (u32, u32, u32, u32)) -> u32 {
         }
         let shift = mask.trailing_zeros();
         let bits = mask.count_ones();
-        let raw = (value & mask) >> shift;
+        // u64 math: a scattered mask (refused at decode time,
+        // but never trust a caller) cannot wrap the scale-up.
+        let raw = u64::from((value & mask) >> shift);
         // Scale to 8 bits by bit replication.
-        match bits {
+        let scaled = match bits {
             0 => 0,
             1..=7 => (raw << (8 - bits)) | (raw >> (2 * bits).saturating_sub(8).max(1)),
             8 => raw,
             _ => raw >> (bits - 8),
-        }
-        .min(255)
+        };
+        scaled.min(255) as u32
     }
     let alpha = if masks.3 == 0 {
         0xff
@@ -878,6 +895,17 @@ mod tests {
             out.extend_from_slice(data);
         }
         out
+    }
+
+    /// Wrap a DIB in a BMP file header pointing at `pixel_offset`.
+    fn bmp_file(dib_bytes: &[u8], pixel_offset: u32) -> Vec<u8> {
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&((14 + dib_bytes.len()) as u32).to_le_bytes());
+        bmp.extend_from_slice(&[0, 0, 0, 0]);
+        bmp.extend_from_slice(&pixel_offset.to_le_bytes());
+        bmp.extend_from_slice(dib_bytes);
+        bmp
     }
 
     fn pixels(icon: &FolderIcon) -> &[u32] {
@@ -1134,5 +1162,118 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Valid standalone BMP fixtures (name, bytes, header length
+    /// including palette/bitfield masks) for truncation/mutation.
+    fn bmp_fixtures() -> Vec<(&'static str, Vec<u8>, usize)> {
+        let rows32: Vec<u32> = (0..12).map(|i| 0xff10_2030 + i * 0x0001_0101).collect();
+        let bmp32 = bmp_file(&dib(4, &rows32, 32, false, &[]), 54);
+        let rows24 = [
+            0xff11_2233,
+            0xff44_5566,
+            0xff77_8899,
+            0xffaa_bbcc,
+            0xffdd_eeff,
+            0xff00_1122,
+        ];
+        let bmp24 = bmp_file(&dib(3, &rows24, 24, false, &[]), 54);
+        let palette = [(255, 0, 0), (0, 255, 0), (0, 0, 255)];
+        let bmp8 = bmp_file(&dib(4, &[0, 1, 2, 1, 2, 1, 0, 2], 8, false, &palette), 66);
+        // BI_BITFIELDS 32bpp: compression=3, RGB masks after the
+        // 40-byte header, pixels after the masks.
+        let mut dib_bf = dib(
+            2,
+            &[0xff11_2233, 0xff44_5566, 0xff77_8899, 0xffaa_bbcc],
+            32,
+            false,
+            &[],
+        );
+        dib_bf[16..20].copy_from_slice(&3u32.to_le_bytes());
+        let mut masks = Vec::new();
+        for mask in [0x00ff_0000u32, 0x0000_ff00, 0x0000_00ff] {
+            masks.extend_from_slice(&mask.to_le_bytes());
+        }
+        dib_bf.splice(40..40, masks);
+        let bmp_bf = bmp_file(&dib_bf, 66);
+        vec![
+            ("32bpp", bmp32, 54),
+            ("24bpp", bmp24, 54),
+            ("8bpp-palette", bmp8, 66),
+            ("32bpp-bitfields", bmp_bf, 66),
+        ]
+    }
+
+    #[test]
+    fn chief2111_bmp_truncation_every_prefix_refused() {
+        for (name, bytes, _) in bmp_fixtures() {
+            let icon = decode_icon_bytes(&bytes, 32)
+                .unwrap_or_else(|e| panic!("{name} fixture must decode: {e}"));
+            assert_eq!(
+                pixels(&icon).len(),
+                (icon.width * icon.height) as usize,
+                "{name} pixel count"
+            );
+            // Every proper prefix truncates header, palette/masks,
+            // or pixel array: clean Err, never a panic or pixels.
+            for cut in 0..bytes.len() {
+                assert!(
+                    decode_icon_bytes(&bytes[..cut], 32).is_err(),
+                    "{name} prefix of {cut} bytes must be refused"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chief2111_bmp_header_byte_flips_never_panic() {
+        for (name, bytes, header_len) in bmp_fixtures() {
+            for at in 0..header_len {
+                for value in [0x00u8, 0xff] {
+                    let mut mutated = bytes.clone();
+                    mutated[at] = value;
+                    if let Ok(icon) = decode_icon_bytes(&mutated, 32) {
+                        assert!(
+                            icon.width <= MAX_ICON_DIMENSION && icon.height <= MAX_ICON_DIMENSION,
+                            "{name} header byte {at}={value:#04x} escaped caps"
+                        );
+                        if let FolderIconData::Pixels { argb } = &icon.data {
+                            assert_eq!(
+                                argb.len(),
+                                (icon.width * icon.height) as usize,
+                                "{name} header byte {at}={value:#04x}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chief2111_bmp_noncontiguous_bitfield_mask_refused() {
+        // A scattered mask (bits at both ends of the word) is not
+        // a channel: refuse by name instead of silently wrapping
+        // the scale-up into a garbage color.
+        let mut dib_bf = dib(1, &[0xffff_ffff], 32, false, &[]);
+        dib_bf[16..20].copy_from_slice(&3u32.to_le_bytes());
+        let mut masks = Vec::new();
+        for mask in [0x8000_0001u32, 0x0000_ff00, 0x0000_00ff] {
+            masks.extend_from_slice(&mask.to_le_bytes());
+        }
+        dib_bf.splice(40..40, masks);
+        let bytes = bmp_file(&dib_bf, 66);
+        assert!(matches!(
+            decode_icon_bytes(&bytes, 32),
+            Err(FolderIconError::Corrupt(
+                "DIB bitfield mask is not contiguous"
+            ))
+        ));
+        // Defense in depth: the channel scaler itself must not
+        // overflow even if handed a scattered mask directly.
+        let _ = apply_masks(
+            0xffff_ffff,
+            (0x8000_0001, 0x8000_0001, 0x8000_0001, 0x8000_0001),
+        );
     }
 }

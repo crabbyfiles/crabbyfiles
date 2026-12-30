@@ -77,7 +77,7 @@ pub const CHINESE_FIRST_YEAR17: i64 = 1900;
 pub const CHINESE_LAST_YEAR17: i64 = 2100;
 
 fn finite_in17(value: f64, lo: f64, hi: f64) -> bool {
-    value.is_finite() && value >= lo && value <= hi
+    foundation::text::finite_in(value, lo, hi)
 }
 
 /// A `CivilDate` built through its public fields can be
@@ -85,7 +85,7 @@ fn finite_in17(value: f64, lo: f64, hi: f64) -> bool {
 /// entry point taking one re-validates it before doing
 /// year arithmetic on it, so `year + 1` can never overflow.
 fn valid_civil17(date: CivilDate) -> bool {
-    CivilDate::new(date.year, date.month, date.day) == Some(date)
+    crate::time::valid_civil_date(date)
 }
 
 // ---------------------------------------------------------------------
@@ -1201,12 +1201,7 @@ impl VersionVector17 {
 pub const UUID_EPOCH_OFFSET_100NS17: i64 = 122_192_928_000_000_000;
 
 fn hex_val17(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    }
+    foundation::text::hex_val(c)
 }
 
 /// Parse a canonical hyphenated UUID (any version) or a

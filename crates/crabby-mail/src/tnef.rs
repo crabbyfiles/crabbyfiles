@@ -196,21 +196,17 @@ fn tnef_date(value: &[u8]) -> Option<i64> {
 pub(crate) fn civil_to_unix(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Option<i64> {
     if !(1970..=2100).contains(&y)
         || !(1..=12).contains(&mo)
-        || !(1..=31).contains(&d)
-        || h > 23
-        || mi > 59
-        || s > 60
+        || d < 1
+        || d > i64::from(foundation::time::days_in_month(y, mo as u32))
+        || !(0..=23).contains(&h)
+        || !(0..=59).contains(&mi)
+        || !(0..=60).contains(&s)
     {
+        // Reject impossible dates (Feb 31) instead of
+        // letting days_from_civil roll them into March.
         return None;
     }
-    // Days from civil (Howard Hinnant's algorithm).
-    let y_adj = if mo <= 2 { y - 1 } else { y };
-    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
-    let yoe = y_adj - era * 400;
-    let mp = (mo + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
+    let days = foundation::time::days_from_civil(y, mo as u32, d as u32);
     Some(days * 86400 + h * 3600 + mi * 60 + s)
 }
 
@@ -610,19 +606,38 @@ pub fn rtf_to_text(rtf: &str) -> String {
     let bytes = rtf.as_bytes();
     let mut out = String::new();
     let mut i = 0usize;
-    // Stack of (skip_this_group, uc_skip_count).
+    // Stack of skip_this_group flags, depth-capped: a
+    // hostile "{{{{..." body must not grow it without
+    // bound. Groups past the cap are counted, not pushed.
+    // A skipped destination opened inside overflow groups
+    // records the overflow depth at which skipping began
+    // (outermost such group), so closing that group
+    // restores the capped parent's own skip state instead
+    // of leaving it set and swallowing following text.
+    const MAX_RTF_GROUP_DEPTH: usize = 512;
     let mut stack: Vec<bool> = vec![false];
+    let mut overflow_depth = 0usize;
+    let mut overflow_skip_depth: Option<usize> = None;
     let mut uc_skip = 1usize;
     let mut pending_skip_chars = 0usize;
     while i < bytes.len() && out.len() < MAX_RTF_BYTES {
-        let skipping = *stack.last().unwrap_or(&false);
+        let skipping = *stack.last().unwrap_or(&false) || overflow_skip_depth.is_some();
         match bytes[i] {
             b'{' => {
-                stack.push(skipping);
+                if stack.len() < MAX_RTF_GROUP_DEPTH {
+                    stack.push(skipping);
+                } else {
+                    overflow_depth = overflow_depth.saturating_add(1);
+                }
                 i += 1;
             }
             b'}' => {
-                if stack.len() > 1 {
+                if overflow_depth > 0 {
+                    if overflow_skip_depth == Some(overflow_depth) {
+                        overflow_skip_depth = None;
+                    }
+                    overflow_depth -= 1;
+                } else if stack.len() > 1 {
                     stack.pop();
                 }
                 i += 1;
@@ -657,7 +672,11 @@ pub fn rtf_to_text(rtf: &str) -> String {
                         // if it names a known destination, skip
                         // this group; unknown \* destinations are
                         // skipped too (that is what \* means).
-                        if let Some(top) = stack.last_mut() {
+                        if overflow_depth > 0 {
+                            if overflow_skip_depth.is_none() {
+                                overflow_skip_depth = Some(overflow_depth);
+                            }
+                        } else if let Some(top) = stack.last_mut() {
                             *top = true;
                         }
                         i += 1;
@@ -692,7 +711,11 @@ pub fn rtf_to_text(rtf: &str) -> String {
                             i += 1; // delimiter space consumed
                         }
                         if SKIP_DESTINATIONS.contains(&word) {
-                            if let Some(top) = stack.last_mut() {
+                            if overflow_depth > 0 {
+                                if overflow_skip_depth.is_none() {
+                                    overflow_skip_depth = Some(overflow_depth);
+                                }
+                            } else if let Some(top) = stack.last_mut() {
                                 *top = true;
                             }
                             continue;
@@ -759,11 +782,13 @@ pub fn rtf_to_text(rtf: &str) -> String {
             }
         }
     }
-    // Collapse 3+ blank lines; trim trailing spaces per line.
-    let mut lines: Vec<String> = Vec::new();
+    // Collapse 3+ blank lines; trim trailing spaces per
+    // line. Streamed into one buffer: collecting a String
+    // per line made a body of tiny lines allocate per line.
+    let mut collapsed = String::with_capacity(out.len());
     let mut blank_run = 0;
     for line in out.lines() {
-        let line = line.trim_end().to_string();
+        let line = line.trim_end();
         if line.is_empty() {
             blank_run += 1;
             if blank_run > 1 {
@@ -772,9 +797,12 @@ pub fn rtf_to_text(rtf: &str) -> String {
         } else {
             blank_run = 0;
         }
-        lines.push(line);
+        if !collapsed.is_empty() {
+            collapsed.push('\n');
+        }
+        collapsed.push_str(line);
     }
-    lines.join("\n").trim().to_string()
+    collapsed.trim().to_string()
 }
 
 fn guess_content_type(filename: &str) -> String {
@@ -1289,10 +1317,7 @@ mod tests {
 
     impl Rng {
         fn next(&mut self) -> u64 {
-            self.0 ^= self.0 >> 12;
-            self.0 ^= self.0 << 25;
-            self.0 ^= self.0 >> 27;
-            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+            foundation::checksum::xorshift64star_next(&mut self.0)
         }
         fn below(&mut self, n: usize) -> usize {
             (self.next() % n as u64) as usize
@@ -1632,5 +1657,51 @@ mod tests {
         );
         let msg = decode_tnef(&attachment_stream(&props)).unwrap();
         assert_eq!(msg.attachments[0].declared_size, 0);
+    }
+
+    #[test]
+    fn civil_to_unix_rejects_impossible_dates() {
+        assert!(civil_to_unix(2026, 2, 31, 0, 0, 0).is_none());
+        assert!(civil_to_unix(2026, 2, 29, 0, 0, 0).is_none());
+        assert!(civil_to_unix(2024, 2, 29, 0, 0, 0).is_some());
+        assert!(civil_to_unix(2026, 1, 1, -1, 0, 0).is_none());
+    }
+
+    #[test]
+    fn rtf_deep_groups_bounded_and_skipped() {
+        // 100k nested groups: stack stays capped, and a
+        // skipped destination past the cap stays skipped.
+        let mut rtf = String::from("{\\rtf1 hello ");
+        rtf.push_str(&"{".repeat(100_000));
+        rtf.push_str("{\\fonttbl SECRET}");
+        rtf.push_str(&"}".repeat(100_001));
+        rtf.push_str(" world}");
+        let text = rtf_to_text(&rtf);
+        assert!(text.contains("hello"), "{text:?}");
+        assert!(!text.contains("SECRET"), "{text:?}");
+        assert!(text.contains("world"), "{text:?}");
+    }
+
+    #[test]
+    fn rtf_overflow_group_skip_restores_parent() {
+        // A skipped destination inside an overflow group
+        // must not leave the capped parent skipping: text
+        // after that group, still inside the deep nesting,
+        // stays visible.
+        let mut rtf = "{".repeat(511);
+        rtf.push_str("{\\fonttbl SECRET} VISIBLE");
+        rtf.push_str(&"}".repeat(511));
+        let text = rtf_to_text(&rtf);
+        assert!(!text.contains("SECRET"), "{text:?}");
+        assert!(text.contains("VISIBLE"), "{text:?}");
+        // Same via an ignorable (\\*) destination, nested
+        // two overflow groups deep.
+        let mut rtf = "{".repeat(511);
+        rtf.push_str("{{\\*\\generator SECRET} STILL} VISIBLE");
+        rtf.push_str(&"}".repeat(511));
+        let text = rtf_to_text(&rtf);
+        assert!(!text.contains("SECRET"), "{text:?}");
+        assert!(text.contains("STILL"), "{text:?}");
+        assert!(text.contains("VISIBLE"), "{text:?}");
     }
 }

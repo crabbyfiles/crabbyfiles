@@ -166,7 +166,7 @@ impl DuplicateReport {
 /// a full read; only pre-hash collisions get the full SHA-256.
 fn partial_hash(path: &Path, size: u64) -> Option<[u8; 32]> {
     const EDGE: u64 = 64 * 1024;
-    let mut file = fs::File::open(path).ok()?;
+    let mut file = foundation::fs::open_regular_nonblocking(path, true).ok()?;
     // Refuse a file that changed since collection, like
     // stable_hash (chief1641): edge bytes of a different file
     // must not refute a real duplicate silently.
@@ -218,8 +218,8 @@ fn files_byte_equal(a: &Path, b: &Path, size: u64, cancel: &AtomicBool) -> Optio
     if meta_a.len() != size || meta_b.len() != size {
         return None;
     }
-    let mut fa = fs::File::open(a).ok()?;
-    let mut fb = fs::File::open(b).ok()?;
+    let mut fa = foundation::fs::open_regular_nonblocking(a, true).ok()?;
+    let mut fb = foundation::fs::open_regular_nonblocking(b, true).ok()?;
     let mut bufa = [0u8; 64 * 1024];
     let mut bufb = [0u8; 64 * 1024];
     let mut seen: u64 = 0;
@@ -584,12 +584,7 @@ mod chief1641_model_tests {
     struct Rng(u64);
     impl Rng {
         fn next(&mut self) -> u64 {
-            let mut x = self.0;
-            x ^= x >> 12;
-            x ^= x << 25;
-            x ^= x >> 27;
-            self.0 = x;
-            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            foundation::checksum::xorshift64star_next(&mut self.0)
         }
         fn below(&mut self, n: u64) -> u64 {
             self.next() % n

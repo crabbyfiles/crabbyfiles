@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 crabby-auth = { path = "../crabby-auth" }
+crabby-redact = { path = "../crabby-redact" }
 crabby-suite-ui = { path = "../crabby-suite-ui" }
 foundation = { path = "../foundation" }
 platform = { path = "../platform" }

@@ -54,11 +54,11 @@
 //! (control and bidi-override characters neutralized), and every
 //! output ordering is deterministic regardless of input order.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use crate::dup_detect::sanitize_display_name;
-use crate::entry::format_date_utc;
+use crate::entry::{format_date_utc, lower_cow};
 use crate::grouping::wildcard_match;
 use crate::rename::validate_new_name;
 use crate::sha256::{sha256, to_hex};
@@ -295,28 +295,39 @@ impl OrganizeRuleSpec {
         let name = candidate.file_name();
         if !self.extensions.is_empty() {
             let ext = extension_of(&name);
-            if !self
-                .extensions
-                .iter()
-                .any(|e| normalize_extension(e) == ext)
-            {
+            // `normalize_extension(e) == ext` without allocating
+            // per candidate per extension: normalization is
+            // trim + strip leading dots + ASCII-lowercase (byte
+            // length preserving), and `ext` is already
+            // ASCII-lowercased, so this comparison is exact.
+            if !self.extensions.iter().any(|e| {
+                let trimmed = e.trim().trim_start_matches('.');
+                trimmed.len() == ext.len() && trimmed.eq_ignore_ascii_case(&ext)
+            }) {
                 return false;
             }
         }
-        let lower = name.to_lowercase();
-        if let Some(needle) = &self.name_contains {
-            if !lower.contains(&needle.to_lowercase()) {
-                return false;
+        // Chief1441: only lowercase the name when a name condition
+        // actually needs it, borrow when already lowercase, and
+        // don't re-lowercase the rule's needle/prefix/suffix for
+        // every candidate in a large folder scan.
+        if self.name_contains.is_some() || self.name_prefix.is_some() || self.name_suffix.is_some()
+        {
+            let lower = lower_cow(&name);
+            if let Some(needle) = &self.name_contains {
+                if !lower.contains(lower_cow(needle).as_ref()) {
+                    return false;
+                }
             }
-        }
-        if let Some(prefix) = &self.name_prefix {
-            if !lower.starts_with(&prefix.to_lowercase()) {
-                return false;
+            if let Some(prefix) = &self.name_prefix {
+                if !lower.starts_with(lower_cow(prefix).as_ref()) {
+                    return false;
+                }
             }
-        }
-        if let Some(suffix) = &self.name_suffix {
-            if !lower.ends_with(&suffix.to_lowercase()) {
-                return false;
+            if let Some(suffix) = &self.name_suffix {
+                if !lower.ends_with(lower_cow(suffix).as_ref()) {
+                    return false;
+                }
             }
         }
         if let Some(glob) = &self.name_glob {
@@ -723,21 +734,43 @@ impl OrganizePlanReport {
             buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             buf.extend_from_slice(bytes);
         };
-        field(self.base.to_string_lossy().as_bytes());
+        // Raw path identity, not lossy display: distinct
+        // non-UTF-8 paths that display alike must not share a
+        // token, and every field execution depends on (desired
+        // destination, staging/dependency flags, execution and
+        // undo order, folders to remove) is bound, not just
+        // from/to/status.
+        field(&crate::unicode_norm::path_identity_bytes(&self.base));
         field(self.collision.label().as_bytes());
         for mv in &self.moves {
-            field(mv.from.to_string_lossy().as_bytes());
-            field(mv.to.to_string_lossy().as_bytes());
+            field(&crate::unicode_norm::path_identity_bytes(&mv.from));
+            field(&crate::unicode_norm::path_identity_bytes(&mv.to));
+            field(&crate::unicode_norm::path_identity_bytes(&mv.desired_to));
             field(mv.rule_name.as_bytes());
+            field(mv.rule_index.to_le_bytes().as_slice());
             field(mv.size.to_le_bytes().as_slice());
-            field(mv.status.label().as_bytes());
+            field(mv.kind.label().as_bytes());
+            field(format!("{:?}", mv.status).as_bytes());
+            field(&[mv.renamed_for_collision as u8, mv.needs_temp_staging as u8]);
+            match &mv.depends_on_vacating {
+                Some(path) => field(&crate::unicode_norm::path_identity_bytes(path)),
+                None => field(&[]),
+            }
+        }
+        for index in &self.execution_order {
+            field(index.to_le_bytes().as_slice());
+        }
+        for (from, to) in &self.undo_moves {
+            field(&crate::unicode_norm::path_identity_bytes(from));
+            field(&crate::unicode_norm::path_identity_bytes(to));
         }
         for dir in &self.dirs_to_create {
-            field(dir.to_string_lossy().as_bytes());
+            field(&crate::unicode_norm::path_identity_bytes(dir));
         }
-        field(self.summary.ready.to_le_bytes().as_slice());
-        field(self.summary.blocked.to_le_bytes().as_slice());
-        field(self.summary.ready_bytes.to_le_bytes().as_slice());
+        for dir in &self.dirs_to_remove {
+            field(&crate::unicode_norm::path_identity_bytes(dir));
+        }
+        field(format!("{:?}", self.summary).as_bytes());
         to_hex(&sha256(&buf))
     }
 
@@ -804,14 +837,15 @@ pub fn organize_category_for_extension(ext: &str) -> &'static str {
     crate::storage::storage_category_for_extension(&normalize_extension(ext)).label()
 }
 
-/// Case-insensitive identity of a path (Explorer semantics on
-/// every platform, so a plan made on Linux cannot collide when
-/// executed on Windows/macOS).
+/// Identity of a path for collision purposes (Explorer
+/// semantics on every platform, so a plan made on Linux cannot
+/// collide when executed on Windows/macOS): canonical/case
+/// folding and Windows trailing dot/space trim per component.
+/// The old lowercase-only key missed NFC/NFD collisions, and
+/// its `\\` -> `/` rewrite merged a POSIX file named `a\b.txt`
+/// with `a/b.txt`.
 fn path_key(path: &Path) -> String {
-    // Separator-normalized for the same reason: snapshot
-    // paths and generated destinations may spell the same
-    // folder with `/` vs `\\` on Windows.
-    path.to_string_lossy().replace('\\', "/").to_lowercase()
+    crate::unicode_norm::path_equivalence_key(path)
 }
 
 const DEST_PLACEHOLDERS: &[&str] = &[
@@ -1044,23 +1078,137 @@ fn expand_template(template: &str, exp: &Expansion, rename: bool) -> String {
     out
 }
 
-/// `stem (n).ext` for the smallest n >= 1 whose key is free.
-fn suffixed_name(name: &str, parent: &Path, taken: &HashSet<String>) -> String {
+/// Fitted `(stem, extension)` for a rename-suffix candidate
+/// whose counter ` (n)` is `counter_len` bytes: the extension
+/// (and then the stem) is shortened on a char boundary so the
+/// candidate always fits the 255-byte component limit, never
+/// leaving a trailing dot/space Windows would strip, a leading
+/// space name validation rejects, or an empty stem. The fit
+/// depends only on the counter's digit width, which is what
+/// makes the family key below well-defined per width.
+fn fitted_suffix_parts(stem: &str, ext: &str, counter_len: usize) -> (String, String) {
+    let ext_budget = 255usize.saturating_sub(counter_len + 1);
+    let mut ext_fit = ext;
+    while ext_fit.len() > ext_budget {
+        ext_fit = &ext_fit[..ext_fit.len() - 1];
+        while !ext_fit.is_empty() && !ext.is_char_boundary(ext_fit.len()) {
+            ext_fit = &ext_fit[..ext_fit.len() - 1];
+        }
+    }
+    let ext_fit = ext_fit.trim_end_matches(['.', ' ']);
+    let budget = 255usize.saturating_sub(counter_len + ext_fit.len());
+    let mut stem_fit = stem;
+    while stem_fit.len() > budget {
+        stem_fit = &stem_fit[..stem_fit.len() - 1];
+        while !stem_fit.is_empty() && !stem.is_char_boundary(stem_fit.len()) {
+            stem_fit = &stem_fit[..stem_fit.len() - 1];
+        }
+    }
+    let mut stem_fit = stem_fit.trim_start_matches(' ');
+    while stem_fit.ends_with(['.', ' ']) {
+        stem_fit = &stem_fit[..stem_fit.len() - 1];
+    }
+    let stem_fit = if stem_fit.is_empty() {
+        &"item"[..budget.min(4)]
+    } else {
+        stem_fit
+    };
+    (stem_fit.to_string(), ext_fit.to_string())
+}
+
+/// True when `key` is a proper ancestor of some key in
+/// `sources` (path keys join components with `\u{1}`): the
+/// descendant proves `key` has to be a folder, so a file
+/// rename must not land on it. A BTree range probe keeps
+/// this logarithmic instead of materializing every ancestor
+/// of every snapshot row (quadratic on deep paths). An
+/// embedded separator inside a component can only make this
+/// fail closed (skip a suffix), never open.
+fn is_ancestor_of_any<T: std::borrow::Borrow<str> + Ord>(key: &str, sources: &BTreeSet<T>) -> bool {
+    let prefix = format!("{key}\u{1}");
+    sources
+        .range::<str, _>((
+            std::ops::Bound::Included(prefix.as_str()),
+            std::ops::Bound::Unbounded,
+        ))
+        .next()
+        .is_some_and(|found| found.borrow().starts_with(&prefix))
+}
+
+/// `stem (n).ext` for the smallest free n. `taken` only grows
+/// during collision resolution, so `hints` records the smallest
+/// suffix not yet known taken per fitted candidate family (one
+/// family per counter digit width, since the fitted stem
+/// shrinks as the counter widens). Distinct long names whose
+/// stems truncate to the same fitted candidate share a family
+/// even though their original destinations differ; keying the
+/// hint by the original destination restarted probing at
+/// suffix 1 for every such name, which is quadratic in the
+/// batch (each probe also rebuilt the destination key).
+fn suffixed_name(
+    name: &str,
+    parent: &Path,
+    taken: &HashSet<String>,
+    ancestor_sources: &BTreeSet<&str>,
+    desired_sources: &BTreeSet<String>,
+    hints: &mut HashMap<String, u64>,
+) -> String {
     let stem = stem_of(name);
     let ext = extension_of(name);
-    for n in 1..=100_000u64 {
-        let candidate = if ext.is_empty() {
-            format!("{stem} ({n})")
-        } else {
-            // Preserve the original extension's case.
-            let original_ext = name.rsplit('.').next().unwrap_or(&ext);
-            format!("{stem} ({n}).{original_ext}")
-        };
+    let original_ext = if ext.is_empty() {
+        String::new()
+    } else {
+        format!(".{}", name.rsplit('.').next().unwrap_or(&ext))
+    };
+    let parent_key = path_key(parent);
+    let families: Vec<String> = (1..=6usize)
+        .map(|width| {
+            let (stem_fit, ext_fit) = fitted_suffix_parts(&stem, &original_ext, width + 3);
+            format!(
+                "{parent_key}\u{1}{}\u{1}{}",
+                crate::unicode_norm::equivalence_key(&stem_fit),
+                crate::unicode_norm::equivalence_key(&ext_fit)
+            )
+        })
+        .collect();
+    let mut n = 1u64;
+    while n <= 100_000 {
+        let width = n.to_string().len();
+        if let Some(&hint) = hints.get(&families[width - 1]) {
+            if hint > n {
+                n = hint;
+                continue;
+            }
+        }
+        let counter = format!(" ({n})");
+        let (stem_fit, ext_fit) = fitted_suffix_parts(&stem, &original_ext, counter.len());
+        let candidate = format!("{stem_fit}{counter}{ext_fit}");
+        let candidate_key = path_key(&parent.join(&candidate));
         if validate_new_name(&candidate).is_ok()
-            && !taken.contains(&path_key(&parent.join(&candidate)))
+            && !taken.contains(&candidate_key)
+            && !is_ancestor_of_any(&candidate_key, ancestor_sources)
+            && !is_ancestor_of_any(&candidate_key, desired_sources)
         {
+            // Every suffix below the claim in each width band
+            // was probed taken/invalid or jumped over a hint
+            // proving it taken, so record that for the next
+            // family member instead of reprobing the band.
+            for (i, family) in families.iter().enumerate() {
+                let band_end = 10u64.pow(i as u32 + 1);
+                let next = band_end.min(n.saturating_add(1));
+                let hint = hints.entry(family.clone()).or_insert(1);
+                *hint = (*hint).max(next);
+            }
             return candidate;
         }
+        n += 1;
+    }
+    // Exhaustion is a family verdict: later members jump
+    // straight past each band instead of rescanning.
+    for (i, family) in families.iter().enumerate() {
+        let band_end = 10u64.pow(i as u32 + 1);
+        let hint = hints.entry(family.clone()).or_insert(1);
+        *hint = (*hint).max(band_end);
     }
     // Unreachable in practice; validation downstream blocks it.
     format!("{stem} (overflow)")
@@ -1109,8 +1257,15 @@ pub fn plan_organize_rules(
         summary.input_truncated = true;
     }
     for path in options.existing_dirs.iter().take(MAX_ORGANIZE_EXISTING) {
-        existing_dirs.insert(path_key(path));
-        existing.insert(path_key(path));
+        let key = path_key(path);
+        existing_dirs.insert(key.clone());
+        existing.insert(key);
+    }
+    if options.existing_dirs.len() > MAX_ORGANIZE_EXISTING {
+        // Was silently dropped: collision analysis then ran
+        // against a partial snapshot while can_execute stayed
+        // true.
+        summary.input_truncated = true;
     }
 
     let mut excluded: Vec<OrganizeExcluded> = Vec::new();
@@ -1439,10 +1594,28 @@ pub fn plan_organize_rules(
     }
 }
 
-/// Collision resolution to a fixpoint: a move that ends up
-/// blocked/skipped does not vacate its source, so moves targeting
-/// that source become collisions in the next pass. Rename-suffix
-/// moves always resolve to a free name and always vacate.
+/// Collision resolution. A move that ends up blocked/skipped
+/// does not vacate its source, so moves targeting that source
+/// become collisions too; rename-suffix moves always resolve
+/// to a free name and always vacate.
+///
+/// The old form iterated that to a fixpoint, recomputing every
+/// path key and cloning the whole existing set on every pass:
+/// a chain of N moves into one occupied name took N passes,
+/// O(N * (moves + existing)) with an allocation per key. This
+/// computes the same final statuses directly:
+///
+/// - A block/skip move fails on a duplicate destination among
+///   initially-ready moves (the first fixpoint pass already
+///   judged that), or when its destination exists and is not
+///   vacated by a move that ultimately stays ready. That is a
+///   dependency edge to the move whose source is the
+///   destination; failure propagates along it, and a cycle
+///   (swap) vacates itself, so cycle members stay ready.
+/// - Rename-suffix destinations are then assigned in move
+///   order against everything that finally stays (plus the
+///   desired destinations of block/skip moves, which the
+///   first pass already claimed against rename moves).
 fn resolve_collisions(
     moves: &mut [PlannedOrganizeMove],
     rules: &[OrganizeRuleSpec],
@@ -1451,106 +1624,191 @@ fn resolve_collisions(
 ) {
     let policy_of =
         |mv: &PlannedOrganizeMove| rules[mv.rule_index].collision.unwrap_or(options.collision);
-    loop {
-        // Sources that will actually vacate: ready moves only.
-        let vacating: HashSet<String> = moves
-            .iter()
-            .filter(|mv| mv.status == OrganizeMoveStatus::Ready)
-            .map(|mv| path_key(&mv.from))
-            .collect();
-        // Destination keys claimed by ready moves, with counts.
-        let mut dest_counts: HashMap<String, usize> = HashMap::new();
-        for mv in moves.iter() {
-            if mv.status == OrganizeMoveStatus::Ready {
-                *dest_counts.entry(path_key(&mv.to)).or_default() += 1;
-            }
+    // Keys computed once per move, not once per pass.
+    let from_keys: Vec<String> = moves.iter().map(|mv| path_key(&mv.from)).collect();
+    let mut to_keys: Vec<String> = moves.iter().map(|mv| path_key(&mv.to)).collect();
+    let ready: Vec<bool> = moves
+        .iter()
+        .map(|mv| mv.status == OrganizeMoveStatus::Ready)
+        .collect();
+    let mut dest_counts: HashMap<&str, usize> = HashMap::new();
+    for (i, key) in to_keys.iter().enumerate() {
+        if ready[i] {
+            *dest_counts.entry(key.as_str()).or_default() += 1;
         }
-        let mut changed = false;
-        // Rename-suffix claims are assigned in move order against
-        // everything that stays: existing non-vacating entries,
-        // non-ready sources, and destinations already resolved.
-        let mut taken: HashSet<String> = existing
-            .iter()
-            .filter(|key| !vacating.contains(*key))
-            .cloned()
-            .collect();
-        for mv in moves.iter() {
-            if mv.status != OrganizeMoveStatus::Ready {
-                taken.insert(path_key(&mv.from));
-            } else if policy_of(mv) != OrganizeCollision::RenameSuffix {
-                // A block/skip move keeps its desired name; a
-                // rename-suffix move colliding with it is the one
-                // that renames, regardless of move order.
-                taken.insert(path_key(&mv.to));
-            }
+    }
+    // Source key -> move index, for initially-ready moves.
+    let mut source_owner: HashMap<&str, usize> = HashMap::new();
+    for (i, key) in from_keys.iter().enumerate() {
+        if ready[i] {
+            source_owner.entry(key.as_str()).or_insert(i);
         }
-        for index in 0..moves.len() {
-            if moves[index].status != OrganizeMoveStatus::Ready {
-                continue;
+    }
+    // Failure verdict per block/skip move: None = undecided,
+    // Some(reason) = fails with that reason, Some(None) via
+    // `stays` below. Rename-suffix and case-only moves stay.
+    #[derive(Clone, PartialEq)]
+    enum Verdict {
+        Stays,
+        Fails(OrganizeBlockReason),
+    }
+    let mut verdict: Vec<Option<Verdict>> = vec![None; moves.len()];
+    for i in 0..moves.len() {
+        if !ready[i] {
+            continue;
+        }
+        if policy_of(&moves[i]) == OrganizeCollision::RenameSuffix || to_keys[i] == from_keys[i] {
+            verdict[i] = Some(Verdict::Stays);
+        } else if dest_counts.get(to_keys[i].as_str()).copied().unwrap_or(0) > 1 {
+            verdict[i] = Some(Verdict::Fails(OrganizeBlockReason::CollisionInPlan));
+        } else if !existing.contains(&to_keys[i]) {
+            verdict[i] = Some(Verdict::Stays);
+        }
+        // Else: destination exists; stays only if its owner
+        // move vacates (dependency resolved below). No owner
+        // (or an owner that was never ready) means it stays
+        // occupied.
+    }
+    // Resolve dependencies iteratively (a 20k chain must not
+    // recurse). Each walk follows owner edges until a decided
+    // move, a missing owner, or a cycle back into the walk.
+    for start in 0..moves.len() {
+        if !ready[start] || verdict[start].is_some() {
+            continue;
+        }
+        let mut walk: Vec<usize> = Vec::new();
+        let mut position: HashMap<usize, usize> = HashMap::new();
+        let mut current = start;
+        let outcome = loop {
+            if let Some(decided) = verdict[current].clone() {
+                break decided;
             }
-            let dest_key = path_key(&moves[index].to);
-            let self_key = path_key(&moves[index].from);
-            let collides_existing = existing.contains(&dest_key) && !vacating.contains(&dest_key);
-            let collides_plan = dest_counts.get(&dest_key).copied().unwrap_or(0) > 1;
-            // A case-only rename targets its own source key; that
-            // is the move itself, not a collision.
-            let case_only = dest_key == self_key;
-            match policy_of(&moves[index]) {
-                OrganizeCollision::RenameSuffix => {
-                    if !case_only && taken.contains(&dest_key) {
-                        let parent = moves[index]
-                            .to
-                            .parent()
-                            .map(|p| p.to_path_buf())
-                            .unwrap_or_default();
-                        let name = moves[index]
-                            .to
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        let resolved = suffixed_name(&name, &parent, &taken);
-                        moves[index].to = parent.join(resolved);
-                        moves[index].renamed_for_collision = true;
-                        changed = true;
-                    }
-                    taken.insert(path_key(&moves[index].to));
+            if position.contains_key(&current) {
+                // Swap cycle: every member's destination is
+                // vacated by another member.
+                break Verdict::Stays;
+            }
+            position.insert(current, walk.len());
+            walk.push(current);
+            match source_owner.get(to_keys[current].as_str()) {
+                Some(&owner) if owner != current => current = owner,
+                _ => break Verdict::Fails(OrganizeBlockReason::CollisionExisting),
+            }
+        };
+        // Failure propagates back along the whole walk; a
+        // staying owner (or cycle) lets the whole walk stay.
+        // (Walk members have no duplicate-destination or
+        // missing-snapshot verdict of their own: those were
+        // decided above.)
+        for node in walk {
+            verdict[node] = Some(match outcome {
+                Verdict::Stays => Verdict::Stays,
+                Verdict::Fails(_) => Verdict::Fails(OrganizeBlockReason::CollisionExisting),
+            });
+        }
+    }
+    let stays = |i: usize| ready[i] && verdict[i] == Some(Verdict::Stays);
+    // Everything that finally occupies a name, for rename
+    // assignment: existing entries not vacated by a staying
+    // move, sources of moves that do not stay, and desired
+    // destinations of block/skip moves.
+    let vacating: HashSet<&str> = (0..moves.len())
+        .filter(|&i| stays(i))
+        .map(|i| from_keys[i].as_str())
+        .collect();
+    let mut taken: HashSet<String> = existing
+        .iter()
+        .filter(|key| !vacating.contains(key.as_str()))
+        .cloned()
+        .collect();
+    for i in 0..moves.len() {
+        if !stays(i) {
+            taken.insert(from_keys[i].clone());
+        } else if policy_of(&moves[i]) != OrganizeCollision::RenameSuffix {
+            taken.insert(to_keys[i].clone());
+        }
+    }
+    // Desired destinations of block/skip moves that fail were
+    // claimed against rename moves in the first pass; keep
+    // that claim so a rename never lands where the preview
+    // first showed a (now blocked) move going.
+    for i in 0..moves.len() {
+        if ready[i] && policy_of(&moves[i]) != OrganizeCollision::RenameSuffix {
+            taken.insert(to_keys[i].clone());
+        }
+    }
+    // Every path that proves its proper ancestors are
+    // folders: snapshot rows (even ones a staying move
+    // vacates -- the folder remains), move sources, and
+    // desired destinations. A rename-suffix resolution (or
+    // the desired destination itself) landing on such an
+    // ancestor can never execute; skip to the next suffix.
+    let ancestor_sources: BTreeSet<&str> = existing
+        .iter()
+        .map(String::as_str)
+        .chain(from_keys.iter().map(String::as_str))
+        .collect();
+    // Desired destinations are claimed descendants too;
+    // owned because `to_keys` is rewritten as renames land.
+    let desired_sources: BTreeSet<String> = to_keys.iter().cloned().collect();
+    let mut suffix_hints: HashMap<String, u64> = HashMap::new();
+    for i in 0..moves.len() {
+        if !ready[i] {
+            continue;
+        }
+        match policy_of(&moves[i]) {
+            OrganizeCollision::RenameSuffix => {
+                if to_keys[i] != from_keys[i]
+                    && (taken.contains(&to_keys[i])
+                        || is_ancestor_of_any(&to_keys[i], &ancestor_sources)
+                        || is_ancestor_of_any(&to_keys[i], &desired_sources))
+                {
+                    let parent = moves[i]
+                        .to
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_default();
+                    let name = moves[i]
+                        .to
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let resolved = suffixed_name(
+                        &name,
+                        &parent,
+                        &taken,
+                        &ancestor_sources,
+                        &desired_sources,
+                        &mut suffix_hints,
+                    );
+                    moves[i].to = parent.join(resolved);
+                    moves[i].renamed_for_collision = true;
+                    to_keys[i] = path_key(&moves[i].to);
                 }
-                OrganizeCollision::Block | OrganizeCollision::Skip => {
-                    if case_only {
-                        continue;
-                    }
-                    let reason = if collides_plan {
-                        Some(OrganizeBlockReason::CollisionInPlan)
-                    } else if collides_existing {
-                        Some(OrganizeBlockReason::CollisionExisting)
-                    } else {
-                        None
+                taken.insert(to_keys[i].clone());
+            }
+            OrganizeCollision::Block | OrganizeCollision::Skip => {
+                if let Some(Verdict::Fails(reason)) = verdict[i].clone() {
+                    moves[i].status = match policy_of(&moves[i]) {
+                        OrganizeCollision::Skip => OrganizeMoveStatus::SkippedCollision,
+                        _ => OrganizeMoveStatus::Blocked(reason),
                     };
-                    if let Some(reason) = reason {
-                        moves[index].status = match policy_of(&moves[index]) {
-                            OrganizeCollision::Skip => OrganizeMoveStatus::SkippedCollision,
-                            _ => OrganizeMoveStatus::Blocked(reason),
-                        };
-                        changed = true;
-                    }
                 }
             }
-        }
-        if !changed {
-            break;
         }
     }
     // Record chain dependencies for the preview/order step.
     let ready_sources: HashMap<String, PathBuf> = moves
         .iter()
-        .filter(|mv| mv.status == OrganizeMoveStatus::Ready)
-        .map(|mv| (path_key(&mv.from), mv.from.clone()))
+        .enumerate()
+        .filter(|(_, mv)| mv.status == OrganizeMoveStatus::Ready)
+        .map(|(i, mv)| (from_keys[i].clone(), mv.from.clone()))
         .collect();
-    for mv in moves.iter_mut() {
-        if mv.status == OrganizeMoveStatus::Ready {
-            if let Some(source) = ready_sources.get(&path_key(&mv.to)) {
-                if path_key(source) != path_key(&mv.from) {
-                    mv.depends_on_vacating = Some(source.clone());
+    for i in 0..moves.len() {
+        if moves[i].status == OrganizeMoveStatus::Ready {
+            if let Some(source) = ready_sources.get(to_keys[i].as_str()) {
+                if path_key(source) != from_keys[i] {
+                    moves[i].depends_on_vacating = Some(source.clone());
                 }
             }
         }
@@ -1616,27 +1874,35 @@ fn order_execution(moves: &mut [PlannedOrganizeMove]) -> Vec<usize> {
     for &i in &in_cycle {
         moves[i].needs_temp_staging = true;
     }
-    // Kahn's algorithm, deterministic (smallest move index first);
-    // cycle members have no acyclic order, so they are appended
-    // in index order once only they remain.
+    // Kahn's algorithm, deterministic (smallest move index
+    // first); cycle members are eligible immediately (they
+    // need temp staging, not an acyclic order). The old form
+    // rescanned every ready move to find each next emission:
+    // O(N^2) on a large batch. A min-heap of eligible moves
+    // plus dependent lists gives the same order in O(N log N).
+    let mut dependents: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (&i, &j) in &depends_on {
+        dependents.entry(j).or_default().push(i);
+    }
+    let mut eligible: std::collections::BinaryHeap<std::cmp::Reverse<usize>> = ready
+        .iter()
+        .copied()
+        .filter(|i| in_cycle.contains(i) || !depends_on.contains_key(i))
+        .map(std::cmp::Reverse)
+        .collect();
     let mut emitted: HashSet<usize> = HashSet::new();
     let mut order: Vec<usize> = Vec::with_capacity(ready.len());
-    loop {
-        let next = ready.iter().copied().find(|i| {
-            !emitted.contains(i)
-                && depends_on
-                    .get(i)
-                    .is_none_or(|j| emitted.contains(j) || in_cycle.contains(i))
-        });
-        match next {
-            Some(i) => {
-                emitted.insert(i);
-                order.push(i);
-            }
-            None => break,
+    while let Some(std::cmp::Reverse(next)) = eligible.pop() {
+        if !emitted.insert(next) {
+            continue;
         }
-        if order.len() == ready.len() {
-            break;
+        order.push(next);
+        if let Some(waiting) = dependents.get(&next) {
+            for &i in waiting {
+                if !emitted.contains(&i) && !in_cycle.contains(&i) {
+                    eligible.push(std::cmp::Reverse(i));
+                }
+            }
         }
     }
     order
@@ -2195,5 +2461,236 @@ mod tests {
             plan.moves[0].to,
             PathBuf::from("/base/no-extension/LICENSE")
         );
+    }
+
+    #[test]
+    fn chief1441_rule_match_alloc_free_semantics() {
+        let mut rule = OrganizeRuleSpec::new("r", "dest");
+        // Unnormalized extension spellings fold exactly as
+        // normalize_extension did (trim, leading dots, ASCII case).
+        rule.extensions = vec![" .PDF ".into(), "..Txt".into(), "md".into()];
+        assert!(rule.matches(&OrganizeCandidate::new("/x/Report.PDF", 1), 0));
+        assert!(rule.matches(&OrganizeCandidate::new("/x/notes.txt", 1), 0));
+        assert!(!rule.matches(&OrganizeCandidate::new("/x/photo.png", 1), 0));
+        // Non-ASCII extension letters are NOT folded (ASCII-only
+        // normalization): töt does not match TÖT, tÖt does.
+        rule.extensions = vec!["töt".into()];
+        assert!(!rule.matches(&OrganizeCandidate::new("/x/a.TÖT", 1), 0));
+        rule.extensions = vec!["tÖt".into()];
+        assert!(rule.matches(&OrganizeCandidate::new("/x/a.TÖT", 1), 0));
+        // Unicode name conditions, needle in any case.
+        rule.extensions = Vec::new();
+        rule.name_contains = Some("CAFÉ".into());
+        rule.name_prefix = Some("CAFÉ-".into());
+        rule.name_suffix = Some(".PDF".into());
+        assert!(rule.matches(&OrganizeCandidate::new("/x/café-report.pdf", 1), 0));
+        assert!(!rule.matches(&OrganizeCandidate::new("/x/report-café.pdf", 1), 0));
+        // No name conditions: any name matches.
+        rule.name_contains = None;
+        rule.name_prefix = None;
+        rule.name_suffix = None;
+        assert!(rule.matches(&OrganizeCandidate::new("/x/ANYTHING.BIN", 1), 0));
+    }
+}
+
+#[cfg(test)]
+mod chief2211_tests {
+    use super::*;
+    fn cand(path: &str) -> OrganizeCandidate {
+        OrganizeCandidate::new(PathBuf::from(path), 1)
+    }
+    fn opts() -> OrganizeOptions {
+        OrganizeOptions {
+            base: PathBuf::from("/base"),
+            now_unix: 1_800_000_000,
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn chief2211_normalization_collision_and_backslash_distinct() {
+        let rule = OrganizeRuleSpec::new("docs", "Docs").with_extensions(&["txt"]);
+        let mut o = opts();
+        o.existing_paths = vec![PathBuf::from("/base/Docs/cafe\u{301}.txt")];
+        o.existing_dirs = vec![PathBuf::from("/base/Docs")];
+        let plan = plan_organize_rules(&[cand("/base/caf\u{e9}.txt")], &[rule.clone()], &o);
+        assert_eq!(plan.summary.blocked, 1, "{:?}", plan.moves);
+        // On POSIX a backslash is a name character, not a separator:
+        // "/base/a\b.txt" and "/base/a/b.txt" are distinct sources.
+        let plan = plan_organize_rules(
+            &[cand("/base/a\\b.txt"), cand("/base/a/b.txt")],
+            &[rule],
+            &opts(),
+        );
+        assert_eq!(plan.summary.excluded, 0, "{:?}", plan.excluded);
+        assert_eq!(plan.summary.matched, 2);
+    }
+    #[test]
+    fn chief2211_existing_dirs_truncation_flagged() {
+        let rule = OrganizeRuleSpec::new("docs", "Docs").with_extensions(&["txt"]);
+        let mut o = opts();
+        o.existing_dirs = (0..=MAX_ORGANIZE_EXISTING)
+            .map(|i| PathBuf::from(format!("/base/d{i}")))
+            .collect();
+        let plan = plan_organize_rules(&[cand("/base/a.txt")], &[rule], &o);
+        assert!(plan.summary.input_truncated);
+        assert!(!plan.can_execute());
+    }
+    #[test]
+    fn chief2211_rename_suffix_long_name_stays_valid() {
+        let long = format!("{}.txt", "x".repeat(251));
+        let rule = OrganizeRuleSpec::new("docs", "Docs").with_extensions(&["txt"]);
+        let mut o = opts();
+        o.collision = OrganizeCollision::RenameSuffix;
+        o.existing_paths = vec![PathBuf::from(format!("/base/Docs/{long}"))];
+        o.existing_dirs = vec![PathBuf::from("/base/Docs")];
+        let plan = plan_organize_rules(
+            &[OrganizeCandidate::new(
+                PathBuf::from(format!("/base/{long}")),
+                1,
+            )],
+            &[rule],
+            &o,
+        );
+        assert_eq!(plan.summary.ready, 1, "{:?}", plan.moves);
+        let name = plan.moves[0].to.file_name().unwrap().to_string_lossy();
+        assert!(
+            name.len() <= 255 && validate_new_name(&name).is_ok(),
+            "{name}"
+        );
+    }
+    #[test]
+    fn chief2211_long_blocked_chain_resolves() {
+        // Chain a0->a1->...->aN, last target occupied: all block.
+        // Direct move list: the rule cap (256) cannot express a
+        // 20k chain, and the old fixpoint rescanned every move
+        // (recomputing every path key and cloning the existing
+        // set) once per link.
+        let n = 20_000usize;
+        let rules = vec![OrganizeRuleSpec::new("r", ".")];
+        let mut moves: Vec<PlannedOrganizeMove> = (0..n)
+            .map(|i| PlannedOrganizeMove {
+                from: PathBuf::from(format!("/base/a{i}.txt")),
+                to: PathBuf::from(format!("/base/a{}.txt", i + 1)),
+                desired_to: PathBuf::from(format!("/base/a{}.txt", i + 1)),
+                rule_index: 0,
+                rule_name: "r".into(),
+                size: 1,
+                kind: OrganizeKind::File,
+                status: OrganizeMoveStatus::Ready,
+                renamed_for_collision: false,
+                depends_on_vacating: None,
+                needs_temp_staging: false,
+            })
+            .collect();
+        let existing: HashSet<String> = (0..=n)
+            .map(|i| path_key(&PathBuf::from(format!("/base/a{i}.txt"))))
+            .collect();
+        resolve_collisions(&mut moves, &rules, &opts(), &existing);
+        assert!(moves
+            .iter()
+            .all(|m| matches!(m.status, OrganizeMoveStatus::Blocked(_))));
+        // A long ready chain orders exactly back-to-front.
+        for m in &mut moves {
+            m.status = OrganizeMoveStatus::Ready;
+        }
+        let order = order_execution(&mut moves);
+        assert_eq!(order.len(), n);
+        assert_eq!(order[0], n - 1);
+        assert_eq!(order[n - 1], 0);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn chief2211_token_binds_non_utf8_identity() {
+        use std::os::unix::ffi::OsStringExt;
+        let rule = OrganizeRuleSpec::new("docs", "Docs").with_extensions(&["txt"]);
+        let mk = |b: u8| {
+            let mut p = b"/base/a".to_vec();
+            p.push(b);
+            p.extend_from_slice(b".txt");
+            plan_organize_rules(
+                &[OrganizeCandidate::new(
+                    PathBuf::from(std::ffi::OsString::from_vec(p)),
+                    1,
+                )],
+                &[rule.clone()],
+                &opts(),
+            )
+        };
+        assert_ne!(mk(0xff).confirmation_token(), mk(0xfe).confirmation_token());
+    }
+
+    #[test]
+    fn remy_2495_rename_suffix_skips_ancestor_destinations() {
+        // Existing descendant: `/base/a (1).txt/sub` proves
+        // `a (1).txt` is a folder, so the colliding move
+        // must skip to `a (2).txt`.
+        let rule = OrganizeRuleSpec::new("root", ".").with_extensions(&["txt"]);
+        let mut o = opts();
+        o.collision = OrganizeCollision::RenameSuffix;
+        o.existing_paths = vec![
+            PathBuf::from("/base/a.txt"),
+            PathBuf::from("/base/a (1).txt/sub"),
+        ];
+        let plan = plan_organize_rules(&[cand("/base/in/a.txt")], &[rule.clone()], &o);
+        assert_eq!(plan.summary.ready, 1, "{:?}", plan.moves);
+        assert_eq!(plan.moves[0].to, PathBuf::from("/base/a (2).txt"));
+        assert!(plan.can_execute(), "{:?}", plan.summary);
+        // Claimed descendant: another ready move targets
+        // `/base/a (1).txt/sub.txt`, proving the folder.
+        let docs = OrganizeRuleSpec::new("nested", "a (1).txt").with_extensions(&["md"]);
+        let mut o = opts();
+        o.collision = OrganizeCollision::RenameSuffix;
+        o.existing_paths = vec![PathBuf::from("/base/a.txt")];
+        let plan = plan_organize_rules(
+            &[cand("/base/in/a.txt"), cand("/base/in/sub.md")],
+            &[rule, docs],
+            &o,
+        );
+        assert_eq!(plan.summary.ready, 2, "{:?}", plan.moves);
+        let renamed = plan
+            .moves
+            .iter()
+            .find(|m| m.from == PathBuf::from("/base/in/a.txt"))
+            .expect("a.txt move");
+        assert_eq!(renamed.to, PathBuf::from("/base/a (2).txt"));
+        assert!(
+            plan.dirs_to_create
+                .contains(&PathBuf::from("/base/a (1).txt")),
+            "{:?}",
+            plan.dirs_to_create
+        );
+        assert!(plan.can_execute(), "{:?}", plan.summary);
+    }
+    #[test]
+    fn chief2211_truncation_family_flood_resolves() {
+        // Distinct 255-byte names whose stems truncate to one
+        // fitted candidate family, each colliding with an
+        // existing entry. Hinting by the original destination
+        // restarted probing at suffix 1 per name (quadratic:
+        // ~51s at this size in debug); the family hint keeps
+        // resolution linear.
+        let n = 800usize;
+        let name = |i: usize| format!("{}{i:04}.txt", "x".repeat(247));
+        let rule = OrganizeRuleSpec::new("docs", "Docs").with_extensions(&["txt"]);
+        let mut o = opts();
+        o.collision = OrganizeCollision::RenameSuffix;
+        o.existing_dirs = vec![PathBuf::from("/base/Docs")];
+        o.existing_paths = (0..n)
+            .map(|i| PathBuf::from(format!("/base/Docs/{}", name(i))))
+            .collect();
+        let candidates: Vec<_> = (0..n)
+            .map(|i| OrganizeCandidate::new(PathBuf::from(format!("/base/{}", name(i))), 1))
+            .collect();
+        let plan = plan_organize_rules(&candidates, &[rule], &o);
+        assert_eq!(plan.summary.ready, n, "{:?}", plan.summary);
+        assert_eq!(plan.summary.blocked, 0);
+        assert!(plan.can_execute());
+        let dests: std::collections::HashSet<_> = plan.moves.iter().map(|m| m.to.clone()).collect();
+        assert_eq!(dests.len(), n, "resolved destinations must be distinct");
+        for m in &plan.moves {
+            let file = m.to.file_name().unwrap().to_string_lossy();
+            assert!(file.len() <= 255, "{file}");
+            assert!(validate_new_name(&file).is_ok(), "{file:?}");
+        }
     }
 }

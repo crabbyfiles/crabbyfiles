@@ -117,10 +117,7 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T> {
 }
 
 fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    foundation::time::now_unix_u64()
 }
 
 fn fill_random(buf: &mut [u8]) -> Result<()> {
@@ -366,6 +363,11 @@ fn encode_recovery_key(key: &[u8; 32]) -> String {
 /// bits, an all-zero key, or a checksum mismatch (the usual
 /// transcription typo) all refuse before any key derivation.
 fn parse_recovery_key(text: &str) -> Result<[u8; 32]> {
+    // Length cap before normalizing/copying the whole input:
+    // 58 chars plus grouping dashes/spaces fits well under.
+    if text.len() > 256 {
+        return invalid("recovery key must be 58 base32 characters (groups of four)");
+    }
     let normalized: String = text
         .chars()
         .filter(|c| !matches!(c, '-' | ' '))
@@ -698,7 +700,7 @@ fn read_header(file: &mut fs::File) -> Result<Header> {
 /// returned is authenticated when the envelope is opened; on its
 /// own it is only as trustworthy as the file.
 pub fn inspect_envelope(path: &Path) -> Result<EnvelopeInfo> {
-    let mut f = fs::File::open(path)?;
+    let mut f = foundation::fs::open_regular_nonblocking(path, true)?;
     Ok(read_header(&mut f)?.info())
 }
 
@@ -810,7 +812,7 @@ fn unwrap_dek(header: &Header, credential: Credential<'_>) -> Result<[u8; 32]> {
 /// the payload. Success does not prove the payload is intact;
 /// only a full open does.
 pub fn verify_envelope_credential(path: &Path, credential: Credential<'_>) -> Result<EnvelopeInfo> {
-    let mut f = fs::File::open(path)?;
+    let mut f = foundation::fs::open_regular_nonblocking(path, true)?;
     let header = read_header(&mut f)?;
     let mut dek = unwrap_dek(&header, credential)?;
     dek.fill(0);
@@ -859,7 +861,7 @@ fn create_private_temp(dir: &Path, prefix: &str) -> Result<(PathBuf, fs::File)> 
 }
 
 fn hash_file(path: &Path) -> Result<(u64, [u8; 32])> {
-    let mut f = fs::File::open(path)?;
+    let mut f = foundation::fs::open_regular_nonblocking(path, true)?;
     let mut h = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
@@ -1368,7 +1370,7 @@ impl Drop for EnvelopeLock {
 /// always does — same core, slots and length with different
 /// payload bytes is the residual this cannot see.
 fn envelope_identity(path: &Path) -> Result<(Vec<u8>, Vec<[u8; SLOT_LEN]>, u64)> {
-    let mut f = fs::File::open(path)?;
+    let mut f = crate::open_regular_no_follow(path)?;
     let len = f.metadata()?.len();
     let header = read_header(&mut f)?;
     Ok((
@@ -1413,7 +1415,7 @@ fn rewrite_header(
         );
     }
     let header_len = PREFIX_LEN + header.core.len() + 1 + slots.len() * SLOT_LEN;
-    let mut input = fs::File::open(path)?;
+    let mut input = crate::open_regular_no_follow(path)?;
     input.seek(SeekFrom::Start(header.header_len as u64))?;
     let (tmp, mut out) = create_private_temp(dst_parent(path), "crabby-env")?;
     let result = (|| -> Result<()> {
@@ -1425,7 +1427,11 @@ fn rewrite_header(
         for slot in slots {
             out.write_all(&slot.encode())?;
         }
-        io::copy(&mut input, &mut out)?;
+        // Copy only the payload the identity measured: a swap
+        // to a device/endless file after the open must not fill
+        // the temp disk before the identity recheck runs.
+        let payload_len = identity.2.saturating_sub(header.header_len as u64);
+        io::copy(&mut (&mut input).take(payload_len), &mut out)?;
         out.sync_all()?;
         drop(out);
         check_identity_unchanged(path, &identity)?;
@@ -1467,7 +1473,7 @@ fn rotate_password_impl(
         return invalid("KDF iterations outside accepted range");
     }
     let lock = EnvelopeLock::acquire(path)?;
-    let mut f = fs::File::open(path)?;
+    let mut f = crate::open_regular_no_follow(path)?;
     let header = read_header(&mut f)?;
     drop(f);
     // The old password must unwrap before anything is rewritten;
@@ -1516,7 +1522,7 @@ pub fn rotate_envelope_password(
 /// Returns the new recovery key exactly once.
 pub fn add_or_replace_recovery_slot(path: &Path, password: &str) -> Result<(EnvelopeInfo, String)> {
     let lock = EnvelopeLock::acquire(path)?;
-    let mut f = fs::File::open(path)?;
+    let mut f = crate::open_regular_no_follow(path)?;
     let header = read_header(&mut f)?;
     drop(f);
     let mut dek = unwrap_dek(&header, Credential::Password(password))?;
@@ -1544,7 +1550,7 @@ pub fn add_or_replace_recovery_slot(path: &Path, password: &str) -> Result<(Enve
 /// Refuses when there is no recovery slot to remove.
 pub fn remove_recovery_slot(path: &Path, password: &str) -> Result<EnvelopeInfo> {
     let lock = EnvelopeLock::acquire(path)?;
-    let mut f = fs::File::open(path)?;
+    let mut f = crate::open_regular_no_follow(path)?;
     let header = read_header(&mut f)?;
     drop(f);
     if header.slot(SLOT_RECOVERY).is_none() {
@@ -1597,7 +1603,7 @@ pub fn reseal_envelope(
             );
         }
         if info.has_recovery_slot {
-            let mut f = fs::File::open(path)?;
+            let mut f = crate::open_regular_no_follow(path)?;
             let header = read_header(&mut f)?;
             drop(f);
             let mut dek = unwrap_dek(&header, Credential::RecoveryKey(text)).map_err(|_| {

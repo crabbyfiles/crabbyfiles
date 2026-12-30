@@ -1013,16 +1013,7 @@ pub fn tiff_page_info(data: &[u8], page: usize) -> Result<TiffInfo, String> {
 /// counts `raw` runs to EOF and trailing bytes are the next
 /// segment, so exactness cannot be judged.
 fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for chunk in data.chunks(5552) {
-        for &byte in chunk {
-            a += byte as u32;
-            b += a;
-        }
-        a %= 65521;
-        b %= 65521;
-    }
-    (b << 16) | a
+    foundation::checksum::adler32(data)
 }
 
 fn decompress(

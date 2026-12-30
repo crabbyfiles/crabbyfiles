@@ -450,11 +450,7 @@ pub fn cram_md5_response(username: &str, password: &str, challenge: &[u8]) -> St
 }
 
 pub fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
+    foundation::text::hex_encode(bytes)
 }
 
 /// HMAC-MD5 (RFC 2104 construction over the MD5 below).

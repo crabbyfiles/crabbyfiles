@@ -28,29 +28,11 @@ pub const MAX_INVITEES: usize = 512;
 pub const MAX_LEAP32_JSON_BYTES: usize = 512 * 1024;
 
 fn clean(s: &str, max: usize) -> String {
-    s.chars()
-        .filter(|c| !c.is_control())
-        .take(max)
-        .collect::<String>()
-        .trim()
-        .to_string()
+    foundation::text::clean_line(s, max)
 }
 
 fn q(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    foundation::text::json_quote(s)
 }
 
 // ------------------------------------------------------------ resources
@@ -525,6 +507,14 @@ impl ResourceBook {
             }
         }
         if let Some(JVal::Arr(rows)) = json.get("bookings") {
+            // Resource/booking id sets, indexed once (and
+            // extended as bookings land): a linear resource
+            // find plus a linear booking scan per imported
+            // row was quadratic in rows x book size.
+            let resource_ids: std::collections::HashSet<&str> =
+                self.resources.iter().map(|r| r.id.as_str()).collect();
+            let mut booking_ids: std::collections::HashSet<String> =
+                self.bookings.iter().map(|b| b.id.clone()).collect();
             for row in rows.iter().take(MAX_BOOKINGS) {
                 let get = |k: &str| match row.get(k) {
                     Some(JVal::Str(s)) => s.clone(),
@@ -549,9 +539,10 @@ impl ResourceBook {
                     },
                 };
                 if booking.end > booking.start
-                    && self.resource(&booking.resource_id).is_some()
-                    && !self.bookings.iter().any(|b| b.id == booking.id)
+                    && resource_ids.contains(booking.resource_id.as_str())
+                    && !booking_ids.contains(&booking.id)
                 {
+                    booking_ids.insert(booking.id.clone());
                     self.bookings.push(booking);
                 } else {
                     warnings.push(format!("skipped invalid booking {:?}", booking.id));
@@ -951,8 +942,16 @@ pub fn year_heatmap(
     today: Date,
     category_filter: Option<&str>,
 ) -> YearHeatmap {
+    // Any i32 year is a real year here (Date covers the
+    // full range); never substitute another year's data.
+    // Only year+1 needs care at i32::MAX, and the day loop
+    // below is a fixed count because add_days clamps at
+    // the representable edge instead of advancing.
     let jan1 = Date::new(year, 1, 1).unwrap_or(today);
-    let next_jan1 = Date::new(year + 1, 1, 1).unwrap_or(today);
+    let next_jan1 = year
+        .checked_add(1)
+        .and_then(|y| Date::new(y, 1, 1))
+        .unwrap_or_else(|| jan1.add_days(366));
     let mut counts: std::collections::BTreeMap<i64, usize> = std::collections::BTreeMap::new();
     let category_of: std::collections::HashMap<&str, &[String]> = store
         .events
@@ -989,7 +988,12 @@ pub fn year_heatmap(
     let max_count = counts.values().copied().max().unwrap_or(0);
     let mut days = Vec::new();
     let mut cursor = jan1;
-    while cursor.year == year {
+    let year_days = if crate::datetime::days_in_month(year, 2) == 29 {
+        366
+    } else {
+        365
+    };
+    for _ in 0..year_days {
         let count = counts.get(&cursor.to_days()).copied().unwrap_or(0);
         let intensity = if count == 0 || max_count == 0 {
             0
@@ -1138,6 +1142,30 @@ mod tests {
     }
 
     #[test]
+    fn booking_import_skips_duplicate_and_unknown_resource() {
+        // Duplicate booking ids (against the book and
+        // within the file) and bookings for unknown
+        // resources are skipped with warnings; valid rows
+        // land in file order.
+        let mut book = ResourceBook::demo();
+        let json = r#"{"resources":[],"bookings":[
+            {"id":"b1","resource_id":"room-board","event_id":"e1","title":"One","start_unix":1000,"end_unix":2000,"status":"confirmed"},
+            {"id":"b1","resource_id":"room-board","event_id":"e2","title":"Dupe","start_unix":3000,"end_unix":4000,"status":"confirmed"},
+            {"id":"b2","resource_id":"nope","event_id":"e3","title":"Ghost","start_unix":1000,"end_unix":2000,"status":"confirmed"},
+            {"id":"b3","resource_id":"room-focus","event_id":"e4","title":"Two","start_unix":1000,"end_unix":2000,"status":"requested"}
+        ]}"#;
+        let (added, warnings) = book.import_json(json).unwrap();
+        assert_eq!(added, 0);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        let ids: Vec<&str> = book.bookings.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, vec!["b1", "b3"]);
+        // Re-importing the same file adds nothing new.
+        let (_, warnings) = book.import_json(json).unwrap();
+        assert_eq!(book.bookings.len(), 2);
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+    }
+
+    #[test]
     fn sharing_preview_delegation_revoke() {
         let mut book = SharingBook::default();
         let mut shares = ShareList::new();
@@ -1216,5 +1244,17 @@ mod tests {
         ]);
         assert_eq!(records.len(), 2);
         assert!(records[0].validate().is_empty());
+    }
+
+    #[test]
+    fn chief1241_heatmap_extreme_years_not_substituted() {
+        let store = CalendarStore::default();
+        let today = Date::new(2026, 1, 1).unwrap();
+        for year in [i32::MIN, -1, 0, 10_000, i32::MAX] {
+            let heat = year_heatmap(&store, year, today, None);
+            assert_eq!(heat.year, year);
+            assert!((365..=366).contains(&heat.days.len()), "{year}");
+            assert_eq!(heat.days[0].date.year, year);
+        }
     }
 }

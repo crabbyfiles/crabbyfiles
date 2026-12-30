@@ -307,7 +307,10 @@ impl std::error::Error for VaultError {}
 pub type VaultResult<T> = Result<T, VaultError>;
 
 /// Randomness source seam: production uses [`OsRandom`]; tests use a
-/// deterministic source so sealed bytes are reproducible.
+/// deterministic source so sealed bytes are reproducible. A
+/// deterministic or attacker-known source compromises every salt,
+/// nonce and generated password drawn from it — the seam exists
+/// for tests, never as a production choice.
 pub trait RandomSource {
     fn fill(&mut self, buf: &mut [u8]) -> VaultResult<()>;
 }
@@ -465,6 +468,9 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
         let x = a.get(i).copied().unwrap_or(0);
         let y = b.get(i).copied().unwrap_or(0);
         diff |= usize::from(x ^ y);
+        // Keep the accumulator opaque so the compiler cannot
+        // turn the scan into an early-exit comparison.
+        diff = std::hint::black_box(diff);
     }
     diff == 0
 }
@@ -473,17 +479,28 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// RustCrypto `argon2` crate. No secret key / associated data.
 /// Verified in tests against vectors cross-checked with the
 /// reference implementation.
+///
+/// Raw primitive, like [`pbkdf2_hmac_sha256`]: structural caps
+/// are enforced, but the vault KDF policy floors are not — a
+/// caller deriving a vault key must run
+/// [`Argon2Params::validate_policy`] first (the vault
+/// create/unlock/save paths do).
 pub fn argon2id_derive(
     password: &[u8],
     salt: &[u8],
     params: Argon2Params,
     out: &mut [u8],
 ) -> VaultResult<()> {
-    params.validate()?;
+    // Caller-supplied parameters are a validation failure,
+    // not a malformed vault file.
+    params.validate().map_err(|e| match e {
+        VaultError::Malformed(m) => VaultError::Validation(m),
+        other => other,
+    })?;
     if password.is_empty()
         || password.len() > MAX_MASTER_PASSWORD_LEN
         || !(MIN_SALT_LEN..=64).contains(&salt.len())
-        || out.is_empty()
+        || out.len() < 4
         || out.len() > 1024
     {
         return Err(VaultError::Validation(
@@ -642,7 +659,15 @@ impl Default for TotpParams {
 
 /// One vault entry. `secret` is the password for logins, the note
 /// body for secure notes, and empty for passkey references.
-#[derive(Clone, PartialEq, Eq)]
+///
+/// The fields are public for editing, but direct assignment
+/// (`entry.secret = …`) drops the old secret string unwiped;
+/// use [`VaultEntry::replace_secret`] /
+/// [`VaultEntry::replace_notes`] /
+/// [`VaultEntry::replace_totp_secret`] so the replaced secret
+/// (including spare capacity) is overwritten first. Cloning an
+/// entry duplicates its secrets; the clone's `Drop` wipes them.
+#[derive(Clone, Eq)]
 pub struct VaultEntry {
     pub id: u64,
     pub kind: EntryKind,
@@ -681,6 +706,30 @@ impl VaultEntry {
             created_unix: now_unix,
             modified_unix: now_unix,
         }
+    }
+    /// Replace the secret, wiping the old one (spare capacity
+    /// included) instead of dropping it into freed heap.
+    pub fn replace_secret(&mut self, secret: String) {
+        wipe_string(&mut self.secret);
+        self.secret = secret;
+    }
+    /// Replace the notes, wiping the old ones first (they
+    /// routinely hold recovery codes / answers).
+    pub fn replace_notes(&mut self, notes: String) {
+        wipe_string(&mut self.notes);
+        self.notes = notes;
+    }
+    /// Replace or clear the TOTP secret, wiping the old one
+    /// first. Clearing also drops the parameter block, which
+    /// validation refuses as dead state without a secret.
+    pub fn replace_totp_secret(&mut self, secret: Option<String>) {
+        if let Some(old) = &mut self.totp_secret_base32 {
+            wipe_string(old);
+        }
+        if secret.is_none() {
+            self.totp_params = None;
+        }
+        self.totp_secret_base32 = secret;
     }
     /// Parameters verification must use for this entry: the
     /// stored set, or the otpauth defaults for a legacy
@@ -904,6 +953,32 @@ impl VaultEntry {
         if let Some(totp) = &mut self.totp_secret_base32 {
             wipe_string(totp);
         }
+    }
+}
+
+/// Equality compares secret-bearing fields in constant time:
+/// a derived `PartialEq` would early-exit on the first
+/// differing secret byte, leaking the matching prefix to
+/// anyone who can time comparisons against a known entry.
+impl PartialEq for VaultEntry {
+    fn eq(&self, other: &Self) -> bool {
+        let totp_eq = match (&self.totp_secret_base32, &other.totp_secret_base32) {
+            (Some(a), Some(b)) => ct_eq(a.as_bytes(), b.as_bytes()),
+            (None, None) => true,
+            _ => false,
+        };
+        self.id == other.id
+            && self.kind == other.kind
+            && self.title == other.title
+            && self.username == other.username
+            && ct_eq(self.secret.as_bytes(), other.secret.as_bytes())
+            && self.url == other.url
+            && ct_eq(self.notes.as_bytes(), other.notes.as_bytes())
+            && totp_eq
+            && self.totp_params == other.totp_params
+            && self.favorite == other.favorite
+            && self.created_unix == other.created_unix
+            && self.modified_unix == other.modified_unix
     }
 }
 
@@ -1376,11 +1451,42 @@ fn deserialize_entries(bytes: &[u8]) -> VaultResult<(Vec<VaultEntry>, u64)> {
 
 // ------------------------------------------------------------ unlocked vault
 
+/// Serialized size of one entry in the payload (upper bound:
+/// counts the v2 TOTP parameter block whenever a secret is
+/// present). Saturating: callers compare against the cap.
+fn entry_serialized_len(entry: &VaultEntry) -> usize {
+    let mut len: usize = 8 + 1 + 1 + 8 + 8 + 1;
+    for field in [
+        &entry.title,
+        &entry.username,
+        &entry.secret,
+        &entry.url,
+        &entry.notes,
+    ] {
+        len = len.saturating_add(4 + field.len());
+    }
+    if let Some(totp) = &entry.totp_secret_base32 {
+        len = len.saturating_add(4 + totp.len() + TOTP_PARAMS_BLOCK_LEN);
+    }
+    len
+}
+
+/// Largest entry payload that can still seal inside
+/// [`MAX_VAULT_FILE_LEN`] (v2 header + payload preamble +
+/// AEAD tag reserved). `add`/`update` refuse to grow past
+/// this instead of building an in-memory vault that can
+/// never be saved.
+const MAX_ENTRIES_SERIALIZED_LEN: usize = MAX_VAULT_FILE_LEN - HEADER_LEN_V2 - 16 - 13;
+
 /// An unlocked vault: entries plus the derived key in memory.
 /// Lock it (or drop it) to wipe both. There is no "locked vault"
 /// object holding secrets — locked means sealed bytes only.
 pub struct UnlockedVault {
     entries: Vec<VaultEntry>,
+    /// Sum of `entry_serialized_len` over `entries`, kept
+    /// current by add/update/remove so the size cap is O(1)
+    /// to check instead of a rescan per edit.
+    entries_serialized_len: usize,
     next_id: u64,
     key: [u8; KEY_LEN],
     salt: [u8; SALT_LEN],
@@ -1482,6 +1588,7 @@ impl UnlockedVault {
         fill_nonzero(rng, &mut salt)?;
         Ok(Self {
             entries: Vec::new(),
+            entries_serialized_len: 0,
             next_id: 1,
             key: derive_key(password, &salt, kdf)?,
             salt,
@@ -1536,8 +1643,12 @@ impl UnlockedVault {
                 return Err(e);
             }
         };
+        let entries_serialized_len = entries
+            .iter()
+            .fold(0usize, |acc, e| acc.saturating_add(entry_serialized_len(e)));
         Ok(Self {
             entries,
+            entries_serialized_len,
             next_id: next_id.max(1),
             key,
             salt: header.salt,
@@ -1666,16 +1777,42 @@ impl UnlockedVault {
         Ok(out)
     }
 
+    /// Verify `password` against the current key in constant
+    /// time. Empty/oversized candidates are refused without
+    /// deriving, matching unlock's bounds.
+    fn verify_current_password(&self, password: &[u8]) -> VaultResult<()> {
+        if password.is_empty() || password.len() > MAX_MASTER_PASSWORD_LEN {
+            return Err(VaultError::WrongPasswordOrCorrupt);
+        }
+        let mut candidate = derive_key(password, &self.salt, self.kdf)?;
+        let matches = ct_eq(&candidate, &self.key);
+        wipe(&mut candidate);
+        if matches {
+            Ok(())
+        } else {
+            Err(VaultError::WrongPasswordOrCorrupt)
+        }
+    }
+
     /// Change the master password: new salt, re-derived key, and
     /// the KDF becomes Argon2id at (at least) today's defaults —
     /// a legacy PBKDF2 vault migrates here too. Entries are
     /// untouched; the caller must re-seal and persist.
+    ///
+    /// The old password is verified against the current key in
+    /// constant time first: holding an unlocked vault (or a
+    /// stolen session) is not enough to re-seal it under a
+    /// password only the attacker knows. A wrong old password
+    /// changes nothing — key, salt, KDF, and nonce history all
+    /// stay exactly as they were.
     pub fn change_password(
         &mut self,
+        old_password: &[u8],
         new_password: &[u8],
         rng: &mut dyn RandomSource,
         now_unix: u64,
     ) -> VaultResult<()> {
+        self.verify_current_password(old_password)?;
         validate_new_master_password(new_password)?;
         let params = match self.kdf {
             KdfParams::Argon2id(p) => p.raised_to_default(),
@@ -1701,15 +1838,7 @@ impl UnlockedVault {
         // Verify first, even when already current: returning
         // Ok(false) for a wrong password would let a caller
         // believe the password was checked when it was not.
-        if password.is_empty() || password.len() > MAX_MASTER_PASSWORD_LEN {
-            return Err(VaultError::WrongPasswordOrCorrupt);
-        }
-        let mut candidate = derive_key(password, &self.salt, self.kdf)?;
-        let matches = ct_eq(&candidate, &self.key);
-        wipe(&mut candidate);
-        if !matches {
-            return Err(VaultError::WrongPasswordOrCorrupt);
-        }
+        self.verify_current_password(password)?;
         if !self.needs_rehash() {
             return Ok(false);
         }
@@ -1733,7 +1862,14 @@ impl UnlockedVault {
         if salt == self.salt {
             return Err(VaultError::NoRandomness);
         }
-        let new_key = derive_key(password, &salt, kdf)?;
+        let mut new_key = derive_key(password, &salt, kdf)?;
+        // A rekey that lands on the same key (broken RNG/KDF)
+        // must not clear the nonce history: reusing a nonce
+        // under the same key is catastrophic for the AEAD.
+        if ct_eq(&new_key, &self.key) {
+            wipe(&mut new_key);
+            return Err(VaultError::NoRandomness);
+        }
         wipe(&mut self.key);
         self.key = new_key;
         self.used_nonces.clear();
@@ -1821,8 +1957,22 @@ impl UnlockedVault {
         candidate: &VaultEntry,
         exclude_id: Option<u64>,
     ) -> VaultResult<()> {
-        let title = candidate.title.trim().to_lowercase();
-        let username = candidate.username.trim().to_lowercase();
+        // Allocation-free case-insensitive compare: lowercasing
+        // every existing title/username per add is O(n^2)
+        // allocations of identity copies dropped unwiped.
+        fn eq_ci(a: &str, b: &str) -> bool {
+            let mut ai = a.chars().flat_map(|c| c.to_lowercase());
+            let mut bi = b.chars().flat_map(|c| c.to_lowercase());
+            loop {
+                match (ai.next(), bi.next()) {
+                    (Some(x), Some(y)) if x == y => {}
+                    (None, None) => return true,
+                    _ => return false,
+                }
+            }
+        }
+        let title = candidate.title.trim();
+        let username = candidate.username.trim();
         // Canonical base32 spelling (case/spacing/padding
         // removed) so a respelled copy of the same secret is
         // still a duplicate. Copies are wiped after comparing.
@@ -1848,9 +1998,7 @@ impl UnlockedVault {
             if Some(existing.id) == exclude_id {
                 continue;
             }
-            if existing.title.trim().to_lowercase() == title
-                && existing.username.trim().to_lowercase() == username
-            {
+            if eq_ci(existing.title.trim(), title) && eq_ci(existing.username.trim(), username) {
                 result = Err(VaultError::Validation(
                     "an entry with the same title and username already exists; \
                      refusing a duplicate identity"
@@ -1888,10 +2036,20 @@ impl UnlockedVault {
     pub fn add(&mut self, mut entry: VaultEntry, now_unix: u64) -> VaultResult<u64> {
         entry.validate()?;
         validate_totp_identity(&entry)?;
+        canonicalize_totp_secret(&mut entry)?;
         self.check_no_duplicate(&entry, None)?;
         if self.entries.len() >= MAX_ENTRIES {
             return Err(VaultError::Validation("vault entry cap reached".into()));
         }
+        let new_serialized_len = self
+            .entries_serialized_len
+            .checked_add(entry_serialized_len(&entry))
+            .filter(|len| *len <= MAX_ENTRIES_SERIALIZED_LEN)
+            .ok_or_else(|| {
+                VaultError::Validation(
+                    "vault contents exceed the maximum sealed file size; refusing to add".into(),
+                )
+            })?;
         if self.next_id == u64::MAX {
             return Err(VaultError::Validation(
                 "vault entry id space exhausted".into(),
@@ -1908,16 +2066,33 @@ impl UnlockedVault {
         entry.modified_unix = now_unix.max(entry.created_unix);
         let id = entry.id;
         self.entries.push(entry);
+        self.entries_serialized_len = new_serialized_len;
         self.touch(now_unix);
         Ok(id)
     }
-    pub fn update(&mut self, entry: VaultEntry, now_unix: u64) -> VaultResult<()> {
+    pub fn update(&mut self, mut entry: VaultEntry, now_unix: u64) -> VaultResult<()> {
         entry.validate()?;
         validate_totp_identity(&entry)?;
-        if !self.entries.iter().any(|e| e.id == entry.id) {
+        canonicalize_totp_secret(&mut entry)?;
+        let Some(old_serialized_len) = self
+            .entries
+            .iter()
+            .find(|e| e.id == entry.id)
+            .map(entry_serialized_len)
+        else {
             return Err(VaultError::Validation(format!("no entry {}", entry.id)));
-        }
+        };
         self.check_no_duplicate(&entry, Some(entry.id))?;
+        let new_serialized_len = self
+            .entries_serialized_len
+            .checked_sub(old_serialized_len)
+            .and_then(|len| len.checked_add(entry_serialized_len(&entry)))
+            .filter(|len| *len <= MAX_ENTRIES_SERIALIZED_LEN)
+            .ok_or_else(|| {
+                VaultError::Validation(
+                    "vault contents exceed the maximum sealed file size; refusing to update".into(),
+                )
+            })?;
         let slot = self
             .entries
             .iter_mut()
@@ -1928,12 +2103,16 @@ impl UnlockedVault {
         *slot = entry;
         slot.created_unix = created;
         slot.modified_unix = now_unix.max(created);
+        self.entries_serialized_len = new_serialized_len;
         self.touch(now_unix);
         Ok(())
     }
     pub fn remove(&mut self, id: u64, now_unix: u64) -> bool {
         if let Some(pos) = self.entries.iter().position(|e| e.id == id) {
             let mut entry = self.entries.remove(pos);
+            self.entries_serialized_len = self
+                .entries_serialized_len
+                .saturating_sub(entry_serialized_len(&entry));
             entry.wipe_secrets();
             self.touch(now_unix);
             true
@@ -1947,16 +2126,48 @@ impl UnlockedVault {
         if query.len() > 1024 {
             return Vec::new();
         }
-        let q = query.to_lowercase();
-        self.entries
+        // ASCII fields (the common case, and every URL) are
+        // matched without allocating a lowercased copy of the
+        // field per entry — a URL copy can carry a reset token
+        // and was dropped unwiped. Non-ASCII falls back to a
+        // lowercased copy that is wiped after the check. The
+        // lowercased query itself is wiped before returning.
+        fn contains_ci(field: &str, query_lower: &str) -> bool {
+            if field.is_ascii() && query_lower.is_ascii() {
+                let (hay, needle) = (field.as_bytes(), query_lower.as_bytes());
+                if needle.is_empty() {
+                    return true;
+                }
+                if needle.len() > hay.len() {
+                    return false;
+                }
+                return hay.windows(needle.len()).any(|window| {
+                    window
+                        .iter()
+                        .zip(needle)
+                        .all(|(h, n)| h.to_ascii_lowercase() == *n)
+                });
+            }
+            let mut lower = String::with_capacity(field.len().saturating_mul(4));
+            lower.extend(field.chars().flat_map(|c| c.to_lowercase()));
+            let found = lower.contains(query_lower);
+            wipe_string(&mut lower);
+            found
+        }
+        let mut q = String::with_capacity(query.len().saturating_mul(4));
+        q.extend(query.chars().flat_map(|c| c.to_lowercase()));
+        let results: Vec<&VaultEntry> = self
+            .entries
             .iter()
             .filter(|e| {
                 q.is_empty()
-                    || e.title.to_lowercase().contains(&q)
-                    || e.username.to_lowercase().contains(&q)
-                    || e.url.to_lowercase().contains(&q)
+                    || contains_ci(&e.title, &q)
+                    || contains_ci(&e.username, &q)
+                    || contains_ci(&e.url, &q)
             })
-            .collect()
+            .collect();
+        wipe_string(&mut q);
+        results
     }
     /// Entries sharing a secret with another entry (reuse is the
     /// single biggest real-world vault risk). Returns ids grouped
@@ -2192,6 +2403,17 @@ fn check_parent_components(parent: &Path) -> VaultResult<()> {
 /// the parent (not mode-checked), is documented rather than
 /// silently claimed away.
 fn checked_parent_dir(path: &Path) -> VaultResult<PathBuf> {
+    // A vault path must name a file: ".", "..", "/" or a
+    // trailing-slash directory would make the lock path
+    // (`<path>.lock`) land inside that directory instead of
+    // beside a vault file.
+    let raw = path.as_os_str().to_string_lossy();
+    if path.file_name().is_none() || raw.ends_with('/') || raw.ends_with('\\') {
+        return Err(VaultError::Io(format!(
+            "vault path {} does not name a file; refusing",
+            path.display()
+        )));
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -2464,6 +2686,16 @@ fn save_sealed_locked_inner(path: &Path, sealed: &[u8]) -> VaultResult<()> {
     // and verify the temp path still names that same inode
     // immediately before the rename.
     tighten_and_verify_staged_temp(&tmp)?;
+    // Re-check parent and target immediately before the
+    // rename: either may have been swapped (symlink,
+    // hardlink, widened permissions) while the temp was
+    // being staged, and silently replacing the swapped-in
+    // target would hide the tampering. The remaining
+    // check→rename instant is the documented residual race.
+    if let Err(e) = checked_parent_dir(path).and_then(|_| check_existing_vault_target(path)) {
+        remove_staged_temp_if_ours(&tmp);
+        return Err(e);
+    }
     if let Err(e) = std::fs::rename(&tmp, path) {
         // Remove the temp only if it is still the file we
         // staged; a swapped-in path is not ours to delete.
@@ -2708,6 +2940,30 @@ pub fn create_new_sealed_locked(path: &Path, sealed: &[u8], lock: &VaultLock) ->
             path.display()
         )));
     }
+    // The path must still name the inode we wrote, at 0600:
+    // a swap during the write means the vault at `path` is
+    // not the one just created, and claiming success would
+    // hand the caller a session lock for someone else's file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let still_ours = match (file.metadata(), std::fs::symlink_metadata(path)) {
+            (Ok(open), Ok(at_path)) => {
+                !at_path.file_type().is_symlink()
+                    && open.dev() == at_path.dev()
+                    && open.ino() == at_path.ino()
+                    && at_path.permissions().mode() & 0o777 == 0o600
+                    && at_path.nlink() == 1
+            }
+            _ => false,
+        };
+        if !still_ours {
+            return Err(VaultError::Io(format!(
+                "new vault file {} was replaced or widened during creation; not claiming it as created — re-check the path",
+                path.display()
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -2938,6 +3194,30 @@ fn uniform_below(rng: &mut dyn RandomSource, n: usize) -> VaultResult<usize> {
     Err(VaultError::NoRandomness)
 }
 
+/// Store the TOTP secret in canonical base32 (uppercase, no
+/// separators/padding) on add/update: a respelled copy of the
+/// same secret must not look like a different enrollment to
+/// any later string comparison, and the stored spelling is
+/// the one duplicate detection normalizes to. Decoded bytes
+/// are wiped; the replaced spelling is wiped by the setter.
+/// Payloads already sealed with a non-canonical spelling
+/// still unlock unchanged — only new writes canonicalize.
+fn canonicalize_totp_secret(entry: &mut VaultEntry) -> VaultResult<()> {
+    if let Some(secret) = &entry.totp_secret_base32 {
+        let mut decoded = crate::totp::base32_decode(secret)
+            .map_err(|_| VaultError::Validation("TOTP secret is not valid base32".into()))?;
+        let mut canonical = crate::totp::base32_encode(&decoded);
+        wipe(&mut decoded);
+        // Strip padding in place: a trimmed copy would drop
+        // the padded secret spelling unwiped.
+        while canonical.ends_with('=') {
+            canonical.pop();
+        }
+        entry.replace_totp_secret(Some(canonical));
+    }
+    Ok(())
+}
+
 /// An entry carrying a TOTP secret must have an identity
 /// enrollment can actually bind (issuer/account <= 256
 /// bytes); refusing at add/update beats sealing an entry
@@ -3138,19 +3418,63 @@ fn wipe_char_vec(chars: &mut Vec<char>) {
 /// secret is not "weak" in vault health merely for being
 /// long, while a long repeated pattern still is.
 fn estimate_strength_oversized(password: &str) -> StrengthEstimate {
-    // Bounded sample for pattern/distinct checks; the
-    // input itself is never collected whole.
+    // Bounded head sample for pattern checks; the input
+    // itself is never collected whole. Distinct/run/common
+    // checks stream over the whole input in O(n): sampling
+    // only the head scored a varied head followed by a
+    // 100k same-character tail (or a common-password prefix
+    // with a long varied suffix) as "very strong".
     const SAMPLE_CHARS: usize = 8192;
     let mut sample: Vec<char> = Vec::with_capacity(SAMPLE_CHARS);
     sample.extend(password.chars().take(SAMPLE_CHARS));
-    // Only "at most 2 distinct" matters; track up to 3.
+    // Common-password prefix, same rule as the bounded path:
+    // length after a wordlist prefix is not entropy the
+    // estimator can credit. Only the first 64 chars are
+    // lowercased/leet-normalized (common entries are short).
+    let mut prefix = String::with_capacity(64 * 4);
+    prefix.extend(password.chars().take(64).flat_map(|c| c.to_lowercase()));
+    let mut leet_prefix = String::with_capacity(prefix.len());
+    leet_prefix.extend(prefix.chars().map(|c| match c {
+        '@' | '4' => 'a',
+        '0' => 'o',
+        '1' | '!' => 'i',
+        '3' => 'e',
+        '5' | '$' => 's',
+        '7' => 't',
+        c => c,
+    }));
+    let common_prefix = COMMON_PASSWORDS
+        .iter()
+        .any(|c| prefix.starts_with(c) || leet_prefix.starts_with(c));
+    wipe_string(&mut prefix);
+    wipe_string(&mut leet_prefix);
+    if common_prefix {
+        wipe_char_vec(&mut sample);
+        return StrengthEstimate {
+            score: 0,
+            label: "Very weak (common password)",
+            suggestions: vec!["This is on common-password lists; pick something unique."],
+        };
+    }
+    // Only "at most 2 distinct" matters; track up to 3 over
+    // the whole input, plus the longest same-char run.
     let mut distinct: [Option<char>; 3] = [None; 3];
-    for c in sample.iter().copied() {
-        if !distinct.contains(&Some(c)) {
+    let mut total: usize = 0;
+    let mut run: usize = 0;
+    let mut longest_run: usize = 0;
+    let mut prev: Option<char> = None;
+    for c in password.chars() {
+        total += 1;
+        if prev == Some(c) {
+            run += 1;
+        } else {
+            run = 1;
+            prev = Some(c);
+        }
+        longest_run = longest_run.max(run);
+        if distinct[2].is_none() && !distinct.contains(&Some(c)) {
             if let Some(slot) = distinct.iter_mut().find(|slot| slot.is_none()) {
                 *slot = Some(c);
-            } else {
-                break;
             }
         }
     }
@@ -3162,7 +3486,7 @@ fn estimate_strength_oversized(password: &str) -> StrengthEstimate {
                 .all(|(i, c)| *c == sample[i % period])
     });
     wipe_char_vec(&mut sample);
-    if distinct[2].is_none() || repeated_pattern {
+    if distinct[2].is_none() || repeated_pattern || longest_run * 2 >= total {
         return StrengthEstimate {
             score: 0,
             label: "Very weak (repeated characters)",
@@ -3540,6 +3864,21 @@ const CSV_FIELD_ALIASES: &[&[&str]] = &[
 /// password are skipped and counted. There is intentionally
 /// no matching plaintext export.
 pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
+    // Header text is file-controlled (it can be a secret
+    // pasted into the wrong row); wipe the lowercased column
+    // copies on every exit, not just the success path.
+    struct ColumnsGuard(Vec<String>);
+    impl Drop for ColumnsGuard {
+        fn drop(&mut self) {
+            wipe_csv_fields(&mut self.0);
+        }
+    }
+    impl std::ops::Deref for ColumnsGuard {
+        type Target = [String];
+        fn deref(&self) -> &[String] {
+            &self.0
+        }
+    }
     if text.len() > MAX_VAULT_FILE_LEN {
         return Err(VaultError::Validation("CSV import is oversized".into()));
     }
@@ -3549,15 +3888,17 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
     let header = lines
         .next()
         .ok_or_else(|| VaultError::Validation("CSV is empty".into()))?;
-    let columns: Vec<String> = split_csv_line(header)
-        .ok_or_else(|| VaultError::Validation("CSV header is malformed".into()))?
-        .into_iter()
-        .map(|mut c| {
-            let column = c.trim().to_lowercase();
-            wipe_string(&mut c);
-            column
-        })
-        .collect();
+    let columns = ColumnsGuard(
+        split_csv_line(header)
+            .ok_or_else(|| VaultError::Validation("CSV header is malformed".into()))?
+            .into_iter()
+            .map(|mut c| {
+                let column = c.trim().to_lowercase();
+                wipe_string(&mut c);
+                column
+            })
+            .collect(),
+    );
     // Duplicate columns make field selection ambiguous (which
     // "password" column wins?) — refuse the file.
     for (i, c) in columns.iter().enumerate() {
@@ -3728,15 +4069,24 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
         // duplicate identity) is an
         // ambiguous twin (which password is current?); skip
         // and count it instead of importing both silently.
-        let mut identity_src = Vec::new();
+        // Exact capacity: growing by reallocation would copy
+        // the identity through freed, unwiped buffers, and the
+        // final wipe must cover spare capacity too.
+        let mut identity_src =
+            Vec::with_capacity(entry.title.len() * 4 + entry.username.len() * 4 + 2);
         for part in [&entry.title, &entry.username] {
-            let mut lowered = part.to_lowercase();
+            let mut lowered = String::with_capacity(part.len().saturating_mul(4));
+            lowered.extend(part.chars().flat_map(|c| c.to_lowercase()));
             identity_src.extend_from_slice(lowered.as_bytes());
             wipe_string(&mut lowered);
             identity_src.push(0);
         }
         let identity = foundation::crypto::sha256(&identity_src);
         wipe(&mut identity_src);
+        for slot in identity_src.spare_capacity_mut() {
+            // SAFETY: valid, uniquely borrowed memory.
+            unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
+        }
         if !seen_identities.insert(identity) {
             entry.wipe_secrets();
             report.skipped_rows += 1;
@@ -3798,7 +4148,9 @@ mod tests {
         // Change to a weak password is refused the same way,
         // and the vault keeps its old key.
         let mut vault = UnlockedVault::create(b"master passphrase", &mut rng, 0).unwrap();
-        assert!(vault.change_password(b"password", &mut rng, 0).is_err());
+        assert!(vault
+            .change_password(b"master passphrase", b"password", &mut rng, 0)
+            .is_err());
         // A legacy vault already sealed under a weak password
         // still unlocks: strength gates new passwords only.
         let mut legacy = UnlockedVault::create_with_kdf(
@@ -3901,7 +4253,7 @@ mod tests {
     }
 
     fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        foundation::text::hex_encode(bytes)
     }
 
     fn sample_vault() -> UnlockedVault {
@@ -4061,7 +4413,12 @@ mod tests {
         assert!(vault.needs_rehash());
         let mut rng = SeqRandom(42);
         vault
-            .change_password(b"new master passphrase", &mut rng, 300)
+            .change_password(
+                b"correct horse battery",
+                b"new master passphrase",
+                &mut rng,
+                300,
+            )
             .unwrap();
         assert_eq!(vault.kdf(), KdfParams::Argon2id(Argon2Params::DEFAULT));
         assert!(!vault.needs_rehash());
@@ -4079,6 +4436,51 @@ mod tests {
         let unlocked = UnlockedVault::unlock(&sealed, b"new master passphrase", 0).unwrap();
         assert_eq!(unlocked.entries().len(), 2);
         assert_eq!(unlocked.entries()[0].secret, "s3cret!bank");
+        // The old password no longer opens the re-sealed vault.
+        assert!(matches!(
+            UnlockedVault::unlock(&sealed, b"correct horse battery", 0),
+            Err(VaultError::WrongPasswordOrCorrupt)
+        ));
+    }
+
+    #[test]
+    fn change_password_refuses_wrong_old_password_unchanged() {
+        let mut vault = sample_vault(); // legacy PBKDF2, 1k iterations
+        let mut rng = SeqRandom(43);
+        // Seal once so nonce history is non-empty: a refused
+        // change must not clear it (nonce reuse under the same
+        // key would be catastrophic for the AEAD).
+        let _ = vault.seal(&mut rng).unwrap();
+        let key_before = vault.key;
+        let salt_before = vault.salt;
+        let kdf_before = vault.kdf;
+        let nonces_before = vault.used_nonces.clone();
+        let activity_before = vault.last_activity_unix;
+        assert!(!nonces_before.is_empty());
+        for wrong_old in [&b"wrong horse battery"[..], b"", b"correct horse batter"] {
+            assert!(matches!(
+                vault.change_password(wrong_old, b"new master passphrase", &mut rng, 999),
+                Err(VaultError::WrongPasswordOrCorrupt)
+            ));
+            assert_eq!(vault.key, key_before);
+            assert_eq!(vault.salt, salt_before);
+            assert_eq!(vault.kdf, kdf_before);
+            assert_eq!(vault.used_nonces, nonces_before);
+            assert_eq!(vault.last_activity_unix, activity_before);
+        }
+        // Verification runs before new-password strength checks:
+        // a wrong old password is reported as such even when the
+        // new password would also be refused.
+        assert!(matches!(
+            vault.change_password(b"wrong horse battery", b"password", &mut rng, 999),
+            Err(VaultError::WrongPasswordOrCorrupt)
+        ));
+        assert_eq!(vault.key, key_before);
+        // The vault still seals and unlocks under the old
+        // password after every refusal.
+        let sealed = vault.seal(&mut rng).unwrap();
+        let unlocked = unlock_fixture(&sealed, b"correct horse battery", 0).unwrap();
+        assert_eq!(unlocked.entries().len(), 2);
     }
 
     #[test]
@@ -5578,5 +5980,188 @@ mod security7_tests {
             estimate_strength("Abcd1234!@#$")
         );
         assert!(estimate_strength("correct horse battery staple 9!").score >= 2);
+    }
+}
+
+#[cfg(test)]
+mod security8_tests {
+    use super::*;
+
+    struct SeqRandom(u8);
+    impl RandomSource for SeqRandom {
+        fn fill(&mut self, buf: &mut [u8]) -> VaultResult<()> {
+            for b in buf.iter_mut() {
+                self.0 = self.0.wrapping_add(37);
+                *b = self.0;
+            }
+            Ok(())
+        }
+    }
+
+    fn fast_vault() -> UnlockedVault {
+        UnlockedVault::create_with_kdf(
+            b"correct horse battery",
+            KdfParams::Pbkdf2 { iterations: 1_000 },
+            &mut SeqRandom(7),
+            100,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn entry_secret_replacement_and_constant_time_equality() {
+        let mut entry = VaultEntry::new_login("Bank", "alice", "old-secret", 100);
+        entry.replace_secret("new-secret".into());
+        entry.replace_notes("recovery code".into());
+        entry.totp_params = Some(TotpParams::DEFAULT);
+        entry.replace_totp_secret(Some("GEZDGNBVGY3TQOJQ".into()));
+        assert_eq!(entry.secret, "new-secret");
+        assert_eq!(entry.notes, "recovery code");
+        assert_eq!(entry.totp_params, Some(TotpParams::DEFAULT));
+        // Clearing the secret drops the parameter block too.
+        entry.replace_totp_secret(None);
+        assert_eq!(entry.totp_secret_base32, None);
+        assert_eq!(entry.totp_params, None);
+        // Equality still distinguishes every secret field.
+        let mut twin = entry.clone();
+        assert_eq!(entry, twin);
+        twin.replace_secret("new-secreu".into());
+        assert_ne!(entry, twin);
+        twin.replace_secret("new-secret".into());
+        twin.replace_notes("recovery codf".into());
+        assert_ne!(entry, twin);
+    }
+
+    #[test]
+    fn add_canonicalizes_totp_secret_and_refuses_case_twin() {
+        let mut vault = fast_vault();
+        let mut entry = VaultEntry::new_login("Bank", "Alice", "s3cret", 100);
+        entry.totp_secret_base32 = Some("gezd gnbv-gy3t qojq gezd gnbv-gy3t qojq".into());
+        let id = vault.add(entry, 100).unwrap();
+        assert_eq!(
+            vault.get(id).unwrap().totp_secret_base32.as_deref(),
+            Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+        );
+        // Case-insensitive identity twin is still refused
+        // (allocation-free compare, same semantics).
+        let twin = VaultEntry::new_login("BANK", "ALICE", "other", 100);
+        assert!(vault.add(twin, 100).is_err());
+        assert_eq!(vault.entries().len(), 1);
+    }
+
+    #[test]
+    fn add_update_refuse_growth_past_sealable_size() {
+        let mut vault = fast_vault();
+        let id = vault
+            .add(VaultEntry::new_login("Bank", "alice", "s3cret", 100), 100)
+            .unwrap();
+        // Simulate a vault already at the sealable cap: any
+        // growth is refused before mutation, not discovered
+        // as an unsealable vault at save time.
+        vault.entries_serialized_len = MAX_ENTRIES_SERIALIZED_LEN;
+        assert!(vault
+            .add(VaultEntry::new_login("Mail", "alice", "s3cret", 100), 100)
+            .is_err());
+        assert_eq!(vault.entries().len(), 1);
+        let mut grown = vault.get(id).unwrap().clone();
+        grown.replace_secret("a much longer secret than before".into());
+        assert!(vault.update(grown, 200).is_err());
+        assert_eq!(vault.get(id).unwrap().secret, "s3cret");
+        // Removing frees the tracked size again.
+        vault.entries_serialized_len = entry_serialized_len(vault.get(id).unwrap());
+        assert!(vault.remove(id, 300));
+        assert_eq!(vault.entries_serialized_len, 0);
+    }
+
+    #[test]
+    fn search_ascii_and_unicode_without_missing_matches() {
+        let mut vault = fast_vault();
+        let mut entry = VaultEntry::new_login("Café Bank", "Alice", "s3cret", 100);
+        entry.url = "https://bank.example/reset?token=AbC123".into();
+        vault.add(entry, 100).unwrap();
+        assert_eq!(vault.search("CAFÉ").len(), 1);
+        assert_eq!(vault.search("token=abc123").len(), 1);
+        assert_eq!(vault.search("ALICE").len(), 1);
+        assert_eq!(
+            vault.search("s3cret").len(),
+            0,
+            "secrets are never searched"
+        );
+        assert_eq!(vault.search(&"x".repeat(1025)).len(), 0);
+    }
+
+    #[test]
+    fn oversized_strength_common_prefix_and_long_run_not_strong() {
+        // Deterministic pseudo-random oversized secret: varied,
+        // no short period, no long run.
+        let alphabet: Vec<char> = (33u8..127).map(char::from).collect();
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let varied: String = (0..6_000)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                alphabet[((state >> 33) as usize) % alphabet.len()]
+            })
+            .collect();
+        assert_eq!(estimate_strength(&varied).score, 4);
+        // A common-password prefix is not rescued by length.
+        assert_eq!(estimate_strength(&format!("password{varied}")).score, 0);
+        // A varied head does not rescue a same-char tail that
+        // is most of the secret.
+        assert_eq!(
+            estimate_strength(&format!("{varied}{}", "a".repeat(7_000))).score,
+            0
+        );
+    }
+
+    #[test]
+    fn vault_path_must_name_a_file() {
+        assert!(acquire_vault_lock(Path::new(".")).is_err());
+        assert!(load_sealed(Path::new("..")).is_err());
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-vault-path-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let trailing = format!("{}/", dir.display());
+        assert!(acquire_vault_lock(Path::new(&trailing)).is_err());
+        assert!(
+            !dir.join(".lock").exists(),
+            "lock must not be created inside the named directory"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn argon2id_raw_primitive_errors_are_validation() {
+        let mut out = [0u8; 3];
+        assert!(matches!(
+            argon2id_derive(
+                b"password",
+                b"somesalt12345678",
+                Argon2Params::DEFAULT,
+                &mut out
+            ),
+            Err(VaultError::Validation(_))
+        ));
+        let mut out = [0u8; 32];
+        assert!(matches!(
+            argon2id_derive(
+                b"password",
+                b"somesalt12345678",
+                Argon2Params {
+                    m_cost_kib: 0,
+                    t_cost: 2,
+                    p_cost: 1
+                },
+                &mut out
+            ),
+            Err(VaultError::Validation(_))
+        ));
     }
 }

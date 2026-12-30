@@ -23,7 +23,9 @@
 //! the shell's job, and DND/focus suppression stays in
 //! `Center` (feed only `Delivery::Banner` items here).
 
-use crate::model::{sanitize_text, Notification, Urgency, MAX_NOTIFICATION_ID, MAX_TITLE_CHARS};
+use crate::model::{
+    canonical_app_id, sanitize_text, Notification, Urgency, MAX_NOTIFICATION_ID, MAX_TITLE_CHARS,
+};
 
 /// Hard cap on queued (not yet visible) banners: a burst that
 /// outruns expiry drops instead of growing without bound. The
@@ -57,16 +59,21 @@ impl Default for BannerPolicy {
 }
 
 impl BannerPolicy {
+    /// TTL for an urgency, clamped exactly as
+    /// [`BannerQueue::new`] clamps the policy: fields are
+    /// public, so a hand-built policy must not hand callers
+    /// an `i64::MAX` (overflowing) or negative TTL. Only
+    /// critical may be 0 (never expires).
     pub fn ttl(&self, urgency: Urgency) -> i64 {
         match urgency {
-            Urgency::Low => self.ttl_low_secs,
-            Urgency::Normal => self.ttl_normal_secs,
-            Urgency::Critical => self.ttl_critical_secs,
+            Urgency::Low => self.ttl_low_secs.clamp(1, 86_400),
+            Urgency::Normal => self.ttl_normal_secs.clamp(1, 86_400),
+            Urgency::Critical => self.ttl_critical_secs.clamp(0, 86_400),
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Banner {
     pub notification_id: u64,
     pub app_id: String,
@@ -77,6 +84,23 @@ pub struct Banner {
     pub shown_at: i64,
     /// None = never auto-expires.
     pub expires_at: Option<i64>,
+}
+
+impl std::fmt::Debug for Banner {
+    /// Redacted: the title is notification content, so
+    /// `{:?}` in a log shows identity/counts, never the
+    /// title or app id text.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Banner")
+            .field("notification_id", &self.notification_id)
+            .field("app_id_chars", &self.app_id.chars().take(10_000).count())
+            .field("title_chars", &self.title.chars().take(10_000).count())
+            .field("urgency", &self.urgency)
+            .field("count", &self.count)
+            .field("shown_at", &self.shown_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,13 +125,26 @@ struct Queued {
     queued_at: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct BannerQueue {
     policy: BannerPolicy,
     visible: Vec<Banner>,
     queue: Vec<Queued>,
     /// (app_id, shown_at) for rate limiting.
     recent_shows: Vec<(String, i64)>,
+}
+
+impl std::fmt::Debug for BannerQueue {
+    /// Counts and policy only: the derived form dumped every
+    /// visible/queued title and the rate-limit app history.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BannerQueue")
+            .field("policy", &self.policy)
+            .field("visible", &self.visible.len())
+            .field("queued", &self.queue.len())
+            .field("recent_shows", &self.recent_shows.len())
+            .finish()
+    }
 }
 
 impl Default for BannerQueue {
@@ -185,16 +222,40 @@ impl BannerQueue {
     /// happened; the notification itself always lives in the
     /// center regardless of banner outcome.
     pub fn offer(&mut self, n: &Notification, now: i64) -> BannerOutcome {
-        // Sanitize identity first so coalesce/rate-limit compare
-        // the same strings that get stored.
-        let app_id = sanitize_text(&n.app_id, 128, false);
-        let title = sanitize_text(&n.title, MAX_TITLE_CHARS, false);
-        // A banner with no id/app/title is not a banner: it
-        // would coalesce with every other empty banner and
-        // dismiss-by-id could never address it honestly.
-        if n.id == 0 || n.id > MAX_NOTIFICATION_ID || app_id.is_empty() || title.is_empty() {
+        // Canonical identity first so coalesce/rate-limit
+        // compare the same strings that get stored. App
+        // identity is case-insensitive and non-canonical ids
+        // (invisible/control characters, over-long) refuse
+        // rather than collapsing onto another app's banner
+        // or rotating case to bypass the per-app rate limit
+        // (`MAIL`/`Mail`/`mail` are one app, as in `Center`).
+        let Ok(app_id) = canonical_app_id(&n.app_id) else {
+            return BannerOutcome::Dropped;
+        };
+        // A title whose sanitized form exceeds the cap would
+        // truncate onto a different notification sharing the
+        // prefix and coalesce with it (wrong target, merged
+        // count). Center-posted titles never exceed the cap;
+        // refuse the over-long hand-built one instead. Titles
+        // differing only in stripped control/invisible
+        // characters still coalesce: they display identically.
+        let title = sanitize_text(&n.title, MAX_TITLE_CHARS + 1, false);
+        if title.chars().count() > MAX_TITLE_CHARS {
             return BannerOutcome::Dropped;
         }
+        // A banner with no id/title is not a banner: it
+        // would coalesce with every other empty banner and
+        // dismiss-by-id could never address it honestly.
+        if n.id == 0 || n.id > MAX_NOTIFICATION_ID || title.is_empty() {
+            return BannerOutcome::Dropped;
+        }
+        // Prune queued banners already stale at `now` (the
+        // same ready+3600 rule as `tick`): coalescing into
+        // or re-offering one would report success for a
+        // banner the next tick silently discards. A fresh
+        // offer after pruning queues/shows honestly instead.
+        self.queue
+            .retain(|q| now <= q.ready_at.saturating_add(3600));
         // Same live notification re-offered (replace/edit): update
         // its banner in place instead of stacking a second banner
         // with the same id dismiss-by-id cannot address singly.
@@ -356,14 +417,15 @@ impl BannerQueue {
             if banner.urgency != Urgency::Critical && !priority {
                 return false;
             }
-            // Evict the latest lowest-urgency queued banner
-            // (non-critical first); a priority (demoted) banner
-            // may evict even a critical one rather than vanish.
-            // Latest among the lowest urgency: min_by_key on
-            // urgency alone would evict the *earliest* of the
-            // lowest (the one that waited longest). A priority
-            // (demoted) banner facing an all-critical queue
-            // likewise evicts the latest-queued critical.
+            // Evict the latest lowest-urgency queued
+            // non-critical banner. A priority (demoted,
+            // non-critical) banner may evict a queued
+            // non-critical one rather than vanish, but never a
+            // critical one: priority inversion would lose a
+            // critical banner to keep a normal one. Latest
+            // among the lowest urgency: min_by_key on urgency
+            // alone would evict the *earliest* of the lowest
+            // (the one that waited longest).
             let latest_lowest = |critical: bool| {
                 self.queue
                     .iter()
@@ -379,8 +441,7 @@ impl BannerQueue {
                     })
                     .map(|(i, _)| i)
             };
-            let pos =
-                latest_lowest(false).or_else(|| priority.then(|| latest_lowest(true)).flatten());
+            let pos = latest_lowest(false);
             let Some(pos) = pos else {
                 return false;
             };
@@ -442,7 +503,10 @@ impl BannerQueue {
     fn show(&mut self, mut banner: Banner, now: i64) {
         banner.shown_at = now;
         banner.expires_at = self.expiry(banner.urgency, now);
-        self.record_show(&banner.app_id.clone(), now);
+        // Take/restore instead of cloning the app id.
+        let app_id = std::mem::take(&mut banner.app_id);
+        self.record_show(&app_id, now);
+        banner.app_id = app_id;
         self.visible.push(banner);
     }
 
@@ -454,6 +518,8 @@ impl BannerQueue {
                 .cmp(&a.banner.urgency)
                 .then(a.ready_at.cmp(&b.ready_at))
                 .then(a.banner.shown_at.cmp(&b.banner.shown_at))
+                .then(a.queued_at.cmp(&b.queued_at))
+                .then(a.banner.notification_id.cmp(&b.banner.notification_id))
         });
     }
 
@@ -508,6 +574,9 @@ impl BannerQueue {
         removed
     }
 
+    /// Drop visible and queued banners. Rate-limit history
+    /// deliberately survives: clearing the stack must not
+    /// reset a chatty app's cooldown.
     pub fn clear(&mut self) {
         self.visible.clear();
         self.queue.clear();
@@ -682,10 +751,14 @@ mod tests {
             BannerOutcome::Shown
         );
         let mut a = notif(2, "mail", "Hi", Urgency::Normal);
-        a.app_id = format!("mail{}", "\u{7}".repeat(500));
         a.title = format!("Hi{}", "\u{7}".repeat(500));
-        // Same sanitized app+title coalesces instead of stacking.
+        // Same app + same displayed title coalesces instead
+        // of stacking.
         assert_eq!(q.offer(&a, 101), BannerOutcome::Coalesced);
+        // A non-canonical app id refuses rather than
+        // collapsing onto mail's banner/rate history.
+        a.app_id = format!("mail{}", "\u{7}".repeat(500));
+        assert_eq!(q.offer(&a, 101), BannerOutcome::Dropped);
         // Rate limit sees the sanitized app id too.
         assert_eq!(
             q.offer(&notif(3, "mail", "Other", Urgency::Normal), 102),
@@ -837,11 +910,12 @@ mod third_pass_tests {
         assert!(q.visible().is_empty());
         // Demoted banner evicts queued instead of vanishing.
         let mut q = BannerQueue::new(BannerPolicy {
-            max_visible: 1,
+            max_visible: 2,
             rate_limit: 1000,
             ..BannerPolicy::default()
         });
         q.offer(&notif(1, "a", "visible", Urgency::Normal), 0);
+        q.offer(&notif(2, "sys", "visible critical", Urgency::Critical), 0);
         for i in 0..MAX_QUEUED_BANNERS as u64 {
             q.offer(
                 &notif(100 + i, "b", &format!("queued {i}"), Urgency::Normal),
@@ -850,7 +924,7 @@ mod third_pass_tests {
         }
         assert_eq!(q.queued_count(), MAX_QUEUED_BANNERS);
         q.offer(&notif(9999, "sys", "critical", Urgency::Critical), 1);
-        assert_eq!(q.visible()[0].notification_id, 9999);
+        assert!(q.visible().iter().any(|b| b.notification_id == 9999));
         assert_eq!(q.queued_count(), MAX_QUEUED_BANNERS);
         q.dismiss(9999, 2);
         assert!(
@@ -1024,5 +1098,147 @@ mod resume_tests {
         assert_eq!(q.queued_count(), 1, "ready at 7200, not yet stale");
         q.tick(7200);
         assert!(q.visible().iter().any(|b| b.notification_id == 2));
+    }
+
+    #[test]
+    fn canonical_app_identity_and_overlong_title_refused() {
+        let mut q = BannerQueue::new(BannerPolicy {
+            max_visible: 10,
+            rate_limit: 1,
+            rate_window_secs: 60,
+            ..BannerPolicy::default()
+        });
+        // Hand-built notifications (bypassing Center, which
+        // canonicalizes at post): case variants are one app.
+        let mut first = notif(1, "mail", "Hi", Urgency::Normal);
+        first.app_id = "MAIL".into();
+        assert_eq!(q.offer(&first, 100), BannerOutcome::Shown);
+        assert_eq!(q.visible()[0].app_id, "mail");
+        let mut second = notif(2, "mail", "Hi", Urgency::Normal);
+        second.app_id = "Mail".into();
+        assert_eq!(q.offer(&second, 101), BannerOutcome::Coalesced);
+        let mut third = notif(3, "mail", "Other", Urgency::Normal);
+        third.app_id = "mAiL".into();
+        assert_eq!(q.offer(&third, 102), BannerOutcome::RateLimited);
+        // Titles differing only past the cap must not
+        // truncate together and coalesce.
+        let mut q = BannerQueue::default();
+        let mut a = notif(1, "mail", "t", Urgency::Normal);
+        a.title = format!("{}A", "x".repeat(MAX_TITLE_CHARS));
+        let mut b = notif(2, "mail", "t", Urgency::Normal);
+        b.title = format!("{}B", "x".repeat(MAX_TITLE_CHARS));
+        assert_eq!(q.offer(&a, 0), BannerOutcome::Dropped);
+        assert_eq!(q.offer(&b, 0), BannerOutcome::Dropped);
+        assert!(q.visible().is_empty() && q.queued_count() == 0);
+        // Exactly at the cap still shows.
+        let mut exact = notif(3, "mail", "t", Urgency::Normal);
+        exact.title = "x".repeat(MAX_TITLE_CHARS);
+        assert_eq!(q.offer(&exact, 0), BannerOutcome::Shown);
+    }
+
+    #[test]
+    fn demoted_banner_never_evicts_queued_critical() {
+        let mut q = BannerQueue::new(BannerPolicy {
+            max_visible: 2,
+            rate_limit: 1000,
+            ..BannerPolicy::default()
+        });
+        q.offer(&notif(1, "a", "visible", Urgency::Normal), 0);
+        q.offer(&notif(2, "sys", "visible critical", Urgency::Critical), 0);
+        // Fill the queue with criticals directly: offering
+        // them would preempt the visible normal banner first.
+        for i in 0..MAX_QUEUED_BANNERS as u64 {
+            q.queue.push(Queued {
+                banner: Banner {
+                    notification_id: 100 + i,
+                    app_id: "sys".into(),
+                    title: format!("critical {i}"),
+                    urgency: Urgency::Critical,
+                    count: 1,
+                    shown_at: 0,
+                    expires_at: None,
+                },
+                ready_at: 0,
+                queued_at: 0,
+            });
+        }
+        assert_eq!(q.queued_count(), MAX_QUEUED_BANNERS);
+        // Preempting critical demotes the normal banner; the
+        // all-critical queue keeps every critical and the
+        // demoted normal is the one dropped.
+        assert_eq!(
+            q.offer(&notif(9999, "sys", "new critical", Urgency::Critical), 1),
+            BannerOutcome::Shown
+        );
+        assert_eq!(q.queued_count(), MAX_QUEUED_BANNERS);
+        assert!(q
+            .queue
+            .iter()
+            .all(|x| x.banner.urgency == Urgency::Critical));
+        assert!(!q.queue.iter().any(|x| x.banner.notification_id == 1));
+    }
+
+    #[test]
+    fn stale_queued_coalesce_becomes_fresh_offer() {
+        let mut q = BannerQueue::new(BannerPolicy {
+            max_visible: 1,
+            rate_limit: 1000,
+            ..BannerPolicy::default()
+        });
+        q.offer(&notif(1, "sys", "visible", Urgency::Critical), 0);
+        assert_eq!(
+            q.offer(&notif(2, "chat", "hi", Urgency::Normal), 0),
+            BannerOutcome::Queued
+        );
+        assert!(q.dismiss(1, 10));
+        // Dismiss promoted it; rebuild the stale-queue shape:
+        // visible critical again, queued normal, then a repeat
+        // long past ready+3600 with the slot freed by hand.
+        q.offer(&notif(3, "sys", "visible2", Urgency::Critical), 20);
+        assert_eq!(
+            q.offer(&notif(4, "chat", "yo", Urgency::Normal), 20),
+            BannerOutcome::Queued
+        );
+        q.visible.clear();
+        // The queued banner is stale at 20+3601; the repeat is
+        // a fresh shown banner with count 1, not a coalesce
+        // into a banner the next tick would discard.
+        assert_eq!(
+            q.offer(&notif(5, "chat", "yo", Urgency::Normal), 3621),
+            BannerOutcome::Shown
+        );
+        assert_eq!(q.visible()[0].notification_id, 5);
+        assert_eq!(q.visible()[0].count, 1);
+        assert_eq!(q.queued_count(), 0);
+    }
+
+    #[test]
+    fn policy_ttl_clamped_debug_redacted_and_clear_keeps_rate_history() {
+        let policy = BannerPolicy {
+            ttl_low_secs: i64::MIN,
+            ttl_normal_secs: i64::MAX,
+            ttl_critical_secs: -5,
+            ..BannerPolicy::default()
+        };
+        assert_eq!(policy.ttl(Urgency::Low), 1);
+        assert_eq!(policy.ttl(Urgency::Normal), 86_400);
+        assert_eq!(policy.ttl(Urgency::Critical), 0);
+
+        let mut q = BannerQueue::new(BannerPolicy {
+            max_visible: 3,
+            rate_limit: 1,
+            rate_window_secs: 60,
+            ..BannerPolicy::default()
+        });
+        q.offer(&notif(1, "mail", "code 123456", Urgency::Normal), 100);
+        let dbg = format!("{q:?} {:?}", q.visible()[0]);
+        assert!(!dbg.contains("123456"), "{dbg}");
+        assert!(!dbg.contains("mail"), "{dbg}");
+        // Clear does not reset the rate-limit cooldown.
+        q.clear();
+        assert_eq!(
+            q.offer(&notif(2, "mail", "again", Urgency::Normal), 101),
+            BannerOutcome::RateLimited
+        );
     }
 }

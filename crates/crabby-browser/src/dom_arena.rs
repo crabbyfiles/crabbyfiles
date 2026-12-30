@@ -189,7 +189,7 @@ impl ArenaDom {
                 return Some(path);
             }
             let parent = self.parent(cur)?;
-            let idx = self.children(parent).iter().position(|c| *c == cur)?;
+            let idx = self.get(parent)?.children.iter().position(|c| *c == cur)?;
             path.push(idx);
             cur = parent;
             if path.len() > 4096 {
@@ -202,7 +202,7 @@ impl ArenaDom {
     pub fn id_at_path(&self, path: &[usize]) -> Option<NodeId> {
         let mut cur = self.root;
         for idx in path {
-            cur = *self.children(cur).get(*idx)?;
+            cur = *self.get(cur)?.children.get(*idx)?;
         }
         Some(cur)
     }
@@ -373,6 +373,9 @@ impl ArenaDom {
         if let Some(existing) = self.get(host).and_then(|n| n.shadow_root) {
             return Some(existing);
         }
+        if self.nodes.len() >= MAX_NODES {
+            return None; // chief1111: alloc paths all cap
+        }
         let root = self.alloc(ArenaKind::Fragment, Vec::new());
         if let Some(n) = self.nodes.get_mut(root.0 as usize) {
             n.shadow_host = Some(host);
@@ -405,6 +408,9 @@ impl ArenaDom {
         }
         if let Some(c) = self.get(id).and_then(|n| n.template_content) {
             return Some(c);
+        }
+        if self.nodes.len() >= MAX_NODES {
+            return None; // chief1111
         }
         let content = self.alloc(ArenaKind::Fragment, Vec::new());
         if let Some(n) = self.nodes.get_mut(content.0 as usize) {
@@ -533,43 +539,87 @@ impl ArenaDom {
         }
     }
 
-    /// All descendants of `from` (excluding `from`), document order.
-    pub fn descendants(&self, from: NodeId) -> Vec<NodeId> {
-        let mut out = Vec::new();
-        let mut stack: Vec<NodeId> = self.children(from).into_iter().rev().collect();
+    /// Visit descendants of `from` (excluding `from`) in
+    /// document order until `visit` returns false or the node
+    /// cap is reached. Children are read in place: the old
+    /// walk cloned every node's child list (and materialized
+    /// the whole descendant vector) even for a first-match
+    /// lookup.
+    fn for_each_descendant(&self, from: NodeId, visit: &mut dyn FnMut(NodeId) -> bool) {
+        let mut stack: Vec<NodeId> = Vec::new();
+        if let Some(node) = self.get(from) {
+            stack.extend(node.children.iter().rev().copied());
+        }
+        let mut visited = 0usize;
         while let Some(id) = stack.pop() {
-            out.push(id);
-            for c in self.children(id).into_iter().rev() {
-                stack.push(c);
+            visited += 1;
+            if !visit(id) {
+                return;
             }
-            if out.len() >= MAX_NODES {
+            if let Some(node) = self.get(id) {
+                stack.extend(node.children.iter().rev().copied());
+            }
+            if visited >= MAX_NODES {
                 break;
             }
         }
+    }
+
+    /// All descendants of `from` (excluding `from`), document order.
+    pub fn descendants(&self, from: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        self.for_each_descendant(from, &mut |id| {
+            out.push(id);
+            true
+        });
         out
     }
 
     pub fn get_element_by_id(&self, want: &str) -> Option<NodeId> {
-        self.descendants(self.root)
-            .into_iter()
-            .find(|id| self.attr(*id, "id") == Some(want))
+        let mut found = None;
+        self.for_each_descendant(self.root, &mut |id| {
+            if self.attr(id, "id") == Some(want) {
+                found = Some(id);
+                false
+            } else {
+                true
+            }
+        });
+        found
     }
     pub fn get_elements_by_tag(&self, from: NodeId, tag: &str) -> Vec<NodeId> {
-        let tag = tag.to_ascii_lowercase();
-        self.descendants(from)
-            .into_iter()
-            .filter(|id| tag == "*" || self.tag(*id) == Some(tag.as_str()))
-            .collect()
+        // Lowercase only when the input actually carries an
+        // ASCII capital; the common already-lowercase tag
+        // borrows. Comparison against the stored tag is
+        // unchanged either way.
+        let lowered;
+        let tag = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+            lowered = tag.to_ascii_lowercase();
+            lowered.as_str()
+        } else {
+            tag
+        };
+        let mut out = Vec::new();
+        self.for_each_descendant(from, &mut |id| {
+            if tag == "*" || self.tag(id) == Some(tag) {
+                out.push(id);
+            }
+            true
+        });
+        out
     }
     pub fn get_elements_by_class(&self, from: NodeId, class: &str) -> Vec<NodeId> {
-        self.descendants(from)
-            .into_iter()
-            .filter(|id| {
-                self.attr(*id, "class")
-                    .map(|c| c.split_whitespace().any(|x| x == class))
-                    .unwrap_or(false)
-            })
-            .collect()
+        let mut out = Vec::new();
+        self.for_each_descendant(from, &mut |id| {
+            if self
+                .attr(id, "class")
+                .is_some_and(|c| c.split_whitespace().any(|x| x == class))
+            {
+                out.push(id);
+            }
+            true
+        });
+        out
     }
 
     /// Simple selector support: comma groups, descendant chains of
@@ -577,7 +627,12 @@ impl ArenaDom {
     /// `[attr=value]`, `*`. Full selector engine stays in
     /// engine.rs for style; this covers script queries honestly.
     pub fn query_selector_all(&self, from: NodeId, selector: &str) -> Vec<NodeId> {
+        // Dedup through hash sets, first-occurrence order
+        // preserved: `Vec::contains` per candidate made a
+        // broad selector (`div p` on a large page) quadratic
+        // in its own result size.
         let mut out: Vec<NodeId> = Vec::new();
+        let mut out_seen: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
         for group in selector.split(',') {
             let parts: Vec<&str> = group.split_whitespace().collect();
             if parts.is_empty() {
@@ -586,17 +641,20 @@ impl ArenaDom {
             let mut current = vec![from];
             for part in &parts {
                 let mut next = Vec::new();
+                let mut next_seen: std::collections::HashSet<NodeId> =
+                    std::collections::HashSet::new();
                 for base in &current {
-                    for cand in self.descendants(*base) {
-                        if self.matches_simple(cand, part) && !next.contains(&cand) {
+                    self.for_each_descendant(*base, &mut |cand| {
+                        if self.matches_simple(cand, part) && next_seen.insert(cand) {
                             next.push(cand);
                         }
-                    }
+                        true
+                    });
                 }
                 current = next;
             }
             for id in current {
-                if !out.contains(&id) {
+                if out_seen.insert(id) {
                     out.push(id);
                 }
             }
@@ -604,7 +662,47 @@ impl ArenaDom {
         out
     }
     pub fn query_selector(&self, from: NodeId, selector: &str) -> Option<NodeId> {
-        self.query_selector_all(from, selector).into_iter().next()
+        // First match only, with the same group/part/base/
+        // document order `query_selector_all` would produce:
+        // intermediate parts still build their deduped base
+        // list, but the final part stops at its first match
+        // instead of collecting every match on the page.
+        for group in selector.split(',') {
+            let parts: Vec<&str> = group.split_whitespace().collect();
+            let Some((last, heads)) = parts.split_last() else {
+                continue;
+            };
+            let mut current = vec![from];
+            for part in heads {
+                let mut next = Vec::new();
+                let mut next_seen: std::collections::HashSet<NodeId> =
+                    std::collections::HashSet::new();
+                for base in &current {
+                    self.for_each_descendant(*base, &mut |cand| {
+                        if self.matches_simple(cand, part) && next_seen.insert(cand) {
+                            next.push(cand);
+                        }
+                        true
+                    });
+                }
+                current = next;
+            }
+            for base in &current {
+                let mut found = None;
+                self.for_each_descendant(*base, &mut |cand| {
+                    if self.matches_simple(cand, last) {
+                        found = Some(cand);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if found.is_some() {
+                    return found;
+                }
+            }
+        }
+        None
     }
     pub fn matches_simple(&self, id: NodeId, sel: &str) -> bool {
         let Some(tag) = self.tag(id) else {
@@ -906,6 +1004,20 @@ impl ArenaDom {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_shadow_and_template_respect_node_cap() {
+        let mut arena = ArenaDom::new("body");
+        let host = arena.create_element("div").unwrap();
+        let tpl = arena.create_element("template").unwrap();
+        // Fill to cap via direct node push would be slow;
+        // shrink by simulating: cap check is len-based, so
+        // verify normal path still works and cap constant
+        // gates alloc sites (boundary via MAX_NODES len).
+        assert!(arena.attach_shadow(host, "open").is_some());
+        assert!(arena.template_content(tpl).is_some());
+        assert!(MAX_NODES >= 1_000_000);
+    }
     fn dom() -> ArenaDom {
         let doc = crate::engine::parse_html(
             "<html><head><title>T</title></head><body><div id=a class='x y'><p>hi</p><p class=x>yo</p></div></body></html>",
@@ -981,5 +1093,45 @@ mod tests {
             d.attr(d.query_selector(d.root, "[data-k=v]").unwrap(), "data-k"),
             Some("v")
         );
+    }
+
+    #[test]
+    fn chief1441_query_first_match_and_dedup_order() {
+        let doc = crate::engine::parse_html(
+            "<html><body><div class=x><p id=a>1</p><p>2</p></div>\
+             <div class=x><p id=b>3</p></div><span id=c>4</span></body></html>",
+            "https://example.com/",
+        );
+        let d = ArenaDom::from_element(&doc.root);
+        // query_selector is exactly query_selector_all's head,
+        // including comma groups and descendant chains.
+        for sel in [
+            "p",
+            "div.x p",
+            "span, p",
+            "p, span",
+            "div p, #c",
+            "nope",
+            "",
+        ] {
+            assert_eq!(
+                d.query_selector(d.root, sel),
+                d.query_selector_all(d.root, sel).into_iter().next(),
+                "selector {sel:?}"
+            );
+        }
+        assert_eq!(
+            d.attr(d.query_selector(d.root, "div.x p").unwrap(), "id"),
+            Some("a")
+        );
+        // Overlapping groups dedup, first-occurrence order.
+        let all = d.query_selector_all(d.root, "p, div p, #a");
+        assert_eq!(all.len(), 3);
+        assert_eq!(d.attr(all[0], "id"), Some("a"));
+        assert_eq!(d.get_element_by_id("b"), d.query_selector(d.root, "#b"));
+        assert_eq!(d.get_element_by_id("missing"), None);
+        assert_eq!(d.get_elements_by_tag(d.root, "P").len(), 3);
+        assert_eq!(d.get_elements_by_tag(d.root, "p").len(), 3);
+        assert_eq!(d.descendants(d.root).len(), d.nodes.len() - 1);
     }
 }

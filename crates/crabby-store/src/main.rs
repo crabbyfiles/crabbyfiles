@@ -456,10 +456,7 @@ fn store_home() -> PathBuf {
 }
 
 fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    foundation::time::now_unix()
 }
 
 impl App {
@@ -4076,20 +4073,20 @@ impl App {
             // artifact is on disk and the signed manifest carries a
             // delta from exactly its version+hash; otherwise the
             // full verified download.
-            let base_bytes = if allow_delta {
+            let mut base_artifact = if allow_delta {
                 installed_version.as_ref().and_then(|v| {
-                    // Bounded nofollow read: a FIFO/symlink/
-                    // oversize file swapped in at the installed
-                    // artifact path must not hang or OOM the
-                    // download thread; any refusal just falls
-                    // back to the full verified download.
-                    read_bounded_path(
+                    // Bounded nofollow open + stream hash: a
+                    // FIFO/symlink/oversize file swapped in at
+                    // the installed artifact path must not hang
+                    // or OOM the download thread, and the base
+                    // is never held whole; any refusal just
+                    // falls back to the full verified download.
+                    open_base_artifact(
                         &home
                             .join("install")
                             .join(&app_id)
                             .join(&v.raw)
                             .join("artifact.bin"),
-                        MAX_ARTIFACT_BYTES,
                         "installed artifact",
                     )
                     .ok()
@@ -4097,9 +4094,7 @@ impl App {
             } else {
                 None
             };
-            let base_sha = base_bytes
-                .as_ref()
-                .map(|b| hex_encode(&foundation::crypto::sha256(b)));
+            let base_sha = base_artifact.as_ref().map(|(_, sha)| sha.clone());
             let plan = plan_download(
                 &manifest_entry,
                 installed_version.as_ref(),
@@ -4113,8 +4108,8 @@ impl App {
                 ));
                 !cancel.load(Ordering::SeqCst)
             };
-            let result = match (&plan, &base_bytes) {
-                (DownloadPlan::Delta(d), Some(base)) => download_delta_and_stage(
+            let result = match (&plan, &mut base_artifact) {
+                (DownloadPlan::Delta(d), Some((base, _))) => download_delta_and_stage_reader(
                     &client,
                     &manifest_entry,
                     d,
@@ -5827,16 +5822,7 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() / 86_400)
             .unwrap_or(0)) as i64;
-        let z = days + 719_468;
-        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-        let doe = z - era * 146_097;
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let y = yoe + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let day = doy - (153 * mp + 2) / 5 + 1;
-        let month = if mp < 10 { mp + 3 } else { mp - 9 };
-        let year = if month <= 2 { y + 1 } else { y };
+        let (year, month, day) = foundation::time::civil_from_days(days);
         let today = format!("{year:04}-{month:02}-{day:02}");
         if !self.preorder_plan_armed {
             match self.preorder_book.release_plan(&app_id, &today) {
@@ -13324,6 +13310,41 @@ fn read_bounded_path(path: &std::path::Path, max: u64, what: &str) -> Result<Vec
     Ok(buf)
 }
 
+/// Open a delta base artifact without buffering it: single
+/// nofollow regular-file open, stream-hashed in 64 KiB chunks
+/// under the artifact cap. Returns the open file (position at
+/// EOF; the reader API seeks to 0) and its SHA-256 hex, so
+/// delta planning and staging never hold the installed
+/// artifact whole in memory (chief1811).
+fn open_base_artifact(
+    path: &std::path::Path,
+    what: &str,
+) -> Result<(std::fs::File, String), String> {
+    use std::io::Read as _;
+    let shown = path.display();
+    let mut file =
+        open_regular_nofollow(path).map_err(|e| format!("cannot read {what} {shown}: {e}"))?;
+    let mut hasher = foundation::crypto::Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|e| format!("cannot read {what} {shown}: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > MAX_ARTIFACT_BYTES {
+            return Err(format!(
+                "{what} {shown} exceeds {MAX_ARTIFACT_BYTES} byte cap"
+            ));
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok((file, hex_encode(&hasher.finalize())))
+}
+
 /// Portability bundle text: bounded nofollow read at the
 /// bundle cap `parse_bundle` enforces, UTF-8 checked here so
 /// a hostile oversize/FIFO/symlink bundle refuses before it
@@ -13516,10 +13537,15 @@ fn parse_relation_specs(args: &[String]) -> Result<Vec<AppRelations>, String> {
         return Err("too many relation specs; refusing".into());
     }
     let mut rows: Vec<AppRelations> = Vec::new();
-    let row_for = |rows: &mut Vec<AppRelations>, app: &str| -> usize {
-        match rows.iter().position(|r| r.app_id == app) {
-            Some(i) => i,
+    // First-seen row index instead of a linear position
+    // rescan per spec (up to MAX_RELATIONS specs);
+    // row order and merging are unchanged.
+    let mut row_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut row_for = |rows: &mut Vec<AppRelations>, app: &str| -> usize {
+        match row_index.get(app) {
+            Some(&i) => i,
             None => {
+                row_index.insert(app.to_string(), rows.len());
                 rows.push(AppRelations {
                     app_id: app.to_string(),
                     depends_on: Vec::new(),
@@ -14643,9 +14669,16 @@ fn run_cli(args: &[String]) -> Option<i32> {
                     report.cleared.iter().map(|c| c.app_id.clone()).collect();
                 apps.sort();
                 apps.dedup();
+                // Recorded-id set built once instead of
+                // rescanning the snapshot per cleared
+                // app; `measure_and_record` only replaces
+                // or appends the app it records (already
+                // deduped here), so verdicts are unchanged.
+                let recorded: std::collections::HashSet<String> =
+                    usage.entries.iter().map(|e| e.app_id.clone()).collect();
                 let mut changed = false;
                 for app in apps {
-                    if usage.entries.iter().any(|e| e.app_id == app)
+                    if recorded.contains(&app)
                         && measure_and_record(&mut usage, &home, &app, now).is_ok()
                     {
                         changed = true;
@@ -15713,8 +15746,12 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             // Show the merged remote catalog, not just offers.
             let merged = merge_remote_catalog(&builtin_catalog(), manifest, "Remote catalog");
-            for app in &merged.apps {
-                if manifest.entry(&app.id).is_some() {
+            // Batch lookup instead of rescanning the
+            // manifest per merged catalog app.
+            let merged_ids: Vec<&str> = merged.apps.iter().map(|app| app.id.as_str()).collect();
+            let manifest_hits = manifest.entries_for(&merged_ids);
+            for (app, manifest_hit) in merged.apps.iter().zip(manifest_hits.iter()) {
+                if manifest_hit.is_some() {
                     println!(
                         "catalog: {} {} ({})",
                         app.id,
@@ -15779,13 +15816,14 @@ fn run_cli(args: &[String]) -> Option<i32> {
                         .into(),
                 );
             }
-            let base_bytes = match arg_value(args, "--base-file") {
-                Some(path) => Some(read_bounded(path, MAX_ARTIFACT_BYTES, "--base-file")?),
+            let mut base_artifact = match arg_value(args, "--base-file") {
+                Some(path) => Some(open_base_artifact(
+                    std::path::Path::new(path),
+                    "--base-file",
+                )?),
                 None => None,
             };
-            let base_sha = base_bytes
-                .as_ref()
-                .map(|b| hex_encode(&foundation::crypto::sha256(b)));
+            let base_sha = base_artifact.as_ref().map(|(_, sha)| sha.clone());
             let installed_version = match arg_value(args, "--from-version") {
                 Some(raw) => Some(
                     canonical_version(raw).ok_or_else(|| format!("bad --from-version {raw:?}"))?,
@@ -15793,14 +15831,14 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 None => None,
             };
             let plan = plan_download(&entry, installed_version.as_ref(), base_sha.as_deref());
-            if let (DownloadPlan::Delta(d), Some(base)) = (&plan, &base_bytes) {
+            if let (DownloadPlan::Delta(d), Some((base, _))) = (&plan, &mut base_artifact) {
                 println!(
                     "delta update: {} instead of {} (saves {})",
                     format_bytes(d.size_bytes),
                     format_bytes(entry.size_bytes),
                     format_bytes(entry.size_bytes - d.size_bytes)
                 );
-                let staged = download_delta_and_stage(
+                let staged = download_delta_and_stage_reader(
                     &client,
                     &entry,
                     d,
@@ -18072,6 +18110,40 @@ mod gui_wiring_tests {
         assert_eq!(app.scroll_rows, 0);
         app.set_query("x".repeat(500));
         assert_eq!(app.query.chars().count(), 128);
+    }
+
+    #[test]
+    fn parse_relation_specs_first_seen_row_order_many_apps() {
+        // Rows keep first-seen order and later specs for
+        // an earlier app merge into its row, however
+        // many distinct apps intervene.
+        let mut args: Vec<String> = Vec::new();
+        for i in 0..50 {
+            args.push("--depends".into());
+            args.push(format!("app{i:02}:lib{i:02}"));
+        }
+        args.push("--conflicts".into());
+        args.push("app00:legacy".into());
+        args.push("--depends".into());
+        args.push("app49:util@1.0.0".into());
+        args.push("--conflicts".into());
+        args.push("app25:old".into());
+        let rows = parse_relation_specs(&args).unwrap();
+        assert_eq!(rows.len(), 50);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.app_id, format!("app{i:02}"));
+        }
+        assert_eq!(rows[0].depends_on.len(), 1);
+        assert_eq!(rows[0].conflicts_with, vec!["legacy".to_string()]);
+        assert_eq!(rows[49].depends_on.len(), 2);
+        assert_eq!(rows[49].depends_on[1].app_id, "util");
+        assert_eq!(rows[25].conflicts_with, vec!["old".to_string()]);
+        // Case variants are distinct rows (exact identity).
+        let args: Vec<String> = ["--depends", "app:lib", "--depends", "APP:lib"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(parse_relation_specs(&args).unwrap().len(), 2);
     }
 
     #[test]

@@ -413,8 +413,15 @@ pub fn build_update_plan(
 
     // Downgrade guard surface: installed apps whose manifest
     // entry is same/older, or whose newer entry is yanked.
-    for (app_id, version) in installed {
-        if let Some(entry) = manifest.entry(app_id) {
+    // Batch lookup instead of rescanning the manifest
+    // per installed app; row order unchanged.
+    let installed_ids: Vec<&str> = installed
+        .iter()
+        .map(|(app_id, _)| app_id.as_str())
+        .collect();
+    let manifest_hits = manifest.entries_for(&installed_ids);
+    for ((app_id, version), manifest_hit) in installed.iter().zip(manifest_hits.iter()) {
+        if let Some(entry) = manifest_hit {
             let relation = compare_versions(version, &entry.version);
             // Installed build is the manifest version and that
             // version is revoked: there is no non-revoked
@@ -1051,12 +1058,21 @@ pub fn channel_switch_report(
         }
         other => other,
     };
+    // Batch lookup instead of rescanning the target
+    // manifest per installed app; row order unchanged.
+    let installed_ids: Vec<&str> = installed
+        .iter()
+        .map(|(app_id, _)| app_id.as_str())
+        .collect();
+    let target_hits: Vec<Option<&crate::ManifestEntry>> = match target {
+        Some(m) => m.entries_for(&installed_ids),
+        None => vec![None; installed.len()],
+    };
     let mut rows: Vec<ChannelSwitchRow> = installed
         .iter()
-        .map(|(app_id, version)| {
-            let target_latest = target
-                .and_then(|m| m.entry(app_id))
-                .map(|e| e.version.clone());
+        .zip(target_hits.iter())
+        .map(|((app_id, version), target_hit)| {
+            let target_latest = target_hit.map(|e| e.version.clone());
             let switch = assess_channel_switch(from, to, version, target_latest.as_ref());
             let action = match &switch {
                 ChannelSwitch::NoChange => "no change".to_string(),

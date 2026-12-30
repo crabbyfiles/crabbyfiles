@@ -131,9 +131,26 @@ impl CleanupCategory {
     }
 
     pub fn parse_tag(tag: &str) -> Option<CleanupCategory> {
+        // Tags are lowercase ASCII: compare in place instead
+        // of folding (allocating) the input per category.
+        let tag = tag.trim();
         CleanupCategory::ALL
             .into_iter()
-            .find(|c| c.tag() == tag.trim().to_ascii_lowercase())
+            .find(|c| c.tag().eq_ignore_ascii_case(tag))
+    }
+
+    /// Position in [`CleanupCategory::ALL`] (totals order).
+    fn ordinal(self) -> usize {
+        match self {
+            CleanupCategory::Temporary => 0,
+            CleanupCategory::Cache => 1,
+            CleanupCategory::Logs => 2,
+            CleanupCategory::Installers => 3,
+            CleanupCategory::OldLarge => 4,
+            CleanupCategory::EmptyFiles => 5,
+            CleanupCategory::EmptyFolders => 6,
+            CleanupCategory::BrokenSymlinks => 7,
+        }
     }
 
     /// One-line honest explanation shown beside the category.
@@ -378,7 +395,10 @@ impl CleanupReport {
         // Length-prefixed fields throughout: a candidate path
         // containing tabs/newlines must not be able to forge the
         // material of a different candidate set (chief1541).
-        let mut material: Vec<u8> = Vec::new();
+        let capacity = self.candidates.iter().fold(256usize, |acc, c| {
+            acc.saturating_add(c.path.as_os_str().len().saturating_add(64))
+        });
+        let mut material: Vec<u8> = Vec::with_capacity(capacity);
         let mut field = |bytes: &[u8]| {
             material.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             material.extend_from_slice(bytes);
@@ -574,7 +594,10 @@ fn normalized_components(path: &Path) -> Vec<String> {
                     // Zero/one dot: current directory or
                     // nothing — no level added.
                 } else {
-                    comps.push(text.trim_end_matches(['.', ' ']).to_string());
+                    let keep = text.trim_end_matches(['.', ' ']).len();
+                    let mut text = text;
+                    text.truncate(keep);
+                    comps.push(text);
                 }
             }
         }
@@ -587,23 +610,24 @@ fn normalized_components(path: &Path) -> Vec<String> {
 /// is component-wise and case-insensitive on Windows-style
 /// paths, so `/usr2` is fine and `/USR` is not.
 pub fn is_protected_path(path: &Path) -> bool {
-    let comps = normalized_components(path);
+    let mut comps = normalized_components(path);
+    if let Some(home) = crate::entry::home_dir() {
+        // Compare against the components already computed
+        // instead of normalizing `path` a second time.
+        if comps == normalized_components(&home) {
+            return true;
+        }
+    }
     // A Windows drive path carries Prefix + RootDir
     // (`c:`, `/`, `windows`, ...); drop the RootDir so the
     // drive-anchored system-tree match below sees the tree
     // name directly after the drive.
-    let mut comps = comps;
     if comps.len() >= 2 && comps[0].ends_with(':') && comps[1] == "/" {
         comps.remove(1);
     }
-    // Root ("/", "C:\") or a bare drive.
+    // Root ("/", "C:\\") or a bare drive.
     if comps.len() <= 1 {
         return true;
-    }
-    if let Some(home) = crate::entry::home_dir() {
-        if same_path(path, &home) {
-            return true;
-        }
     }
     const SYSTEM: &[&[&str]] = &[
         &["/", "usr"],
@@ -624,41 +648,31 @@ pub fn is_protected_path(path: &Path) -> bool {
         &["program files (x86)"],
         &["programdata"],
     ];
+    // Match in place: no anchored-prefix Vec per system tree
+    // (this runs for every candidate a scan considers).
     for sys in SYSTEM {
         // Unix trees anchor at "/"; Windows trees anchor at a
         // drive component ("c:") followed by the tree name.
-        let anchored: Vec<&str> = if sys[0] == "/" {
-            sys.to_vec()
-        } else if comps[0].ends_with(':') || (cfg!(windows) && comps[0] == "/") {
-            let mut v = vec![comps[0].as_str()];
-            v.extend_from_slice(sys);
-            // leak-free comparison below handles this by length
-            if comps.len() >= v.len()
-                && comps[1..v.len()]
+        let matched = if sys[0] == "/" {
+            comps.len() >= sys.len()
+                && comps[..sys.len()]
                     .iter()
                     .map(|s| s.as_str())
                     .eq(sys.iter().copied())
-            {
-                return true;
-            }
-            continue;
+        } else if comps[0].ends_with(':') || (cfg!(windows) && comps[0] == "/") {
+            comps.len() > sys.len()
+                && comps[1..=sys.len()]
+                    .iter()
+                    .map(|s| s.as_str())
+                    .eq(sys.iter().copied())
         } else {
-            continue;
+            false
         };
-        if comps.len() >= anchored.len()
-            && comps[..anchored.len()]
-                .iter()
-                .map(|s| s.as_str())
-                .eq(anchored.iter().copied())
-        {
+        if matched {
             return true;
         }
     }
     false
-}
-
-fn same_path(a: &Path, b: &Path) -> bool {
-    normalized_components(a) == normalized_components(b)
 }
 
 /// True when `path`'s parent directory resolves (through any
@@ -681,11 +695,57 @@ fn is_hidden_name(name: &str) -> bool {
     name.starts_with('.') && name.len() > 1
 }
 
-fn extension_of(name: &str) -> String {
+/// Extension slice (no dot) under the same rule the old
+/// allocating helper used: last dot with non-empty stem/ext.
+fn extension_of(name: &str) -> &str {
     match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => ext.to_ascii_lowercase(),
-        _ => String::new(),
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => ext,
+        _ => "",
     }
+}
+
+/// ASCII-case-insensitive prefix test (prefix is lowercase
+/// ASCII): exactly `name.to_ascii_lowercase()
+/// .starts_with(prefix)` without folding the whole name.
+fn starts_with_ascii_ci(name: &str, prefix: &str) -> bool {
+    name.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// Exact match against the lowercased component names the
+/// public [`classify_file`] contract specifies.
+fn is_cache_dir_name(name: &str) -> bool {
+    matches!(
+        name,
+        "cache"
+            | ".cache"
+            | "caches"
+            | "cacheddata"
+            | "code cache"
+            | "gpu cache"
+            | "shadercache"
+            | "thumbnails"
+            | ".thumbnails"
+    )
+}
+
+/// Scan-side variant: the walk no longer lowercases directory
+/// names, so it compares the raw name case-insensitively --
+/// the same answer the old lowercase-then-exact-match gave.
+fn is_cache_dir_name_ci(name: &str) -> bool {
+    [
+        "cache",
+        ".cache",
+        "caches",
+        "cacheddata",
+        "code cache",
+        "gpu cache",
+        "shadercache",
+        "thumbnails",
+        ".thumbnails",
+    ]
+    .iter()
+    .any(|c| name.eq_ignore_ascii_case(c))
 }
 
 /// Classify one regular file. `rel_components` are the lowercased
@@ -700,60 +760,76 @@ pub fn classify_file(
     now_unix: i64,
     options: &CleanupOptions,
 ) -> Option<CleanupCategory> {
-    let lower = name.to_ascii_lowercase();
+    // The directory context only ever answers two questions;
+    // the scan carries those booleans down the walk instead
+    // of cloning a lowercased component Vec per directory.
+    let in_cache_dir = rel_dir_components.iter().any(|c| is_cache_dir_name(c));
+    let in_downloads = rel_dir_components
+        .iter()
+        .any(|c| c == "downloads" || c == "download");
+    classify_file_ctx(
+        name,
+        in_cache_dir,
+        in_downloads,
+        size,
+        modified_unix,
+        now_unix,
+        options,
+    )
+}
+
+fn classify_file_ctx(
+    name: &str,
+    in_cache_dir: bool,
+    in_downloads: bool,
+    size: u64,
+    modified_unix: i64,
+    now_unix: i64,
+    options: &CleanupOptions,
+) -> Option<CleanupCategory> {
+    // No folded copies: every comparison below is ASCII
+    // case-insensitive in place, which is exactly what the
+    // old `to_ascii_lowercase` name/extension gave.
     let ext = extension_of(name);
+    let ext_is = |patterns: &[&str]| patterns.iter().any(|p| ext.eq_ignore_ascii_case(p));
     // Temporary: partial downloads, scratch, OS litter.
-    if matches!(
-        ext.as_str(),
-        "tmp"
-            | "temp"
-            | "part"
-            | "partial"
-            | "crdownload"
-            | "download"
-            | "swp"
-            | "swo"
-            | "bak"
-            | "old"
-            | "orig"
-            | "rej"
-    ) || lower.ends_with('~')
-        || lower.starts_with("~$")
-        || lower == ".ds_store"
-        || lower == "thumbs.db"
-        || lower == "ehthumbs.db"
-        || lower.starts_with(".fuse_hidden")
+    if ext_is(&[
+        "tmp",
+        "temp",
+        "part",
+        "partial",
+        "crdownload",
+        "download",
+        "swp",
+        "swo",
+        "bak",
+        "old",
+        "orig",
+        "rej",
+    ]) || name.ends_with('~')
+        || name.starts_with("~$")
+        || name.eq_ignore_ascii_case(".ds_store")
+        || name.eq_ignore_ascii_case("thumbs.db")
+        || name.eq_ignore_ascii_case("ehthumbs.db")
+        || starts_with_ascii_ci(name, ".fuse_hidden")
     {
         return Some(CleanupCategory::Temporary);
     }
     // Cache: under a cache directory, or a thumbnail-cache name.
-    if rel_dir_components.iter().any(|c| {
-        matches!(
-            c.as_str(),
-            "cache"
-                | ".cache"
-                | "caches"
-                | "cacheddata"
-                | "code cache"
-                | "gpu cache"
-                | "shadercache"
-                | "thumbnails"
-                | ".thumbnails"
-        )
-    }) || lower.starts_with("thumbcache_")
-        || lower.starts_with("iconcache_")
+    if in_cache_dir
+        || starts_with_ascii_ci(name, "thumbcache_")
+        || starts_with_ascii_ci(name, "iconcache_")
     {
         return Some(CleanupCategory::Cache);
     }
-    if ext == "log" && modified_unix <= now_unix.saturating_sub(options.log_after_secs) {
+    if ext.eq_ignore_ascii_case("log")
+        && modified_unix <= now_unix.saturating_sub(options.log_after_secs)
+    {
         return Some(CleanupCategory::Logs);
     }
-    if matches!(
-        ext.as_str(),
-        "msi" | "exe" | "dmg" | "pkg" | "deb" | "rpm" | "appimage" | "iso" | "apk"
-    ) && rel_dir_components
-        .iter()
-        .any(|c| c == "downloads" || c == "download")
+    if ext_is(&[
+        "msi", "exe", "dmg", "pkg", "deb", "rpm", "appimage", "iso", "apk",
+    ]) && in_downloads
     {
         return Some(CleanupCategory::Installers);
     }
@@ -892,11 +968,17 @@ pub fn scan_cleanup_filtered(
     // Every regular-file inode seen, candidate or not, so
     // reclaimable accounting knows when a link survives.
     let mut inode_links_seen: HashMap<(u64, u64), u64> = HashMap::new();
-    // All candidates before the per-category cap.
-    let mut all: Vec<CleanupCandidate> = Vec::new();
-    // Stack: (dir, depth, lowercased rel dir components).
-    let mut stack: Vec<(PathBuf, usize, Vec<String>)> = vec![(root.to_path_buf(), 0, Vec::new())];
-    'walk: while let Some((dir, depth, rel)) = stack.pop() {
+    // All candidates before the per-category cap, each with
+    // its scan-time inode key (regular files only) so the
+    // hard-link adjustment below needs no re-stat per
+    // candidate -- and judges the file that was scanned.
+    let mut all: Vec<(CleanupCandidate, Option<(u64, u64)>)> = Vec::new();
+    // Stack: (dir, depth, in-cache-dir, in-downloads). The
+    // classifier only ever asked those two questions of the
+    // relative components, so carry the answers, not a
+    // cloned lowercased component Vec per directory.
+    let mut stack: Vec<(PathBuf, usize, bool, bool)> = vec![(root.to_path_buf(), 0, false, false)];
+    'walk: while let Some((dir, depth, in_cache, in_downloads)) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             report.cancelled = true;
             break;
@@ -915,11 +997,11 @@ pub fn scan_cleanup_filtered(
                 Err(e) => record_error(&mut report, &dir, "entry", e.to_string()),
             }
         }
-        entries.sort();
+        entries.sort_unstable();
         // Empty-folder detection needs the counted child count;
         // the root itself is never a candidate.
         let mut counted_children = 0u64;
-        let mut subdirs: Vec<(PathBuf, Vec<String>)> = Vec::new();
+        let mut subdirs: Vec<(PathBuf, bool, bool)> = Vec::new();
         for path in entries {
             if report.visited >= options.max_entries {
                 report.truncated = true;
@@ -982,6 +1064,7 @@ pub fn scan_cleanup_filtered(
                             link_count: 1,
                             preselected: true,
                         },
+                        None,
                     );
                 }
                 continue;
@@ -992,21 +1075,28 @@ pub fn scan_cleanup_filtered(
                     report.depth_limited_dirs += 1;
                     continue;
                 }
-                let mut child_rel = rel.clone();
-                child_rel.push(name.to_ascii_lowercase());
-                subdirs.push((path, child_rel));
+                subdirs.push((
+                    path,
+                    in_cache || is_cache_dir_name_ci(&name),
+                    in_downloads
+                        || name.eq_ignore_ascii_case("downloads")
+                        || name.eq_ignore_ascii_case("download"),
+                ));
                 continue;
             }
             if !ft.is_file() {
                 continue; // FIFO/socket/device: counted in visited only.
             }
             report.files += 1;
-            if let Some(key) = inode_key(&meta) {
+            let key = inode_key(&meta);
+            if let Some(key) = key {
                 *inode_links_seen.entry(key).or_insert(0) += 1;
             }
             let size = meta.len();
             let mtime = modified_unix(&meta);
-            if let Some(category) = classify_file(&name, &rel, size, mtime, now, options) {
+            if let Some(category) =
+                classify_file_ctx(&name, in_cache, in_downloads, size, mtime, now, options)
+            {
                 push_candidate(
                     &mut all,
                     CleanupCandidate {
@@ -1020,6 +1110,7 @@ pub fn scan_cleanup_filtered(
                         link_count: link_count(&meta),
                         preselected: category.preselected(),
                     },
+                    key,
                 );
             }
         }
@@ -1027,10 +1118,8 @@ pub fn scan_cleanup_filtered(
         // record empty folders: a non-root dir whose counted
         // children were zero. Children that were all hidden and
         // skipped do not make it empty when hidden are excluded.
-        for (sub, child_rel) in subdirs.into_iter().rev() {
-            // Peek emptiness cheaply at pop time instead: store
-            // a marker via depth check below.
-            stack.push((sub, depth + 1, child_rel));
+        for (sub, child_cache, child_downloads) in subdirs.into_iter().rev() {
+            stack.push((sub, depth + 1, child_cache, child_downloads));
         }
         if depth > 0 && counted_children == 0 {
             if let Ok(meta) = fs::symlink_metadata(&dir) {
@@ -1047,6 +1136,7 @@ pub fn scan_cleanup_filtered(
                         link_count: 1,
                         preselected: true,
                     },
+                    None,
                 );
             }
         }
@@ -1055,77 +1145,75 @@ pub fn scan_cleanup_filtered(
     // Hard-link reclaimable adjustment: an inode's bytes are
     // reclaimable only when every link to it is a candidate,
     // and then credited to the first candidate in path order.
-    // Count candidate links per inode: bytes are reclaimable
-    // only when *every* link to the inode is a candidate
-    // (trashing them all frees it), credited to the first.
+    // Judged from the scan-time inode key + link count each
+    // candidate already carries: no re-stat per candidate,
+    // and a file swapped mid-scan cannot rewrite the
+    // accounting for the file that was actually scanned.
     let mut candidate_links: HashMap<(u64, u64), u64> = HashMap::new();
-    for cand in &all {
+    for (cand, key) in &all {
         if cand.is_dir || cand.is_symlink {
             continue;
         }
-        if let Ok(meta) = fs::symlink_metadata(&cand.path) {
-            if let Some(key) = inode_key(&meta) {
-                *candidate_links.entry(key).or_insert(0) += 1;
-            }
+        if let Some(key) = key {
+            *candidate_links.entry(*key).or_insert(0) += 1;
         }
     }
     let mut credited: HashSet<(u64, u64)> = HashSet::new();
-    all.sort_by(|a, b| a.path.cmp(&b.path));
-    for cand in &mut all {
+    all.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+    for (cand, key) in &mut all {
         if cand.is_dir || cand.is_symlink {
             continue;
         }
-        if let Ok(meta) = fs::symlink_metadata(&cand.path) {
-            if let Some(key) = inode_key(&meta) {
-                let seen = inode_links_seen.get(&key).copied().unwrap_or(1);
-                let total = link_count(&meta).max(seen);
-                let cand_links = candidate_links.get(&key).copied().unwrap_or(1);
-                if total > 1 && (cand_links < total || !credited.insert(key)) {
-                    cand.reclaimable_bytes = 0;
-                }
+        if let Some(key) = *key {
+            let seen = inode_links_seen.get(&key).copied().unwrap_or(1);
+            let total = cand.link_count.max(seen);
+            let cand_links = candidate_links.get(&key).copied().unwrap_or(1);
+            if total > 1 && (cand_links < total || !credited.insert(key)) {
+                cand.reclaimable_bytes = 0;
             }
         }
     }
     // Totals complete; candidate list capped per category,
-    // biggest reclaimable first within a category.
-    for cand in &all {
-        if let Some(total) = report
-            .totals
-            .iter_mut()
-            .find(|t| t.category == cand.category)
-        {
-            total.items += 1;
-            total.logical_bytes = total.logical_bytes.saturating_add(cand.size);
-            total.reclaimable_bytes = total
-                .reclaimable_bytes
-                .saturating_add(cand.reclaimable_bytes);
-        }
+    // biggest reclaimable first within a category. One pass
+    // into per-category buckets (totals are built in ALL
+    // order, so the ordinal is the slot) instead of a full
+    // rescan + linear total lookup per category/candidate.
+    let mut buckets: [Vec<&CleanupCandidate>; CleanupCategory::ALL.len()] = Default::default();
+    for (cand, _) in &all {
+        let total = &mut report.totals[cand.category.ordinal()];
+        debug_assert_eq!(total.category, cand.category);
+        total.items += 1;
+        total.logical_bytes = total.logical_bytes.saturating_add(cand.size);
+        total.reclaimable_bytes = total
+            .reclaimable_bytes
+            .saturating_add(cand.reclaimable_bytes);
+        buckets[cand.category.ordinal()].push(cand);
     }
     let mut listed: Vec<CleanupCandidate> = Vec::new();
-    for category in CleanupCategory::ALL {
-        let mut in_cat: Vec<&CleanupCandidate> =
-            all.iter().filter(|c| c.category == category).collect();
-        in_cat.sort_by(|a, b| {
+    for (category, bucket) in CleanupCategory::ALL.into_iter().zip(buckets.iter_mut()) {
+        bucket.sort_by(|a, b| {
             b.reclaimable_bytes
                 .cmp(&a.reclaimable_bytes)
                 .then_with(|| b.size.cmp(&a.size))
                 .then_with(|| a.path.cmp(&b.path))
         });
-        let take = in_cat.len().min(options.max_per_category);
-        if let Some(total) = report.totals.iter_mut().find(|t| t.category == category) {
-            total.listed = take;
-        }
-        listed.extend(in_cat.into_iter().take(take).cloned());
+        let take = bucket.len().min(options.max_per_category);
+        report.totals[category.ordinal()].listed = take;
+        listed.extend(bucket.iter().take(take).map(|c| (*c).clone()));
     }
     report.candidates = listed;
     Ok(report)
 }
 
-fn push_candidate(all: &mut Vec<CleanupCandidate>, cand: CleanupCandidate) {
+fn push_candidate(
+    all: &mut Vec<(CleanupCandidate, Option<(u64, u64)>)>,
+    cand: CleanupCandidate,
+    key: Option<(u64, u64)>,
+) {
     // Protected locations are never candidates, even nested
     // (e.g. a symlinked system tree resolved by the caller).
     if !is_protected_path(&cand.path) {
-        all.push(cand);
+        all.push((cand, key));
     }
 }
 
@@ -1160,14 +1248,14 @@ pub fn execute_cleanup_per_volume(plan: &CleanupPlan) -> CleanupExecution {
 /// alongside its (also ticked) contents goes after them.
 /// Never permanently deletes.
 pub fn execute_cleanup_routed(plan: &CleanupPlan, router: &mut TrashRouter) -> CleanupExecution {
-    let mut items: Vec<&CleanupCandidate> = plan.items.iter().collect();
-    items.sort_by(|a, b| {
-        b.path
-            .components()
-            .count()
-            .cmp(&a.path.components().count())
-            .then_with(|| a.path.cmp(&b.path))
-    });
+    // Depth counted once per item, not once per comparison.
+    let mut items: Vec<(usize, &CleanupCandidate)> = plan
+        .items
+        .iter()
+        .map(|c| (c.path.components().count(), c))
+        .collect();
+    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
+    let items: Vec<&CleanupCandidate> = items.into_iter().map(|(_, c)| c).collect();
     let mut outcomes = Vec::with_capacity(items.len());
     for item in items {
         outcomes.push(execute_one(plan, item, router));
@@ -1242,7 +1330,10 @@ fn execute_one(
 
 /// Plain-text report for CLI/agent surfaces.
 pub fn format_cleanup_report(report: &CleanupReport) -> String {
-    let mut out = format!(
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(256);
+    let _ = write!(
+        out,
         "Cleanup scan of {}: {} visited, {} reclaimable{}\n",
         escape_display_text(&report.root.to_string_lossy()),
         report.visited,
@@ -1254,26 +1345,27 @@ pub fn format_cleanup_report(report: &CleanupReport) -> String {
         }
     );
     if report.excluded_entries > 0 {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "- {} entr(ies) excluded by policy (not counted above)\n",
             report.excluded_entries
-        ));
+        );
     }
     for total in &report.totals {
         if total.items == 0 {
             continue;
         }
-        out.push_str(&format!(
-            "- {}: {} item(s), {} reclaimable{}\n",
+        let _ = write!(
+            out,
+            "- {}: {} item(s), {} reclaimable",
             total.category.label(),
             total.items,
             format_size(total.reclaimable_bytes),
-            if total.listed < total.items as usize {
-                format!(" ({} listed)", total.listed)
-            } else {
-                String::new()
-            }
-        ));
+        );
+        if total.listed < total.items as usize {
+            let _ = write!(out, " ({} listed)", total.listed);
+        }
+        out.push('\n');
     }
     out
 }
@@ -1971,5 +2063,85 @@ mod chief1641_tests {
         };
         assert_eq!(report.reclaimable_bytes(), u64::MAX);
         assert_eq!(report.preselected_bytes(), u64::MAX);
+    }
+}
+
+#[cfg(test)]
+mod chief1611_tests {
+    use super::*;
+
+    #[test]
+    fn parse_tag_and_classify_case_rules_unchanged() {
+        assert_eq!(
+            CleanupCategory::parse_tag("  OLD-Large "),
+            Some(CleanupCategory::OldLarge)
+        );
+        assert_eq!(CleanupCategory::parse_tag("bogus"), None);
+        let opts = CleanupOptions::default();
+        let now = 1_800_000_000;
+        assert_eq!(
+            classify_file("SETUP.TMP", &[], 5, now, now, &opts),
+            Some(CleanupCategory::Temporary)
+        );
+        assert_eq!(
+            classify_file(".DS_Store", &[], 5, now, now, &opts),
+            Some(CleanupCategory::Temporary)
+        );
+        assert_eq!(
+            classify_file("ThumbCache_9.db", &[], 5, now, now, &opts),
+            Some(CleanupCategory::Cache)
+        );
+        assert_eq!(
+            classify_file("blob.bin", &["cache".into()], 5, now, now, &opts),
+            Some(CleanupCategory::Cache)
+        );
+        // Public contract: rel components arrive lowercased;
+        // a mixed-case component does not match, as before.
+        assert_eq!(
+            classify_file("blob.bin", &["Cache".into()], 5, now, now, &opts),
+            None
+        );
+        assert_eq!(
+            classify_file("setup.MSI", &["downloads".into()], 5, now, now, &opts),
+            Some(CleanupCategory::Installers)
+        );
+        assert!(is_protected_path(Path::new("/USR/lib")));
+        assert!(is_protected_path(Path::new("C:/Windows/System32")));
+        assert!(is_protected_path(Path::new("c:\\Program Files\\App")));
+        assert!(!is_protected_path(Path::new("/usr2/lib")));
+        assert!(!is_protected_path(Path::new("windows/system32")));
+    }
+
+    #[test]
+    fn scan_nested_case_dirs_totals_and_hardlinks_unchanged() {
+        let root = std::env::temp_dir().join(format!("crabby-cleanup-1611-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Downloads")).unwrap();
+        fs::create_dir_all(root.join("App/CACHE")).unwrap();
+        fs::write(root.join("Downloads/setup.msi"), b"12345").unwrap();
+        fs::write(root.join("App/CACHE/blob.bin"), b"1234567").unwrap();
+        fs::write(root.join("a.tmp"), b"0123456789").unwrap();
+        #[cfg(unix)]
+        fs::hard_link(root.join("a.tmp"), root.join("b.tmp")).unwrap();
+        let report = scan_cleanup(&root, &CleanupOptions::default()).unwrap();
+        assert_eq!(report.total_for(CleanupCategory::Installers).items, 1);
+        assert_eq!(report.total_for(CleanupCategory::Cache).items, 1);
+        #[cfg(unix)]
+        {
+            // Both links are candidates: bytes credited once,
+            // to the first in path order.
+            let temp = report.total_for(CleanupCategory::Temporary);
+            assert_eq!(temp.items, 2);
+            assert_eq!(temp.reclaimable_bytes, 10);
+            let credited: Vec<u64> = report
+                .candidates
+                .iter()
+                .filter(|c| c.category == CleanupCategory::Temporary)
+                .map(|c| c.reclaimable_bytes)
+                .collect();
+            assert_eq!(credited.iter().sum::<u64>(), 10);
+            assert_eq!(credited.iter().filter(|b| **b == 10).count(), 1);
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

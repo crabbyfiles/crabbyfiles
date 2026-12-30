@@ -46,7 +46,7 @@
 //! plan (ids, app, and truncated titles only), so a digest
 //! plan cannot leak more than the center list already shows.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::settings_notifications::Weekday;
 use crate::{Notification, Urgency};
@@ -450,6 +450,12 @@ impl DigestPolicy {
             app_rules: Vec::new(),
             ..DigestPolicy::default()
         };
+        // ASCII-folded identity sets for the schedule/rule
+        // duplicate checks below: `eq_ignore_ascii_case`
+        // equality is exactly equality of the ASCII-lowercase
+        // forms, so the sets answer the old linear scans.
+        let mut seen_schedule_ids: HashSet<String> = HashSet::new();
+        let mut seen_rule_apps: HashSet<String> = HashSet::new();
         let mut policy_seen = false;
         let mut schedules_explicitly_empty = false;
         let mut saw_schedule_line = false;
@@ -532,16 +538,17 @@ impl DigestPolicy {
                         // no control/spoof chars, trimmed
                         // case-insensitive duplicates refuse.
                         let id = id.trim().to_string();
+                        // Fold once + insert-as-test (chief0211):
+                        // contains+insert folded the id twice.
+                        // The insert still runs only after every
+                        // earlier check passes (&& short-circuit).
                         if !id.is_empty()
                             && id.chars().count() <= MAX_SCHEDULE_ID_CHARS
                             && !id.chars().any(|c| {
                                 c.is_control() || crate::notification_center_model::is_spoof_char(c)
                             })
                             && matches!(*enabled, "0" | "1")
-                            && !policy
-                                .schedules
-                                .iter()
-                                .any(|s| s.id.eq_ignore_ascii_case(&id))
+                            && seen_schedule_ids.insert(id.to_ascii_lowercase())
                         {
                             policy.schedules.push(DigestSchedule {
                                 id,
@@ -565,10 +572,7 @@ impl DigestPolicy {
                             && !app
                                 .chars()
                                 .any(crate::notification_center_model::is_spoof_char)
-                            && !policy
-                                .app_rules
-                                .iter()
-                                .any(|r| r.app.eq_ignore_ascii_case(&app))
+                            && seen_rule_apps.insert(app.to_ascii_lowercase())
                         {
                             policy.app_rules.push(AppDigestRule { app, mode });
                         }
@@ -627,8 +631,12 @@ pub fn validate_digest_policy(policy: &DigestPolicy, clock: &DigestClock) -> Vec
             policy.app_rules.len()
         ));
     }
-    let mut seen_ids: Vec<String> = Vec::new();
-    let mut seen_slots: Vec<(u16, u8)> = Vec::new();
+    // ASCII-folded seen sets: `eq_ignore_ascii_case`
+    // equality is exactly equality of the ASCII-lowercase
+    // forms. Only ids/apps that pass the earlier checks are
+    // inserted, as before.
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut seen_slots: HashSet<(u16, u8)> = HashSet::new();
     for s in &policy.schedules {
         let id = s.id.trim();
         if id.is_empty() || id.chars().count() > MAX_SCHEDULE_ID_CHARS {
@@ -642,10 +650,11 @@ pub fn validate_digest_policy(policy: &DigestPolicy, clock: &DigestClock) -> Vec
             errors.push(format!(
                 "schedule id {id:?} contains control or spoof characters"
             ));
-        } else if seen_ids.iter().any(|x| x.eq_ignore_ascii_case(id)) {
+        } else if !seen_ids.insert(id.to_ascii_lowercase()) {
+            // Insert-as-test folds once (chief0211); a
+            // duplicate still reports and stays in the set,
+            // exactly as contains+insert behaved.
             errors.push(format!("duplicate schedule id {id:?}"));
-        } else {
-            seen_ids.push(id.to_string());
         }
         if s.minute_of_day >= 1_440 {
             errors.push(format!(
@@ -661,16 +670,14 @@ pub fn validate_digest_policy(policy: &DigestPolicy, clock: &DigestClock) -> Vec
         }
         if s.enabled {
             let slot = (s.minute_of_day, s.weekday_mask);
-            if seen_slots.contains(&slot) {
+            if !seen_slots.insert(slot) {
                 errors.push(format!(
                     "schedule {id:?} duplicates another enabled release slot"
                 ));
-            } else {
-                seen_slots.push(slot);
             }
         }
     }
-    let mut seen_apps: Vec<String> = Vec::new();
+    let mut seen_apps: HashSet<String> = HashSet::new();
     for r in &policy.app_rules {
         let app = r.app.trim();
         if app.is_empty() || app.chars().count() > MAX_APP_CHARS {
@@ -685,10 +692,8 @@ pub fn validate_digest_policy(policy: &DigestPolicy, clock: &DigestClock) -> Vec
             // by design (proof32) and stay legal; invisible
             // spoof chars never do (proof34).
             errors.push(format!("app rule {app:?} contains spoof characters"));
-        } else if seen_apps.iter().any(|x| x.eq_ignore_ascii_case(app)) {
+        } else if !seen_apps.insert(app.to_ascii_lowercase()) {
             errors.push(format!("duplicate app rule for {app:?}"));
-        } else {
-            seen_apps.push(app.to_string());
         }
     }
     if policy.max_items == 0 || policy.max_items > MAX_DIGEST_ITEMS {
@@ -865,6 +870,16 @@ pub fn plan_notification_digest(
         entry.1 = entry.1.saturating_add(n);
     };
 
+    // First app rule per ASCII-folded trimmed app name:
+    // the old per-item linear find returned the first rule
+    // whose trimmed app eq_ignore_ascii_case-matched, which
+    // is exactly this map's first-inserted entry.
+    let mut rule_by_app: HashMap<String, AppDigestMode> = HashMap::new();
+    for r in &policy.app_rules {
+        rule_by_app
+            .entry(r.app.trim().to_ascii_lowercase())
+            .or_insert(r.mode);
+    }
     // Eligible digest candidates, before collapse/caps.
     let mut candidates: Vec<&Notification> = Vec::new();
     let mut seen_ids: HashSet<u64> = HashSet::new();
@@ -906,11 +921,7 @@ pub fn plan_notification_digest(
             bump(ExcludeReason::DuplicateCollapsed, &mut excluded);
             continue;
         }
-        let rule = policy
-            .app_rules
-            .iter()
-            .find(|r| r.app.trim().eq_ignore_ascii_case(app))
-            .map(|r| r.mode);
+        let rule = rule_by_app.get(&app.to_ascii_lowercase()).copied();
         if rule == Some(AppDigestMode::Exclude) {
             bump(ExcludeReason::AppExcluded, &mut excluded);
             continue;
@@ -963,7 +974,7 @@ pub fn plan_notification_digest(
                 .then_with(|| b.id.cmp(&a.id))
         });
         let mut rows: Vec<DigestItem> = Vec::new();
-        let mut row_index: BTreeMap<(String, String), usize> = BTreeMap::new();
+        let mut row_index: HashMap<(String, String), usize> = HashMap::new();
         for n in candidates {
             let app = clean_label(n.app.trim(), MAX_APP_CHARS);
             let key = (app.to_ascii_lowercase(), normalised_title(&n.title));
@@ -993,14 +1004,16 @@ pub fn plan_notification_digest(
                 .then_with(|| b.id.cmp(&a.id))
         });
         let mut sections: Vec<DigestSection> = Vec::new();
+        // First section per ASCII-folded app name, exactly
+        // the old eq_ignore_ascii_case position scan.
+        let mut section_by_app: HashMap<String, usize> = HashMap::new();
         let mut total = 0usize;
         for row in rows {
-            let pos = sections
-                .iter()
-                .position(|s: &DigestSection| s.app.eq_ignore_ascii_case(&row.app));
-            let idx = match pos {
-                Some(i) => i,
+            let folded_app = row.app.to_ascii_lowercase();
+            let idx = match section_by_app.get(&folded_app) {
+                Some(&i) => i,
                 None => {
+                    section_by_app.insert(folded_app, sections.len());
                     sections.push(DigestSection {
                         app: row.app.clone(),
                         items: Vec::new(),
@@ -1030,13 +1043,14 @@ pub fn plan_notification_digest(
             total += 1;
         }
         sections.retain(|s| !s.items.is_empty() || s.overflow > 0);
-        sections.sort_by(|a, b| {
-            let count = |s: &DigestSection| {
-                s.items.iter().fold(s.overflow, |acc, i| {
-                    acc.saturating_add(1usize.saturating_add(i.repeats))
-                })
-            };
-            count(b).cmp(&count(a)).then_with(|| a.app.cmp(&b.app))
+        // Cached key: each section's count is summed once,
+        // not per comparison. Count descending, then app
+        // ascending, stable among full ties, as before.
+        sections.sort_by_cached_key(|s| {
+            let count = s.items.iter().fold(s.overflow, |acc, i| {
+                acc.saturating_add(1usize.saturating_add(i.repeats))
+            });
+            (std::cmp::Reverse(count), s.app.clone())
         });
         plan.sections = sections;
     }
@@ -1794,6 +1808,188 @@ mod proof34_tests {
             next_release(&p, &clock()),
             Some((3600, "alpha".to_string())),
             "tie broke by list order, not id"
+        );
+    }
+}
+
+#[cfg(test)]
+mod chief2141_lane3_tests {
+    use super::*;
+    use crate::settings_notifications::{Weekday, WEEKDAYS_MASK};
+
+    const NOW: i64 = 1_700_000_000;
+
+    fn notif(id: u64, app: &str, title: &str, created: i64) -> Notification {
+        Notification::new(id, app, title, "body", Urgency::Normal, created)
+    }
+    fn clock() -> DigestClock {
+        DigestClock {
+            now_unix: NOW,
+            weekday: Weekday::Monday,
+            minute_of_day: 8 * 60 + 5,
+        }
+    }
+    fn policy() -> DigestPolicy {
+        DigestPolicy {
+            schedules: vec![DigestSchedule::new("morning", 8, 0, WEEKDAYS_MASK)],
+            ..DigestPolicy::default()
+        }
+    }
+
+    #[test]
+    fn duplicate_case_variants_rejected_first_wins() {
+        let mut p = policy();
+        p.schedules
+            .push(DigestSchedule::new("MORNING", 9, 0, WEEKDAYS_MASK));
+        p.app_rules = vec![
+            AppDigestRule {
+                app: "Mail".into(),
+                mode: AppDigestMode::Immediate,
+            },
+            AppDigestRule {
+                app: "MAIL".into(),
+                mode: AppDigestMode::Exclude,
+            },
+        ];
+        let errors = validate_digest_policy(&p, &clock());
+        assert!(
+            errors.iter().any(|e| e.contains("duplicate schedule id")),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("duplicate app rule")),
+            "{errors:?}"
+        );
+        // The planner's rule lookup is first-rule-wins even
+        // for a (separately invalid) duplicate rule list:
+        // Immediate delivers, Exclude would have excluded.
+        let plan = plan_notification_digest(&[notif(1, "mail", "Hi", NOW - 10)], &p, &clock());
+        assert_eq!(plan.deliver_now, [1]);
+        assert_eq!(plan.excluded_count(ExcludeReason::AppExcluded), 0);
+
+        // A padded first entry is invalid on its own and is
+        // not remembered as seen, so the clean case variant
+        // after it is not also a duplicate.
+        let mut p = policy();
+        p.app_rules = vec![
+            AppDigestRule {
+                app: " Mail".into(),
+                mode: AppDigestMode::Immediate,
+            },
+            AppDigestRule {
+                app: "mail".into(),
+                mode: AppDigestMode::Exclude,
+            },
+        ];
+        let errors = validate_digest_policy(&p, &clock());
+        assert!(errors.iter().any(|e| e.contains("padded")), "{errors:?}");
+        assert!(
+            !errors.iter().any(|e| e.contains("duplicate app rule")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn from_text_duplicate_case_variants_first_wins() {
+        let text = "crabby-notification-digest\t1\n\
+                    policy\t1\t1\t0\t50\t10\t30\n\
+                    schedule\tMorning\t480\t31\t1\n\
+                    schedule\tMORNING\t540\t31\t1\n\
+                    rule\tMail\timmediate\n\
+                    rule\tMAIL\texclude\n";
+        let p = DigestPolicy::from_text(text);
+        assert_eq!(p.schedules.len(), 1);
+        assert_eq!(p.schedules[0].minute_of_day, 480);
+        assert_eq!(p.app_rules.len(), 1);
+        assert_eq!(p.app_rules[0].mode, AppDigestMode::Immediate);
+    }
+
+    #[test]
+    fn sections_merge_case_variants_keeping_first_app_spelling() {
+        let items = vec![
+            notif(1, "Mail", "Alpha", NOW - 10),
+            notif(2, "MAIL", "Beta", NOW - 20),
+            notif(3, "mail", "Gamma", NOW - 30),
+        ];
+        let plan = plan_notification_digest(&items, &policy(), &clock());
+        assert_eq!(plan.sections.len(), 1);
+        assert_eq!(plan.sections[0].app, "Mail");
+        let titles: Vec<&str> = plan.sections[0]
+            .items
+            .iter()
+            .map(|i| i.title.as_str())
+            .collect();
+        assert_eq!(titles, ["Alpha", "Beta", "Gamma"]);
+    }
+
+    #[test]
+    fn section_order_by_count_with_repeats_overflow_and_name_ties() {
+        // Repeats count: Alpha has one row with two repeats
+        // (3 notifications) and leads Beta/Chat (2 each,
+        // name order on the tie).
+        let items = vec![
+            notif(1, "Alpha", "Same", NOW - 10),
+            notif(2, "Alpha", "same", NOW - 20),
+            notif(3, "Alpha", "SAME", NOW - 30),
+            notif(4, "Chat", "One", NOW - 10),
+            notif(5, "Chat", "Two", NOW - 20),
+            notif(6, "Beta", "One", NOW - 10),
+            notif(7, "Beta", "Two", NOW - 20),
+        ];
+        let plan = plan_notification_digest(&items, &policy(), &clock());
+        let apps: Vec<&str> = plan.sections.iter().map(|s| s.app.as_str()).collect();
+        assert_eq!(apps, ["Alpha", "Beta", "Chat"]);
+        assert_eq!(plan.sections[0].items[0].repeats, 2);
+
+        // Overflow counts too: Zed keeps 1 row and overflows
+        // 2 (count 3), ahead of Alpha's 1 + 1 (count 2),
+        // despite the name order.
+        let mut p = policy();
+        p.max_per_app = 1;
+        let items = vec![
+            notif(1, "Zed", "One", NOW - 10),
+            notif(2, "Zed", "Two", NOW - 20),
+            notif(3, "Zed", "Three", NOW - 30),
+            notif(4, "Alpha", "One", NOW - 10),
+            notif(5, "Alpha", "Two", NOW - 20),
+        ];
+        let plan = plan_notification_digest(&items, &p, &clock());
+        let apps: Vec<&str> = plan.sections.iter().map(|s| s.app.as_str()).collect();
+        assert_eq!(apps, ["Zed", "Alpha"]);
+        assert_eq!(plan.sections[0].overflow, 2);
+        assert_eq!(plan.sections[1].overflow, 1);
+    }
+
+    #[test]
+    fn chief0211_digest_duplicate_fold_semantics() {
+        // Case-variant duplicate schedule/rule rows: first
+        // wins, later rows refuse (parse) / report (validate).
+        let text = "crabby-notification-digest\t1\n\
+                    schedule\tMorning\t480\t31\t1\n\
+                    schedule\tMORNING\t540\t31\t1\n\
+                    rule\tMail\tdigest\n\
+                    rule\tMAIL\timmediate\n";
+        let p = DigestPolicy::from_text(text);
+        assert_eq!(p.schedules.len(), 1);
+        assert_eq!(p.schedules[0].id, "Morning");
+        assert_eq!(p.app_rules.len(), 1);
+        assert_eq!(p.app_rules[0].app, "Mail");
+        let mut forged = p.clone();
+        forged
+            .schedules
+            .push(DigestSchedule::new("morning", 9, 0, WEEKDAYS_MASK));
+        forged.app_rules.push(AppDigestRule {
+            app: "mail".into(),
+            mode: AppDigestMode::Immediate,
+        });
+        let errors = validate_digest_policy(&forged, &clock());
+        assert!(
+            errors.iter().any(|e| e.contains("duplicate schedule id")),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("duplicate app rule")),
+            "{errors:?}"
         );
     }
 }

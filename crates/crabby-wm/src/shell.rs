@@ -175,7 +175,7 @@ impl AccessRole {
 }
 
 /// One node of the WM accessibility tree, in focus order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AccessNode {
     /// Stable id ("workspace:0", "window:2", ...). Positions,
     /// never window ids or titles, so ids leak nothing.
@@ -193,6 +193,25 @@ pub struct AccessNode {
     pub focused: bool,
 }
 
+impl std::fmt::Debug for AccessNode {
+    /// wm9: label/value/detail carry window titles and app
+    /// names; a stray `{:?}` must not log them. The
+    /// positional id, role and flags stay visible.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccessNode")
+            .field("id", &self.id)
+            .field("role", &self.role)
+            .field("label", &"<redacted>")
+            .field("value", &"<redacted>")
+            .field("detail", &"<redacted>")
+            .field("enabled", &self.enabled)
+            .field("focusable", &self.focusable)
+            .field("selected", &self.selected)
+            .field("focused", &self.focused)
+            .finish()
+    }
+}
+
 impl AccessNode {
     /// Full announcement a screen reader would speak.
     pub fn announcement(&self) -> String {
@@ -200,7 +219,17 @@ impl AccessNode {
         let label = sanitize_display_text(&self.label, 128);
         let value = sanitize_display_text(&self.value, 128);
         let detail = sanitize_display_text(&self.detail, 256);
-        let mut out = format!("{label}, {}, {value}", self.role.label());
+        // wm9: forged empty label/value must not announce
+        // as ", window, " punctuation.
+        let mut parts: Vec<&str> = Vec::new();
+        if !label.is_empty() {
+            parts.push(&label);
+        }
+        parts.push(self.role.label());
+        if !value.is_empty() {
+            parts.push(&value);
+        }
+        let mut out = parts.join(", ");
         if !detail.is_empty() {
             out.push_str(". ");
             out.push_str(&detail);
@@ -485,6 +514,7 @@ pub fn accessibility_tree(wm: &Wm) -> Vec<AccessNode> {
 pub fn task_switcher_tree(wm: &Wm, session: &AltTabSession) -> Vec<AccessNode> {
     let mut nodes = Vec::new();
     let mut missing = 0usize;
+    let mut present = 0usize;
     let mut emitted = 0usize;
     // Cap both inputs before building; lookups via index.
     let windows = &wm.windows[..wm.windows.len().min(MAX_SHELL_SCAN)];
@@ -494,15 +524,29 @@ pub fn task_switcher_tree(wm: &Wm, session: &AltTabSession) -> Vec<AccessNode> {
         win_by_id.entry(w.id).or_insert(w);
     }
     let order = &session.order[..session.order.len().min(MAX_SHELL_SCAN)];
-    for (i, id) in order.iter().enumerate() {
+    // wm9: the cursor names a window, not a slot in a
+    // possibly-duplicated forged order; selection follows
+    // the id so dedupe cannot lose or duplicate it.
+    let selected_id = order.get(session.index).copied();
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for id in order {
+        // wm9: duplicate order entries are one window, not
+        // two switcher rows (the main tree already dedupes).
+        if !seen.insert(*id) {
+            continue;
+        }
         let Some(w) = win_by_id.get(id).copied() else {
             missing += 1;
             continue;
         };
+        present += 1;
+        // wm9: keep counting present/missing past the node
+        // cap instead of breaking, so the status count is
+        // the real total and truncation is honest.
         if emitted + 1 >= MAX_ACCESS_NODES {
-            break;
+            continue;
         }
-        let selected = i == session.index;
+        let selected = selected_id == Some(*id);
         let app = sanitize_display_text(&w.app, MAX_LABEL_CHARS);
         nodes.push(node(
             format!("switcher:{emitted}"),
@@ -526,14 +570,14 @@ pub fn task_switcher_tree(wm: &Wm, session: &AltTabSession) -> Vec<AccessNode> {
         ));
         emitted += 1;
     }
-    let truncated = session.order.len() > order.len() || order.len() - missing > emitted;
+    let truncated = session.order.len() > order.len() || present > emitted;
     nodes.insert(
         0,
         node(
             "status:switcher".into(),
             AccessRole::Status,
             "Task switcher".into(),
-            format!("{} window(s)", order.len() - missing),
+            format!("{present} window(s)"),
             format!(
                 "{}{}",
                 if missing > 0 {
@@ -562,30 +606,51 @@ pub fn task_switcher_tree(wm: &Wm, session: &AltTabSession) -> Vec<AccessNode> {
 /// cursor, else a shown workspace tab, else the first
 /// focusable node. An urgent window is deliberately *not*
 /// preferred — demanding attention must not steal focus.
+/// A node id focus may land on / return: tree ids are
+/// short positional strings (`window:2`). wm9: a forged
+/// node's megabyte/escape-laden id was cloned back raw
+/// to callers (and terminals) by the focus helpers.
+fn valid_node_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| !c.is_whitespace() && !c.is_control() && !crate::rules::is_format_char(c))
+}
+
 pub fn initial_focus(nodes: &[AccessNode]) -> Option<String> {
     // Selected window first: in the task switcher that is the
     // cursor (which differs from the still-focused window);
     // in the main tree the selected window *is* the focused
     // one, so this also covers the no-focus-move rule.
     let nodes = &nodes[..nodes.len().min(MAX_SHELL_SCAN)];
+    if let Some(n) = nodes.iter().find(|n| {
+        n.focusable
+            && n.enabled
+            && n.selected
+            && n.role == AccessRole::Window
+            && valid_node_id(&n.id)
+    }) {
+        return Some(n.id.clone());
+    }
     if let Some(n) = nodes
         .iter()
-        .find(|n| n.focusable && n.enabled && n.selected && n.role == AccessRole::Window)
+        .find(|n| n.focusable && n.enabled && n.focused && valid_node_id(&n.id))
     {
         return Some(n.id.clone());
     }
-    if let Some(n) = nodes.iter().find(|n| n.focusable && n.enabled && n.focused) {
-        return Some(n.id.clone());
-    }
-    if let Some(n) = nodes
-        .iter()
-        .find(|n| n.focusable && n.enabled && n.selected && n.role == AccessRole::WorkspaceTab)
-    {
+    if let Some(n) = nodes.iter().find(|n| {
+        n.focusable
+            && n.enabled
+            && n.selected
+            && n.role == AccessRole::WorkspaceTab
+            && valid_node_id(&n.id)
+    }) {
         return Some(n.id.clone());
     }
     nodes
         .iter()
-        .find(|n| n.focusable && n.enabled)
+        .find(|n| n.focusable && n.enabled && valid_node_id(&n.id))
         .map(|n| n.id.clone())
 }
 
@@ -598,7 +663,10 @@ pub fn next_focus(nodes: &[AccessNode], current: Option<&str>, forward: bool) ->
     // restored list must not park screen-reader focus on a
     // dead control announcement() calls "Unavailable".
     let nodes = &nodes[..nodes.len().min(MAX_SHELL_SCAN)];
-    let focusable: Vec<&AccessNode> = nodes.iter().filter(|n| n.focusable && n.enabled).collect();
+    let focusable: Vec<&AccessNode> = nodes
+        .iter()
+        .filter(|n| n.focusable && n.enabled && valid_node_id(&n.id))
+        .collect();
     if focusable.is_empty() {
         return None;
     }
@@ -635,11 +703,24 @@ impl DiagnosticSeverity {
 /// One validation finding. `code` is stable for tests/agents;
 /// `message` is human text with counts only — never window
 /// titles, app names, workspace names or raw ids.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     pub severity: DiagnosticSeverity,
     pub code: &'static str,
     pub message: String,
+}
+
+impl std::fmt::Debug for Diagnostic {
+    /// wm9: messages are counts-only by construction, but
+    /// the field is pub/forgable; Debug shows severity and
+    /// the stable code, never the message text.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Diagnostic")
+            .field("severity", &self.severity)
+            .field("code", &self.code)
+            .field("message", &"<redacted>")
+            .finish()
+    }
 }
 
 fn diag(severity: DiagnosticSeverity, code: &'static str, message: String) -> Diagnostic {
@@ -816,9 +897,14 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
         let win_set: std::collections::HashSet<u64> = win_ids.iter().copied().collect();
         let ws_set2: std::collections::HashSet<u64> = ws_ids.iter().copied().collect();
         let mon_set2: std::collections::HashSet<u64> = mon_ids.iter().copied().collect();
-        win_set.intersection(&ws_set2).count()
-            + win_set.intersection(&mon_set2).count()
-            + ws_set2.intersection(&mon_set2).count()
+        // wm9: count distinct shared ids; one id present
+        // in all three kinds is one shared id, not three.
+        win_set
+            .intersection(&ws_set2)
+            .chain(win_set.intersection(&mon_set2))
+            .chain(ws_set2.intersection(&mon_set2))
+            .collect::<std::collections::HashSet<_>>()
+            .len()
     };
     partial_count_diag(
         &mut out,
@@ -907,8 +993,13 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
     // Visibility within the scanned prefix only: the
     // model's is_visible scans every monitor, and a monitor
     // past the prefix must read as unknown, not invisible.
-    let mon_by_id: std::collections::HashMap<u64, &crate::model::Monitor> =
-        monitors.iter().map(|m| (m.id, m)).collect();
+    // First record wins for a duplicated monitor id,
+    // matching model/tree views (collect kept the last).
+    let mut mon_by_id: std::collections::HashMap<u64, &crate::model::Monitor> =
+        std::collections::HashMap::new();
+    for m in monitors {
+        mon_by_id.entry(m.id).or_insert(m);
+    }
     let visible_in_prefix = |w: &crate::model::Window| -> Option<bool> {
         if w.state == WindowState::Minimized {
             return Some(false);
@@ -1197,9 +1288,12 @@ pub fn diagnose(wm: &Wm) -> Vec<Diagnostic> {
 
 /// True when no error-severity diagnostic is present.
 pub fn is_healthy(diagnostics: &[Diagnostic]) -> bool {
-    !diagnostics
-        .iter()
-        .any(|d| d.severity == DiagnosticSeverity::Error)
+    // wm9: diagnose() emits a bounded list; an over-cap
+    // forged list is not scanned whole and is not healthy.
+    diagnostics.len() <= MAX_SHELL_SCAN
+        && !diagnostics
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error)
 }
 
 #[cfg(test)]
@@ -1634,5 +1728,150 @@ mod wm5_tests {
         // Must not panic (debug) or wrap (release).
         let diags = diagnose(&wm);
         assert!(diags.iter().any(|d| d.code == "duplicate-workspace-id"));
+    }
+}
+
+#[cfg(test)]
+mod wm9_tests {
+    use super::*;
+    use crate::model::demo_wm;
+
+    fn forged_node(id: &str) -> AccessNode {
+        AccessNode {
+            id: id.into(),
+            role: AccessRole::Window,
+            label: "Secret Title".into(),
+            value: "Secret Value".into(),
+            detail: "Secret Detail".into(),
+            enabled: true,
+            focusable: true,
+            selected: true,
+            focused: true,
+        }
+    }
+
+    #[test]
+    fn wm9_debug_redacts_node_and_diagnostic_text() {
+        let out = format!("{:?}", forged_node("window:0"));
+        for secret in ["Secret Title", "Secret Value", "Secret Detail"] {
+            assert!(!out.contains(secret), "Debug leaked {secret}: {out}");
+        }
+        let d = Diagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: "x",
+            message: "Secret Message".into(),
+        };
+        assert!(!format!("{d:?}").contains("Secret Message"));
+    }
+
+    #[test]
+    fn wm9_focus_never_returns_forged_node_id() {
+        let evil = forged_node("window:0\nforged\u{202e}");
+        let huge = forged_node(&"x".repeat(10_000));
+        let good = forged_node("window:1");
+        let nodes = vec![evil, huge, good];
+        assert_eq!(initial_focus(&nodes).as_deref(), Some("window:1"));
+        assert_eq!(next_focus(&nodes, None, true).as_deref(), Some("window:1"));
+        assert_eq!(initial_focus(&nodes[..2]), None);
+    }
+
+    #[test]
+    fn wm9_announcement_empty_fields_no_stray_punctuation() {
+        let mut n = forged_node("window:0");
+        n.label = "\u{202e}".into();
+        n.value = String::new();
+        n.detail = String::new();
+        assert_eq!(n.announcement(), "window");
+    }
+
+    #[test]
+    fn wm9_task_switcher_dedupes_and_counts_past_cap() {
+        let mut wm = demo_wm();
+        let a = wm.windows[0].id;
+        let b = wm.windows[1].id;
+        // Duplicated order + a closed id; cursor on the
+        // duplicate slot still selects that window once.
+        let session = AltTabSession {
+            order: vec![a, a, 999_999, b, a],
+            index: 4,
+        };
+        let nodes = task_switcher_tree(&wm, &session);
+        assert_eq!(nodes.len(), 3, "status + two windows: {nodes:?}");
+        assert_eq!(nodes[0].value, "2 window(s)");
+        assert!(nodes[0].detail.contains("1 closed"));
+        let selected: Vec<_> = nodes.iter().filter(|n| n.selected).collect();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "switcher:0");
+        // Past the node cap the status count stays exact.
+        let base = wm.windows[0].clone();
+        let mut order = Vec::new();
+        for i in 0..400u64 {
+            let mut w = base.clone();
+            w.id = 500_000 + i;
+            order.push(w.id);
+            wm.windows.push(w);
+        }
+        order.push(999_998);
+        let session = AltTabSession { order, index: 0 };
+        let nodes = task_switcher_tree(&wm, &session);
+        assert_eq!(nodes.len(), MAX_ACCESS_NODES);
+        assert_eq!(nodes[0].value, "400 window(s)");
+        assert!(nodes[0].detail.contains("1 closed"), "{}", nodes[0].detail);
+        assert!(nodes[0].detail.contains("truncated"), "{}", nodes[0].detail);
+    }
+
+    #[test]
+    fn wm9_diagnose_cross_kind_counts_distinct_ids() {
+        let mut wm = demo_wm();
+        // One id shared by a window, workspace and monitor.
+        let shared = wm.windows[0].id;
+        wm.workspaces[0].id = shared;
+        wm.monitors[0].id = shared;
+        let diags = diagnose(&wm);
+        let cross = diags
+            .iter()
+            .find(|d| d.code == "duplicate-id-across-kinds")
+            .expect("cross-kind diagnostic");
+        assert!(cross.message.starts_with("1 id(s)"), "{}", cross.message);
+    }
+
+    #[test]
+    fn wm9_diagnose_duplicate_monitor_first_record_wins() {
+        let mut wm = demo_wm();
+        // Focused window on the workspace its (first)
+        // monitor shows; a duplicate monitor twin showing
+        // another workspace must not flip visibility.
+        let focused = wm.focused.expect("demo focus");
+        let win = wm.window(focused).unwrap().clone();
+        let mon_pos = wm
+            .monitors
+            .iter()
+            .position(|m| m.id == win.monitor)
+            .unwrap();
+        wm.monitors[mon_pos].workspace = win.workspace;
+        let mut twin = wm.monitors[mon_pos].clone();
+        twin.workspace = wm
+            .workspaces
+            .iter()
+            .map(|w| w.id)
+            .find(|id| *id != win.workspace)
+            .unwrap();
+        wm.monitors.push(twin);
+        let diags = diagnose(&wm);
+        assert!(
+            !diags.iter().any(|d| d.code == "focused-window-not-visible"),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn wm9_is_healthy_caps_forged_diagnostics() {
+        let info = Diagnostic {
+            severity: DiagnosticSeverity::Info,
+            code: "x",
+            message: String::new(),
+        };
+        assert!(is_healthy(&vec![info.clone(); MAX_SHELL_SCAN]));
+        assert!(!is_healthy(&vec![info; MAX_SHELL_SCAN + 1]));
     }
 }

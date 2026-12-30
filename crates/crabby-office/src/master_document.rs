@@ -13,6 +13,7 @@
 //! symlink / corrupt / oversized files are refused and
 //! bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -21,110 +22,13 @@ pub const MAX_BYTES: usize = 256 * 1024;
 pub const MAX_ENTRIES: usize = 500;
 
 fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
-    if text.trim().is_empty() || text.trim() != text {
-        return Err(format!("{what} is empty or padded"));
-    }
-    if text.chars().count() > max {
-        return Err(format!("{what} over {max} chars; refusing"));
-    }
-    // Canonical invisible/format set (incl. noncharacters):
-    // a recorded identity must not visually impersonate
-    // another or hide credential material from review.
-    let format = |c: char| {
-        (c as u32 & 0xffff) >= 0xfffe
-            || matches!(c,
-                '\u{00ad}' | '\u{034f}' | '\u{061c}'
-                | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
-                | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
-                | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
-                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
-                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-                | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
-    };
-    if text.chars().any(|c| {
-        c.is_control() || c == '|' || c == ';' || format(c) || (c.is_whitespace() && c != ' ')
-    }) {
-        return Err(format!("{what} holds control or format characters"));
-    }
-    // Credential scan on a normalized copy: fullwidth ASCII
-    // folded, lowercased, whitespace removed, so
-    // "password = x" and fullwidth spellings cannot slip a
-    // secret into a recorded model past the plain patterns.
-    let lower: String = text
-        .chars()
-        .map(|c| {
-            let u = c as u32;
-            if (0xff01..=0xff5e).contains(&u) {
-                char::from_u32(u - 0xfee0).unwrap_or(c)
-            } else {
-                c
-            }
-        })
-        .collect::<String>()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    for marker in [
-        "password=",
-        "password:",
-        "passwd=",
-        "passwd:",
-        "pwd=",
-        "pwd:",
-        "token=",
-        "token:",
-        "secret=",
-        "secret:",
-        "api_key=",
-        "api_key:",
-        "apikey=",
-        "apikey:",
-        "api-key=",
-        "api-key:",
-        "access_token",
-        "refresh_token",
-        "client_secret",
-        "authorization:",
-        "cookie:",
-        "privatekey",
-        "private_key",
-        "-----begin",
-        "bearer",
-    ] {
-        if lower.contains(marker) {
-            return Err(format!(
-                "{what} carries credential-shaped material; refusing to store secrets"
-            ));
-        }
-    }
-    // URL credentials, with or without a scheme: an authority
-    // carrying '@' (or an encoded separator) before the path.
-    for marker in ["://", "//"] {
-        if let Some(pos) = lower.find(marker) {
-            let authority = lower[pos + marker.len()..].split('/').next().unwrap_or("");
-            if authority.contains('@') || authority.contains("%40") {
-                return Err(format!(
-                    "{what} carries URL credentials; refusing to store secrets"
-                ));
-            }
-        }
-    }
-    Ok(())
+    foundation::text::valid_record_text(text, what, max)
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    foundation::text::parse_u64_field(text, what)
 }
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 fn unesc(text: &str) -> Result<String, String> {
     let bytes = text.as_bytes();
@@ -149,21 +53,10 @@ fn unesc(text: &str) -> Result<String, String> {
     String::from_utf8(out).map_err(|_| "file is not UTF-8".to_string())
 }
 fn one_of(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
-    if allowed.contains(&value) {
-        Ok(())
-    } else {
-        Err(format!(
-            "{what} {value:?} wants one of {}; refusing",
-            allowed.join("|")
-        ))
-    }
+    foundation::text::one_of_field(value, allowed, what)
 }
 fn bounded(value: u64, max: u64, what: &str) -> Result<(), String> {
-    if value > max {
-        Err(format!("{what} {value} over {max}; refusing"))
-    } else {
-        Ok(())
-    }
+    foundation::text::bounded_field(value, max, what)
 }
 
 pub const STATES: [&str; 3] = ["included", "excluded", "locked"];
@@ -261,9 +154,10 @@ impl MasterDocumentBook {
                 "already {MAX_ENTRIES} master_document entries; refusing"
             ));
         }
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut seen_names: HashSet<&str> = HashSet::new();
+        for e in &self.entries {
             e.validate()?;
-            if self.entries[..i].iter().any(|x| x.name == e.name) {
+            if !seen_names.insert(e.name.as_str()) {
                 return Err(format!(
                     "master subdocument {0:?} is recorded twice; refusing duplicate",
                     e.name
@@ -398,23 +292,32 @@ impl MasterDocumentBook {
         if self.entries.is_empty() {
             lines.push("empty: no subdocuments recorded".into());
         }
-        let included: Vec<&Subdocument> = self
-            .ordered()
-            .into_iter()
+        // Order once and index order counts / first name
+        // per order: this re-sorted via `ordered()` and
+        // rescanned every entry per entry. The duplicate
+        // rule is unchanged, including two same-name
+        // entries sharing an order both reporting (each
+        // matches the first entry's name).
+        let ordered = self.ordered();
+        let included: Vec<&Subdocument> = ordered
+            .iter()
+            .copied()
             .filter(|e| e.state != "excluded")
             .collect();
         if !self.entries.is_empty() && included.is_empty() {
             lines.push("nothing-included: every subdocument is excluded".into());
         }
-        for e in self.ordered() {
-            if self.entries.iter().filter(|x| x.order == e.order).count() > 1
-                && self
-                    .ordered()
-                    .iter()
-                    .find(|x| x.order == e.order)
-                    .map(|x| x.name.as_str())
-                    == Some(e.name.as_str())
-            {
+        let mut order_counts: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::new();
+        for e in &self.entries {
+            *order_counts.entry(e.order).or_insert(0) += 1;
+        }
+        let mut first_name: std::collections::HashMap<u64, &str> = std::collections::HashMap::new();
+        for e in &ordered {
+            first_name.entry(e.order).or_insert(e.name.as_str());
+        }
+        for e in &ordered {
+            if order_counts[&e.order] > 1 && first_name[&e.order] == e.name.as_str() {
                 lines.push(format!(
                     "duplicate-order: order {} is claimed by more than one subdocument",
                     e.order
@@ -436,7 +339,7 @@ impl MasterDocumentBook {
                 ));
             }
         }
-        let orders: Vec<u64> = included.iter().map(|e| e.order).collect();
+        let orders: HashSet<u64> = included.iter().map(|e| e.order).collect();
         if let Some(max) = orders.iter().max() {
             let missing: Vec<String> = (1..=*max)
                 .filter(|o| !orders.contains(o))
@@ -536,6 +439,14 @@ impl MasterDocumentBook {
         out
     }
     pub fn decode(text: &str) -> Result<MasterDocumentBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("master-document file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-master-document v1") {
             return Err("master_document file has an unknown header".into());
@@ -600,6 +511,18 @@ pub fn load_master_document(dir: &Path) -> Result<Option<MasterDocumentBook>, St
 }
 pub fn save_master_document(dir: &Path, book: &MasterDocumentBook) -> Result<PathBuf, String> {
     book.validate()?;
+    // Encode and size-check before touching disk: a
+    // cap-legal book can encode past the load cap
+    // (escape expansion / multibyte text), and saving it
+    // would brick the sidecar -- load would refuse the
+    // file save just wrote.
+    let encoded = book.encode();
+    if encoded.len() > MAX_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_BYTES}-byte file cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = master_document_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -626,8 +549,7 @@ pub fn save_master_document(dir: &Path, book: &MasterDocumentBook) -> Result<Pat
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -647,6 +569,12 @@ pub fn save_master_document(dir: &Path, book: &MasterDocumentBook) -> Result<Pat
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = MasterDocumentBook::decode(&"x".repeat(MAX_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
     #[test]
     fn demo_audit_plan_and_steps() {
@@ -804,5 +732,35 @@ mod tests {
             book.title = bad.into();
             assert!(book.validate().is_err(), "{bad:?} must refuse");
         }
+    }
+
+    #[test]
+    fn findings_same_name_duplicate_order_reports_both_pin() {
+        // Both same-name entries sharing the first order
+        // report; the differently-named third does not.
+        // Hand-built: parse_spec refuses duplicate names,
+        // but findings() must keep its exact rule for any
+        // book value it is handed.
+        let entry = |name: &str, source: &str| Subdocument {
+            name: name.into(),
+            source: source.into(),
+            order: 1,
+            pages: 1,
+            words: 10,
+            state: "included".into(),
+        };
+        let book = MasterDocumentBook {
+            title: "T".into(),
+            target_pages: 0,
+            entries: vec![entry("A", "a"), entry("A", "b"), entry("B", "c")],
+        };
+        let f = book.findings();
+        assert_eq!(
+            f.iter()
+                .filter(|l| l.starts_with("duplicate-order"))
+                .count(),
+            2,
+            "{f:?}"
+        );
     }
 }

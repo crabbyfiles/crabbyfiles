@@ -808,7 +808,7 @@ mod win_impl {
     }
 
     fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
+        foundation::text::wide(s)
     }
 
     fn invalid(handle: Handle) -> bool {

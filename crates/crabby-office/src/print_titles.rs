@@ -117,9 +117,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    foundation::text::parse_u64_field(text, what)
 }
 pub const PRINT_TITLES_FILE: &str = "print-titles.txt";
 
@@ -518,6 +516,14 @@ impl PrintTitlesBook {
         )
     }
     pub fn decode(text: &str) -> Result<PrintTitlesBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("print-titles file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-print-titles v1") {
             return Err("print titles file has an unknown header".into());
@@ -586,11 +592,7 @@ impl PrintTitlesBook {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace(',', "%2C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_comma_field(text)
 }
 fn unesc(text: &str) -> Result<String, String> {
     let bytes = text.as_bytes();
@@ -693,6 +695,12 @@ pub fn save_print_titles(dir: &Path, book: &PrintTitlesBook) -> Result<PathBuf, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = PrintTitlesBook::decode(&"x".repeat(MAX_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
     #[test]
     fn print_plan_and_audit() {

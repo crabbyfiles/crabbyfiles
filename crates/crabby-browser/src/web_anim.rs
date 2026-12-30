@@ -66,6 +66,16 @@ pub type SharedEffect = Rc<RefCell<KeyframeEffectModel>>;
 /// Bounds for hostile pages: past these, extra animations are
 /// refused by the JS layer, never guessed at.
 pub const MAX_WEB_ANIMATIONS: usize = 4096;
+/// Distinct properties one effect may animate (see
+/// `normalize_keyframes`).
+pub const MAX_DISTINCT_PROPERTIES: usize = 512;
+/// Queued finish/cancel events per animation. A synchronous
+/// play/cancel loop re-arms the transitions each iteration;
+/// without a cap the queue grows unboundedly before the JS
+/// layer's next drain checkpoint. Excess events coalesce
+/// (dropped) past the cap -- the state machine itself is
+/// unaffected.
+pub const MAX_QUEUED_EVENTS: usize = 1024;
 pub const MAX_ANIM_ID_CHARS: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -297,6 +307,13 @@ pub fn computed_timing(timing: &EffectTiming, local_ms: Option<f64>) -> Computed
     // [iteration_start, iteration_start + iterations].
     let final_state = |timing: &EffectTiming| -> (f64, f64) {
         let total = timing.iteration_start + timing.iterations;
+        if !total.is_finite() {
+            // Zero duration x infinite iterations (active
+            // duration 0): fract(inf) is NaN, which used to
+            // flow into sampling and panic on the segment
+            // lookup. The end state holds at progress 1.
+            return (timing.iteration_start.floor(), 1.0);
+        }
         if total.fract() == 0.0 && total >= 1.0 {
             (total - 1.0, 1.0)
         } else {
@@ -421,6 +438,31 @@ pub fn normalize_keyframes(
                 *slot = start + (end - start) * ((k - (i - 1)) as f64 / span);
             }
             i = j;
+        }
+    }
+    // Distinct-property budget: per-frame/per-rule caps
+    // alone allowed 512 x 128 = 65,536 distinct properties,
+    // making every sample quadratic. Real effects animate
+    // a handful; 512 distinct is far past legitimate use.
+    // Count *all* declarations, not just the first
+    // MAX_DECLS_PER_FRAME per frame: truncation to that cap
+    // happens below, so counting only the kept prefix let
+    // one frame carrying >512 distinct properties past the
+    // first 128 slip the stated bound. The set check exits
+    // as soon as the bound is exceeded, so counting all
+    // stays bounded by the first 513 distinct names plus
+    // duplicates already seen.
+    {
+        let mut distinct: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for frame in &raw {
+            for (name, _) in &frame.declarations {
+                distinct.insert(name.as_str());
+                if distinct.len() > MAX_DISTINCT_PROPERTIES {
+                    return Err(format!(
+                        "too many distinct animated properties (over the {MAX_DISTINCT_PROPERTIES} bound)"
+                    ));
+                }
+            }
         }
     }
     let mut frames = Vec::with_capacity(n);
@@ -568,10 +610,13 @@ impl KeyframeEffectModel {
 
     /// Properties this effect animates, first-seen order.
     pub fn properties(&self) -> Vec<String> {
+        // First-seen order, membership via set: the
+        // contains-rescan was quadratic in declarations.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut out: Vec<String> = Vec::new();
         for frame in &self.frames {
             for (name, _) in &frame.declarations {
-                if !out.contains(name) {
+                if seen.insert(name.as_str()) {
                     out.push(name.clone());
                 }
             }
@@ -602,27 +647,52 @@ impl KeyframeEffectModel {
         iteration: f64,
         base: &[(String, String)],
     ) -> Vec<(String, AnimValue)> {
+        if progress.is_nan() {
+            return Vec::new();
+        }
         let progress = progress.clamp(0.0, 1.0);
         let (frames, composites) = merged_frames(&self.frames, &self.frame_composites);
+        // Points per property in one pass over the merged
+        // frames (last declaration in a frame wins, matching
+        // `Keyframe::value`), instead of rescanning every
+        // frame's declarations per property per sample.
+        type Point = (f64, AnimValue, Option<TimingFunction>, Option<Composite>);
+        let mut points_by_property: std::collections::HashMap<String, Vec<Point>> =
+            std::collections::HashMap::new();
+        for (frame, composite) in frames.iter().zip(composites.iter()) {
+            let mut seen_in_frame: std::collections::HashSet<&str> =
+                std::collections::HashSet::new();
+            for (name, value) in frame.declarations.iter().rev() {
+                if seen_in_frame.insert(name.as_str()) {
+                    points_by_property.entry(name.clone()).or_default().push((
+                        frame.offset,
+                        parse_anim_value(value),
+                        frame.timing,
+                        *composite,
+                    ));
+                }
+            }
+        }
+        // Points were pushed frame by frame but each frame's
+        // declarations in reverse; per property that is still
+        // frame order (one point per frame at most).
+        // Base values: last wins, parsed once, and only
+        // for animated properties (the base list is the
+        // element's whole computed style).
+        let properties = self.properties();
+        let animated: std::collections::HashSet<&str> =
+            properties.iter().map(|p| p.as_str()).collect();
+        let mut base_by_property: std::collections::HashMap<&str, AnimValue> =
+            std::collections::HashMap::new();
+        for (name, value) in base {
+            if animated.contains(name.as_str()) {
+                base_by_property.insert(name.as_str(), parse_anim_value(value));
+            }
+        }
         let mut out = Vec::new();
-        for property in self.properties() {
-            // Points declaring this property: (offset, value,
-            // outgoing easing, composite).
-            let mut points: Vec<(f64, AnimValue, Option<TimingFunction>, Option<Composite>)> =
-                frames
-                    .iter()
-                    .zip(composites.iter())
-                    .filter_map(|(frame, composite)| {
-                        frame
-                            .value(&property)
-                            .map(|v| (frame.offset, parse_anim_value(v), frame.timing, *composite))
-                    })
-                    .collect();
-            let base_value = base
-                .iter()
-                .rev()
-                .find(|(n, _)| n == &property)
-                .map(|(_, v)| parse_anim_value(v));
+        for property in properties {
+            let mut points: Vec<Point> = points_by_property.remove(&property).unwrap_or_default();
+            let base_value = base_by_property.get(property.as_str()).cloned();
             if points.first().map(|p| p.0) != Some(0.0) {
                 if let Some(b) = &base_value {
                     points.insert(0, (0.0, b.clone(), None, Some(Composite::Replace)));
@@ -676,10 +746,20 @@ impl KeyframeEffectModel {
                 let last = &points[points.len() - 1];
                 compose(&last.1, last.3)
             } else {
-                let seg = points
+                // Fallible: a non-finite/unsorted offset
+                // must degrade by holding the first point,
+                // never panic and never jump to the end
+                // value before the animation has started.
+                // (Progress before the first offset is
+                // already held above; this covers offsets
+                // no segment brackets.)
+                let Some(seg) = points
                     .windows(2)
                     .find(|w| progress >= w[0].0 && progress <= w[1].0)
-                    .unwrap();
+                else {
+                    out.push((property, compose(&points[0].1, points[0].3)));
+                    continue;
+                };
                 let span = seg[1].0 - seg[0].0;
                 let local = if span > 0.0 {
                     (progress - seg[0].0) / span
@@ -782,6 +862,12 @@ impl WebAnimation {
         }
     }
 
+    fn queue_event(&mut self, event: WebAnimEvent) {
+        if self.events.len() < MAX_QUEUED_EVENTS {
+            self.events.push(event);
+        }
+    }
+
     pub fn end_time_ms(&self) -> f64 {
         self.effect
             .as_ref()
@@ -833,7 +919,7 @@ impl WebAnimation {
             return false;
         }
         self.finished_fired = true;
-        self.events.push(WebAnimEvent::Finish);
+        self.queue_event(WebAnimEvent::Finish);
         if self.replace_state == ReplaceState::Active {
             // Replaceable-animation removal: a finished
             // animation leaves getAnimations() and stops
@@ -903,7 +989,7 @@ impl WebAnimation {
             self.replace_state = ReplaceState::Active;
         }
         if !was_idle {
-            self.events.push(WebAnimEvent::Cancel);
+            self.queue_event(WebAnimEvent::Cancel);
         }
     }
 
@@ -923,7 +1009,7 @@ impl WebAnimation {
         self.start_time_ms = None;
         if !self.finished_fired {
             self.finished_fired = true;
-            self.events.push(WebAnimEvent::Finish);
+            self.queue_event(WebAnimEvent::Finish);
         }
         if self.replace_state == ReplaceState::Active {
             self.replace_state = ReplaceState::Removed;
@@ -1376,5 +1462,130 @@ mod tests {
         assert_eq!(delayed.next_wakeup_ms(100.0), None);
         let done = WebAnimation::new(2, effect(frames, timing(100.0)), 0.0);
         assert_eq!(done.next_wakeup_ms(500.0), None); // finished
+    }
+
+    #[test]
+    fn chief0641b_zero_duration_infinite_iterations_no_panic() {
+        // duration 0 x iterations Infinity: final_state
+        // used to yield NaN progress and panic sampling.
+        let mut t = timing(0.0);
+        t.iterations = f64::INFINITY;
+        t.end_delay_ms = 1000.0;
+        t.fill = FillMode::Forwards;
+        let fx = effect(
+            vec![
+                raw(Some(0.0), &[("opacity", "0")]),
+                raw(Some(1.0), &[("opacity", "1")]),
+            ],
+            t,
+        );
+        for local in [0.0, 500.0, 5000.0] {
+            let computed = computed_timing(&fx.timing, Some(local));
+            if let Some(progress) = computed.progress {
+                assert!(progress.is_finite(), "local {local}");
+            }
+            let sampled = fx.sample(Some(local), &[]);
+            assert!(!sampled.is_empty(), "local {local}");
+        }
+        // NaN progress samples empty, never panics.
+        assert!(fx.sample_at_progress(f64::NAN, 0.0, &[]).is_empty());
+    }
+
+    #[test]
+    fn chief0641b_event_queue_and_distinct_properties_bounded() {
+        let fx = effect(
+            vec![
+                raw(Some(0.0), &[("opacity", "0")]),
+                raw(Some(1.0), &[("opacity", "1")]),
+            ],
+            timing(1000.0),
+        );
+        let mut anim = WebAnimation::new(1, fx, 0.0);
+        for _ in 0..(MAX_QUEUED_EVENTS + 500) {
+            anim.play(0.0);
+            anim.cancel(0.0);
+        }
+        assert!(anim.events.len() <= MAX_QUEUED_EVENTS);
+        // Distinct-property budget refuses hostile effects.
+        let mut frames = Vec::new();
+        for f in 0..8 {
+            let decls: Vec<(String, String)> = (0..128)
+                .map(|i| (format!("prop-{f}-{i}"), "1".to_string()))
+                .collect();
+            frames.push(RawKeyframe {
+                offset: None,
+                easing: None,
+                composite: None,
+                declarations: decls,
+            });
+        }
+        assert!(normalize_keyframes(frames).is_err());
+        // properties() keeps first-seen order.
+        let fx = effect(
+            vec![
+                raw(Some(0.0), &[("width", "1px"), ("opacity", "0")]),
+                raw(Some(1.0), &[("opacity", "1"), ("height", "2px")]),
+            ],
+            timing(100.0),
+        );
+        assert_eq!(fx.properties(), vec!["width", "opacity", "height"]);
+        assert_eq!(width_at(&fx, 50.0), Some(5.5));
+    }
+
+    #[test]
+    fn chief0711_pre_first_offset_holds_first_point() {
+        // Frames at 0.5/1.0, no base value (so no synthesized
+        // 0.0 point): sampling at progress 0 must hold the
+        // first point, not show the end value.
+        let fx = effect(
+            vec![
+                raw(Some(0.5), &[("opacity", "0.25")]),
+                raw(Some(1.0), &[("opacity", "1")]),
+            ],
+            timing(1000.0),
+        );
+        let sampled = fx.sample_at_progress(0.0, 0.0, &[]);
+        assert_eq!(sampled.len(), 1);
+        assert_eq!(sampled[0].0, "opacity");
+        assert_eq!(sampled[0].1, AnimValue::Number(0.25));
+        // Unbracketed segment (crafted non-finite offsets via
+        // the public frame list) also degrades to the first
+        // point, never the last.
+        let mut crafted = fx.clone();
+        crafted.frames[0].offset = f64::NAN;
+        crafted.frames[1].offset = f64::NAN;
+        let sampled = crafted.sample_at_progress(0.75, 0.0, &[]);
+        assert_eq!(sampled.len(), 1);
+        assert_eq!(sampled[0].1, AnimValue::Number(0.25));
+    }
+
+    #[test]
+    fn chief0711_single_frame_distinct_property_cap_counts_all() {
+        // One frame with >512 distinct properties: counting
+        // only the first MAX_DECLS_PER_FRAME (128)
+        // declarations let this past the 512 bound.
+        let decls: Vec<(String, String)> = (0..(MAX_DISTINCT_PROPERTIES + 1))
+            .map(|i| (format!("prop-{i}"), "1".to_string()))
+            .collect();
+        let frames = vec![RawKeyframe {
+            offset: Some(0.0),
+            easing: None,
+            composite: None,
+            declarations: decls,
+        }];
+        assert!(normalize_keyframes(frames).is_err());
+        // Exactly at the bound in one frame still normalizes
+        // (stored declarations truncate to the per-frame cap).
+        let decls: Vec<(String, String)> = (0..MAX_DISTINCT_PROPERTIES)
+            .map(|i| (format!("prop-{i}"), "1".to_string()))
+            .collect();
+        let (frames, _) = normalize_keyframes(vec![RawKeyframe {
+            offset: Some(0.0),
+            easing: None,
+            composite: None,
+            declarations: decls,
+        }])
+        .unwrap();
+        assert_eq!(frames[0].declarations.len(), MAX_DECLS_PER_FRAME);
     }
 }

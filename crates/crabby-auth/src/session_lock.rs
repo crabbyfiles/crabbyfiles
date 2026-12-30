@@ -88,13 +88,25 @@ pub enum LockState {
 /// Opaque token binding a verification result to the lock
 /// generation that started it. A result from before a relock or
 /// hotplug is stale and must not unlock.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct VerifyToken(u64, u64);
+
+// Manual Debug: the token is a bearer capability for one
+// verification attempt. Deriving Debug would write its
+// instance/generation material into any log that formats the
+// token (or the machine below), where it could be replayed
+// or used to forge epoch-bound compositor events.
+impl std::fmt::Debug for VerifyToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VerifyToken(redacted)")
+    }
+}
 
 // No Clone: a cloned machine could retain `Unlocking` after
 // the original was revoked (hotplug/finished), forging a
 // may_unlock the compositor state no longer supports.
-#[derive(Debug)]
+// No derived Debug either: it would print the instance and
+// generation that make up the current VerifyToken.
 pub struct SessionLockMachine {
     instance: u64,
     backend: LockBackend,
@@ -125,6 +137,26 @@ pub struct SessionLockMachine {
     verify_not_before: Option<i64>,
     /// Deadline for sending the unlock after a timed verify.
     unlock_deadline: Option<i64>,
+}
+
+impl std::fmt::Debug for SessionLockMachine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionLockMachine")
+            .field("instance", &"redacted")
+            .field("backend", &self.backend)
+            .field("state", &self.state)
+            .field("outputs", &self.outputs)
+            .field("covered", &self.covered)
+            .field("generation", &"redacted")
+            .field("overflow_untracked", &self.overflow_untracked)
+            .field("compositor_confirmed", &self.compositor_confirmed)
+            .field("lock_epoch", &self.lock_epoch)
+            .field("verify_window", &self.verify_window)
+            .field("verify_failures", &self.verify_failures)
+            .field("verify_not_before", &self.verify_not_before)
+            .field("unlock_deadline", &self.unlock_deadline)
+            .finish()
+    }
 }
 
 impl SessionLockMachine {
@@ -181,7 +213,11 @@ impl SessionLockMachine {
     /// authorizes sending the unlock until its deadline; a
     /// stale `Unlocking` (suspended greeter, hung caller)
     /// must not unlock hours later. Untimed-path unlocks have
-    /// no deadline recorded and report `may_unlock()`.
+    /// no deadline recorded and never pass this check; only
+    /// `may_unlock()` reports them, with no freshness bound.
+    /// Callers on the timed path should also reap a stale
+    /// `Unlocking` with `expire_unlock_at`, because
+    /// `may_unlock()` alone stays true past the deadline.
     pub fn may_unlock_at(&self, now_unix: i64) -> bool {
         // Only a timed verification authorizes a timed
         // unlock; an untimed success has no deadline to
@@ -206,6 +242,29 @@ impl SessionLockMachine {
         !self.overflow_untracked
             && !self.outputs.is_empty()
             && self.outputs.is_subset(&self.covered)
+    }
+
+    /// Drop any timed-verify window / unlock deadline. Every
+    /// revocation path (topology change, surface failure,
+    /// unknown output) must clear both, not just the state:
+    /// a retained window or deadline is residue a later
+    /// attempt could be judged against.
+    fn clear_verify_residue(&mut self) {
+        self.verify_window = None;
+        self.unlock_deadline = None;
+    }
+
+    /// Arm the exponential backoff (5s, 10s, 20s ... capped
+    /// at 300s) once failures reach three, measured from
+    /// `base_unix`. Saturating: a base near `i64::MAX` arms
+    /// a deadline at `i64::MAX`, never a wrapped past time
+    /// that would read as already expired.
+    fn arm_backoff(&mut self, base_unix: i64) {
+        if self.verify_failures >= 3 {
+            let shift = self.verify_failures.saturating_sub(3).min(6);
+            let delay = (5i64 << shift).min(300);
+            self.verify_not_before = Some(base_unix.saturating_add(delay));
+        }
     }
 
     /// Begin locking over `outputs` (compositor output ids).
@@ -283,6 +342,12 @@ impl SessionLockMachine {
         self.compositor_confirmed = false;
         self.verify_window = None;
         self.unlock_deadline = None;
+        // The lock this failure count belonged to is over;
+        // reporting it on an unlocked machine (or carrying it
+        // into a relock that bypasses request_lock's reset)
+        // would be dishonest state.
+        self.verify_failures = 0;
+        self.verify_not_before = None;
         self.lock_epoch = self.lock_epoch.wrapping_add(1);
         self.generation = self.generation.wrapping_add(1);
     }
@@ -317,7 +382,7 @@ impl SessionLockMachine {
             // hotplug-overflow case.
             self.generation = self.generation.wrapping_add(1);
             self.covered.clear();
-            self.unlock_deadline = None;
+            self.clear_verify_residue();
             if self.outputs.len() < MAX_OUTPUTS {
                 self.outputs.insert(output);
                 self.covered.insert(output);
@@ -366,6 +431,7 @@ impl SessionLockMachine {
             // the unlock authorization is revoked (fail closed)
             // and the user must verify again once it is covered.
             self.generation = self.generation.wrapping_add(1);
+            self.clear_verify_residue();
             self.state = LockState::Locked;
         }
         if self.outputs.len() >= MAX_OUTPUTS && !self.outputs.contains(&output) {
@@ -381,6 +447,7 @@ impl SessionLockMachine {
             ) {
                 self.overflow_untracked = true;
                 self.generation = self.generation.wrapping_add(1);
+                self.clear_verify_residue();
                 self.state = LockState::FailedLocked;
             }
             return;
@@ -395,6 +462,7 @@ impl SessionLockMachine {
         self.covered.remove(&output);
         if self.state == LockState::Verifying {
             self.generation = self.generation.wrapping_add(1);
+            self.clear_verify_residue();
             self.state = LockState::Locked;
         }
     }
@@ -411,15 +479,18 @@ impl SessionLockMachine {
             // re-covering every tracked output.
             self.generation = self.generation.wrapping_add(1);
             self.covered.clear();
+            self.clear_verify_residue();
             self.state = LockState::FailedLocked;
         }
         if was_present && self.state == LockState::Unlocking {
             self.generation = self.generation.wrapping_add(1);
+            self.clear_verify_residue();
             self.state = LockState::Locked;
         }
         if was_present && self.state == LockState::Verifying {
             // Topology changed mid-verification: stale token.
             self.generation = self.generation.wrapping_add(1);
+            self.clear_verify_residue();
             self.state = LockState::Locked;
         }
         if was_present
@@ -456,6 +527,7 @@ impl SessionLockMachine {
             // re-covering every tracked output, not re-marking
             // any one of them.
             self.covered.clear();
+            self.clear_verify_residue();
             self.state = LockState::FailedLocked;
         }
     }
@@ -486,20 +558,25 @@ impl SessionLockMachine {
     }
 
     /// Timed verification: the result must arrive within
-    /// `ttl_secs` (clamped 1..=300) of `now_unix`, and the
-    /// unlock it authorizes must be sent within the same
-    /// window (`may_unlock_at`). A backend hang or suspended
-    /// greeter cannot turn an old success into a fresh
-    /// unlock. Prefer this over the untimed path.
+    /// `ttl_secs` of `now_unix`, and the unlock it authorizes
+    /// must be sent within the same window (`may_unlock_at`).
+    /// A backend hang or suspended greeter cannot turn an
+    /// old success into a fresh unlock. Prefer this over the
+    /// untimed path. `ttl_secs` outside 1..=300 is refused
+    /// whole (no attempt, no side effects) rather than
+    /// silently clamped into a window the caller did not ask
+    /// for: a zero/negative ttl is a caller bug, and an
+    /// unbounded one would defeat the freshness bound.
     pub fn begin_verify_at(&mut self, now_unix: i64, ttl_secs: i64) -> Option<VerifyToken> {
+        if !(1..=300).contains(&ttl_secs) {
+            return None;
+        }
         // Rejections recorded on the untimed path carry no
         // timestamp, so no backoff was armed: arm it now
         // instead of granting one free extra attempt before
         // the exponential delay engages.
         if self.verify_failures >= 3 && self.verify_not_before.is_none() {
-            let shift = self.verify_failures.saturating_sub(3).min(6);
-            let delay = (5i64 << shift).min(300);
-            self.verify_not_before = Some(now_unix.saturating_add(delay));
+            self.arm_backoff(now_unix);
             return None;
         }
         if self
@@ -509,7 +586,7 @@ impl SessionLockMachine {
             return None;
         }
         let token = self.begin_verify_inner()?;
-        let deadline = now_unix.saturating_add(ttl_secs.clamp(1, 300));
+        let deadline = now_unix.saturating_add(ttl_secs);
         self.verify_window = Some((now_unix, deadline));
         Some(token)
     }
@@ -527,6 +604,15 @@ impl SessionLockMachine {
         outcome: super::AuthOutcome,
         now_unix: i64,
     ) -> bool {
+        // Symmetric with on_verify_result refusing a timed
+        // attempt: a timed result for an untimed attempt has
+        // no window to judge freshness against, and accepting
+        // it would mint an Unlocking with no deadline through
+        // the API that promises one. Refuse, attempt intact
+        // for the untimed path.
+        if self.verify_window.is_none() {
+            return false;
+        }
         if let Some((issued, deadline)) = self.verify_window {
             if now_unix < issued || now_unix > deadline {
                 if self.state == LockState::Verifying
@@ -542,12 +628,7 @@ impl SessionLockMachine {
                     // throttle forever by answering late.
                     if outcome == super::AuthOutcome::Rejected {
                         self.verify_failures = self.verify_failures.saturating_add(1);
-                        if self.verify_failures >= 3 {
-                            let shift = self.verify_failures.saturating_sub(3).min(6);
-                            let delay = (5i64 << shift).min(300);
-                            self.verify_not_before =
-                                Some(now_unix.max(issued).saturating_add(delay));
-                        }
+                        self.arm_backoff(now_unix.max(issued));
                     }
                 }
                 return false;
@@ -567,13 +648,7 @@ impl SessionLockMachine {
         if ok {
             self.unlock_deadline = window.map(|(_, deadline)| deadline);
         } else if outcome == super::AuthOutcome::Rejected {
-            // Exponential backoff from the third rejection:
-            // 5s, 10s, 20s ... capped at 300s.
-            let shift = self.verify_failures.saturating_sub(3).min(6);
-            let delay = (5i64 << shift).min(300);
-            if self.verify_failures >= 3 {
-                self.verify_not_before = Some(now_unix.saturating_add(delay));
-            }
+            self.arm_backoff(now_unix);
         }
         self.verify_window = None;
         ok
@@ -615,6 +690,79 @@ impl SessionLockMachine {
         }
     }
 
+    /// Reap a timed verification whose window has passed
+    /// (or whose clock moved backwards past issuance) when
+    /// no result ever arrived: a hung backend otherwise
+    /// wedges the machine in `Verifying` forever, with no
+    /// path back to `Locked` short of a topology change.
+    /// The abandoned attempt counts toward the throttle
+    /// like a rejection — its outcome is unknown, and not
+    /// counting it would let wrong guesses be abandoned
+    /// after the ttl to dodge the backoff entirely. A late
+    /// result for the reaped token is stale and does not
+    /// count a second time. Returns true if reaped.
+    pub fn expire_verify_at(&mut self, now_unix: i64) -> bool {
+        let Some((issued, deadline)) = self.verify_window else {
+            return false;
+        };
+        if self.state != LockState::Verifying || (now_unix >= issued && now_unix <= deadline) {
+            return false;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.clear_verify_residue();
+        self.state = LockState::Locked;
+        self.verify_failures = self.verify_failures.saturating_add(1);
+        self.arm_backoff(now_unix.max(issued));
+        true
+    }
+
+    /// Abandon the in-flight verification (user cancelled,
+    /// backend timed out on the untimed path) and return to
+    /// `Locked`, invalidating `token`. Only the current
+    /// token can cancel its own attempt. Counts toward the
+    /// throttle like a rejection, for the same reason as
+    /// `expire_verify_at`: cancelling each wrong guess
+    /// before its result lands must not reset guessing to
+    /// unlimited. `verify_not_before` is cleared so the
+    /// next timed attempt re-arms the backoff from the new
+    /// failure count instead of inheriting an elapsed one.
+    pub fn cancel_verify(&mut self, token: VerifyToken) -> bool {
+        if self.state != LockState::Verifying
+            || token.0 != self.instance
+            || token.1 != self.generation
+        {
+            return false;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.clear_verify_residue();
+        self.state = LockState::Locked;
+        self.verify_failures = self.verify_failures.saturating_add(1);
+        self.verify_not_before = None;
+        true
+    }
+
+    /// Reap a timed `Unlocking` whose unlock deadline has
+    /// passed without the caller sending the unlock: the
+    /// authorization is stale, so return to `Locked` and
+    /// require fresh verification. Without this, state
+    /// stays `Unlocking` and `may_unlock()` stays true
+    /// indefinitely past the deadline. An untimed unlock
+    /// has no deadline and is never reaped here. Returns
+    /// true if reaped.
+    pub fn expire_unlock_at(&mut self, now_unix: i64) -> bool {
+        if self.state != LockState::Unlocking
+            || !self
+                .unlock_deadline
+                .is_some_and(|deadline| now_unix > deadline)
+        {
+            return false;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.clear_verify_residue();
+        self.state = LockState::Locked;
+        true
+    }
+
     /// Caller sent unlock+destroy and tore the lock down.
     pub fn on_unlocked(&mut self) {
         if self.state == LockState::Unlocking {
@@ -625,6 +773,8 @@ impl SessionLockMachine {
             self.compositor_confirmed = false;
             self.verify_window = None;
             self.unlock_deadline = None;
+            self.verify_failures = 0;
+            self.verify_not_before = None;
             self.lock_epoch = self.lock_epoch.wrapping_add(1);
             self.generation = self.generation.wrapping_add(1);
         }
@@ -1062,5 +1212,153 @@ mod auth6_tests {
         );
         assert!(m.begin_verify_at(5_004, 10).is_none());
         assert!(m.begin_verify_at(5_005, 10).is_some());
+    }
+}
+
+#[cfg(test)]
+mod auth8_tests {
+    use super::*;
+    use crate::AuthOutcome;
+
+    fn locked() -> SessionLockMachine {
+        let mut m = SessionLockMachine::new(LockBackend::ExtSessionLock);
+        assert!(m.request_lock([1]));
+        assert!(m.on_compositor_locked());
+        assert!(m.mark_output_covered(1));
+        m
+    }
+
+    #[test]
+    fn auth8_debug_redacts_token_material() {
+        let mut m = locked();
+        let token = m.begin_verify().unwrap();
+        assert_eq!(format!("{token:?}"), "VerifyToken(redacted)");
+        let machine = format!("{m:?}");
+        assert!(machine.contains("redacted"), "{machine}");
+        assert!(
+            !machine.contains(&token.0.to_string()) || token.0.to_string().len() < 3,
+            "instance leaked: {machine}"
+        );
+    }
+
+    #[test]
+    fn auth8_ttl_refused_not_clamped_and_timed_result_needs_window() {
+        let mut m = locked();
+        for ttl in [0, -1, 301, i64::MAX, i64::MIN] {
+            assert!(m.begin_verify_at(1_000, ttl).is_none(), "ttl {ttl}");
+            assert_eq!(m.state(), LockState::Locked, "no side effects");
+        }
+        assert!(m.begin_verify_at(1_000, 300).is_some());
+        // A timed result cannot judge an untimed attempt.
+        let mut m = locked();
+        let token = m.begin_verify().unwrap();
+        assert!(!m.on_verify_result_at(token, AuthOutcome::Accepted, 1_000));
+        assert_eq!(m.state(), LockState::Verifying, "attempt intact");
+        assert!(m.on_verify_result(token, AuthOutcome::Accepted));
+        assert!(m.may_unlock());
+        assert!(!m.may_unlock_at(i64::MAX), "untimed is never fresh");
+    }
+
+    #[test]
+    fn auth8_expired_verify_reaped_and_counts_toward_backoff() {
+        let mut m = locked();
+        for round in 0..3 {
+            let now = 1_000 + round * 1_000;
+            let token = m.begin_verify_at(now, 10).unwrap();
+            assert!(!m.expire_verify_at(now + 10), "deadline is inclusive");
+            assert_eq!(m.state(), LockState::Verifying);
+            assert!(m.expire_verify_at(now + 11), "hung backend reaped");
+            assert_eq!(m.state(), LockState::Locked);
+            assert_eq!(m.verify_failures(), round as u32 + 1);
+            // Late result is stale: no unlock, no double count.
+            assert!(!m.on_verify_result_at(token, AuthOutcome::Accepted, now + 12));
+            assert!(!m.on_verify_result_at(token, AuthOutcome::Rejected, now + 12));
+            assert_eq!(m.verify_failures(), round as u32 + 1);
+        }
+        // Third abandonment armed the 5s backoff from reaping.
+        assert!(m.begin_verify_at(3_015, 10).is_none());
+        assert!(m.begin_verify_at(3_016, 10).is_some());
+        // Backwards clock also reaps, counting the attempt.
+        let mut m = locked();
+        let _token = m.begin_verify_at(5_000, 60).unwrap();
+        assert!(m.expire_verify_at(4_999));
+        assert_eq!(m.state(), LockState::Locked);
+        assert_eq!(m.verify_failures(), 1);
+    }
+
+    #[test]
+    fn auth8_cancel_verify_counts_and_rearms_backoff() {
+        let mut m = locked();
+        let stale = m.begin_verify().unwrap();
+        assert!(m.cancel_verify(stale));
+        assert_eq!(m.state(), LockState::Locked);
+        assert_eq!(m.verify_failures(), 1);
+        // Stale token cannot cancel (or unlock) the next attempt,
+        // and its late rejection does not count twice.
+        let token = m.begin_verify().unwrap();
+        assert!(!m.cancel_verify(stale));
+        assert!(!m.on_verify_result(stale, AuthOutcome::Rejected));
+        assert_eq!(m.verify_failures(), 1);
+        assert!(m.cancel_verify(token));
+        let token = m.begin_verify().unwrap();
+        assert!(m.cancel_verify(token));
+        assert_eq!(m.verify_failures(), 3);
+        assert!(m.begin_verify().is_none(), "untimed path closes");
+        assert!(m.begin_verify_at(5_000, 10).is_none(), "backoff arms");
+        assert!(m.begin_verify_at(5_005, 10).is_some());
+
+        // Cancelling after a served backoff re-arms from the
+        // new failure count, not the elapsed deadline.
+        let mut m = locked();
+        for i in 0..3 {
+            let t = m.begin_verify_at(100 + i * 100, 60).unwrap();
+            assert!(!m.on_verify_result_at(t, AuthOutcome::Rejected, 101 + i * 100));
+        }
+        let token = m.begin_verify_at(306, 60).unwrap();
+        assert!(m.cancel_verify(token));
+        assert_eq!(m.verify_failures(), 4);
+        assert!(m.begin_verify_at(307, 60).is_none(), "re-armed 10s");
+        assert!(m.begin_verify_at(316, 60).is_none());
+        assert!(m.begin_verify_at(317, 60).is_some());
+    }
+
+    #[test]
+    fn auth8_stale_unlocking_reaped_to_locked() {
+        let mut m = locked();
+        let token = m.begin_verify_at(1_000, 60).unwrap();
+        assert!(m.on_verify_result_at(token, AuthOutcome::Accepted, 1_030));
+        assert!(!m.expire_unlock_at(1_060), "deadline is inclusive");
+        assert!(m.may_unlock_at(1_060));
+        assert!(m.expire_unlock_at(1_061));
+        assert_eq!(m.state(), LockState::Locked);
+        assert!(!m.may_unlock(), "stale authorization revoked");
+        assert!(m.is_locked_claimable());
+        // Fresh verification can still unlock.
+        let token = m.begin_verify_at(2_000, 60).unwrap();
+        assert!(m.on_verify_result_at(token, AuthOutcome::Accepted, 2_001));
+        assert!(m.may_unlock_at(2_002));
+        // Untimed unlock has no deadline to reap against.
+        let mut m = locked();
+        let token = m.begin_verify().unwrap();
+        assert!(m.on_verify_result(token, AuthOutcome::Accepted));
+        assert!(!m.expire_unlock_at(i64::MAX));
+        assert!(m.may_unlock());
+    }
+
+    #[test]
+    fn auth8_finished_clears_failure_residue() {
+        let mut m = locked();
+        for _ in 0..2 {
+            let token = m.begin_verify().unwrap();
+            assert!(!m.on_verify_result(token, AuthOutcome::Rejected));
+        }
+        assert_eq!(m.verify_failures(), 2);
+        m.on_compositor_finished();
+        assert_eq!(m.state(), LockState::Unlocked);
+        assert_eq!(m.verify_failures(), 0, "count belonged to ended lock");
+        assert!(m.request_lock([1]));
+        assert!(m.on_compositor_locked());
+        assert!(m.mark_output_covered(1));
+        assert!(m.begin_verify().is_some());
     }
 }

@@ -291,19 +291,7 @@ impl Json {
 }
 
 fn write_json_string(s: &str, out: &mut String) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    foundation::text::write_json_string(out, s)
 }
 
 pub fn parse_json(bytes: &[u8]) -> Result<Json> {
@@ -357,13 +345,21 @@ impl JsonParser<'_> {
                 if self.chars.peek() == Some(&'}') {
                     self.chars.next();
                 } else {
+                    // Duplicate keys refused by set, not a
+                    // rescan per key: a hostile 1 MiB manifest
+                    // object with tens of thousands of keys
+                    // must not parse quadratically. The error
+                    // still fires before the duplicate's value
+                    // is parsed, exactly as the scan did.
+                    let mut seen_keys: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
                     loop {
                         self.skip_ws();
                         let key = match self.value()? {
                             Json::Str(s) => s,
                             _ => return invalid("object key must be a string"),
                         };
-                        if pairs.iter().any(|(k, _): &(String, Json)| *k == key) {
+                        if !seen_keys.insert(key.clone()) {
                             return invalid(format!("duplicate object key {key:?}"));
                         }
                         self.expect(':')?;
@@ -657,7 +653,7 @@ pub fn hex_decode(text: &str) -> Option<Vec<u8>> {
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    foundation::text::hex_encode(bytes)
 }
 
 /// Verify a signed manifest envelope and return the manifest.
@@ -733,7 +729,11 @@ pub fn check_for_update(
         return Err(UpdateError::NotConfigured);
     }
     require_secure_url(manifest_url)?;
-    let response = client
+    // Cap while reading, not after: a hostile manifest URL
+    // must not buffer unbounded before the size check.
+    let mut capped = client.clone();
+    capped.max_body_bytes = capped.max_body_bytes.min(MAX_MANIFEST_BYTES as u64);
+    let response = capped
         .get(manifest_url)
         .map_err(|e| UpdateError::Network(e.to_string()))?;
     if !response.is_success() {
@@ -792,7 +792,13 @@ pub fn download_and_stage(
     stage_dir: &Path,
 ) -> Result<StagedUpdate> {
     require_secure_url(&artifact.url)?;
-    let response = client
+    // The signed size is the exact cap: one byte more is
+    // refused while reading, never buffered then compared.
+    let mut capped = client.clone();
+    capped.max_body_bytes = capped
+        .max_body_bytes
+        .min(artifact.size.min(MAX_ARTIFACT_BYTES));
+    let response = capped
         .get(&artifact.url)
         .map_err(|e| UpdateError::Network(e.to_string()))?;
     if !response.is_success() {
@@ -878,13 +884,20 @@ pub fn pending_staged(
         return None;
     }
     let verified = (|| -> Option<StagedUpdate> {
-        let envelope = fs::read(stage_dir.join("manifest.json")).ok()?;
+        let envelope = foundation::fs::read_bytes_bounded(
+            &stage_dir.join("manifest.json"),
+            4 * 1024 * 1024,
+            false,
+        )
+        .ok()??;
         let manifest = parse_signed_manifest(&envelope, public_key).ok()?;
         if manifest.version <= *current {
             return None;
         }
         let artifact = manifest.artifact_for(platform)?;
-        let marker = fs::read(staged_marker(stage_dir)).ok()?;
+        let marker =
+            foundation::fs::read_bytes_bounded(&staged_marker(stage_dir), 64 * 1024, false)
+                .ok()??;
         let json = parse_json(&marker).ok()?;
         if json.get("version")?.as_str()? != manifest.version.raw
             || json.get("platform")?.as_str()? != artifact.platform
@@ -934,7 +947,16 @@ pub fn apply_staged_update(
     let Some(staged) = pending_staged(stage_dir, public_key, current, platform) else {
         return Ok(None);
     };
-    let bytes = fs::read(&staged.staged_path)?;
+    // Read at most the signed size: a staged file grown past
+    // it is a hash mismatch by definition, never slurped whole.
+    let Some(bytes) = foundation::fs::read_bytes_bounded(&staged.staged_path, staged.size, false)?
+    else {
+        discard_staged(stage_dir);
+        return Err(UpdateError::HashMismatch {
+            expected: staged.sha256.clone(),
+            actual: "staged file larger than signed size".into(),
+        });
+    };
     if !looks_like_executable(&bytes) {
         // Hash matched the signed manifest but the payload is not
         // an executable image (publisher error): never replace a
@@ -1122,6 +1144,26 @@ mod tests {
         assert!(parse_json(b"{\"a\":1.5}").is_err()); // floats refused
         assert!(parse_json(b"{\"a\":1,\"a\":2}").is_err()); // dup keys
         assert!(parse_json(b"{\"a\":}").is_err());
+        // Case-variant keys are distinct; nested objects get
+        // their own duplicate scope; empty object parses.
+        assert!(parse_json(b"{\"a\":1,\"A\":2}").is_ok());
+        assert!(parse_json(b"{\"a\":{\"a\":1},\"b\":{\"a\":2}}").is_ok());
+        assert!(parse_json(b"{\"a\":{\"x\":1,\"x\":2}}").is_err());
+        assert_eq!(parse_json(b"{}").unwrap(), Json::Object(Vec::new()));
+        // Duplicate error fires before the duplicate's value
+        // is parsed, exactly as the old scan did.
+        let err = parse_json(b"{\"a\":1,\"a\":}").unwrap_err();
+        assert!(err.to_string().contains("duplicate object key"), "{err}");
+        // Many keys parse (set, not quadratic rescan).
+        let mut text = String::from("{");
+        for i in 0..5_000 {
+            if i > 0 {
+                text.push(',');
+            }
+            text.push_str(&format!("\"k{i}\":{i}"));
+        }
+        text.push('}');
+        assert!(parse_json(text.as_bytes()).is_ok());
     }
 
     fn temp_dir(name: &str) -> PathBuf {

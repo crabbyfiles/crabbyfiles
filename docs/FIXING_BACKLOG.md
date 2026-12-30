@@ -8,7 +8,7 @@ artifact), not when code compiles. VM/CI/synthetic proof is
 labelled as such, never upgraded to "works on real hardware"
 without a human/community report.
 
-Owner key: **agent** = repo/CI now; **Roshan** = his machine,
+Owner key: **agent** = repo/CI now; **owner** = a real machine,
 account, money, or decision; **community** = tester with
 hardware we do not own; **external** = third-party blocked.
 
@@ -46,7 +46,7 @@ Exit: green CI on merged workflow, 5 jobs, all three
 `crabbyfiles-*` artifacts present; PR #8 CI approved and green
 (or red for a real, named reason).
 
-## Phase 1 — Visual quality (agent + Roshan verdict)
+## Phase 1 — Visual quality (agent + owner verdict)
 
 Bar: "almost like Windows File Explorer, not beginner-made".
 Inconsistencies, overlapping text, blank/glyph icons are
@@ -69,14 +69,14 @@ defects, not taste.
 - Refresh `docs/screenshot-*.png`, README, website images from
   the same build after the sweep.
 
-Exit: dated screenshot set per theme/scale in the PR, Roshan's
+Exit: dated screenshot set per theme/scale in the PR, the owner's
 Windows verdict, no known overlap/blank-icon defects open.
 
 ## Phase 2 — Installer and first-run (decision gate first)
 
 Windows/macOS ship zips; no guided install or default-explorer
 registration; unsigned builds warn (SmartScreen/Gatekeeper).
-Roshan raised this 2026-12-14 for discussion, no changes yet —
+Raised 2026-12-14 for discussion, no changes yet —
 **no code until he picks the shape.**
 
 - Windows: finish/verify `packaging/windows/crabbyfiles.iss`
@@ -99,7 +99,7 @@ OS, exact warning screens documented in the install guide.
 
 Terminal said `ls` unavailable under `cmd.exe` — correct for
 cmd, wrong-feeling in an explorer. Discussion-only until
-Roshan picks behaviour.
+the owner picks behaviour.
 
 - Shell selection: user's default (PowerShell vs cmd,
   `$SHELL`), explicit setting, sane fallback order.
@@ -110,9 +110,9 @@ Roshan picks behaviour.
 - Pure-Rust/no-C: PTY stays in our platform layer.
 
 Exit: scripted terminal smoke in CI per OS + human pass on
-Roshan's Windows PC.
+the owner's Windows PC.
 
-## Phase 4 — Real-hardware testing (community + Roshan)
+## Phase 4 — Real-hardware testing (community + owner)
 
 CI proves builds/tests/smoke on clean profiles, not Retina,
 Gatekeeper, real LAN, real Wayland, or real Samba. These
@@ -126,7 +126,7 @@ reports are our scarcest resource, credited in
 | Samba/SMB | Real Samba + Windows share: auth/list/read/write/rename/large file/errors; no credentials in issues | #4 |
 | Arch/AUR | `makepkg -si` + `namcap` on real Arch | #7 |
 | LAN nearby | Two real machines: discover, PIN/QR accept, encrypted speed, wrong-PIN/timeout | open when tester volunteers |
-| Windows | Tab `+` feel, double-click, indexer RAM 5 min on 2.18M-file profile, 125% DPI, Explorer interop | Roshan |
+| Windows | Tab `+` feel, double-click, indexer RAM 5 min on 2.18M-file profile, 125% DPI, Explorer interop | owner |
 | Accessibility | Orca/AT-SPI roles+actions; Windows UIA pass | #9 |
 | Translation | One of 7 catalogs per PR, native wording | #5 |
 
@@ -137,17 +137,17 @@ hardware+version — that is the evidence we lack.
 Exit: one dated report per row linked from `docs/TRACKER.md`;
 defects become their own issues.
 
-## Phase 5 — Signing and release trust (Roshan + external)
+## Phase 5 — Signing and release trust (owner + external)
 
 Unsigned downloads warn on Windows/macOS: biggest install
 friction, gated on money/visibility, not code.
 
 - Windows: Azure Artifact Signing $9.99/mo (research done,
-  purchase **not approved** — never spend without Roshan) or
+  purchase **not approved** — never spend without the owner) or
   SignPath Foundation (declined 2026-12-14 on visibility;
   reapply after growth — "grow first"). Until then install
   docs show exact SmartScreen steps honestly.
-- macOS: Developer ID + notarization = paid account, Roshan
+- macOS: Developer ID + notarization = paid account, the owner
   decision; until then document right-click-open. Never claim
   "signed" anywhere it is not.
 - Meanwhile: SHA256SUMS per release, signed update metadata,
@@ -166,7 +166,7 @@ Debian, each only when the previous is submitted+maintained.
 
 - AUR: recipe ready (`packaging/aur/` 0.1.3-1); blocked on
   registration reopening (daily watch), real Arch check (#7),
-  account/SSH key (Roshan), first push (`docs/PACKAGING.md`).
+  account/SSH key (owner), first push (`docs/PACKAGING.md`).
 - Nix: flake builds in CI; nixpkgs readiness (meta/license/
   update script) after a stable non-pre release.
 - Fedora/Debian: COPR/PPA first; needs signed versioned

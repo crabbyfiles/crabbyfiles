@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use crate::i18n::Locale;
 use crate::{Section, ThemeChoice};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Prefs {
     pub theme: ThemeChoice,
     pub section: Section,
@@ -16,6 +16,69 @@ pub struct Prefs {
     /// preserved verbatim (bounded, safe spelling only) so a
     /// save by this build never silently drops them.
     pub extra: Vec<String>,
+}
+
+impl std::fmt::Debug for Prefs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Extra lines are preserved verbatim for round-trip
+        // and can carry secret values (token=...): Debug
+        // shows keys only, never values.
+        let mut extra: Vec<String> = self
+            .extra
+            .iter()
+            .take(64)
+            .map(|line| match line.split_once('=') {
+                Some((k, _)) => format!("{}=[redacted]", k.chars().take(64).collect::<String>()),
+                None => "[redacted]".to_string(),
+            })
+            .collect();
+        if self.extra.len() > 64 {
+            extra.push("...[truncated]".to_string());
+        }
+        f.debug_struct("Prefs")
+            .field("theme", &self.theme)
+            .field("section", &self.section)
+            .field("locale", &self.locale)
+            .field("extra", &extra)
+            .finish()
+    }
+}
+
+/// A preserved unknown-key line: bounded, plainly spelled,
+/// and not a spelling of a known key.
+fn valid_extra_line(line: &str) -> Option<(&str, &str)> {
+    let (k, v) = line.split_once('=')?;
+    let key_ok = !k.is_empty()
+        && k.len() <= 64
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && !matches!(
+            k.to_ascii_lowercase().as_str(),
+            "theme" | "section" | "locale"
+        );
+    let value_ok = v.len() <= 512
+        && v.chars()
+            .all(|c| !c.is_control() && !crate::is_format_char(c));
+    (key_ok && value_ok).then_some((k, v))
+}
+
+/// Identity of a possibly-malformed key spelling for
+/// ambiguity purposes: padding/BOM stripped, case folded.
+/// `Theme`, ` theme` and `future ` name the same key as
+/// their canonical spelling, so they poison it instead of
+/// being ignored beside a canonical line. Returns None for
+/// spellings that name no plausible key at all.
+fn normalized_key(k: &str) -> Option<String> {
+    let trimmed = k.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
 }
 
 impl Default for Prefs {
@@ -60,13 +123,53 @@ impl Prefs {
             }
         }
         let (mut theme_seen, mut section_seen, mut locale_seen) = (None, None, None);
-        let mut extra_conflicted: Vec<String> = Vec::new();
+        // HashSet, not Vec: a crafted 64 KiB prefs file of
+        // minimal distinct poisoned keys otherwise makes
+        // every contains() scan quadratic in key count.
+        let mut extra_conflicted: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        // A malformed/case-variant/bare spelling of a key is
+        // ambiguous evidence for that key: it poisons the
+        // key to its default (known) or drops it (unknown),
+        // instead of being ignored beside a canonical line
+        // that then wins unopposed. Some(None) is the poison
+        // sentinel fold() conflicts every later value with.
+        macro_rules! poison_key {
+            ($norm:ident) => {
+                match $norm.as_str() {
+                    "theme" => {
+                        p.theme = ThemeChoice::Glass;
+                        theme_seen = Some(None);
+                    }
+                    "section" => {
+                        p.section = Section::Points;
+                        section_seen = Some(None);
+                    }
+                    "locale" => {
+                        p.locale = Locale::En;
+                        locale_seen = Some(None);
+                    }
+                    _ => {
+                        if let Some(pos) = p.extra.iter().position(|l| {
+                            l.split_once('=').map(|(ek, _)| ek.to_ascii_lowercase())
+                                == Some($norm.clone())
+                        }) {
+                            p.extra.remove(pos);
+                        }
+                        extra_conflicted.insert($norm.clone());
+                    }
+                }
+            };
+        }
         // Exact writer spelling `key=value` per line: trim()
         // (and lines() eating CR) repaired padded/NBSP/CRLF
         // spellings into applied preferences. split('\n')
         // keeps a CR in the value, where it fails to parse.
         for line in text.split('\n') {
             let Some((k, v)) = line.split_once('=') else {
+                if let Some(norm) = normalized_key(line) {
+                    poison_key!(norm);
+                }
                 continue;
             };
             // Exact writer values only: CLI/env leniency
@@ -115,51 +218,33 @@ impl Prefs {
                     // Preserve unknown keys for round-trip, but
                     // only a bounded, plainly-spelled line: a
                     // hostile prefs file must not make save()
-                    // write back control/format characters,
-                    // unbounded lines, or a malformed spelling
-                    // of a known key (those stay ignored).
-                    let safe_key = !k.is_empty()
-                        && k.len() <= 64
-                        && k.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-                        && !matches!(
-                            k.to_ascii_lowercase().as_str(),
-                            "theme" | "section" | "locale"
-                        );
-                    let safe_value = v.len() <= 512
-                        && v.chars()
-                            .all(|c| !c.is_control() && !crate::is_format_char(c));
-                    // Unknown keys dedup by key: conflicting
-                    // duplicates are ambiguous evidence and
-                    // both spellings drop, never accumulate.
-                    if safe_key && !safe_value {
-                        // Unsafe duplicate poisons the key like
-                        // a conflicting duplicate.
-                        if let Some(pos) = p
-                            .extra
-                            .iter()
-                            .position(|l| l.split_once('=').map(|(ek, _)| ek) == Some(k))
-                        {
-                            p.extra.remove(pos);
-                        }
-                        if !extra_conflicted.iter().any(|c| c == k) {
-                            extra_conflicted.push(k.to_string());
-                        }
-                    } else if safe_key && safe_value && !extra_conflicted.iter().any(|c| c == k) {
-                        if let Some(pos) = p
-                            .extra
-                            .iter()
-                            .position(|l| l.split_once('=').map(|(ek, _)| ek) == Some(k))
-                        {
+                    // write back control/format characters or
+                    // unbounded lines. Anything else naming a
+                    // plausible key poisons that key.
+                    // Unknown-key identity is case-folded:
+                    // Future=1 beside future=2 is one ambiguous
+                    // key, not two preserved lines a future
+                    // case-insensitive reader could split on.
+                    if let Some((ek, _)) = valid_extra_line(line) {
+                        let norm = ek.to_ascii_lowercase();
+                        if extra_conflicted.contains(&norm) {
+                            // Poisoned earlier; stays dropped.
+                        } else if let Some(pos) = p.extra.iter().position(|l| {
+                            l.split_once('=').map(|(x, _)| x.to_ascii_lowercase())
+                                == Some(norm.clone())
+                        }) {
                             if p.extra[pos] != line {
                                 p.extra.remove(pos);
-                                extra_conflicted.push(k.to_string());
+                                extra_conflicted.insert(norm);
                             }
                         } else if p.extra.len() < 64
-                            && p.extra.iter().map(|l| l.len()).sum::<usize>() < 16 * 1024
+                            && p.extra.iter().map(|l| l.len()).sum::<usize>() + line.len()
+                                <= 16 * 1024
                         {
                             p.extra.push(line.to_string());
                         }
+                    } else if let Some(norm) = normalized_key(k) {
+                        poison_key!(norm);
                     }
                 }
             }
@@ -186,36 +271,54 @@ impl Prefs {
         );
         // Re-validate extras at write time: a programmatically
         // built Prefs must not inject extra lines (in
-        // particular a second theme=/section=/locale= line).
-        let mut extra_keys: Vec<&str> = Vec::new();
-        let mut extra_bytes = 0usize;
-        for line in self.extra.iter().take(64) {
-            let Some((k, v)) = line.split_once('=') else {
-                continue;
-            };
-            if extra_keys.contains(&k) {
-                continue;
-            }
-            extra_keys.push(k);
-            if !k.is_empty()
-                && k.len() <= 64
-                && k.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-                && !matches!(
-                    k.to_ascii_lowercase().as_str(),
-                    "theme" | "section" | "locale"
-                )
-                && v.len() <= 512
-                && v.chars()
-                    .all(|c| !c.is_control() && !crate::is_format_char(c))
-            {
-                if extra_bytes + line.len() >= 16 * 1024 {
-                    continue;
+        // particular a second theme=/section=/locale= line),
+        // and ambiguous duplicates drop both spellings
+        // instead of first-wins. Identity is case-folded and
+        // an invalid/malformed spelling poisons its key,
+        // exactly as in parse(). Examination is capped so a
+        // huge programmatic vec cannot make serialize scan
+        // unboundedly; at most 64 lines / 16 KiB are written,
+        // the same caps parse() admits (round-trip stable).
+        // Index map + poisoned set: linear scans over both
+        // were quadratic in the examined-entry count.
+        let mut seen: Vec<(String, &str)> = Vec::new();
+        let mut seen_index: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for line in self.extra.iter().take(4096) {
+            if let Some((k, _)) = valid_extra_line(line) {
+                let norm = k.to_ascii_lowercase();
+                let existing = seen_index.get(&norm).map(|&i| seen[i].1);
+                match existing {
+                    Some(first) if first != line.as_str() => {
+                        poisoned.insert(norm);
+                    }
+                    Some(_) => {}
+                    None => {
+                        seen_index.insert(norm.clone(), seen.len());
+                        seen.push((norm, line.as_str()));
+                    }
                 }
-                extra_bytes += line.len();
-                out.push_str(line);
-                out.push('\n');
+            } else {
+                let key_part = line.split_once('=').map(|(k, _)| k).unwrap_or(line);
+                if let Some(norm) = normalized_key(key_part) {
+                    poisoned.insert(norm);
+                }
             }
+        }
+        let mut written = 0usize;
+        let mut extra_bytes = 0usize;
+        for (norm, line) in &seen {
+            if written >= 64 || poisoned.contains(norm) {
+                continue;
+            }
+            if extra_bytes + line.len() > 16 * 1024 {
+                continue;
+            }
+            extra_bytes += line.len();
+            written += 1;
+            out.push_str(line);
+            out.push('\n');
         }
         out
     }
@@ -240,13 +343,19 @@ impl Prefs {
         // Absolute and traversal-free: a '..' component would
         // let the resolved prefs land outside the named tree
         // (and alias past the symlink-component check).
-        let usable = |p: &PathBuf| {
+        // Caps apply to the final joined path, so bases
+        // reserve room for the components appended below;
+        // a base must also name a real directory (XDG or
+        // HOME of "/" would create state in the root).
+        let usable = |p: &PathBuf, max_components: usize, max_len: usize| {
             // Length/component caps: an env path with tens
             // of thousands of components must not become a
             // huge mkdirat tree on save.
-            p.as_os_str().len() <= 4096
-                && p.components().count() <= 64
+            p.as_os_str().len() <= max_len
+                && p.components().count() <= max_components
                 && p.is_absolute()
+                && p.components()
+                    .any(|c| matches!(c, std::path::Component::Normal(_)))
                 && !p.components().any(|c| {
                     matches!(
                         c,
@@ -290,7 +399,7 @@ impl Prefs {
                             .any(|c| matches!(c, std::path::Component::Normal(_)))
                     })
                     .unwrap_or(false);
-            return if usable(&p) && named_prefs {
+            return if usable(&p, 64, 4096) && named_prefs {
                 Some(p)
             } else {
                 None
@@ -298,10 +407,10 @@ impl Prefs {
         }
         let base = xdg_state
             .map(PathBuf::from)
-            .filter(|p| usable(p))
+            .filter(|p| usable(p, 62, 4096 - 32))
             .or_else(|| {
                 home.map(PathBuf::from)
-                    .filter(|p| usable(p))
+                    .filter(|p| usable(p, 60, 4096 - 64))
                     .map(|h| h.join(".local/state"))
             })?;
         Some(base.join("crabby-recovery").join("prefs.txt"))
@@ -416,13 +525,33 @@ impl Prefs {
     /// existing file's preserved lines into what is written.
     fn with_existing_extras(&self, path: &std::path::Path) -> Prefs {
         let mut merged = self.clone();
+        // Identity is case-folded, and the 64 cap counts
+        // distinct valid self keys: 64 invalid/duplicate
+        // programmatic extras must not crowd out every
+        // preserved on-disk key.
+        let self_keys: Vec<String> = self
+            .extra
+            .iter()
+            .take(4096)
+            .filter_map(|l| normalized_key(l.split_once('=').map(|(k, _)| k).unwrap_or(l)))
+            .collect();
+        let mut valid_keys: Vec<String> = Vec::new();
+        for line in self.extra.iter().take(4096) {
+            if let Some((k, _)) = valid_extra_line(line) {
+                let norm = k.to_ascii_lowercase();
+                if !valid_keys.contains(&norm) {
+                    valid_keys.push(norm);
+                }
+            }
+        }
+        let mut merged_count = valid_keys.len();
         for line in Self::load_from(path).extra {
-            let key = line.split_once('=').map(|(k, _)| k.to_string());
-            let known = merged
-                .extra
-                .iter()
-                .any(|l| l.split_once('=').map(|(k, _)| k.to_string()) == key);
-            if !known && merged.extra.len() < 64 {
+            let Some((k, _)) = valid_extra_line(&line) else {
+                continue;
+            };
+            let norm = k.to_ascii_lowercase();
+            if !self_keys.contains(&norm) && merged_count < 64 {
+                merged_count += 1;
                 merged.extra.push(line);
             }
         }
@@ -680,9 +809,32 @@ mod fdio {
         parent.to_path_buf()
     }
 
+    /// Gate for fchmodat-by-name: only a plain directory
+    /// we own (and, for the stranded-dir repair, only a
+    /// mode-000 one) may be chmodded. Without this, any
+    /// EACCES component -- an intentionally read-only or
+    /// setgid shared dir -- would be rewritten to 0700,
+    /// and a component swapped for a symlink would chmod
+    /// its target. The metadata lookup is by path, so a
+    /// swap between gate and fchmodat in a writable parent
+    /// remains a named residual race; the gate removes the
+    /// non-race cases.
+    fn own_dir(path: &Path, mode_zero_only: bool) -> bool {
+        match std::fs::symlink_metadata(path) {
+            Ok(m) => {
+                m.is_dir()
+                    && !m.file_type().is_symlink()
+                    && super::owner_mode_ok(&m)
+                    && (!mode_zero_only || m.mode() & 0o777 == 0)
+            }
+            Err(_) => false,
+        }
+    }
+
     fn open_parent(parent: &Path, create: bool) -> io::Result<File> {
         let parent = canonical_macos_parent(parent);
         let mut cur = File::open("/")?;
+        let mut cur_path = PathBuf::from("/");
         for comp in parent.components() {
             let name = match comp {
                 Component::RootDir | Component::CurDir => continue,
@@ -710,7 +862,14 @@ mod fdio {
                 }
             }
             let prev = cur.try_clone()?;
+            let candidate = cur_path.join(name);
             if created {
+                if !own_dir(&candidate, false) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "prefs directory component changed during creation",
+                    ));
+                }
                 // mkdirat mode is umask-masked: under
                 // umask 0700/0777 the new dir is mode 000
                 // and opening it would fail before any
@@ -735,6 +894,11 @@ mod fdio {
                     // earlier restrictive-umask save: repair
                     // through the pinned parent (fails for
                     // foreign-owned dirs) and retry once.
+                    // Only a mode-000 dir we own qualifies:
+                    // other EACCES causes keep their mode.
+                    if !own_dir(&candidate, true) {
+                        return Err(e);
+                    }
                     let cname = c_name(name)?;
                     // SAFETY: as above.
                     let rc = unsafe { fchmodat(prev.as_raw_fd(), cname.as_ptr(), 0o700, 0) };
@@ -761,6 +925,7 @@ mod fdio {
                     });
                 }
             };
+            cur_path = candidate;
             if created {
                 // mkdirat mode is umask-masked; guarantee
                 // 0700 on the directory we just created, and
@@ -1388,5 +1553,126 @@ mod recovery7_tests {
         let mut q = Prefs::default();
         q.extra = vec!["Theme=dark".into()];
         assert!(!q.serialize().contains("Theme"));
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_extra_values() {
+        let p = Prefs::parse("theme=dark\ntoken=SECRETVALUE\nfuture=1\n");
+        let dbg = format!("{p:?}");
+        assert!(!dbg.contains("SECRETVALUE"), "{dbg}");
+        assert!(dbg.contains("token=[redacted]"), "{dbg}");
+    }
+
+    #[test]
+    fn malformed_known_spellings_poison_the_key() {
+        // A case-variant/padded/bare known-key spelling
+        // beside a canonical line is ambiguous evidence:
+        // the key falls back to default either order.
+        for text in [
+            "theme=dark\nTheme=light\n",
+            "Theme=light\ntheme=dark\n",
+            "theme=dark\n theme=light\n",
+            "theme=dark\ntheme\n",
+            "section=drive\nSECTION=reset\n",
+            "locale=fr\nlocale \n",
+        ] {
+            let p = Prefs::parse(text);
+            assert_eq!(p.theme, ThemeChoice::Glass, "{text:?}");
+            assert_eq!(p.section, Section::Points, "{text:?}");
+            assert_eq!(p.locale, Locale::En, "{text:?}");
+        }
+        // Canonical-only still applies.
+        assert_eq!(Prefs::parse("theme=dark\n").theme, ThemeChoice::Dark);
+    }
+
+    #[test]
+    fn extra_identity_case_folded_and_serialize_drops_conflicts() {
+        // Case-variant unknown keys are one ambiguous key.
+        let p = Prefs::parse("Future=1\nfuture=2\nother=3\n");
+        assert_eq!(p.extra, vec!["other=3"]);
+        let p = Prefs::parse("future=1\nFuture=\u{1b}evil\nother=3\n");
+        assert_eq!(p.extra, vec!["other=3"]);
+        let p = Prefs::parse("future =2\nfuture=1\nother=3\n");
+        assert_eq!(p.extra, vec!["other=3"]);
+        // Programmatic conflicting duplicates drop both,
+        // identical duplicates dedup, invalid poisons.
+        let mut q = Prefs::default();
+        q.extra = vec![
+            "future=1".into(),
+            "future=2".into(),
+            "same=1".into(),
+            "same=1".into(),
+            "bad=1".into(),
+            "bad=\u{1b}".into(),
+            "ok=1".into(),
+        ];
+        let parsed = Prefs::parse(&q.serialize());
+        assert_eq!(parsed.extra, vec!["same=1", "ok=1"]);
+        // Identical duplicates do not crowd out later keys.
+        let mut q = Prefs::default();
+        q.extra = vec!["same=1".to_string(); 100];
+        q.extra.push("later=1".into());
+        assert!(q.serialize().contains("later=1"));
+    }
+
+    #[test]
+    fn extra_byte_cap_round_trips() {
+        // Extras admitted by parse at the byte cap must not
+        // be dropped by serialize (caps are aligned).
+        let mut text = String::new();
+        for i in 0..40 {
+            text.push_str(&format!("k{i}={}\n", "v".repeat(500)));
+        }
+        let p = Prefs::parse(&text);
+        let total: usize = p.extra.iter().map(|l| l.len()).sum();
+        assert!(total <= 16 * 1024, "{total}");
+        assert_eq!(Prefs::parse(&p.serialize()).extra, p.extra);
+    }
+
+    #[test]
+    fn resolve_path_base_must_name_a_directory() {
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        #[cfg(not(windows))]
+        {
+            // XDG/HOME of "/" would create state in the root.
+            assert_eq!(Prefs::resolve_path(None, os("/"), None), None);
+            assert_eq!(Prefs::resolve_path(None, None, os("/")), None);
+            assert!(Prefs::resolve_path(None, os("/home/u/.local/state"), None).is_some());
+            // Base caps reserve room for appended components.
+            let deep_xdg = format!("/{}", vec!["a"; 63].join("/"));
+            assert_eq!(Prefs::resolve_path(None, Some(deep_xdg.into()), None), None);
+        }
+    }
+
+    #[test]
+    fn chief1241_prefs_many_poisoned_keys_stay_correct() {
+        // Thousands of distinct malformed unknown keys (the
+        // quadratic shape) plus one valid extra and a
+        // poisoned-then-valid key: semantics unchanged.
+        let mut text = String::from("theme=dark\n");
+        for i in 0..4000 {
+            text.push_str(&format!("key{i}\n"));
+        }
+        text.push_str("future=1\npoisoned\npoisoned=2\n");
+        let p = Prefs::parse(&text);
+        assert_eq!(p.theme, ThemeChoice::Dark);
+        assert_eq!(p.extra, vec!["future=1".to_string()]);
+        // Serialize with many programmatic extras incl. a
+        // conflicting duplicate: both spellings drop, order
+        // of the rest is preserved, output stays capped.
+        let mut p = Prefs::default();
+        for i in 0..2000 {
+            p.extra.push(format!("extra{i}=v{i}"));
+        }
+        p.extra.push("extra7=conflict".to_string());
+        let out = p.serialize();
+        assert!(!out.contains("extra7="), "{out}");
+        assert!(out.contains("extra0=v0\n"));
+        assert!(out.lines().count() <= 3 + 64);
     }
 }

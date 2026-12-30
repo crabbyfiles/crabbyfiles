@@ -22,11 +22,7 @@
 // ---------- small shared helpers ----------
 
 fn on_off(b: bool) -> &'static str {
-    if b {
-        "on"
-    } else {
-        "off"
-    }
+    foundation::text::on_off(b)
 }
 
 fn parse_bool(v: &str) -> Option<bool> {
@@ -700,21 +696,10 @@ pub struct ManualDateTime {
 }
 
 pub fn is_leap_year(y: i32) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+    foundation::time::days_in_month(i64::from(y), 2) == 29
 }
 pub fn days_in_month(year: i32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
+    foundation::time::days_in_month(i64::from(year), month)
 }
 impl ManualDateTime {
     pub fn is_valid(self) -> bool {
@@ -2400,7 +2385,8 @@ impl TimeLanguageSettings {
         // the action parser is case-insensitive, so a case
         // alias is the same key. A garbage first value still
         // claims its key (fail-closed, proof29 rule).
-        let mut seen_keys: Vec<String> = Vec::new();
+        // Seen-set: unknown keys inserted too (quadratic Vec).
+        let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut dup_errs: Vec<ValidationError> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
@@ -2418,14 +2404,14 @@ impl TimeLanguageSettings {
                 Some(action) => format!("agent.permission.{}", action.as_str()),
                 None => k.to_string(),
             };
-            if seen_keys.contains(&canon) {
+            if seen_keys.contains(canon.as_str()) {
                 dup_errs.push(ValidationError::new(
                     "config.duplicate",
                     format!("duplicate key {k:?} ignored; first value wins"),
                 ));
                 continue;
             }
-            seen_keys.push(canon);
+            seen_keys.insert(canon);
             match k {
                 "time.timezone" => {
                     if valid_timezone(v) {

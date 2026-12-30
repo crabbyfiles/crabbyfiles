@@ -111,17 +111,17 @@ impl Collection {
                 self.app_ids.len()
             ));
         }
-        let mut seen: Vec<String> = Vec::new();
+        // Seen-set instead of a linear `contains` rescan
+        // per app; error order/message unchanged.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for app_id in &self.app_ids {
             valid_id(app_id, "app id")?;
-            let key = app_id.to_ascii_lowercase();
-            if seen.contains(&key) {
+            if !seen.insert(app_id.to_ascii_lowercase()) {
                 return Err(format!(
                     "collection {:?} repeats app {app_id:?}; refusing",
                     self.id
                 ));
             }
-            seen.push(key);
         }
         if self.state == CollectionState::Published {
             self.publish_ready()?;
@@ -453,6 +453,14 @@ impl EditorialBook {
     }
 
     pub fn decode(text: &str) -> Result<EditorialBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_EDITORIAL_BYTES {
+            return Err("editorial file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-editorial v1") {
             return Err("editorial file has an unknown header".into());
@@ -496,11 +504,7 @@ impl EditorialBook {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace(',', "%2C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_comma_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -539,6 +543,35 @@ pub fn load_editorial(home: &Path) -> Result<Option<EditorialBook>, String> {
 }
 
 pub fn save_editorial(home: &Path, book: &EditorialBook) -> Result<PathBuf, String> {
+    // No book-level validate(): bound count and validate
+    // each collection before encoding, so a hand-built
+    // book cannot force an unbounded encode.
+    if book.collections.len() > MAX_COLLECTIONS {
+        return Err("editorial book has too many collections; refusing to save".into());
+    }
+    for collection in &book.collections {
+        collection.validate()?;
+    }
+    // Round-trip guard: validate() caps counts/fields, not
+    // encoded length, and spec-encoded fields containing
+    // '|' pass validate but fail decode. Never replace a
+    // good file with one the loader would refuse.
+    // Equality alone can be semantic (a version spelled
+    // 1.2 vs 1.2.0), so also require the byte fixed
+    // point, and write this checked `encoded` binding
+    // exactly rather than re-encoding at write time.
+    let encoded = book.encode();
+    if encoded.len() > MAX_EDITORIAL_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_EDITORIAL_BYTES}-byte load cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
+    match EditorialBook::decode(&encoded) {
+        Ok(round_trip) if round_trip == *book && round_trip.encode() == encoded => {}
+        Ok(_) => return Err("book does not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("book is invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let path = editorial_path(home);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -565,8 +598,7 @@ pub fn save_editorial(home: &Path, book: &EditorialBook) -> Result<PathBuf, Stri
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -627,6 +659,41 @@ mod tests {
     }
 
     #[test]
+    fn validate_duplicate_app_case_variant_and_error_order() {
+        let collection = |app_ids: Vec<String>| Collection {
+            id: "picks".into(),
+            title: "Picks".into(),
+            curator: "Curator".into(),
+            blurb: String::new(),
+            app_ids,
+            featured: false,
+            state: CollectionState::Draft,
+        };
+        // Case-variant repeat after many distinct apps.
+        let mut apps: Vec<String> = (0..50).map(|i| format!("com.example.app{i}")).collect();
+        apps.push("COM.EXAMPLE.APP0".into());
+        assert_eq!(
+            collection(apps).validate().unwrap_err(),
+            "collection \"picks\" repeats app \"COM.EXAMPLE.APP0\"; refusing"
+        );
+        // An invalid id before the repeat errors first.
+        let err = collection(vec![
+            "com.example.a".into(),
+            "bad id!".into(),
+            "COM.EXAMPLE.A".into(),
+        ])
+        .validate()
+        .unwrap_err();
+        assert!(err.contains("wants letters"), "{err}");
+        // Distinct case variants of different apps pass.
+        assert!(
+            collection(vec!["com.example.a".into(), "COM.EXAMPLE.B".into()])
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn encode_decode_corrupt_and_persistence_0600() {
         let book = EditorialBook::demo();
         assert_eq!(EditorialBook::decode(&book.encode()).unwrap(), book);
@@ -655,5 +722,23 @@ mod tests {
             assert!(save_editorial(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        // One byte over the loader bound: refused by name
+        // before any header/record scanning, however the
+        // payload is framed.
+        let over = "x".repeat(MAX_EDITORIAL_BYTES + 1);
+        assert_eq!(
+            EditorialBook::decode(&over).unwrap_err(),
+            "editorial file is too large"
+        );
+        // Exactly at the bound is not a size refusal (it
+        // still fails as malformed content).
+        let at = "x".repeat(MAX_EDITORIAL_BYTES);
+        assert_ne!(
+            EditorialBook::decode(&at).unwrap_err(),
+            "editorial file is too large"
+        );
     }
 }

@@ -19,8 +19,10 @@
 //! notes are left untouched (their links do not resolve).
 
 use crate::model::{Id, Note, Store};
+use crate::persist::MAX_BODY_BYTES;
 use crate::search::fold_case;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WikiLink {
@@ -44,8 +46,12 @@ impl WikiLink {
 pub enum Resolution {
     Resolved(Id),
     Unresolved,
-    /// More than one live note carries this title.
-    Ambiguous(Vec<Id>),
+    /// More than one live note carries this title. The
+    /// id list is shared, not cloned per link: a body
+    /// with millions of links to one ambiguous title
+    /// (200k notes sharing it) otherwise cloned the
+    /// whole list for every link.
+    Ambiguous(Rc<[Id]>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,7 +221,9 @@ fn title_key(title: &str) -> String {
 /// queries (outgoing/broken/orphans/related) resolve through
 /// this instead of rescanning — and re-folding — every title
 /// for every link, which was O(links x notes) on a large vault.
-fn title_index(store: &Store) -> HashMap<String, Vec<Id>> {
+type TitleIndex = HashMap<String, Rc<[Id]>>;
+
+fn title_index(store: &Store) -> TitleIndex {
     let mut index: HashMap<String, Vec<Id>> = HashMap::new();
     for note in store.notes.iter().filter(|n| !n.trashed) {
         index
@@ -224,13 +232,27 @@ fn title_index(store: &Store) -> HashMap<String, Vec<Id>> {
             .push(note.id);
     }
     index
+        .into_iter()
+        .map(|(key, ids)| (key, Rc::from(ids)))
+        .collect()
 }
 
-fn resolution_in(index: &HashMap<String, Vec<Id>>, title: &str) -> Resolution {
+fn resolution_in(index: &TitleIndex, title: &str) -> Resolution {
     match index.get(&title_key(title)) {
         None => Resolution::Unresolved,
         Some(ids) if ids.len() == 1 => Resolution::Resolved(ids[0]),
-        Some(ids) => Resolution::Ambiguous(ids.clone()),
+        Some(ids) => Resolution::Ambiguous(Rc::clone(ids)),
+    }
+}
+
+/// The uniquely resolved id for `title`, if any:
+/// clone-free form for callers that only act on a
+/// unique resolution (orphan/backlink scans over every
+/// link in the vault).
+fn unique_resolution_in(index: &TitleIndex, title: &str) -> Option<Id> {
+    match index.get(&title_key(title)) {
+        Some(ids) if ids.len() == 1 => Some(ids[0]),
+        _ => None,
     }
 }
 
@@ -247,11 +269,7 @@ pub fn outgoing_links(store: &Store, note_id: Id) -> Vec<ResolvedLink> {
     outgoing_links_in(store, note_id, &title_index(store))
 }
 
-fn outgoing_links_in(
-    store: &Store,
-    note_id: Id,
-    index: &HashMap<String, Vec<Id>>,
-) -> Vec<ResolvedLink> {
+fn outgoing_links_in(store: &Store, note_id: Id, index: &TitleIndex) -> Vec<ResolvedLink> {
     let Some(note) = store.note(note_id) else {
         return Vec::new();
     };
@@ -270,14 +288,17 @@ pub fn backlinks(store: &Store, note_id: Id) -> Vec<Backlink> {
     backlinks_in(store, note_id, &title_index(store))
 }
 
-fn backlinks_in(store: &Store, note_id: Id, index: &HashMap<String, Vec<Id>>) -> Vec<Backlink> {
+fn backlinks_in(store: &Store, note_id: Id, index: &TitleIndex) -> Vec<Backlink> {
     let Some(target) = store.note(note_id) else {
         return Vec::new();
     };
     let key = title_key(target.display_title());
     // Only count mentions when this note is the unique resolution;
     // an ambiguous title cannot honestly attribute backlinks.
-    if !matches!(resolution_in(index, &key), Resolution::Resolved(id) if id == note_id) {
+    if index
+        .get(&key)
+        .is_none_or(|ids| ids.len() != 1 || ids[0] != note_id)
+    {
         return Vec::new();
     }
     let mut out: Vec<(i64, Backlink)> = Vec::new();
@@ -348,7 +369,7 @@ pub fn orphan_notes(store: &Store) -> Vec<Id> {
     let mut linked: HashSet<Id> = HashSet::new();
     for note in store.notes.iter().filter(|n| !n.trashed) {
         for link in parse_wiki_links(&note.body) {
-            if let Resolution::Resolved(id) = resolution_in(&index, &link.target) {
+            if let Some(id) = unique_resolution_in(&index, &link.target) {
                 linked.insert(note.id);
                 linked.insert(id);
             }
@@ -488,6 +509,12 @@ pub enum RenameSkip {
     /// The new title contains `[`, `]`, `|`, `#` or a control
     /// character, so it cannot be written as a link target.
     UnsafeNewTitle,
+    /// Rewriting some note's links would grow its body
+    /// past the persist body cap (many links to a short
+    /// title renamed to a long one expands without
+    /// bound); the whole rewrite is skipped rather than
+    /// producing an unsavable body.
+    RewriteTooLarge,
     /// The note itself is in Trash, where its links do not
     /// resolve; a revision restore still restores its content,
     /// but inbound links are left as written (agent restore
@@ -504,6 +531,10 @@ impl RenameSkip {
             RenameSkip::EmptyNewTitle => "the new title is empty, so inbound links were left as written",
             RenameSkip::UnsafeNewTitle => {
                 "the new title cannot be written as a [[link]] target, so inbound links were left as written"
+            }
+            RenameSkip::RewriteTooLarge => {
+                "rewriting inbound links would grow a note past the body size cap, \
+                 so inbound links were left as written"
             }
             RenameSkip::TrashedNote => {
                 "the note is in Trash, so inbound links were left as written"
@@ -567,32 +598,48 @@ fn link_safe_title(title: &str) -> bool {
 /// or no matching link) returns the body unchanged with count 0.
 pub fn rewrite_link_target(body: &str, old_title: &str, new_title: &str) -> (String, usize) {
     match rewrite_link_target_opt(body, old_title, new_title) {
-        Some(rewritten) => rewritten,
-        None => (body.to_string(), 0),
+        Ok(Some(rewritten)) => rewritten,
+        // No match, or the rewrite would grow the body
+        // past the persist cap: body unchanged.
+        Ok(None) | Err(()) => (body.to_string(), 0),
     }
 }
 
 /// [`rewrite_link_target`] without copying an untouched body:
-/// `None` when nothing matches, so a rename over a large vault
-/// does not allocate a copy of every note it does not touch.
+/// `Ok(None)` when nothing matches, so a rename over a large
+/// vault does not allocate a copy of every note it does not
+/// touch; `Err(())` when the rewritten body would exceed
+/// the persist body cap -- checked from the exact output
+/// length before allocating, since replacing millions of
+/// short targets with a long title otherwise expands a
+/// 16 MiB body to gigabytes and leaves it unsavable.
 fn rewrite_link_target_opt(
     body: &str,
     old_title: &str,
     new_title: &str,
-) -> Option<(String, usize)> {
+) -> Result<Option<(String, usize)>, ()> {
     let old_key = title_key(old_title);
     let new_title = new_title.trim();
     if old_key.is_empty() || new_title.is_empty() || old_title.trim() == new_title {
-        return None;
+        return Ok(None);
     }
     let links: Vec<WikiLink> = parse_wiki_links(body)
         .into_iter()
         .filter(|l| title_key(&l.target) == old_key)
         .collect();
     if links.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let mut out = String::with_capacity(body.len());
+    let replaced: usize = links.iter().map(|l| l.target.len()).sum();
+    let output_len = body
+        .len()
+        .checked_sub(replaced)
+        .and_then(|len| len.checked_add(links.len().checked_mul(new_title.len())?))
+        .ok_or(())?;
+    if output_len > MAX_BODY_BYTES {
+        return Err(());
+    }
+    let mut out = String::with_capacity(output_len);
     let mut cursor = 0usize;
     for link in &links {
         // Inner text between the brackets; the trimmed target is a
@@ -609,7 +656,8 @@ fn rewrite_link_target_opt(
         cursor = target_end;
     }
     out.push_str(&body[cursor..]);
-    Some((out, links.len()))
+    debug_assert_eq!(out.len(), output_len);
+    Ok(Some((out, links.len())))
 }
 
 /// Rewrite inbound links to `note_id` from `old_title` to
@@ -671,8 +719,15 @@ pub fn rewrite_inbound_links(
     // revisions) on a large vault.
     let mut rewritten: Vec<(Id, String, usize)> = Vec::new();
     for note in store.notes.iter().filter(|n| !n.trashed) {
-        if let Some((body, count)) = rewrite_link_target_opt(&note.body, &old_title, &new_title) {
-            rewritten.push((note.id, body, count));
+        match rewrite_link_target_opt(&note.body, &old_title, &new_title) {
+            Ok(Some((body, count))) => rewritten.push((note.id, body, count)),
+            Ok(None) => {}
+            Err(()) => {
+                // Atomic skip: no note is rewritten, the
+                // report says why.
+                report.skipped = Some(RenameSkip::RewriteTooLarge);
+                return Some(report);
+            }
         }
     }
     if rewritten.is_empty() {
@@ -897,6 +952,59 @@ mod tests {
         assert_eq!(resolve_title(&s, "Beta"), Resolution::Resolved(beta));
         s.trash(beta, 600);
         assert_eq!(resolve_title(&s, "Beta"), Resolution::Unresolved);
+    }
+
+    #[test]
+    fn chief1011_ambiguous_ids_shared_and_rename_expansion_capped() {
+        // Ambiguous id lists are shared (Rc), not cloned
+        // per link: thousands of links to one ambiguous
+        // title all point at the same list.
+        let mut store = Store::new();
+        for _ in 0..2_000 {
+            store.create_note("Dup", "x", None, 100);
+        }
+        let linker = store.create_note("Linker", &"[[Dup]] ".repeat(5_000), None, 100);
+        let outs = outgoing_links(&store, linker);
+        assert_eq!(outs.len(), 5_000);
+        let first = match &outs[0].resolution {
+            Resolution::Ambiguous(ids) => ids,
+            other => panic!("expected ambiguous, got {other:?}"),
+        };
+        assert_eq!(first.len(), 2_000);
+        assert!(outs.iter().all(|link| match &link.resolution {
+            Resolution::Ambiguous(ids) => Rc::ptr_eq(ids, first),
+            _ => false,
+        }));
+        // Orphan scan over the same shape: ambiguous
+        // links resolve to nobody, so the linker (and
+        // every Dup) is an orphan.
+        assert!(orphan_notes(&store).contains(&linker));
+
+        // Rename expansion cap: 100k links to a 1-byte
+        // title renamed to 4,096 bytes would grow the
+        // linker body to ~410 MB, past the persist cap.
+        // The rewrite is skipped atomically and reported;
+        // the title change itself still happens.
+        let mut store = Store::new();
+        let target = store.create_note("T", "x", None, 100);
+        let body = "[[T]] ".repeat(100_000);
+        let linker = store.create_note("Linker", &body, None, 100);
+        let long_title = "n".repeat(4_096);
+        assert_eq!(
+            rewrite_link_target(&body, "T", &long_title),
+            (body.clone(), 0)
+        );
+        let report = rename_note(&mut store, target, &long_title, 1_000).unwrap();
+        assert_eq!(report.skipped, Some(RenameSkip::RewriteTooLarge));
+        assert_eq!(report.links_rewritten, 0);
+        assert!(report.notes_touched.is_empty());
+        assert_eq!(store.note(target).unwrap().title, long_title);
+        assert_eq!(store.note(linker).unwrap().body, body);
+        assert!(
+            report.summary().contains("body size cap"),
+            "{}",
+            report.summary()
+        );
     }
 
     #[test]

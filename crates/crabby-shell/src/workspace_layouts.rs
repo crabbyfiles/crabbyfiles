@@ -600,12 +600,8 @@ impl LayoutStore {
     /// All layouts, name-sorted (case-insensitive) for display.
     pub fn list(&self) -> Vec<&WorkspaceLayout> {
         let mut v: Vec<&WorkspaceLayout> = self.layouts.iter().collect();
-        v.sort_by(|a, b| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-                .then(a.id.cmp(&b.id))
-        });
+        // Cached key: fold each name once, not per comparison.
+        v.sort_by_cached_key(|l| (l.name.to_ascii_lowercase(), l.id));
         v
     }
     pub fn get(&self, id: u64) -> Option<&WorkspaceLayout> {
@@ -992,23 +988,17 @@ impl LayoutDiff {
 /// two windows of one app diff against their counterparts in
 /// order instead of collapsing.
 fn placement_keys(placements: &[Placement]) -> Vec<(String, Option<String>, usize)> {
-    let mut seen: Vec<((String, Option<String>), usize)> = Vec::new();
+    // HashMap count (chief1111): the Vec find per placement
+    // was quadratic in the (uncapped) placement list.
+    let mut seen: std::collections::HashMap<(String, Option<String>), usize> =
+        std::collections::HashMap::new();
     placements
         .iter()
         .map(|p| {
             let base = (p.app_id.to_ascii_lowercase(), p.title_contains.clone());
-            let entry = seen.iter_mut().find(|(k, _)| *k == base);
-            let occurrence = match entry {
-                Some((_, n)) => {
-                    let o = *n;
-                    *n += 1;
-                    o
-                }
-                None => {
-                    seen.push((base.clone(), 1));
-                    0
-                }
-            };
+            let count = seen.entry(base.clone()).or_insert(0);
+            let occurrence = *count;
+            *count += 1;
             (base.0, base.1, occurrence)
         })
         .collect()
@@ -1059,9 +1049,17 @@ fn describe_changes(a: &Placement, b: &Placement) -> Vec<String> {
 pub fn diff_placements(a: &[Placement], b: &[Placement]) -> LayoutDiff {
     let a_keys = placement_keys(a);
     let b_keys = placement_keys(b);
+    // Key indexes (chief1111): position/contains rescans
+    // made the diff quadratic. Keys are unique by
+    // construction (occurrence suffix), so first-position
+    // and membership are exactly the map answers.
+    let b_pos: std::collections::HashMap<&(String, Option<String>, usize), usize> =
+        b_keys.iter().enumerate().map(|(j, k)| (k, j)).collect();
+    let a_key_set: std::collections::HashSet<&(String, Option<String>, usize)> =
+        a_keys.iter().collect();
     let mut diff = LayoutDiff::default();
     for (i, pa) in a.iter().enumerate() {
-        match b_keys.iter().position(|k| *k == a_keys[i]) {
+        match b_pos.get(&a_keys[i]).copied() {
             None => diff.removed.push(pa.clone()),
             Some(j) => {
                 let changes = describe_changes(pa, &b[j]);
@@ -1077,7 +1075,7 @@ pub fn diff_placements(a: &[Placement], b: &[Placement]) -> LayoutDiff {
         }
     }
     for (j, pb) in b.iter().enumerate() {
-        if !a_keys.contains(&b_keys[j]) {
+        if !a_key_set.contains(&b_keys[j]) {
             diff.added.push(pb.clone());
         }
     }
@@ -1239,15 +1237,19 @@ impl RestorePlan {
     }
 }
 
-fn resolve_monitor(
+/// Resolve a monitor reference against precomputed
+/// primary/name indexes (first named match wins, exactly
+/// like the old per-placement linear scans).
+fn resolve_monitor_indexed(
     reference: &MonitorRef,
-    monitors: &[MonitorProfile],
+    monitor_count: usize,
+    primary: usize,
+    by_name: &std::collections::HashMap<&str, usize>,
     warnings: &mut Vec<String>,
 ) -> usize {
-    let primary = monitors.iter().position(|m| m.primary).unwrap_or(0);
     match reference {
         MonitorRef::Primary => primary,
-        MonitorRef::Index(i) if *i < monitors.len() => *i,
+        MonitorRef::Index(i) if *i < monitor_count => *i,
         MonitorRef::Index(i) => {
             warnings.push(format!(
                 "monitor {} is not connected; using the primary monitor",
@@ -1255,8 +1257,8 @@ fn resolve_monitor(
             ));
             primary
         }
-        MonitorRef::Named(name) => match monitors.iter().position(|m| &m.name == name) {
-            Some(i) => i,
+        MonitorRef::Named(name) => match by_name.get(name.as_str()) {
+            Some(&i) => i,
             None => {
                 warnings.push(format!(
                     "monitor {name:?} is not connected; using the primary monitor"
@@ -1308,12 +1310,47 @@ pub fn plan_restore(
     let mut ordered: Vec<&Placement> = layout.placements.iter().collect();
     ordered.sort_by_key(|p| p.z_order);
     let mut used_windows: BTreeSet<u64> = BTreeSet::new();
+    // Indexes built once: per placement the planner used to
+    // rescan monitors (primary + named), every live window
+    // (re-folding its title and the needle per candidate),
+    // and the whole installed set with eq_ignore_ascii_case
+    // (defeating the BTreeSet). Buckets keep live-window
+    // order, so first-unused-match semantics are unchanged;
+    // ASCII folding is eq_ignore_ascii_case equivalence.
+    let primary_monitor = monitors.iter().position(|m| m.primary).unwrap_or(0);
+    let mut monitor_by_name: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    for (i, m) in monitors.iter().enumerate() {
+        monitor_by_name.entry(m.name.as_str()).or_insert(i);
+    }
+    let mut windows_by_app: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (i, w) in current.iter().enumerate() {
+        windows_by_app
+            .entry(w.app_id.to_ascii_lowercase())
+            .or_default()
+            .push(i);
+    }
+    let installed_folded: std::collections::HashSet<String> = installed_apps
+        .iter()
+        .map(|a| a.to_ascii_lowercase())
+        .collect();
+    // Folded titles cached per live window, filled lazily
+    // only for windows a title needle actually reaches.
+    let mut folded_titles: std::collections::HashMap<usize, String> =
+        std::collections::HashMap::new();
     // (step index, workspace, monitor, target, cascadeable)
     let mut placed: Vec<(usize, usize, usize, Geo, bool)> = Vec::new();
     let mut focus: Option<(u64, String)> = None;
 
     for p in ordered {
-        let monitor_index = resolve_monitor(&p.monitor, monitors, &mut plan.warnings);
+        let monitor_index = resolve_monitor_indexed(
+            &p.monitor,
+            monitors.len(),
+            primary_monitor,
+            &monitor_by_name,
+            &mut plan.warnings,
+        );
         let work_area = monitors[monitor_index].work_area;
         let workspace = if p.workspace >= workspace_count {
             plan.warnings.push(format!(
@@ -1329,15 +1366,25 @@ pub fn plan_restore(
         let target = p.geometry.resolve(work_area, options.snap_gap);
         let cascadeable = matches!(p.geometry, PlacementGeometry::Relative(_))
             && p.state == LayoutWindowState::Normal;
-        let matched = current.iter().find(|w| {
-            !used_windows.contains(&w.id)
-                && w.app_id.eq_ignore_ascii_case(&p.app_id)
-                && p.title_contains.as_ref().is_none_or(|needle| {
-                    w.title
-                        .to_ascii_lowercase()
-                        .contains(&needle.to_ascii_lowercase())
+        let needle_folded = p
+            .title_contains
+            .as_ref()
+            .map(|needle| needle.to_ascii_lowercase());
+        let matched = windows_by_app
+            .get(&p.app_id.to_ascii_lowercase())
+            .and_then(|bucket| {
+                bucket.iter().copied().find(|&i| {
+                    let w = &current[i];
+                    !used_windows.contains(&w.id)
+                        && needle_folded.as_ref().is_none_or(|needle| {
+                            folded_titles
+                                .entry(i)
+                                .or_insert_with(|| w.title.to_ascii_lowercase())
+                                .contains(needle.as_str())
+                        })
                 })
-        });
+            })
+            .map(|i| &current[i]);
         match matched {
             Some(window) => {
                 used_windows.insert(window.id);
@@ -1364,9 +1411,7 @@ pub fn plan_restore(
                 }
             }
             None => {
-                let installed = installed_apps
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(&p.app_id));
+                let installed = installed_folded.contains(&p.app_id.to_ascii_lowercase());
                 match options.missing {
                     MissingAppPolicy::LaunchIfInstalled if p.launch_if_missing && installed => {
                         placed.push((
@@ -1550,10 +1595,7 @@ pub fn apply_plan_to_wm(plan: &RestorePlan, wm: &mut Wm) -> (usize, usize, usize
 // ---------------------------------------------------------------- import / export
 
 fn esc(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace('\t', "%09")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_percent_field(s)
 }
 
 fn unesc(s: &str) -> String {
@@ -1920,15 +1962,52 @@ pub fn parse_layouts_text(text: &str) -> Result<Vec<WorkspaceLayout>, Vec<String
             errors.push(format!("layout {:?}: {e}", layout.name));
         }
     }
-    for i in 0..layouts.len() {
-        for j in (i + 1)..layouts.len() {
-            if layouts[i].name.eq_ignore_ascii_case(&layouts[j].name) {
+    // Duplicate detection via hash grouping: the pairwise
+    // scan was quadratic in layout count, and it ran even
+    // past MAX_LAYOUTS (the over-cap error above does not
+    // stop validation), so a hostile file with many unique
+    // layouts paid layouts^2 comparisons. Grouping finds
+    // the same duplicate pairs; events are replayed in the
+    // pairwise (i, j, name-before-hotkey) order so the
+    // error list is byte-identical.
+    {
+        let mut by_name: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut by_hotkey: std::collections::HashMap<&Hotkey, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, layout) in layouts.iter().enumerate() {
+            by_name
+                .entry(layout.name.to_ascii_lowercase())
+                .or_default()
+                .push(i);
+            if let Some(hotkey) = &layout.hotkey {
+                by_hotkey.entry(hotkey).or_default().push(i);
+            }
+        }
+        // (i, j, kind) with kind 0 = name, 1 = hotkey.
+        let mut events: Vec<(usize, usize, u8)> = Vec::new();
+        for group in by_name.values() {
+            for a in 0..group.len() {
+                for b in (a + 1)..group.len() {
+                    events.push((group[a], group[b], 0));
+                }
+            }
+        }
+        for group in by_hotkey.values() {
+            for a in 0..group.len() {
+                for b in (a + 1)..group.len() {
+                    events.push((group[a], group[b], 1));
+                }
+            }
+        }
+        events.sort_unstable();
+        for (i, j, kind) in events {
+            if kind == 0 {
                 errors.push(format!(
                     "duplicate layout name {:?} in file",
                     layouts[i].name
                 ));
-            }
-            if layouts[i].hotkey.is_some() && layouts[i].hotkey == layouts[j].hotkey {
+            } else {
                 errors.push(format!(
                     "hotkey {} bound to both {:?} and {:?} in file",
                     layouts[i].hotkey.as_ref().unwrap(),
@@ -2502,6 +2581,48 @@ mod tests {
     }
 
     #[test]
+    fn chief0041_duplicate_layout_errors_keep_pairwise_order() {
+        let text = format!(
+            "{EXPORT_HEADER}\n\
+             layout\tWork\t\tCtrl+Alt+1\t100\t100\t-\t0\nend\n\
+             layout\twork\t\tCtrl+Alt+1\t100\t100\t-\t0\nend\n\
+             layout\tWORK\t\t-\t100\t100\t-\t0\nend\n\
+             layout\tOther\t\tCtrl+Alt+1\t100\t100\t-\t0\nend\n"
+        );
+        let errors = parse_layouts_text(&text).unwrap_err();
+        assert_eq!(
+            errors,
+            vec![
+                "duplicate layout name \"Work\" in file",
+                "hotkey Ctrl+Alt+1 bound to both \"Work\" and \"work\" in file",
+                "duplicate layout name \"Work\" in file",
+                "hotkey Ctrl+Alt+1 bound to both \"Work\" and \"Other\" in file",
+                "duplicate layout name \"work\" in file",
+                "hotkey Ctrl+Alt+1 bound to both \"work\" and \"Other\" in file",
+            ]
+        );
+        // list(): folded name, then id.
+        let mk = |id: u64, name: &str| WorkspaceLayout {
+            id,
+            name: name.into(),
+            description: String::new(),
+            placements: Vec::new(),
+            hotkey: None,
+            created_unix: 0,
+            modified_unix: 0,
+            last_restored_unix: None,
+            restore_count: 0,
+        };
+        let store = LayoutStore {
+            layouts: vec![mk(3, "beta"), mk(2, "Alpha"), mk(1, "alpha")],
+            next_id: 4,
+            active_id: None,
+        };
+        let ids: Vec<u64> = store.list().iter().map(|l| l.id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+    }
+
+    #[test]
     fn export_import_round_trip_and_policies() {
         let (mut store, id) = store_with_layout();
         store
@@ -2758,5 +2879,116 @@ mod proof32_tests {
             Some("-"),
             "literal '-' title filter lost to the none sentinel"
         );
+    }
+}
+
+#[cfg(test)]
+mod chief0311_tests {
+    use super::*;
+
+    fn window(id: u64, app: &str, title: &str) -> CurrentWindow {
+        CurrentWindow {
+            id,
+            app_id: app.into(),
+            title: title.into(),
+            workspace: 0,
+            monitor_index: 0,
+            rect: Geo::new(0, 0, 800, 600),
+            state: LayoutWindowState::Normal,
+            sticky: false,
+            always_on_top: false,
+        }
+    }
+
+    #[test]
+    fn chief0311_plan_restore_indexed_matching_order() {
+        let geo = PlacementGeometry::Relative(RelativeGeo::new(0, 0, 500, 500));
+        let mut titled = Placement::new("CODE", 0, geo);
+        titled.title_contains = Some("MAIN".into());
+        titled.monitor = MonitorRef::Named("DP-1".into());
+        let mut missing_mon = Placement::new("term", 0, geo);
+        missing_mon.monitor = MonitorRef::Named("GONE".into());
+        let layout = WorkspaceLayout {
+            id: 1,
+            name: "L".into(),
+            description: String::new(),
+            placements: vec![
+                titled,
+                Placement::new("code", 0, geo),
+                missing_mon,
+                Placement::new("Browser", 0, geo),
+            ],
+            hotkey: None,
+            created_unix: 0,
+            modified_unix: 0,
+            last_restored_unix: None,
+            restore_count: 0,
+        };
+        // Duplicate monitor names: first wins; primary is the
+        // second entry, so fallback must land on index 1.
+        let monitors = vec![
+            MonitorProfile::new("DP-1", Geo::new(0, 0, 1000, 800), false),
+            MonitorProfile::new("DP-1", Geo::new(1000, 0, 1000, 800), true),
+        ];
+        let current = vec![
+            window(10, "code", "other file"),
+            window(11, "Code", "Main editor"),
+            window(12, "term", "shell"),
+        ];
+        let installed: BTreeSet<String> = ["browser".to_string()].into_iter().collect();
+        let plan = plan_restore(
+            &layout,
+            &current,
+            &monitors,
+            &installed,
+            RestoreOptions::default(),
+        );
+        let moves: Vec<(u64, usize)> = plan
+            .steps
+            .iter()
+            .filter_map(|s| match s {
+                RestoreStep::MoveWindow {
+                    window_id,
+                    monitor_index,
+                    ..
+                } => Some((*window_id, *monitor_index)),
+                _ => None,
+            })
+            .collect();
+        // Title needle picks window 11 first; plain code then
+        // takes the remaining first window 10; term falls
+        // back to primary monitor index 1.
+        assert_eq!(moves, vec![(11, 0), (10, 1), (12, 1)], "{plan:?}");
+        assert_eq!(plan.launches(), 1, "installed case-fold launch: {plan:?}");
+        assert!(
+            plan.warnings.iter().any(|w| w.contains("GONE")),
+            "{:?}",
+            plan.warnings
+        );
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_diff_duplicate_placements_occurrence_order() {
+        let geo = PlacementGeometry::Snap(SnapZone::LeftHalf);
+        let a: Vec<Placement> = (0..2000)
+            .map(|i| Placement::new(&format!("app{}", i % 20), i % 3, geo))
+            .collect();
+        // Identical sets diff clean; dropping the last copy
+        // of one app removes exactly that occurrence.
+        let diff = diff_placements(&a, &a);
+        assert_eq!(diff.unchanged, 2000);
+        assert!(diff.added.is_empty() && diff.removed.is_empty());
+        let b = &a[..1999];
+        let diff = diff_placements(&a, b);
+        assert_eq!(diff.removed.len(), 1);
+        assert_eq!(diff.added.len(), 0);
+        let diff = diff_placements(b, &a);
+        assert_eq!(diff.added.len(), 1);
+        assert_eq!(diff.removed.len(), 0);
     }
 }

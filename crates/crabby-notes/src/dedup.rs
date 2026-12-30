@@ -21,7 +21,11 @@
 //! reported, not hidden); it is not semantic duplicate detection.
 
 use crate::model::{Attachment, Id, Reminder, Store};
-use crate::persist::{MAX_ATTACHMENTS_PER_NOTE, MAX_BODY_BYTES, MAX_TAGS_PER_RECORD};
+use crate::persist::{
+    valid_file_name, valid_mime, valid_recorded_rel_path, valid_sha256_hex,
+    MAX_ATTACHMENTS_PER_NOTE, MAX_ATTACHMENT_SIZE_BYTES, MAX_BODY_BYTES, MAX_SHORT_FIELD_BYTES,
+    MAX_TAGS_PER_RECORD,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub const MAX_DEDUP_NOTES: usize = 2_000;
@@ -33,6 +37,15 @@ pub const SHINGLE_WORDS: usize = 3;
 /// near-identical templates cannot blow up the pair map.
 pub const MAX_SHINGLE_POSTINGS: usize = 64;
 pub const MAX_PAIRS: usize = 500;
+/// Total candidate-pair increments one scan may perform.
+/// The per-shingle posting cap alone does not bound
+/// pair work: groups of 64 notes sharing ~4k shingles
+/// each contribute ~2k pair increments per shingle.
+/// Past the budget, remaining shingles (in deterministic
+/// shingle order) are skipped and the report says so
+/// (`pair_work_truncated`); pairs/clusters are then a
+/// lower bound, never silently exact.
+pub const MAX_PAIR_WORK: usize = 8_000_000;
 pub const MAX_CLUSTERS: usize = 200;
 pub const MAX_UNIQUE_LINES: usize = 200;
 pub const MAX_UNIQUE_LINE_CHARS: usize = 512;
@@ -45,35 +58,43 @@ pub const DEFAULT_THRESHOLD_MILLI: u32 = 700;
 pub fn normalize_tokens(text: &str) -> (Vec<String>, bool) {
     let mut tokens: Vec<String> = Vec::new();
     let mut cur = String::new();
+    // Tracked char count: recounting `cur` per input char
+    // made tokenising O(cap x body).
+    let mut cur_chars = 0usize;
     let mut truncated = false;
-    let flush = |cur: &mut String, tokens: &mut Vec<String>| -> bool {
+    let flush = |cur: &mut String, cur_chars: &mut usize, tokens: &mut Vec<String>| -> bool {
         if cur.is_empty() {
             return false;
         }
         if tokens.len() >= MAX_TOKENS_PER_NOTE {
             cur.clear();
+            *cur_chars = 0;
             return true;
         }
         tokens.push(std::mem::take(cur));
+        *cur_chars = 0;
         false
     };
     for ch in text.chars() {
         if ch.is_alphanumeric() {
-            if cur.chars().count() < MAX_TOKEN_CHARS {
-                cur.extend(ch.to_lowercase());
+            if cur_chars < MAX_TOKEN_CHARS {
+                for lower in ch.to_lowercase() {
+                    cur.push(lower);
+                    cur_chars += 1;
+                }
             }
-        } else if flush(&mut cur, &mut tokens) {
+        } else if flush(&mut cur, &mut cur_chars, &mut tokens) {
             truncated = true;
             break;
         }
     }
-    if !truncated && flush(&mut cur, &mut tokens) {
+    if !truncated && flush(&mut cur, &mut cur_chars, &mut tokens) {
         truncated = true;
     }
     (tokens, truncated)
 }
 
-fn fnv1a(parts: &[&str]) -> u64 {
+fn fnv1a<'a>(parts: impl IntoIterator<Item = &'a str>) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for part in parts {
         for &b in part.as_bytes() {
@@ -91,12 +112,11 @@ fn shingles(tokens: &[String]) -> HashSet<u64> {
         return HashSet::new();
     }
     if tokens.len() < SHINGLE_WORDS {
-        let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
-        return HashSet::from([fnv1a(&refs)]);
+        return HashSet::from([fnv1a(tokens.iter().map(String::as_str))]);
     }
     tokens
         .windows(SHINGLE_WORDS)
-        .map(|w| fnv1a(&[&w[0], &w[1], &w[2]]))
+        .map(|w| fnv1a([w[0].as_str(), w[1].as_str(), w[2].as_str()]))
         .collect()
 }
 
@@ -125,6 +145,9 @@ pub struct DedupReport {
     pub exact_groups: Vec<Vec<Id>>,
     pub pairs: Vec<NearPair>,
     pub pairs_truncated: bool,
+    /// Candidate generation hit [`MAX_PAIR_WORK`]: near
+    /// pairs/clusters may be incomplete.
+    pub pair_work_truncated: bool,
     pub clusters: Vec<Vec<Id>>,
     pub clusters_truncated: bool,
 }
@@ -181,19 +204,43 @@ pub fn find_duplicates(store: &Store, threshold_milli: u32) -> Result<DedupRepor
     // split buckets by real token equality.
     let mut buckets: BTreeMap<(u64, usize), Vec<usize>> = BTreeMap::new();
     for (i, (_, tokens, _)) in scanned.iter().enumerate() {
-        let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
         buckets
-            .entry((fnv1a(&refs), tokens.len()))
+            .entry((fnv1a(tokens.iter().map(String::as_str)), tokens.len()))
             .or_default()
             .push(i);
     }
     let mut exact_links: Vec<(usize, usize)> = Vec::new();
     for idxs in buckets.values().filter(|v| v.len() > 1) {
+        // Split by token equality via a secondary hash index:
+        // comparing against every existing group leader was
+        // quadratic when many distinct notes collided into
+        // one fingerprint bucket. Group creation order (first
+        // appearance) and exact-equality verification are
+        // unchanged; only same-secondary-hash groups compare.
         let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut by_secondary: HashMap<u64, Vec<usize>> = HashMap::new();
         for &i in idxs {
-            match groups.iter_mut().find(|g| scanned[g[0]].1 == scanned[i].1) {
-                Some(g) => g.push(i),
-                None => groups.push(vec![i]),
+            let secondary = {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                scanned[i].1.hash(&mut hasher);
+                hasher.finish()
+            };
+            let found = by_secondary.get(&secondary).and_then(|candidates| {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|&g| scanned[groups[g][0]].1 == scanned[i].1)
+            });
+            match found {
+                Some(g) => groups[g].push(i),
+                None => {
+                    by_secondary
+                        .entry(secondary)
+                        .or_default()
+                        .push(groups.len());
+                    groups.push(vec![i]);
+                }
             }
         }
         for g in groups.into_iter().filter(|g| g.len() > 1) {
@@ -214,12 +261,39 @@ pub fn find_duplicates(store: &Store, threshold_milli: u32) -> Result<DedupRepor
             postings.entry(s).or_default().push(i);
         }
     }
-    let mut shared: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-    for idxs in postings.values() {
+    // Pair-work budget (see MAX_PAIR_WORK). Estimated
+    // first; only the over-budget path pays to sort
+    // shingle ids for a deterministic cut.
+    let estimated_work: usize = postings
+        .values()
+        .filter(|idxs| idxs.len() <= MAX_SHINGLE_POSTINGS)
+        .map(|idxs| idxs.len() * (idxs.len() - 1) / 2)
+        .sum();
+    let mut ordered_postings: Vec<&Vec<usize>> = Vec::new();
+    if estimated_work > MAX_PAIR_WORK {
+        let mut shingle_ids: Vec<u64> = postings.keys().copied().collect();
+        shingle_ids.sort_unstable();
+        ordered_postings = shingle_ids.iter().map(|id| &postings[id]).collect();
+    }
+    let posting_lists: Vec<&Vec<usize>> = if ordered_postings.is_empty() {
+        postings.values().collect()
+    } else {
+        ordered_postings
+    };
+    let mut shared: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut pair_work = 0usize;
+    for idxs in posting_lists {
         if idxs.len() > MAX_SHINGLE_POSTINGS {
             report.skipped_common_shingles += 1;
             continue;
         }
+        let work = idxs.len() * (idxs.len() - 1) / 2;
+        if pair_work + work > MAX_PAIR_WORK {
+            report.pair_work_truncated = true;
+            report.pairs_truncated = true;
+            continue;
+        }
+        pair_work += work;
         for x in 0..idxs.len() {
             for y in (x + 1)..idxs.len() {
                 *shared.entry((idxs[x], idxs[y])).or_insert(0) += 1;
@@ -257,6 +331,8 @@ pub fn find_duplicates(store: &Store, threshold_milli: u32) -> Result<DedupRepor
         y.jaccard_milli
             .cmp(&x.jaccard_milli)
             .then((x.a, x.b).cmp(&(y.a, y.b)))
+            .then(y.shared_shingles.cmp(&x.shared_shingles))
+            .then(y.containment_milli.cmp(&x.containment_milli))
     });
     if pairs.len() > MAX_PAIRS {
         pairs.truncate(MAX_PAIRS);
@@ -266,12 +342,8 @@ pub fn find_duplicates(store: &Store, threshold_milli: u32) -> Result<DedupRepor
 
     // Clusters: union-find over exact + near links.
     let mut parent: Vec<usize> = (0..scanned.len()).collect();
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
+    fn find(parent: &mut [usize], x: usize) -> usize {
+        foundation::checksum::union_find(parent, x)
     }
     for (i, j) in exact_links.iter().chain(near_links.iter()) {
         let (ri, rj) = (find(&mut parent, *i), find(&mut parent, *j));
@@ -340,11 +412,28 @@ pub fn plan_merge(store: &Store, cluster: &[Id]) -> Result<MergePlan, String> {
     if ids.len() < 2 {
         return Err("merge cluster needs at least two distinct notes".into());
     }
+    if ids.len() > MAX_DEDUP_NOTES {
+        return Err(format!(
+            "merge cluster has {} notes (max {MAX_DEDUP_NOTES})",
+            ids.len()
+        ));
+    }
+    // First-match id index for large clusters:
+    // `store.note()` per id was cluster x store.
+    let by_id: Option<HashMap<Id, &crate::model::Note>> = (ids.len() > 32).then(|| {
+        let mut map: HashMap<Id, &crate::model::Note> = HashMap::with_capacity(store.notes.len());
+        for note in &store.notes {
+            map.entry(note.id).or_insert(note);
+        }
+        map
+    });
     let mut notes = Vec::with_capacity(ids.len());
     for id in &ids {
-        let note = store
-            .note(*id)
-            .ok_or_else(|| format!("note {id} not found"))?;
+        let note = match &by_id {
+            Some(map) => map.get(id).copied(),
+            None => store.note(*id),
+        }
+        .ok_or_else(|| format!("note {id} not found"))?;
         if note.trashed {
             return Err(format!("note {id} is trashed; refusing to merge"));
         }
@@ -401,7 +490,15 @@ pub fn plan_merge(store: &Store, cluster: &[Id]) -> Result<MergePlan, String> {
 
     let mut tags: BTreeSet<String> = BTreeSet::new();
     for n in &notes {
-        tags.extend(n.tags.iter().cloned());
+        for tag in &n.tags {
+            if tag.len() > MAX_SHORT_FIELD_BYTES {
+                return Err("cluster tag exceeds the per-note tag length cap".into());
+            }
+            tags.insert(tag.clone());
+            if tags.len() > MAX_TAGS_PER_RECORD {
+                return Err("merged tag union exceeds the per-note tag cap".into());
+            }
+        }
     }
     let notebooks: BTreeSet<Id> = notes.iter().filter_map(|n| n.notebook_id).collect();
     let notebook_id = survivor
@@ -422,6 +519,10 @@ pub fn plan_merge(store: &Store, cluster: &[Id]) -> Result<MergePlan, String> {
         for a in &n.attachments {
             if seen.insert(attachment_key(a)) {
                 attachments_to_add.push(a.clone());
+                if survivor.attachments.len() + attachments_to_add.len() > MAX_ATTACHMENTS_PER_NOTE
+                {
+                    return Err("merged attachments exceed the per-note attachment cap".into());
+                }
             }
         }
     }
@@ -490,8 +591,40 @@ pub fn apply_merge(
     if !confirmed {
         return Err("merge requires confirmation".into());
     }
+    if plan.merged.contains(&plan.survivor) {
+        return Err("merge plan lists the survivor as merged; plan is stale".into());
+    }
+    if let Some(reminder) = &plan.reminder {
+        if !crate::model::valid_reminder_at(reminder.at)
+            || reminder
+                .repeat
+                .is_some_and(|rep| !rep.is_valid(reminder.at))
+        {
+            return Err("merge plan reminder is out of range".into());
+        }
+    }
+    if plan.merged.len() >= MAX_DEDUP_NOTES {
+        return Err(format!(
+            "merge plan has {} merged notes (max {})",
+            plan.merged.len(),
+            MAX_DEDUP_NOTES - 1
+        ));
+    }
+    // First-match id index for large plans, as in
+    // plan_merge; positions for the trash pass below.
+    let positions: Option<HashMap<Id, usize>> = (plan.merged.len() > 32).then(|| {
+        let mut map: HashMap<Id, usize> = HashMap::with_capacity(store.notes.len());
+        for (position, note) in store.notes.iter().enumerate() {
+            map.entry(note.id).or_insert(position);
+        }
+        map
+    });
     for id in std::iter::once(&plan.survivor).chain(plan.merged.iter()) {
-        match store.note(*id) {
+        let found = match &positions {
+            Some(map) => map.get(id).map(|&position| &store.notes[position]),
+            None => store.note(*id),
+        };
+        match found {
             None => return Err(format!("note {id} not found; plan is stale")),
             Some(n) if n.trashed => {
                 return Err(format!("note {id} already trashed; plan is stale"))
@@ -513,24 +646,58 @@ pub fn apply_merge(
     {
         return Err("plan notebook no longer exists; plan is stale".into());
     }
-    if plan.tags_union.len() > MAX_TAGS_PER_RECORD {
+    if plan.tags_union.len() > MAX_TAGS_PER_RECORD
+        || plan
+            .tags_union
+            .iter()
+            .any(|tag| tag.len() > MAX_SHORT_FIELD_BYTES)
+    {
         return Err("merged tag union exceeds the per-note tag cap".into());
+    }
+    if plan.unique_lines.len() > MAX_UNIQUE_LINES
+        || plan.unique_lines.iter().any(|line| {
+            line.len() > MAX_UNIQUE_LINE_CHARS * 4 || line.chars().count() > MAX_UNIQUE_LINE_CHARS
+        })
+    {
+        return Err("merged unique lines exceed the plan caps".into());
+    }
+    if survivor.attachments.len() > MAX_ATTACHMENTS_PER_NOTE {
+        return Err("merged attachments exceed the per-note attachment cap".into());
     }
     let have: HashSet<String> = survivor.attachments.iter().map(attachment_key).collect();
     let mut fresh_attachments: Vec<Attachment> = Vec::new();
     let mut seen_keys = have;
     for att in &plan.attachments_to_add {
+        // A crafted/stale plan must not plant attachment
+        // records persist refuses (traversal path, bad
+        // mime/hash, oversized) onto the survivor.
+        if att.size_bytes > MAX_ATTACHMENT_SIZE_BYTES
+            || !valid_mime(&att.mime)
+            || !valid_file_name(&att.file_name)
+            || !valid_recorded_rel_path(&att.relative_path)
+            || att
+                .sha256_hex
+                .as_deref()
+                .is_some_and(|h| !valid_sha256_hex(h))
+        {
+            return Err("merge plan carries an invalid attachment record".into());
+        }
         if seen_keys.insert(attachment_key(att)) {
+            // Refuse as soon as the cap is exceeded
+            // instead of cloning a crafted plan's whole
+            // attachment list first.
+            if survivor.attachments.len() + fresh_attachments.len() >= MAX_ATTACHMENTS_PER_NOTE {
+                return Err("merged attachments exceed the per-note attachment cap".into());
+            }
             fresh_attachments.push(att.clone());
         }
     }
-    if survivor.attachments.len() + fresh_attachments.len() > MAX_ATTACHMENTS_PER_NOTE {
-        return Err("merged attachments exceed the per-note attachment cap".into());
-    }
     if !plan.unique_lines.is_empty() {
-        let appended: usize = plan.unique_lines.iter().map(|l| l.len() + 1).sum::<usize>()
-            + "\n## Merged from duplicate notes\n\n".len()
-            + 1;
+        let appended: usize = plan
+            .unique_lines
+            .iter()
+            .fold(0usize, |total, l| total.saturating_add(l.len() + 1))
+            .saturating_add("\n## Merged from duplicate notes\n\n".len() + 1);
         if survivor.body.len().saturating_add(appended) > MAX_BODY_BYTES {
             return Err("merged body exceeds the per-note body cap".into());
         }
@@ -576,7 +743,13 @@ pub fn apply_merge(
     };
     let mut trashed = Vec::with_capacity(plan.merged.len());
     for id in &plan.merged {
-        if let Some(n) = store.note_mut(*id) {
+        let note = match &positions {
+            Some(map) => map
+                .get(id)
+                .and_then(|&position| store.notes.get_mut(position)),
+            None => store.note_mut(*id),
+        };
+        if let Some(n) = note {
             n.trashed = true;
             n.pinned = false;
             n.updated_at = now;
@@ -646,6 +819,46 @@ mod tests {
         assert_eq!(r.exact_groups, vec![vec![1, 2]]);
         assert_eq!(r.clusters, vec![vec![1, 2]]);
         assert_eq!(r.scanned, 3);
+    }
+
+    #[test]
+    fn chief1011_pair_work_budget_and_merge_caps() {
+        // 31 groups of 64 notes sharing ~500 shingles:
+        // pair increments would be ~31M, past the budget.
+        // The scan reports truncation instead of paying
+        // it, deterministically.
+        let mut notes = Vec::new();
+        let mut id = 1u64;
+        for group in 0..31 {
+            let body: String = (0..500)
+                .map(|i| format!("g{group}w{i}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            for _ in 0..64 {
+                notes.push(note(id, "t", &body));
+                id += 1;
+            }
+        }
+        let report = find_duplicates(&store(notes), DEFAULT_THRESHOLD_MILLI).unwrap();
+        assert!(report.pair_work_truncated, "{report:?}");
+        assert!(report.pairs_truncated);
+        assert_eq!(report.scanned, 31 * 64);
+
+        // Cluster/plan size caps refuse before scanning.
+        let s = store(vec![note(1, "A", BODY), note(2, "B", BODY)]);
+        let big_cluster: Vec<Id> = (1..=(MAX_DEDUP_NOTES as u64 + 1)).collect();
+        assert!(plan_merge(&s, &big_cluster).is_err());
+        let mut plan = plan_merge(&s, &[1, 2]).unwrap();
+        plan.merged = (2..=(MAX_DEDUP_NOTES as u64 + 1)).collect();
+        let mut s2 = s.clone();
+        assert!(apply_merge(&mut s2, &plan, true, 500).is_err());
+        let mut plan = plan_merge(&s, &[1, 2]).unwrap();
+        plan.tags_union = vec!["t".repeat(MAX_SHORT_FIELD_BYTES + 1)];
+        assert!(apply_merge(&mut s2, &plan, true, 500).is_err());
+        // A normal plan still applies.
+        let plan = plan_merge(&s, &[1, 2]).unwrap();
+        let report = apply_merge(&mut s2, &plan, true, 500).unwrap();
+        assert_eq!(report.trashed.len(), 1);
     }
 
     #[test]

@@ -788,7 +788,7 @@ pub const WEEKDAYS: [&str; 7] = [
 ];
 
 pub fn is_leap(y: i64) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+    foundation::time::is_leap_year(y)
 }
 pub fn days_in_month(y: i64, m: u32) -> u32 {
     match m {
@@ -811,13 +811,7 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = y.clamp(-100_000, 100_000);
     let m = m.clamp(1, 12);
     let d = d.clamp(1, 31);
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
-    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    foundation::time::days_from_civil(y, m, d)
 }
 /// 0 = Sunday .. 6 = Saturday.
 pub fn weekday(y: i64, m: u32, d: u32) -> u32 {
@@ -851,20 +845,11 @@ pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
     let local = unix_secs + offset_min as i64 * 60;
     let days = local.div_euclid(86_400);
     let secs = local.rem_euclid(86_400);
-    // civil_from_days (Hinnant).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let (year, month, day) = foundation::time::civil_from_days(days);
     Civil {
-        year: if m <= 2 { y + 1 } else { y },
-        month: m,
-        day: d,
+        year,
+        month,
+        day,
         hour: (secs / 3600) as u32,
         minute: ((secs % 3600) / 60) as u32,
         second: (secs % 60) as u32,

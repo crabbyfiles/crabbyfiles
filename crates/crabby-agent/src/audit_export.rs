@@ -37,7 +37,8 @@
 //! complete. Only the parsed entries and the export string
 //! accumulate, both proportional to the capped segment.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::bus::{AuditEntry, AuditOutcome, Registry};
@@ -65,11 +66,23 @@ pub struct AuditFilter {
 
 impl AuditFilter {
     pub fn matches(&self, entry: &AuditEntry) -> bool {
-        let needle = self.query.to_lowercase();
-        self.matches_with_needle(entry, &needle)
+        let needle = self.prepared_query();
+        self.matches_prepared(entry, &needle)
     }
 
-    fn matches_with_needle(&self, entry: &AuditEntry, needle: &str) -> bool {
+    /// The lowercased query needle, computed once for a scan
+    /// over many entries. Filtering a trail through
+    /// [`AuditFilter::matches`] in a closure lowercases the
+    /// query once per entry; scan callers (viewer rows /
+    /// summary / timeline) prepare it once and pair it with
+    /// [`AuditFilter::matches_prepared`].
+    pub fn prepared_query(&self) -> String {
+        self.query.to_lowercase()
+    }
+
+    /// [`AuditFilter::matches`] with a needle from
+    /// [`AuditFilter::prepared_query`] for this same filter.
+    pub fn matches_prepared(&self, entry: &AuditEntry, needle: &str) -> bool {
         if let Some(actor) = &self.actor {
             if &entry.actor != actor {
                 return false;
@@ -101,30 +114,75 @@ impl AuditFilter {
         if self.max_seq.is_some_and(|max| entry.seq > max) {
             return false;
         }
-        if !needle.is_empty() {
-            let haystack = format!(
-                "{} {} {} {}",
-                entry.actor,
-                entry.action_id,
-                entry.outcome.label(),
-                entry.detail
-            )
-            .to_lowercase();
-            if !haystack.contains(needle) {
-                return false;
-            }
+        if !needle.is_empty() && !query_matches(entry, needle) {
+            return false;
         }
         true
     }
 
     pub fn apply<'a>(&self, entries: &'a [AuditEntry]) -> Vec<&'a AuditEntry> {
         // Lowercase the needle once, not per entry.
-        let needle = self.query.to_lowercase();
+        let needle = self.prepared_query();
         entries
             .iter()
-            .filter(|e| self.matches_with_needle(e, &needle))
+            .filter(|e| self.matches_prepared(e, &needle))
             .collect()
     }
+}
+
+/// Case-insensitive substring over actor, action, outcome
+/// label, and detail, joined with single spaces (the
+/// historical haystack shape: a needle containing a space
+/// may span a field boundary). The common shape -- short
+/// ASCII needle without a space -- is answered per field
+/// with no allocation: such a needle cannot span a boundary
+/// (the boundary char is a space it does not contain), an
+/// ASCII field lowercases byte-wise, and a non-ASCII field
+/// still goes through full Unicode lowercasing (the Kelvin
+/// sign lowercases to ASCII `k`, so byte search alone would
+/// miss it). Space-bearing, non-ASCII, or long needles keep
+/// the joined-haystack search exactly as before.
+fn query_matches(entry: &AuditEntry, needle: &str) -> bool {
+    let fields = [
+        entry.actor.as_str(),
+        entry.action_id.as_str(),
+        entry.outcome.label(),
+        entry.detail.as_str(),
+    ];
+    if needle.is_ascii() && !needle.contains(' ') && needle.len() <= 32 {
+        return fields.iter().any(|field| {
+            if field.is_ascii() {
+                ascii_contains_lower(field.as_bytes(), needle.as_bytes())
+            } else {
+                field.to_lowercase().contains(needle)
+            }
+        });
+    }
+    let mut haystack =
+        String::with_capacity(fields.iter().map(|f| f.len()).sum::<usize>() + fields.len());
+    for (i, field) in fields.iter().enumerate() {
+        if i > 0 {
+            haystack.push(' ');
+        }
+        haystack.push_str(field);
+    }
+    haystack.to_lowercase().contains(needle)
+}
+
+/// ASCII case-insensitive substring; `needle` is already
+/// lowercased. First-byte scan + verify; callers bound the
+/// needle length so the verify step stays cheap.
+fn ascii_contains_lower(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let first = needle[0];
+    haystack
+        .windows(needle.len())
+        .any(|w| w[0].to_ascii_lowercase() == first && w.eq_ignore_ascii_case(needle))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,7 +317,10 @@ fn is_token_char(c: char) -> bool {
 /// Replace URL userinfo (`scheme://user:password@host`): the
 /// password is a credential even though no sensitive key
 /// names it.
-fn redact_url_userinfo(text: &str) -> String {
+fn redact_url_userinfo(text: &str) -> Cow<'_, str> {
+    if !text.contains("://") {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     loop {
@@ -285,13 +346,16 @@ fn redact_url_userinfo(text: &str) -> String {
             }
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Replace cloud access-key ids (`AKIA…`/`ASIA…` + 16 chars)
 /// and JWT-shaped strings (`eyJ….….…`), which carry no
 /// sensitive key name to key off.
-fn redact_credential_shapes(text: &str) -> String {
+fn redact_credential_shapes(text: &str) -> Cow<'_, str> {
+    if !text.contains("AKIA") && !text.contains("ASIA") && !text.contains("eyJ") {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -337,12 +401,24 @@ fn redact_credential_shapes(text: &str) -> String {
                 continue;
             }
         }
+        // Bulk-copy to the next candidate byte (`A` for
+        // AKIA/ASIA, `e` for eyJ); UTF-8 continuation bytes
+        // are never ASCII, so the cut is a char boundary.
+        if !matches!(rest.as_bytes()[0], b'A' | b'e') {
+            let next = rest
+                .bytes()
+                .position(|b| matches!(b, b'A' | b'e'))
+                .unwrap_or(rest.len());
+            out.push_str(&rest[..next]);
+            i += next;
+            continue;
+        }
         let c = rest.chars().next().unwrap_or(' ');
         out.push(c);
         i += c.len_utf8();
         let _ = bytes;
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Replace PEM private-key blocks whole: the base64 body
@@ -350,7 +426,10 @@ fn redact_credential_shapes(text: &str) -> String {
 /// to key off, and a torn block (no END line, truncated
 /// detail) still redacts to end of text. Certificates are
 /// public material and survive.
-fn redact_pem_private_keys(text: &str) -> String {
+fn redact_pem_private_keys(text: &str) -> Cow<'_, str> {
+    if !text.contains("-----BEGIN ") {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     loop {
@@ -387,7 +466,7 @@ fn redact_pem_private_keys(text: &str) -> String {
             None => rest = "",
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Replace provider token shapes that carry no key name:
@@ -395,7 +474,7 @@ fn redact_pem_private_keys(text: &str) -> String {
 /// Slack (`xoxb-` etc.), GitLab (`glpat-`), OpenAI project
 /// keys (`sk-proj-`). A minimum body length keeps ordinary
 /// words sharing a prefix intact.
-fn redact_provider_tokens(text: &str) -> String {
+fn redact_provider_tokens(text: &str) -> Cow<'_, str> {
     const PREFIXES: &[(&str, usize)] = &[
         ("github_pat_", 20),
         ("ghp_", 20),
@@ -411,10 +490,28 @@ fn redact_provider_tokens(text: &str) -> String {
         ("xoxr-", 10),
         ("xoxs-", 10),
     ];
+    if !PREFIXES.iter().any(|(prefix, _)| text.contains(prefix)) {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < text.len() {
         let rest = &text[i..];
+        // First-byte dispatch: only g/s/x can start a prefix,
+        // so ordinary text bulk-copies to the next candidate
+        // instead of testing 13 prefixes per character.
+        if !matches!(rest.as_bytes()[0], b'g' | b's' | b'x') {
+            let next = rest
+                .bytes()
+                .position(|b| matches!(b, b'g' | b's' | b'x'))
+                .unwrap_or(rest.len());
+            // `next` may land inside a multi-byte char only
+            // if that char contains an ASCII g/s/x byte,
+            // which UTF-8 continuation bytes never do.
+            out.push_str(&rest[..next]);
+            i += next;
+            continue;
+        }
         let hit = PREFIXES.iter().find(|(prefix, min_body)| {
             rest.starts_with(prefix)
                 && rest[prefix.len()..]
@@ -437,11 +534,14 @@ fn redact_provider_tokens(text: &str) -> String {
         out.push(c);
         i += c.len_utf8();
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Replace `ct_<hex…>` / `sess_<hex…>` token strings.
-fn redact_prefixed_tokens(text: &str) -> String {
+fn redact_prefixed_tokens(text: &str) -> Cow<'_, str> {
+    if !text.contains("ct_") && !text.contains("sess_") {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     loop {
@@ -471,12 +571,12 @@ fn redact_prefixed_tokens(text: &str) -> String {
         out.push_str("[redacted]");
         rest = &after[body_len..];
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Replace values of sensitive `key=value`, `key: value`, and
 /// `"key": "value"` pairs, plus `Bearer <credential>`.
-fn redact_key_values(text: &str) -> String {
+fn redact_key_values(text: &str) -> Cow<'_, str> {
     let lower = text.to_ascii_lowercase();
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for key in SENSITIVE_KEYS {
@@ -587,7 +687,7 @@ fn redact_key_values(text: &str) -> String {
         }
     }
     if spans.is_empty() {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
     spans.sort_unstable();
     let mut out = String::with_capacity(text.len());
@@ -601,10 +701,13 @@ fn redact_key_values(text: &str) -> String {
         cursor = end;
     }
     out.push_str(&text[cursor..]);
-    out
+    Cow::Owned(out)
 }
 
-fn redact_home_paths(text: &str) -> String {
+fn redact_home_paths(text: &str) -> Cow<'_, str> {
+    if !text.contains('/') && !text.contains('\\') {
+        return Cow::Borrowed(text);
+    }
     // Single pass: reformatting/lowercasing the whole string
     // per occurrence made many-home-path detail quadratic.
     let mut out = String::with_capacity(text.len());
@@ -646,34 +749,63 @@ fn redact_home_paths(text: &str) -> String {
         out.push(c);
         i += c.len_utf8();
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Redact one free-text field for export/display.
 pub fn redact_text(text: &str, options: &ExportOptions) -> String {
-    let mut out = text.to_string();
+    // Cow chain: each pass borrows when its trigger shapes
+    // are absent, so a clean field (the overwhelming common
+    // case in an export) allocates once, for the returned
+    // String, instead of once per pass.
+    let mut out: Cow<'_, str> = Cow::Borrowed(text);
     if options.redact_secrets {
-        out = redact_pem_private_keys(&out);
-        out = redact_provider_tokens(&out);
-        out = redact_prefixed_tokens(&out);
-        out = redact_url_userinfo(&out);
-        out = redact_credential_shapes(&out);
-        out = redact_key_values(&out);
+        for pass in [
+            redact_pem_private_keys,
+            redact_provider_tokens,
+            redact_prefixed_tokens,
+            redact_url_userinfo,
+            redact_credential_shapes,
+            redact_key_values,
+        ] {
+            if let Cow::Owned(next) = pass(&out) {
+                out = Cow::Owned(next);
+            }
+        }
     }
     if options.redact_home_paths {
-        out = redact_home_paths(&out);
+        if let Cow::Owned(next) = redact_home_paths(&out) {
+            out = Cow::Owned(next);
+        }
     }
-    out
+    out.into_owned()
 }
 
 /// Detail as it may leave the host: sensitive/host-only
 /// actions keep only outcome-code-shaped detail.
 pub fn export_detail(entry: &AuditEntry, options: &ExportOptions) -> String {
-    if options
-        .sensitive_actions
-        .iter()
-        .any(|a| a == &entry.action_id)
-    {
+    export_detail_with(entry, options, None)
+}
+
+/// `sensitive` is the prebuilt set form of
+/// `options.sensitive_actions` for bulk export: the list
+/// holds every sensitive/host-only verb (hundreds) and a
+/// linear scan per entry made export quadratic in
+/// entries x sensitive verbs. `None` (single-entry callers)
+/// keeps the linear scan.
+fn export_detail_with(
+    entry: &AuditEntry,
+    options: &ExportOptions,
+    sensitive: Option<&BTreeSet<&str>>,
+) -> String {
+    let is_sensitive = match sensitive {
+        Some(set) => set.contains(entry.action_id.as_str()),
+        None => options
+            .sensitive_actions
+            .iter()
+            .any(|a| a == &entry.action_id),
+    };
+    if is_sensitive {
         // Exact outcome-code token only (`ok`,
         // `permission_denied`): arbitrary lowercase words
         // are prose, and prose can carry a bare
@@ -733,14 +865,21 @@ fn export_hash(entry: &AuditEntry, options: &ExportOptions) -> Option<String> {
     })
 }
 
-fn entry_json(entry: &AuditEntry, options: &ExportOptions) -> Json {
+fn entry_json(
+    entry: &AuditEntry,
+    options: &ExportOptions,
+    sensitive: Option<&BTreeSet<&str>>,
+) -> Json {
     let mut pairs = vec![
         ("seq", Json::Num(entry.seq as f64)),
         ("unix_time", Json::Num(entry.unix_time as f64)),
         ("actor", Json::s(redact_text(&entry.actor, options))),
         ("action", Json::s(redact_text(&entry.action_id, options))),
         ("outcome", Json::s(entry.outcome.label())),
-        ("detail", Json::s(export_detail(entry, options))),
+        (
+            "detail",
+            Json::s(export_detail_with(entry, options, sensitive)),
+        ),
     ];
     if options.include_undo_id {
         pairs.push((
@@ -765,6 +904,13 @@ fn entry_json(entry: &AuditEntry, options: &ExportOptions) -> Json {
 /// Json type only serializes compactly; export files are for
 /// humans and auditors.
 pub fn pretty_json(value: &Json) -> String {
+    fn push_indent(out: &mut String, indent: usize) {
+        // `"  ".repeat(indent)` allocated a fresh String per
+        // node; indent depth is capped by the caller.
+        for _ in 0..indent {
+            out.push_str("  ");
+        }
+    }
     fn write(value: &Json, indent: usize, out: &mut String) {
         if indent > 128 {
             // Programmatically deep value: compact form is
@@ -776,21 +922,21 @@ pub fn pretty_json(value: &Json) -> String {
             Json::Arr(items) if !items.is_empty() => {
                 out.push_str("[\n");
                 for (i, item) in items.iter().enumerate() {
-                    out.push_str(&"  ".repeat(indent + 1));
+                    push_indent(out, indent + 1);
                     write(item, indent + 1, out);
                     if i + 1 < items.len() {
                         out.push(',');
                     }
                     out.push('\n');
                 }
-                out.push_str(&"  ".repeat(indent));
+                push_indent(out, indent);
                 out.push(']');
             }
             Json::Obj(map) if !map.is_empty() => {
                 out.push_str("{\n");
                 for (i, (key, item)) in map.iter().enumerate() {
-                    out.push_str(&"  ".repeat(indent + 1));
-                    out.push_str(&Json::s(key).to_string_compact());
+                    push_indent(out, indent + 1);
+                    crate::json::write_escaped(out, key);
                     out.push_str(": ");
                     write(item, indent + 1, out);
                     if i + 1 < map.len() {
@@ -798,7 +944,7 @@ pub fn pretty_json(value: &Json) -> String {
                     }
                     out.push('\n');
                 }
-                out.push_str(&"  ".repeat(indent));
+                push_indent(out, indent);
                 out.push('}');
             }
             other => out.push_str(&other.to_string_compact()),
@@ -892,10 +1038,22 @@ pub fn summarize<'a>(entries: impl Iterator<Item = &'a AuditEntry>) -> AuditSumm
                 .last_unix
                 .map_or(entry.unix_time, |t| t.max(entry.unix_time)),
         );
-        *by_app
-            .entry(entry.action_id.split('.').next().unwrap_or("").to_string())
-            .or_default() += 1;
-        *by_actor.entry(entry.actor.clone()).or_default() += 1;
+        // Look up by &str first: `entry(key.to_string())`
+        // cloned the actor/app key for every entry, hit or
+        // miss.
+        let app = entry.action_id.split('.').next().unwrap_or("");
+        match by_app.get_mut(app) {
+            Some(count) => *count += 1,
+            None => {
+                by_app.insert(app.to_string(), 1);
+            }
+        }
+        match by_actor.get_mut(entry.actor.as_str()) {
+            Some(count) => *count += 1,
+            None => {
+                by_actor.insert(entry.actor.clone(), 1);
+            }
+        }
     }
     let sorted = |map: BTreeMap<String, usize>| {
         let mut v: Vec<(String, usize)> = map.into_iter().collect();
@@ -920,18 +1078,23 @@ pub struct TimelineBucket {
 /// buckets spanning the entries' range (empty buckets kept,
 /// so gaps are visible). Pure; no clock access.
 pub fn timeline<'a>(
-    entries: impl Iterator<Item = &'a AuditEntry> + Clone,
+    entries: impl Iterator<Item = &'a AuditEntry>,
     max_buckets: usize,
 ) -> Vec<TimelineBucket> {
     // Cap the caller's cap: it sizes the bucket vec, so a
     // huge value must not become a huge allocation. 10k
     // buckets is far beyond any viewer chart.
     let max_buckets = max_buckets.clamp(1, 10_000);
+    // Collect (time, outcome) once: the previous shape
+    // cloned the caller's iterator and re-ran its filter
+    // (query matching included) over the whole trail for
+    // the bucketing pass.
+    let points: Vec<(i64, AuditOutcome)> = entries.map(|e| (e.unix_time, e.outcome)).collect();
     let mut first: Option<i64> = None;
     let mut last: Option<i64> = None;
-    for entry in entries.clone() {
-        first = Some(first.map_or(entry.unix_time, |t| t.min(entry.unix_time)));
-        last = Some(last.map_or(entry.unix_time, |t| t.max(entry.unix_time)));
+    for &(unix_time, _) in &points {
+        first = Some(first.map_or(unix_time, |t| t.min(unix_time)));
+        last = Some(last.map_or(unix_time, |t| t.max(unix_time)));
     }
     let (Some(first), Some(last)) = (first, last) else {
         return Vec::new();
@@ -958,11 +1121,10 @@ pub fn timeline<'a>(
             failed: 0,
         })
         .collect();
-    for entry in entries {
-        let idx =
-            (((i128::from(entry.unix_time) - start) / width128).max(0) as usize).min(count - 1);
+    for &(unix_time, outcome) in &points {
+        let idx = (((i128::from(unix_time) - start) / width128).max(0) as usize).min(count - 1);
         buckets[idx].total += 1;
-        match entry.outcome {
+        match outcome {
             AuditOutcome::Denied => buckets[idx].denied += 1,
             AuditOutcome::Failed => buckets[idx].failed += 1,
             _ => {}
@@ -980,6 +1142,11 @@ pub fn export_entries(
     exported_at_unix: i64,
 ) -> String {
     let selected = filter.apply(entries);
+    let sensitive: BTreeSet<&str> = options
+        .sensitive_actions
+        .iter()
+        .map(String::as_str)
+        .collect();
     match format {
         ExportFormat::Json => {
             let envelope = Json::obj(vec![
@@ -1009,12 +1176,17 @@ pub fn export_entries(
                 }),
                 (
                     "entries",
-                    Json::Arr(selected.iter().map(|e| entry_json(e, options)).collect()),
+                    Json::Arr(
+                        selected
+                            .iter()
+                            .map(|e| entry_json(e, options, Some(&sensitive)))
+                            .collect(),
+                    ),
                 ),
             ]);
             pretty_json(&envelope)
         }
-        ExportFormat::Csv => export_csv(&selected, options),
+        ExportFormat::Csv => export_csv(&selected, options, &sensitive),
     }
 }
 
@@ -1065,8 +1237,13 @@ fn csv_cell(raw: &str) -> String {
     }
 }
 
-fn export_csv(selected: &[&AuditEntry], options: &ExportOptions) -> String {
+fn export_csv(
+    selected: &[&AuditEntry],
+    options: &ExportOptions,
+    sensitive: &BTreeSet<&str>,
+) -> String {
     let mut out = String::from("seq,unix_time,actor,action,outcome,detail,undo_id,hash\r\n");
+    out.reserve(selected.len().saturating_mul(96));
     for entry in selected {
         let undo = if options.include_undo_id {
             export_undo_id(entry, options).unwrap_or_default()
@@ -1084,17 +1261,16 @@ fn export_csv(selected: &[&AuditEntry], options: &ExportOptions) -> String {
             redact_text(&entry.actor, options),
             redact_text(&entry.action_id, options),
             entry.outcome.label().to_string(),
-            export_detail(entry, options),
+            export_detail_with(entry, options, Some(sensitive)),
             undo,
             hash,
         ];
-        out.push_str(
-            &cells
-                .iter()
-                .map(|c| csv_cell(c))
-                .collect::<Vec<_>>()
-                .join(","),
-        );
+        for (i, cell) in cells.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&csv_cell(cell));
+        }
         out.push_str("\r\n");
     }
     out
@@ -1456,7 +1632,12 @@ impl Registry {
 
     /// Summary over the in-memory audit ring (filtered).
     pub fn audit_summary(&self, filter: &AuditFilter) -> AuditSummary {
-        summarize(self.audit_log().iter().filter(|e| filter.matches(e)))
+        let needle = filter.prepared_query();
+        summarize(
+            self.audit_log()
+                .iter()
+                .filter(|e| filter.matches_prepared(e, &needle)),
+        )
     }
 }
 
@@ -2001,5 +2182,103 @@ mod proof169_tests {
         );
         assert!(out.contains(&format!("undo_{}", "a".repeat(32))), "{out}");
         assert!(out.contains(&"b".repeat(64)), "{out}");
+    }
+
+    #[test]
+    fn query_search_fast_path_matches_joined_haystack_semantics() {
+        let entry = AuditEntry {
+            seq: 1,
+            unix_time: 1,
+            actor: "Agent".into(),
+            action_id: "files.list".into(),
+            outcome: AuditOutcome::Completed,
+            detail: "Listed \u{212a}ELVIN and plain text".into(),
+            undo_id: None,
+            hash: None,
+        };
+        let matches = |query: &str| {
+            AuditFilter {
+                query: query.into(),
+                ..Default::default()
+            }
+            .matches(&entry)
+        };
+        // ASCII needle, ASCII fields.
+        assert!(matches("FILES.LIST"));
+        assert!(matches("completed"));
+        assert!(!matches("files.copy"));
+        // Space-bearing needle spans the actor/action boundary.
+        assert!(matches("agent files"));
+        assert!(matches("list completed listed"));
+        assert!(!matches("agent completed"));
+        // Kelvin sign in a non-ASCII field lowercases to `k`.
+        assert!(matches("kelvin"));
+        // Non-ASCII needle keeps full Unicode lowercasing.
+        assert!(matches("\u{212a}elvin"));
+        // Long needle (>32) keeps the joined-haystack path.
+        assert!(matches("listed \u{212a}elvin and plain text"));
+        assert!(!matches(
+            "listed kelvin and plain text plus more words here"
+        ));
+        // Prepared needle agrees with matches().
+        let filter = AuditFilter {
+            query: "Files".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            filter.matches(&entry),
+            filter.matches_prepared(&entry, &filter.prepared_query())
+        );
+    }
+
+    #[test]
+    fn export_sensitive_set_and_clean_redaction_unchanged() {
+        let options = ExportOptions {
+            sensitive_actions: (0..500).map(|i| format!("app{i}.verb")).collect(),
+            ..Default::default()
+        };
+        let mut entry = AuditEntry {
+            seq: 1,
+            unix_time: 1,
+            actor: "agent".into(),
+            action_id: "app499.verb".into(),
+            outcome: AuditOutcome::Completed,
+            detail: "prose detail that must not export".into(),
+            undo_id: None,
+            hash: None,
+        };
+        let out = export_entries(
+            std::slice::from_ref(&entry),
+            &AuditFilter::default(),
+            ExportFormat::Csv,
+            &options,
+            2,
+        );
+        assert!(out.contains("[redacted: sensitive action detail]"), "{out}");
+        assert!(!out.contains("prose detail"), "{out}");
+        entry.action_id = "files.list".into();
+        entry.detail = "listed 3 files in Documents".into();
+        let out = export_entries(
+            std::slice::from_ref(&entry),
+            &AuditFilter::default(),
+            ExportFormat::Json,
+            &options,
+            2,
+        );
+        assert!(out.contains("listed 3 files in Documents"), "{out}");
+        // Clean text passes the Cow redaction chain verbatim;
+        // trigger-bearing text still redacts.
+        assert_eq!(
+            redacted("plain audit detail, no secrets"),
+            "plain audit detail, no secrets"
+        );
+        assert!(!redacted("ct_0123456789abcdef0123456789abcdef").contains("0123456789abcdef"));
+        assert_eq!(
+            pretty_json(&Json::obj(vec![
+                ("a", Json::Num(1.0)),
+                ("b", Json::Arr(vec![Json::s("x\ny")])),
+            ])),
+            "{\n  \"a\": 1,\n  \"b\": [\n    \"x\\ny\"\n  ]\n}\n"
+        );
     }
 }

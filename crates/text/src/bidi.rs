@@ -201,14 +201,19 @@ fn paragraph_level(classes: &[BidiClass], base: BaseDirection) -> u8 {
 pub fn bidi_levels(text: &str, base: BaseDirection) -> Vec<u8> {
     // Split into paragraphs at B separators: Auto direction is
     // per-paragraph (P2/P3), and L1 resets trailing whitespace.
+    // Classes are computed once for the whole text and sliced
+    // per paragraph; the old form re-collected the chars,
+    // rebuilt each paragraph as a `String`, recursed (which
+    // re-collected and re-classified), and classified a third
+    // time for L1.
     let chars_all: Vec<char> = text.chars().collect();
-    if chars_all.iter().any(|&c| bidi_class(c) == BidiClass::B) {
+    let classes_all: Vec<BidiClass> = chars_all.iter().map(|&c| bidi_class(c)).collect();
+    if classes_all.iter().any(|&c| c == BidiClass::B) {
         let mut out = Vec::with_capacity(chars_all.len());
         let mut start = 0usize;
         for i in 0..=chars_all.len() {
-            if i == chars_all.len() || bidi_class(chars_all[i]) == BidiClass::B {
-                let para: String = chars_all[start..i].iter().collect();
-                out.extend(bidi_levels(&para, base));
+            if i == chars_all.len() || classes_all[i] == BidiClass::B {
+                out.extend(bidi_levels_for(&classes_all[start..i], base));
                 if i < chars_all.len() {
                     // Separator itself sits at the paragraph level
                     // of the paragraph it terminates.
@@ -216,10 +221,10 @@ pub fn bidi_levels(text: &str, base: BaseDirection) -> Vec<u8> {
                         BaseDirection::Ltr => 0,
                         BaseDirection::Rtl => 1,
                         BaseDirection::Auto => {
-                            match para.chars().find(|&c| {
-                                matches!(bidi_class(c), BidiClass::L | BidiClass::R | BidiClass::AL)
+                            match classes_all[start..i].iter().find(|&&c| {
+                                matches!(c, BidiClass::L | BidiClass::R | BidiClass::AL)
                             }) {
-                                Some(c) if bidi_class(c) != BidiClass::L => 1,
+                                Some(&c) if c != BidiClass::L => 1,
                                 _ => 0,
                             }
                         }
@@ -231,8 +236,12 @@ pub fn bidi_levels(text: &str, base: BaseDirection) -> Vec<u8> {
         }
         return out;
     }
-    let chars = chars_all;
-    let mut classes: Vec<BidiClass> = chars.iter().map(|&c| bidi_class(c)).collect();
+    bidi_levels_for(&classes_all, base)
+}
+
+/// Resolve levels for one paragraph's precomputed classes.
+fn bidi_levels_for(original_classes: &[BidiClass], base: BaseDirection) -> Vec<u8> {
+    let mut classes: Vec<BidiClass> = original_classes.to_vec();
     let para = paragraph_level(&classes, base);
     let embedding = if para % 2 == 0 {
         BidiClass::L
@@ -365,9 +374,8 @@ pub fn bidi_levels(text: &str, base: BaseDirection) -> Vec<u8> {
         .collect();
     // L1: trailing whitespace / segment separators reset to the
     // paragraph level (they must not be reordered into an RTL run).
-    let original: Vec<BidiClass> = chars.iter().map(|&c| bidi_class(c)).collect();
     let mut i = levels.len();
-    while i > 0 && matches!(original[i - 1], BidiClass::WS | BidiClass::S) {
+    while i > 0 && matches!(original_classes[i - 1], BidiClass::WS | BidiClass::S) {
         levels[i - 1] = para;
         i -= 1;
     }
@@ -379,13 +387,17 @@ pub fn bidi_levels(text: &str, base: BaseDirection) -> Vec<u8> {
 /// migrate across a paragraph boundary.
 pub fn visual_order(text: &str, base: BaseDirection) -> Vec<usize> {
     let levels = bidi_levels(text, base);
-    let chars: Vec<char> = text.chars().collect();
+    // B-separator positions only; collecting every char just to
+    // test for separators doubled the allocation.
+    let separators: Vec<usize> = text
+        .chars()
+        .enumerate()
+        .filter(|&(_, c)| bidi_class(c) == BidiClass::B)
+        .map(|(i, _)| i)
+        .collect();
     let mut order: Vec<usize> = (0..levels.len()).collect();
     let mut seg_start = 0usize;
-    for seg_end in 0..=levels.len() {
-        if seg_end < levels.len() && bidi_class(chars[seg_end]) != BidiClass::B {
-            continue;
-        }
+    for seg_end in separators.iter().copied().chain([levels.len()]) {
         // L2 within [seg_start, seg_end).
         let segment = &levels[seg_start..seg_end];
         if let Some(min_odd) = segment.iter().filter(|l| *l % 2 == 1).min().copied() {
@@ -561,6 +573,24 @@ mod tests {
             "\u{05D1}\u{05D0}\nabc"
         );
         assert_eq!(visual_order("a\nb", BaseDirection::Auto), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn many_paragraphs_levels_exact() {
+        // Alternating LTR/RTL paragraphs plus a trailing
+        // separator: per-paragraph Auto direction and the
+        // separator level (that of the paragraph it ends).
+        let text = "ab\n\u{05D0}\u{05D1}\ncd\n";
+        assert_eq!(
+            bidi_levels(text, BaseDirection::Auto),
+            vec![0, 0, 0, 1, 1, 1, 0, 0, 0]
+        );
+        assert_eq!(
+            reorder_visual(text, BaseDirection::Auto),
+            "ab\n\u{05D1}\u{05D0}\ncd\n"
+        );
+        assert_eq!(bidi_levels("", BaseDirection::Auto), Vec::<u8>::new());
+        assert_eq!(visual_order("", BaseDirection::Auto), Vec::<usize>::new());
     }
 
     #[test]

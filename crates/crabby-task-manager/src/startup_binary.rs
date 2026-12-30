@@ -850,7 +850,11 @@ pub fn parse_windows_shortcut(bytes: &[u8]) -> Result<ParsedWindowsShortcut, Str
     if flags & FLAG_HAS_LINK_INFO != 0 {
         let size = lnk_u32(bytes, pos).ok_or("truncated LinkInfo")? as usize;
         let header = lnk_u32(bytes, pos + 4).ok_or("truncated LinkInfo")? as usize;
-        if size < 0x1C || header < 0x1C || header > size || pos + size > bytes.len() {
+        if size < 0x1C
+            || header < 0x1C
+            || header > size
+            || pos.checked_add(size).is_none_or(|e| e > bytes.len())
+        {
             return Err("LinkInfo size out of range".into());
         }
         let region = &bytes[pos..pos + size];
@@ -887,11 +891,13 @@ pub fn parse_windows_shortcut(bytes: &[u8]) -> Result<ParsedWindowsShortcut, Str
         if link_flags & 0b01 != 0 {
             // VolumeIDAndLocalBasePath.
             if volume_off != 0 {
-                if volume_off < header || volume_off + 0x10 > size {
+                if volume_off < header || volume_off.checked_add(0x10).is_none_or(|e| e > size) {
                     return Err("VolumeID offset out of range".into());
                 }
                 let volume_size = lnk_u32(region, volume_off).ok_or("truncated VolumeID")? as usize;
-                if volume_size < 0x10 || volume_off + volume_size > size {
+                if volume_size < 0x10
+                    || volume_off.checked_add(volume_size).is_none_or(|e| e > size)
+                {
                     return Err("VolumeID size out of range".into());
                 }
                 if lnk_u32(region, volume_off + 4).unwrap_or(99) > 6 {
@@ -911,11 +917,11 @@ pub fn parse_windows_shortcut(bytes: &[u8]) -> Result<ParsedWindowsShortcut, Str
         }
         if link_flags & 0b10 != 0 {
             // CommonNetworkRelativeLinkAndPathSuffix.
-            if network_off < header || network_off + 0x14 > size {
+            if network_off < header || network_off.checked_add(0x14).is_none_or(|e| e > size) {
                 return Err("network link offset out of range".into());
             }
             let net_size = lnk_u32(region, network_off).ok_or("truncated network link")? as usize;
-            if net_size < 0x14 || network_off + net_size > size {
+            if net_size < 0x14 || network_off.checked_add(net_size).is_none_or(|e| e > size) {
                 return Err("network link size out of range".into());
             }
             let net = &region[network_off..network_off + net_size];
@@ -1034,7 +1040,9 @@ pub fn parse_windows_shortcut(bytes: &[u8]) -> Result<ParsedWindowsShortcut, Str
     // omit ExtraData); anything present must parse whole.
     let mut env_target: Option<String> = None;
     let mut env_icon: Option<String> = None;
-    let mut seen_signatures: Vec<u32> = Vec::new();
+    // HashSet: a Vec contains() per block is quadratic on a
+    // file of ~524k minimum-size extra-data blocks.
+    let mut seen_signatures: std::collections::HashSet<u32> = std::collections::HashSet::new();
     while pos < bytes.len() {
         let block_size = lnk_u32(bytes, pos).ok_or("truncated extra-data block")? as usize;
         if block_size == 0 {
@@ -1044,14 +1052,13 @@ pub fn parse_windows_shortcut(bytes: &[u8]) -> Result<ParsedWindowsShortcut, Str
             pos += 4;
             break;
         }
-        if block_size < 8 || pos + block_size > bytes.len() {
+        if block_size < 8 || pos.checked_add(block_size).is_none_or(|e| e > bytes.len()) {
             return Err("extra-data block size out of range".into());
         }
         let signature = lnk_u32(bytes, pos + 4).ok_or("truncated extra-data block")?;
-        if seen_signatures.contains(&signature) {
+        if !seen_signatures.insert(signature) {
             return Err("duplicate extra-data block".into());
         }
-        seen_signatures.push(signature);
         if let Some(expected) = fixed_extra_block_size(signature) {
             if block_size != expected {
                 return Err("extra-data block size does not match its signature".into());
@@ -1550,5 +1557,52 @@ mod tests {
             id_list: false,
         });
         assert!(parse_windows_shortcut(&no_target).is_err());
+    }
+
+    #[test]
+    fn chief1141_lnk_many_extra_blocks_and_huge_sizes() {
+        // 50k distinct unknown extra-data blocks: duplicate
+        // checking must not be quadratic; no target is an error.
+        let mut extra = Vec::new();
+        for i in 0..50_000u32 {
+            push_u32(&mut extra, 8);
+            push_u32(&mut extra, 0x1000_0000 + i);
+        }
+        push_u32(&mut extra, 0);
+        let bytes = build_lnk(&LnkFixture {
+            flags: 0,
+            link_info: Vec::new(),
+            string_data: Vec::new(),
+            extra,
+            id_list: false,
+        });
+        assert!(parse_windows_shortcut(&bytes).is_err());
+        // Duplicate signature still refused.
+        let mut extra = Vec::new();
+        for _ in 0..2 {
+            push_u32(&mut extra, 8);
+            push_u32(&mut extra, 0x1000_0000);
+        }
+        push_u32(&mut extra, 0);
+        let bytes = build_lnk(&LnkFixture {
+            flags: 0,
+            link_info: Vec::new(),
+            string_data: Vec::new(),
+            extra,
+            id_list: false,
+        });
+        assert!(parse_windows_shortcut(&bytes).is_err());
+        // Huge block size field errors, never panics/wraps.
+        let mut extra = Vec::new();
+        push_u32(&mut extra, u32::MAX);
+        push_u32(&mut extra, 0x1000_0000);
+        let bytes = build_lnk(&LnkFixture {
+            flags: 0,
+            link_info: Vec::new(),
+            string_data: Vec::new(),
+            extra,
+            id_list: false,
+        });
+        assert!(parse_windows_shortcut(&bytes).is_err());
     }
 }

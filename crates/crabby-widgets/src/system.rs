@@ -32,38 +32,38 @@ pub struct CpuTimes {
 /// interface/battery names and status are displayed, so a
 /// narrower hand list let U+061C/U+180B/U+E0041 spoof them.
 fn is_format_spoof(c: char) -> bool {
-    (c as u32 & 0xffff) >= 0xfffe
-        || matches!(c,
-        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
-        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
-        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
-        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-        | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+    foundation::text::is_format_char(c)
 }
 
 fn canonical_u64(s: &str) -> Option<u64> {
-    if s.is_empty()
-        || s.len() > 20
-        || !s.bytes().all(|b| b.is_ascii_digit())
-        || (s.len() > 1 && s.starts_with('0'))
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_u64_len20_option(s)
 }
 
 /// Kernel /proc fields are separated by ASCII spaces (runs of
 /// them, for alignment) and lines end in LF. Any other
 /// whitespace (tab, NBSP, CR) is a forged second spelling of
 /// the file, not a separator to repair (proof137).
+/// Whole-file scan cap for the /proc parsers: line-count
+/// caps alone still walked (and `contains` scanned) an
+/// unbounded string, and one gigantic line collected an
+/// unbounded field Vec. Real /proc/stat on a many-CPU box
+/// is well under this.
+const MAX_PROC_BYTES: usize = 4 * 1024 * 1024;
+
 fn proc_fields(line: &str) -> Option<Vec<&str>> {
-    if line.chars().any(|c| c.is_whitespace() && c != ' ') {
+    // Kernel lines we parse carry at most 17 fields; a
+    // longer line is forged, refused before collecting it.
+    if line.len() > 8192 || line.chars().any(|c| c.is_whitespace() && c != ' ') {
         return None;
     }
-    Some(line.split(' ').filter(|f| !f.is_empty()).collect())
+    let mut fields = Vec::new();
+    for f in line.split(' ').filter(|f| !f.is_empty()) {
+        if fields.len() >= 32 {
+            return None;
+        }
+        fields.push(f);
+    }
+    Some(fields)
 }
 
 /// One sysfs value: exact text with at most one trailing LF.
@@ -95,7 +95,7 @@ impl CpuTimes {
 
 /// Parse the aggregate `cpu` line (not `cpu0`, `cpu1`, ...).
 pub fn parse_cpu_times(stat: &str) -> Option<CpuTimes> {
-    if stat.contains('\r') {
+    if stat.len() > MAX_PROC_BYTES || stat.contains('\r') {
         return None;
     }
 
@@ -146,12 +146,16 @@ pub fn parse_cpu_times(stat: &str) -> Option<CpuTimes> {
 
 /// Count `cpuN` lines in `/proc/stat`.
 pub fn parse_cpu_count(stat: &str) -> usize {
-    if stat.contains('\r') {
+    if stat.len() > MAX_PROC_BYTES || stat.contains('\r') {
         return 0;
     }
 
-    let mut seen: Vec<(u64, Vec<u64>)> = Vec::new();
-    let mut poisoned: Vec<u64> = Vec::new();
+    // Indexed by cpu id (< 4096): linear position/contains
+    // scans over up to 1024 kept CPUs per line were
+    // quadratic on a forged stat.
+    let mut seen: Vec<Option<Vec<u64>>> = vec![None; 4096];
+    let mut poisoned = vec![false; 4096];
+    let mut seen_len = 0usize;
     for line in stat.lines().take(8192) {
         let Some(parts) = proc_fields(line) else {
             continue;
@@ -171,24 +175,28 @@ pub fn parse_cpu_count(stat: &str) -> usize {
                 Some(c) if (8..=10).contains(&c.len()) => c,
                 _ => continue,
             };
-            if poisoned.contains(&n) {
+            if poisoned[n as usize] {
                 continue;
             }
-            match seen.iter().position(|(id, _)| *id == n) {
-                None => seen.push((n, counters)),
-                Some(i) if seen[i].1 == counters => {}
+            match &seen[n as usize] {
+                None => {
+                    seen[n as usize] = Some(counters);
+                    seen_len += 1;
+                }
+                Some(prev) if *prev == counters => {}
                 // Differing duplicate cpuN drops that CPU only.
-                Some(i) => {
-                    seen.remove(i);
-                    poisoned.push(n);
+                Some(_) => {
+                    seen[n as usize] = None;
+                    seen_len -= 1;
+                    poisoned[n as usize] = true;
                 }
             }
-            if seen.len() >= 1024 {
+            if seen_len >= 1024 {
                 break;
             }
         }
     }
-    seen.len()
+    seen_len
 }
 
 /// Busy percentage between two samples. `None` when the
@@ -253,7 +261,7 @@ impl MemoryInfo {
 }
 
 pub fn parse_meminfo(text: &str) -> Option<MemoryInfo> {
-    if text.contains('\r') {
+    if text.len() > MAX_PROC_BYTES || text.contains('\r') {
         return None;
     }
 
@@ -332,6 +340,11 @@ fn canonical_decimal(s: &str) -> Option<f64> {
 
 pub fn parse_loadavg(text: &str) -> Option<(f32, f32, f32)> {
     // Exact kernel shape: five single-space fields, one LF.
+    // Length first: collecting split fields of a hostile
+    // megabyte string allocated before the shape check.
+    if text.len() > 256 {
+        return None;
+    }
     let parts: Vec<&str> = sysfs_value(text).split(' ').collect();
     let [a, b, c, run_total, pid] = parts[..] else {
         return None;
@@ -365,6 +378,9 @@ pub fn parse_loadavg(text: &str) -> Option<(f32, f32, f32)> {
 
 /// Uptime seconds (first field of `/proc/uptime`).
 pub fn parse_uptime(text: &str) -> Option<f64> {
+    if text.len() > 256 {
+        return None;
+    }
     let parts: Vec<&str> = sysfs_value(text).split(' ').collect();
     let [up, idle] = parts[..] else {
         return None;
@@ -398,12 +414,17 @@ pub struct NetInterface {
 /// Parse `/proc/net/dev`. Header lines are skipped by shape:
 /// data lines carry a `name:` prefix and 16 counters.
 pub fn parse_net_dev(text: &str) -> Vec<NetInterface> {
-    if text.contains('\r') {
+    if text.len() > MAX_PROC_BYTES || text.contains('\r') {
         return Vec::new();
     }
 
-    let mut out: Vec<(NetInterface, Vec<u64>)> = Vec::new();
-    let mut poisoned: Vec<String> = Vec::new();
+    // Name index + tombstones: linear position/poisoned
+    // scans per line were quadratic on a forged net/dev
+    // (4096 lines x 256 kept interfaces).
+    let mut out: Vec<Option<(NetInterface, Vec<u64>)>> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut live = 0usize;
     for line in text.lines().take(4096) {
         let Some((name, rest)) = line.split_once(':') else {
             continue;
@@ -427,7 +448,7 @@ pub fn parse_net_dev(text: &str) -> Vec<NetInterface> {
             || !name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-            || poisoned.iter().any(|n| n == name)
+            || poisoned.contains(name)
         {
             continue;
         }
@@ -444,19 +465,22 @@ pub fn parse_net_dev(text: &str) -> Vec<NetInterface> {
         };
         // Differing duplicate interface drops both copies
         // (proof176); identical repeat is the same reading.
-        if let Some(i) = out.iter().position(|(iface, _)| iface.name == name) {
-            if out[i].1 != nums {
-                out.remove(i);
-                poisoned.push(name.to_string());
+        if let Some(&i) = index.get(name) {
+            if out[i].as_ref().is_some_and(|(_, prev)| *prev != nums) {
+                out[i] = None;
+                live -= 1;
+                poisoned.insert(name.to_string());
             }
             continue;
         }
         // Flood cap (proof9): duplicates/floods must not crowd
         // out or shadow real rows.
-        if out.len() >= 256 {
+        if live >= 256 {
             break;
         }
-        out.push((
+        index.insert(name.to_string(), out.len());
+        live += 1;
+        out.push(Some((
             NetInterface {
                 name: name.to_string(),
                 rx_bytes: nums[0],
@@ -465,9 +489,9 @@ pub fn parse_net_dev(text: &str) -> Vec<NetInterface> {
                 tx_packets: nums[9],
             },
             nums,
-        ));
+        )));
     }
-    out.into_iter().map(|(iface, _)| iface).collect()
+    out.into_iter().flatten().map(|(iface, _)| iface).collect()
 }
 
 impl NetInterface {
@@ -602,14 +626,34 @@ pub struct SystemSnapshot {
     pub source_note: String,
 }
 
+/// Read a /proc or /sys file with a hard byte cap: these
+/// paths can be bind-mounted or otherwise hostile, and
+/// `read_to_string` on an endless file is a memory sink
+/// before any parser cap gets a say. Over-cap reads as
+/// absent, like a missing file.
+#[cfg(target_os = "linux")]
+fn read_capped(path: &std::path::Path, cap: u64) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut text = String::new();
+    file.take(cap + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= cap).then_some(text)
+}
+
 #[cfg(target_os = "linux")]
 pub fn read_snapshot() -> SystemSnapshot {
-    let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
+    let stat =
+        read_capped(std::path::Path::new("/proc/stat"), MAX_PROC_BYTES as u64).unwrap_or_default();
     let mut batteries = Vec::new();
     if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
-        for entry in entries.flatten() {
+        // Bounded directory walk: entry count and kept
+        // batteries are both capped, each file read capped.
+        for entry in entries.flatten().take(256) {
+            if batteries.len() >= 64 {
+                break;
+            }
             let path = entry.path();
-            let read = |f: &str| std::fs::read_to_string(path.join(f)).unwrap_or_default();
+            let read = |f: &str| read_capped(&path.join(f), 4096).unwrap_or_default();
             if let Some(b) = parse_battery(
                 &entry.file_name().to_string_lossy(),
                 &read("type"),
@@ -624,16 +668,13 @@ pub fn read_snapshot() -> SystemSnapshot {
     SystemSnapshot {
         cpu_times: parse_cpu_times(&stat),
         cpu_count: parse_cpu_count(&stat),
-        memory: std::fs::read_to_string("/proc/meminfo")
-            .ok()
+        memory: read_capped(std::path::Path::new("/proc/meminfo"), MAX_PROC_BYTES as u64)
             .and_then(|t| parse_meminfo(&t)),
-        load: std::fs::read_to_string("/proc/loadavg")
-            .ok()
+        load: read_capped(std::path::Path::new("/proc/loadavg"), 4096)
             .and_then(|t| parse_loadavg(&t)),
-        uptime_secs: std::fs::read_to_string("/proc/uptime")
-            .ok()
+        uptime_secs: read_capped(std::path::Path::new("/proc/uptime"), 4096)
             .and_then(|t| parse_uptime(&t)),
-        interfaces: std::fs::read_to_string("/proc/net/dev")
+        interfaces: read_capped(std::path::Path::new("/proc/net/dev"), MAX_PROC_BYTES as u64)
             .map(|t| parse_net_dev(&t))
             .unwrap_or_default(),
         batteries,
@@ -1357,5 +1398,43 @@ mod proof24_tests {
     fn proof24_battery_full_at_low_percent_refused() {
         assert!(parse_battery("BAT0", "Battery", "20", "Full").is_none());
         assert!(parse_battery("BAT0", "Battery", "99", "Full").is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof1711_tests {
+    use super::*;
+
+    #[test]
+    fn proof1711_proc_parsers_bounded() {
+        // Over-cap whole inputs refused before scanning.
+        let huge = "x".repeat(MAX_PROC_BYTES + 1);
+        assert!(parse_cpu_times(&huge).is_none());
+        assert_eq!(parse_cpu_count(&huge), 0);
+        assert!(parse_meminfo(&huge).is_none());
+        assert!(parse_net_dev(&huge).is_empty());
+        // One gigantic field line is not collected.
+        let long_line = format!("cpu {}", "1 ".repeat(100_000));
+        assert!(parse_cpu_times(&long_line).is_none());
+        // Loadavg/uptime length refused before splitting.
+        assert!(parse_loadavg(&"1 ".repeat(100_000)).is_none());
+        assert!(parse_uptime(&"1 ".repeat(100_000)).is_none());
+        assert_eq!(
+            parse_loadavg("0.10 0.20 0.30 1/100 1234\n"),
+            Some((0.1, 0.2, 0.3))
+        );
+    }
+
+    #[test]
+    fn proof1711_dedup_indexed() {
+        // Differing duplicates still poison only their entry.
+        let stat = "cpu0 1 2 3 4 5 6 7 8\ncpu0 9 2 3 4 5 6 7 8\ncpu1 1 2 3 4 5 6 7 8\n";
+        assert_eq!(parse_cpu_count(stat), 1);
+        let dev = "eth0: 1 2 0 0 0 0 0 0 3 4 0 0 0 0 0 0\n\
+                   eth0: 9 2 0 0 0 0 0 0 3 4 0 0 0 0 0 0\n\
+                   wlan0: 5 6 0 0 0 0 0 0 7 8 0 0 0 0 0 0\n";
+        let ifaces = parse_net_dev(dev);
+        assert_eq!(ifaces.len(), 1);
+        assert_eq!(ifaces[0].name, "wlan0");
     }
 }

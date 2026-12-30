@@ -657,11 +657,29 @@ impl TreeEvent {
 /// numeric id changed is a different AT-SPI object path, so it is
 /// reported as remove+add (cache correctness) rather than as
 /// property changes on a path clients no longer hold.
-fn identity(node: &A11yNode) -> String {
+/// Diff identity: the stable action id when present, else the
+/// numeric node id. A borrowing key instead of a formatted
+/// `String`: the diff used to allocate one `a:...`/`n:...`
+/// string per node per lookup (map build + every probe).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Identity<'a> {
+    Action(&'a str),
+    Node(u64),
+}
+
+fn identity(node: &A11yNode) -> Identity<'_> {
     match &node.action_id {
-        Some(id) => format!("a:{id}"),
-        None => format!("n:{}", node.id),
+        Some(id) => Identity::Action(id),
+        None => Identity::Node(node.id),
     }
+}
+
+fn selected_child_identities<'a>(n: &'a A11yNode) -> Vec<Identity<'a>> {
+    n.children
+        .iter()
+        .filter(|c| c.state.selected)
+        .map(identity)
+        .collect()
 }
 
 struct Flat<'a> {
@@ -670,19 +688,29 @@ struct Flat<'a> {
     index: i32,
 }
 
+/// Pre-order flatten, iterative and depth-capped at the same
+/// 128 the accessibility diagnose/sanitize passes use: the
+/// recursive form stack-overflowed on a hostile/generated
+/// tree deeper than the call stack. Nodes past the cap are
+/// omitted from the diff (clients re-read the subtree).
 fn flatten<'a>(root: &'a A11yNode) -> Vec<Flat<'a>> {
-    fn walk<'a>(node: &'a A11yNode, parent: Option<u64>, index: i32, out: &mut Vec<Flat<'a>>) {
+    const MAX_DEPTH: usize = 128;
+    let mut out = Vec::new();
+    // (node, parent, index, depth); children pushed reversed so
+    // popping yields document order.
+    let mut stack: Vec<(&A11yNode, Option<u64>, i32, usize)> = vec![(root, None, 0, 0)];
+    while let Some((node, parent, index, depth)) = stack.pop() {
         out.push(Flat {
             node,
             parent,
             index,
         });
-        for (i, child) in node.children.iter().enumerate() {
-            walk(child, Some(node.id), i as i32, out);
+        if depth < MAX_DEPTH {
+            for (i, child) in node.children.iter().enumerate().rev() {
+                stack.push((child, Some(node.id), i as i32, depth + 1));
+            }
         }
     }
-    let mut out = Vec::new();
-    walk(root, None, 0, &mut out);
     out
 }
 
@@ -714,10 +742,17 @@ pub fn diff_events(old: Option<&A11yNode>, new: Option<&A11yNode>) -> Vec<TreeEv
 
     let old_flat = flatten(old);
     let new_flat = flatten(new);
-    let old_by_id: HashMap<String, &Flat> =
+    let old_by_id: HashMap<Identity<'_>, &Flat> =
         old_flat.iter().map(|f| (identity(f.node), f)).collect();
-    let new_by_id: HashMap<String, &Flat> =
+    let new_by_id: HashMap<Identity<'_>, &Flat> =
         new_flat.iter().map(|f| (identity(f.node), f)).collect();
+    // First flat entry per numeric id (the old per-removal
+    // `old_flat.iter().find(...)` was O(removed * nodes), and
+    // `parent_existed` rescanned per addition).
+    let mut old_first_by_node_id: HashMap<u64, &Flat> = HashMap::new();
+    for f in &old_flat {
+        old_first_by_node_id.entry(f.node.id).or_insert(f);
+    }
 
     let mut structural: Vec<TreeEvent> = Vec::new();
     let mut detail_events: Vec<TreeEvent> = Vec::new();
@@ -734,9 +769,8 @@ pub fn diff_events(old: Option<&A11yNode>, new: Option<&A11yNode>) -> Vec<TreeEv
                 // Only notify a parent that itself survives at the
                 // same path; otherwise the parent's own removal
                 // already tells clients the subtree is gone.
-                let parent_survives = old_flat
-                    .iter()
-                    .find(|p| p.node.id == parent)
+                let parent_survives = old_first_by_node_id
+                    .get(&parent)
                     .and_then(|p| new_by_id.get(&identity(p.node)))
                     .map(|nf| nf.node.id == parent)
                     .unwrap_or(false);
@@ -763,7 +797,7 @@ pub fn diff_events(old: Option<&A11yNode>, new: Option<&A11yNode>) -> Vec<TreeEv
         let Some(prev) = prev else {
             structural.push(TreeEvent::CacheAdd { node_id: node.id });
             if let Some(parent) = f.parent {
-                let parent_existed = old_flat.iter().any(|p| p.node.id == parent);
+                let parent_existed = old_first_by_node_id.contains_key(&parent);
                 if parent_existed {
                     structural.push(TreeEvent::object(
                         parent,
@@ -902,14 +936,7 @@ pub fn diff_events(old: Option<&A11yNode>, new: Option<&A11yNode>) -> Vec<TreeEv
 
         // Selection container: selected-child identity set changed.
         if matches!(node.role, Role::List | Role::Tree | Role::TabList) {
-            let selected = |n: &A11yNode| -> Vec<String> {
-                n.children
-                    .iter()
-                    .filter(|c| c.state.selected)
-                    .map(identity)
-                    .collect()
-            };
-            if selected(o) != selected(node) {
+            if selected_child_identities(o) != selected_child_identities(node) {
                 detail_events.push(TreeEvent::object(
                     node.id,
                     "SelectionChanged",
@@ -1449,5 +1476,26 @@ mod tests {
         // that no command can address.
         let list = A11yNode::new(2, Role::List, "L", Rect::ZERO).action_id("\u{200b}");
         assert!(!served_interfaces_for(&list).contains(&IFACE_SELECTION));
+    }
+    #[test]
+    fn diff_deep_tree_is_capped_not_recursive() {
+        // 5,000-deep chain: flatten is iterative with the
+        // shared 128 depth cap, so diffing cannot overflow.
+        let build = |leaf_name: &str| {
+            let mut node = A11yNode::new(9_999, Role::Button, leaf_name, Rect::ZERO);
+            for id in (0..5_000u64).rev() {
+                let mut parent = A11yNode::new(id, Role::Group, "g", Rect::ZERO);
+                parent.children.push(node);
+                node = parent;
+            }
+            node
+        };
+        let old = build("old");
+        let new = build("new");
+        // Identical down to the cap: no events, no crash.
+        assert!(diff_events(Some(&old), Some(&new)).is_empty());
+        assert_eq!(flatten(&old).len(), 129);
+        std::mem::forget(old);
+        std::mem::forget(new);
     }
 }

@@ -152,8 +152,10 @@ pub fn remap_rect(rect: Geo, from: Geo, to: Geo) -> Geo {
     let fw = clamp_i32((rect.w as i64 * to.w as i64 / from.w as i64).max(1));
     let fh = clamp_i32((rect.h as i64 * to.h as i64 / from.h as i64).max(1));
     Geo::new(
-        clamp_i32(to.x as i64 + fx),
-        clamp_i32(to.y as i64 + fy),
+        // Saturating: fx alone can approach i64::MAX for
+        // extreme rects, and adding the origin overflowed.
+        clamp_i32((to.x as i64).saturating_add(fx)),
+        clamp_i32((to.y as i64).saturating_add(fy)),
         fw,
         fh,
     )
@@ -576,7 +578,7 @@ impl Placement {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Window {
     pub id: u64,
     pub title: String,
@@ -604,7 +606,7 @@ pub struct Window {
 /// into the model (EWMH listing today). The external id is
 /// kept as the model id so shell/Alt-Tab references stay
 /// stable across re-syncs.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ExternalWindow {
     pub id: u64,
     pub title: String,
@@ -620,14 +622,14 @@ pub struct ExternalWindow {
     pub always_on_top: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Workspace {
     pub id: u64,
     pub name: String,
     pub layout: LayoutKind,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Monitor {
     pub id: u64,
     pub name: String,
@@ -639,6 +641,94 @@ pub struct Monitor {
     pub primary: bool,
     /// Workspace currently shown on this monitor.
     pub workspace: u64,
+}
+
+// Manual Debug for the label-bearing records: titles, app
+// names and workspace/monitor names are user content (and,
+// in a forged record, unbounded hostile text), so a stray
+// `{:?}` in a log line must not echo them. Ids, geometry
+// and state — what debugging actually needs — stay visible.
+impl std::fmt::Debug for Window {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Window")
+            .field("id", &self.id)
+            .field("title", &"<redacted>")
+            .field("app", &"<redacted>")
+            .field("workspace", &self.workspace)
+            .field("monitor", &self.monitor)
+            .field("state", &self.state)
+            .field("prev_state", &self.prev_state)
+            .field("placement", &self.placement)
+            .field("rect", &self.rect)
+            .field("restore_rect", &self.restore_rect)
+            .field("min_w", &self.min_w)
+            .field("min_h", &self.min_h)
+            .field("always_on_top", &self.always_on_top)
+            .field("sticky", &self.sticky)
+            .field("urgent", &self.urgent)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ExternalWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalWindow")
+            .field("id", &self.id)
+            .field("title", &"<redacted>")
+            .field("app", &"<redacted>")
+            .field("workspace", &self.workspace)
+            .field("monitor", &self.monitor)
+            .field("rect", &self.rect)
+            .field("sticky", &self.sticky)
+            .field("urgent", &self.urgent)
+            .field("minimized", &self.minimized)
+            .field("maximized", &self.maximized)
+            .field("fullscreen", &self.fullscreen)
+            .field("always_on_top", &self.always_on_top)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Workspace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Workspace")
+            .field("id", &self.id)
+            .field("name", &"<redacted>")
+            .field("layout", &self.layout)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Monitor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Monitor")
+            .field("id", &self.id)
+            .field("name", &"<redacted>")
+            .field("rect", &self.rect)
+            .field("work_area", &self.work_area)
+            .field("scale_milli", &self.scale_milli)
+            .field("primary", &self.primary)
+            .field("workspace", &self.workspace)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Wm {
+    /// Counts, not contents: formatting a forged model with
+    /// a million windows must not allocate a million-record
+    /// string (nor leak every title in it).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Wm")
+            .field("windows", &self.windows.len())
+            .field("workspaces", &self.workspaces.len())
+            .field("monitors", &self.monitors.len())
+            .field("focused", &self.focused)
+            .field("mru", &self.mru.len())
+            .field("z_order", &self.z_order.len())
+            .field("focus_policy", &self.focus_policy)
+            .field("layout_cfg", &self.layout_cfg)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -721,7 +811,7 @@ fn names_equal_ci(a: &str, b: &str) -> bool {
         .eq(b.chars().flat_map(char::to_lowercase))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Wm {
     pub windows: Vec<Window>,
     pub workspaces: Vec<Workspace>,
@@ -834,6 +924,19 @@ impl Wm {
     fn ambiguous_monitor(&self, id: u64) -> bool {
         self.monitors.iter().filter(|m| m.id == id).take(2).count() > 1
     }
+    /// Ids occurring more than once, in one pass. Loops
+    /// over a forged collection must use this instead of
+    /// an `ambiguous_*` scan per element (quadratic).
+    fn duplicate_ids(ids: impl Iterator<Item = u64>) -> HashSet<u64> {
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut dup: HashSet<u64> = HashSet::new();
+        for id in ids {
+            if !seen.insert(id) {
+                dup.insert(id);
+            }
+        }
+        dup
+    }
     pub fn workspace(&self, id: u64) -> Option<&Workspace> {
         self.workspaces.iter().find(|w| w.id == id)
     }
@@ -861,8 +964,11 @@ impl Wm {
         if w.state == WindowState::Minimized {
             return false;
         }
-        if self.ambiguous_monitor(w.monitor) {
-            return false; // wm7: twins may show different workspaces
+        if self.ambiguous_window(w.id) || self.ambiguous_monitor(w.monitor) {
+            // Twins may show different workspaces / carry
+            // different state: neither record is the visible
+            // one a caller may act on.
+            return false;
         }
         match self.monitor(w.monitor) {
             Some(m) => w.sticky || m.workspace == w.workspace,
@@ -871,24 +977,33 @@ impl Wm {
     }
     pub fn visible_windows(&self) -> Vec<&Window> {
         // Index once: a window/monitor lookup per z-order
-        // entry was quadratic in the window count. First
-        // record wins for a duplicated id, and a duplicated
-        // z-order entry yields the window once.
+        // entry was quadratic in the window count. A
+        // duplicated window or monitor id is ambiguous and
+        // yields nothing (matching `is_visible`), and a
+        // duplicated z-order entry yields the window once.
         let mut by_id: HashMap<u64, &Window> = HashMap::new();
+        let mut dup_windows: HashSet<u64> = HashSet::new();
         for w in &self.windows {
-            by_id.entry(w.id).or_insert(w);
+            if by_id.insert(w.id, w).is_some() {
+                dup_windows.insert(w.id);
+            }
         }
         let mut shown: HashMap<u64, u64> = HashMap::new();
+        let mut dup_monitors: HashSet<u64> = HashSet::new();
         for m in &self.monitors {
-            shown.entry(m.id).or_insert(m.workspace);
+            if shown.insert(m.id, m.workspace).is_some() {
+                dup_monitors.insert(m.id);
+            }
         }
         let mut seen: HashSet<u64> = HashSet::new();
         self.z_order
             .iter()
             .filter(|id| seen.insert(**id))
+            .filter(|id| !dup_windows.contains(id))
             .filter_map(|id| by_id.get(id).copied())
             .filter(|w| {
                 w.state != WindowState::Minimized
+                    && !dup_monitors.contains(&w.monitor)
                     && shown
                         .get(&w.monitor)
                         .is_some_and(|ws| w.sticky || *ws == w.workspace)
@@ -903,19 +1018,30 @@ impl Wm {
     /// re-scan the window vec per MRU entry.
     fn focus_mru_fallback(&mut self, exclude: Option<u64>) {
         let mut by_id: HashMap<u64, &Window> = HashMap::new();
+        let mut dup_windows: HashSet<u64> = HashSet::new();
         for w in &self.windows {
-            by_id.entry(w.id).or_insert(w);
+            if by_id.insert(w.id, w).is_some() {
+                dup_windows.insert(w.id);
+            }
         }
         let mut shown: HashMap<u64, u64> = HashMap::new();
+        let mut dup_monitors: HashSet<u64> = HashSet::new();
         for m in &self.monitors {
-            shown.entry(m.id).or_insert(m.workspace);
+            if shown.insert(m.id, m.workspace).is_some() {
+                dup_monitors.insert(m.id);
+            }
         }
         let mut seen: HashSet<u64> = HashSet::new();
+        // Skip ambiguous ids outright: picking one and then
+        // having `focus` refuse it cleared focus instead of
+        // falling back to the next visible window.
         let next = self.mru.iter().copied().find(|id| {
             seen.insert(*id)
                 && Some(*id) != exclude
+                && !dup_windows.contains(id)
                 && by_id.get(id).is_some_and(|w| {
                     w.state != WindowState::Minimized
+                        && !dup_monitors.contains(&w.monitor)
                         && shown
                             .get(&w.monitor)
                             .is_some_and(|ws| w.sticky || *ws == w.workspace)
@@ -973,22 +1099,33 @@ impl Wm {
         } else {
             sanitized
         };
+        // A monitor must show a real, unambiguous workspace:
+        // a forged/stale/duplicate workspace id would make
+        // every window on it invisible or ambiguous with no
+        // switch target. Fall back to the first unambiguous
+        // workspace; if workspaces exist but every id is
+        // duplicated, refuse (0) before touching primary.
+        // (A model with no workspaces at all keeps the
+        // caller's id; diagnose() flags that model.)
+        let workspace =
+            if self.workspace(workspace).is_some() && !self.ambiguous_workspace(workspace) {
+                workspace
+            } else if let Some(ws) = {
+                let dup = Self::duplicate_ids(self.workspaces.iter().map(|w| w.id));
+                self.workspaces.iter().find(|w| !dup.contains(&w.id))
+            } {
+                ws.id
+            } else if self.workspaces.is_empty() {
+                workspace
+            } else {
+                return 0;
+            };
         let id = self.alloc_id();
         if primary {
             for m in &mut self.monitors {
                 m.primary = false;
             }
         }
-        // A monitor must show a real workspace: a forged or
-        // stale workspace id would make every window on it
-        // invisible with no switch target. Fall back to the
-        // first workspace (diagnose() still flags a model
-        // with no workspaces at all).
-        let workspace = if self.workspace(workspace).is_some() {
-            workspace
-        } else {
-            self.workspaces.first().map(|w| w.id).unwrap_or(workspace)
-        };
         self.monitors.push(Monitor {
             id,
             name,
@@ -1020,18 +1157,24 @@ impl Wm {
         // every remaining monitor shows a forged/missing
         // workspace, refuse rather than strand the migrated
         // windows on a workspace that does not exist.
+        // The migration target must itself be unambiguous:
+        // migrating windows onto a duplicated monitor id (or
+        // a monitor showing a duplicated workspace) strands
+        // them on a target every later verb refuses.
+        let dup_monitors = Self::duplicate_ids(self.monitors.iter().map(|m| m.id));
+        let dup_workspaces = Self::duplicate_ids(self.workspaces.iter().map(|w| w.id));
+        let usable = |m: &Monitor| {
+            m.id != id
+                && !dup_monitors.contains(&m.id)
+                && self.workspace(m.workspace).is_some()
+                && !dup_workspaces.contains(&m.workspace)
+        };
         let target = self
             .monitors
             .iter()
-            .filter(|m| m.id != id)
-            .filter(|m| self.workspace(m.workspace).is_some())
+            .filter(|m| usable(m))
             .find(|m| m.primary)
-            .or_else(|| {
-                self.monitors
-                    .iter()
-                    .filter(|m| m.id != id)
-                    .find(|m| self.workspace(m.workspace).is_some())
-            })
+            .or_else(|| self.monitors.iter().find(|m| usable(m)))
             .cloned()
             .ok_or("no remaining monitor shows an existing workspace")?;
         let gone = self.monitors.remove(pos);
@@ -1182,6 +1325,17 @@ impl Wm {
             .iter()
             .position(|w| w.id == id)
             .ok_or_else(|| format!("no workspace {id}"))?;
+        // Sticky windows and monitors need an unambiguous
+        // home afterwards; if every remaining workspace id
+        // is duplicated, refuse before removing anything.
+        let dup_workspaces = Self::duplicate_ids(self.workspaces.iter().map(|w| w.id));
+        if !self
+            .workspaces
+            .iter()
+            .any(|w| w.id != id && !dup_workspaces.contains(&w.id))
+        {
+            return Err("no unambiguous workspace remains to move to".into());
+        }
         self.workspaces.remove(pos);
         let shown_elsewhere: HashSet<u64> = self
             .monitors
@@ -1192,9 +1346,14 @@ impl Wm {
         let fallback = self
             .workspaces
             .iter()
-            .find(|w| !shown_elsewhere.contains(&w.id))
-            .unwrap_or(&self.workspaces[0])
-            .id;
+            .find(|w| !shown_elsewhere.contains(&w.id) && !dup_workspaces.contains(&w.id))
+            .or_else(|| {
+                self.workspaces
+                    .iter()
+                    .find(|w| !dup_workspaces.contains(&w.id))
+            })
+            .map(|w| w.id)
+            .expect("checked above: an unambiguous workspace remains");
         for w in &mut self.windows {
             if w.workspace == id {
                 w.workspace = fallback;
@@ -1204,11 +1363,16 @@ impl Wm {
         // distinct unshown workspace when enough exist; the
         // fallback is only shared when duplicates are
         // unavoidable (fewer workspaces than monitors).
+        let mut unshown_seen: HashSet<u64> = HashSet::new();
         let unshown: Vec<u64> = self
             .workspaces
             .iter()
             .map(|w| w.id)
-            .filter(|id| !shown_elsewhere.contains(id))
+            .filter(|id| {
+                !shown_elsewhere.contains(id)
+                    && !dup_workspaces.contains(id)
+                    && unshown_seen.insert(*id)
+            })
             .collect();
         let mut next_unshown = 0usize;
         for m in &mut self.monitors {
@@ -1258,27 +1422,41 @@ impl Wm {
         // Dedupe: a duplicated workspace record must not
         // hand the same free workspace to two monitors.
         let mut free_seen: HashSet<u64> = HashSet::new();
+        let dup_workspaces = Self::duplicate_ids(self.workspaces.iter().map(|w| w.id));
         let free: Vec<u64> = self
             .workspaces
             .iter()
             .map(|w| w.id)
-            .filter(|id| !shown.contains(id) && free_seen.insert(*id))
+            .filter(|id| {
+                !shown.contains(id) && !dup_workspaces.contains(id) && free_seen.insert(*id)
+            })
             .collect();
+        // `previous` is only a valid swap destination when
+        // it is a real, unambiguous workspace. A target
+        // monitor showing a forged/missing workspace must
+        // not strand the other monitor on that same missing
+        // workspace via the swap.
+        let previous_usable =
+            self.workspace(previous).is_some() && !self.ambiguous_workspace(previous);
         let mut next_free = 0usize;
         let mut swapped = false;
         for (pos, m) in self.monitors.iter_mut().enumerate() {
             if pos == target_pos {
                 m.workspace = workspace;
             } else if m.workspace == workspace {
-                if !swapped {
+                if !swapped && previous_usable {
                     m.workspace = previous;
                     swapped = true;
-                } else if next_free >= free.len() {
-                    m.workspace = previous;
-                } else {
+                } else if next_free < free.len() {
                     m.workspace = free[next_free];
                     next_free += 1;
+                } else if previous_usable {
+                    m.workspace = previous;
                 }
+                // Else: no usable workspace to move this
+                // monitor to; it keeps showing the target
+                // (duplicate-shown, but not stranded on a
+                // workspace that does not exist).
             }
         }
         // Focus follows the workspace: most recent visible window.
@@ -1514,7 +1692,9 @@ impl Wm {
             min_h: 200,
             always_on_top: ext.always_on_top,
             sticky: ext.sticky,
-            urgent: ext.urgent,
+            // A dangling `focused` naming this new window
+            // must not leave it focused and urgent at once.
+            urgent: ext.urgent && !is_focused,
         });
         self.z_order.push(ext.id);
         if !self.mru.contains(&ext.id) {
@@ -1689,13 +1869,15 @@ impl Wm {
         if layout == LayoutKind::Floating {
             return 0;
         }
+        let dup_windows = Self::duplicate_ids(self.windows.iter().map(|w| w.id));
+        let dup_monitors = Self::duplicate_ids(self.monitors.iter().map(|m| m.id));
         let mut by_monitor: HashMap<u64, Vec<u64>> = HashMap::new();
         for w in &self.windows {
             if w.workspace == workspace
                 && w.placement == Placement::Tiled
                 && w.state == WindowState::Normal
-                && !self.ambiguous_window(w.id)
-                && !self.ambiguous_monitor(w.monitor)
+                && !dup_windows.contains(&w.id)
+                && !dup_monitors.contains(&w.monitor)
             {
                 by_monitor.entry(w.monitor).or_default().push(w.id);
             }
@@ -1725,7 +1907,21 @@ impl Wm {
 
     /// Retile every workspace; returns the total placed.
     pub fn retile_all(&mut self) -> usize {
-        let ids: Vec<u64> = self.workspaces.iter().map(|w| w.id).collect();
+        // Dedupe first: a forged workspace list repeating
+        // one id made every repeat re-scan all windows.
+        // chief1141: distinct forged ids were just as
+        // quadratic (each retile re-indexes every window),
+        // so only the first MAX_WORKSPACES distinct
+        // workspaces retile — a real model never holds
+        // more, and retile(id) stays available per id.
+        let mut seen: HashSet<u64> = HashSet::new();
+        let ids: Vec<u64> = self
+            .workspaces
+            .iter()
+            .map(|w| w.id)
+            .filter(|id| seen.insert(*id))
+            .take(MAX_WORKSPACES)
+            .collect();
         ids.into_iter().map(|id| self.retile(id)).sum()
     }
 
@@ -2083,21 +2279,32 @@ impl Wm {
         // Index once instead of a window+monitor lookup per
         // z-order entry (pointer-move hot path).
         let mut by_id: HashMap<u64, &Window> = HashMap::new();
+        let mut dup_windows: HashSet<u64> = HashSet::new();
         for w in &self.windows {
-            by_id.entry(w.id).or_insert(w);
+            if by_id.insert(w.id, w).is_some() {
+                dup_windows.insert(w.id);
+            }
         }
         let mut shown: HashMap<u64, u64> = HashMap::new();
+        let mut dup_monitors: HashSet<u64> = HashSet::new();
         for m in &self.monitors {
-            shown.entry(m.id).or_insert(m.workspace);
+            if shown.insert(m.id, m.workspace).is_some() {
+                dup_monitors.insert(m.id);
+            }
         }
+        // An ambiguous id under the pointer is not a focus
+        // target: returning it made pointer-focus call a
+        // `focus` that refuses, leaving stale focus in place.
         self.z_order.iter().rev().copied().find(|id| {
-            by_id.get(id).is_some_and(|w| {
-                w.state != WindowState::Minimized
-                    && shown
-                        .get(&w.monitor)
-                        .is_some_and(|ws| w.sticky || *ws == w.workspace)
-                    && w.rect.contains(px, py)
-            })
+            !dup_windows.contains(id)
+                && by_id.get(id).is_some_and(|w| {
+                    w.state != WindowState::Minimized
+                        && !dup_monitors.contains(&w.monitor)
+                        && shown
+                            .get(&w.monitor)
+                            .is_some_and(|ws| w.sticky || *ws == w.workspace)
+                        && w.rect.contains(px, py)
+                })
         })
     }
 
@@ -2142,6 +2349,9 @@ impl Wm {
     /// Directional focus (Super+H/J/K/L): nearest visible window
     /// centre in that direction from the focused window.
     pub fn focus_direction(&mut self, dir: Direction) -> Option<u64> {
+        if self.focused.is_some_and(|id| self.ambiguous_window(id)) {
+            return None;
+        }
         let cur = self.focused.and_then(|id| self.window(id))?;
         let (cx, cy) = cur.rect.center();
         let mut best: Option<(i64, u64)> = None;
@@ -3651,5 +3861,130 @@ mod wm7_tests {
         assert!(c.x <= 1_001_920 && c.w <= 1920, "{c:?}");
         let c = cascade_rect(Geo::new(0, 0, -100, -100), 0, 880, 560);
         assert!(c.w >= 1 && c.h >= 1 && c.x.abs() <= 1_000_000, "{c:?}");
+    }
+}
+
+#[cfg(test)]
+mod wm_depth_tests {
+    use super::*;
+
+    #[test]
+    fn wm_depth_remap_extreme_rect_does_not_overflow() {
+        // fx alone approaches i64::MAX here; adding the
+        // target origin used to overflow (panic in debug).
+        let out = remap_rect(
+            Geo::new(i32::MAX, i32::MIN, 10, 10),
+            Geo::new(i32::MIN, i32::MAX, 1, 1),
+            Geo::new(i32::MAX, i32::MIN, i32::MAX, i32::MAX),
+        );
+        assert!(out.w >= 1 && out.h >= 1, "{out:?}");
+    }
+
+    #[test]
+    fn wm_depth_ambiguous_ids_are_not_visible_or_focus_fallback() {
+        let mut wm = demo_wm();
+        let dup_win = wm.windows[0].clone();
+        let dup_id = dup_win.id;
+        wm.windows.push(dup_win);
+        assert!(!wm.visible_windows().iter().any(|w| w.id == dup_id));
+        let w = wm.window(dup_id).unwrap().clone();
+        assert!(!wm.is_visible(&w));
+        // MRU fallback skips the ambiguous head and lands on
+        // the next visible window instead of clearing focus.
+        let other = wm
+            .windows
+            .iter()
+            .find(|w| w.id != dup_id && wm.is_visible(w))
+            .map(|w| w.id)
+            .unwrap();
+        wm.mru = vec![dup_id, other];
+        wm.focused = Some(dup_id);
+        wm.repair_focus_if_invisible();
+        assert_eq!(wm.focused, Some(other));
+        // Pointer hit-testing likewise skips the twin.
+        let rect = wm.window(dup_id).unwrap().rect;
+        assert_ne!(wm.window_at(rect.x + 1, rect.y + 1), Some(dup_id));
+    }
+
+    #[test]
+    fn wm_depth_switch_does_not_strand_other_monitor_on_missing_workspace() {
+        let mut wm = demo_wm();
+        // Primary shows a forged missing workspace; second
+        // shows ws2. Switching primary to ws2 must not swap
+        // the missing workspace onto the second monitor.
+        let primary = wm.monitors[0].id;
+        let ws2 = wm.workspaces[1].id;
+        wm.monitors[0].workspace = 999_999;
+        wm.switch_workspace(primary, ws2).unwrap();
+        assert_eq!(wm.monitors[0].workspace, ws2);
+        assert!(wm.workspace(wm.monitors[1].workspace).is_some());
+        assert_ne!(wm.monitors[1].workspace, 999_999);
+    }
+
+    #[test]
+    fn wm_depth_debug_redacts_labels() {
+        let mut wm = demo_wm();
+        wm.windows[0].title = "secret-title-xyz".into();
+        wm.windows[0].app = "secret-app-xyz".into();
+        wm.workspaces[0].name = "secret-ws-xyz".into();
+        wm.monitors[0].name = "secret-mon-xyz".into();
+        for shown in [
+            format!("{:?}", wm.windows[0]),
+            format!("{:?}", wm.workspaces[0]),
+            format!("{:?}", wm.monitors[0]),
+            format!("{wm:?}"),
+        ] {
+            assert!(!shown.contains("secret-"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn chief1141_retile_all_caps_distinct_forged_workspaces() {
+        // 21 workspaces (cap is 12), each with one tiled
+        // window: retile_all places only the first 12
+        // workspaces' windows; a past-cap workspace still
+        // retiles when named directly.
+        let mut wm = Wm::new();
+        let ws1 = wm.workspaces[0].id;
+        let mon = wm.monitors[0].id;
+        wm.set_layout(ws1, LayoutKind::MasterStack).unwrap();
+        let first = wm.add_window("A", "app", ws1, mon).unwrap();
+        let proto = wm.window(first).unwrap().clone();
+        let sentinel = Geo::new(7, 7, 111, 111);
+        for i in 0..20u64 {
+            let ws_id = 5000 + i;
+            wm.workspaces.push(Workspace {
+                id: ws_id,
+                name: format!("forged{i}"),
+                layout: LayoutKind::MasterStack,
+            });
+            let mut w = proto.clone();
+            w.id = 6000 + i;
+            w.workspace = ws_id;
+            w.monitor = mon;
+            w.placement = Placement::Tiled;
+            w.state = WindowState::Normal;
+            w.rect = sentinel;
+            wm.windows.push(w);
+        }
+        assert_eq!(wm.workspaces.len(), MAX_WORKSPACES + 9);
+        assert_eq!(wm.retile_all(), MAX_WORKSPACES);
+        // 13th workspace (index 12) was not retiled.
+        let past_cap_ws = wm.workspaces[MAX_WORKSPACES].id;
+        let past_cap_win = wm
+            .windows
+            .iter()
+            .find(|w| w.workspace == past_cap_ws)
+            .unwrap();
+        assert_eq!(past_cap_win.rect, sentinel);
+        assert_eq!(wm.retile(past_cap_ws), 1);
+        assert_ne!(
+            wm.windows
+                .iter()
+                .find(|w| w.workspace == past_cap_ws)
+                .unwrap()
+                .rect,
+            sentinel
+        );
     }
 }

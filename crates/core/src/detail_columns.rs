@@ -63,9 +63,27 @@ impl DetailColumn {
     }
 
     pub fn from_id(id: &str) -> Option<DetailColumn> {
+        // ASCII-insensitive compare in place: the ids are
+        // lowercase ASCII, so this is exactly the old
+        // `id() == trim().to_ascii_lowercase()` without
+        // allocating a folded copy per column probed.
+        let id = id.trim();
         DetailColumn::ALL
             .into_iter()
-            .find(|c| c.id() == id.trim().to_ascii_lowercase())
+            .find(|c| c.id().eq_ignore_ascii_case(id))
+    }
+
+    /// Canonical position in [`DetailColumn::ALL`].
+    fn ordinal(self) -> usize {
+        match self {
+            DetailColumn::Name => 0,
+            DetailColumn::Type => 1,
+            DetailColumn::Size => 2,
+            DetailColumn::Modified => 3,
+            DetailColumn::Extension => 4,
+            DetailColumn::Rating => 5,
+            DetailColumn::Tags => 6,
+        }
     }
 
     /// Width a column gets when first shown (Name: its minimum
@@ -185,10 +203,7 @@ impl ColumnLayout {
             let pos = self
                 .columns
                 .iter()
-                .position(|(c, _)| {
-                    DetailColumn::ALL.iter().position(|a| a == c)
-                        > DetailColumn::ALL.iter().position(|a| a == &column)
-                })
+                .position(|(c, _)| c.ordinal() > column.ordinal())
                 .unwrap_or(self.columns.len());
             self.columns.insert(pos, (column, column.default_width()));
         } else {
@@ -228,11 +243,16 @@ impl ColumnLayout {
     /// `name:300,type:150,size:96,modified:150` for the
     /// per-folder sidecar.
     pub fn serialize(&self) -> String {
-        self.columns
-            .iter()
-            .map(|(c, w)| format!("{}:{}", c.id(), w))
-            .collect::<Vec<_>>()
-            .join(",")
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(self.columns.len() * 12);
+        for (i, (c, w)) in self.columns.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            // Writing to a String cannot fail.
+            let _ = write!(out, "{}:{}", c.id(), w);
+        }
+        out
     }
 
     /// Parse a serialized layout. Tolerant: unknown columns,
@@ -243,6 +263,13 @@ impl ColumnLayout {
     pub fn parse(text: &str) -> ColumnLayout {
         let mut found: Vec<(DetailColumn, u16)> = Vec::new();
         for token in text.split([',', ';']) {
+            // Once every column is present, later tokens can
+            // only be duplicates/unknowns (first width wins),
+            // so a hostile sidecar cannot make parse scan an
+            // unbounded token tail for no effect.
+            if found.len() == DetailColumn::ALL.len() {
+                break;
+            }
             let token = token.trim();
             if token.is_empty() {
                 continue;
@@ -269,7 +296,7 @@ impl ColumnLayout {
         if !found.iter().any(|(c, _)| *c == DetailColumn::Name) {
             found.push((DetailColumn::Name, DetailColumn::Name.default_width()));
         }
-        found.sort_by_key(|(c, _)| DetailColumn::ALL.iter().position(|a| a == c).unwrap_or(99));
+        found.sort_by_key(|(c, _)| c.ordinal());
         ColumnLayout { columns: found }
     }
 
@@ -556,5 +583,47 @@ mod tests {
         assert_eq!(DetailColumn::Extension.sort_key(), Some(SortKey::Extension));
         assert_eq!(DetailColumn::Rating.sort_key(), None);
         assert_eq!(DetailColumn::Tags.sort_key(), None);
+    }
+}
+
+#[cfg(test)]
+mod chief1611_tests {
+    use super::*;
+
+    #[test]
+    fn from_id_and_parse_preserve_case_trim_and_first_width() {
+        assert_eq!(DetailColumn::from_id("  SIZE "), Some(DetailColumn::Size));
+        assert_eq!(
+            DetailColumn::from_id("Modified"),
+            Some(DetailColumn::Modified)
+        );
+        assert_eq!(DetailColumn::from_id("bogus"), None);
+        assert_eq!(DetailColumn::from_id(""), None);
+        // All seven present, then a long duplicate tail: the
+        // first width for each column still wins.
+        let mut text =
+            "tags:200,name:420,rating:100,extension:90,modified:160,size:80,type:140".to_string();
+        for _ in 0..10_000 {
+            text.push_str(",size:900,name:900");
+        }
+        let layout = ColumnLayout::parse(&text);
+        assert_eq!(
+            layout.serialize(),
+            "name:420,type:140,size:80,modified:160,extension:90,rating:100,tags:200"
+        );
+        let mut layout = ColumnLayout::default();
+        assert!(layout.set_visible(DetailColumn::Tags, true));
+        assert!(layout.set_visible(DetailColumn::Extension, true));
+        assert_eq!(
+            layout.columns().iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+            [
+                DetailColumn::Name,
+                DetailColumn::Type,
+                DetailColumn::Size,
+                DetailColumn::Modified,
+                DetailColumn::Extension,
+                DetailColumn::Tags,
+            ]
+        );
     }
 }

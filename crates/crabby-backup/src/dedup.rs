@@ -89,6 +89,23 @@ pub const CHUNK_MIN_LEN: usize = 16 * 1024;
 /// Hard chunk ceiling, also the manifest-format bound: a `chunk`
 /// record claiming more than this is rejected on parse.
 pub const CHUNK_MAX_LEN: usize = 256 * 1024;
+/// Most snapshots one GC scan will read manifests for. Aligned
+/// with retention's snapshot cap; above it GC refuses (fail
+/// closed, deletes nothing) instead of scanning unboundedly.
+pub const MAX_GC_SCAN_SNAPSHOTS: usize = 100_000;
+/// Most chunk references one per-job GC scan will count across
+/// every snapshot manifest. Aligned with shared-store GC's
+/// `MAX_SHARED_CHUNK_REFS`, which per-job GC previously lacked:
+/// each manifest is individually bounded, but the snapshot
+/// count was not, so total references (and scan time) were
+/// uncapped. Above it GC refuses rather than guess.
+pub const MAX_GC_CHUNK_REFS: usize = 4_000_000;
+/// Most store entries (fanout dirs, chunk files and
+/// unrecognized entries together) one GC scan will examine.
+/// Bounds the on-disk map and invalid-entry list both GC paths
+/// build; above it GC refuses instead of allocating without
+/// limit for a hostile or runaway store.
+pub const MAX_GC_STORE_ENTRIES: usize = 4_000_000;
 /// Boundary mask: a boundary is taken when the gear hash's low
 /// bits are all set, giving a ~64 KiB average chunk.
 const CHUNK_MASK: u64 = 0xFFFF;
@@ -421,7 +438,7 @@ pub fn chunk_present(store: &Path, sha256_hex: &str, plain_len: u32) -> bool {
         return false;
     }
     let mut header = [0u8; CHUNK_CONTAINER_HEADER];
-    fs::File::open(&path)
+    crate::open_regular_no_follow(&path)
         .and_then(|mut f| f.read_exact(&mut header))
         .map(|()| {
             &header[..8] == CHUNK_CONTAINER_MAGIC
@@ -756,6 +773,14 @@ impl GcPlan {
 /// whose manifest is missing/unparseable makes the referenced
 /// set unknowable, so GC planning refuses rather than guess.
 pub(crate) fn referenced_chunks(job: &BackupJob) -> Result<(usize, BTreeSet<String>)> {
+    referenced_chunks_with_limits(job, MAX_GC_SCAN_SNAPSHOTS, MAX_GC_CHUNK_REFS)
+}
+
+fn referenced_chunks_with_limits(
+    job: &BackupJob,
+    max_snapshots: usize,
+    max_refs: usize,
+) -> Result<(usize, BTreeSet<String>)> {
     let snapshots_dir = job.snapshots_dir();
     // backup6: symlinked snapshots/ would import a foreign
     // referenced set and delete this job's live chunks.
@@ -767,6 +792,7 @@ pub(crate) fn referenced_chunks(job: &BackupJob) -> Result<(usize, BTreeSet<Stri
     }
     let mut referenced = BTreeSet::new();
     let mut scanned = 0usize;
+    let mut total_refs = 0usize;
     let entries = match fs::read_dir(&snapshots_dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, referenced)),
@@ -774,6 +800,11 @@ pub(crate) fn referenced_chunks(job: &BackupJob) -> Result<(usize, BTreeSet<Stri
     };
     for entry in entries {
         let entry = entry?;
+        if scanned >= max_snapshots {
+            return invalid(format!(
+                "chunk GC refused: more than {max_snapshots} snapshots; referenced chunks unknowable within the scan cap"
+            ));
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with(".partial-") {
             return invalid(format!(
@@ -802,7 +833,19 @@ pub(crate) fn referenced_chunks(job: &BackupJob) -> Result<(usize, BTreeSet<Stri
         scanned += 1;
         for f in &manifest.files {
             for c in &f.chunks {
-                referenced.insert(c.sha256_hex.clone());
+                total_refs += 1;
+                if total_refs > max_refs {
+                    return invalid(format!(
+                        "chunk GC refused: more than {max_refs} chunk references; referenced chunks unknowable within the scan cap"
+                    ));
+                }
+                // Clone only a hash not already kept: unchanged
+                // content repeats the same reference in every
+                // snapshot, and cloning it per reference was an
+                // allocation per repeat for an identical set.
+                if !referenced.contains(&c.sha256_hex) {
+                    referenced.insert(c.sha256_hex.clone());
+                }
             }
         }
     }
@@ -811,6 +854,13 @@ pub(crate) fn referenced_chunks(job: &BackupJob) -> Result<(usize, BTreeSet<Stri
 
 /// On-disk chunks as hash -> length, plus unrecognized entries.
 pub(crate) fn store_chunks(store: &Path) -> Result<(BTreeMap<String, u64>, Vec<String>)> {
+    store_chunks_with_limit(store, MAX_GC_STORE_ENTRIES)
+}
+
+fn store_chunks_with_limit(
+    store: &Path,
+    max_entries: usize,
+) -> Result<(BTreeMap<String, u64>, Vec<String>)> {
     match fs::symlink_metadata(store) {
         Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {}
         Ok(_) => return invalid("chunk store is not a real directory; refusing"),
@@ -824,8 +874,22 @@ pub(crate) fn store_chunks(store: &Path) -> Result<(BTreeMap<String, u64>, Vec<S
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((chunks, invalid_entries)),
         Err(e) => return Err(e.into()),
     };
+    // Every entry examined counts, valid or not, so neither
+    // the chunk map nor the invalid-entry list can grow past
+    // the cap however the store is shaped.
+    let mut examined = 0usize;
+    let count_entry = |examined: &mut usize| -> Result<()> {
+        *examined += 1;
+        if *examined > max_entries {
+            return invalid(format!(
+                "chunk store has more than {max_entries} entries; GC scan refused within the cap"
+            ));
+        }
+        Ok(())
+    };
     for fanout in fanouts {
         let fanout = fanout?;
+        count_entry(&mut examined)?;
         let fan_name = fanout.file_name().to_string_lossy().into_owned();
         let fan_path = fanout.path();
         // Canonical lowercase only: an uppercase fanout/name is
@@ -844,6 +908,7 @@ pub(crate) fn store_chunks(store: &Path) -> Result<(BTreeMap<String, u64>, Vec<S
         }
         for entry in fs::read_dir(&fan_path)? {
             let entry = entry?;
+            count_entry(&mut examined)?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let hash = format!("{fan_name}{name}");
             let md = fs::symlink_metadata(entry.path());
@@ -1248,6 +1313,71 @@ mod tests {
         run_backup(&job, 1_765_000_000).unwrap();
         fs::create_dir_all(job.snapshots_dir().join(".partial-20990101-000000")).unwrap();
         assert!(plan_gc(&job).is_err());
+    }
+
+    #[test]
+    fn gc_scan_caps_refuse_over_limit_and_match_below_it() {
+        // Two snapshots of identical content: 2 chunk
+        // references, 1 distinct referenced chunk. The ref cap
+        // counts references (as shared-store GC's does), not
+        // distinct chunks, and at the cap the result is exactly
+        // the uncapped scan's.
+        let (_tmp, job, src) = job_fixture("gc-caps");
+        fs::write(src.join("a.txt"), "alpha").unwrap();
+        run_backup(&job, 1_765_000_000).unwrap();
+        run_backup(&job, 1_765_086_400).unwrap();
+        let (scanned, referenced) = referenced_chunks(&job).unwrap();
+        assert_eq!(scanned, 2);
+        assert_eq!(referenced.len(), 1);
+        assert_eq!(
+            referenced_chunks_with_limits(&job, 2, 2).unwrap(),
+            (scanned, referenced)
+        );
+        let err = referenced_chunks_with_limits(&job, 2, 1).unwrap_err();
+        assert!(
+            err.to_string().contains("more than 1 chunk references"),
+            "{err}"
+        );
+        let err = referenced_chunks_with_limits(&job, 1, 2).unwrap_err();
+        assert!(err.to_string().contains("more than 1 snapshots"), "{err}");
+        // Production caps sit far above this fixture.
+        assert!(plan_gc(&job).is_ok());
+
+        // Store scan: 1 fanout dir + 1 chunk file + 1 invalid
+        // top-level entry = 3 examined entries.
+        fs::write(job.chunk_store_dir().join("README"), "hi").unwrap();
+        let store = job.chunk_store_dir();
+        let (chunks, invalid_entries) = store_chunks(&store).unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(invalid_entries, vec!["README".to_string()]);
+        assert_eq!(
+            store_chunks_with_limit(&store, 3).unwrap(),
+            (chunks, invalid_entries)
+        );
+        let err = store_chunks_with_limit(&store, 2).unwrap_err();
+        assert!(err.to_string().contains("more than 2 entries"), "{err}");
+    }
+
+    #[test]
+    fn gc_store_cap_counts_invalid_entries_not_just_chunks() {
+        // A store shaped as pure junk must hit the cap too:
+        // counting only valid chunks would leave the
+        // invalid-entry list (and its sort) unbounded.
+        let tmp = TempDir::new("gc-store-junk-cap");
+        for name in ["junk-a", "junk-b", "junk-c"] {
+            fs::write(tmp.path().join(name), "x").unwrap();
+        }
+        let (chunks, invalid_entries) = store_chunks_with_limit(tmp.path(), 3).unwrap();
+        assert!(chunks.is_empty());
+        assert_eq!(
+            invalid_entries,
+            vec![
+                "junk-a".to_string(),
+                "junk-b".to_string(),
+                "junk-c".to_string()
+            ]
+        );
+        assert!(store_chunks_with_limit(tmp.path(), 2).is_err());
     }
 
     #[test]

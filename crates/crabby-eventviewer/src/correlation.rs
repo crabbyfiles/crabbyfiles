@@ -28,20 +28,131 @@ fn truncate_to(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
+/// One encoded character at the start of `s`: percent-encoding
+/// (`%77`), a JSON unicode escape (`\u0077`), or an HTML entity
+/// (`&#119;`, `&#x77;`, `&equals;`, `&colon;`). Returns the
+/// decoded character and bytes consumed. Log pipelines that
+/// JSON/HTML/URL-encode a record encode the key and separator
+/// too; matching only the literal spelling leaked the value.
+fn escape_at(s: &str) -> Option<(char, usize)> {
+    let bytes = s.as_bytes();
+    match bytes.first()? {
+        b'%' if bytes.len() >= 3
+            && bytes[1].is_ascii_hexdigit()
+            && bytes[2].is_ascii_hexdigit() =>
+        {
+            let byte = u8::from_str_radix(&s[1..3], 16).ok()?;
+            Some((byte as char, 3))
+        }
+        b'\\'
+            if s.starts_with("\\u")
+                && bytes.len() >= 6
+                && bytes[2..6].iter().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            let cp = u32::from_str_radix(&s[2..6], 16).ok()?;
+            Some((char::from_u32(cp)?, 6))
+        }
+        b'&' => {
+            if let Some(rest) = s.strip_prefix("&#x").or_else(|| s.strip_prefix("&#X")) {
+                // At most 6 hex digits name a codepoint; a
+                // longer run is not an entity, and scanning it
+                // whole defeated the caller's key-length cap.
+                let hex_len = rest
+                    .bytes()
+                    .take(7)
+                    .take_while(|b| b.is_ascii_hexdigit())
+                    .count();
+                if hex_len == 0 || hex_len > 6 {
+                    return None;
+                }
+                let cp = u32::from_str_radix(rest.get(..hex_len)?, 16).ok()?;
+                if rest[hex_len..].starts_with(';') {
+                    Some((char::from_u32(cp)?, 3 + hex_len + 1))
+                } else {
+                    None
+                }
+            } else if let Some(rest) = s.strip_prefix("&#") {
+                let dec_len = rest
+                    .bytes()
+                    .take(8)
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
+                if dec_len == 0 || dec_len > 7 {
+                    return None;
+                }
+                let cp: u32 = rest.get(..dec_len)?.parse().ok()?;
+                if rest[dec_len..].starts_with(';') {
+                    Some((char::from_u32(cp)?, 2 + dec_len + 1))
+                } else {
+                    None
+                }
+            } else if s.starts_with("&equals;") {
+                Some(('=', 8))
+            } else if s.starts_with("&colon;") {
+                Some((':', 7))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Decode every [`escape_at`] form in a key before matching, so
+/// `pass\u0077ord`, `pass&#119;ord` and `pass%77ord` are the
+/// credential field they spell. Percent-decoding is byte-wise
+/// first so `%C3%A4` reassembles into `ä` for the accent fold.
+fn decode_key_escapes(key: &str) -> String {
+    // Bounded repeat: double-encoded keys (`pass%2577ord`)
+    // decode to `pass%77ord` first and `password` second.
+    let mut current = key.to_string();
+    for _ in 0..3 {
+        let next = decode_key_escapes_once(&current);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    current
+}
+
+fn decode_key_escapes_once(key: &str) -> String {
+    if !key.contains(['%', '\\', '&']) {
+        return key.to_string();
+    }
+    let mut bytes: Vec<u8> = Vec::with_capacity(key.len());
+    let mut rest = key;
+    while !rest.is_empty() {
+        if rest.starts_with('%') {
+            if let Some((byte, len)) = escape_at(rest).map(|(c, n)| (c as u32, n)) {
+                if byte <= 0xff {
+                    bytes.push(byte as u8);
+                    rest = &rest[len..];
+                    continue;
+                }
+            }
+        } else if let Some((c, len)) = escape_at(rest) {
+            let mut buf = [0u8; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            rest = &rest[len..];
+            continue;
+        }
+        let c = rest.chars().next().unwrap_or('\u{fffd}');
+        let mut buf = [0u8; 4];
+        bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        rest = &rest[c.len_utf8()..];
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// Is this key name credential-bearing? Matching is by whole
 /// key segment (split on `-`/`_`/`.` and camelCase humps), so
 /// `sessionId`, `x-api-key` and `user_password` match while
 /// `monkey`, `passage` and `shipping` do not.
 fn sensitive_key(key: &str) -> bool {
-    // Percent-encoded separators and accented spellings
-    // (access%5Ftoken, pässword) must not defeat matching.
-    let decoded = key
-        .replace("%5F", "_")
-        .replace("%5f", "_")
-        .replace("%2D", "-")
-        .replace("%2d", "-")
-        .replace("%2E", ".")
-        .replace("%2e", ".");
+    // Encoded spellings (access%5Ftoken, pass\u0077ord,
+    // pässword) must not defeat matching.
+    let decoded = decode_key_escapes(key);
     let fold = |c: char| match c {
         'à'..='å' | 'À'..='Å' => 'a',
         'è'..='ë' | 'È'..='Ë' => 'e',
@@ -51,6 +162,25 @@ fn sensitive_key(key: &str) -> bool {
         'ý' | 'ÿ' | 'Ý' => 'y',
         'ñ' | 'Ñ' => 'n',
         'ç' | 'Ç' => 'c',
+        // Fullwidth ASCII (`ｐａｓｓｗｏｒｄ`) is the same key.
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c),
+        // Cyrillic/Greek lookalikes (`pаssword` with a Cyrillic
+        // а) must not defeat matching either.
+        'а' | 'А' | 'α' | 'Α' => 'a',
+        'е' | 'Е' | 'ε' | 'Ε' => 'e',
+        'о' | 'О' | 'ο' | 'Ο' => 'o',
+        'р' | 'Р' | 'ρ' | 'Ρ' => 'p',
+        'с' | 'С' | 'ϲ' => 'c',
+        'х' | 'Х' | 'χ' | 'Χ' => 'x',
+        'у' | 'У' => 'y',
+        'і' | 'І' | 'ι' | 'Ι' => 'i',
+        'к' | 'К' | 'κ' | 'Κ' => 'k',
+        'м' | 'М' => 'm',
+        'н' | 'Н' => 'h',
+        'т' | 'Т' | 'τ' | 'Τ' => 't',
+        'в' | 'В' => 'b',
+        'ѕ' | 'Ѕ' => 's',
+        'ј' | 'Ј' => 'j',
         other => other,
     };
     let normalized_full: String = decoded
@@ -231,6 +361,61 @@ fn bare_value_end(input: &str, start: usize) -> usize {
     i
 }
 
+/// Length of an encoded `=`/`:` separator at the start of
+/// `s`, including one double-encoding layer (`%253D` decodes
+/// to `%3D`, then `=`; `&#38;#61;` likewise). `None` when the
+/// text does not start with such a separator.
+fn encoded_sep_len(s: &str) -> Option<usize> {
+    let (ch, len) = escape_at(s)?;
+    if matches!(ch, '=' | ':') {
+        return Some(len);
+    }
+    let rest = &s[len..];
+    match ch {
+        // `%25` + `3D`: the inner escape lost its `%`.
+        '%' => {
+            let hex = rest.get(..2)?;
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let byte = u8::from_str_radix(hex, 16).ok()?;
+            matches!(byte, b'=' | b':').then_some(len + 2)
+        }
+        // `&#38;` + `#61;` / `#x3d;` / `equals;`.
+        '&' => {
+            let inner = format!("&{rest}");
+            let (ch2, len2) = escape_at(&inner)?;
+            matches!(ch2, '=' | ':').then_some(len + len2 - 1)
+        }
+        // `\u005c` + `u003d`.
+        '\\' => {
+            let inner = format!("\\{rest}");
+            let (ch2, len2) = escape_at(&inner)?;
+            matches!(ch2, '=' | ':').then_some(len + len2 - 1)
+        }
+        _ => None,
+    }
+}
+
+/// Decode the structural XML entities so entity-encoded markup
+/// (`&lt;password&gt;hunter`) reaches the same redaction paths
+/// as literal markup.
+fn decode_xml_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#60;", "<")
+        .replace("&#62;", ">")
+        .replace("&#x3c;", "<")
+        .replace("&#x3e;", ">")
+        .replace("&#x3C;", "<")
+        .replace("&#x3E;", ">")
+}
+
 /// Redact credential values in free text before tokenising, so
 /// multi-word quoted secrets cannot leak word by word. Handles
 /// `key=value`, `key: value`, JSON `"key": "value"` (and single
@@ -261,7 +446,14 @@ fn redact_sensitive(input: &str) -> String {
         let c = bytes[i];
         // XML-form secret: <password>hunter2</password>
         if c == b'<' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic() {
-            if let Some(gt) = input[i..].find('>') {
+            // Bound the tag scan: searching for '>' to the end
+            // of input at every '<' is quadratic on `<a<a<a…`.
+            let scan_end = (i + 256).min(bytes.len());
+            let gt = bytes[i..scan_end]
+                .iter()
+                .position(|&b| b == b'>')
+                .filter(|&at| input.is_char_boundary(i + at));
+            if let Some(gt) = gt {
                 let tag = &input[i + 1..i + gt];
                 let name = tag
                     .split(|ch: char| ch.is_whitespace() || ch == '/')
@@ -269,8 +461,14 @@ fn redact_sensitive(input: &str) -> String {
                     .unwrap_or("");
                 if sensitive_key(name) && !tag.ends_with('/') {
                     let value_at = i + gt + 1;
-                    let value_end = input[value_at..]
-                        .find('<')
+                    // Consume to the matching close tag, not the
+                    // next '<': `<password><b>hunter</b></password>`
+                    // and CDATA-wrapped secrets leaked past the
+                    // nested tag. No close tag: consume to end.
+                    let close = format!("</{name}>");
+                    let value_end = bytes[value_at..]
+                        .windows(close.len())
+                        .position(|w| w.eq_ignore_ascii_case(close.as_bytes()))
                         .map(|at| value_at + at)
                         .unwrap_or(input.len());
                     if value_end > value_at {
@@ -335,7 +533,59 @@ fn redact_sensitive(input: &str) -> String {
             let mut spaces = 0usize;
             while j < bytes.len() && j - key_start < 64 {
                 let b = bytes[j];
-                if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'%') {
+                // Encoded key characters are part of the key
+                // (pass\u0077ord, pass&#119;ord); an encoded
+                // separator ends it (password%3Dx, password&#61;x)
+                // so the separator logic below can see it.
+                if matches!(b, b'%' | b'\\' | b'&') {
+                    match escape_at(&input[j..]) {
+                        Some((ch, len))
+                            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') =>
+                        {
+                            j += len;
+                            continue;
+                        }
+                        // Double encoding: `%25` decodes to `%`,
+                        // which starts the inner escape
+                        // (`pass%2577ord`); keep scanning so the
+                        // whole key is one candidate.
+                        // Only when the inner decoded char is a
+                        // key char: a double-encoded separator
+                        // (`password%253Dx`) must end the key so
+                        // the separator logic can consume it.
+                        Some((ch, len))
+                            if (ch == '%'
+                                && input[j + len..].get(..2).is_some_and(|h| {
+                                    u8::from_str_radix(h, 16).is_ok_and(|byte| {
+                                        byte.is_ascii_alphanumeric()
+                                            || matches!(byte, b'_' | b'-' | b'.')
+                                    })
+                                }))
+                                || (ch == '&'
+                                    && escape_at(&format!("&{}", &input[j + len..]))
+                                        .is_some_and(|(inner, _)| {
+                                            inner.is_ascii_alphanumeric()
+                                                || matches!(inner, '_' | '-' | '.')
+                                        }))
+                                || (ch == '\\'
+                                    && escape_at(&format!("\\{}", &input[j + len..]))
+                                        .is_some_and(|(inner, _)| {
+                                            inner.is_ascii_alphanumeric()
+                                                || matches!(inner, '_' | '-' | '.')
+                                        })) =>
+                        {
+                            j += len;
+                            continue;
+                        }
+                        Some(_) => break,
+                        None if b == b'%' => {
+                            j += 1;
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
+                if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
                     j += 1;
                 } else if b >= 0x80 {
                     let ch_len = input[j..].chars().next().map_or(1, |ch| ch.len_utf8());
@@ -348,7 +598,7 @@ fn redact_sensitive(input: &str) -> String {
                     } else {
                         break;
                     }
-                } else if b == b' '
+                } else if matches!(b, b' ' | b'\t')
                     && spaces < 2
                     && j + 1 < bytes.len()
                     && (bytes[j + 1].is_ascii_alphabetic() || bytes[j + 1] >= 0x80)
@@ -379,13 +629,33 @@ fn redact_sensitive(input: &str) -> String {
             while sep_at < bytes.len() && matches!(bytes[sep_at], b' ' | b'\t' | b'\n' | b'\r') {
                 sep_at += 1;
             }
-            // Fullwidth separators (password＝x / password：x).
-            let fullwidth_sep =
-                input[sep_at..].starts_with('\u{ff1d}') || input[sep_at..].starts_with('\u{ff1a}');
-            let has_sep = sep_at < bytes.len()
-                && (matches!(bytes[sep_at], b'=' | b':') || fullwidth_sep)
-                && !(bytes[sep_at] == b':' && input[sep_at..].starts_with("://"));
-            let sep_len = if fullwidth_sep { 3 } else { 1 };
+            // Separators beyond `=`/`:`: fullwidth (password＝x),
+            // assignment/arrow spellings (password=>x, password->x,
+            // password:=x), escaped (password\=x), and encoded
+            // (password%3Dx, password&#61;x, password\u003dx).
+            // Redacting only the operator token leaked the value
+            // after it.
+            let sep_rest = &input[sep_at..];
+            let sep_len = if sep_rest.starts_with('\u{ff1d}') || sep_rest.starts_with('\u{ff1a}') {
+                Some(3)
+            } else if ["=>", "->", ":=", "=:", "==", "\\=", "\\:"]
+                .iter()
+                .any(|op| sep_rest.starts_with(op))
+            {
+                Some(2)
+            } else if sep_at < bytes.len() && matches!(bytes[sep_at], b'=' | b':') {
+                Some(1)
+            } else {
+                encoded_sep_len(sep_rest)
+            };
+            let has_sep = sep_len.is_some()
+                && !(sep_at < bytes.len() && bytes[sep_at] == b':' && sep_rest.starts_with("://"));
+            let sep_len = sep_len.unwrap_or(1);
+            let decoded_key: std::borrow::Cow<'_, str> = if key.contains(['%', '\\', '&']) {
+                decode_key_escapes(key).into()
+            } else {
+                key.into()
+            };
             if !key.is_empty() && has_sep && sensitive_key(key) {
                 let mut value_at = sep_at + sep_len;
                 while value_at < bytes.len()
@@ -393,12 +663,28 @@ fn redact_sensitive(input: &str) -> String {
                 {
                     value_at += 1;
                 }
+                // Spaced operator chain (password = > x,
+                // password: = x): the operator is not the value;
+                // consuming only it leaked the secret after it.
+                loop {
+                    let rest = &input[value_at..];
+                    let op_len = ["=>", "->", ">", ":", "="].iter().find_map(|op| {
+                        rest.strip_prefix(op)
+                            .filter(|tail| tail.starts_with([' ', '\t']))
+                            .map(|_| op.len())
+                    });
+                    let Some(op_len) = op_len else { break };
+                    value_at += op_len;
+                    while value_at < bytes.len() && matches!(bytes[value_at], b' ' | b'\t') {
+                        value_at += 1;
+                    }
+                }
                 if value_at < bytes.len()
                     && !matches!(bytes[value_at], b',' | b';' | b'}' | b']' | b')')
                 {
                     out.push_str(&input[i..value_at]);
                     out.push_str("<redacted>");
-                    if key.eq_ignore_ascii_case("authorization") {
+                    if decoded_key.eq_ignore_ascii_case("authorization") {
                         // Whole header value, quoted or not, plus
                         // a credential wrapped onto the next line
                         // (Authorization: Bearer\n<cred>).
@@ -422,9 +708,9 @@ fn redact_sensitive(input: &str) -> String {
                             }
                         }
                         i = end;
-                    } else if key.eq_ignore_ascii_case("cookie")
-                        || key.eq_ignore_ascii_case("set-cookie")
-                        || key.eq_ignore_ascii_case("setcookie")
+                    } else if decoded_key.eq_ignore_ascii_case("cookie")
+                        || decoded_key.eq_ignore_ascii_case("set-cookie")
+                        || decoded_key.eq_ignore_ascii_case("setcookie")
                     {
                         i = input[value_at..]
                             .find('\n')
@@ -432,9 +718,9 @@ fn redact_sensitive(input: &str) -> String {
                             .unwrap_or(input.len());
                     } else if matches!(bytes[value_at], b'"' | b'\'') {
                         i = quoted_value_end(input, value_at);
-                    } else if key.eq_ignore_ascii_case("cookie")
-                        || key.eq_ignore_ascii_case("set-cookie")
-                        || key.eq_ignore_ascii_case("setcookie")
+                    } else if decoded_key.eq_ignore_ascii_case("cookie")
+                        || decoded_key.eq_ignore_ascii_case("set-cookie")
+                        || decoded_key.eq_ignore_ascii_case("setcookie")
                     {
                         // Cookie headers carry many name=value
                         // pairs separated by ';': redacting only
@@ -443,7 +729,7 @@ fn redact_sensitive(input: &str) -> String {
                             .find('\n')
                             .map(|at| value_at + at)
                             .unwrap_or(input.len());
-                    } else if key.eq_ignore_ascii_case("authorization") {
+                    } else if decoded_key.eq_ignore_ascii_case("authorization") {
                         i = input[value_at..]
                             .find('\n')
                             .map(|at| value_at + at)
@@ -459,7 +745,7 @@ fn redact_sensitive(input: &str) -> String {
                         // unquoted multi-word secret must not leak
                         // after the first word. Consume to , ; or
                         // newline for passphrase-like keys.
-                        let kl = key.to_ascii_lowercase();
+                        let kl = decoded_key.to_ascii_lowercase();
                         if kl.contains("password")
                             || kl.contains("passphrase")
                             || kl.contains("secret")
@@ -536,22 +822,31 @@ fn redact_sensitive(input: &str) -> String {
                     "updated",
                     "created",
                 ];
-                let words: Vec<&str> = key.split(' ').collect();
+                let words: Vec<&str> = key.split_whitespace().collect();
                 for take in (1..=words.len().min(2)).rev() {
                     let cand = words[..take].join(" ");
                     if !sensitive_key(&cand) {
                         continue;
                     }
+                    // Any whitespace run separates key and value
+                    // (password\thunter2, password  hunter2, a
+                    // value wrapped to the next line), with an
+                    // optional "is" in between. Exactly-one-space
+                    // matching leaked every other spelling; the
+                    // STOP list still keeps ordinary prose.
                     let mut value_at = key_start + cand.len();
-                    // Optional "is" between key and value.
                     let rest = &input[value_at..];
-                    let after_is = rest.strip_prefix(" is ").map(|r| input.len() - r.len());
-                    if let Some(at) = after_is {
-                        value_at = at;
-                    } else if rest.starts_with(' ') {
-                        value_at += 1;
-                    } else {
+                    let ws = rest.len() - rest.trim_start_matches([' ', '\t', '\n', '\r']).len();
+                    if ws == 0 {
                         continue;
+                    }
+                    value_at += ws;
+                    if let Some(tail) = input[value_at..].strip_prefix("is") {
+                        let ws2 =
+                            tail.len() - tail.trim_start_matches([' ', '\t', '\n', '\r']).len();
+                        if ws2 > 0 {
+                            value_at += 2 + ws2;
+                        }
                     }
                     if value_at >= bytes.len() {
                         continue;
@@ -579,7 +874,7 @@ fn redact_sensitive(input: &str) -> String {
                 continue;
             }
             // Bare Bearer/Basic scheme: `Bearer <cred>`.
-            let first_word = key.split(' ').next().unwrap_or("");
+            let first_word = key.split_whitespace().next().unwrap_or("");
             let lower_key = first_word.to_ascii_lowercase();
             if quote.is_none() && (lower_key == "bearer" || lower_key == "basic") {
                 let mut value_at = key_start + first_word.len();
@@ -649,12 +944,13 @@ pub fn fingerprint(message: &str) -> String {
         .chars()
         .filter(|c| !crate::is_format_spoof_char(*c))
         .collect();
-    let redacted = redact_sensitive(&stripped);
+    let redacted = redact_sensitive(&decode_xml_entities(&stripped));
     let mut pieces: Vec<String> = Vec::new();
     // Scan-bound omission is truncation even when the retained
     // fingerprint is short ("ok" + 16KiB spaces + more).
     let mut truncated = bounded.len() < message.len();
     let mut prev_word = String::new();
+    let mut pieces_len = 0usize;
     for (n, token) in redacted.split_whitespace().enumerate() {
         if n >= 128 {
             truncated = true;
@@ -671,15 +967,28 @@ pub fn fingerprint(message: &str) -> String {
         } else {
             fingerprint_token(truncate_to(token, MAX_FINGERPRINT))
         };
+        // Leading alphabetic run: `HTTP/1.1 404` keeps its
+        // status code like `HTTP 404` does.
         prev_word = token
-            .trim_matches(|c: char| !c.is_ascii_alphabetic())
+            .trim_start_matches(|c: char| !c.is_ascii_alphabetic())
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect::<String>()
             .to_ascii_lowercase();
         if token.len() > MAX_FINGERPRINT && piece.len() > MAX_FINGERPRINT - 4 {
             truncated = true;
         }
         // Sanitized per piece: ESC/bidi/control in a token never
         // reaches a summary, CSV or terminal via a fingerprint.
-        pieces.push(crate::sanitize_log_text(&piece, MAX_FINGERPRINT));
+        let piece = crate::sanitize_log_text(&piece, MAX_FINGERPRINT);
+        pieces_len += piece.len() + 1;
+        pieces.push(piece);
+        // Stop once past the cap: joining up to 128 pieces of
+        // 512 bytes to keep 512 was pure allocation churn.
+        if pieces_len > MAX_FINGERPRINT {
+            truncated = true;
+            break;
+        }
     }
     let mut out = pieces.join(" ");
     const MARKER: &str = " <truncated>";
@@ -804,6 +1113,46 @@ fn value_placeholder(v: &str) -> Option<&'static str> {
             return Some("<email>");
         }
     }
+    // Sensitive filenames and relative paths into credential
+    // directories, with or without a leading slash:
+    // `users/bob/.ssh/id_rsa`, a bare `id_rsa`, `.env`.
+    let basename = core
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(core)
+        .to_ascii_lowercase();
+    if matches!(
+        basename.as_str(),
+        "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | ".env"
+            | "credentials"
+            | ".credentials"
+            | "authorized_keys"
+            | "known_hosts"
+    ) || [".pem", ".key", ".p12", ".pfx", ".keystore"]
+        .iter()
+        .any(|ext| basename.ends_with(ext) && basename.len() > ext.len())
+        || core.split('/').any(|seg| {
+            matches!(
+                seg.to_ascii_lowercase().as_str(),
+                ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker"
+            )
+        })
+        || ((core.contains('/') || core.contains('\\'))
+            && matches!(
+                core.split(['/', '\\'])
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "home" | "users" | "root" | "private" | "etc"
+            ))
+    {
+        return Some("<path>");
+    }
     // Windows drive / UNC / backslash paths, unix paths.
     let bytes = core.as_bytes();
     if (bytes.len() >= 3
@@ -846,9 +1195,27 @@ fn value_placeholder(v: &str) -> Option<&'static str> {
 }
 
 fn fingerprint_token(token: &str) -> String {
-    if token.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']')) == "<redacted>"
+    if token.trim_matches(|c: char| {
+        matches!(
+            c,
+            ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\''
+        )
+    }) == "<redacted>"
     {
         return "<redacted>".into();
+    }
+    // `encoded-key=<redacted>` / `key%3D<redacted>`: the marker
+    // is the value; core-trimming below ate its closing `>` and
+    // digit-collapsing mangled the encoded key around it.
+    if let Some(at) = token.find("<redacted>") {
+        let (prefix, suffix) = token.split_at(at);
+        if suffix["<redacted>".len()..]
+            .chars()
+            .all(|c| matches!(c, ',' | ';' | ')' | ']' | '}' | '"' | '\''))
+        {
+            let prefix = prefix.trim_start_matches(['{', '[', '(', '"', '\'']);
+            return format!("{}<redacted>", collapse_digits_lower(prefix));
+        }
     }
     let core = token.trim_matches(|c: char| {
         matches!(
@@ -872,9 +1239,24 @@ fn fingerprint_token(token: &str) -> String {
     if let Some(ph) = value_placeholder(core) {
         return ph.into();
     }
-    // Bare userinfo user:pass@host (no scheme, no dotted host).
-    if let Some((userinfo, _host)) = core.split_once('@') {
-        if userinfo.contains(':') && !userinfo.is_empty() {
+    // Bare query/fragment: `example.com/reset?token=hunter`
+    // has no scheme for the URL rule and no valid key for the
+    // key=value rule, so the secret survived digit-collapsing.
+    if let Some(at) = core.find(['?', '#']) {
+        let (prefix, suffix) = (&core[..at], &core[at + 1..]);
+        if !suffix.is_empty()
+            && (suffix.contains('=')
+                || prefix.contains(['.', '/'])
+                || sensitive_key(suffix.split(['=', '&']).next().unwrap_or("")))
+        {
+            return format!("{}?<query>", collapse_digits_lower(prefix));
+        }
+    }
+    // Bare userinfo / address: user:pass@host, and user@host
+    // with no dotted domain for the email rule (`bob@internal`
+    // kept the username).
+    if let Some((userinfo, host)) = core.split_once('@') {
+        if !userinfo.is_empty() && !host.is_empty() {
             return "<redacted>@<host>".into();
         }
     }
@@ -904,6 +1286,23 @@ fn fingerprint_token(token: &str) -> String {
             return format!("{kl}{sep}{ph}");
         }
         if v.chars().all(|c| c.is_ascii_digit()) {
+            // `status=404` / `exit=137` are different failures,
+            // like `HTTP 404` in prose form.
+            let semantic = kl.replace(['-', '_'], "");
+            if matches!(
+                semantic.as_str(),
+                "http"
+                    | "status"
+                    | "statuscode"
+                    | "exit"
+                    | "exitcode"
+                    | "code"
+                    | "errno"
+                    | "signal"
+                    | "errorcode"
+            ) {
+                return format!("{kl}{sep}{v}");
+            }
             return format!("{kl}{sep}<n>");
         }
         if v.len() >= 8 && v.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -918,18 +1317,55 @@ fn fingerprint_token(token: &str) -> String {
     if is_opaque(core) {
         return "<opaque>".into();
     }
+    // Bare hex blob below the opaque threshold
+    // (`deadbeefcafe1234` session ids kept every digit/letter
+    // that digit-collapsing did not touch).
+    if core.len() >= 12
+        && core.chars().all(|c| c.is_ascii_hexdigit())
+        && core.chars().any(|c| c.is_ascii_alphabetic())
+        && (core.chars().any(|c| c.is_ascii_digit()) || core.len() >= 16)
+    {
+        return "<hex>".into();
+    }
     collapse_digits_lower(core)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct EventGroup {
     pub fingerprint: String,
     pub provider: String,
+    /// Source is part of group identity, so it is exposed:
+    /// two groups differing only by source used to render as
+    /// identical summary/CSV rows with split counts.
+    pub source: String,
     pub count: usize,
+    /// Events in the group with a plausible epoch. `per_hour`
+    /// rates use this, not `count`: untimestamped events have
+    /// no place in a rate over an observed span.
+    pub timestamped_count: usize,
     pub max_level: Level,
     pub first_seen: Option<i64>,
     pub last_seen: Option<i64>,
     pub example: String,
+}
+
+impl std::fmt::Debug for EventGroup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventGroup")
+            .field(
+                "fingerprint",
+                &crate::correlate::debug_text(&self.fingerprint),
+            )
+            .field("provider", &crate::correlate::debug_text(&self.provider))
+            .field("source", &crate::correlate::debug_text(&self.source))
+            .field("count", &self.count)
+            .field("timestamped_count", &self.timestamped_count)
+            .field("max_level", &self.max_level)
+            .field("first_seen", &self.first_seen)
+            .field("last_seen", &self.last_seen)
+            .field("example", &crate::correlate::debug_text(&self.example))
+            .finish()
+    }
 }
 
 impl EventGroup {
@@ -943,7 +1379,8 @@ impl EventGroup {
     /// instant (a rate would be invented).
     pub fn per_hour(&self) -> Option<f64> {
         let span = self.span_secs()?;
-        (span > 0).then(|| self.count as f64 * 3600.0 / span as f64)
+        (span > 0 && self.timestamped_count > 0)
+            .then(|| self.timestamped_count as f64 * 3600.0 / span as f64)
     }
 }
 
@@ -959,7 +1396,7 @@ fn plausible_epoch(sort_key: i64) -> Option<i64> {
 pub const MAX_ANALYSED_EVENTS: usize = 200_000;
 
 /// Grouping result with truncation honesty.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct GroupReport {
     pub groups: Vec<EventGroup>,
     /// Events actually grouped (at most [`MAX_ANALYSED_EVENTS`]).
@@ -974,6 +1411,18 @@ pub struct GroupReport {
 /// differing only past the cap do not merge. Raw multi-MiB /
 /// control-bearing provider strings are never retained/cloned
 /// into group keys, counts or CSV.
+impl std::fmt::Debug for GroupReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupReport")
+            .field("groups", &&self.groups[..self.groups.len().min(20)])
+            .field("groups_len", &self.groups.len())
+            .field("considered", &self.considered)
+            .field("dropped_events", &self.dropped_events)
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
 fn provider_identity(raw: &str) -> String {
     // One shared identity with correlate (Unicode fold,
     // whitespace collapse, invisible-char distinction).
@@ -990,8 +1439,54 @@ fn provider_display(raw: &str) -> String {
 /// Credential-redact a display field (provider/source) before
 /// summaries/exports. Bounded scan.
 pub(crate) fn redact_display(raw: &str) -> String {
-    let bounded = truncate_to(raw, 4096);
-    redact_sensitive(bounded)
+    redact_capped(raw, 4096)
+}
+
+/// Redact BEFORE capping: scan a window well past the display
+/// cap, redact credentials in that window, and only then cap
+/// the redacted result to `cap_chars`. Capping first left a
+/// secret straddling the cap as a short prefix no
+/// assignment/shape rule recognised (quoted values in
+/// particular), and that prefix was displayed verbatim.
+/// When the scan window itself truncates the input, a tail
+/// that could be the start of a credential whose recognising
+/// context lies past the window (URL userinfo with no `@`
+/// yet, an unterminated quoted assignment) is cut to
+/// `<redacted>` rather than shown.
+pub(crate) fn redact_capped(raw: &str, cap_chars: usize) -> String {
+    let scan_chars = cap_chars.saturating_add(4096);
+    let mut scan = String::new();
+    let mut truncated = false;
+    for (n, c) in raw.chars().enumerate() {
+        if n >= scan_chars {
+            truncated = true;
+            break;
+        }
+        scan.push(c);
+    }
+    // Format chars inside a key (`pass<ZWSP>word=…`) and
+    // entity-encoded markup must not defeat redaction here
+    // either; fingerprint() already stripped/decoded both.
+    let stripped: String = scan
+        .chars()
+        .filter(|c| !crate::is_format_spoof_char(*c))
+        .collect();
+    let mut redacted = redact_sensitive(&decode_xml_entities(&stripped));
+    if truncated {
+        // URL userinfo whose `@` is past the scan window:
+        // `scheme://user:pass…` was copied verbatim because
+        // the authority never terminated inside the window.
+        if let Some(at) = redacted.rfind("://") {
+            let authority = &redacted[at + 3..];
+            if !authority.contains(['@', '/', '?', '#', ' ', '\t', '\n', '\r'])
+                && authority.contains(':')
+            {
+                redacted.truncate(at + 3);
+                redacted.push_str("<redacted>");
+            }
+        }
+    }
+    crate::sanitize_log_text(&redacted, cap_chars)
 }
 
 /// Group events by (provider, fingerprint), most frequent first
@@ -1001,7 +1496,10 @@ pub fn group_events_report(events: &[Event]) -> GroupReport {
     let considered = events.len().min(MAX_ANALYSED_EVENTS);
     let dropped_events = events.len() - considered;
     // Last-N in input order, same policy as plan_correlation.
-    let mut map: BTreeMap<(String, String, Level, String), EventGroup> = BTreeMap::new();
+    // Value carries the canonical provider key beside the
+    // group so colliding provider displays can be
+    // disambiguated after counting.
+    let mut map: BTreeMap<(String, String, Level, String), (String, EventGroup)> = BTreeMap::new();
     for e in &events[dropped_events..] {
         let fp = fingerprint(&e.message);
         // Level and source are part of identity: an Info and a
@@ -1012,35 +1510,74 @@ pub fn group_events_report(events: &[Event]) -> GroupReport {
             e.level,
             fp.clone(),
         );
-        let g = map.entry(key).or_insert_with(|| EventGroup {
-            fingerprint: fp.clone(),
-            provider: provider_display(&e.provider),
-            count: 0,
-            max_level: e.level,
-            first_seen: None,
-            last_seen: None,
-            // Example is exported in summaries: the sanitized,
-            // redacted fingerprint, never raw message text.
-            example: if fp.len() > 300 && fp.ends_with("<truncated>") {
-                format!("{} <truncated>", truncate_to(&fp, 288).trim_end())
-            } else {
-                crate::sanitize_log_text(&fp, 300)
-            },
+        let provider_key = key.0.clone();
+        // Display spellings computed once per event: the insert
+        // path and the smallest-spelling update below each ran
+        // the redaction scan + canonical hash again.
+        let display = provider_display(&e.provider);
+        let source_display = provider_display(&e.source);
+        let entry = map.entry(key).or_insert_with(|| {
+            (
+                provider_key,
+                EventGroup {
+                    fingerprint: fp.clone(),
+                    provider: display.clone(),
+                    source: source_display.clone(),
+                    count: 0,
+                    timestamped_count: 0,
+                    max_level: e.level,
+                    first_seen: None,
+                    last_seen: None,
+                    // Example is exported in summaries: the
+                    // sanitized, redacted fingerprint, never raw
+                    // message text. Truncation is marked, not
+                    // silent, whether or not the fingerprint
+                    // itself already carried the marker.
+                    example: if fp.len() > 300 {
+                        format!("{} <truncated>", truncate_to(&fp, 288).trim_end())
+                    } else {
+                        crate::sanitize_log_text(&fp, 300)
+                    },
+                },
+            )
         });
+        let g = &mut entry.1;
+        // Smallest display spelling wins so output does not
+        // depend on which spelling arrived first.
+        if display < g.provider {
+            g.provider = display;
+        }
+        if source_display < g.source {
+            g.source = source_display;
+        }
         g.count += 1;
         g.max_level = g.max_level.max(e.level);
         if let Some(t) = plausible_epoch(e.sort_key) {
+            g.timestamped_count += 1;
             g.first_seen = Some(g.first_seen.map_or(t, |f| f.min(t)));
             g.last_seen = Some(g.last_seen.map_or(t, |l| l.max(t)));
         }
     }
-    let mut groups: Vec<EventGroup> = map.into_values().collect();
+    let keyed: Vec<(String, EventGroup)> = map.into_values().collect();
+    let mut display_keys = crate::correlate::DisplayCollisions::new();
+    for (key, g) in &keyed {
+        crate::correlate::note_display_key(&mut display_keys, &g.provider, key);
+    }
+    let mut groups: Vec<EventGroup> = keyed
+        .into_iter()
+        .map(|(key, mut g)| {
+            let colliding = crate::correlate::display_collides(&display_keys, &g.provider);
+            g.provider = crate::correlate::disambiguate_display(&key, &g.provider, colliding);
+            g
+        })
+        .collect();
     groups.sort_by(|a, b| {
         b.count
             .cmp(&a.count)
             .then_with(|| b.max_level.cmp(&a.max_level))
             .then_with(|| a.fingerprint.cmp(&b.fingerprint))
             .then_with(|| a.provider.cmp(&b.provider))
+            .then_with(|| a.source.cmp(&b.source))
     });
     GroupReport {
         groups,
@@ -1064,6 +1601,21 @@ pub struct Burst {
     pub peak_level: Level,
 }
 
+/// Burst detection with cap/config accounting: the plain
+/// [`detect_bursts`] form cannot distinguish "invalid config"
+/// or "cap dropped events" from "genuinely no bursts".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BurstDetectionReport {
+    pub bursts: Vec<Burst>,
+    /// Events at/above `min_level` with a plausible epoch.
+    pub considered: usize,
+    pub excluded_below_level: usize,
+    pub excluded_unknown_time: usize,
+    pub dropped_events: usize,
+    pub truncated: bool,
+    pub config_error: Option<String>,
+}
+
 /// Detect bursts: maximal windows of `window_secs` holding at least
 /// `min_count` events at `min_level` or above. Overlapping windows
 /// merge. Only epoch-timestamped events participate.
@@ -1073,14 +1625,51 @@ pub fn detect_bursts(
     min_count: usize,
     min_level: Level,
 ) -> Vec<Burst> {
-    if window_secs <= 0 || min_count == 0 {
-        return Vec::new();
+    detect_bursts_report(events, window_secs, min_count, min_level).bursts
+}
+
+/// [`detect_bursts`] with honest counts. Invalid configs still
+/// classify every capped event, so
+/// considered+excluded+dropped accounts for the whole input.
+pub fn detect_bursts_report(
+    events: &[Event],
+    window_secs: i64,
+    min_count: usize,
+    min_level: Level,
+) -> BurstDetectionReport {
+    let dropped_events = events.len().saturating_sub(MAX_ANALYSED_EVENTS);
+    let capped = &events[dropped_events..];
+    let config_error = if window_secs <= 0 {
+        Some(format!("burst window must be positive, got {window_secs}s"))
+    } else if min_count == 0 {
+        Some("burst min_count must be at least 1".to_string())
+    } else {
+        None
+    };
+    let mut excluded_below_level = 0usize;
+    let mut excluded_unknown_time = 0usize;
+    let mut points: Vec<(i64, Level)> = Vec::new();
+    for e in capped {
+        if e.level < min_level {
+            excluded_below_level += 1;
+        } else if let Some(t) = plausible_epoch(e.sort_key) {
+            points.push((t, e.level));
+        } else {
+            excluded_unknown_time += 1;
+        }
     }
-    let mut points: Vec<(i64, Level)> = events[events.len().saturating_sub(MAX_ANALYSED_EVENTS)..]
-        .iter()
-        .filter(|e| e.level >= min_level)
-        .filter_map(|e| plausible_epoch(e.sort_key).map(|t| (t, e.level)))
-        .collect();
+    let considered = points.len();
+    if config_error.is_some() {
+        return BurstDetectionReport {
+            bursts: Vec::new(),
+            considered,
+            excluded_below_level,
+            excluded_unknown_time,
+            dropped_events,
+            truncated: dropped_events > 0,
+            config_error,
+        };
+    }
     points.sort_by_key(|(t, _)| *t);
     let mut bursts: Vec<Burst> = Vec::new();
     let mut i = 0;
@@ -1124,7 +1713,15 @@ pub fn detect_bursts(
             i += 1;
         }
     }
-    bursts
+    BurstDetectionReport {
+        bursts,
+        considered,
+        excluded_below_level,
+        excluded_unknown_time,
+        dropped_events,
+        truncated: dropped_events > 0,
+        config_error: None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1145,7 +1742,7 @@ impl TimelineBucket {
 }
 
 /// Timeline result with cap/truncation honesty.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TimelineReport {
     pub buckets: Vec<TimelineBucket>,
     pub untimestamped: usize,
@@ -1154,6 +1751,29 @@ pub struct TimelineReport {
     /// Buckets dropped by the bucket cap.
     pub dropped_buckets: usize,
     pub truncated: bool,
+    /// Set when `bucket_secs` was invalid: an empty report for
+    /// empty input must not look like a successful analysis.
+    pub config_error: Option<String>,
+}
+
+impl std::fmt::Debug for TimelineReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TimelineReport")
+            .field("buckets", &&self.buckets[..self.buckets.len().min(20)])
+            .field("buckets_len", &self.buckets.len())
+            .field("untimestamped", &self.untimestamped)
+            .field("dropped_events", &self.dropped_events)
+            .field("dropped_buckets", &self.dropped_buckets)
+            .field("truncated", &self.truncated)
+            .field(
+                "config_error",
+                &self
+                    .config_error
+                    .as_deref()
+                    .map(crate::correlate::debug_text),
+            )
+            .finish()
+    }
 }
 
 /// Bucket epoch-timestamped events into fixed-width timeline
@@ -1172,6 +1792,9 @@ pub fn timeline_report(events: &[Event], bucket_secs: i64) -> TimelineReport {
             dropped_events: events.len(),
             dropped_buckets: 0,
             truncated: !events.is_empty(),
+            config_error: Some(format!(
+                "timeline bucket must be positive, got {bucket_secs}s"
+            )),
         };
     }
     let considered = events.len().min(MAX_ANALYSED_EVENTS);
@@ -1206,6 +1829,7 @@ pub fn timeline_report(events: &[Event], bucket_secs: i64) -> TimelineReport {
         dropped_events,
         dropped_buckets,
         truncated: dropped_events > 0 || dropped_buckets > 0,
+        config_error: None,
     }
 }
 
@@ -1218,7 +1842,7 @@ pub fn timeline(events: &[Event], bucket_secs: i64) -> (Vec<TimelineBucket>, usi
     (report.buckets, report.untimestamped)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct CorrelationReport {
     pub total: usize,
     pub untimestamped: usize,
@@ -1234,23 +1858,62 @@ pub struct CorrelationReport {
     pub truncated: bool,
 }
 
+impl std::fmt::Debug for CorrelationReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let providers: Vec<(String, usize, usize)> = self
+            .provider_counts
+            .iter()
+            .take(20)
+            .map(|(p, t, e)| (crate::correlate::debug_text(p), *t, *e))
+            .collect();
+        f.debug_struct("CorrelationReport")
+            .field("total", &self.total)
+            .field("untimestamped", &self.untimestamped)
+            .field("groups", &&self.groups[..self.groups.len().min(20)])
+            .field("groups_len", &self.groups.len())
+            .field("bursts", &&self.bursts[..self.bursts.len().min(20)])
+            .field("bursts_len", &self.bursts.len())
+            .field("provider_counts", &providers)
+            .field("provider_counts_len", &self.provider_counts.len())
+            .field("considered", &self.considered)
+            .field("dropped_events", &self.dropped_events)
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
 pub fn correlate(events: &[Event]) -> CorrelationReport {
     let group_report = group_events_report(events);
     let considered = &events[events.len() - group_report.considered..];
     let bursts = detect_bursts(considered, 300, 10, Level::Warn);
     let mut providers: BTreeMap<String, (String, usize, usize)> = BTreeMap::new();
     for e in considered {
+        let display = provider_display(&e.provider);
         let entry = providers
             .entry(provider_identity(&e.provider))
-            .or_insert_with(|| (provider_display(&e.provider), 0, 0));
+            .or_insert_with(|| (display.clone(), 0, 0));
+        if display < entry.0 {
+            entry.0 = display;
+        }
         entry.1 += 1;
         if e.level >= Level::Error {
             entry.2 += 1;
         }
     }
+    let mut display_keys = crate::correlate::DisplayCollisions::new();
+    for (key, (display, _, _)) in &providers {
+        crate::correlate::note_display_key(&mut display_keys, display, key);
+    }
     let mut provider_counts: Vec<(String, usize, usize)> = providers
-        .into_values()
-        .map(|(p, t, err)| (p, t, err))
+        .into_iter()
+        .map(|(key, (p, t, err))| {
+            let colliding = crate::correlate::display_collides(&display_keys, &p);
+            (
+                crate::correlate::disambiguate_display(&key, &p, colliding),
+                t,
+                err,
+            )
+        })
         .collect();
     provider_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     CorrelationReport {
@@ -1271,7 +1934,10 @@ pub fn correlate(events: &[Event]) -> CorrelationReport {
 /// Single-line display cleaning for summaries: ESC/bidi/control
 /// (including CR/LF/TAB) cannot forge lines or drive a terminal.
 fn clean_display(s: &str) -> String {
-    crate::sanitize_log_text(s, 512)
+    // Redact as well as sanitise: report fields are public, so
+    // a crafted provider/fingerprint/label must not leak a
+    // credential through summary/CSV sinks.
+    redact_capped(s, 512)
         .chars()
         .map(|c| {
             if matches!(c, '\n' | '\t' | '\r') {
@@ -1326,9 +1992,13 @@ fn csv_cell(raw: &str) -> String {
 
 impl CorrelationReport {
     pub fn summary_text(&self, top: usize) -> String {
+        // Cap the rendered rows whatever `top` asks for: an
+        // unbounded top over 200k groups builds a multi-MB
+        // summary string. The not-shown line below discloses it.
+        let top = top.min(1_000);
         let mut out = format!(
-            "{} events ({} without epoch timestamps), {} distinct fingerprints, {} bursts\n",
-            self.total,
+            "{} events analysed ({} without epoch timestamps), {} distinct fingerprints, {} bursts\n",
+            self.considered,
             self.untimestamped,
             self.groups.len(),
             self.bursts.len()
@@ -1341,13 +2011,18 @@ impl CorrelationReport {
         }
         for g in self.groups.iter().take(top) {
             out.push_str(&format!(
-                "- {}x [{}] {}: {}\n",
+                "- {}x [{}] {}{}: {}\n",
                 g.count,
                 g.max_level.label(),
                 if g.provider.is_empty() {
                     "(no provider)".to_string()
                 } else {
                     clean_display(&g.provider)
+                },
+                if g.source.is_empty() {
+                    String::new()
+                } else {
+                    format!(" via {}", clean_display(&g.source))
                 },
                 clean_display(&g.fingerprint)
             ));
@@ -1377,11 +2052,13 @@ impl CorrelationReport {
     }
 
     pub fn groups_csv(&self) -> String {
-        let mut out = String::from("provider,fingerprint,count,max_level,first_seen,last_seen\n");
+        let mut out =
+            String::from("provider,source,fingerprint,count,max_level,first_seen,last_seen\n");
         for g in &self.groups {
             out.push_str(&format!(
-                "{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{}\n",
                 csv_cell(&clean_display(&g.provider)),
+                csv_cell(&clean_display(&g.source)),
                 csv_cell(&clean_display(&g.fingerprint)),
                 g.count,
                 g.max_level.label(),
@@ -1505,7 +2182,9 @@ mod tests {
         let report = correlate(&events);
         assert_eq!(report.untimestamped, 1);
         assert!(report.summary_text(5).contains("2x"));
-        assert!(report.groups_csv().starts_with("provider,fingerprint"));
+        assert!(report
+            .groups_csv()
+            .starts_with("provider,source,fingerprint"));
     }
 
     #[test]
@@ -1640,13 +2319,7 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
         }
     };
     let d = d.clamp(1, dim);
-    let y_adj = if m <= 2 { y - 1 } else { y };
-    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
-    let yoe = (y_adj - era * 400) as u64;
-    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
-    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
+    foundation::time::days_from_civil(y, m, d)
 }
 
 #[cfg(test)]
@@ -1835,5 +2508,244 @@ mod audit_fix_tests {
             days_from_civil(i64::MAX, u32::MAX, u32::MAX),
             days_from_civil(9999, 12, 31)
         );
+    }
+}
+
+#[cfg(test)]
+mod masking_depth_tests {
+    use super::*;
+
+    #[test]
+    fn encoded_and_operator_separated_secrets_redacted() {
+        // Every spelling a JSON/HTML/URL-encoding pipeline or a
+        // logfmt/arrow assignment produces must mask the value;
+        // each of these leaked `hunter…secret` before.
+        let cases = [
+            r#"{"pass\u0077ord": "hunter2secret"}"#,
+            "pass&#119;ord=hunter2secret",
+            "pass&#x77;ord=hunter2secret",
+            "password%3Dhunter2secret",
+            "password&#61;hunter2secret",
+            "password&equals;hunter2secret",
+            r"password\u003dhunter2secret",
+            r"password\=hunter2secret",
+            "password=>hunter2secret",
+            "password -> hunter2secret",
+            "password:=hunter2secret",
+            "password = > hunter2secret",
+            "password: = hunter2secret",
+            "password\thunter2secret",
+            "password  hunter2secret",
+            "password is  hunter2secret",
+            "password\nhunter2secret",
+            "api\tkey\thunter2secret",
+            "token%3Ahunter2secret",
+        ];
+        for msg in cases {
+            let fp = fingerprint(msg);
+            assert!(!fp.contains("hunter"), "{msg:?} -> {fp:?} leaks");
+            assert!(fp.contains("<redacted>"), "{msg:?} -> {fp:?}");
+        }
+    }
+
+    #[test]
+    fn prose_after_sensitive_words_not_redacted() {
+        for (msg, kept) in [
+            ("password expired for user", "expired"),
+            ("password\tpolicy updated", "policy"),
+            ("password\nexpired yesterday", "expired"),
+            ("token bucket empty", "bucket"),
+            ("monkey => banana shipping=fast", "banana"),
+            ("status => ok", "ok"),
+        ] {
+            let fp = fingerprint(msg);
+            assert!(fp.contains(kept), "{msg:?} -> {fp:?} over-redacted");
+        }
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    fn ev(id: u64, t: i64, level: Level, provider: &str, message: &str) -> Event {
+        Event {
+            id,
+            time: String::new(),
+            sort_key: t,
+            level,
+            source: "journal".into(),
+            provider: provider.into(),
+            pid: None,
+            message: message.into(),
+            raw: message.into(),
+        }
+    }
+    const T0: i64 = 1_766_000_000;
+
+    #[test]
+    fn encoded_homoglyph_and_markup_secrets_redacted() {
+        let cases = [
+            "p\u{430}ssword=hunter2secret", // Cyrillic а
+            "\u{ff50}\u{ff41}\u{ff53}\u{ff53}\u{ff57}\u{ff4f}\u{ff52}\u{ff44}\u{ff1d}hunter2secret", // fullwidth
+            "pass%2577ord=hunter2secret",     // double-encoded key
+            "password%253Dhunter2secret",     // double-encoded separator
+            "password&#38;#61;hunter2secret", // double-encoded entity separator
+            "<password><b>hunter2secret</b></password>",
+            "<password><![CDATA[hunter2secret]]></password>",
+            "&lt;password&gt;hunter2secret&lt;/password&gt;",
+            "see example.com/reset?token=hunter2secret end",
+            "mail bob@internal failed",
+            "open users/bob/.ssh/id_rsa failed",
+            "open id_rsa failed",
+            "session deadbeefcafe1234 expired",
+        ];
+        for msg in cases {
+            let fp = fingerprint(msg);
+            assert!(!fp.contains("hunter"), "{msg:?} -> {fp:?} leaks");
+            assert!(!fp.contains("bob"), "{msg:?} -> {fp:?} leaks");
+            assert!(!fp.contains("deadbeef"), "{msg:?} -> {fp:?} leaks");
+        }
+        // Provider display path strips format chars before redacting.
+        let display = redact_display("pass\u{200b}word=hunter2secret");
+        assert!(!display.contains("hunter"), "{display:?}");
+    }
+
+    #[test]
+    fn semantic_status_codes_survive_key_value_form() {
+        assert_ne!(
+            fingerprint("status=404 failed"),
+            fingerprint("status=500 failed")
+        );
+        assert_ne!(fingerprint("exit=1 failed"), fingerprint("exit=137 failed"));
+        assert_ne!(
+            fingerprint("HTTP/1.1 404 failed"),
+            fingerprint("HTTP/1.1 500 failed")
+        );
+        assert_eq!(fingerprint("port=8080 open"), fingerprint("port=9090 open"));
+    }
+
+    #[test]
+    fn group_source_exposed_and_rate_uses_timestamped() {
+        let mut a = ev(1, T0, Level::Error, "svc", "boom");
+        a.source = "journal".into();
+        let mut b = ev(2, T0 + 3600, Level::Error, "svc", "boom");
+        b.source = "journal".into();
+        let mut c = ev(3, 5, Level::Error, "svc", "boom"); // untimestamped
+        c.source = "journal".into();
+        let mut d = ev(4, T0, Level::Error, "svc", "boom");
+        d.source = "dmesg".into();
+        let report = correlate(&[a, b, c, d]);
+        assert_eq!(report.groups.len(), 2, "{:?}", report.groups);
+        let journal = report
+            .groups
+            .iter()
+            .find(|g| g.source == "journal")
+            .expect("journal group");
+        assert_eq!(journal.count, 3);
+        assert_eq!(journal.timestamped_count, 2);
+        assert_eq!(journal.per_hour(), Some(2.0));
+        let csv = report.groups_csv();
+        assert!(csv.starts_with("provider,source,fingerprint"), "{csv}");
+        assert!(csv.contains("dmesg"), "{csv}");
+        assert!(report.summary_text(5).contains("via dmesg"));
+    }
+
+    #[test]
+    fn group_example_truncation_is_marked() {
+        let msg = (0..80)
+            .map(|i| format!("word{}", (b'a' + (i % 26) as u8) as char))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let groups = group_events(&[ev(1, T0, Level::Error, "svc", &msg)]);
+        assert!(
+            groups[0].fingerprint.len() > 300,
+            "{}",
+            groups[0].fingerprint
+        );
+        assert!(
+            groups[0].example.ends_with("<truncated>"),
+            "{}",
+            groups[0].example
+        );
+        assert!(groups[0].example.len() <= 300);
+    }
+
+    #[test]
+    fn colliding_provider_displays_disambiguated_in_report() {
+        let events = vec![
+            ev(1, T0, Level::Error, "password=alpha", "boom"),
+            ev(2, T0, Level::Error, "password=bravo", "boom"),
+        ];
+        let report = correlate(&events);
+        assert_eq!(report.provider_counts.len(), 2);
+        assert_ne!(report.provider_counts[0].0, report.provider_counts[1].0);
+        assert_eq!(report.groups.len(), 2);
+        assert_ne!(report.groups[0].provider, report.groups[1].provider);
+        let dbg = format!("{report:?}");
+        assert!(!dbg.contains("alpha") && !dbg.contains("bravo"), "{dbg}");
+        assert!(!report.summary_text(5).contains("alpha"));
+        assert!(!report.groups_csv().contains("bravo"));
+    }
+
+    #[test]
+    fn burst_and_timeline_reports_surface_invalid_config() {
+        let events = vec![
+            ev(1, T0, Level::Error, "svc", "boom"),
+            ev(2, 5, Level::Error, "svc", "timeless"),
+            ev(3, T0, Level::Info, "svc", "ok"),
+        ];
+        let report = detect_bursts_report(&events, 0, 10, Level::Warn);
+        assert!(report.config_error.is_some());
+        assert!(report.bursts.is_empty());
+        assert_eq!(
+            report.considered
+                + report.excluded_unknown_time
+                + report.excluded_below_level
+                + report.dropped_events,
+            events.len()
+        );
+        let timeline = timeline_report(&[], 0);
+        assert!(timeline.config_error.is_some());
+        assert!(!timeline.truncated);
+        let timeline = timeline_report(&events, 3600);
+        assert!(timeline.config_error.is_none());
+    }
+
+    #[test]
+    fn huge_entity_digit_run_does_not_defeat_redaction() {
+        let msg = format!("a&#{}; password=hunter2secret", "9".repeat(10_000));
+        let fp = fingerprint(&msg);
+        assert!(!fp.contains("hunter"), "{fp:?}");
+        assert!(fp.len() <= 512);
+        // XML tag scan bound: no '>' anywhere must stay cheap
+        // and must not panic or leak a later secret.
+        let msg = format!("{} password=hunter2secret", "<a".repeat(4_000));
+        let fp = fingerprint(&msg);
+        assert!(!fp.contains("hunter"), "{fp:?}");
+    }
+}
+
+#[cfg(test)]
+mod mustfix_tests {
+    use super::*;
+
+    #[test]
+    fn redact_capped_redacts_before_cap() {
+        // Quoted secret straddling the display cap.
+        let raw = format!(
+            "{} password=\"SECRETSTRADDLE{}\" tail",
+            "p".repeat(220),
+            "x".repeat(400)
+        );
+        let out = redact_capped(&raw, 256);
+        assert!(!out.contains("SECRETSTRADDLE"), "{out}");
+        assert!(out.chars().count() <= 256);
+        // URL userinfo whose `@` lies past the scan window.
+        let raw = format!("https://user:SECRETUSERINFO{}", "x".repeat(6000));
+        let out = redact_capped(&raw, 256);
+        assert!(!out.contains("SECRETUSERINFO"), "{out}");
+        // Ordinary text is unchanged apart from the cap.
+        assert_eq!(redact_capped("hello world", 256), "hello world");
     }
 }

@@ -119,7 +119,10 @@ impl QueueEntry {
         if self.total_bytes == 0 {
             return 100;
         }
-        self.downloaded_bytes.saturating_mul(100) / self.total_bytes
+        // u128: saturating the u64 product first made a
+        // hand-built u64::MAX/u64::MAX entry read 1%.
+        u64::try_from(self.downloaded_bytes as u128 * 100 / self.total_bytes as u128)
+            .unwrap_or(u64::MAX)
     }
     pub fn label(&self) -> String {
         format!(
@@ -247,17 +250,26 @@ impl DownloadQueue {
         if self.entries.len() >= MAX_QUEUE_ENTRIES {
             // Terminal entries must not brick the queue forever:
             // drop the oldest finished records to make room.
-            while self.entries.len() >= MAX_QUEUE_ENTRIES {
-                match self.entries.iter().position(|e| e.state.is_terminal()) {
-                    Some(pos) => {
-                        self.entries.remove(pos);
-                    }
-                    None => {
-                        return Err(format!(
-                            "download queue is full ({MAX_QUEUE_ENTRIES} entries)"
-                        ));
-                    }
+            // One retain pass instead of position+remove per
+            // eviction (quadratic on a hand-built over-cap
+            // queue, whose pub entries bypass the decode
+            // cap). Exactly the oldest `excess` terminal
+            // records drop, including on the full-queue
+            // error path, as the remove loop did.
+            let excess = self.entries.len() - (MAX_QUEUE_ENTRIES - 1);
+            let mut dropped = 0usize;
+            self.entries.retain(|e| {
+                if dropped < excess && e.state.is_terminal() {
+                    dropped += 1;
+                    false
+                } else {
+                    true
                 }
+            });
+            if self.entries.len() >= MAX_QUEUE_ENTRIES {
+                return Err(format!(
+                    "download queue is full ({MAX_QUEUE_ENTRIES} entries)"
+                ));
             }
         }
         let entry = QueueEntry {
@@ -598,6 +610,14 @@ impl DownloadQueue {
     }
 
     pub fn decode(text: &str) -> Result<DownloadQueue, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_QUEUE_BYTES {
+            return Err("download-queue file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-download-queue v1") {
             return Err("download-queue file has an unknown header".into());
@@ -1044,5 +1064,95 @@ mod store3_tests {
         assert!(q.fail("com.example.app", "token=abc123").is_err());
         let failed = q.fail("com.example.app", "network reset").unwrap();
         assert_eq!(failed.state, QueueState::Failed);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        // One byte over the loader bound: refused by name
+        // before any header/record scanning, however the
+        // payload is framed.
+        let over = "x".repeat(MAX_QUEUE_BYTES + 1);
+        assert_eq!(
+            DownloadQueue::decode(&over).unwrap_err(),
+            "download-queue file is too large"
+        );
+        // Exactly at the bound is not a size refusal (it
+        // still fails as malformed content).
+        let at = "x".repeat(MAX_QUEUE_BYTES);
+        assert_ne!(
+            DownloadQueue::decode(&at).unwrap_err(),
+            "download-queue file is too large"
+        );
+    }
+    #[test]
+    fn chief0741_over_cap_eviction_drops_oldest_terminal_only() {
+        let entry = |id: String, state: QueueState| QueueEntry {
+            app_id: id,
+            version: "1.0.0".into(),
+            total_bytes: 100,
+            downloaded_bytes: 0,
+            state,
+            integrity: IntegrityState::Unknown,
+            attempts: 0,
+            max_attempts: 3,
+            priority: 0,
+            enqueued_at: 0,
+            last_error: String::new(),
+        };
+        // Hand-built over-cap queue: exactly the oldest
+        // terminal records drop to make room, queued stay.
+        let mut q = DownloadQueue::default();
+        for i in 0..100 {
+            q.entries
+                .push(entry(format!("com.example.done{i}"), QueueState::Ready));
+        }
+        for i in 0..100 {
+            q.entries
+                .push(entry(format!("com.example.wait{i}"), QueueState::Queued));
+        }
+        q.enqueue("com.example.new", "1.0.0", 100, 0, 3, 10)
+            .unwrap();
+        assert_eq!(q.entries.len(), MAX_QUEUE_ENTRIES);
+        assert_eq!(q.entries[0].app_id, "com.example.done73");
+        assert_eq!(q.entries[27].app_id, "com.example.wait0");
+        assert_eq!(q.entries.last().unwrap().app_id, "com.example.new");
+        // Full of non-terminal work: error, with the few
+        // terminal records already dropped as before.
+        let mut q = DownloadQueue::default();
+        for i in 0..10 {
+            q.entries
+                .push(entry(format!("com.example.done{i}"), QueueState::Cancelled));
+        }
+        for i in 0..190 {
+            q.entries
+                .push(entry(format!("com.example.wait{i}"), QueueState::Queued));
+        }
+        assert!(q
+            .enqueue("com.example.new", "1.0.0", 100, 0, 3, 10)
+            .is_err());
+        assert_eq!(q.entries.len(), 190);
+        assert!(q.entries.iter().all(|e| e.state == QueueState::Queued));
+    }
+
+    #[test]
+    fn chief1011_percent_exact_at_u64_extremes() {
+        let mut entry = QueueEntry {
+            app_id: "com.example.app".into(),
+            version: "1.0.0".into(),
+            total_bytes: u64::MAX,
+            downloaded_bytes: u64::MAX,
+            state: QueueState::Active,
+            integrity: IntegrityState::Unknown,
+            attempts: 1,
+            max_attempts: 3,
+            priority: 0,
+            enqueued_at: 0,
+            last_error: String::new(),
+        };
+        assert_eq!(entry.percent(), 100);
+        entry.downloaded_bytes = u64::MAX / 2;
+        assert_eq!(entry.percent(), 49);
+        entry.total_bytes = 1;
+        entry.downloaded_bytes = u64::MAX;
+        assert_eq!(entry.percent(), u64::MAX);
     }
 }

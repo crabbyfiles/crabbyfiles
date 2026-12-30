@@ -709,7 +709,7 @@ pub fn verify_from_vault(
 // ------------------------------------------------------------ small helpers
 
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    foundation::text::hex_encode(bytes)
 }
 
 fn hex_decode_32(text: &str) -> Option<[u8; 32]> {

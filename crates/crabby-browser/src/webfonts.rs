@@ -61,10 +61,16 @@ impl FontFace {
             }
         }
         let _ = weight; // weight is a ranking signal, see score()
+                        // Cap the scan even for a directly constructed
+                        // face: parsing caps ranges at MAX_UNICODE_RANGES,
+                        // but the fields are public, and an uncapped list
+                        // made matching chars x ranges. Ranges past the
+                        // cap match nothing (fail-closed).
         self.unicode_ranges.is_empty()
             || self
                 .unicode_ranges
                 .iter()
+                .take(MAX_UNICODE_RANGES)
                 .any(|(lo, hi)| *lo <= ch as u32 && ch as u32 <= *hi)
     }
 
@@ -89,14 +95,18 @@ impl FontFace {
     /// list WOFF/TTF fallbacks after WOFF2, and using them is
     /// strictly better than no webfont at all.
     pub fn preferred_source(&self) -> Option<&FontSource> {
-        self.sources.iter().min_by_key(|source| source_rank(source))
+        // Same direct-construction cap as `matches`.
+        self.sources
+            .iter()
+            .take(MAX_FONT_SOURCES)
+            .min_by_key(|source| source_rank(source))
     }
 
     /// All sources in loader try-order (stable within a rank, so
     /// authored order breaks ties). The loader walks this list
     /// until one source fetches and decodes.
     pub fn sources_by_preference(&self) -> Vec<&FontSource> {
-        let mut sources: Vec<&FontSource> = self.sources.iter().collect();
+        let mut sources: Vec<&FontSource> = self.sources.iter().take(MAX_FONT_SOURCES).collect();
         sources.sort_by_key(|source| source_rank(source));
         sources
     }
@@ -133,6 +143,25 @@ fn source_rank(source: &FontSource) -> u8 {
 /// decoded SFNT size a WOFF may expand to.
 pub const MAX_WEBFONT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_WEBFONTS: usize = 16;
+/// Unicode ranges per face. Uncapped, a stylesheet could
+/// carry 100k singleton ranges and `matches()` scans them
+/// per codepoint (chars x ranges). Real faces declare a
+/// handful; past this the rule keeps the first ranges.
+pub const MAX_UNICODE_RANGES: usize = 1024;
+/// `src:` candidates per face (the loader tries each).
+pub const MAX_FONT_SOURCES: usize = 32;
+/// Parts examined per `unicode-range` / `src:` value.
+/// The valid-item caps above do not bound work when the
+/// value is millions of *invalid* parts: each was split,
+/// allocated and scanned. Past this many examined parts
+/// the rest are ignored fail-closed (a real face declares
+/// a handful of ranges/sources, far under either cap).
+pub const MAX_FONT_VALUE_PARTS_EXAMINED: usize = 4096;
+/// Families kept from one `font-family` stack. Matching
+/// walks families x faces, so an uncapped page-supplied
+/// stack amplified per codepoint; real stacks name a
+/// handful. Later families are ignored fail-closed.
+pub const MAX_FONT_FAMILIES: usize = 64;
 pub const MAX_SFNT_BYTES: usize = 8 * 1024 * 1024;
 
 /// A fetched, decoded webfont ready for layout/paint. Document
@@ -387,10 +416,11 @@ pub fn match_font<'a>(
 /// Parse a `font-family` value into the family stack
 /// (`"Helvetica Neue", Arial, sans-serif` -> three names).
 pub fn parse_font_family_list(value: &str) -> Vec<String> {
-    split_top_level(value, ',')
+    split_top_level_capped(value, ',', MAX_FONT_VALUE_PARTS_EXAMINED)
         .iter()
         .map(|part| unquote(part.trim()))
         .filter(|name| !name.is_empty())
+        .take(MAX_FONT_FAMILIES)
         .collect()
 }
 
@@ -445,13 +475,24 @@ pub fn font_face_from_declarations(decls: &[(String, String)]) -> Option<FontFac
 }
 
 fn parse_weight_range(value: &str) -> (u16, u16) {
+    // Only the first two numbers are ever used; collecting
+    // every token (lowercasing each) made a hostile
+    // font-weight value allocate proportional to its full
+    // length. Examine at most the shared parts cap and
+    // stop after two numbers.
     let numbers: Vec<u16> = value
         .split_whitespace()
-        .filter_map(|token| match token.to_ascii_lowercase().as_str() {
-            "normal" => Some(400),
-            "bold" => Some(700),
-            other => other.parse::<u16>().ok(),
+        .take(MAX_FONT_VALUE_PARTS_EXAMINED)
+        .filter_map(|token| {
+            if token.eq_ignore_ascii_case("normal") {
+                Some(400)
+            } else if token.eq_ignore_ascii_case("bold") {
+                Some(700)
+            } else {
+                token.parse::<u16>().ok()
+            }
         })
+        .take(2)
         .collect();
     match numbers.as_slice() {
         [single] => (*single, *single),
@@ -462,8 +503,18 @@ fn parse_weight_range(value: &str) -> (u16, u16) {
 
 fn parse_unicode_ranges(value: &str) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
-    for part in value.split(',') {
-        let part = part.trim().to_ascii_uppercase();
+    for part in value.split(',').take(MAX_FONT_VALUE_PARTS_EXAMINED) {
+        if out.len() >= MAX_UNICODE_RANGES {
+            break;
+        }
+        let part = part.trim();
+        // Longest valid part is `U+10FFFF-10FFFF`; a
+        // longer part cannot parse, so skip it without
+        // allocating an uppercased copy of it.
+        if part.len() > 32 {
+            continue;
+        }
+        let part = part.to_ascii_uppercase();
         let Some(hex) = part.strip_prefix("U+") else {
             continue;
         };
@@ -487,7 +538,10 @@ fn parse_unicode_ranges(value: &str) -> Vec<(u32, u32)> {
 /// `url(...) format(...)` candidates. Commas inside parentheses
 /// or quotes (data: URLs) do not split.
 pub fn parse_src(value: &str) -> Vec<FontSource> {
-    split_top_level(value, ',')
+    // Examined-part cap: splitting allocated one String
+    // per candidate before the valid-source cap applied,
+    // so millions of invalid candidates were all built.
+    split_top_level_capped(value, ',', MAX_FONT_VALUE_PARTS_EXAMINED)
         .iter()
         .filter_map(|candidate| {
             let candidate = candidate.trim();
@@ -497,7 +551,15 @@ pub fn parse_src(value: &str) -> Vec<FontSource> {
                 format: None,
             };
             let mut rest = candidate;
+            // A candidate needs at most url/local/format
+            // groups; cap the group walk so one candidate
+            // carrying 100k `(...)` groups stays bounded.
+            let mut groups = 0usize;
             while let Some(open) = rest.find('(') {
+                groups += 1;
+                if groups > 16 {
+                    break;
+                }
                 let name = rest[..open]
                     .trim()
                     .rsplit(|c: char| c.is_whitespace())
@@ -522,6 +584,7 @@ pub fn parse_src(value: &str) -> Vec<FontSource> {
                 None
             }
         })
+        .take(MAX_FONT_SOURCES)
         .collect()
 }
 
@@ -552,12 +615,19 @@ fn matching_paren(text: &str, open: usize) -> Option<usize> {
     None
 }
 
-fn split_top_level(value: &str, separator: char) -> Vec<String> {
+/// Split at top-level separators, returning at most
+/// `max_parts` parts and stopping the scan there: the
+/// remainder is not examined at all, so a value with
+/// millions of parts costs only the examined prefix.
+fn split_top_level_capped(value: &str, separator: char, max_parts: usize) -> Vec<String> {
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
     for ch in value.chars() {
+        if parts.len() >= max_parts {
+            return parts;
+        }
         match quote {
             Some(q) => {
                 current.push(ch);
@@ -737,5 +807,85 @@ mod tests {
         let mut bad = TEST_WOFF.to_vec();
         bad[12..14].copy_from_slice(&0xFFFFu16.to_be_bytes());
         assert!(decode_to_sfnt(&bad).is_err());
+    }
+
+    #[test]
+    fn chief0641b_unicode_ranges_and_sources_capped() {
+        let ranges = (0..5000)
+            .map(|i| format!("U+{:X}", 0x100 + i))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(parse_unicode_ranges(&ranges).len(), MAX_UNICODE_RANGES);
+        assert_eq!(
+            parse_unicode_ranges("U+0-FF, U+4??"),
+            vec![(0, 0xff), (0x400, 0x4ff)]
+        );
+        let src = (0..200)
+            .map(|i| format!("url(f{i}.woff)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(parse_src(&src).len(), MAX_FONT_SOURCES);
+    }
+
+    #[test]
+    fn chief0711_invalid_parts_examined_cap_and_direct_face_caps() {
+        // Millions of invalid parts: only the examined
+        // prefix is scanned, so a valid item past it is
+        // ignored fail-closed instead of forcing a full
+        // scan/allocation of every invalid part.
+        let mut ranges = "junk,".repeat(MAX_FONT_VALUE_PARTS_EXAMINED);
+        ranges.push_str("U+41");
+        assert!(parse_unicode_ranges(&ranges).is_empty());
+        assert_eq!(parse_unicode_ranges("junk,U+41"), vec![(0x41, 0x41)]);
+        // Over-long range parts are skipped, not copied.
+        let long = format!("U+{},U+42", "F".repeat(100_000));
+        assert_eq!(parse_unicode_ranges(&long), vec![(0x42, 0x42)]);
+        let mut src = "junk,".repeat(MAX_FONT_VALUE_PARTS_EXAMINED);
+        src.push_str("url(late.woff)");
+        assert!(parse_src(&src).is_empty());
+        assert_eq!(parse_src("junk,url(ok.woff)").len(), 1);
+        // Family stack capped.
+        let families = (0..10_000)
+            .map(|i| format!("Fam{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(parse_font_family_list(&families).len(), MAX_FONT_FAMILIES);
+        // Directly constructed face: ranges/sources past
+        // the parse caps are not scanned.
+        let face = FontFace {
+            family: "X".into(),
+            sources: (0..10_000)
+                .map(|i| FontSource {
+                    url: Some(format!("f{i}.woff2")),
+                    local: None,
+                    format: Some("woff2".into()),
+                })
+                .collect(),
+            weight: (400, 400),
+            italic: false,
+            display: "auto".into(),
+            unicode_ranges: {
+                let mut ranges = vec![(0, 0); MAX_UNICODE_RANGES];
+                ranges.push((0x41, 0x41));
+                ranges
+            },
+        };
+        assert!(!face.matches("X", 400, false, 'A'));
+        assert_eq!(face.sources_by_preference().len(), MAX_FONT_SOURCES);
+        assert!(face.preferred_source().is_some());
+    }
+
+    #[test]
+    fn chief0841_weight_range_bounded_scan() {
+        assert_eq!(parse_weight_range("100 900"), (100, 900));
+        assert_eq!(parse_weight_range("bold"), (700, 700));
+        assert_eq!(parse_weight_range("BOLD normal"), (400, 700));
+        // Numbers past the examined-parts cap are not
+        // scanned for; the value degrades to the default.
+        let hostile = format!("{}100 900", "junk ".repeat(MAX_FONT_VALUE_PARTS_EXAMINED));
+        assert_eq!(parse_weight_range(&hostile), (400, 400));
+        // Extra numbers after the first two change nothing.
+        let many = format!("100 900 {}", "400 ".repeat(100_000));
+        assert_eq!(parse_weight_range(&many), (100, 900));
     }
 }

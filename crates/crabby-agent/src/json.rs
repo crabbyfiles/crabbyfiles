@@ -183,11 +183,13 @@ impl std::fmt::Debug for Json {
                 Act::Val(Json::Obj(map)) => {
                     f.write_str("Obj({")?;
                     stack.push(Act::Text("})"));
-                    for (i, (k, v)) in map.iter().enumerate().collect::<Vec<_>>().into_iter().rev()
-                    {
+                    // BTreeMap iterators are double-ended:
+                    // walk reversed directly instead of
+                    // collecting every pair into a Vec first.
+                    for (i, (k, v)) in map.iter().rev().enumerate() {
                         stack.push(Act::Val(v));
                         stack.push(Act::Key(k));
-                        if i > 0 {
+                        if i + 1 < map.len() {
                             stack.push(Act::Text(", "));
                         }
                     }
@@ -370,11 +372,10 @@ impl Json {
                 Act::Val(Json::Obj(map)) => {
                     out.push('{');
                     stack.push(Act::Text("}"));
-                    for (i, (k, v)) in map.iter().enumerate().collect::<Vec<_>>().into_iter().rev()
-                    {
+                    for (i, (k, v)) in map.iter().rev().enumerate() {
                         stack.push(Act::Val(v));
                         stack.push(Act::Key(k));
-                        if i > 0 {
+                        if i + 1 < map.len() {
                             stack.push(Act::Text(","));
                         }
                     }
@@ -448,23 +449,37 @@ pub(crate) fn read_frame_line<R: std::io::BufRead>(
     Ok(true)
 }
 
-fn write_escaped(out: &mut String, s: &str) {
+pub(crate) fn write_escaped(out: &mut String, s: &str) {
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+    // Bulk-copy clean runs: only `"`, `\\`, and controls
+    // below 0x20 need escapes, and all of those are single
+    // ASCII bytes, so a byte scan finds every escape point
+    // and clean spans (including multi-byte chars, whose
+    // bytes are all >= 0x80) copy as one slice.
+    let bytes = s.as_bytes();
+    let mut run_start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let escape: Option<&str> = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x08 => Some("\\b"),
+            0x0c => Some("\\f"),
+            0x00..=0x1f => None,
+            _ => continue,
+        };
+        out.push_str(&s[run_start..i]);
+        match escape {
+            Some(text) => out.push_str(text),
+            None => {
+                let _ = write!(out, "\\u{b:04x}");
             }
-            c => out.push(c),
         }
+        run_start = i + 1;
     }
+    out.push_str(&s[run_start..]);
     out.push('"');
 }
 
@@ -476,11 +491,7 @@ struct Parser<'a> {
 
 impl Parser<'_> {
     fn ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
-        {
-            self.pos += 1;
-        }
+        self.pos = foundation::text::skip_ws(self.bytes, self.pos);
     }
     fn peek(&self) -> Result<u8, String> {
         self.bytes
@@ -945,5 +956,30 @@ mod tests {
         assert!(Json::parse(line.trim()).is_err(), "{line:?}");
         assert!(read_frame_line(&mut input, &mut line).unwrap());
         assert_eq!(line.trim(), "{}");
+    }
+
+    #[test]
+    fn object_serialization_order_and_escaped_runs() {
+        let value = Json::obj(vec![
+            ("z", Json::Num(1.0)),
+            (
+                "a",
+                Json::s("clean run \u{1} tail \u{e9} \"quoted\" \\\\ end"),
+            ),
+            (
+                "m",
+                Json::obj(vec![("b", Json::Bool(true)), ("a", Json::Null)]),
+            ),
+        ]);
+        assert_eq!(
+            value.to_string_compact(),
+            "{\"a\":\"clean run \\u0001 tail \u{e9} \\\"quoted\\\" \\\\\\\\ end\",\"m\":{\"a\":null,\"b\":true},\"z\":1}"
+        );
+        let debug = format!("{value:?}");
+        assert!(
+            debug.starts_with("Obj({\"a\": Str("),
+            "debug object order: {debug}"
+        );
+        assert_eq!(Json::parse(&value.to_string_compact()).unwrap(), value);
     }
 }

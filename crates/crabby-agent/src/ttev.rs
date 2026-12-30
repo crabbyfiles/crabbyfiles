@@ -167,7 +167,11 @@ fn no_undo(app: &str) -> BusError {
 }
 
 fn arg_usize(args: &Json, key: &str) -> Result<usize, BusError> {
-    Ok(arg_u64(args, key)? as usize)
+    // Checked, not `as`: on 32-bit targets 2^32+1 would wrap
+    // to index 1 and mutate a different tab/file than named.
+    usize::try_from(arg_u64(args, key)?).map_err(|_| BusError::InvalidInput {
+        reason: format!("argument {key:?} out of range"),
+    })
 }
 
 /// Required pid argument. `as u32` would wrap 2^32+1 to
@@ -187,7 +191,14 @@ fn arg_i64(args: &Json, key: &str) -> Result<i64, BusError> {
         })
 }
 fn opt_usize(args: &Json, key: &str) -> Result<Option<usize>, BusError> {
-    Ok(opt_u64(args, key)?.map(|n| n as usize))
+    match opt_u64(args, key)? {
+        None => Ok(None),
+        Some(n) => usize::try_from(n)
+            .map(Some)
+            .map_err(|_| BusError::InvalidInput {
+                reason: format!("argument {key:?} out of range"),
+            }),
+    }
 }
 
 /// Optional finite number argument; a present non-number or
@@ -243,19 +254,163 @@ fn confine_parent(path: &Path, roots: &[PathBuf], what: &str) -> Result<PathBuf,
 /// then discarded by a length filter. `None` when the file
 /// is missing/unreadable or over the 4 MiB undo cap.
 fn snapshot_capped(path: &Path) -> Option<Vec<u8>> {
-    use std::io::Read;
-    // Regular files only: opening a FIFO/device would block
-    // forever waiting for a writer (cross-review #267).
-    if !std::fs::metadata(path).ok()?.is_file() {
-        return None;
+    // Regular files only, single non-blocking open: a
+    // FIFO/device swapped in after a metadata check would
+    // otherwise block forever waiting for a writer
+    // (cross-review #267); the handle check judges the
+    // opened inode, and a symlink to a regular file still
+    // snapshots.
+    foundation::fs::read_bytes_bounded(path, 4 * 1024 * 1024, true).ok()?
+}
+
+/// Identity of the file an undo snapshot was taken against
+/// (device + inode on Unix; no std equivalent is exposed on
+/// other platforms, where removal falls back to the
+/// symlink/regular-file refusal alone).
+type FileIdentity = Option<(u64, u64)>;
+
+fn file_identity(meta: &std::fs::Metadata) -> FileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
     }
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.by_ref()
-        .take(4 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() <= 4 * 1024 * 1024).then_some(bytes)
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// Refuse a restore target that exists as a symlink or
+/// non-regular file. This is only the first line: callers
+/// must still make the act itself follow-proof (below),
+/// because the path can be swapped after this check.
+fn refuse_non_regular_target(target: &Path) -> Result<Option<std::fs::Metadata>, BusError> {
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(BusError::Failed {
+                    reason: format!(
+                        "refusing to restore through non-regular file {}",
+                        target.display()
+                    ),
+                });
+            }
+            Ok(Some(meta))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(BusError::Failed {
+            reason: format!("restore {}: {e}", target.display()),
+        }),
+    }
+}
+
+/// Write snapshot bytes back to `target` without ever
+/// following a final-component symlink. A metadata check
+/// followed by `fs::write` is check-then-write: swapping
+/// the regular file for a symlink between the two would
+/// overwrite the link target outside the write roots. So
+/// the open itself refuses links (`O_NOFOLLOW` on Unix,
+/// `FILE_FLAG_OPEN_REPARSE_POINT` on Windows so the handle
+/// judges the link, not its target), `O_NONBLOCK` keeps a
+/// swapped-in FIFO from hanging the open, and truncation
+/// happens only after the opened handle is confirmed a
+/// regular file — the inode checked is the inode written.
+fn restore_write(target: &Path, bytes: &[u8]) -> Result<(), BusError> {
+    use std::io::Write;
+    refuse_non_regular_target(target)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK (BSD)
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )))]
+        options.custom_flags(0o400_000 | 0o4_000); // O_NOFOLLOW | O_NONBLOCK (Linux)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open a link itself so
+        // the handle check below refuses it instead of
+        // writing through to its target.
+        options.custom_flags(0x0020_0000);
+    }
+    let mut file = options.open(target).map_err(|e| {
+        // ELOOP (40 Linux / 62 macOS+BSD): O_NOFOLLOW met a
+        // symlink swapped in after the metadata check.
+        #[cfg(unix)]
+        if matches!(e.raw_os_error(), Some(40) | Some(62)) {
+            return BusError::Failed {
+                reason: format!(
+                    "refusing to restore through non-regular file {}",
+                    target.display()
+                ),
+            };
+        }
+        BusError::Failed {
+            reason: format!("restore {}: {e}", target.display()),
+        }
+    })?;
+    match file.metadata() {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
+        _ => {
+            return Err(BusError::Failed {
+                reason: format!(
+                    "refusing to restore through non-regular file {}",
+                    target.display()
+                ),
+            });
+        }
+    }
+    file.set_len(0)
+        .and_then(|()| file.write_all(bytes))
+        .map_err(|e| BusError::Failed {
+            reason: format!("restore {}: {e}", target.display()),
+        })
+}
+
+/// Remove a file a save created (`previous: None` undo)
+/// only while it is still the file the snapshot named:
+/// a symlink/non-regular swap refuses, and on Unix a
+/// different device/inode than at snapshot time refuses —
+/// deleting whatever now sits at the path could destroy a
+/// file this save never created. Identity is re-checked
+/// immediately before unlink; the remaining window needs
+/// write access to the confined directory itself, the same
+/// trust the write roots already grant. Already-gone is
+/// success (the pre-save state is restored). A failed
+/// unlink propagates so the snapshot is kept for retry
+/// instead of being silently consumed.
+fn restore_remove(target: &Path, identity: FileIdentity) -> Result<(), BusError> {
+    let Some(meta) = refuse_non_regular_target(target)? else {
+        return Ok(());
+    };
+    if identity.is_some() && file_identity(&meta) != identity {
+        return Err(BusError::Failed {
+            reason: format!(
+                "refusing to remove {}: it is not the file the save created",
+                target.display()
+            ),
+        });
+    }
+    std::fs::remove_file(target).map_err(|e| BusError::Failed {
+        reason: format!("restore {}: {e}", target.display()),
+    })
 }
 
 fn basename(program: &str) -> &str {
@@ -511,9 +666,16 @@ impl SemanticApp for TerminalApp {
             }
             "scroll_tab" => {
                 let index = arg_usize(args, "index")?;
-                let lines = opt_i64(args, "lines")?.ok_or_else(|| BusError::InvalidInput {
-                    reason: "missing integer argument \"lines\"".into(),
-                })? as isize;
+                // Clamp before the call (the facade clamps to
+                // the same bound): negating an unclamped
+                // i64::MIN for the undo payload panicked in
+                // debug and wrapped in release, so undo would
+                // scroll the same direction it meant to reverse.
+                let lines = opt_i64(args, "lines")?
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "missing integer argument \"lines\"".into(),
+                    })?
+                    .clamp(-100_000, 100_000) as isize;
                 self.api
                     .scroll_tab(index, lines, confirmed, now)
                     .map_err(classify)?;
@@ -599,7 +761,9 @@ impl SemanticApp for TerminalApp {
             }
             Some("scroll_tab") => {
                 let index = arg_usize(&token.payload, "index")?;
-                let lines = opt_i64(&token.payload, "lines")?.unwrap_or(0) as isize;
+                let lines = opt_i64(&token.payload, "lines")?
+                    .unwrap_or(0)
+                    .clamp(-100_000, 100_000) as isize;
                 self.api
                     .scroll_tab(index, lines, true, now)
                     .map_err(classify)?;
@@ -667,16 +831,20 @@ impl SemanticApp for TaskManagerApp {
             .collect();
         descriptors("task_manager", actions, &|name| match name {
             "system_summary" => Some(read(schema(&[]))),
-            "list_processes" => Some(read(schema(&[
+            // Sensitive, not plain read: when the host enables
+            // cmdline reads these verbs carry argv / Exec lines /
+            // unredacted paths, so `readonly` must not include
+            // them (same rule as read_cmdline/process_inspector).
+            "list_processes" => Some(sensitive_read(schema(&[
                 ("query", "string", false),
                 ("sort", "string", false),
                 ("descending", "boolean", false),
                 ("limit", "integer", false),
             ]))),
-            "process_detail" => Some(read(schema(&[("pid", "integer", true)]))),
+            "process_detail" => Some(sensitive_read(schema(&[("pid", "integer", true)]))),
             // Exec lines inside are withheld unless the host
             // enabled cmdline reads (facade-enforced + audited).
-            "list_startup_apps" => Some(read(schema(&[]))),
+            "list_startup_apps" => Some(sensitive_read(schema(&[]))),
             "health" => Some(read(schema(&[
                 ("cpu_pct", "number", false),
                 ("mem_pct", "number", false),
@@ -692,7 +860,7 @@ impl SemanticApp for TaskManagerApp {
                 ("limit", "integer", false),
             ]))),
             "history_series" => Some(read(schema(&[("limit", "integer", false)]))),
-            "process_report" => Some(read(schema(&[
+            "process_report" => Some(sensitive_read(schema(&[
                 ("pid", "integer", true),
                 ("include_paths", "boolean", false),
             ]))),
@@ -1474,7 +1642,7 @@ impl SemanticApp for TaskManagerApp {
                         .iter()
                         .map(|i| {
                             i.as_u64()
-                                .map(|n| n as u32)
+                                .and_then(|n| u32::try_from(n).ok())
                                 .ok_or_else(|| BusError::InvalidInput {
                                     reason: "cpus must be an array of integers".into(),
                                 })
@@ -1537,7 +1705,7 @@ impl SemanticApp for TaskManagerApp {
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
         match opt_str(&token.payload, "op")? {
             Some("resume_process") => {
-                let pid = arg_u64(&token.payload, "pid")? as u32;
+                let pid = arg_pid(&token.payload)?;
                 let name = arg_str(&token.payload, "expected_name")?;
                 let msg = self
                     .api
@@ -1549,9 +1717,13 @@ impl SemanticApp for TaskManagerApp {
                 ]))
             }
             Some("set_priority") => {
-                let pid = arg_u64(&token.payload, "pid")? as u32;
+                let pid = arg_pid(&token.payload)?;
                 let name = arg_str(&token.payload, "expected_name")?;
-                let nice = arg_i64(&token.payload, "nice")? as i32;
+                let nice = i32::try_from(arg_i64(&token.payload, "nice")?).map_err(|_| {
+                    BusError::InvalidInput {
+                        reason: "nice value out of range".into(),
+                    }
+                })?;
                 let change = self
                     .api
                     .set_priority(pid, name, nice, true, now)
@@ -1563,7 +1735,7 @@ impl SemanticApp for TaskManagerApp {
                 ]))
             }
             Some("set_efficiency_mode") => {
-                let pid = arg_u64(&token.payload, "pid")? as u32;
+                let pid = arg_pid(&token.payload)?;
                 let name = arg_str(&token.payload, "expected_name")?;
                 let enable = opt_bool_opt(&token.payload, "enable")?.unwrap_or(false);
                 let change = self
@@ -1577,14 +1749,14 @@ impl SemanticApp for TaskManagerApp {
                 ]))
             }
             Some("set_affinity") => {
-                let pid = arg_u64(&token.payload, "pid")? as u32;
+                let pid = arg_pid(&token.payload)?;
                 let name = arg_str(&token.payload, "expected_name")?;
                 let cpus: Vec<u32> = match opt_arr(&token.payload, "cpus")? {
                     Some(items) => items
                         .iter()
                         .map(|i| {
                             i.as_u64()
-                                .map(|n| n as u32)
+                                .and_then(|n| u32::try_from(n).ok())
                                 .ok_or_else(|| BusError::InvalidInput {
                                     reason: "cpus must be an array of integers".into(),
                                 })
@@ -1618,7 +1790,7 @@ pub struct TextEditorApp {
     write_roots: Vec<PathBuf>,
     /// Previous file contents captured before save/save-as,
     /// keyed for undo tokens. Bounded; large files get no token.
-    undo_files: Vec<(u64, PathBuf, Option<Vec<u8>>)>,
+    undo_files: Vec<(u64, PathBuf, Option<Vec<u8>>, FileIdentity)>,
     next_undo_key: u64,
 }
 
@@ -1645,7 +1817,12 @@ impl TextEditorApp {
     fn stash_file(&mut self, path: PathBuf, previous: Option<Vec<u8>>) -> u64 {
         let key = self.next_undo_key;
         self.next_undo_key += 1;
-        self.undo_files.push((key, path, previous));
+        // Identity of the file as the save left it, so a
+        // `previous: None` undo removes only that file.
+        let identity = std::fs::symlink_metadata(&path)
+            .ok()
+            .and_then(|meta| file_identity(&meta));
+        self.undo_files.push((key, path, previous, identity));
         if self.undo_files.len() > 16 {
             self.undo_files.remove(0);
         }
@@ -2620,7 +2797,24 @@ impl SemanticApp for TextEditorApp {
                     .patch_check_tab(
                         arg_usize(args, "tab")?,
                         patch_text,
-                        opt_u64(args, "file_index")?.unwrap_or(0) as usize,
+                        // Checked conversion, never `as usize`:
+                        // on 32-bit, file_index 2^32+1 would
+                        // wrap onto file 1 (the wrap class the
+                        // pid/index hardening closes). The
+                        // length bound is the same refusal on
+                        // every word size: each patch file
+                        // consumes at least one byte of
+                        // patch_text, so an index past its
+                        // length cannot name a file in it.
+                        {
+                            let file_index = opt_usize(args, "file_index")?.unwrap_or(0);
+                            if file_index > patch_text.len() {
+                                return Err(BusError::InvalidInput {
+                                    reason: "argument \"file_index\" out of range".into(),
+                                });
+                            }
+                            file_index
+                        },
                         now,
                     )
                     .map_err(classify)?;
@@ -2880,11 +3074,14 @@ impl SemanticApp for TextEditorApp {
                 let pos = self
                     .undo_files
                     .iter()
-                    .position(|(k, _, _)| *k == key)
+                    .position(|(k, _, _, _)| *k == key)
                     .ok_or_else(|| BusError::Failed {
                         reason: "saved-file snapshot expired (too many later saves)".into(),
                     })?;
-                let (_, path, previous) = self.undo_files.remove(pos);
+                // Clone, do not remove yet: a refused/failed
+                // restore must keep the snapshot for a retry
+                // instead of losing the previous contents.
+                let (_, path, previous, identity) = self.undo_files[pos].clone();
                 // The path came from a confined save; re-confine
                 // before writing.
                 let parent = confine_existing(
@@ -2895,16 +3092,20 @@ impl SemanticApp for TextEditorApp {
                 let target = parent.join(path.file_name().ok_or_else(|| BusError::Failed {
                     reason: "snapshot path has no file name".into(),
                 })?);
+                // Confining the parent is not enough: if the
+                // saved file was swapped for a symlink, writing
+                // through it would overwrite a target outside
+                // the write roots with snapshot bytes, and
+                // removing whatever now sits at the path could
+                // delete a file the save never created. Both
+                // arms refuse symlinks/non-regular files at
+                // the act itself, not just at a prior check
+                // (see restore_write / restore_remove).
                 match previous {
-                    Some(bytes) => {
-                        std::fs::write(&target, bytes).map_err(|e| BusError::Failed {
-                            reason: format!("restore {}: {e}", target.display()),
-                        })?
-                    }
-                    None => {
-                        let _ = std::fs::remove_file(&target);
-                    }
+                    Some(bytes) => restore_write(&target, &bytes)?,
+                    None => restore_remove(&target, identity)?,
                 }
+                self.undo_files.remove(pos);
                 Ok(Json::obj(vec![("path", Json::s(target.to_string_lossy()))]))
             }
             _ => Err(no_undo("text_editor")),
@@ -4095,5 +4296,197 @@ mod wrong_type_arg_tests {
             .err()
             .unwrap();
         assert_eq!(err.code(), "invalid_input");
+    }
+
+    #[test]
+    fn cmdline_bearing_task_verbs_are_sensitive_reads() {
+        let caps = SuiteCapabilities::default();
+        let tasks = TaskManagerApp::new(&caps);
+        for name in [
+            "list_processes",
+            "process_detail",
+            "list_startup_apps",
+            "process_report",
+        ] {
+            let d = tasks
+                .descriptors()
+                .into_iter()
+                .find(|d| d.name == name)
+                .unwrap();
+            assert!(d.sensitive && !d.mutates, "{name}");
+        }
+        let d = tasks
+            .descriptors()
+            .into_iter()
+            .find(|d| d.name == "system_summary")
+            .unwrap();
+        assert!(!d.sensitive);
+    }
+
+    #[test]
+    fn undo_pid_wrap_fails_closed() {
+        let caps = SuiteCapabilities::default();
+        let mut tasks = TaskManagerApp::new(&caps);
+        let token = UndoToken {
+            description: "t".into(),
+            payload: Json::obj(vec![
+                ("op", Json::s("resume_process")),
+                ("pid", Json::Num(4294967297.0)),
+                ("expected_name", Json::s("x")),
+            ]),
+        };
+        assert!(tasks.undo(&token, 1).is_err());
+    }
+
+    fn remy_2587_scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-agent-ttev-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn remy_2587_restore_token(key: u64) -> UndoToken {
+        UndoToken {
+            description: "t".into(),
+            payload: Json::obj(vec![
+                ("op", Json::s("restore_file")),
+                ("key", Json::Num(key as f64)),
+            ]),
+        }
+    }
+
+    #[test]
+    fn remy_2587_patch_check_file_index_wrap_fails_closed() {
+        let caps = SuiteCapabilities {
+            editor_read_body: true,
+            ..Default::default()
+        };
+        let mut editor = TextEditorApp::new(&caps);
+        editor.call("new_tab", &Json::obj(vec![]), true, 1).unwrap();
+        editor
+            .call(
+                "insert_text",
+                &Json::obj(vec![("tab", Json::Num(0.0)), ("text", Json::s("x\n"))]),
+                true,
+                1,
+            )
+            .unwrap();
+        // Two files, identical hunks: file 1 is a real,
+        // applicable neighbour, so a wrapped index would
+        // succeed instead of refusing.
+        let patch = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-x\n+y\n\
+                     --- a/g\n+++ b/g\n@@ -1 +1 @@\n-x\n+y\n";
+        for index in [0.0, 1.0] {
+            editor
+                .call(
+                    "patch_check_tab",
+                    &Json::obj(vec![
+                        ("tab", Json::Num(0.0)),
+                        ("patch_text", Json::s(patch)),
+                        ("file_index", Json::Num(index)),
+                    ]),
+                    true,
+                    1,
+                )
+                .unwrap();
+        }
+        // 2^32+1 must refuse as invalid_input, never wrap
+        // onto file 1 on 32-bit.
+        let err = editor
+            .call(
+                "patch_check_tab",
+                &Json::obj(vec![
+                    ("tab", Json::Num(0.0)),
+                    ("patch_text", Json::s(patch)),
+                    ("file_index", Json::Num(4294967297.0)),
+                ]),
+                true,
+                1,
+            )
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), "invalid_input");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remy_2587_restore_through_symlink_refuses_and_keeps_snapshot() {
+        let dir = remy_2587_scratch("restore-symlink");
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, b"outside").unwrap();
+        let target = dir.join("doc.txt");
+        std::os::unix::fs::symlink(&outside, &target).unwrap();
+        let caps = SuiteCapabilities {
+            write_roots: vec![dir.clone()],
+            ..Default::default()
+        };
+        let mut editor = TextEditorApp::new(&caps);
+        let key = editor.stash_file(target.clone(), Some(b"previous".to_vec()));
+        let token = remy_2587_restore_token(key);
+        // Pre-planted symlink: refused, link target
+        // untouched, snapshot kept for a retry.
+        assert!(editor.undo(&token, 1).is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+        assert_eq!(editor.undo_files.len(), 1);
+        // Benign neighbour: a regular file at the path
+        // restores on retry and consumes the snapshot.
+        std::fs::remove_file(&target).unwrap();
+        std::fs::write(&target, b"saved").unwrap();
+        editor.undo(&token, 1).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"previous");
+        assert!(editor.undo_files.is_empty());
+        // Missing target recreates with the snapshot bytes.
+        let gone = dir.join("gone.txt");
+        let key = editor.stash_file(gone.clone(), Some(b"back".to_vec()));
+        editor.undo(&remy_2587_restore_token(key), 1).unwrap();
+        assert_eq!(std::fs::read(&gone).unwrap(), b"back");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remy_2587_restore_remove_refuses_swapped_file_and_keeps_snapshot() {
+        let dir = remy_2587_scratch("restore-remove");
+        let target = dir.join("created.txt");
+        std::fs::write(&target, b"created by save").unwrap();
+        let caps = SuiteCapabilities {
+            write_roots: vec![dir.clone()],
+            ..Default::default()
+        };
+        let mut editor = TextEditorApp::new(&caps);
+        let key = editor.stash_file(target.clone(), None);
+        let token = remy_2587_restore_token(key);
+        // Swap in a different regular file (created while
+        // the original exists, so the inode provably
+        // differs): undo must not delete a file the save
+        // never made.
+        let other = dir.join("other.txt");
+        std::fs::write(&other, b"someone else's file").unwrap();
+        std::fs::rename(&other, &target).unwrap();
+        assert!(editor.undo(&token, 1).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"someone else's file");
+        assert_eq!(editor.undo_files.len(), 1);
+        // Symlink swap likewise refuses, target untouched.
+        std::fs::remove_file(&target).unwrap();
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, b"outside").unwrap();
+        std::os::unix::fs::symlink(&outside, &target).unwrap();
+        assert!(editor.undo(&token, 1).is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+        assert_eq!(editor.undo_files.len(), 1);
+        // Benign neighbours: the file the save created is
+        // removed; an already-gone file is success.
+        let mine = dir.join("mine.txt");
+        std::fs::write(&mine, b"mine").unwrap();
+        let key = editor.stash_file(mine.clone(), None);
+        editor.undo(&remy_2587_restore_token(key), 1).unwrap();
+        assert!(!mine.exists());
+        let gone = dir.join("gone.txt");
+        std::fs::write(&gone, b"gone").unwrap();
+        let key = editor.stash_file(gone.clone(), None);
+        std::fs::remove_file(&gone).unwrap();
+        editor.undo(&remy_2587_restore_token(key), 1).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

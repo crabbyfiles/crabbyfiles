@@ -49,6 +49,7 @@ use crate::datetime::{Date, DateTime, TimeOfDay, TimeZone, Weekday};
 use crate::model::{CalendarStore, EventStatus};
 use crate::sharing::PartStat;
 use crate::tasks::WorkingHours;
+use std::collections::HashMap;
 use std::fmt;
 
 /// Widest horizon one plan covers (days).
@@ -180,18 +181,29 @@ pub fn availability_events_from_store_assuming_utc(
     if to <= from || from.seconds_until(to) > MAX_AVAILABILITY_HORIZON_DAYS * 86_400 {
         return Vec::new();
     }
+    // Index series busy flags once: a per-occurrence linear
+    // scan of `store.events` is quadratic on a full store
+    // (10k occurrences x 10k series). First series wins on a
+    // duplicate id, matching the old `iter().find(...)`.
+    let mut busy_by_id: HashMap<&str, bool> = HashMap::with_capacity(store.events.len());
+    for series in &store.events {
+        busy_by_id.entry(series.id.as_str()).or_insert(series.busy);
+    }
     store
         .occurrences_between(from, to)
         .into_iter()
         .take(MAX_AVAILABILITY_EVENTS)
         .map(|occ| {
-            let series = store.events.iter().find(|e| e.id == occ.event_id);
+            let busy = busy_by_id
+                .get(occ.event_id.as_str())
+                .copied()
+                .unwrap_or(true);
             AvailabilityEvent {
                 id: occ.event_id,
                 start: occ.start,
                 end: occ.end,
                 all_day: occ.all_day,
-                busy: series.map(|e| e.busy).unwrap_or(true),
+                busy,
                 status: AvailabilityStatus::from_event_status(occ.status),
             }
         })
@@ -605,11 +617,21 @@ pub fn plan_availability(
     let working_windows = materialise_windows(config, &mut report.unresolved_windows);
     report.working_windows = working_windows.len();
 
-    // Free blocks = working windows minus merged busy.
+    // Free blocks = working windows minus merged busy. Both
+    // lists are sorted and disjoint, so an advancing index
+    // visits each busy block once instead of rescanning every
+    // busy block for every window.
     let mut free_blocks: Vec<TimeSpan> = Vec::new();
+    let mut busy_start = 0usize;
     for window in &working_windows {
+        while busy_start < busy_blocks.len() && busy_blocks[busy_start].end <= window.start {
+            busy_start += 1;
+        }
         let mut cursor = window.start;
-        for busy in busy_blocks.iter().filter(|b| b.overlaps(window)) {
+        for busy in busy_blocks[busy_start..]
+            .iter()
+            .take_while(|b| b.start < window.end)
+        {
             if busy.start > cursor {
                 free_blocks.push(TimeSpan {
                     start: cursor,
@@ -662,8 +684,13 @@ pub fn plan_availability(
             report.candidates_evaluated += 1;
             let end = start.add_minutes(duration);
             let span = TimeSpan { start, end };
-            let tentative_overlap: i64 = tentative_blocks
+            // Tentative blocks are merged/sorted: jump to the
+            // first that can overlap instead of scanning all
+            // of them for every candidate (20k candidates).
+            let first = tentative_blocks.partition_point(|t| t.end <= span.start);
+            let tentative_overlap: i64 = tentative_blocks[first..]
                 .iter()
+                .take_while(|t| t.start < span.end)
                 .map(|t| t.overlap_minutes(&span))
                 .sum();
             let leftover_before = block.start.seconds_until(start) / 60;
@@ -1174,6 +1201,61 @@ mod tests {
         let plan = plan_availability(&events, &week_config()).unwrap();
         assert!(plan.slots.is_empty());
         assert_eq!(plan.report.free_blocks, 0);
+    }
+
+    #[test]
+    fn store_adapter_indexes_series_busy_at_scale() {
+        use crate::model::{Calendar, Event};
+        let mut store = CalendarStore::default();
+        store
+            .calendars
+            .push(Calendar::new("work", "Work", "#2563EB"));
+        // 2,000 series on one day, alternating busy/transparent,
+        // plus a duplicate id whose first series must win.
+        for i in 0..2_000u32 {
+            let start = dt(2026, 12, 21, 0, 0).add_minutes(i64::from(i % 1_400));
+            let mut ev = Event::new(
+                format!("ev-{i}"),
+                "work",
+                format!("Event {i}"),
+                start,
+                start.add_minutes(30),
+            );
+            ev.busy = i % 2 == 0;
+            store.events.push(ev);
+        }
+        let mut first = Event::new(
+            "dup",
+            "work",
+            "First",
+            dt(2026, 12, 21, 9, 0),
+            dt(2026, 12, 21, 10, 0),
+        );
+        first.busy = false;
+        let mut second = Event::new(
+            "dup",
+            "work",
+            "Second",
+            dt(2026, 12, 21, 11, 0),
+            dt(2026, 12, 21, 12, 0),
+        );
+        second.busy = true;
+        store.events.push(first);
+        store.events.push(second);
+        let events = availability_events_from_store_assuming_utc(
+            &store,
+            dt(2026, 12, 21, 0, 0),
+            dt(2026, 12, 22, 0, 0),
+        );
+        assert_eq!(events.len(), 2_002);
+        for ev in &events {
+            if let Some(n) = ev.id.strip_prefix("ev-") {
+                let n: u32 = n.parse().unwrap();
+                assert_eq!(ev.busy, n % 2 == 0, "{}", ev.id);
+            }
+        }
+        // Both duplicate occurrences read the first series.
+        assert!(events.iter().filter(|e| e.id == "dup").all(|e| !e.busy));
     }
 
     #[test]

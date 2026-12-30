@@ -41,6 +41,22 @@ pub const MAX_STEPS: u64 = 2_000_000;
 /// Most matches `find_all` will materialise (spill cap is
 /// enforced again by the sheet layer).
 pub const MAX_MATCHES: usize = 100_000;
+/// Deepest group nesting accepted at compile. Non-capturing
+/// groups bypass the capture cap, so without this a pattern
+/// of ~2,700 nested `(?:` recursed parse/match/drop to a
+/// stack-overflow abort.
+pub const MAX_GROUP_DEPTH: usize = 128;
+/// Deepest matcher recursion. The step budget bounds work,
+/// not depth: a general repeat (`(ab)*`) recurses once per
+/// iteration, so long text overflowed the stack well inside
+/// the step budget. Past this depth the search errors
+/// (`#VALUE!`) instead of aborting. Single-char repeats
+/// (`a*`, `\d+`, `.*`) and literal runs are matched
+/// iteratively and never approach it. 256 keeps the
+/// deepest legal recursion well inside a 2 MiB test-thread
+/// stack (1,024 overflowed it: each level carries several
+/// closure frames plus a capture snapshot).
+pub const MAX_MATCH_DEPTH: usize = 256;
 
 #[derive(Clone, Copy, Default)]
 struct Flags {
@@ -106,6 +122,7 @@ struct Parser {
     pos: usize,
     group_count: usize,
     names: Vec<Option<String>>,
+    depth: usize,
 }
 
 impl Parser {
@@ -333,6 +350,16 @@ impl Parser {
     }
 
     fn parse_group(&mut self, flags: Flags) -> Result<Node, ()> {
+        self.depth += 1;
+        if self.depth > MAX_GROUP_DEPTH {
+            return Err(());
+        }
+        let out = self.parse_group_inner(flags);
+        self.depth -= 1;
+        out
+    }
+
+    fn parse_group_inner(&mut self, flags: Flags) -> Result<Node, ()> {
         let mut capture = true;
         let mut name: Option<String> = None;
         let mut inner_flags = flags;
@@ -679,7 +706,7 @@ enum ClassChar {
 }
 
 fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    foundation::text::is_word_char(c)
 }
 
 fn class_item_matches(item: &ClassItem, c: char) -> bool {
@@ -718,6 +745,7 @@ struct Ctx<'a> {
     text: &'a [char],
     steps: Cell<u64>,
     exceeded: Cell<bool>,
+    depth: Cell<usize>,
 }
 
 impl Ctx<'_> {
@@ -737,6 +765,18 @@ type Caps = Vec<Option<(usize, usize)>>;
 type Cont<'a> = &'a dyn Fn(&Ctx, usize, &mut Caps) -> bool;
 
 fn match_node(node: &Node, ctx: &Ctx, pos: usize, caps: &mut Caps, k: Cont) -> bool {
+    let depth = ctx.depth.get() + 1;
+    if depth > MAX_MATCH_DEPTH {
+        ctx.exceeded.set(true);
+        return false;
+    }
+    ctx.depth.set(depth);
+    let out = match_node_inner(node, ctx, pos, caps, k);
+    ctx.depth.set(depth - 1);
+    out
+}
+
+fn match_node_inner(node: &Node, ctx: &Ctx, pos: usize, caps: &mut Caps, k: Cont) -> bool {
     if !ctx.step() {
         return false;
     }
@@ -850,6 +890,54 @@ fn match_node(node: &Node, ctx: &Ctx, pos: usize, caps: &mut Caps, k: Cont) -> b
     }
 }
 
+/// A node that consumes exactly one char deterministically
+/// (or, for anchors, none), with no captures: safe to match
+/// in a loop instead of recursing per char.
+fn simple_match(node: &Node, ctx: &Ctx, pos: usize) -> Option<Option<usize>> {
+    // Outer None: not simple. Inner None: simple, no match.
+    // Inner Some(next): matched, continue at next.
+    match node {
+        Node::Char(c, ci) => {
+            Some((pos < ctx.text.len() && char_eq(ctx.text[pos], *c, *ci)).then_some(pos + 1))
+        }
+        Node::Any(dotall) => {
+            Some((pos < ctx.text.len() && (*dotall || ctx.text[pos] != '\n')).then_some(pos + 1))
+        }
+        Node::Class { negated, ci, items } => {
+            if pos >= ctx.text.len() {
+                return Some(None);
+            }
+            let c = ctx.text[pos];
+            let mut hit = items.iter().any(|item| class_item_matches(item, c));
+            if !hit && *ci {
+                hit = c
+                    .to_lowercase()
+                    .chain(c.to_uppercase())
+                    .any(|v| items.iter().any(|item| class_item_matches(item, v)));
+            }
+            Some((hit != *negated).then_some(pos + 1))
+        }
+        Node::StartText => Some((pos == 0).then_some(pos)),
+        Node::EndText => Some((pos == ctx.text.len()).then_some(pos)),
+        Node::StartLine(multiline) => {
+            Some((pos == 0 || (*multiline && pos > 0 && ctx.text[pos - 1] == '\n')).then_some(pos))
+        }
+        Node::EndLine(multiline) => {
+            let at_end = pos == ctx.text.len()
+                || (pos + 1 == ctx.text.len() && ctx.text[pos] == '\n')
+                || (*multiline && pos < ctx.text.len() && ctx.text[pos] == '\n');
+            Some(at_end.then_some(pos))
+        }
+        Node::WordBoundary(negated) => {
+            let before = pos > 0 && is_word(ctx.text[pos - 1]);
+            let after = pos < ctx.text.len() && is_word(ctx.text[pos]);
+            Some(((before != after) != *negated).then_some(pos))
+        }
+        Node::Empty => Some(Some(pos)),
+        _ => None,
+    }
+}
+
 fn match_concat(
     nodes: &[Node],
     index: usize,
@@ -858,12 +946,32 @@ fn match_concat(
     caps: &mut Caps,
     k: Cont,
 ) -> bool {
-    if index == nodes.len() {
-        return k(ctx, pos, caps);
+    // Iterative prefix: a long literal run (pattern cap is
+    // 8,192 chars) must not recurse once per char. Only a
+    // complex node (group/alt/repeat/backref/lookahead)
+    // recurses, with the rest as its continuation.
+    let mut index = index;
+    let mut pos = pos;
+    loop {
+        if index == nodes.len() {
+            return k(ctx, pos, caps);
+        }
+        match simple_match(&nodes[index], ctx, pos) {
+            Some(Some(next)) => {
+                if !ctx.step() {
+                    return false;
+                }
+                pos = next;
+                index += 1;
+            }
+            Some(None) => return false,
+            None => {
+                return match_node(&nodes[index], ctx, pos, caps, &|ctx, next, caps| {
+                    match_concat(nodes, index + 1, ctx, next, caps, k)
+                });
+            }
+        }
     }
-    match_node(&nodes[index], ctx, pos, caps, &|ctx, next, caps| {
-        match_concat(nodes, index + 1, ctx, next, caps, k)
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -879,6 +987,54 @@ fn match_repeat(
     k: Cont,
 ) -> bool {
     if !ctx.step() {
+        return false;
+    }
+    // Single-char repeat (`a*`, `\d+`, `.*`): iterate the
+    // run and try the continuation from each length in
+    // greedy/lazy order, instead of recursing once per
+    // consumed char (a 100k-char text overflowed the stack
+    // inside the step budget). No captures inside a simple
+    // node, so backtracking only moves the end position.
+    // Anchors/Empty are simple too but consume nothing, so
+    // `(?:^)+` must stay on the general path below.
+    if count == 0 && matches!(node, Node::Char(..) | Node::Any(_) | Node::Class { .. }) {
+        // Each iteration consumes exactly one char, so the
+        // end after `take` repetitions is `pos + take`; no
+        // per-length table is materialised.
+        let mut total = 0usize;
+        while max.is_none_or(|m| total < m as usize) {
+            match simple_match(node, ctx, pos + total) {
+                Some(Some(next)) if next == pos + total + 1 => {
+                    if !ctx.step() {
+                        return false;
+                    }
+                    total += 1;
+                }
+                _ => break,
+            }
+        }
+        if total < min as usize {
+            return false;
+        }
+        if greedy {
+            for take in (min as usize..=total).rev() {
+                if k(ctx, pos + take, caps) {
+                    return true;
+                }
+                if ctx.exceeded.get() {
+                    return false;
+                }
+            }
+        } else {
+            for take in min as usize..=total {
+                if k(ctx, pos + take, caps) {
+                    return true;
+                }
+                if ctx.exceeded.get() {
+                    return false;
+                }
+            }
+        }
         return false;
     }
     let can_more = max.is_none_or(|m| count < m);
@@ -937,6 +1093,7 @@ impl Regex {
             pos: 0,
             group_count: 0,
             names: Vec::new(),
+            depth: 0,
         };
         let flags = Flags {
             ci: case_insensitive,
@@ -959,6 +1116,7 @@ impl Regex {
             text,
             steps: Cell::new(0),
             exceeded: Cell::new(false),
+            depth: Cell::new(0),
         };
         for start in from..=text.len() {
             let mut caps: Caps = vec![None; self.group_count];
@@ -1261,5 +1419,37 @@ mod tests {
         assert_eq!(first(r"\Qa.b\E", "a.b").as_deref(), Some("a.b"));
         assert_eq!(first(r"\x41B", "AB").as_deref(), Some("AB"));
         assert_eq!(first("caf\\u00e9", "café").as_deref(), Some("café"));
+    }
+
+    #[test]
+    fn chief1111_regex_depth_bounded_not_stack_overflow() {
+        // Single-char repeat over a long text: iterative,
+        // exact match, no per-char recursion.
+        let text = "a".repeat(200_000);
+        let re = Regex::compile(r"^a*$", false).unwrap();
+        assert_eq!(re.is_match(&text), Ok(true));
+        let re = Regex::compile(r"^a+?b$", false).unwrap();
+        assert_eq!(re.is_match(&format!("{text}b")), Ok(true));
+        // Long literal pattern: iterative concat prefix.
+        let lit = "x".repeat(8_000);
+        let re = Regex::compile(&lit, false).unwrap();
+        assert_eq!(re.is_match(&lit), Ok(true));
+        // Deeply nested non-capturing groups (which bypass
+        // the capture cap) refuse at compile.
+        let nested = format!("{}a{}", "(?:".repeat(200), ")".repeat(200));
+        assert!(Regex::compile(&nested, false).is_err());
+        let nested_ok = format!("{}a{}", "(?:".repeat(100), ")".repeat(100));
+        assert_eq!(
+            Regex::compile(&nested_ok, false).unwrap().is_match("a"),
+            Ok(true)
+        );
+        // General repeat over long text hits the depth
+        // budget as an error, never a stack-overflow abort.
+        // Zero-width repeat stays on the general path.
+        let re = Regex::compile(r"(?:^)+a", false).unwrap();
+        assert_eq!(re.is_match("a"), Ok(true));
+        let re = Regex::compile(r"^(ab)*$", false).unwrap();
+        assert!(re.is_match(&"ab".repeat(50_000)).is_err());
+        assert_eq!(re.is_match(&"ab".repeat(100)), Ok(true));
     }
 }

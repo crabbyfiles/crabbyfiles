@@ -217,7 +217,7 @@ Reasoning:
 - No handwriting recognition.
 - No OCR in the critical path of browsing, preview, or startup.
 
-## Open questions for Roshan
+## Open questions for the owner
 
 1. Is search-over-images a launch feature or a post-1.0 feature?
    (Recommendation above: post-1.0.)

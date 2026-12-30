@@ -303,12 +303,16 @@ impl FamilySettings {
         if self.children.len() > MAX_CHILDREN {
             return Err(FamilyError::TooManyChildren);
         }
-        for (i, child) in self.children.iter().enumerate() {
+        // Single pass with a folded-name set (chief0211):
+        // the old prefix rescan re-folded both names per
+        // comparison, O(children^2) allocations. Validation
+        // order and the first duplicate reported are the
+        // same: each child is validated, then checked
+        // against the folded names before it.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for child in &self.children {
             child.validate()?;
-            if self.children[..i]
-                .iter()
-                .any(|c| c.name.to_lowercase() == child.name.to_lowercase())
-            {
+            if !seen.insert(child.name.to_lowercase()) {
                 return Err(FamilyError::DuplicateChild(child.name.clone()));
             }
         }
@@ -319,10 +323,13 @@ impl FamilySettings {
     /// and "sam" cannot become two confusing profiles.
     pub fn add_child(&mut self, child: ChildProfile) -> Result<(), FamilyError> {
         child.validate()?;
+        // Fold the candidate once, not per existing child
+        // (chief0211).
+        let folded = child.name.to_lowercase();
         if self
             .children
             .iter()
-            .any(|c| c.name.to_lowercase() == child.name.to_lowercase())
+            .any(|c| c.name.to_lowercase() == folded)
         {
             return Err(FamilyError::DuplicateChild(child.name));
         }
@@ -337,18 +344,20 @@ impl FamilySettings {
         // Lookup matches uniqueness: names are unique
         // case-insensitively, so lookup is too — an exact-case
         // miss read as "no profile" for a limited child.
+        let folded = name.to_lowercase();
         let idx = self
             .children
             .iter()
-            .position(|c| c.name.to_lowercase() == name.to_lowercase())
+            .position(|c| c.name.to_lowercase() == folded)
             .ok_or_else(|| FamilyError::UnknownChild(name.into()))?;
         Ok(self.children.remove(idx))
     }
 
     pub fn child(&self, name: &str) -> Option<&ChildProfile> {
+        let folded = name.to_lowercase();
         self.children
             .iter()
-            .find(|c| c.name.to_lowercase() == name.to_lowercase())
+            .find(|c| c.name.to_lowercase() == folded)
     }
 
     /// Minutes left today for the named child given
@@ -474,11 +483,7 @@ impl FamilySettings {
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
-    match s {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
+    foundation::text::parse_bool(s)
 }
 
 fn parse_list(s: &str) -> Vec<String> {
@@ -789,5 +794,29 @@ mod proof24_tests {
             "spoofed category bypassed block"
         );
         assert!(c.is_category_blocked("gambling\u{fff9}"));
+    }
+
+    #[test]
+    fn chief0211_family_folded_name_semantics() {
+        let mut s = FamilySettings::default();
+        s.children
+            .push(ChildProfile::new("Sam", AgeBand::Under13).unwrap());
+        s.children
+            .push(ChildProfile::new("sam", AgeBand::Under13).unwrap());
+        assert_eq!(
+            s.validate(),
+            Err(FamilyError::DuplicateChild("sam".into())),
+            "first duplicate reported, as the prefix scan did"
+        );
+        let mut s = FamilySettings::default();
+        s.add_child(ChildProfile::new("Sam", AgeBand::Under13).unwrap())
+            .unwrap();
+        assert!(matches!(
+            s.add_child(ChildProfile::new("SAM", AgeBand::Under13).unwrap()),
+            Err(FamilyError::DuplicateChild(_))
+        ));
+        assert_eq!(s.child("sAm").map(|c| c.name.as_str()), Some("Sam"));
+        assert_eq!(s.remove_child("SAM").unwrap().name, "Sam");
+        assert!(s.children.is_empty());
     }
 }

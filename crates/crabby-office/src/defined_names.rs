@@ -21,6 +21,8 @@
 //! owner-only (0600); symlink / corrupt / oversized files
 //! are refused and bounds refuse rather than clamp.
 
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -289,7 +291,7 @@ impl DefinedNamesBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} defined names; refusing"));
         }
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for entry in &self.entries {
             entry.validate()?;
             let key = format!(
@@ -302,14 +304,13 @@ impl DefinedNamesBook {
                     String::new()
                 }
             );
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!(
                     "defined name {:?} ({}) repeats; refusing a duplicate",
                     entry.name,
                     entry.scope.key()
                 ));
             }
-            seen.push(key);
         }
         Ok(())
     }
@@ -426,37 +427,143 @@ impl DefinedNamesBook {
     /// Audit findings: unused names, oversized ranges and
     /// overlapping references on the same sheet.
     pub fn audit_lines(&self) -> Vec<String> {
+        // Parse each reference once and group entries by
+        // folded sheet instead of re-parsing both references
+        // for every pair (and `cells()` re-parsing again):
+        // pairs on different sheets can never overlap.
+        // Overlap lines keep global (i, j) order, and an
+        // unparseable reference still falls back to A1.
+        let rects: Vec<(u64, u64, u64, u64)> = self
+            .entries
+            .iter()
+            .map(|e| parse_reference(&e.reference).unwrap_or((1, 1, 1, 1)))
+            .collect();
         let mut lines = Vec::new();
-        for entry in &self.entries {
+        for (entry, &(c1, r1, c2, r2)) in self.entries.iter().zip(&rects) {
             if entry.uses == 0 {
                 lines.push(format!(
                     "unused: {} has no recorded formula uses",
                     entry.name
                 ));
             }
-            if entry.cells() > LARGE_RANGE_CELLS {
+            let cells = (c2 - c1 + 1) * (r2 - r1 + 1);
+            if cells > LARGE_RANGE_CELLS {
                 lines.push(format!(
                     "large: {} covers {} cells (over {LARGE_RANGE_CELLS})",
-                    entry.name,
-                    entry.cells()
+                    entry.name, cells
                 ));
             }
         }
-        for i in 0..self.entries.len() {
-            for j in (i + 1)..self.entries.len() {
-                let (a, b) = (&self.entries[i], &self.entries[j]);
-                if !a.sheet.eq_ignore_ascii_case(&b.sheet) {
-                    continue;
+        let mut by_sheet: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, entry) in self.entries.iter().enumerate() {
+            by_sheet
+                .entry(entry.sheet.to_ascii_lowercase())
+                .or_default()
+                .push(i);
+        }
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for group in by_sheet.values() {
+            // Sweep by column-lo with the active set indexed
+            // by row-lo in a segment tree augmented with the
+            // maximum row-hi per segment, expiring by
+            // column-hi from a min-heap. Choosing a sweep
+            // axis by peak active size and scanning the
+            // whole active set per step was still quadratic
+            // on disjoint ranges (2N single cells: N across
+            // row 1 plus N down one far column; a k-by-k
+            // grid was N^1.5): the active set accumulated
+            // one whole set while the other was processed.
+            // Here a query prunes segments whose row-lo is
+            // past the current row-hi or whose maximum
+            // row-hi is before the current row-lo, so it
+            // visits O(log n) boundary segments plus the
+            // leaves it reports; expiry touches each entry
+            // once. Total O((n + reported pairs) log n);
+            // a set pairwise-overlapping on both axes is
+            // output-bound either way. Pairs are normalised
+            // to (i, j) and sorted below, keeping global
+            // order.
+            let mut coords: Vec<u64> = group.iter().map(|&i| rects[i].1).collect();
+            coords.sort_unstable();
+            coords.dedup();
+            let size = coords.len().next_power_of_two().max(1);
+            // Segment tree of maximum active row-hi; 0 is
+            // "none" (parsed rows start at 1).
+            let mut seg = vec![0u64; size * 2];
+            // Active entries per row-lo coordinate, keyed
+            // by (row-hi, entry) so a leaf's maximum and
+            // the entries overlapping a query row range
+            // are both ordered lookups.
+            let mut buckets: Vec<BTreeMap<(u64, usize), ()>> = vec![BTreeMap::new(); coords.len()];
+            let pos_of = |row_lo: u64| {
+                coords
+                    .binary_search(&row_lo)
+                    .expect("row-lo collected from the group")
+            };
+            let mut order: Vec<usize> = group.clone();
+            order.sort_by_key(|&i| (rects[i].0, i));
+            // (column-hi, entry) min-heap for expiry.
+            let mut expiry: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
+            for &j in &order {
+                let (c1, r1, c2, r2) = rects[j];
+                while let Some(&Reverse((hi, i))) = expiry.peek() {
+                    if hi >= c1 {
+                        break;
+                    }
+                    expiry.pop();
+                    let p = pos_of(rects[i].1);
+                    buckets[p].remove(&(rects[i].3, i));
+                    let mut node = p + size;
+                    seg[node] = buckets[p].last_key_value().map_or(0, |(&(hi, _), _)| hi);
+                    node /= 2;
+                    while node >= 1 {
+                        seg[node] = seg[node * 2].max(seg[node * 2 + 1]);
+                        if node == 1 {
+                            break;
+                        }
+                        node /= 2;
+                    }
                 }
-                let (ac1, ar1, ac2, ar2) = parse_reference(&a.reference).unwrap_or((1, 1, 1, 1));
-                let (bc1, br1, bc2, br2) = parse_reference(&b.reference).unwrap_or((1, 1, 1, 1));
-                if ac1 <= bc2 && bc1 <= ac2 && ar1 <= br2 && br1 <= ar2 {
-                    lines.push(format!(
-                        "overlap: {} ({}) overlaps {} ({}) on {}",
-                        a.name, a.reference, b.name, b.reference, a.sheet
-                    ));
+                // Report active entries with row-lo <= r2
+                // and row-hi >= r1 (column overlap holds
+                // by the sweep order plus expiry).
+                let mut stack = vec![(1usize, 0usize, size)];
+                while let Some((node, lo, hi)) = stack.pop() {
+                    if lo >= coords.len() || coords[lo] > r2 || seg[node] < r1 {
+                        continue;
+                    }
+                    if hi - lo == 1 {
+                        for (&(_, i), _) in buckets[lo].range((r1, 0)..) {
+                            pairs.push((i.min(j), i.max(j)));
+                        }
+                        continue;
+                    }
+                    let mid = (lo + hi) / 2;
+                    stack.push((node * 2, lo, mid));
+                    stack.push((node * 2 + 1, mid, hi));
                 }
+                let p = pos_of(r1);
+                buckets[p].insert((r2, j), ());
+                let mut node = p + size;
+                seg[node] = seg[node].max(r2);
+                node /= 2;
+                while node >= 1 {
+                    seg[node] = seg[node * 2].max(seg[node * 2 + 1]);
+                    if node == 1 {
+                        break;
+                    }
+                    node /= 2;
+                }
+                expiry.push(Reverse((c2, j)));
             }
+        }
+        pairs.sort_unstable();
+        for (i, j) in pairs {
+            let (a, b) = (&self.entries[i], &self.entries[j]);
+            lines.push(format!(
+                "overlap: {} ({}) overlaps {} ({}) on {}",
+                a.name, a.reference, b.name, b.reference, a.sheet
+            ));
         }
         if lines.is_empty() {
             lines.push("Audit clean: every name is used, bounded and non-overlapping.".into());
@@ -517,6 +624,14 @@ impl DefinedNamesBook {
     }
 
     pub fn decode(text: &str) -> Result<DefinedNamesBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_DEFINED_NAMES_BYTES {
+            return Err("defined-names file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-defined-names v1") {
             return Err("defined names file has an unknown header".into());
@@ -560,11 +675,7 @@ impl DefinedNamesBook {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace(',', "%2C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_comma_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -674,6 +785,12 @@ pub fn save_defined_names(dir: &Path, book: &DefinedNamesBook) -> Result<PathBuf
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = DefinedNamesBook::decode(&"x".repeat(MAX_DEFINED_NAMES_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]
@@ -811,5 +928,150 @@ mod tests {
             book.workbook = bad.into();
             assert!(book.validate().is_err(), "{bad:?} must refuse");
         }
+    }
+
+    #[test]
+    fn chief0641_audit_overlap_order_across_sheets() {
+        // Overlaps are emitted in global entry order even
+        // though entries are grouped by folded sheet, and a
+        // same-rectangle entry on another sheet never pairs.
+        let entry = |name: &str, sheet: &str, reference: &str| NameEntry {
+            name: name.into(),
+            sheet: sheet.into(),
+            reference: reference.into(),
+            scope: NameScope::Workbook,
+            uses: 1,
+            comment: String::new(),
+        };
+        let book = DefinedNamesBook {
+            workbook: "wb".into(),
+            entries: vec![
+                entry("Alpha", "Data", "A1:B2"),
+                entry("Beta", "Other", "A1:B2"),
+                entry("Gamma", "data", "B2:C3"),
+                entry("Delta", "OTHER", "B1"),
+            ],
+        };
+        assert_eq!(
+            book.audit_lines(),
+            vec![
+                "overlap: Alpha (A1:B2) overlaps Gamma (B2:C3) on Data".to_string(),
+                "overlap: Beta (A1:B2) overlaps Delta (B1) on Other".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn chief0741_audit_sweep_disjoint_and_overlapping_same_sheet() {
+        // Wide row-disjoint ranges, tall column-disjoint
+        // ranges, and two real overlaps interleaved: only
+        // the overlaps report, in global entry order.
+        let entry = |name: &str, reference: &str| NameEntry {
+            name: name.into(),
+            sheet: "Data".into(),
+            reference: reference.into(),
+            scope: NameScope::Workbook,
+            uses: 1,
+            comment: String::new(),
+        };
+        let mut entries = vec![
+            entry("WideA", "A1:Z1"),
+            entry("TallA", "A3:A40"),
+            entry("WideB", "A2:Z2"),
+            entry("TallB", "B3:B40"),
+            entry("HitWide", "M1:N2"),
+            entry("HitTall", "A10:B12"),
+        ];
+        for i in 0..100u64 {
+            entries.push(entry(
+                &format!("Row{i}"),
+                &format!("A{}:Z{}", 100 + i * 2, 100 + i * 2),
+            ));
+        }
+        let book = DefinedNamesBook {
+            workbook: "wb".into(),
+            entries,
+        };
+        assert_eq!(
+            book.audit_lines(),
+            vec![
+                "overlap: WideA (A1:Z1) overlaps HitWide (M1:N2) on Data".to_string(),
+                "overlap: TallA (A3:A40) overlaps HitTall (A10:B12) on Data".to_string(),
+                "overlap: WideB (A2:Z2) overlaps HitWide (M1:N2) on Data".to_string(),
+                "overlap: TallB (B3:B40) overlaps HitTall (A10:B12) on Data".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn chief1011_audit_disjoint_two_set_and_grid_shapes() {
+        // Remy #2340 must-fix 1 shapes, zero overlaps: 2N
+        // single cells (N across row 1 plus N down the far
+        // column XFD) and a k-by-k single-cell grid. The
+        // old peak-axis sweep scanned the accumulated
+        // active set per step on both; the indexed sweep
+        // reports nothing and stays clean. Directly
+        // constructed past MAX_ENTRIES, as pub entries
+        // allow.
+        let entry = |name: String, reference: String| NameEntry {
+            name,
+            sheet: "Data".into(),
+            reference,
+            scope: NameScope::Workbook,
+            uses: 1,
+            comment: String::new(),
+        };
+        let col_letters = |mut col: u64| {
+            // 1-based column to letters (A=1 .. XFD=16384).
+            let mut out = Vec::new();
+            while col > 0 {
+                let rem = (col - 1) % 26;
+                out.push((b'A' + rem as u8) as char);
+                col = (col - 1) / 26;
+            }
+            out.iter().rev().collect::<String>()
+        };
+        let n = 600u64;
+        let mut entries = Vec::new();
+        for i in 1..=n {
+            entries.push(entry(format!("Row{i}"), format!("{}1", col_letters(i))));
+        }
+        for i in 0..n {
+            entries.push(entry(format!("Far{i}"), format!("XFD{}", 10 + i)));
+        }
+        let book = DefinedNamesBook {
+            workbook: "wb".into(),
+            entries,
+        };
+        assert_eq!(
+            book.audit_lines(),
+            vec!["Audit clean: every name is used, bounded and non-overlapping.".to_string()]
+        );
+        let k = 40u64;
+        let mut entries = Vec::new();
+        for row in 1..=k {
+            for col in 1..=k {
+                entries.push(entry(
+                    format!("G{row}_{col}"),
+                    format!("{}{row}", col_letters(col)),
+                ));
+            }
+        }
+        // Two real overlaps buried in the grid sea: a
+        // duplicate cell and a range crossing two cells.
+        entries.push(entry("Dup".into(), "B2".into()));
+        entries.push(entry("Cross".into(), "A1:B1".into()));
+        let book = DefinedNamesBook {
+            workbook: "wb".into(),
+            entries,
+        };
+        assert_eq!(
+            book.audit_lines(),
+            vec![
+                "overlap: G1_1 (A1) overlaps Cross (A1:B1) on Data".to_string(),
+                "overlap: G1_2 (B1) overlaps Cross (A1:B1) on Data".to_string(),
+                "overlap: G2_2 (B2) overlaps Dup (B2) on Data".to_string(),
+            ]
+        );
     }
 }

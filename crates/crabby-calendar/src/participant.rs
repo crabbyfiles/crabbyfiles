@@ -22,6 +22,8 @@ pub enum ParticipantError {
     TooMany,
     FieldTooLarge,
     ControlCharacter,
+    EdgeWhitespace,
+    InvalidExtraLine,
     MissingUid,
     UnterminatedComponent,
 }
@@ -43,6 +45,12 @@ impl fmt::Display for ParticipantError {
             }
             ParticipantError::ControlCharacter => {
                 write!(f, "participant input contains control characters")
+            }
+            ParticipantError::EdgeWhitespace => {
+                write!(f, "participant field has edge whitespace parse would trim")
+            }
+            ParticipantError::InvalidExtraLine => {
+                write!(f, "participant extra line is not a safe unknown property")
             }
             ParticipantError::MissingUid => write!(f, "PARTICIPANT component missing UID"),
             ParticipantError::UnterminatedComponent => {
@@ -197,22 +205,7 @@ pub fn normalize_address(raw: &str) -> String {
     v.trim().to_ascii_lowercase()
 }
 
-fn unescape_text(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') | Some('N') => out.push('\n'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
+use crate::ics::unescape_text;
 
 fn escape_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -232,33 +225,39 @@ fn escape_text(value: &str) -> String {
 /// Fold a content line at 75 octets without splitting a UTF-8
 /// character (continuation lines start with one space).
 fn fold_line(line: &str) -> String {
-    if line.len() <= 75 {
-        return line.to_string();
-    }
+    // Foundation's fold appends the terminating CRLF this
+    // wrapper's callers add themselves; strip exactly that.
     let mut out = String::new();
-    let mut col = 0usize;
-    for c in line.chars() {
-        let w = c.len_utf8();
-        if col + w > 75 {
-            out.push_str("\r\n ");
-            col = 1;
-        }
-        out.push(c);
-        col += w;
-    }
+    foundation::text::fold_line(line, &mut out);
+    out.truncate(out.len() - 2);
     out
 }
 
-/// Unfold ICS text into logical lines.
-fn unfold(raw: &str) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for line in raw.replace("\r\n", "\n").split('\n') {
+/// Unfold ICS text into logical lines, checking length
+/// before copying: a logical line past the field cap is
+/// represented as `None` (its bytes are never cloned, and
+/// continuations of it are consumed without storing), so
+/// the caller can refuse it inside a component and skip it
+/// outside one. Physical segments are borrowed slices of
+/// the input; only in-cap logical lines are materialized.
+fn unfold(raw: &str) -> Vec<Option<String>> {
+    let mut lines: Vec<Option<String>> = Vec::new();
+    for line in raw.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
         if (line.starts_with(' ') || line.starts_with('\t')) && !lines.is_empty() {
-            let last = lines.last_mut().unwrap();
-            last.push_str(&line[1..]);
+            if let Some(last) = lines.last_mut().unwrap() {
+                if last.len() + (line.len() - 1) > MAX_PARTICIPANT_FIELD_BYTES {
+                    *lines.last_mut().unwrap() = None;
+                } else {
+                    last.push_str(&line[1..]);
+                }
+            }
         } else if !line.is_empty() {
-            lines.push(line.to_string());
+            if line.len() > MAX_PARTICIPANT_FIELD_BYTES {
+                lines.push(None);
+            } else {
+                lines.push(Some(line.to_string()));
+            }
         }
     }
     lines
@@ -281,8 +280,15 @@ pub fn parse_participants(raw: &str) -> ParticipantResult<Vec<Participant>> {
     let mut out: Vec<Participant> = Vec::new();
     let mut current: Option<Participant> = None;
     for line in unfold(raw) {
-        let upper = line.to_ascii_uppercase();
-        if upper == "BEGIN:PARTICIPANT" {
+        // Over-cap logical line: refused inside a component,
+        // skipped outside one; its bytes were never copied.
+        let Some(line) = line else {
+            if current.is_some() {
+                return Err(ParticipantError::FieldTooLarge);
+            }
+            continue;
+        };
+        if line.eq_ignore_ascii_case("BEGIN:PARTICIPANT") {
             if current.is_some() {
                 return Err(ParticipantError::UnterminatedComponent);
             }
@@ -292,7 +298,7 @@ pub fn parse_participants(raw: &str) -> ParticipantResult<Vec<Participant>> {
             current = Some(Participant::default());
             continue;
         }
-        if upper == "END:PARTICIPANT" {
+        if line.eq_ignore_ascii_case("END:PARTICIPANT") {
             let p = current
                 .take()
                 .ok_or(ParticipantError::UnterminatedComponent)?;
@@ -303,6 +309,15 @@ pub fn parse_participants(raw: &str) -> ParticipantResult<Vec<Participant>> {
             continue;
         }
         let Some(p) = current.as_mut() else { continue };
+        // A CR that survived unfold is bare (not a line
+        // ending): storing it would produce a value write
+        // refuses, so refuse it here instead.
+        if line.contains('\r') {
+            return Err(ParticipantError::ControlCharacter);
+        }
+        // The whole-line cap was enforced in unfold, before
+        // any copying or uppercasing (the property name
+        // below is bounded by it).
         // Split NAME;PARAMS:value — params are not modelled here,
         // except that the raw line is preserved for unknown names.
         let Some((name_params, value)) = line.split_once(':') else {
@@ -320,7 +335,20 @@ pub fn parse_participants(raw: &str) -> ParticipantResult<Vec<Participant>> {
         let text = unescape_text(value.trim());
         match name.as_str() {
             "UID" => p.uid = text,
-            "PARTICIPANT-TYPE" => p.participant_type = Some(ParticipantType::parse(&text)),
+            "PARTICIPANT-TYPE" => {
+                // Unescaping can manufacture controls or
+                // separators (`X\nY`, `X\;Y`) that write
+                // refuses raw; refuse at parse so
+                // parse-then-write holds. Internal tab is
+                // accepted and round-trips.
+                if text
+                    .chars()
+                    .any(|c| (c.is_control() && c != '\t') || matches!(c, ':' | ';'))
+                {
+                    return Err(ParticipantError::ControlCharacter);
+                }
+                p.participant_type = Some(ParticipantType::parse(&text));
+            }
             "CALENDAR-ADDRESS" => p.calendar_address = Some(text),
             "EMAIL" => p.email = Some(text),
             "NAME" => p.name = Some(text),
@@ -350,11 +378,165 @@ pub fn parse_participants(raw: &str) -> ParticipantResult<Vec<Participant>> {
     Ok(out)
 }
 
+/// Modelled/structural property names an `extra` line may
+/// not carry: emitting one raw would overwrite the modelled
+/// field (or break the component) on round-trip.
+const MODELLED_PROPERTIES: [&str; 19] = [
+    "BEGIN",
+    "END",
+    "UID",
+    "PARTICIPANT-TYPE",
+    "CALENDAR-ADDRESS",
+    "EMAIL",
+    "NAME",
+    "DESCRIPTION",
+    "SUMMARY",
+    "LOCATION",
+    "GEO",
+    "COLOR",
+    "IMAGE",
+    "CONTACT",
+    "URL",
+    "STATUS",
+    "CREATED",
+    "DTSTAMP",
+    "LAST-MODIFIED",
+];
+
+/// An `extra` line is emitted raw, so it must be exactly one
+/// unknown property line: no CR/LF/control characters other
+/// than tab (line injection), no leading whitespace
+/// (continuation), a
+/// `NAME[;PARAMS]:value` shape with a token name, and not a
+/// modelled or structural name in any case.
+fn valid_extra_line(extra: &str) -> bool {
+    // Tab is allowed inside the line, as parse allows it;
+    // a leading tab is a continuation and CR/LF/other
+    // controls would inject or break the component.
+    if extra.is_empty()
+        || extra.starts_with([' ', '\t'])
+        || extra.chars().any(|c| c.is_control() && c != '\t')
+    {
+        return false;
+    }
+    let Some((name_params, _value)) = extra.split_once(':') else {
+        return false;
+    };
+    let name = name_params.split(';').next().unwrap_or("");
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !MODELLED_PROPERTIES
+            .iter()
+            .any(|m| name.eq_ignore_ascii_case(m))
+        && !name.eq_ignore_ascii_case("SEQUENCE")
+}
+
 /// Write one participant component with CRLF line endings, escaped
 /// text values, and 75-octet folding.
 pub fn write_participant(p: &Participant) -> ParticipantResult<String> {
     if p.uid.trim().is_empty() {
         return Err(ParticipantError::MissingUid);
+    }
+    // Mirror the parse caps on write, accounting for the
+    // emitted line as parse sees it: "NAME:" prefix plus
+    // escaping expansion. A field of exactly the cap, or
+    // one whose commas/semicolons double it, would emit a
+    // line parse then refuses, breaking round-trip.
+    fn escaped_len(value: &str) -> usize {
+        value
+            .chars()
+            .map(|c| match c {
+                '\\' | ';' | ',' | '\n' => 2,
+                '\r' => 0,
+                other => other.len_utf8(),
+            })
+            .sum()
+    }
+    let fields: [(&str, Option<&str>); 16] = [
+        ("UID", Some(p.uid.as_str())),
+        ("CALENDAR-ADDRESS", p.calendar_address.as_deref()),
+        ("EMAIL", p.email.as_deref()),
+        ("NAME", p.name.as_deref()),
+        ("SUMMARY", p.summary.as_deref()),
+        ("DESCRIPTION", p.description.as_deref()),
+        ("LOCATION", p.location.as_deref()),
+        ("GEO", p.geo.as_deref()),
+        ("COLOR", p.color.as_deref()),
+        ("IMAGE", p.image.as_deref()),
+        ("CONTACT", p.contact.as_deref()),
+        ("URL", p.url.as_deref()),
+        ("STATUS", p.status.as_deref()),
+        ("CREATED", p.created.as_deref()),
+        ("DTSTAMP", p.dtstamp.as_deref()),
+        ("LAST-MODIFIED", p.last_modified.as_deref()),
+    ];
+    let type_text = p.participant_type.as_ref().map(|t| t.as_str());
+    if fields.into_iter().any(|(name, value)| {
+        value.is_some_and(|v| name.len() + 1 + escaped_len(v) > MAX_PARTICIPANT_FIELD_BYTES)
+    }) || type_text
+        .is_some_and(|t| "PARTICIPANT-TYPE".len() + 1 + t.len() > MAX_PARTICIPANT_FIELD_BYTES)
+        || p.extra.len() > 64
+        || p.extra
+            .iter()
+            .any(|e| e.len() > MAX_PARTICIPANT_FIELD_BYTES)
+    {
+        return Err(ParticipantError::FieldTooLarge);
+    }
+    if p.extra.iter().any(|e| !valid_extra_line(e)) {
+        return Err(ParticipantError::InvalidExtraLine);
+    }
+    // Parse trims each modelled value, so edge whitespace
+    // (space/tab/unicode) would silently merge "\tp-1"
+    // into "p-1" on round-trip; refuse it on write. Edge
+    // LF is exempt: it is escaped, so parse never trims
+    // it and it round-trips.
+    fn edge_whitespace(v: &str) -> bool {
+        let mut chars = v.chars();
+        let first = chars.next();
+        let last = v.chars().next_back();
+        [first, last]
+            .into_iter()
+            .flatten()
+            .any(|c| c.is_whitespace() && c != '\n')
+    }
+    if fields
+        .into_iter()
+        .any(|(_, value)| value.is_some_and(edge_whitespace))
+        || type_text.is_some_and(edge_whitespace)
+    {
+        return Err(ParticipantError::EdgeWhitespace);
+    }
+    // Modelled values are escaped, but a raw control
+    // character (or one inside a preserved participant
+    // type) would emit a line parse refuses; refuse here.
+    // CR is refused too: escape_text would drop it, so
+    // "p-1\rX" and "p-1X" would merge into one identity.
+    // Internal tab and LF survive (tab raw, LF escaped),
+    // as parse accepts both, so they round-trip — in a
+    // preserved participant type as well as modelled
+    // fields. A preserved type must also be canonical:
+    // parse uppercases and maps known names, so a
+    // hand-built Other("x-custom")/Other("ACTIVE") would
+    // re-read as a different variant.
+    let type_noncanonical = match &p.participant_type {
+        Some(ParticipantType::Other(s)) => {
+            ParticipantType::parse(s) != ParticipantType::Other(s.clone())
+        }
+        _ => false,
+    };
+    if type_noncanonical
+        || type_text.is_some_and(|t| {
+            t.chars()
+                .any(|c| (c.is_control() && c != '\t') || matches!(c, ':' | ';'))
+        })
+        || fields.into_iter().any(|(_, value)| {
+            value.is_some_and(|v| {
+                v.chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+            })
+        })
+    {
+        return Err(ParticipantError::ControlCharacter);
     }
     let mut lines: Vec<String> = vec!["BEGIN:PARTICIPANT".to_string()];
     fn push(lines: &mut Vec<String>, name: &str, value: &str) {
@@ -624,5 +806,285 @@ mod tests {
         assert_eq!(plan.entries.len(), 1);
         assert!(plan.entries[0].warning.is_some());
         assert!(!plan.entries[0].expects_rsvp);
+    }
+
+    #[test]
+    fn delegated_fold_line_pins_75_octet_utf8_boundary() {
+        assert_eq!(fold_line(""), "");
+        assert_eq!(fold_line(&"x".repeat(75)), "x".repeat(75));
+        let line = format!("{}\u{e9}{}", "a".repeat(74), "b".repeat(80));
+        let folded = fold_line(&line);
+        let physical: Vec<&str> = folded.split("\r\n").collect();
+        assert_eq!(physical[0], "a".repeat(74));
+        assert!(physical[1].starts_with(" \u{e9}"));
+        assert!(physical.iter().all(|l| l.len() <= 75));
+        assert!(!folded.ends_with("\r\n"));
+    }
+
+    #[test]
+    fn extra_lines_cannot_inject_or_overwrite() {
+        let base = Participant {
+            uid: "p-1".into(),
+            name: Some("Ada".into()),
+            ..Default::default()
+        };
+        for extra in [
+            // Second component smuggled in one extra.
+            "X-A:1\r\nEND:PARTICIPANT\r\nBEGIN:PARTICIPANT\r\nUID:p-2",
+            "X-A:1\nUID:p-2",
+            // Modelled/structural names overwrite or break.
+            "UID:p-2",
+            "uid:p-2",
+            "NAME:mallory",
+            "END:PARTICIPANT",
+            "BEGIN:PARTICIPANT",
+            "SEQUENCE:99",
+            "EMAIL;X=1:mallory@example.com",
+            // Continuation, control, and non-property shapes.
+            " X-A:1",
+            "X-A:1\u{1}",
+            "X-A",
+            ":value",
+            "X A:1",
+            "",
+        ] {
+            let p = Participant {
+                extra: vec![extra.to_string()],
+                ..base.clone()
+            };
+            assert_eq!(
+                write_participant(&p),
+                Err(ParticipantError::InvalidExtraLine),
+                "{extra:?}"
+            );
+        }
+        // A genuine unknown property still round-trips.
+        let p = Participant {
+            extra: vec!["X-CUSTOM-THING;X-P=1:kept".into()],
+            ..base.clone()
+        };
+        let written = write_participant(&p).unwrap();
+        let back = parse_participants(&written).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].uid, "p-1");
+        assert_eq!(back[0].extra, p.extra);
+        // Control characters in modelled fields / preserved
+        // type are refused on write, not emitted raw.
+        let p = Participant {
+            name: Some("Ada\u{1}Lovelace".into()),
+            ..base.clone()
+        };
+        assert_eq!(
+            write_participant(&p),
+            Err(ParticipantError::ControlCharacter)
+        );
+        let p = Participant {
+            participant_type: Some(ParticipantType::Other("X\r\nUID:p-2".into())),
+            ..base.clone()
+        };
+        assert_eq!(
+            write_participant(&p),
+            Err(ParticipantError::ControlCharacter)
+        );
+        // CR in a modelled field is refused, not dropped:
+        // "p-1\rX" must not serialize byte-identical to
+        // "p-1X" (silent identity merge), in uid or name.
+        for p in [
+            Participant {
+                uid: "p-1\rX".into(),
+                ..base.clone()
+            },
+            Participant {
+                name: Some("Ada\rL".into()),
+                ..base.clone()
+            },
+        ] {
+            assert_eq!(
+                write_participant(&p),
+                Err(ParticipantError::ControlCharacter)
+            );
+        }
+        // Tab is accepted by parse, so write keeps it and
+        // it round-trips, in modelled fields and in an
+        // extra value alike.
+        let p = Participant {
+            name: Some("Ada\tL".into()),
+            extra: vec!["X-NOTE:one\ttwo".into()],
+            ..base
+        };
+        let written = write_participant(&p).unwrap();
+        let back = parse_participants(&written).unwrap();
+        assert_eq!(back[0].name.as_deref(), Some("Ada\tL"));
+        assert_eq!(back[0].extra, p.extra);
+        // Parse-then-write with a tab also round-trips.
+        let parsed = parse_participants(
+            "BEGIN:PARTICIPANT\r\nUID:p-1\r\nNAME:Ada\tL\r\nEND:PARTICIPANT\r\n",
+        )
+        .unwrap();
+        let rewritten = write_participant(&parsed[0]).unwrap();
+        assert_eq!(parse_participants(&rewritten).unwrap(), parsed);
+    }
+
+    #[test]
+    fn edge_whitespace_and_tab_type_round_trip() {
+        let base = Participant {
+            uid: "p-1".into(),
+            ..Default::default()
+        };
+        // Edge tab/space in modelled values would be
+        // trimmed by parse, merging "\tp-1" into "p-1";
+        // write refuses instead, uid and name alike.
+        for p in [
+            Participant {
+                uid: "\tp-1".into(),
+                ..base.clone()
+            },
+            Participant {
+                uid: "p-1\t".into(),
+                ..base.clone()
+            },
+            Participant {
+                uid: " p-1".into(),
+                ..base.clone()
+            },
+            Participant {
+                name: Some("\tAda".into()),
+                ..base.clone()
+            },
+            Participant {
+                name: Some("Ada ".into()),
+                ..base.clone()
+            },
+            Participant {
+                name: Some(" ".into()),
+                ..base.clone()
+            },
+        ] {
+            assert_eq!(
+                write_participant(&p),
+                Err(ParticipantError::EdgeWhitespace),
+                "{p:?}"
+            );
+        }
+        // Internal tab in a preserved participant type
+        // round-trips, parse-then-write included.
+        let parsed = parse_participants(
+            "BEGIN:PARTICIPANT\r\nUID:p-1\r\nPARTICIPANT-TYPE:X\tY\r\nEND:PARTICIPANT\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed[0].participant_type,
+            Some(ParticipantType::Other("X\tY".into()))
+        );
+        let rewritten = write_participant(&parsed[0]).unwrap();
+        assert_eq!(parse_participants(&rewritten).unwrap(), parsed);
+        // Bare CR inside a component is refused at parse,
+        // in the type and in a modelled field alike, not
+        // stored for write to refuse later.
+        for raw in [
+            "BEGIN:PARTICIPANT\r\nUID:p-1\r\nPARTICIPANT-TYPE:X\rY\r\nEND:PARTICIPANT\r\n",
+            "BEGIN:PARTICIPANT\r\nUID:p-1\rX\r\nEND:PARTICIPANT\r\n",
+        ] {
+            assert_eq!(
+                parse_participants(raw),
+                Err(ParticipantError::ControlCharacter),
+                "{raw:?}"
+            );
+        }
+        // A non-canonical preserved type would re-read as
+        // a different variant; write refuses it.
+        for t in ["x-custom", "ACTIVE"] {
+            let p = Participant {
+                participant_type: Some(ParticipantType::Other(t.into())),
+                ..base.clone()
+            };
+            assert_eq!(
+                write_participant(&p),
+                Err(ParticipantError::ControlCharacter),
+                "{t:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlong_lines_and_write_fields_refused() {
+        // A megabyte property name is refused by the line
+        // cap, not cloned into an uppercase String.
+        let raw = format!(
+            "BEGIN:PARTICIPANT\nUID:p-1\n{}:x\nEND:PARTICIPANT\n",
+            "X".repeat(MAX_PARTICIPANT_FIELD_BYTES + 1)
+        );
+        assert_eq!(
+            parse_participants(&raw),
+            Err(ParticipantError::FieldTooLarge)
+        );
+        // Write mirrors the parse caps.
+        let p = Participant {
+            uid: "p-1".into(),
+            name: Some("n".repeat(MAX_PARTICIPANT_FIELD_BYTES + 1)),
+            ..Default::default()
+        };
+        assert_eq!(write_participant(&p), Err(ParticipantError::FieldTooLarge));
+        let p = Participant {
+            uid: "p-1".into(),
+            extra: vec!["X-A:1".into(); 65],
+            ..Default::default()
+        };
+        assert_eq!(write_participant(&p), Err(ParticipantError::FieldTooLarge));
+    }
+
+    #[test]
+    fn write_parse_round_trip_at_the_cap() {
+        // Exactly-cap field: "NAME:" + 8192 would emit a
+        // line parse refuses, so write refuses it too.
+        let p = Participant {
+            uid: "p-1".into(),
+            name: Some("n".repeat(MAX_PARTICIPANT_FIELD_BYTES)),
+            ..Default::default()
+        };
+        assert_eq!(write_participant(&p), Err(ParticipantError::FieldTooLarge));
+        // Escaping expansion counts: 5000 commas escape to
+        // 10000 bytes.
+        let p = Participant {
+            uid: "p-1".into(),
+            name: Some(",".repeat(5_000)),
+            ..Default::default()
+        };
+        assert_eq!(write_participant(&p), Err(ParticipantError::FieldTooLarge));
+        // Largest name that fits with prefix round-trips.
+        let name = "n".repeat(MAX_PARTICIPANT_FIELD_BYTES - "NAME:".len());
+        let p = Participant {
+            uid: "p-1".into(),
+            name: Some(name.clone()),
+            ..Default::default()
+        };
+        let written = write_participant(&p).unwrap();
+        let back = parse_participants(&written).unwrap();
+        assert_eq!(back[0].name.as_deref(), Some(name.as_str()));
+        // Escaped commas at the boundary round-trip too.
+        let name = ",".repeat((MAX_PARTICIPANT_FIELD_BYTES - "NAME:".len()) / 2);
+        let p = Participant {
+            uid: "p-1".into(),
+            name: Some(name.clone()),
+            ..Default::default()
+        };
+        let written = write_participant(&p).unwrap();
+        let back = parse_participants(&written).unwrap();
+        assert_eq!(back[0].name.as_deref(), Some(name.as_str()));
+        // An over-cap line outside a component is skipped,
+        // inside one refused (length checked before copy).
+        let raw = format!(
+            "DESCRIPTION:{}\nBEGIN:PARTICIPANT\nUID:p-1\nEND:PARTICIPANT\n",
+            "x".repeat(100_000)
+        );
+        assert_eq!(parse_participants(&raw).unwrap().len(), 1);
+        let raw = format!(
+            "BEGIN:PARTICIPANT\nUID:p-1\nNAME:{}\nEND:PARTICIPANT\n",
+            "x".repeat(100_000)
+        );
+        assert_eq!(
+            parse_participants(&raw),
+            Err(ParticipantError::FieldTooLarge)
+        );
     }
 }

@@ -21,7 +21,7 @@
 //! [`autocomplete`] results.
 
 use crate::{Address, Message};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Most contacts one address book holds.
 pub const MAX_CONTACTS: usize = 20_000;
@@ -566,27 +566,113 @@ impl AddressBook {
     /// name plus a shared e-mail domain. Report only — merging
     /// is always the user's explicit call.
     pub fn duplicate_candidates(&self) -> Vec<(String, String, String)> {
+        // Indexed candidate generation instead of the old
+        // all-pairs scan: at the 20,000-contact cap that was
+        // ~200M pairs, each re-cloning both labels and
+        // re-normalizing every e-mail (and this runs on GUI
+        // render paths). A pair can only qualify by sharing a
+        // normalized e-mail, or an ASCII-folded label plus a
+        // non-empty e-mail domain, so candidates are generated
+        // from those two indexes and streamed per contact in
+        // the original (i, j) order, judged with the original
+        // rules: the output is identical, and intermediate
+        // memory is bounded by one contact's candidate set --
+        // every generated candidate is an output pair, so a
+        // book of 20,000 same-label contacts on distinct
+        // domains generates no pairs at all instead of
+        // materializing ~200M of them. (A book where everyone
+        // shares one e-mail still yields a quadratic *output*,
+        // which no implementation of this API can avoid.)
+        let labels: Vec<String> = self.contacts.iter().map(|c| c.label()).collect();
+        let normalized: Vec<Vec<String>> = self
+            .contacts
+            .iter()
+            .map(|c| {
+                c.emails
+                    .iter()
+                    .map(|e| normalize_email(&e.address))
+                    .collect()
+            })
+            .collect();
+        let domains: Vec<HashSet<String>> = self
+            .contacts
+            .iter()
+            .map(|c| {
+                c.emails
+                    .iter()
+                    .map(|e| domain_of(&e.address))
+                    .filter(|d| !d.is_empty())
+                    .collect()
+            })
+            .collect();
+        // Groups are stored once and referenced by id from
+        // each member, so streaming contact i's candidates
+        // needs no key re-hashing or cloning.
+        let mut email_groups: Vec<Vec<usize>> = Vec::new();
+        let mut by_email: HashMap<&str, usize> = HashMap::new();
+        let mut label_domain_groups: Vec<Vec<usize>> = Vec::new();
+        let mut by_label_domain: HashMap<(String, &str), usize> = HashMap::new();
+        let mut member_groups: Vec<Vec<usize>> = vec![Vec::new(); self.contacts.len()];
+        let mut member_label_groups: Vec<Vec<usize>> = vec![Vec::new(); self.contacts.len()];
+        for i in 0..self.contacts.len() {
+            // One entry per contact per key, however many of
+            // its e-mails normalize to the same address.
+            let mut seen: HashSet<&str> = HashSet::new();
+            for email in &normalized[i] {
+                if seen.insert(email.as_str()) {
+                    let gid = *by_email.entry(email.as_str()).or_insert_with(|| {
+                        email_groups.push(Vec::new());
+                        email_groups.len() - 1
+                    });
+                    email_groups[gid].push(i);
+                    member_groups[i].push(gid);
+                }
+            }
+            if !labels[i].is_empty() && labels[i].contains(' ') {
+                let folded = labels[i].to_ascii_lowercase();
+                for domain in &domains[i] {
+                    let gid = *by_label_domain
+                        .entry((folded.clone(), domain.as_str()))
+                        .or_insert_with(|| {
+                            label_domain_groups.push(Vec::new());
+                            label_domain_groups.len() - 1
+                        });
+                    label_domain_groups[gid].push(i);
+                    member_label_groups[i].push(gid);
+                }
+            }
+        }
         let mut out = Vec::new();
-        for (i, a) in self.contacts.iter().enumerate() {
-            for b in &self.contacts[i + 1..] {
+        for i in 0..self.contacts.len() {
+            // Only j > i, in ascending order: the original
+            // (i, j) scan order. The set holds at most this
+            // contact's output pairs (a pair sharing several
+            // domains is still one entry).
+            let mut candidates: BTreeSet<usize> = BTreeSet::new();
+            for &gid in &member_groups[i] {
+                candidates.extend(email_groups[gid].iter().copied().filter(|&j| j > i));
+            }
+            for &gid in &member_label_groups[i] {
+                candidates.extend(label_domain_groups[gid].iter().copied().filter(|&j| j > i));
+            }
+            for j in candidates {
+                let (a, b) = (&self.contacts[i], &self.contacts[j]);
+                // First of a's e-mails (in a's order) that b also
+                // has, exactly as the pairwise scan reported it.
                 let shared = a
                     .emails
                     .iter()
-                    .find(|e| b.has_email(&e.address))
-                    .map(|e| e.address.clone());
+                    .zip(&normalized[i])
+                    .find(|(_, norm)| normalized[j].contains(norm))
+                    .map(|(e, _)| e.address.clone());
                 if let Some(email) = shared {
                     out.push((a.id.clone(), b.id.clone(), format!("shared e-mail {email}")));
                     continue;
                 }
-                let same_name = !a.label().is_empty()
-                    && a.label().eq_ignore_ascii_case(&b.label())
-                    && a.label().contains(' ');
-                let shared_domain = a.emails.iter().any(|ea| {
-                    b.emails.iter().any(|eb| {
-                        domain_of(&ea.address) == domain_of(&eb.address)
-                            && !domain_of(&ea.address).is_empty()
-                    })
-                });
+                let same_name = !labels[i].is_empty()
+                    && labels[i].eq_ignore_ascii_case(&labels[j])
+                    && labels[i].contains(' ');
+                let shared_domain = domains[i].iter().any(|d| domains[j].contains(d));
                 if same_name && shared_domain {
                     out.push((
                         a.id.clone(),
@@ -890,30 +976,7 @@ fn vcard_unescape(s: &str) -> String {
 
 fn fold_vcard_line(line: &str, out: &mut String) {
     // RFC 6350 folding at 75 octets, UTF-8 boundary safe.
-    let mut rest = line;
-    let mut first = true;
-    loop {
-        let budget = if first { 75 } else { 74 };
-        if rest.len() <= budget {
-            if !first {
-                out.push(' ');
-            }
-            out.push_str(rest);
-            out.push_str("\r\n");
-            return;
-        }
-        let mut cut = budget;
-        while !rest.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        if !first {
-            out.push(' ');
-        }
-        out.push_str(&rest[..cut]);
-        out.push_str("\r\n");
-        rest = &rest[cut..];
-        first = false;
-    }
+    foundation::text::fold_line(line, out)
 }
 
 /// Serialize contacts as vCard 4.0. Groups ride as `CATEGORIES`;
@@ -1464,6 +1527,117 @@ mod tests {
             .unwrap();
         let dupes = book.duplicate_candidates();
         assert_eq!(dupes.len(), 1);
+    }
+
+    #[test]
+    fn duplicate_candidates_indexed_order_and_reasons() {
+        // Direct construction bypasses add()'s duplicate-email
+        // refusal, as an import can. Pins: (i, j) output order,
+        // shared-e-mail reason naming a's first shared address
+        // in a's order (normalized match, original spelling),
+        // name+domain only when no e-mail is shared, and
+        // single-word labels never qualifying by name.
+        let mk = |id: &str, name: &str, emails: &[&str]| {
+            let mut c = Contact::new(id, name);
+            c.emails = emails
+                .iter()
+                .map(|address| ContactEmail {
+                    address: (*address).into(),
+                    kind: EmailKind::Home,
+                    preferred: false,
+                })
+                .collect();
+            c
+        };
+        let mut book = AddressBook::new();
+        book.contacts = vec![
+            mk("a", "Jane Doe", &["x@one.example", "Shared@Example.com"]),
+            mk("b", "Bob Ray", &["bob@other.example"]),
+            mk("c", "jane doe", &["jane@example.com"]),
+            mk("d", "Jane Doe", &["<shared@example.com>", "x@one.example"]),
+            mk("e", "Madonna", &["m@example.com"]),
+            mk("f", "madonna", &["m2@example.com"]),
+        ];
+        assert_eq!(
+            book.duplicate_candidates(),
+            vec![
+                (
+                    "a".to_string(),
+                    "c".to_string(),
+                    "same name and e-mail domain".to_string()
+                ),
+                (
+                    "a".to_string(),
+                    "d".to_string(),
+                    "shared e-mail x@one.example".to_string()
+                ),
+                (
+                    "c".to_string(),
+                    "d".to_string(),
+                    "same name and e-mail domain".to_string()
+                ),
+            ]
+        );
+        // A large book with no shared keys stays empty (the
+        // indexed path must not invent pairs).
+        book.contacts = (0..2_000)
+            .map(|i| {
+                mk(
+                    &format!("id{i}"),
+                    &format!("Person Number{i}"),
+                    &[&format!("p{i}@example.com")],
+                )
+            })
+            .collect();
+        assert!(book.duplicate_candidates().is_empty());
+    }
+
+    #[test]
+    fn duplicate_candidates_same_label_distinct_domains_no_pairs() {
+        // Regression pin (cross-review of #2217): candidate
+        // generation must not materialize all same-label
+        // pairs. At the 20,000-contact cap, one shared
+        // two-word label on distinct domains is ~200M pairs
+        // with zero output; keying by (label, domain) and
+        // streaming per contact generates none of them.
+        let mk = |id: String, name: &str, email: String| {
+            let mut c = Contact::new(&id, name);
+            c.emails = vec![ContactEmail {
+                address: email,
+                kind: EmailKind::Home,
+                preferred: false,
+            }];
+            c
+        };
+        let mut book = AddressBook::new();
+        book.contacts = (0..20_000)
+            .map(|i| {
+                mk(
+                    format!("id{i}"),
+                    "Jane Doe",
+                    format!("jane{i}@domain{i}.example"),
+                )
+            })
+            .collect();
+        assert!(book.duplicate_candidates().is_empty());
+        // Case-variant shared e-mail is reported with a's
+        // original spelling; non-ASCII labels do not fold,
+        // so a same-domain pair differing only by a non-ASCII
+        // case variant is not a name match.
+        book.contacts = vec![
+            mk("a".into(), "Ann A", "Shared@Example.com".into()),
+            mk("b".into(), "Bob B", "shared@example.com".into()),
+            mk("c".into(), "Émile Zola", "emile@example.com".into()),
+            mk("d".into(), "émile zola", "e.zola@example.com".into()),
+        ];
+        assert_eq!(
+            book.duplicate_candidates(),
+            vec![(
+                "a".to_string(),
+                "b".to_string(),
+                "shared e-mail Shared@Example.com".to_string()
+            )]
+        );
     }
 
     #[test]

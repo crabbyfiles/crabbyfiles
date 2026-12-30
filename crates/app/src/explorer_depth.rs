@@ -852,24 +852,81 @@ pub fn typeahead_match(names: &[&str], buffer: &str, current: Option<usize>) -> 
     if buffer.is_empty() || names.is_empty() {
         return None;
     }
-    let needle = buffer.to_lowercase();
-    let single_repeated =
-        needle.chars().count() > 1 && needle.chars().all(|c| Some(c) == needle.chars().next());
-    if single_repeated || needle.chars().count() == 1 {
+    // ASCII buffer + ASCII name (the overwhelming case) compares
+    // bytes in place: no `to_lowercase` allocation per name.
+    // Anything non-ASCII takes the exact old Unicode path,
+    // because Unicode lowercasing can turn a non-ASCII name
+    // into an ASCII prefix (Kelvin sign -> k, dotted capital
+    // I -> i + combining dot) and vice versa. The lowered
+    // needle is built lazily, at most once.
+    let needle = std::cell::OnceCell::<String>::new();
+    let lowered_needle = || needle.get_or_init(|| buffer.to_lowercase()).as_str();
+    let cycle_first: Option<char> = if buffer.is_ascii() {
+        let bytes = buffer.as_bytes();
+        let first = bytes[0].to_ascii_lowercase();
+        (bytes.len() == 1
+            || bytes.iter().all(|b| b.to_ascii_lowercase() == first))
+        .then_some(first as char)
+    } else {
+        let needle = lowered_needle();
+        let mut chars = needle.chars();
+        let first = chars.next().unwrap();
+        (needle.chars().count() == 1 || needle.chars().all(|c| c == first)).then_some(first)
+    };
+    let matches = |name: &str| -> bool {
+        match cycle_first {
+            Some(first) => {
+                if buffer.is_ascii() && name.is_ascii() {
+                    name.as_bytes()
+                        .first()
+                        .is_some_and(|b| b.to_ascii_lowercase() == first as u8)
+                } else {
+                    name.to_lowercase().starts_with(first)
+                }
+            }
+            None => {
+                if buffer.is_ascii() && name.is_ascii() {
+                    name.len() >= buffer.len()
+                        && name.as_bytes()[..buffer.len()]
+                            .eq_ignore_ascii_case(buffer.as_bytes())
+                } else {
+                    name.to_lowercase().starts_with(lowered_needle())
+                }
+            }
+        }
+    };
+    if cycle_first.is_some() {
         // Cycle: search after the current row, wrapping once.
-        let first = needle.chars().next().unwrap();
         let start = current.map(|c| c + 1).unwrap_or(0);
         for step in 0..names.len() {
             let i = (start + step) % names.len();
-            if names[i].to_lowercase().starts_with(first) {
+            if matches(names[i]) {
                 return Some(i);
             }
         }
         return None;
     }
-    names
-        .iter()
-        .position(|n| n.to_lowercase().starts_with(&needle))
+    names.iter().position(|n| matches(n))
+}
+
+/// Finder/xdg tags for a tag stream, deduplicated
+/// ASCII-case-insensitively with the first casing kept (the
+/// old per-tag `any(eq_ignore_ascii_case)` scan over the
+/// accumulated list, now one lowercase set).
+pub(crate) fn finder_tags_deduped<'a>(
+    tags: impl IntoIterator<Item = &'a str>,
+) -> Vec<crabby_core::xattr::FinderTag> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut add = Vec::new();
+    for tag in tags {
+        if seen.insert(tag.to_ascii_lowercase()) {
+            add.push(crabby_core::xattr::FinderTag {
+                name: tag.to_string(),
+                color: crabby_core::xattr::TagColor::None,
+            });
+        }
+    }
+    add
 }
 
 impl App {
@@ -893,18 +950,22 @@ impl App {
         if buffer.chars().count() > 64 {
             buffer = buffer.chars().take(64).collect();
         }
-        let names: Vec<String> = {
+        // Borrowed names: cloning every visible name per
+        // keystroke is O(folder) allocations in a huge
+        // folder; only the matched name is cloned, and the
+        // borrows end before selection mutates state.
+        let (hit, matched) = {
             let tab = self.tab_ref();
-            tab.visible
+            let refs: Vec<&str> = tab
+                .visible
                 .iter()
                 .filter_map(|&i| tab.entries.get(i))
-                .map(|e| e.name.clone())
-                .collect()
+                .map(|e| e.name.as_str())
+                .collect();
+            let hit = typeahead_match(&refs, &buffer, tab.anchor);
+            let matched = hit.map(|vi| refs[vi].to_string());
+            (hit, matched)
         };
-        let refs: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
-        let current = self.tab_ref().anchor;
-        let hit = typeahead_match(&refs, &buffer, current);
-        let matched = hit.map(|vi| names[vi].clone());
         if let Some(vi) = hit {
             self.select_click(vi, Modifiers::NONE);
             self.sync_kb_focus_row(vi);
@@ -1956,19 +2017,12 @@ impl App {
         let paths = dlg.paths.clone();
         // Tags from the sidecar library, written natively so Finder
         // and Dolphin see them too.
-        let mut add: Vec<crabby_core::xattr::FinderTag> = Vec::new();
-        for path in &paths {
-            if let Some(meta) = self.library.meta(path) {
-                for tag in &meta.tags {
-                    if !add.iter().any(|t| t.name.eq_ignore_ascii_case(tag)) {
-                        add.push(crabby_core::xattr::FinderTag {
-                            name: tag.clone(),
-                            color: crabby_core::xattr::TagColor::None,
-                        });
-                    }
-                }
-            }
-        }
+        let add = finder_tags_deduped(
+            paths
+                .iter()
+                .filter_map(|path| self.library.meta(path))
+                .flat_map(|meta| meta.tags.iter().map(String::as_str)),
+        );
         let job = if !add.is_empty() {
             FileToolsJob::WriteTags { paths, add }
         } else {
@@ -2359,7 +2413,11 @@ impl App {
         if !is_library && !lower.ends_with(".search-ms") && !lower.ends_with(".savedsearch") {
             return false;
         }
-        let Ok(data) = std::fs::read(path) else {
+        // Saved-search/library XML is small; bound the read so a
+        // huge or FIFO file with the suffix cannot hang/OOM the
+        // open handler. Over-cap takes the unreadable fallback.
+        let Ok(Some(data)) = foundation::fs::read_bytes_bounded(path, 16 * 1024 * 1024, true)
+        else {
             return false;
         };
         if is_library {
@@ -2706,6 +2764,40 @@ mod tests {
         assert_eq!(typeahead_match(&names, "zz", Some(0)), None);
         assert_eq!(typeahead_match(&names, "", Some(0)), None);
         assert_eq!(typeahead_match(&[], "a", None), None);
+    }
+
+    #[test]
+    fn chief2141_typeahead_unicode_and_finder_tag_dedup() {
+        // Unicode lowercasing stays exact on the fallback path:
+        // Kelvin sign lowers to k, dotted capital I to
+        // i + combining dot (so "is" does not match it).
+        let names = ["\u{212a}elvin", "\u{130}stanbul", "\u{c4}pfel", "apple", ""];
+        assert_eq!(typeahead_match(&names, "k", None), Some(0));
+        assert_eq!(typeahead_match(&names, "ke", None), Some(0));
+        assert_eq!(typeahead_match(&names, "\u{212a}e", None), Some(0));
+        assert_eq!(typeahead_match(&names, "i", None), Some(1));
+        assert_eq!(typeahead_match(&names, "is", None), None);
+        assert_eq!(typeahead_match(&names, "\u{e4}", None), Some(2));
+        assert_eq!(typeahead_match(&names, "\u{c4}P", None), Some(2));
+        assert_eq!(typeahead_match(&names, "ap", None), Some(3));
+        assert_eq!(typeahead_match(&names, "applepie", None), None);
+        // ASCII cycling skips the empty name and wraps.
+        let ascii = ["", "Beta", "alpha", "Alpine"];
+        assert_eq!(typeahead_match(&ascii, "a", Some(2)), Some(3));
+        assert_eq!(typeahead_match(&ascii, "AA", Some(3)), Some(2));
+        assert_eq!(typeahead_match(&ascii, "alp", None), Some(2));
+
+        // Finder tags: first casing wins, ASCII-insensitive,
+        // non-ASCII exact, order preserved, empty stays empty.
+        let tags = finder_tags_deduped([
+            "Work", "work", "HOME", "Home", "Caf\u{e9}", "CAF\u{c9}", "work",
+        ]);
+        let names: Vec<&str> = tags.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Work", "HOME", "Caf\u{e9}", "CAF\u{c9}"]);
+        assert!(tags
+            .iter()
+            .all(|t| t.color == crabby_core::xattr::TagColor::None));
+        assert!(finder_tags_deduped([] as [&str; 0]).is_empty());
     }
 
     #[test]

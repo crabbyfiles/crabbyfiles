@@ -12,6 +12,7 @@
 //! symlink / corrupt / oversized files are refused and
 //! bounds refuse rather than clamp.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -20,110 +21,13 @@ pub const MAX_BYTES: usize = 256 * 1024;
 pub const MAX_ENTRIES: usize = 500;
 
 fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
-    if text.trim().is_empty() || text.trim() != text {
-        return Err(format!("{what} is empty or padded"));
-    }
-    if text.chars().count() > max {
-        return Err(format!("{what} over {max} chars; refusing"));
-    }
-    // Canonical invisible/format set (incl. noncharacters):
-    // a recorded identity must not visually impersonate
-    // another or hide credential material from review.
-    let format = |c: char| {
-        (c as u32 & 0xffff) >= 0xfffe
-            || matches!(c,
-                '\u{00ad}' | '\u{034f}' | '\u{061c}'
-                | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
-                | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
-                | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
-                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
-                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-                | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
-    };
-    if text.chars().any(|c| {
-        c.is_control() || c == '|' || c == ';' || format(c) || (c.is_whitespace() && c != ' ')
-    }) {
-        return Err(format!("{what} holds control or format characters"));
-    }
-    // Credential scan on a normalized copy: fullwidth ASCII
-    // folded, lowercased, whitespace removed, so
-    // "password = x" and fullwidth spellings cannot slip a
-    // secret into a recorded model past the plain patterns.
-    let lower: String = text
-        .chars()
-        .map(|c| {
-            let u = c as u32;
-            if (0xff01..=0xff5e).contains(&u) {
-                char::from_u32(u - 0xfee0).unwrap_or(c)
-            } else {
-                c
-            }
-        })
-        .collect::<String>()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    for marker in [
-        "password=",
-        "password:",
-        "passwd=",
-        "passwd:",
-        "pwd=",
-        "pwd:",
-        "token=",
-        "token:",
-        "secret=",
-        "secret:",
-        "api_key=",
-        "api_key:",
-        "apikey=",
-        "apikey:",
-        "api-key=",
-        "api-key:",
-        "access_token",
-        "refresh_token",
-        "client_secret",
-        "authorization:",
-        "cookie:",
-        "privatekey",
-        "private_key",
-        "-----begin",
-        "bearer",
-    ] {
-        if lower.contains(marker) {
-            return Err(format!(
-                "{what} carries credential-shaped material; refusing to store secrets"
-            ));
-        }
-    }
-    // URL credentials, with or without a scheme: an authority
-    // carrying '@' (or an encoded separator) before the path.
-    for marker in ["://", "//"] {
-        if let Some(pos) = lower.find(marker) {
-            let authority = lower[pos + marker.len()..].split('/').next().unwrap_or("");
-            if authority.contains('@') || authority.contains("%40") {
-                return Err(format!(
-                    "{what} carries URL credentials; refusing to store secrets"
-                ));
-            }
-        }
-    }
-    Ok(())
+    foundation::text::valid_record_text(text, what, max)
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    foundation::text::parse_u64_field(text, what)
 }
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 fn unesc(text: &str) -> Result<String, String> {
     let bytes = text.as_bytes();
@@ -283,12 +187,10 @@ impl CrossRefsBook {
         if self.targets.len() + self.refs.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} entries; refusing"));
         }
-        for (i, target) in self.targets.iter().enumerate() {
+        let mut seen_targets_id: HashSet<String> = HashSet::new();
+        for target in &self.targets {
             target.validate()?;
-            if self.targets[..i]
-                .iter()
-                .any(|t| t.id.eq_ignore_ascii_case(&target.id))
-            {
+            if !seen_targets_id.insert(target.id.to_ascii_lowercase()) {
                 return Err(format!(
                     "cross-ref target {:?} is recorded twice; refusing",
                     target.id
@@ -417,12 +319,44 @@ impl CrossRefsBook {
     /// Audit: dangling refs, duplicate labels, unreferenced
     /// targets, forward page jumps.
     pub fn findings(&self) -> Vec<String> {
+        if self.targets.len() + self.refs.len() > MAX_ENTRIES {
+            return vec![format!(
+                "refused: {} entries over the {MAX_ENTRIES} cross-reference cap; audit not run",
+                self.targets.len() + self.refs.len()
+            )];
+        }
+        // First-wins folded-id index, referenced-id set and
+        // (kind, folded label) groups built once instead of
+        // rescanning targets per reference, references per
+        // target, and every target pair for duplicate labels.
+        // Duplicate-id resolution stays first-match (as
+        // `target` scans), and duplicate-label lines keep
+        // their (i, j) order interleaved with each target's
+        // unreferenced line.
+        let mut by_folded_id: HashMap<String, &XrefTarget> = HashMap::new();
+        for target in &self.targets {
+            by_folded_id
+                .entry(target.id.to_ascii_lowercase())
+                .or_insert(target);
+        }
+        let referenced: HashSet<String> = self
+            .refs
+            .iter()
+            .map(|r| r.target_id.to_ascii_lowercase())
+            .collect();
+        let mut label_groups: HashMap<(&str, String), Vec<usize>> = HashMap::new();
+        for (i, target) in self.targets.iter().enumerate() {
+            label_groups
+                .entry((target.kind.as_str(), target.label.to_ascii_lowercase()))
+                .or_default()
+                .push(i);
+        }
         let mut lines = Vec::new();
         if self.targets.is_empty() && self.refs.is_empty() {
             lines.push("empty: no cross-reference targets or references recorded".into());
         }
         for reference in &self.refs {
-            if self.target(&reference.target_id).is_none() {
+            if !by_folded_id.contains_key(&reference.target_id.to_ascii_lowercase()) {
                 lines.push(format!(
                     "dangling: reference in {:?} (page {}) points at unrecorded target {:?}",
                     reference.source, reference.page, reference.target_id
@@ -430,19 +364,32 @@ impl CrossRefsBook {
             }
         }
         for (i, a) in self.targets.iter().enumerate() {
-            for b in &self.targets[i + 1..] {
-                if a.kind == b.kind && a.label.eq_ignore_ascii_case(&b.label) {
-                    lines.push(format!(
-                        "duplicate-label: targets {:?} and {:?} share the {} label {:?}",
-                        a.id, b.id, a.kind, a.label
-                    ));
+            if let Some(group) = label_groups.get(&(a.kind.as_str(), a.label.to_ascii_lowercase()))
+            {
+                // One line per duplicate group, emitted at its
+                // first member: a line per pair is quadratic
+                // (500 same-label targets = 124,750 lines)
+                // even when the caller only takes a few.
+                if group.len() > 1 && group[0] == i {
+                    if group.len() == 2 {
+                        let b = &self.targets[group[1]];
+                        lines.push(format!(
+                            "duplicate-label: targets {:?} and {:?} share the {} label {:?}",
+                            a.id, b.id, a.kind, a.label
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "duplicate-label: {} targets (first {:?} and {:?}) share the {} label {:?}",
+                            group.len(),
+                            a.id,
+                            self.targets[group[1]].id,
+                            a.kind,
+                            a.label
+                        ));
+                    }
                 }
             }
-            if !self
-                .refs
-                .iter()
-                .any(|r| r.target_id.eq_ignore_ascii_case(&a.id))
-            {
+            if !referenced.contains(&a.id.to_ascii_lowercase()) {
                 lines.push(format!(
                     "unreferenced: target {:?} ({:?}) is pointed at by no reference",
                     a.id, a.label
@@ -450,7 +397,7 @@ impl CrossRefsBook {
             }
         }
         for reference in &self.refs {
-            if let Some(target) = self.target(&reference.target_id) {
+            if let Some(target) = by_folded_id.get(&reference.target_id.to_ascii_lowercase()) {
                 if target.page > reference.page && target.kind != "heading" {
                     lines.push(format!(
                         "forward: reference in {:?} (page {}) points ahead to {:?} on page {}",
@@ -471,12 +418,26 @@ impl CrossRefsBook {
     /// Insert-reference plan: exact text per reference;
     /// dangling references are named and excluded.
     pub fn plan(&self) -> Vec<String> {
+        if self.targets.len() + self.refs.len() > MAX_ENTRIES {
+            return vec![format!(
+                "refused: {} entries over the {MAX_ENTRIES} cross-reference cap; plan not run",
+                self.targets.len() + self.refs.len()
+            )];
+        }
+        // First-wins folded-id index instead of a target scan
+        // per reference; resolution is unchanged.
+        let mut by_folded_id: HashMap<String, &XrefTarget> = HashMap::new();
+        for target in &self.targets {
+            by_folded_id
+                .entry(target.id.to_ascii_lowercase())
+                .or_insert(target);
+        }
         let mut lines = vec![format!(
             "Insert-reference plan for document {:?}:",
             self.document
         )];
         for reference in &self.refs {
-            match self.target(&reference.target_id) {
+            match by_folded_id.get(&reference.target_id.to_ascii_lowercase()) {
                 Some(target) => lines.push(format!(
                     "  in {:?} (page {}) insert {:?}",
                     reference.source,
@@ -551,6 +512,14 @@ impl CrossRefsBook {
         out
     }
     pub fn decode(text: &str) -> Result<CrossRefsBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("cross-refs file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-cross-refs v1") {
             return Err("cross-refs file has an unknown header".into());
@@ -610,6 +579,18 @@ pub fn load_cross_refs(dir: &Path) -> Result<Option<CrossRefsBook>, String> {
 }
 pub fn save_cross_refs(dir: &Path, book: &CrossRefsBook) -> Result<PathBuf, String> {
     book.validate()?;
+    // Encode and size-check before touching disk: a
+    // cap-legal book can encode past the load cap
+    // (escape expansion / multibyte text), and saving it
+    // would brick the sidecar -- load would refuse the
+    // file save just wrote.
+    let encoded = book.encode();
+    if encoded.len() > MAX_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_BYTES}-byte file cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = cross_refs_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -636,8 +617,7 @@ pub fn save_cross_refs(dir: &Path, book: &CrossRefsBook) -> Result<PathBuf, Stri
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -657,6 +637,12 @@ pub fn save_cross_refs(dir: &Path, book: &CrossRefsBook) -> Result<PathBuf, Stri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = CrossRefsBook::decode(&"x".repeat(MAX_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
     #[test]
     fn demo_audit_and_plan() {
@@ -826,5 +812,71 @@ mod tests {
             book.document = bad.into();
             assert!(book.validate().is_err(), "{bad:?} must refuse");
         }
+    }
+
+    #[test]
+    fn chief0641_findings_duplicate_id_first_wins_and_order() {
+        let book = CrossRefsBook {
+            document: "Doc".into(),
+            targets: vec![
+                XrefTarget {
+                    id: "Fig".into(),
+                    kind: "figure".into(),
+                    label: "Sales".into(),
+                    page: 9,
+                },
+                XrefTarget {
+                    id: "fig".into(),
+                    kind: "figure".into(),
+                    label: "SALES".into(),
+                    page: 2,
+                },
+                XrefTarget {
+                    id: "tab".into(),
+                    kind: "table".into(),
+                    label: "Sales".into(),
+                    page: 3,
+                },
+            ],
+            refs: vec![XrefRef {
+                source: "Intro".into(),
+                target_id: "FIG".into(),
+                page: 1,
+            }],
+        };
+        assert_eq!(
+            book.findings(),
+            vec![
+                "duplicate-label: targets \"Fig\" and \"fig\" share the figure label \"Sales\""
+                    .to_string(),
+                "unreferenced: target \"tab\" (\"Sales\") is pointed at by no reference"
+                    .to_string(),
+                "forward: reference in \"Intro\" (page 1) points ahead to \"Fig\" on page 9"
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn chief2211_duplicate_label_group_is_one_line() {
+        let mut book = CrossRefsBook::demo();
+        book.targets = (0..500)
+            .map(|i| XrefTarget {
+                id: format!("fig-{i}"),
+                kind: "figure".into(),
+                label: "Sales".into(),
+                page: 1,
+            })
+            .collect();
+        book.refs = Vec::new();
+        let findings = book.findings();
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|l| l.starts_with("duplicate-label"))
+                .count(),
+            1
+        );
+        assert!(findings.len() <= 501, "{}", findings.len());
     }
 }

@@ -41,10 +41,23 @@ impl Locale {
         }
     }
     pub fn from_env() -> Locale {
+        // Bounded env read: a mega-value is not cloned whole
+        // just for parse() to refuse it by length. An over-long
+        // set value still decides (English), it does not fall
+        // through to the next variable.
+        fn bounded(name: &str) -> Option<String> {
+            let v = std::env::var_os(name)?;
+            if v.len() > 64 {
+                // Deciding sentinel (English), distinct from a
+                // genuinely empty value, which falls through.
+                return Some("C".to_string());
+            }
+            v.into_string().ok()
+        }
         Self::from_env_values(
-            std::env::var("CRABBY_LOCALE").ok().as_deref(),
-            std::env::var("LC_ALL").ok().as_deref(),
-            std::env::var("LANG").ok().as_deref(),
+            bounded("CRABBY_LOCALE").as_deref(),
+            bounded("LC_ALL").as_deref(),
+            bounded("LANG").as_deref(),
         )
     }
     /// Precedence: `LC_ALL` wins over the app override and
@@ -327,14 +340,9 @@ impl Prefs {
                     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
                     let f = std::fs::OpenOptions::new()
                         .read(true)
-                        .custom_flags(
-                            crate::libc_o_nofollow()
-                                | if cfg!(target_os = "macos") {
-                                    0x0004
-                                } else {
-                                    0o4000
-                                },
-                        ) // O_NONBLOCK
+                        // Shared flag values: the Linux O_NONBLOCK
+                        // value is O_EXCL on macOS/BSD.
+                        .custom_flags(crate::libc_o_nofollow() | crate::libc_o_nonblock())
                         .open(&p)
                         .ok()?;
                     let md = f.metadata().ok()?;
@@ -515,6 +523,15 @@ pub fn problem_devices(devices: &[Device]) -> Vec<&Device> {
     devices.iter().filter(|d| is_problem(d)).collect()
 }
 
+/// Redact a device field for display, *before* capping: capping
+/// first can split a secret (MAC/serial) at the cap boundary and
+/// leak its prefix, since the truncated shape no longer matches.
+/// The binary crate renders manufacturer/location/property rows
+/// through this (the library's `display_*` covers name/id/driver).
+pub fn redacted_display_field(d: &Device, field: &str) -> String {
+    crate::sanitize_untrusted(&crate::redact_device_field(d, field), 256)
+}
+
 // ---------- export ----------
 fn csv_field(s: &str) -> String {
     // Strip control/bidi/format chars and cap the field (with a
@@ -545,11 +562,10 @@ pub fn export_csv(devices: &[Device]) -> String {
     let mut out =
         String::from("id,name,category,status,manufacturer,driver,bus,location,severity\n");
     for d in devices.iter().take(crate::inventory::EXPORT_MAX_ROWS) {
-        let f = |v: &str| {
-            csv_field(&crate::inventory::export_field(
-                &batch.redact(&crate::sanitize_untrusted(v, 2048)),
-            ))
-        };
+        // Redact the whole field before export_field caps it: a
+        // secret straddling the old 2048 sanitize cap leaked its
+        // prefix (the truncated shape no longer redacted).
+        let f = |v: &str| csv_field(&crate::inventory::export_field(&batch.redact(v)));
         let fields = [
             csv_field(&crate::inventory::export_field(&batch.redact_id(&d.id))),
             f(&d.name),
@@ -599,9 +615,19 @@ pub fn export_text(devices: &[Device]) -> String {
     out.push('\n');
     let batch = crate::devices_redactor(devices.iter());
     for d in devices.iter().take(crate::inventory::EXPORT_MAX_ROWS) {
-        let raw_summary = d.summary();
-        let truncated = raw_summary.chars().count() > 512;
-        let summary = batch.redact(&crate::sanitize_untrusted(&raw_summary, 512));
+        // Same shape as Device::summary, but each field is
+        // redacted whole before any cap: summary() caps name/
+        // driver at 512 before this batch redactor ever saw
+        // them, splitting secrets at the boundary.
+        let field = |v: &str| crate::sanitize_untrusted(&batch.redact(v), 512);
+        let summary = format!(
+            "{} [{}] {} \u{2014} driver: {}",
+            field(&d.name),
+            d.category.short_label(),
+            d.status.label(),
+            field(d.driver.as_deref().unwrap_or("none"))
+        );
+        let truncated = summary.chars().count() > 512;
         let capped = crate::sanitize_untrusted(&summary, 512);
         out.push_str(&capped);
         if truncated {
@@ -679,12 +705,12 @@ pub fn accessibility_tree(
             role: "listitem",
             label: format!(
                 "{}, {}, driver {}",
-                batch.redact(&crate::sanitize_untrusted(&d.name, 256)),
+                crate::sanitize_untrusted(&batch.redact(&d.name), 256),
                 locale.status(d.status),
-                batch.redact(&crate::sanitize_untrusted(
-                    d.driver.as_deref().unwrap_or("none"),
+                crate::sanitize_untrusted(
+                    &batch.redact(d.driver.as_deref().unwrap_or("none")),
                     256,
-                ))
+                )
             ),
             // Duplicate ids: none is "the" selected device.
             selected: selected == Some(d.id.as_str()) && selected_count == 1,
@@ -704,9 +730,9 @@ pub fn accessibility_tree(
 pub fn announcement(d: &Device, locale: Locale) -> String {
     format!(
         "{} — {}, {}",
-        crate::redact_device_field(d, &crate::sanitize_untrusted(&d.name, 256)),
+        crate::sanitize_untrusted(&crate::redact_device_field(d, &d.name), 256),
         locale.status(d.status),
-        crate::sanitize_untrusted(&diagnose(d).headline, 256)
+        crate::sanitize_untrusted(&crate::redact_device_field(d, &diagnose(d).headline), 256,)
     )
 }
 
@@ -1019,5 +1045,65 @@ mod resume2_tests {
         std::fs::hard_link(&path, dir.join("alias.conf")).unwrap();
         assert!(prefs.save_to(&path).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod redact_before_cap_tests {
+    use super::*;
+    fn dev(name: String) -> Device {
+        Device {
+            id: "pci:1".into(),
+            name,
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: Some("Acme".into()),
+            driver: Some("drv".into()),
+            bus: "pci".into(),
+            location: "slot".into(),
+            sysfs_path: None,
+            properties: vec![("Serial".into(), "SECRET-SERIAL-1234".into())],
+        }
+    }
+    #[test]
+    fn secret_straddling_cap_is_masked_whole() {
+        // MAC starts just before the 256-char a11y/announcement
+        // cap: cap-first leaked "AA:BB:CC" (truncated shape).
+        let d = dev(format!("{} AA:BB:CC:DD:EE:FF", "x".repeat(248)));
+        let tree = accessibility_tree(std::slice::from_ref(&d), None, None, Locale::En);
+        assert!(tree.iter().all(|n| !n.label.contains("AA:BB")), "{tree:?}");
+        let a = announcement(&d, Locale::En);
+        assert!(!a.contains("AA:BB"), "{a}");
+        // Serial quoted across the cap, and in a display field.
+        let d = dev(format!("{} SECRET-SERIAL-1234", "y".repeat(248)));
+        assert!(!announcement(&d, Locale::En).contains("SECRET"));
+        assert!(!redacted_display_field(&d, &d.name).contains("SECRET"));
+        // export_text summary cap (512) likewise.
+        let d = dev(format!("{} AA:BB:CC:DD:EE:FF", "z".repeat(500)));
+        let text = export_text(&[d]);
+        assert!(!text.contains("AA:BB"), "{text}");
+        // CSV: secret straddling the old 2048 pre-redact cap.
+        let mut d = dev("NIC".into());
+        d.location = format!("{} AA:BB:CC:DD:EE:FF", "w".repeat(2044));
+        assert!(!export_csv(&[d]).contains("AA:BB"));
+    }
+}
+
+#[cfg(test)]
+mod depth_audit_tests {
+    use super::*;
+
+    #[test]
+    fn locale_env_precedence_and_bounds() {
+        // Empty falls through; a set invalid/over-long value decides.
+        assert_eq!(
+            Locale::from_env_values(Some("fr"), Some(""), Some("de")),
+            Locale::Fr
+        );
+        assert_eq!(
+            Locale::from_env_values(Some("fr"), Some(&"x".repeat(100)), Some("de")),
+            Locale::En
+        );
+        assert_eq!(Locale::parse(&"f".repeat(100)), None);
     }
 }

@@ -13,7 +13,7 @@
 //! Persistence is a bounded, escaped line format; corrupt lines
 //! are skipped, never fatal.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const MAX_START_PINS: usize = 96;
@@ -444,18 +444,13 @@ impl StartPins {
                             // Dedup within the folder line too
                             // (proof21): "a,a,b" kept a twice and
                             // ungroup duplicated its grid cell.
-                            let mut seen_apps: Vec<String> = Vec::new();
+                            let mut seen_apps: std::collections::HashSet<String> =
+                                std::collections::HashSet::new();
                             let app_ids: Vec<String> = apps
                                 .split(',')
                                 .filter_map(|a| clean_id(&unesc(a)))
                                 .filter(|a| s.is_pinned(a) && s.folder_of(a).is_none())
-                                .filter(|a| {
-                                    let first = !seen_apps.contains(a);
-                                    if first {
-                                        seen_apps.push(a.clone());
-                                    }
-                                    first
-                                })
+                                .filter(|a| seen_apps.insert(a.clone()))
                                 .take(MAX_FOLDER_APPS)
                                 .collect();
                             if app_ids.len() >= 2 && !s.folders.iter().any(|f| f.id == id) {
@@ -488,11 +483,21 @@ impl StartPins {
             .collect();
         let mut seen = BTreeSet::new();
         let mut rebuilt = Vec::new();
+        // Indexes (chief1111): the stored order line is
+        // unbounded, and folder/pin resolution rescanned
+        // both lists per entry. is_pinned canonicalizes
+        // (clean_id) before matching, so the pin set is
+        // consulted through the same canonical form.
+        let folder_ids: std::collections::HashSet<&str> =
+            s.folders.iter().map(|f| f.id.as_str()).collect();
+        let pin_ids: std::collections::HashSet<&str> =
+            s.pins.iter().map(|p| p.app_id.as_str()).collect();
         for o in order {
             let resolves = if let Some(fid) = o.strip_prefix("folder:") {
-                s.folders.iter().any(|f| f.id == fid)
+                folder_ids.contains(fid)
             } else {
-                s.is_pinned(&o) && !in_folder.contains(o.as_str())
+                clean_id(&o).is_some_and(|id| pin_ids.contains(id.as_str()))
+                    && !in_folder.contains(o.as_str())
             };
             if resolves && seen.insert(o.clone()) {
                 rebuilt.push(o);
@@ -560,20 +565,13 @@ pub fn group_all_apps(mut apps: Vec<AllApp>) -> Vec<(char, Vec<AllApp>)> {
             _ => false,
         },
     );
-    apps.sort_by(|a, b| {
-        a.label
-            .to_lowercase()
-            .cmp(&b.label.to_lowercase())
-            .then(a.app_id.cmp(&b.app_id))
-    });
-    let mut seen_ids: Vec<String> = Vec::new();
-    apps.retain(|a| {
-        let first = !seen_ids.contains(&a.app_id);
-        if first {
-            seen_ids.push(a.app_id.clone());
-        }
-        first
-    });
+    // Fold each label once (cached key), not twice per
+    // comparison; dedupe via a hash set, not a Vec scan that
+    // made a large catalogue quadratic. Key order and
+    // first-in-sorted-order survivor are unchanged.
+    apps.sort_by_cached_key(|a| (a.label.to_lowercase(), a.app_id.clone()));
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    apps.retain(|a| seen_ids.insert(a.app_id.clone()));
     let mut groups: Vec<(char, Vec<AllApp>)> = Vec::new();
     for app in apps {
         let letter = group_letter(&app.label);
@@ -846,7 +844,10 @@ pub fn rank_start_search(query: &str, apps: &[AllApp], limit: usize) -> Vec<AllA
     if q.is_empty() {
         return Vec::new();
     }
-    let mut scored: Vec<(u8, AllApp)> = apps
+    // Keep the folded label computed for tiering and reuse it
+    // as the sort key instead of re-folding both labels on
+    // every comparison. Ordering is unchanged.
+    let mut scored: Vec<(u8, String, AllApp)> = apps
         .iter()
         .filter_map(|a| {
             let label = a.label.to_lowercase();
@@ -863,16 +864,16 @@ pub fn rank_start_search(query: &str, apps: &[AllApp], limit: usize) -> Vec<AllA
             } else {
                 return None;
             };
-            Some((tier, a.clone()))
+            Some((tier, label, a.clone()))
         })
         .collect();
     scored.sort_by(|a, b| {
         a.0.cmp(&b.0)
-            .then(a.1.label.to_lowercase().cmp(&b.1.label.to_lowercase()))
-            .then(a.1.app_id.cmp(&b.1.app_id))
+            .then(a.1.cmp(&b.1))
+            .then(a.2.app_id.cmp(&b.2.app_id))
     });
     scored.truncate(limit);
-    scored.into_iter().map(|(_, a)| a).collect()
+    scored.into_iter().map(|(_, _, a)| a).collect()
 }
 
 #[cfg(test)]
@@ -1304,5 +1305,64 @@ mod proof25_tests {
             .flat_map(|(_, v)| v.iter().map(|a| a.app_id.as_str()))
             .collect();
         assert_eq!(ids, ["x", "y"], "{groups:?}");
+    }
+
+    #[test]
+    fn chief2341_group_and_rank_fold_once_ordering() {
+        let app = |id: &str, label: &str| AllApp {
+            app_id: id.into(),
+            label: label.into(),
+        };
+        // Folded-label ties break by app_id; dedupe keeps the
+        // first in sorted order.
+        let groups = group_all_apps(vec![
+            app("b", "banana"),
+            app("a2", "Apple"),
+            app("a1", "apple"),
+            app("a1", "Apricot"),
+        ]);
+        let ids: Vec<&str> = groups
+            .iter()
+            .flat_map(|(_, v)| v.iter().map(|a| a.app_id.as_str()))
+            .collect();
+        assert_eq!(ids, ["a1", "a2", "b"], "{groups:?}");
+        assert_eq!(groups[0].1[0].label, "apple");
+        // Ranking tiers exact > prefix > word > substring >
+        // subsequence, folded ties by app_id.
+        let apps = vec![
+            app("subseq", "Mxyzail"),
+            app("substr", "Gmail"),
+            app("word", "Crabby Mail"),
+            app("prefix", "Mailbox"),
+            app("exact2", "MAIL"),
+            app("exact1", "Mail"),
+        ];
+        let hits: Vec<String> = rank_start_search("mail", &apps, 10)
+            .into_iter()
+            .map(|a| a.app_id)
+            .collect();
+        assert_eq!(
+            hits,
+            ["exact1", "exact2", "prefix", "word", "substr", "subseq"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_order_rebuild_dedupes_and_resolves() {
+        let mut text = String::from(
+            "crabby-start-pins\t1\npin\tfiles\tFiles\npin\tterm\tTerm\npin\tnotes\tNotes\n",
+        );
+        text.push_str("folder\tf1\tGroup\tterm,notes,term\n");
+        // Stored order: folder member top-level, duplicates,
+        // unknowns.
+        text.push_str("order\tterm,folder:f1,files,files,ghost,folder:f1\n");
+        let pins = StartPins::from_text(&text);
+        assert_eq!(pins.order, ["folder:f1", "files"]);
+        assert_eq!(pins.folders()[0].app_ids, ["term", "notes"]);
     }
 }

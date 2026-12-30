@@ -59,7 +59,7 @@ Viewer, Crabby Editor, Crabby Tasks, …). Package/binary IDs are
 
 All fields below are **required** unless marked optional. The validator
 enforces presence; "owner fill-in" fields must exist but carry an
-explicit status until Roshan fills them — silence is not a value.
+explicit status until the owner fills them — silence is not a value.
 
 ### `[app]` — identity
 
@@ -147,7 +147,7 @@ narrower format/codec coverage, not-yet-released status. Listing and
 page copy must not contradict this list. This is the anti-hype field;
 an empty one fails validation.
 
-### `[owner]` — decisions only Roshan can make
+### `[owner]` — decisions only the owner can make
 
 `todo` (string[], non-empty, enforced): accent confirmation,
 package-id renames, default-handler claims, long-description

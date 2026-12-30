@@ -44,19 +44,19 @@
 //! used for integrity or security (attachment integrity is
 //! SHA-256, see [`crate::attachments`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::Path;
 
-use crate::attachments::{dedupe_file_name, markdown_destination, safe_file_name, sha256_hex};
+use crate::attachments::{markdown_destination, safe_file_name, sha256_hex, FileNameDeduper};
 use crate::markdown::{parse_markdown, Block, Span};
 use crate::model::{
     civil_from_unix, normalize_tag, unix_from_civil, Attachment, Id, Note, Reminder, Store,
 };
 use crate::persist::{
-    has_multiple_links, import_into, open_regular, safe_attachment_rel, ImportedAttachment,
-    ImportedNote,
+    check_store_fits, has_multiple_links, import_into_indexed, open_regular, safe_attachment_rel,
+    ImportIndexes, ImportedAttachment, ImportedNote,
 };
 
 /// Largest ENEX document accepted in one parse.
@@ -77,6 +77,11 @@ const MAX_ATTRS_PER_ELEMENT: usize = 64;
 const MAX_ATTR_BYTES: usize = 16 * 1024;
 const MAX_TITLE_BYTES: usize = 4_096;
 const MAX_TAGS_PER_NOTE: usize = 256;
+/// Most existing names read from the attachment folder before
+/// an import. The folder is caller-chosen and can hold anything;
+/// collecting it unbounded (then scanning it per resource) let
+/// a huge folder exhaust memory/time before the first note.
+const MAX_ATTACHMENT_DIR_ENTRIES: usize = 200_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnexError {
@@ -136,6 +141,80 @@ pub struct EnexImport {
     /// Non-fatal losses, named (e.g. a resource with an
     /// unsupported encoding was skipped, never silently).
     pub warnings: Vec<String>,
+}
+
+/// Most ENEX warnings kept verbatim, and most total
+/// bytes of kept warnings. The count cap alone did not
+/// bound bytes: warnings interpolate attacker text (the
+/// note title, up to 4 KiB before `{:?}` escaping, and
+/// formerly the raw mime/encoding at document size), so
+/// kept warnings could reach a large multiple of the
+/// count cap. A hostile document within every other
+/// cap (10k notes x 256 bad resources) could mint
+/// millions of them -- tens of GB of formatted strings
+/// from a 128 MiB input. Past either cap, warnings are
+/// counted, not kept (past the count cap they are not
+/// even formatted), and one summary entry names the
+/// suppressed count; small inputs keep their exact
+/// warning text and order. Unbounded interpolated
+/// strings are snippet-truncated at their sites (see
+/// [`warn_snippet`]) so formatting one warning cannot
+/// itself allocate at document size.
+const MAX_ENEX_WARNINGS: usize = 1_000;
+const MAX_ENEX_WARNING_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bound an attacker-controlled string interpolated into
+/// a warning/error: exact up to 128 bytes, then a
+/// char-boundary prefix plus an ellipsis marker.
+fn warn_snippet(s: &str) -> std::borrow::Cow<'_, str> {
+    const MAX_SNIPPET_BYTES: usize = 128;
+    if s.len() <= MAX_SNIPPET_BYTES {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut end = MAX_SNIPPET_BYTES;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    std::borrow::Cow::Owned(format!("{}...", &s[..end]))
+}
+
+#[derive(Default)]
+struct WarningBudget {
+    kept: Vec<String>,
+    kept_bytes: usize,
+    suppressed: usize,
+    bytes_exhausted: bool,
+}
+
+impl WarningBudget {
+    fn push(&mut self, make: impl FnOnce() -> String) {
+        // Past either cap, count without formatting: the
+        // byte cap can bind long before the count cap, and
+        // formatting every dropped warning is the churn
+        // this budget exists to prevent.
+        if self.bytes_exhausted || self.kept.len() >= MAX_ENEX_WARNINGS {
+            self.suppressed += 1;
+            return;
+        }
+        let warning = make();
+        if self.kept_bytes.saturating_add(warning.len()) > MAX_ENEX_WARNING_BYTES {
+            self.bytes_exhausted = true;
+            self.suppressed += 1;
+            return;
+        }
+        self.kept_bytes += warning.len();
+        self.kept.push(warning);
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        if self.suppressed > 0 {
+            self.kept.push(format!(
+                "{} further ENEX warnings suppressed",
+                self.suppressed
+            ));
+        }
+        self.kept
+    }
 }
 
 // ---------- minimal bounded XML tokenizer ----------
@@ -414,7 +493,10 @@ fn parse_tag_inner(inner: &str) -> Result<(String, Vec<(String, String)>), EnexE
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
     {
-        return Err(fmt_err(format!("malformed element name {name:?}")));
+        return Err(fmt_err(format!(
+            "malformed element name {:?}",
+            warn_snippet(name)
+        )));
     }
     let mut attrs: Vec<(String, String)> = Vec::new();
     let mut rest = inner[name_end..].trim_start();
@@ -457,7 +539,10 @@ fn parse_tag_inner(inner: &str) -> Result<(String, Vec<(String, String)>), EnexE
         // would let a second href/hash hide behind the first
         // for one reader and win for another.
         if attrs.iter().any(|(n, _)| n == &attr_name) {
-            return Err(fmt_err(format!("duplicate attribute {attr_name:?}")));
+            return Err(fmt_err(format!(
+                "duplicate attribute {:?}",
+                warn_snippet(&attr_name)
+            )));
         }
         attrs.push((attr_name, value));
         rest = after_eq[value_start + value_end + quote.len_utf8()..].trim_start();
@@ -534,13 +619,14 @@ fn parse_dom(src: &str) -> Result<Node, EnexError> {
                 });
             }
             XmlEvent::End { name } => {
-                let node = stack
-                    .pop()
-                    .ok_or_else(|| fmt_err(format!("end tag </{name}> without start")))?;
+                let node = stack.pop().ok_or_else(|| {
+                    fmt_err(format!("end tag </{}> without start", warn_snippet(&name)))
+                })?;
                 if node.name != name {
                     return Err(fmt_err(format!(
-                        "mismatched end tag </{name}> for <{}>",
-                        node.name
+                        "mismatched end tag </{}> for <{}>",
+                        warn_snippet(&name),
+                        warn_snippet(&node.name)
                     )));
                 }
                 match stack.last_mut() {
@@ -565,7 +651,7 @@ fn parse_dom(src: &str) -> Result<Node, EnexError> {
     if !stack.is_empty() {
         return Err(fmt_err(format!(
             "unclosed element <{}>",
-            stack.last().unwrap().name
+            warn_snippet(&stack.last().unwrap().name)
         )));
     }
     root.ok_or_else(|| fmt_err("empty XML document"))
@@ -868,7 +954,13 @@ fn safe_link_target(href: &str) -> Option<String> {
 
 /// Render inline children of `node` to markdown. `resources`
 /// resolves `<en-media>` by MD5 hash to an attachment embed.
-fn render_inline(node: &Node, resources: &[EnexResource], out: &mut String) {
+/// First resource per md5 hash wins, exactly as the old
+/// per-embed linear `find` resolved duplicate hashes;
+/// indexing once per note keeps a note with many embeds
+/// and many resources from rescanning resources per embed.
+type ResourceIndex<'a> = HashMap<&'a str, &'a EnexResource>;
+
+fn render_inline(node: &Node, resources: &ResourceIndex<'_>, out: &mut String) {
     for child in &node.children {
         match child {
             Child::Text(t) => {
@@ -894,7 +986,7 @@ fn render_inline(node: &Node, resources: &[EnexResource], out: &mut String) {
     }
 }
 
-fn render_inline_elem(el: &Node, resources: &[EnexResource], out: &mut String) {
+fn render_inline_elem(el: &Node, resources: &ResourceIndex<'_>, out: &mut String) {
     match el.name.as_str() {
         "script" | "style" | "head" | "title" => {}
         "br" => out.push('\n'),
@@ -951,7 +1043,7 @@ fn render_inline_elem(el: &Node, resources: &[EnexResource], out: &mut String) {
     }
 }
 
-fn wrap_inline(el: &Node, resources: &[EnexResource], out: &mut String, marker: &str) {
+fn wrap_inline(el: &Node, resources: &ResourceIndex<'_>, out: &mut String, marker: &str) {
     let mut inner = String::new();
     render_inline(el, resources, &mut inner);
     let inner = inner.trim();
@@ -975,9 +1067,9 @@ fn collect_text(node: &Node, out: &mut String) {
     }
 }
 
-fn media_embed(el: &Node, resources: &[EnexResource]) -> Option<String> {
+fn media_embed(el: &Node, resources: &ResourceIndex<'_>) -> Option<String> {
     let hash = el.attr("hash")?.to_ascii_lowercase();
-    let res = resources.iter().find(|r| r.md5_hex == hash)?;
+    let res = resources.get(hash.as_str()).copied()?;
     let mut label = String::new();
     escape_md_text(&res.file_name, &mut label);
     let dest = markdown_destination(&format!("attachments/{}", res.file_name));
@@ -990,7 +1082,7 @@ fn media_embed(el: &Node, resources: &[EnexResource]) -> Option<String> {
 
 /// Render block-level children, appending markdown blocks
 /// separated by blank lines.
-fn render_blocks(node: &Node, resources: &[EnexResource], out: &mut String, list_depth: usize) {
+fn render_blocks(node: &Node, resources: &ResourceIndex<'_>, out: &mut String, list_depth: usize) {
     for child in &node.children {
         match child {
             Child::Text(t) => {
@@ -1017,7 +1109,12 @@ fn push_block(out: &mut String, block: &str) {
     out.push('\n');
 }
 
-fn render_block_elem(el: &Node, resources: &[EnexResource], out: &mut String, list_depth: usize) {
+fn render_block_elem(
+    el: &Node,
+    resources: &ResourceIndex<'_>,
+    out: &mut String,
+    list_depth: usize,
+) {
     match el.name.as_str() {
         "script" | "style" | "head" => {}
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
@@ -1129,7 +1226,7 @@ fn is_block_elem(name: &str) -> bool {
 
 fn render_list(
     list: &Node,
-    resources: &[EnexResource],
+    resources: &ResourceIndex<'_>,
     out: &mut String,
     depth: usize,
     ordered: bool,
@@ -1188,8 +1285,8 @@ fn render_list(
     }
 }
 
-fn render_table(table: &Node, resources: &[EnexResource]) -> Option<String> {
-    fn rows(node: &Node, out: &mut Vec<Vec<String>>, resources: &[EnexResource]) {
+fn render_table(table: &Node, resources: &ResourceIndex<'_>) -> Option<String> {
+    fn rows(node: &Node, out: &mut Vec<Vec<String>>, resources: &ResourceIndex<'_>) {
         for child in &node.children {
             if let Child::Elem(el) = child {
                 match el.name.as_str() {
@@ -1240,17 +1337,18 @@ fn render_table(table: &Node, resources: &[EnexResource]) -> Option<String> {
 fn enml_to_markdown(
     content: &str,
     resources: &[EnexResource],
-    warnings: &mut Vec<String>,
+    warnings: &mut WarningBudget,
     title: &str,
 ) -> String {
+    let title = warn_snippet(title);
+    let title = title.as_ref();
     if content.len() > MAX_ENML_BYTES {
-        warnings.push(format!(
-            "note {title:?}: ENML over {MAX_ENML_BYTES} bytes, truncated"
-        ));
+        warnings.push(|| format!("note {title:?}: ENML over {MAX_ENML_BYTES} bytes, truncated"));
     }
-    let content = &content[..content.len().min(MAX_ENML_BYTES)];
-    // Truncation may split a UTF-8 char; back off to a boundary.
-    let mut end = content.len();
+    // Truncation may split a UTF-8 char; back off to a boundary
+    // *before* slicing — slicing at the raw byte cap first
+    // panics when a multibyte char straddles it.
+    let mut end = content.len().min(MAX_ENML_BYTES);
     while end > 0 && !content.is_char_boundary(end) {
         end -= 1;
     }
@@ -1258,13 +1356,22 @@ fn enml_to_markdown(
     match parse_dom(content) {
         Ok(root) => {
             let mut out = String::new();
-            render_blocks(&root, resources, &mut out, 0);
+            let mut index: ResourceIndex<'_> = HashMap::new();
+            for resource in resources {
+                index.entry(resource.md5_hex.as_str()).or_insert(resource);
+            }
+            render_blocks(&root, &index, &mut out, 0);
             out.trim().to_string()
         }
         Err(e) => {
-            warnings.push(format!(
-                "note {title:?}: ENML not parseable ({e}); kept as plain text"
-            ));
+            warnings.push(|| {
+                format!(
+                    "note {title:?}: ENML not parseable ({}); kept as plain text",
+                    warn_snippet(match &e {
+                        EnexError::TooLarge(m) | EnexError::Format(m) | EnexError::Io(m) => m,
+                    })
+                )
+            });
             // Strip tags with the tokenizer, best effort.
             // Script/style/head/title subtrees are dropped even
             // here, the recovered text is markdown-escaped like
@@ -1341,7 +1448,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
     if root.name != "en-export" && root.name != "note" {
         return Err(fmt_err(format!(
             "root element <{}> is not <en-export>",
-            root.name
+            warn_snippet(&root.name)
         )));
     }
     let note_nodes: Vec<&Node> = if root.name == "note" {
@@ -1355,6 +1462,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
         )));
     }
     let mut import = EnexImport::default();
+    let mut warnings = WarningBudget::default();
     let mut total_resource_bytes: usize = 0;
     for note in note_nodes {
         let raw_title = note
@@ -1363,31 +1471,32 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| "Untitled note".to_string());
         if raw_title.len() > MAX_TITLE_BYTES {
-            import.warnings.push(format!(
-                "note title over {MAX_TITLE_BYTES} bytes, truncated"
-            ));
+            warnings.push(|| format!("note title over {MAX_TITLE_BYTES} bytes, truncated"));
         }
         let title = trunc_bytes(raw_title, MAX_TITLE_BYTES);
+        let title_warn = warn_snippet(&title);
+        // Cap before collecting: millions of <tag> elements
+        // built every String before truncation. One sentinel
+        // past the cap keeps the warning below accurate.
         let mut tags: Vec<String> = note
             .child_elems("tag")
+            .take(MAX_TAGS_PER_NOTE + 1)
             .map(|n| normalize_tag(&n.text()))
             .filter(|t| !t.is_empty())
             .collect();
         tags.sort();
         tags.dedup();
         if tags.len() > MAX_TAGS_PER_NOTE {
-            import.warnings.push(format!(
-                "note {title:?}: more than {MAX_TAGS_PER_NOTE} tags, extras dropped"
-            ));
+            warnings.push(|| {
+                format!("note {title_warn:?}: more than {MAX_TAGS_PER_NOTE} tags, extras dropped")
+            });
             tags.truncate(MAX_TAGS_PER_NOTE);
         }
         let mut date_field = |name: &str| -> Option<i64> {
             let node = note.first(name)?;
             let parsed = parse_enex_date(&node.text());
             if parsed.is_none() {
-                import
-                    .warnings
-                    .push(format!("note {title:?}: {name} date unparseable, dropped"));
+                warnings.push(|| format!("note {title_warn:?}: {name} date unparseable, dropped"));
             }
             parsed
         };
@@ -1401,27 +1510,25 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
             .and_then(|u| {
                 let safe = safe_link_target(&u);
                 if safe.is_none() {
-                    import.warnings.push(format!(
-                        "note {title:?}: source-url dropped (not http/https/mailto)"
-                    ));
+                    warnings.push(|| {
+                        format!("note {title_warn:?}: source-url dropped (not http/https/mailto)")
+                    });
                 }
                 safe
             });
         let reminder = attrs.and_then(|a| {
             let node = a.first("reminder-time")?;
             let Some(at) = parse_enex_date(&node.text()) else {
-                import.warnings.push(format!(
-                    "note {title:?}: reminder-time unparseable, dropped"
-                ));
+                warnings
+                    .push(|| format!("note {title_warn:?}: reminder-time unparseable, dropped"));
                 return None;
             };
             let done = a.first("reminder-done-time").is_some();
             if done {
                 None
             } else if !crate::model::valid_reminder_at(at) {
-                import.warnings.push(format!(
-                    "note {title:?}: reminder-time out of range, dropped"
-                ));
+                warnings
+                    .push(|| format!("note {title_warn:?}: reminder-time out of range, dropped"));
                 None
             } else {
                 Some(Reminder {
@@ -1436,11 +1543,11 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
         let resource_nodes: Vec<&Node> = note.child_elems("resource").collect();
         if resource_nodes.len() > MAX_ENEX_RESOURCES_PER_NOTE {
             return Err(EnexError::TooLarge(format!(
-                "note {title:?} has more than {MAX_ENEX_RESOURCES_PER_NOTE} resources"
+                "note {title_warn:?} has more than {MAX_ENEX_RESOURCES_PER_NOTE} resources"
             )));
         }
         let mut resources: Vec<EnexResource> = Vec::new();
-        let mut used_names: Vec<String> = Vec::new();
+        let mut used_names = FileNameDeduper::new();
         for (idx, res) in resource_nodes.iter().enumerate() {
             let mime = match res.first("mime") {
                 Some(n) => {
@@ -1448,28 +1555,37 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
                     if valid_mime(&raw) {
                         raw
                     } else {
-                        import.warnings.push(format!(
-                            "note {title:?}: resource {} mime {raw:?} invalid,                              recorded as application/octet-stream",
-                            idx + 1
-                        ));
+                        warnings.push(|| {
+                            format!(
+                                "note {title_warn:?}: resource {} mime {:?} invalid, \
+                             recorded as application/octet-stream",
+                                idx + 1,
+                                warn_snippet(&raw)
+                            )
+                        });
                         "application/octet-stream".to_string()
                     }
                 }
                 None => "application/octet-stream".to_string(),
             };
             let Some(data) = res.first("data") else {
-                import.warnings.push(format!(
-                    "note {title:?}: resource {} has no data, skipped",
-                    idx + 1
-                ));
+                warnings.push(|| {
+                    format!(
+                        "note {title_warn:?}: resource {} has no data, skipped",
+                        idx + 1
+                    )
+                });
                 continue;
             };
             let encoding = data.attr("encoding").unwrap_or("base64");
             if !encoding.eq_ignore_ascii_case("base64") {
-                import.warnings.push(format!(
-                    "note {title:?}: resource {} encoding {encoding:?} unsupported, skipped",
-                    idx + 1
-                ));
+                warnings.push(|| {
+                    format!(
+                        "note {title_warn:?}: resource {} encoding {:?} unsupported, skipped",
+                        idx + 1,
+                        warn_snippet(encoding)
+                    )
+                });
                 continue;
             }
             let bytes = base64_decode_capped(&data.text(), MAX_ENEX_RESOURCE_BYTES)?;
@@ -1488,8 +1604,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
                     let ext = mime.rsplit('/').next().unwrap_or("bin");
                     format!("attachment-{}.{}", idx + 1, ext.replace('+', "-"))
                 });
-            let file_name = dedupe_file_name(&safe_file_name(&raw_name), &used_names);
-            used_names.push(file_name.clone());
+            let file_name = used_names.allocate(&safe_file_name(&raw_name));
             resources.push(EnexResource {
                 sha256_hex: sha256_hex(&bytes),
                 md5_hex: md5_hex(&bytes),
@@ -1500,7 +1615,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
         }
 
         let content = note.first("content").map(|n| n.text()).unwrap_or_default();
-        let mut body = enml_to_markdown(&content, &resources, &mut import.warnings, &title);
+        let mut body = enml_to_markdown(&content, &resources, &mut warnings, &title);
         if let Some(url) = &source_url {
             if !body.is_empty() {
                 body.push_str("\n\n");
@@ -1518,6 +1633,7 @@ pub fn parse_enex(text: &str) -> Result<EnexImport, EnexError> {
             resources,
         });
     }
+    import.warnings = warnings.finish();
     Ok(import)
 }
 
@@ -1542,17 +1658,42 @@ fn rewrite_attachment_embeds(body: &str, renames: &[(String, String)]) -> String
     if renames.is_empty() {
         return body.to_string();
     }
+    // First rename wins (as the linear find did); indexed so
+    // a body full of embeds x many renames is not quadratic.
+    let mut rename_by_old: HashMap<&str, &str> = HashMap::new();
+    for (old, final_name) in renames {
+        rename_by_old
+            .entry(old.as_str())
+            .or_insert(final_name.as_str());
+    }
     let mut out = String::with_capacity(body.len());
     let mut rest = body;
     loop {
-        let plain = rest.find("](attachments/");
-        let angle = rest.find("](<attachments/");
-        let (idx, angle_form) = match (plain, angle) {
-            (Some(p), Some(a)) if a < p => (a, true),
-            (Some(p), _) => (p, false),
-            (None, Some(a)) => (a, true),
-            (None, None) => break,
+        // One scan for the shared opener instead of two
+        // finds: when only one destination form appears, the
+        // other find rescanned to end-of-body per embed,
+        // quadratic in embed count. Earliest opener wins,
+        // exactly as the two-find form chose; a "](" that
+        // opens neither form is skipped one byte at a time
+        // so overlapping openers are still found.
+        let mut search_from = 0;
+        let (idx, angle_form) = loop {
+            let Some(rel) = rest[search_from..].find("](") else {
+                break (usize::MAX, false);
+            };
+            let at = search_from + rel;
+            let after = &rest[at + 2..];
+            if after.starts_with("attachments/") {
+                break (at, false);
+            }
+            if after.starts_with("<attachments/") {
+                break (at, true);
+            }
+            search_from = at + 1;
         };
+        if idx == usize::MAX {
+            break;
+        }
         let name_start = idx
             + if angle_form {
                 "](<attachments/".len()
@@ -1565,8 +1706,8 @@ fn rewrite_attachment_embeds(body: &str, renames: &[(String, String)]) -> String
             break;
         };
         let name = &tail[..end];
-        match renames.iter().find(|(old, _)| old == name) {
-            Some((_, final_name)) => {
+        match rename_by_old.get(name) {
+            Some(final_name) => {
                 out.push_str(&rest[..idx]);
                 out.push_str("](");
                 out.push_str(&markdown_destination(&format!("attachments/{final_name}")));
@@ -1583,6 +1724,92 @@ fn rewrite_attachment_embeds(body: &str, renames: &[(String, String)]) -> String
     }
     out.push_str(rest);
     out
+}
+
+/// Names already in `attachment_dir`, capped at `cap` entries:
+/// over the cap the import refuses before touching the store,
+/// rather than collecting (and then scanning) an unbounded
+/// directory listing. An unreadable folder reads as empty, as
+/// before: the first write then surfaces the real I/O error.
+fn taken_attachment_names(attachment_dir: &Path, cap: usize) -> Result<HashSet<String>, EnexError> {
+    let mut taken = HashSet::new();
+    let Ok(entries) = std::fs::read_dir(attachment_dir) else {
+        return Ok(taken);
+    };
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        if taken.len() >= cap {
+            return Err(EnexError::TooLarge(format!(
+                "attachment folder {} has more than {cap} entries; refusing to import into it",
+                attachment_dir.display()
+            )));
+        }
+        taken.insert(entry.file_name().to_string_lossy().into_owned());
+    }
+    Ok(taken)
+}
+
+/// One ENEX note prepared for import: final (deduped)
+/// resource names allocated, body embeds rewritten to
+/// them, and the exact [`ImportedNote`] plus hash stamps
+/// the real import will apply. Preparing everything up
+/// front lets the store-fit preflight apply the import to
+/// a cloned store and check the actual post-apply state
+/// before any file is written.
+struct PreparedEnexNote {
+    imported: ImportedNote,
+    resources: Vec<PreparedEnexResource>,
+    /// (rel path, sha, mime) stamps for the imported
+    /// attachment records.
+    hashes: Vec<(String, String, String)>,
+    created_at: Option<i64>,
+    updated_at: Option<i64>,
+}
+
+struct PreparedEnexResource {
+    final_name: String,
+    bytes: Vec<u8>,
+}
+
+/// Apply one prepared note to `store`: insert it, then
+/// stamp the integrity hash / true MIME and the ENEX
+/// timestamps. Shared by the preflight projection (on a
+/// clone) and the real import so the two cannot drift.
+fn apply_prepared_enex_note(
+    store: &mut Store,
+    imported: ImportedNote,
+    hashes: &[(String, String, String)],
+    created_at: Option<i64>,
+    updated_at: Option<i64>,
+    now: i64,
+    indexes: &mut ImportIndexes,
+) -> Id {
+    let id = import_into_indexed(store, imported, now, indexes);
+    // import_into_indexed registers metadata; stamp the
+    // integrity hash and true MIME from the resource bytes.
+    let note_pos = indexes.note_position(id).unwrap_or(store.notes.len() - 1);
+    let stored = &mut store.notes[note_pos];
+    // First hash wins (as the linear find did), indexed
+    // so attachments x hashes is not quadratic.
+    let mut hash_by_rel: HashMap<&str, (&str, &str)> = HashMap::new();
+    for (rel, sha, mime) in hashes {
+        hash_by_rel
+            .entry(rel.as_str())
+            .or_insert((sha.as_str(), mime.as_str()));
+    }
+    for att in &mut stored.attachments {
+        if let Some((sha, mime)) = hash_by_rel.get(att.relative_path.as_str()) {
+            att.sha256_hex = Some((*sha).to_string());
+            att.mime = (*mime).to_string();
+        }
+    }
+    if let Some(created) = created_at {
+        stored.created_at = created;
+    }
+    if let Some(updated) = updated_at {
+        stored.updated_at = updated.max(stored.created_at);
+    }
+    id
 }
 
 /// Parse `text` and import every note into `store`, writing
@@ -1604,35 +1831,22 @@ pub fn import_enex_to_dir(
     now: i64,
 ) -> Result<EnexImportReport, EnexError> {
     let parsed = parse_enex(text)?;
-    std::fs::create_dir_all(attachment_dir)
-        .map_err(|e| EnexError::Io(format!("create {}: {e}", attachment_dir.display())))?;
-    let mut taken: Vec<String> = std::fs::read_dir(attachment_dir)
-        .map(|entries| {
-            entries
-                .filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut report = EnexImportReport {
-        warnings: parsed.warnings,
-        ..Default::default()
-    };
+    let incoming_resources: usize = parsed.notes.iter().map(|n| n.resources.len()).sum();
+    // Prepare every note before touching the store or
+    // disk. A missing attachment folder reads as empty
+    // here and is created below, after the preflight.
+    let mut taken = FileNameDeduper::from_taken(taken_attachment_names(
+        attachment_dir,
+        MAX_ATTACHMENT_DIR_ENTRIES,
+    )?);
+    let mut prepared: Vec<PreparedEnexNote> = Vec::with_capacity(parsed.notes.len());
     for note in parsed.notes {
         let mut imported_attachments: Vec<ImportedAttachment> = Vec::new();
-        let mut hashes: Vec<(String, String, String)> = Vec::new(); // (rel path, sha, mime)
+        let mut hashes: Vec<(String, String, String)> = Vec::new();
         let mut renames: Vec<(String, String)> = Vec::new();
-        for res in &note.resources {
-            let final_name = dedupe_file_name(&res.file_name, &taken);
-            taken.push(final_name.clone());
-            let path = attachment_dir.join(&final_name);
-            write_new_private(&path, &res.bytes).map_err(|e| {
-                EnexError::Io(format!(
-                    "writing {} after {} note(s) imported: {e}",
-                    path.display(),
-                    report.note_ids.len()
-                ))
-            })?;
+        let mut resources: Vec<PreparedEnexResource> = Vec::new();
+        for res in note.resources {
+            let final_name = taken.allocate(&res.file_name);
             if final_name != res.file_name {
                 renames.push((res.file_name.clone(), final_name.clone()));
             }
@@ -1642,14 +1856,15 @@ pub fn import_enex_to_dir(
                 size_bytes: res.bytes.len() as u64,
                 mime: res.mime.clone(),
             });
-            hashes.push((rel, res.sha256_hex.clone(), res.mime.clone()));
-            report.resources_written += 1;
-            report.resource_bytes += res.bytes.len() as u64;
+            hashes.push((rel, res.sha256_hex, res.mime));
+            resources.push(PreparedEnexResource {
+                final_name,
+                bytes: res.bytes,
+            });
         }
         let body = rewrite_attachment_embeds(&note.body_markdown, &renames);
-        let id = import_into(
-            store,
-            ImportedNote {
+        prepared.push(PreparedEnexNote {
+            imported: ImportedNote {
                 title: note.title,
                 body,
                 notebook_name: notebook_name.map(str::to_string),
@@ -1661,26 +1876,78 @@ pub fn import_enex_to_dir(
                 attachments: imported_attachments,
                 reminder: note.reminder,
             },
-            now,
-        );
-        // import_into registers metadata; stamp the integrity
-        // hash and true MIME from the bytes we just wrote.
-        if let Some(stored) = store.notes.iter_mut().find(|n| n.id == id) {
-            for att in &mut stored.attachments {
-                if let Some((_, sha, mime)) =
-                    hashes.iter().find(|(rel, _, _)| rel == &att.relative_path)
-                {
-                    att.sha256_hex = Some(sha.clone());
-                    att.mime = mime.clone();
-                }
-            }
-            if let Some(created) = note.created_at {
-                stored.created_at = created;
-            }
-            if let Some(updated) = note.updated_at {
-                stored.updated_at = updated.max(stored.created_at);
-            }
+            resources,
+            hashes,
+            created_at: note.created_at,
+            updated_at: note.updated_at,
+        });
+    }
+    // Store-fit preflight on the actual post-apply state:
+    // apply the prepared import to a clone and check every
+    // aggregate cap (notebooks/notes/revisions/
+    // attachments/serialized bytes) on the result, before
+    // writing any file. Counting only existing-plus-
+    // incoming notes/attachments missed a new notebook at
+    // the notebook cap, the existing revision count, and
+    // the serialized size of the imported bodies/tags/
+    // attachment records (hash stamps included) — each
+    // used to write the resource files and only fail at
+    // save time, leaving an unsavable store. A notebook
+    // name that reuses an existing notebook (case variant
+    // included) creates nothing and fits at the cap.
+    {
+        let mut projected = store.clone();
+        let mut indexes = ImportIndexes::new(&projected);
+        for note in &prepared {
+            apply_prepared_enex_note(
+                &mut projected,
+                note.imported.clone(),
+                &note.hashes,
+                note.created_at,
+                note.updated_at,
+                now,
+                &mut indexes,
+            );
         }
+        if let Err(over) = check_store_fits(&projected) {
+            return Err(EnexError::TooLarge(format!(
+                "import of {} notes / {incoming_resources} resources would exceed store caps ({over}); nothing imported",
+                prepared.len()
+            )));
+        }
+    }
+    std::fs::create_dir_all(attachment_dir)
+        .map_err(|e| EnexError::Io(format!("create {}: {e}", attachment_dir.display())))?;
+    let mut report = EnexImportReport {
+        warnings: parsed.warnings,
+        ..Default::default()
+    };
+    // Batch import indexes, extended as imports append
+    // (see persist): per-note store scans were quadratic.
+    // A pre-existing duplicate id still resolves first.
+    let mut indexes = ImportIndexes::new(store);
+    for note in prepared {
+        for res in &note.resources {
+            let path = attachment_dir.join(&res.final_name);
+            write_new_private(&path, &res.bytes).map_err(|e| {
+                EnexError::Io(format!(
+                    "writing {} after {} note(s) imported: {e}",
+                    path.display(),
+                    report.note_ids.len()
+                ))
+            })?;
+            report.resources_written += 1;
+            report.resource_bytes += res.bytes.len() as u64;
+        }
+        let id = apply_prepared_enex_note(
+            store,
+            note.imported,
+            &note.hashes,
+            note.created_at,
+            note.updated_at,
+            now,
+            &mut indexes,
+        );
         report.note_ids.push(id);
     }
     Ok(report)
@@ -1717,16 +1984,15 @@ fn xml_escape(text: &str, out: &mut String) {
 fn spans_to_enml(
     spans: &[Span],
     note: &Note,
-    media: &[(String, String, String)],
+    media: &HashMap<&str, (&str, &str)>,
     out: &mut String,
 ) {
     for span in spans {
         if span.image {
             // Attachment image -> en-media by MD5 identity.
-            if let Some((_, hash, mime)) = media
-                .iter()
-                .find(|(rel, _, _)| rel == &span.link.clone().unwrap_or_default())
-            {
+            // (Indexed by the caller; the previous form also
+            // cloned the link string for every image span.)
+            if let Some((hash, mime)) = media.get(span.link.as_deref().unwrap_or_default()) {
                 let mut mime_e = String::new();
                 xml_escape(mime, &mut mime_e);
                 out.push_str(&format!("<en-media type=\"{mime_e}\" hash=\"{hash}\"/>"));
@@ -1748,7 +2014,7 @@ fn spans_to_enml(
             inner = format!("<s>{inner}</s>");
         }
         if let Some(link) = &span.link {
-            if let Some((_, hash, mime)) = media.iter().find(|(rel, _, _)| rel == link) {
+            if let Some((hash, mime)) = media.get(link.as_str()) {
                 let mut mime_e = String::new();
                 xml_escape(mime, &mut mime_e);
                 out.push_str(&format!("<en-media type=\"{mime_e}\" hash=\"{hash}\"/>"));
@@ -1766,6 +2032,15 @@ fn spans_to_enml(
 }
 
 fn markdown_to_enml(note: &Note, media: &[(String, String, String)]) -> String {
+    // First media entry wins (as the linear find did),
+    // indexed once for every span in the note.
+    let mut media_by_rel: HashMap<&str, (&str, &str)> = HashMap::new();
+    for (rel, hash, mime) in media {
+        media_by_rel
+            .entry(rel.as_str())
+            .or_insert((hash.as_str(), mime.as_str()));
+    }
+    let media = &media_by_rel;
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE en-note SYSTEM \"http://xml.evernote.com/pub/enml2.dtd\">\n<en-note>",
     );
@@ -1837,7 +2112,7 @@ fn markdown_to_enml(note: &Note, media: &[(String, String, String)]) -> String {
                 out.push_str("</table>");
             }
             Block::Image { alt, src, .. } => {
-                if let Some((_, hash, mime)) = media.iter().find(|(rel, _, _)| rel == &src) {
+                if let Some((hash, mime)) = media.get(src.as_str()) {
                     let mut mime_e = String::new();
                     xml_escape(mime, &mut mime_e);
                     out.push_str(&format!(
@@ -1942,7 +2217,7 @@ fn export_enex_capped(
     total_resource_cap: usize,
     read_attachment: &dyn Fn(&Attachment) -> Option<Vec<u8>>,
 ) -> (String, Vec<String>) {
-    let mut warnings = Vec::new();
+    let mut warnings = WarningBudget::default();
     let mut total_resource_bytes: usize = 0;
     let mut out = String::new();
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -1961,12 +2236,14 @@ fn export_enex_capped(
         let mut seen_hashes: HashSet<String> = HashSet::new();
         for att in &note.attachments {
             match read_attachment(att) {
-                Some(bytes) if bytes.len() > MAX_ENEX_RESOURCE_BYTES => warnings.push(format!(
-                    "note {:?}: attachment {} over the {MAX_ENEX_RESOURCE_BYTES}-byte \
+                Some(bytes) if bytes.len() > MAX_ENEX_RESOURCE_BYTES => warnings.push(|| {
+                    format!(
+                        "note {:?}: attachment {} over the {MAX_ENEX_RESOURCE_BYTES}-byte \
                      ENEX resource cap, exported without resource",
-                    note.display_title(),
-                    att.file_name
-                )),
+                        warn_snippet(note.display_title()),
+                        warn_snippet(&att.file_name)
+                    )
+                }),
                 Some(bytes) => {
                     let hash = md5_hex(&bytes);
                     if seen_hashes.contains(&hash) {
@@ -1975,12 +2252,14 @@ fn export_enex_capped(
                         media.push((att.relative_path.clone(), hash, att.mime.clone()));
                     } else if total_resource_bytes.saturating_add(bytes.len()) > total_resource_cap
                     {
-                        warnings.push(format!(
-                            "note {:?}: attachment {} over the {total_resource_cap}-byte \
+                        warnings.push(|| {
+                            format!(
+                                "note {:?}: attachment {} over the {total_resource_cap}-byte \
                              aggregate ENEX resource cap, exported without resource",
-                            note.display_title(),
-                            att.file_name
-                        ));
+                                warn_snippet(note.display_title()),
+                                warn_snippet(&att.file_name)
+                            )
+                        });
                     } else {
                         total_resource_bytes += bytes.len();
                         seen_hashes.insert(hash.clone());
@@ -1988,11 +2267,13 @@ fn export_enex_capped(
                         resources.push((att, bytes));
                     }
                 }
-                None => warnings.push(format!(
-                    "note {:?}: attachment {} bytes unavailable, exported without resource",
-                    note.display_title(),
-                    att.file_name
-                )),
+                None => warnings.push(|| {
+                    format!(
+                        "note {:?}: attachment {} bytes unavailable, exported without resource",
+                        warn_snippet(note.display_title()),
+                        warn_snippet(&att.file_name)
+                    )
+                }),
             }
         }
         out.push_str("<note><title>");
@@ -2038,7 +2319,7 @@ fn export_enex_capped(
         out.push_str("</note>\n");
     }
     out.push_str("</en-export>\n");
-    (out, warnings)
+    (out, warnings.finish())
 }
 
 #[cfg(test)]
@@ -2226,6 +2507,24 @@ mod tests {
     }
 
     #[test]
+    fn taken_attachment_names_refuses_over_cap_folder() {
+        let dir = std::env::temp_dir().join(format!("crabby-enex-cap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.png", "b.png", "c.png"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        assert_eq!(taken_attachment_names(&dir, 3).unwrap().len(), 3);
+        let err = taken_attachment_names(&dir, 2).unwrap_err();
+        assert!(matches!(err, EnexError::TooLarge(_)), "{err}");
+        // Missing folder still reads as empty (write surfaces it).
+        assert!(taken_attachment_names(&dir.join("nope"), 2)
+            .unwrap()
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn export_round_trips_through_parse() {
         let mut store = Store::new();
         let id = store.create_note(
@@ -2273,6 +2572,125 @@ mod tests {
             back.body_markdown
         );
         assert_eq!(back.created_at, Some(note.created_at));
+    }
+
+    #[test]
+    fn chief0741_enex_warnings_budget_caps_amplification() {
+        // 20 notes x 256 resources, each invalid-mime and
+        // dataless (2 warnings each, title interpolated):
+        // kept warnings cap at MAX_ENEX_WARNINGS plus one
+        // exact suppressed-count summary.
+        let title = "t".repeat(4_000);
+        let mut doc = String::from("<en-export>");
+        for _ in 0..20 {
+            doc.push_str(&format!(
+                "<note><title>{title}</title><content><![CDATA[<en-note/>]]></content>"
+            ));
+            for _ in 0..256 {
+                doc.push_str("<resource><mime>!</mime></resource>");
+            }
+            doc.push_str("</note>");
+        }
+        doc.push_str("</en-export>");
+        let import = parse_enex(&doc).unwrap();
+        assert_eq!(import.notes.len(), 20);
+        assert_eq!(import.warnings.len(), MAX_ENEX_WARNINGS + 1);
+        assert_eq!(
+            import.warnings.last().map(String::as_str),
+            Some("9240 further ENEX warnings suppressed")
+        );
+        assert!(import.warnings[0].contains("resource 1 mime"));
+        // Small input: exact warnings, no summary.
+        let doc = "<en-export><note><title>t</title><content><![CDATA[<en-note/>]]></content>                   <resource><mime>!</mime></resource></note></en-export>";
+        let import = parse_enex(doc).unwrap();
+        assert_eq!(import.warnings.len(), 2, "{:?}", import.warnings);
+    }
+
+    #[test]
+    fn chief1011_enex_warning_bytes_bounded_and_snippets() {
+        // Huge raw mime / encoding are snippet-truncated
+        // in warnings instead of copied at document size.
+        let mime = "x".repeat(1_000_000);
+        let encoding = "y".repeat(10_000);
+        let doc = format!(
+            "<en-export><note><title>t</title><content><![CDATA[<en-note/>]]></content>\
+             <resource><mime>{mime}</mime></resource>\
+             <resource><mime>image/png</mime><data encoding=\"{encoding}\">AAAA</data></resource>\
+             </note></en-export>"
+        );
+        let import = parse_enex(&doc).unwrap();
+        assert_eq!(import.warnings.len(), 3, "{:?}", import.warnings);
+        for warning in &import.warnings {
+            assert!(warning.len() < 512, "warning {} bytes", warning.len());
+        }
+        assert!(import.warnings[0].contains("..."), "{}", import.warnings[0]);
+        assert!(import.warnings[2].contains("..."), "{}", import.warnings[2]);
+        // Byte budget binds before the count cap when
+        // titles debug-escape large: 3 notes x 256
+        // resources x 2 warnings, title 4,000 backslashes
+        // (8,000 bytes once escaped) per warning.
+        let title = "\\".repeat(4_000);
+        let mut doc = String::from("<en-export>");
+        for _ in 0..3 {
+            doc.push_str(&format!(
+                "<note><title>{title}</title><content><![CDATA[<en-note/>]]></content>"
+            ));
+            for _ in 0..256 {
+                doc.push_str("<resource><mime>!</mime></resource>");
+            }
+            doc.push_str("</note>");
+        }
+        doc.push_str("</en-export>");
+        let import = parse_enex(&doc).unwrap();
+        let total_bytes: usize = import.warnings.iter().map(String::len).sum();
+        assert!(
+            total_bytes <= MAX_ENEX_WARNING_BYTES + 64,
+            "kept warning bytes {total_bytes}"
+        );
+        // Titles are snippeted, so warnings stay small and
+        // the count cap binds; kept bytes stay bounded.
+        assert_eq!(import.warnings.len(), MAX_ENEX_WARNINGS + 1);
+        for warning in &import.warnings {
+            assert!(warning.len() < 512, "warning {} bytes", warning.len());
+        }
+        let suppressed = 3 * 256 * 2 - (import.warnings.len() - 1);
+        assert_eq!(
+            import.warnings.last().map(String::as_str),
+            Some(format!("{suppressed} further ENEX warnings suppressed").as_str())
+        );
+        // Past the byte cap, warnings are counted without
+        // formatting: make() must not run again.
+        let mut budget = WarningBudget::default();
+        let calls = std::cell::Cell::new(0usize);
+        for _ in 0..10 {
+            budget.push(|| {
+                calls.set(calls.get() + 1);
+                "x".repeat(MAX_ENEX_WARNING_BYTES)
+            });
+        }
+        assert_eq!(calls.get(), 2);
+        assert_eq!(budget.suppressed, 9);
+        // Export warnings snippet-truncate a crafted
+        // store's huge title and file name.
+        let mut store = Store::new();
+        let id = store.create_note(&"t".repeat(100_000), "body", None, 1_767_000_000);
+        store.add_attachment(
+            id,
+            &"f".repeat(100_000),
+            4,
+            None,
+            "attachments/f.png",
+            1_767_000_000,
+        );
+        let note = store.note(id).unwrap().clone();
+        let (_enex, warnings) = export_enex(&[&note], 1_800_000_000, &|_| None);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].len() < 512,
+            "warning {} bytes",
+            warnings[0].len()
+        );
+        assert!(warnings[0].contains("..."), "{}", warnings[0]);
     }
 
     #[test]
@@ -2376,6 +2794,30 @@ mod tests {
             vec!["attachments/my map.png".to_string()],
             "{body}"
         );
+    }
+
+    #[test]
+    fn duplicate_resource_hash_first_resource_wins_embed() {
+        // Two resources with identical bytes (same md5) but
+        // different names: the embed resolves to the first,
+        // as the old linear find did.
+        let bytes = b"IMG";
+        let hash = md5_hex(bytes);
+        let doc = format!(
+            "<en-export><note><title>t</title><content><![CDATA[<en-note>\
+             <div><en-media type=\"image/png\" hash=\"{hash}\"/></div></en-note>]]>\
+             </content>\
+             <resource><data encoding=\"base64\">{0}</data><mime>image/png</mime>\
+             <resource-attributes><file-name>first.png</file-name></resource-attributes></resource>\
+             <resource><data encoding=\"base64\">{0}</data><mime>image/png</mime>\
+             <resource-attributes><file-name>second.png</file-name></resource-attributes></resource>\
+             </note></en-export>",
+            base64_encode(bytes)
+        );
+        let import = parse_enex(&doc).unwrap();
+        let body = &import.notes[0].body_markdown;
+        assert!(body.contains("attachments/first.png"), "{body}");
+        assert!(!body.contains("second.png"), "{body}");
     }
 
     #[test]
@@ -2566,6 +3008,37 @@ mod tests {
     }
 
     #[test]
+    fn enml_truncation_never_splits_a_multibyte_char() {
+        // Place a 2-byte char so it straddles the byte cap:
+        // it starts at MAX_ENML_BYTES - 1, so slicing at the
+        // cap itself would land inside it and panic.
+        let prefix = "<en-note><div>";
+        let filler = MAX_ENML_BYTES - 1 - prefix.len();
+        let mut content = String::with_capacity(MAX_ENML_BYTES + 32);
+        content.push_str(prefix);
+        content.extend(std::iter::repeat_n('a', filler));
+        content.push('é');
+        content.push_str("</div></en-note>");
+        assert!(content.len() > MAX_ENML_BYTES);
+        assert!(!content.is_char_boundary(MAX_ENML_BYTES));
+
+        let mut warnings = WarningBudget::default();
+        let body = enml_to_markdown(&content, &[], &mut warnings, "big");
+        let warnings = warnings.finish();
+        // Truncation is named; the now-unclosed markup also
+        // degrades to plain text with its own named warning.
+        assert!(
+            warnings.iter().any(|w| w.contains("truncated")),
+            "{warnings:?}"
+        );
+        // The straddling char is dropped whole, never half-kept,
+        // and the kept text survives up to the cap.
+        assert!(!body.contains('é'));
+        assert!(body.len() <= MAX_ENML_BYTES, "{}", body.len());
+        assert!(body.starts_with("aaaa"), "{}", &body[..16.min(body.len())]);
+    }
+
+    #[test]
     fn safe_link_destination_encodes_markdown_breakers() {
         let doc = "<en-export><note><title>t</title><content><![CDATA[<en-note>\
             <div><a href=\"https://example.com/a|b\\c[d]\">x</a></div>\
@@ -2577,5 +3050,82 @@ mod tests {
             "{body}"
         );
         assert!(!body.contains('|'), "{body}");
+    }
+
+    #[test]
+    fn rewrite_attachment_embeds_forms_and_overlaps_pinned() {
+        let renames = vec![
+            ("a.png".to_string(), "a-1.png".to_string()),
+            ("b.png".to_string(), "b-1.png".to_string()),
+            // Duplicate old name: first rename wins.
+            ("a.png".to_string(), "a-2.png".to_string()),
+        ];
+        // Plain and angle forms, earliest first; unrenamed
+        // embeds and non-embed links pass through untouched.
+        let body = "![x](attachments/a.png) ![y](<attachments/b.png>) \
+                    ![z](attachments/c.png) [w](https://example.com/)";
+        assert_eq!(
+            rewrite_attachment_embeds(body, &renames),
+            "![x](attachments/a-1.png) ![y](attachments/b-1.png) \
+             ![z](attachments/c.png) [w](https://example.com/)"
+        );
+        // A "](" that opens neither form does not hide a
+        // later (or overlapping) real opener.
+        let body = "[a](other) ]](attachments/a.png) ](x](attachments/b.png)";
+        assert_eq!(
+            rewrite_attachment_embeds(body, &renames),
+            "[a](other) ]](attachments/a-1.png) ](x](attachments/b-1.png)"
+        );
+        // Unterminated embed: left as-is.
+        let body = "![x](attachments/a.png";
+        assert_eq!(rewrite_attachment_embeds(body, &renames), body);
+        assert_eq!(rewrite_attachment_embeds(body, &[]), body);
+    }
+
+    #[test]
+    fn remy_2543_enex_new_notebook_at_cap_refuses_existing_fits() {
+        // The old preflight counted only notes/attachments,
+        // so importing into a brand-new notebook at the
+        // notebook cap wrote the resource files, created
+        // notebook cap+1, and only failed at save. The
+        // post-apply projection refuses before writing
+        // anything; naming an existing notebook (case
+        // variant) creates nothing and fits at the cap.
+        use crate::persist::MAX_NOTEBOOKS;
+        let dir = std::env::temp_dir().join(format!("crabby-enex-remy2543-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::new();
+        store.create_notebook("Evernote", 0x2f6fed);
+        for i in 1..MAX_NOTEBOOKS {
+            store.create_notebook(&format!("nb{i}"), 0);
+        }
+        assert_eq!(store.notebooks.len(), MAX_NOTEBOOKS);
+        let err = import_enex_to_dir(
+            &mut store,
+            &sample_enex(),
+            Some("Brand New"),
+            &dir,
+            1_800_000_000,
+        )
+        .unwrap_err();
+        assert!(matches!(err, EnexError::TooLarge(_)), "{err}");
+        assert!(err.to_string().contains("notebooks"), "{err}");
+        assert!(store.notes.is_empty(), "nothing imported");
+        assert_eq!(store.notebooks.len(), MAX_NOTEBOOKS);
+        assert!(!dir.join("map.png").exists(), "no resource written");
+
+        let report = import_enex_to_dir(
+            &mut store,
+            &sample_enex(),
+            Some("evernote"),
+            &dir,
+            1_800_000_000,
+        )
+        .unwrap();
+        assert_eq!(report.note_ids.len(), 2);
+        assert_eq!(report.resources_written, 1);
+        assert_eq!(store.notebooks.len(), MAX_NOTEBOOKS, "existing reused");
+        assert!(dir.join("map.png").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

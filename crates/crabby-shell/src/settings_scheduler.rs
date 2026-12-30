@@ -62,22 +62,11 @@ pub fn civil_from_days(z: i64) -> (i32, u32, u32) {
 }
 
 pub fn is_leap(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    foundation::time::days_in_month(i64::from(year), 2) == 29
 }
 
 pub fn days_in_month(year: i32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
+    foundation::time::days_in_month(i64::from(year), month)
 }
 
 /// Weekday 0 = Sunday .. 6 = Saturday. 1970-01-01 was Thursday.
@@ -596,12 +585,15 @@ impl Scheduler {
         // Forged task lists bypass add(): invalid tasks are
         // never due, and a duplicate id's later copy cannot
         // shadow the first (e.g. re-enable a disabled task).
-        let mut seen: Vec<&str> = Vec::new();
+        // Hash set (chief1111): forged task lists bypass
+        // the add() cap, so the Vec scan was quadratic.
+        // Insert timing unchanged: an invalid first copy
+        // still claims the id.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         self.tasks
             .iter()
             .filter(|t| {
-                let first = !seen.contains(&t.id.as_str());
-                seen.push(t.id.as_str());
+                let first = seen.insert(t.id.as_str());
                 first && t.validate().is_ok()
             })
             .filter(|t| t.enabled && t.missed == MissedPolicy::RunOnce)
@@ -626,12 +618,15 @@ impl Scheduler {
         if !self.enabled {
             return Vec::new();
         }
-        let mut seen: Vec<&str> = Vec::new();
+        // Hash set (chief1111): forged task lists bypass
+        // the add() cap, so the Vec scan was quadratic.
+        // Insert timing unchanged: an invalid first copy
+        // still claims the id.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         self.tasks
             .iter()
             .filter(|t| {
-                let first = !seen.contains(&t.id.as_str());
-                seen.push(t.id.as_str());
+                let first = seen.insert(t.id.as_str());
                 first && t.validate().is_ok()
             })
             .filter(|t| t.enabled && t.trigger == trigger)
@@ -643,12 +638,15 @@ impl Scheduler {
         if !self.enabled {
             return None;
         }
-        let mut seen: Vec<&str> = Vec::new();
+        // Hash set (chief1111): forged task lists bypass
+        // the add() cap, so the Vec scan was quadratic.
+        // Insert timing unchanged: an invalid first copy
+        // still claims the id.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         self.tasks
             .iter()
             .filter(|t| {
-                let first = !seen.contains(&t.id.as_str());
-                seen.push(t.id.as_str());
+                let first = seen.insert(t.id.as_str());
                 first && t.validate().is_ok()
             })
             .filter_map(|t| t.next_run(after).map(|when| (t, when)))
@@ -662,13 +660,12 @@ impl Scheduler {
         // Forged lists must not inject lines or duplicate
         // ids into the file: write only valid tasks, first
         // copy of an id wins, capped like add().
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for t in self
             .tasks
             .iter()
             .filter(|t| {
-                let first = !seen.contains(&t.id.as_str());
-                seen.push(t.id.as_str());
+                let first = seen.insert(t.id.as_str());
                 first && t.validate().is_ok()
             })
             .take(MAX_TASKS)
@@ -718,7 +715,13 @@ impl Scheduler {
         // Group fields by task id, preserving first-seen order.
         let mut seen_enabled = false;
         let mut order: Vec<String> = Vec::new();
+        // Indexed grouping: the order scan per line and the
+        // per-task field rescan were fields x tasks within
+        // the parse budget. First-seen id order, first field
+        // per name, and dropped counts are unchanged.
+        let mut order_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut fields: Vec<(String, String, String)> = Vec::new();
+        let mut field_count = 0usize;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -756,34 +759,40 @@ impl Scheduler {
             // distinct ids and total fields well above any
             // legitimate file (256 tasks x 39 fields) instead
             // of letting 128 KiB of tiny lines go quadratic.
-            if fields.len() >= 16_384 {
+            if field_count >= 16_384 {
                 dropped += 1;
                 continue;
             }
-            if !order.iter().any(|o| o == id) {
+            if !order_seen.contains(id) {
                 if order.len() >= MAX_TASKS * 2 {
                     dropped += 1;
                     continue;
                 }
+                order_seen.insert(id.to_string());
                 order.push(id.to_string());
             }
+            field_count += 1;
             fields.push((id.to_string(), field.to_string(), unesc(value)));
         }
+        let mut by_id: std::collections::HashMap<String, Vec<(String, String)>> =
+            std::collections::HashMap::new();
+        for (id, field, value) in fields {
+            by_id.entry(id).or_default().push((field, value));
+        }
         for id in order {
+            let task_fields: &[(String, String)] =
+                by_id.get(&id).map(|v| v.as_slice()).unwrap_or(&[]);
             let get = |field: &str| {
-                fields
+                task_fields
                     .iter()
-                    .find(|(i, f, _)| *i == id && f == field)
-                    .map(|(_, _, v)| v.clone())
+                    .find(|(f, _)| f == field)
+                    .map(|(_, v)| v.clone())
             };
             // Unknown or duplicated fields for this task are
             // corrupt lines, counted rather than ignored.
-            let mut seen: Vec<&str> = Vec::new();
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
             let mut bad_arg_field = false;
-            for (i, f, _) in &fields {
-                if *i != id {
-                    continue;
-                }
+            for (f, _) in task_fields {
                 let known = matches!(
                     f.as_str(),
                     "name"
@@ -800,7 +809,7 @@ impl Scheduler {
                     n.parse::<usize>()
                         .is_ok_and(|v| v < MAX_ARGS && n == v.to_string())
                 });
-                if !known || seen.contains(&f.as_str()) {
+                if !known || seen.contains(f.as_str()) {
                     dropped += 1;
                 }
                 // Arg-shaped but non-canonical: the argv in
@@ -809,7 +818,7 @@ impl Scheduler {
                 if f.starts_with("arg") && !known {
                     bad_arg_field = true;
                 }
-                seen.push(f.as_str());
+                seen.insert(f.as_str());
             }
             // Args must be contiguous arg0..argN; a gap means
             // the argv in the file is not the argv recorded.
@@ -877,11 +886,7 @@ impl Scheduler {
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
-    match s {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
+    foundation::text::parse_bool(s)
 }
 
 /// Minutes-since-epoch must land in a sane civil range
@@ -1561,5 +1566,72 @@ mod proof26_tests {
             "argv silently mutated by export/reload"
         );
         assert_eq!(parsed.scheduler.tasks[0].name, "Backup ");
+    }
+}
+
+#[cfg(test)]
+mod chief1011_tests {
+    use super::*;
+
+    #[test]
+    fn chief1011_grouped_fields_first_wins_and_dropped_counts() {
+        // Interleaved tasks group by id in first-seen order;
+        // duplicate fields count as dropped and the first
+        // value wins; unknown fields count too.
+        let mut text = String::from("scheduler.enabled=true\n");
+        for i in 0..200 {
+            text.push_str(&format!(
+                "task.t{i}.name=T{i}\ntask.t{i}.program=/bin/true\n"
+            ));
+        }
+        for i in 0..200 {
+            text.push_str(&format!(
+                "task.t{i}.trigger=daily:09:00\ntask.t{i}.enabled=true\ntask.t{i}.name=Evil\ntask.t{i}.bogus=x\n"
+            ));
+        }
+        let parsed = Scheduler::from_text(&text);
+        assert_eq!(parsed.scheduler.tasks.len(), 200);
+        assert_eq!(parsed.scheduler.tasks[0].name, "T0");
+        assert_eq!(parsed.scheduler.tasks[199].name, "T199");
+        assert_eq!(parsed.dropped, 400);
+        assert!(!parsed.oversize);
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    fn task(id: &str, enabled: bool) -> Task {
+        Task {
+            id: id.into(),
+            name: id.into(),
+            program: "true".into(),
+            args: Vec::new(),
+            trigger: Trigger::Daily { hour: 9, min: 0 },
+            enabled,
+            missed: MissedPolicy::Skip,
+            last_run: None,
+            last_result: None,
+        }
+    }
+
+    #[test]
+    fn chief1111_forged_duplicate_tasks_first_wins() {
+        // Disabled first copy claims the id: an enabled
+        // duplicate later cannot shadow it, at scale.
+        let mut tasks = vec![task("a", false)];
+        for _ in 0..5000 {
+            tasks.push(task("a", true));
+        }
+        tasks.push(task("b", true));
+        let scheduler = Scheduler {
+            tasks,
+            enabled: true,
+        };
+        let text = scheduler.to_text();
+        assert_eq!(text.matches("task.a.name=").count(), 1);
+        assert!(text.contains("task.a.enabled=false"));
+        assert_eq!(text.matches("task.b.name=").count(), 1);
     }
 }

@@ -828,11 +828,98 @@ fn truthy(s: &str) -> Option<bool> {
     }
 }
 
-/// Parse an explicit problem-code property, if enumeration recorded
-/// one. Accepts `28`, `Code 28`, and `0x1c` spellings. Returns
-/// `None` when absent or unparseable — never a guessed code.
-pub fn reported_problem_code(d: &Device) -> Option<u32> {
-    let raw = property_ci(d, &["Problem code", "ProblemCode", "CM_PROB", "Error code"])?;
+/// Parenthetical text that contradicts the numeric code
+/// ("28 (working properly)", "0 (drivers not installed)",
+/// "43 (drivers not installed)", "28 (CM_PROB_DISABLED)") is
+/// contradictory evidence, not a clean reported code.
+fn parenthetical_contradicts(code: u32, inner: &str) -> bool {
+    let lower = inner.to_ascii_lowercase();
+    let upper = inner.to_ascii_uppercase();
+    // A named CM_PROB_* for a different code contradicts.
+    for info in PROBLEM_CODES {
+        if upper.contains(info.name) && info.code != code {
+            return true;
+        }
+    }
+    // Specific phrases belong to specific codes.
+    let specific: &[(&str, &[u32])] = &[
+        ("not installed", &[28]),
+        ("no driver", &[28]),
+        ("missing driver", &[28]),
+        ("disabled in firmware", &[29]),
+        ("disabled in bios", &[29]),
+        ("not enabled", &[22, 29]),
+        ("disabled", &[22, 29]),
+        ("restart", &[14, 21, 38, 44, 47]),
+        ("unsigned", &[52]),
+        ("signature", &[52]),
+        ("cannot start", &[10]),
+        ("failed to start", &[10]),
+        ("not connected", &[45]),
+        ("phantom", &[45]),
+        ("blocked", &[48]),
+        ("duplicate", &[42]),
+        ("not present", &[24, 45]),
+    ];
+    for (phrase, allowed) in specific {
+        if lower.contains(phrase) && !allowed.contains(&code) {
+            return true;
+        }
+    }
+    if code == 0 {
+        // Negative wording contradicts "no problem", once
+        // negated forms ("no problem") are removed.
+        let scrubbed = lower
+            .replace("no problem", "")
+            .replace("no error", "")
+            .replace("no issues", "")
+            .replace("not a problem", "");
+        [
+            "failed",
+            "error",
+            "problem",
+            "not working",
+            "missing",
+            "stopped",
+            "cannot",
+            "not enabled",
+        ]
+        .iter()
+        .any(|w| scrubbed.contains(w))
+    } else {
+        // Positive wording contradicts a non-zero code, once
+        // negated forms ("not working") are removed.
+        let scrubbed = lower
+            .replace("not working", "")
+            .replace("not enabled", "")
+            .replace("no longer working", "");
+        [
+            "working properly",
+            "no problem",
+            "no error",
+            "no issues",
+            "operating normally",
+            "working",
+            "enabled",
+        ]
+        .iter()
+        .any(|w| scrubbed.contains(w))
+    }
+}
+
+/// Parse one problem-code value. Accepts `28`, `Code 28`, and
+/// `0x1c` spellings, optionally with one consistent
+/// parenthetical. HRESULT-shaped values (`0x80070005`,
+/// `2147942405`) are not CM_PROB codes and never parse as one:
+/// CM_PROB values are small, so anything past `0xFFFF` refuses.
+fn parse_code_value(raw: &str) -> Option<u32> {
+    // Canonical spellings are short ("28 (drivers not
+    // installed)"); an over-long value is garbage evidence, not
+    // something to scan/collect whole (the digit collect below
+    // previously cloned a mega-digit value before length checks).
+    if raw.len() > 256 {
+        return None;
+    }
     // ASCII padding only: NBSP/format padding is not enumeration's
     // spelling, and format chars anywhere refuse the value.
     if raw.chars().any(|c| {
@@ -867,12 +954,20 @@ pub fn reported_problem_code(d: &Device) -> Option<u32> {
         {
             return None;
         }
-        return u32::from_str_radix(hex, 16).ok();
+        return u32::from_str_radix(hex, 16).ok().filter(|c| *c <= 0xffff);
     }
     // Canonical decimal, optionally followed by one balanced
     // parenthetical: "28 (drivers not installed)".
-    let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let digits: String = t
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .take(11)
+        .collect();
     if digits.is_empty() || (digits.len() > 1 && digits.starts_with('0')) || digits.len() > 10 {
+        return None;
+    }
+    let code: u32 = digits.parse().ok()?;
+    if code > 0xffff {
         return None;
     }
     let rest = &t[digits.len()..];
@@ -881,21 +976,84 @@ pub fn reported_problem_code(d: &Device) -> Option<u32> {
         if inner.is_empty()
             || inner.contains(['(', ')'])
             || inner.chars().any(|c| c.is_ascii_digit())
+            || parenthetical_contradicts(code, inner)
         {
             // "0 (device failed, code 43)" is contradictory evidence,
             // not a clean code 0.
             return None;
         }
     }
-    digits.parse().ok()
+    Some(code)
+}
+
+/// Problem-code rows split by provenance: canonical CM_PROB keys
+/// vs the generic `Error code` key, whose HRESULT-shaped values
+/// are not CM_PROB evidence at all (uncertain, and no conflict
+/// with a canonical code), while a small parseable `Error code`
+/// still conflicts with a differing canonical row.
+#[derive(Default)]
+struct CodeRows<'a> {
+    canonical: Option<&'a str>,
+    canonical_conflict: bool,
+    error_parseable: Option<(&'a str, u32)>,
+    error_conflict: bool,
+    error_unparseable: bool,
+}
+
+fn code_rows(d: &Device) -> CodeRows<'_> {
+    let mut rows = CodeRows::default();
+    for (k, v) in d.properties.iter().take(8192) {
+        if ["Problem code", "ProblemCode", "CM_PROB"]
+            .iter()
+            .any(|w| k.eq_ignore_ascii_case(w))
+        {
+            match rows.canonical {
+                None => rows.canonical = Some(v.as_str()),
+                Some(prev) if prev == v.as_str() => {}
+                Some(_) => rows.canonical_conflict = true,
+            }
+        } else if k.eq_ignore_ascii_case("Error code") {
+            match parse_code_value(v) {
+                Some(code) => match rows.error_parseable {
+                    None => rows.error_parseable = Some((v.as_str(), code)),
+                    Some((prev, _)) if prev == v.as_str() => {}
+                    Some(_) => rows.error_conflict = true,
+                },
+                None => {
+                    if !v.trim().is_empty() {
+                        rows.error_unparseable = true;
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// Parse an explicit problem-code property, if enumeration recorded
+/// one. Returns `None` when absent, ambiguous, or unparseable —
+/// never a guessed code.
+pub fn reported_problem_code(d: &Device) -> Option<u32> {
+    let rows = code_rows(d);
+    if rows.canonical_conflict || rows.error_conflict {
+        return None;
+    }
+    if let Some(raw) = rows.canonical {
+        if let Some((error_raw, _)) = rows.error_parseable {
+            if error_raw != raw {
+                return None;
+            }
+        }
+        return parse_code_value(raw);
+    }
+    rows.error_parseable.map(|(_, code)| code)
 }
 
 fn driver_unsigned(d: &Device) -> bool {
     property_ci(d, &["Driver signed", "Signed", "Signature"]).is_some_and(|v| {
-        matches!(
-            v.to_ascii_lowercase().as_str(),
-            "no" | "false" | "0" | "unsigned" | "not signed"
-        )
+        ["no", "false", "0", "unsigned", "not signed"]
+            .iter()
+            .any(|w| v.eq_ignore_ascii_case(w))
     })
 }
 fn clean_driver(d: &Device) -> bool {
@@ -909,6 +1067,7 @@ fn clean_driver(d: &Device) -> bool {
             && !v.eq_ignore_ascii_case("null")
             && !v.eq_ignore_ascii_case("not installed")
             && v != "-"
+            && v.len() <= 512 * 4
             && v.chars().count() <= 512
             && crate::sanitize_untrusted(v, 513) == v
     })
@@ -948,6 +1107,69 @@ fn property_state<'a>(d: &'a Device, keys: &[&str]) -> Option<Option<&'a str>> {
     present.then_some(found)
 }
 
+/// Evidence keys in folded-flat form, for near-miss detection.
+const EVIDENCE_KEY_FLATS: &[&str] = &[
+    "problemcode",
+    "cmprob",
+    "errorcode",
+    "restartrequired",
+    "needsrestart",
+    "rebootrequired",
+    "driversigned",
+    "signed",
+    "signature",
+    "present",
+    "connected",
+    "enabled",
+    "mounted",
+    "state",
+    "power",
+    "hardwaredisabled",
+    "firmwaredisabled",
+];
+
+const EVIDENCE_KEYS: &[&str] = &[
+    "Problem code",
+    "ProblemCode",
+    "CM_PROB",
+    "Error code",
+    "Restart required",
+    "Needs restart",
+    "Reboot required",
+    "Driver signed",
+    "Signed",
+    "Signature",
+    "Present",
+    "Connected",
+    "Enabled",
+    "Mounted",
+    "State",
+    "Power",
+    "Hardware disabled",
+    "Firmware disabled",
+];
+
+/// A key that folds to an evidence key but is not spelled
+/// canonically ("Problem code " trailing space, homoglyph
+/// "Pr\u{43e}blem code", "Restart-required"): the evidence is
+/// uncertain, never silently ignored into a Working verdict and
+/// never repaired into the canonical row either.
+fn near_miss_evidence_key(key: &str) -> bool {
+    if EVIDENCE_KEYS.iter().any(|w| key.eq_ignore_ascii_case(w)) {
+        return false;
+    }
+    let trimmed =
+        key.trim_matches(|c: char| c.is_whitespace() || crate::is_untrusted_format_char(c));
+    if trimmed.len() > 64 {
+        return false;
+    }
+    let flat: String = trimmed
+        .chars()
+        .filter_map(crate::inventory::fold_alnum)
+        .collect();
+    EVIDENCE_KEY_FLATS.contains(&flat.as_str())
+}
+
 pub(crate) fn evidence(d: &Device) -> Evidence {
     let mut ev = Evidence::default();
     match property_state(d, &["Restart required", "Needs restart", "Reboot required"]) {
@@ -959,44 +1181,64 @@ pub(crate) fn evidence(d: &Device) -> Evidence {
         None => {}
     }
     match property_state(d, &["Driver signed", "Signed", "Signature"]) {
-        Some(Some(v)) => match v.to_ascii_lowercase().as_str() {
-            "no" | "false" | "0" | "unsigned" | "not signed" => ev.unsigned = true,
-            "yes" | "true" | "1" | "signed" => {}
-            _ => ev.uncertain = true,
-        },
-        Some(None) => ev.uncertain = true,
+        Some(Some(v))
+            if ["no", "false", "0", "unsigned", "not signed"]
+                .iter()
+                .any(|w| v.eq_ignore_ascii_case(w)) =>
+        {
+            ev.unsigned = true
+        }
+        Some(Some(v))
+            if ["yes", "true", "1", "signed"]
+                .iter()
+                .any(|w| v.eq_ignore_ascii_case(w)) => {}
+        Some(_) => ev.uncertain = true,
         None => {}
     }
-    for key in [
-        "Present",
-        "Connected",
-        "Enabled",
-        "Mounted",
-        "State",
-        "Power",
-    ] {
-        for (k, v) in d.properties.iter().take(8192) {
-            if k.eq_ignore_ascii_case(key)
-                && matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "no" | "false"
-                        | "off"
-                        | "disabled"
-                        | "offline"
-                        | "not present"
-                        | "not connected"
-                        | "not mounted"
-                        | "absent"
-                )
-            {
-                ev.negative_presence = true;
-            }
+    // One pass (not one per key), and no lowercase copy of a
+    // potentially mega-value per matching row.
+    for (k, v) in d.properties.iter().take(8192) {
+        if !v.trim().is_empty() && near_miss_evidence_key(k) {
+            ev.uncertain = true;
+        }
+        if [
+            "Present",
+            "Connected",
+            "Enabled",
+            "Mounted",
+            "State",
+            "Power",
+        ]
+        .iter()
+        .any(|key| k.eq_ignore_ascii_case(key))
+            && [
+                "no",
+                "false",
+                "off",
+                "disabled",
+                "offline",
+                "not present",
+                "not connected",
+                "not mounted",
+                "absent",
+            ]
+            .iter()
+            .any(|w| v.trim().eq_ignore_ascii_case(w))
+        {
+            ev.negative_presence = true;
         }
     }
+    let rows = code_rows(d);
+    if rows.error_unparseable {
+        // HRESULT/garbage "Error code": uncertain evidence, not
+        // a CM_PROB code and not silence either.
+        ev.uncertain = true;
+        ev.garbage_code = true;
+    }
     if !problem_evidence_ambiguous(d)
-        && property_state(d, &["Problem code", "ProblemCode", "CM_PROB", "Error code"])
-            .is_some_and(|v| v.is_some_and(|v| !v.trim().is_empty()))
-        && reported_problem_code(d).is_none()
+        && rows
+            .canonical
+            .is_some_and(|v| !v.trim().is_empty() && parse_code_value(v).is_none())
     {
         ev.garbage_code = true;
     }
@@ -1010,6 +1252,11 @@ fn clean_manufacturer(d: &Device) -> bool {
             && v == d.manufacturer.as_deref().unwrap_or("")
             && !v.eq_ignore_ascii_case("unknown")
             && !v.eq_ignore_ascii_case("none")
+            && !v.eq_ignore_ascii_case("n/a")
+            && !v.eq_ignore_ascii_case("null")
+            && !v.eq_ignore_ascii_case("not installed")
+            && v != "-"
+            && v.len() <= 512 * 4
             && v.chars().count() <= 512
             && crate::sanitize_untrusted(v, 513) == v
     })
@@ -1145,25 +1392,109 @@ fn assessment_from_code(
 /// otherwise an explicitly-labelled inference from status and
 /// properties.
 pub(crate) fn problem_evidence_ambiguous(d: &Device) -> bool {
-    // Early exit at the second distinct value: ambiguity is
-    // decided there, however many properties follow.
-    let keys = ["Problem code", "ProblemCode", "CM_PROB", "Error code"];
     // Past the scan bound evidence is truncated, not conflicting:
     // 8193 benign rows must not fabricate a conflict verdict.
     // Truncation is disclosed separately in assess_device.
-    let mut first: Option<&str> = None;
-    for (k, v) in d.properties.iter().take(8192) {
-        if keys.iter().any(|w| k.eq_ignore_ascii_case(w)) {
-            match first {
-                None => first = Some(v.as_str()),
-                Some(f) if f == v.as_str() => {}
-                Some(_) => return true,
+    // An HRESULT-shaped "Error code" is not CM_PROB evidence, so
+    // it cannot conflict with a canonical code either.
+    let rows = code_rows(d);
+    rows.canonical_conflict
+        || rows.error_conflict
+        || match (rows.canonical, rows.error_parseable) {
+            (Some(raw), Some((error_raw, _))) => raw != error_raw,
+            _ => false,
+        }
+}
+pub fn assess_device(d: &Device) -> ProblemAssessment {
+    let mut a = assess_primary(d);
+    compose_flags(d, &mut a);
+    a
+}
+
+/// Compose every material flag the primary verdict did not already
+/// represent. The primary selection is first-match (reported code,
+/// then status), so without this pass co-occurring flags mask each
+/// other: a reported code hid restart/unsigned, code 0 + restart
+/// hid unsigned/presence, missing-driver (Info) hid a presence
+/// conflict (Warning), and Disabled/NoDriver hid both. Severity is
+/// the max of the primary verdict and each composed flag; soft
+/// evidence gaps (uncertain/garbage/truncated/missing fields) only
+/// raise an otherwise-Ok verdict to Info and are disclosed in the
+/// explanation, never invented into a fault.
+fn compose_flags(d: &Device, a: &mut ProblemAssessment) {
+    let ev = evidence(d);
+    let text = format!("{} {}", a.headline, a.explanation).to_ascii_lowercase();
+    let add_step = |a: &mut ProblemAssessment, step: &str| {
+        a.remediation.retain(|s| s != "No action needed.");
+        if !a.remediation.iter().any(|s| s == step) {
+            a.remediation.push(step.into());
+        }
+    };
+    // Material flags: headline, explanation, remediation, Warning floor.
+    let material: [(bool, &str, &str, &str); 3] = [
+        (
+            ev.restart_required && a.code != Some(14) && !text.contains("restart"),
+            "restart required",
+            "Its properties also say a restart is required.",
+            "Restart the system to finish the pending change.",
+        ),
+        (
+            ev.unsigned && a.code != Some(52) && !text.contains("unsigned")
+                && !text.contains("signature"),
+            "driver unsigned",
+            "Its properties also say the driver is unsigned.",
+            "Install a signed driver from the manufacturer.",
+        ),
+        (
+            ev.negative_presence
+                && d.status == Status::Working
+                && !text.contains("presence")
+                && !text.contains("not present"),
+            "presence evidence conflicts",
+            "Its properties also say it is not present/connected/enabled; the contradiction is not resolved in the device's favour.",
+            "Refresh enumeration and check the OS device properties.",
+        ),
+    ];
+    for (applies, label, sentence, step) in material {
+        if applies {
+            a.severity = a.severity.max(Severity::Warning);
+            a.headline = format!("{}; {label}", a.headline);
+            a.explanation = format!("{} {sentence}", a.explanation);
+            add_step(a, step);
+            if label == "driver unsigned" {
+                add_step(a, "Do not disable signature enforcement permanently.");
             }
         }
     }
-    false
+    // Soft gaps: disclose; Info floor only.
+    let soft: [(bool, &str); 2] = [
+        (
+            (ev.uncertain || ev.garbage_code || d.properties.len() > 8192)
+                && !text.contains("incomplete")
+                && !text.contains("conflicting or unrecognized")
+                && !text.contains("truncated")
+                && !text.contains("not examined"),
+            "Restart/signature/problem-code evidence is also conflicting, unrecognized, or past the 8192-row scan bound.",
+        ),
+        (
+            d.status == Status::Working
+                && !driver_not_applicable(d)
+                && (!clean_driver(d) || !clean_manufacturer(d))
+                && !text.contains("evidence is missing"),
+            "Driver/manufacturer evidence is also missing, so this is not an unqualified working verdict.",
+        ),
+    ];
+    for (applies, sentence) in soft {
+        if applies {
+            if a.severity == Severity::Ok {
+                a.severity = Severity::Info;
+            }
+            a.explanation = format!("{} {sentence}", a.explanation);
+        }
+    }
 }
-pub fn assess_device(d: &Device) -> ProblemAssessment {
+
+fn assess_primary(d: &Device) -> ProblemAssessment {
     if problem_evidence_ambiguous(d) {
         // Compose with status: a NoDriver device with conflicting
         // codes is still a Problem needing a driver, not a mere
@@ -1493,6 +1824,9 @@ impl DriverVersion {
     /// for ordering). Anything else — empty components, signs,
     /// words — is `None`, never a guessed version.
     pub fn parse(raw: &str) -> Option<DriverVersion> {
+        if raw.len() > 256 {
+            return None;
+        }
         let original = raw.trim();
         if original.is_empty() || original.len() > 128 {
             return None;
@@ -1821,10 +2155,7 @@ impl DriverSnapshot {
             signed,
             provider: provider
                 .map(|s| {
-                    crate::inventory::redact_secret_shapes(&crate::sanitize_untrusted(
-                        s.trim(),
-                        256,
-                    ))
+                    crate::inventory::redact_secret_shapes(crate::sanitize_untrusted(s, 256).trim())
                 })
                 .filter(|s| !s.is_empty()),
         }
@@ -1836,14 +2167,21 @@ impl DriverSnapshot {
     pub fn from_device(d: &Device) -> DriverSnapshot {
         // Exact signed vocabulary only (proof168): substring
         // matching read "signed: no"/"self-signed" as signed.
-        let signed =
-            property_ci(d, &["Driver signed", "Signed", "Signature"]).and_then(|v| {
-                match v.to_ascii_lowercase().as_str() {
-                    "signed" | "yes" | "true" | "1" => Some(true),
-                    "unsigned" | "not signed" | "no" | "false" | "0" => Some(false),
-                    _ => None,
-                }
-            });
+        let signed = property_ci(d, &["Driver signed", "Signed", "Signature"]).and_then(|v| {
+            if ["signed", "yes", "true", "1"]
+                .iter()
+                .any(|w| v.eq_ignore_ascii_case(w))
+            {
+                Some(true)
+            } else if ["unsigned", "not signed", "no", "false", "0"]
+                .iter()
+                .any(|w| v.eq_ignore_ascii_case(w))
+            {
+                Some(false)
+            } else {
+                None
+            }
+        });
         DriverSnapshot {
             // Driver-specific keys only: a bare Version/Date may
             // describe firmware or manufacture, not the driver.
@@ -1853,7 +2191,7 @@ impl DriverSnapshot {
             date: property_ci(d, &["Driver date"]).and_then(DriverDate::parse),
             signed,
             provider: property_ci(d, &["Driver provider"])
-                .map(|s| crate::redact_device_field(d, &crate::sanitize_untrusted(s.trim(), 256)))
+                .map(|s| crate::redact_device_field(d, crate::sanitize_untrusted(s, 256).trim()))
                 .filter(|s| {
                     !s.is_empty()
                         && !matches!(
@@ -1865,7 +2203,7 @@ impl DriverSnapshot {
                     d.manufacturer
                         .as_deref()
                         .map(|s| {
-                            crate::redact_device_field(d, &crate::sanitize_untrusted(s.trim(), 256))
+                            crate::redact_device_field(d, crate::sanitize_untrusted(s, 256).trim())
                         })
                         .filter(|s| {
                             !s.is_empty()
@@ -2084,8 +2422,8 @@ pub fn plan_driver_change(
         if !a.eq_ignore_ascii_case(b) {
             warnings.push(format!(
                 "Provider changes from {} to {}; verify the candidate matches this hardware.",
-                crate::sanitize_untrusted(a.trim(), 256),
-                crate::sanitize_untrusted(b.trim(), 256)
+                crate::sanitize_untrusted(a, 256).trim(),
+                crate::sanitize_untrusted(b, 256).trim()
             ));
         }
     }
@@ -2374,7 +2712,7 @@ fn normalize_key(s: &str) -> String {
 }
 
 fn normalize_path(s: &str) -> String {
-    if s.chars().count() > 1024 || crate::sanitize_untrusted(s, 1025) != s {
+    if s.chars().take(1025).count() > 1024 || crate::sanitize_untrusted(s, 1025) != s {
         return String::new();
     }
     let t = s.trim();
@@ -2408,6 +2746,10 @@ fn normalize_path(s: &str) -> String {
 /// path) can appear here, so groups are warnings to verify, never
 /// proof that a record must be deleted.
 pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
+    // One batch redactor over *all* devices: a group member
+    // quoting a non-member peer's serial/MAC must redact too,
+    // not just members' own sensitive values.
+    let batch = crate::devices_redactor(devices.iter());
     let mut groups = Vec::new();
     let mut collect = |reason: DuplicateReason,
                        key: String,
@@ -2417,9 +2759,6 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
         if indices.len() < 2 {
             return;
         }
-        // One group redactor, one scan per field: folding every
-        // member over every name was O(group^2) redact calls.
-        let batch = crate::devices_redactor(indices.iter().map(|i| &devices[*i]));
         let key = batch.redact(&key);
         let explanation = batch.redact(&explanation);
         groups.push(DuplicateGroup {
@@ -2447,8 +2786,11 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
 
     let mut by_id: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut by_path: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    let mut by_bus_location: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    let mut by_name_category: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    // Tuple keys, never separator-joined strings: bus "a|b" +
+    // location "c" must not collide with bus "a" + location
+    // "b|c" (separator injection).
+    let mut by_bus_location: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    let mut by_name_category: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
     for (i, d) in devices.iter().enumerate() {
         if !d.id.trim().is_empty() {
             // Cap map-key size: a crafted mega-id groups by
@@ -2480,14 +2822,14 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
             )
         {
             by_bus_location
-                .entry(format!("{}|{}", normalize_key(&d.bus), location))
+                .entry((normalize_key(&d.bus), location))
                 .or_default()
                 .push(i);
         }
         let name = normalize_key(&d.name);
         if !name.is_empty() {
             by_name_category
-                .entry(format!("{}|{}", d.category.short_label(), name))
+                .entry((d.category.short_label().to_string(), name))
                 .or_default()
                 .push(i);
         }
@@ -2515,7 +2857,8 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
             ),
         );
     }
-    for (key, indices) in by_bus_location {
+    for ((bus, location), indices) in by_bus_location {
+        let key = format!("{bus}|{location}");
         collect(
             DuplicateReason::SameBusLocation,
             key.clone(),
@@ -2526,7 +2869,8 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
             ),
         );
     }
-    for (key, indices) in by_name_category {
+    for ((category, name), indices) in by_name_category {
+        let key = format!("{category}|{name}");
         let mut statuses: Vec<Status> = indices.iter().map(|i| devices[*i].status).collect();
         statuses.sort_by_key(|s| s.short_label());
         statuses.dedup();
@@ -2589,9 +2933,32 @@ pub struct RemediationPlan {
     pub headline: String,
 }
 
-fn kind_for_assessment(a: &ProblemAssessment) -> Option<RemediationKind> {
+/// Remediation kind is status-aware, not just code-driven:
+/// a NoDriver device needs a driver installed whatever code was
+/// reported alongside, a Disabled device needs enabling, and a
+/// Working device whose evidence contradicts it needs
+/// investigation first, not the code's usual fix.
+fn kind_for_assessment(a: &ProblemAssessment, d: &Device) -> Option<RemediationKind> {
     if a.severity == Severity::Ok {
         return None;
+    }
+    match d.status {
+        Status::NoDriver if !driver_not_applicable(d) => {
+            return Some(RemediationKind::InstallDriver);
+        }
+        // Firmware-disabled (code 29) cannot be OS-enabled; it
+        // falls through to investigation below.
+        Status::Disabled if a.code != Some(29) => {
+            return Some(RemediationKind::EnableDevice);
+        }
+        Status::Working
+            if (a.code.is_some_and(|c| c != 0) && a.source == AssessmentSource::Reported)
+                || evidence(d).negative_presence
+                || problem_evidence_ambiguous(d) =>
+        {
+            return Some(RemediationKind::Investigate);
+        }
+        _ => {}
     }
     if let Some(info) = a.lookup().and_then(|l| l.info()) {
         return Some(match info.usual_fix {
@@ -2613,15 +2980,38 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
     let batch = crate::devices_redactor(devices.iter());
     let batch_name = |d: &Device| batch.redact(&crate::sanitize_untrusted(&d.name, 256));
     let batch_id = |d: &Device| crate::sanitize_untrusted(&batch.redact_id(&d.id), 512);
+    // Dedup/affected identity keys are length+128-bit hashes of
+    // the raw id: cloning the raw id into every step, the dedup
+    // map and the affected set retained win serials and cloned
+    // mega-ids several times over.
+    fn raw_key(id: &str) -> String {
+        let (mut h1, mut h2) = (0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64);
+        for b in id.bytes() {
+            h1 = (h1 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = (h2 ^ u64::from(b).rotate_left(23)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("\u{0}id-{}-{h1:016x}{h2:016x}", id.len())
+    }
     let mut steps: Vec<(PlanStep, String, Vec<String>)> = Vec::new();
     for (di, d) in devices.iter().enumerate() {
         let raw_id = if d.id.is_empty() {
             format!("\u{0}empty-{di}")
         } else {
-            d.id.clone()
+            raw_key(&d.id)
         };
         let a = assess_device(d);
-        if let Some(kind) = kind_for_assessment(&a) {
+        // An unsigned driver is an install-a-signed-driver step,
+        // not a generic investigation. When it is the assessment's
+        // whole verdict the signed step below supersedes the
+        // generic step; alongside another verdict (disabled,
+        // ambiguous codes, ...) both steps survive, mirroring the
+        // restart-required step below.
+        let kind = kind_for_assessment(&a, d);
+        let unsigned_step = driver_unsigned(d) && kind != Some(RemediationKind::InstallDriver);
+        let superseded = unsigned_step
+            && kind == Some(RemediationKind::Investigate)
+            && a.headline.to_ascii_lowercase().contains("signature");
+        if let Some(kind) = kind.filter(|_| !superseded) {
             steps.push((
                 PlanStep {
                     kind,
@@ -2646,8 +3036,19 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
         // A restart-required flag on an otherwise-handled device is
         // its own step (e.g. driver installed, reboot pending);
         // dedup below merges it when it is already the main step.
-        if restart_required(d) && kind_for_assessment(&a) != Some(RemediationKind::RestartRequired)
-        {
+        if unsigned_step {
+            steps.push((PlanStep {
+                kind: RemediationKind::InstallDriver,
+                device_id: Some(batch_id(d)),
+                device_name: Some(batch_name(d)),
+                severity: Severity::Warning,
+                title: format!("Install signed driver: {}", batch_name(d)),
+                detail: "Device properties say the bound driver is unsigned; install a signed driver from the manufacturer. Do not disable signature enforcement permanently.".into(),
+                code: None,
+                source: AssessmentSource::Inferred,
+            }, raw_id.clone(), vec![raw_id.clone()]));
+        }
+        if restart_required(d) && kind != Some(RemediationKind::RestartRequired) {
             steps.push((PlanStep {
                 kind: RemediationKind::RestartRequired,
                 device_id: Some(batch_id(d)),
@@ -2681,7 +3082,7 @@ pub fn remediation_plan(devices: &[Device]) -> RemediationPlan {
                     if devices[i].id.is_empty() {
                         format!("\u{0}empty-{i}")
                     } else {
-                        devices[i].id.clone()
+                        raw_key(&devices[i].id)
                     }
                 })
                 .collect(),
@@ -3712,5 +4113,347 @@ mod devmgr6_tests {
         let cur2 = DriverSnapshot::new(Some("1.0"), None, Some(true), None);
         let plan = plan_driver_change(&cur2, &cand, DriverChangeOptions::default());
         assert_eq!(plan.verdict, PlanVerdict::ProceedWithCaution, "{plan:?}");
+    }
+}
+
+#[cfg(test)]
+mod flag_composition_tests {
+    use super::*;
+    fn dev(status: Status, props: Vec<(&str, &str)>) -> Device {
+        Device {
+            id: "pci:1".into(),
+            name: "Dev".into(),
+            category: Category::Network,
+            status,
+            manufacturer: Some("Acme".into()),
+            driver: Some("drv".into()),
+            bus: "pci".into(),
+            location: "slot".into(),
+            sysfs_path: None,
+            properties: props
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn code_zero_composes_restart_unsigned_presence() {
+        let a = assess_device(&dev(
+            Status::Working,
+            vec![
+                ("Problem code", "0"),
+                ("Restart required", "yes"),
+                ("Driver signed", "no"),
+                ("Present", "no"),
+            ],
+        ));
+        assert_eq!(a.severity, Severity::Warning);
+        assert!(a.headline.contains("unsigned"), "{}", a.headline);
+        assert!(a.headline.contains("presence"), "{}", a.headline);
+        assert!(a.remediation.iter().any(|s| s.contains("signed driver")));
+        assert!(a.remediation.iter().any(|s| s.contains("Refresh")));
+    }
+
+    #[test]
+    fn missing_driver_does_not_mask_presence_conflict() {
+        let mut device = dev(Status::Working, vec![("Connected", "no")]);
+        device.driver = None;
+        let a = assess_device(&device);
+        // Presence conflict is Warning; missing-driver alone is Info.
+        assert_eq!(a.severity, Severity::Warning);
+        assert!(a.headline.contains("presence"), "{}", a.headline);
+        assert!(
+            a.headline.contains("evidence is missing"),
+            "{}",
+            a.explanation
+        );
+    }
+
+    #[test]
+    fn ambiguous_codes_compose_unsigned_and_restart() {
+        let a = assess_device(&dev(
+            Status::Working,
+            vec![
+                ("Problem code", "43"),
+                ("Error code", "10"),
+                ("Driver signed", "no"),
+                ("Restart required", "yes"),
+            ],
+        ));
+        assert_eq!(a.severity, Severity::Warning);
+        for needle in ["Conflicting", "unsigned", "restart required"] {
+            assert!(a.headline.contains(needle), "{needle}: {}", a.headline);
+        }
+    }
+
+    #[test]
+    fn reported_code_composes_unsigned() {
+        let a = assess_device(&dev(
+            Status::Unknown,
+            vec![("Problem code", "43"), ("Driver signed", "no")],
+        ));
+        assert!(a.headline.contains("unsigned"), "{}", a.headline);
+        assert!(a.remediation.iter().any(|s| s.contains("signed driver")));
+    }
+
+    #[test]
+    fn placeholder_manufacturer_is_missing_evidence() {
+        for mfr in ["n/a", "null", "-", "not installed"] {
+            let mut device = dev(Status::Working, vec![]);
+            device.manufacturer = Some(mfr.into());
+            let a = assess_device(&device);
+            assert_eq!(a.severity, Severity::Info, "{mfr}");
+            assert!(a.headline.contains("manufacturer"), "{mfr}: {}", a.headline);
+        }
+    }
+
+    #[test]
+    fn remediation_plan_unsigned_gets_signed_driver_step() {
+        // Sole verdict: install-signed supersedes generic investigate.
+        let plan = remediation_plan(&[dev(Status::Working, vec![("Driver signed", "no")])]);
+        assert_eq!(plan.counts.install_driver, 1, "{plan:?}");
+        assert_eq!(plan.counts.investigate, 0, "{plan:?}");
+        assert!(plan.steps[0].title.contains("Install signed driver"));
+        // Alongside a disabled verdict both steps survive.
+        let plan = remediation_plan(&[dev(Status::Disabled, vec![("Driver signed", "no")])]);
+        assert_eq!(plan.counts.enable, 1, "{plan:?}");
+        assert_eq!(plan.counts.install_driver, 1, "{plan:?}");
+    }
+}
+
+#[cfg(test)]
+mod depth_audit_tests {
+    use super::*;
+
+    fn dev(id: &str, status: Status, props: Vec<(String, String)>) -> Device {
+        Device {
+            id: id.into(),
+            name: "Device".into(),
+            category: Category::Network,
+            status,
+            manufacturer: Some("Acme".into()),
+            driver: Some("drv".into()),
+            bus: "pci".into(),
+            location: "slot".into(),
+            sysfs_path: None,
+            properties: props,
+        }
+    }
+
+    #[test]
+    fn mega_property_values_do_not_mint_or_hide_evidence() {
+        // Mega problem-code / signature / presence values are
+        // garbage/uncertain evidence, never a parsed code or a
+        // confident working verdict, and are not copied whole.
+        let d = dev(
+            "pci:1",
+            Status::Working,
+            vec![
+                ("Problem code".into(), "9".repeat(100_000)),
+                ("Driver signed".into(), "x".repeat(100_000)),
+                ("Connected".into(), "y".repeat(100_000)),
+            ],
+        );
+        assert_eq!(reported_problem_code(&d), None);
+        let a = assess_device(&d);
+        assert_ne!(a.severity, Severity::Ok, "{a:?}");
+        assert!(a.headline.len() < 512 && a.explanation.len() < 1024);
+        // Canonical spellings still parse.
+        let ok = dev(
+            "pci:2",
+            Status::Unknown,
+            vec![("Problem code".into(), "28 (drivers not installed)".into())],
+        );
+        assert_eq!(reported_problem_code(&ok), Some(28));
+        let unsigned = dev(
+            "pci:3",
+            Status::Working,
+            vec![("Driver signed".into(), "Unsigned".into())],
+        );
+        assert_eq!(assess_device(&unsigned).severity, Severity::Warning);
+    }
+
+    #[test]
+    fn version_and_provider_inputs_are_bounded() {
+        assert!(DriverVersion::parse(&format!("{}1.2", " ".repeat(1_000))).is_none());
+        assert!(DriverVersion::parse(" 1.2 ").is_some());
+        let snap = DriverSnapshot::new(
+            Some("1.2"),
+            None,
+            Some(true),
+            Some(&format!("{}Acme", " ".repeat(100_000))),
+        );
+        // Over-long padding is not silently repaired into a provider.
+        assert_eq!(snap.provider, None);
+        let snap = DriverSnapshot::new(Some("1.2"), None, Some(true), Some("  Acme  "));
+        assert_eq!(snap.provider.as_deref(), Some("Acme"));
+    }
+
+    #[test]
+    fn remediation_mega_ids_dedup_without_raw_retention() {
+        let id = format!("win:USB\\VID_1\\{}", "S".repeat(5_000));
+        let a = dev(&id, Status::NoDriver, vec![]);
+        let b = dev(&id, Status::NoDriver, vec![]);
+        let plan = remediation_plan(&[a, b]);
+        // Same raw identity: one affected device, displayed ids
+        // capped and serial-free.
+        assert_eq!(plan.counts.affected_devices, 1, "{plan:?}");
+        assert!(!format!("{plan:?}").contains(&"S".repeat(64)));
+        for step in &plan.steps {
+            if let Some(sid) = &step.device_id {
+                assert!(sid.chars().count() <= 512);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    fn dev(status: Status, props: Vec<(&str, &str)>) -> Device {
+        Device {
+            id: "pci:1".into(),
+            name: "Dev".into(),
+            category: Category::Network,
+            status,
+            manufacturer: Some("Acme".into()),
+            driver: Some("drv".into()),
+            bus: "pci".into(),
+            location: "slot".into(),
+            sysfs_path: None,
+            properties: props
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn near_miss_evidence_keys_are_uncertain() {
+        for key in [
+            "Problem code ",
+            " Problem code",
+            "Pr\u{43e}blem code",
+            "Problem-code",
+            "Restart required ",
+            "Driver signed\u{200b}",
+            "Present ",
+        ] {
+            let d = dev(Status::Working, vec![(key, "28")]);
+            // Not repaired into a reported code, not ignored
+            // into an unqualified Working either.
+            assert_eq!(reported_problem_code(&d), None, "{key:?}");
+            let a = assess_device(&d);
+            assert_eq!(a.severity, Severity::Info, "{key:?}: {a:?}");
+            assert_ne!(a.headline, "Working properly", "{key:?}");
+        }
+        // Canonical spelling still works.
+        let d = dev(Status::Unknown, vec![("Problem code", "28")]);
+        assert_eq!(reported_problem_code(&d), Some(28));
+    }
+
+    #[test]
+    fn error_code_hresult_is_not_cm_prob() {
+        for v in ["0x80070005", "2147942405", "-2147024891", "0x80004005"] {
+            let d = dev(Status::Working, vec![("Error code", v)]);
+            assert_eq!(reported_problem_code(&d), None, "{v}");
+            let a = assess_device(&d);
+            assert_eq!(a.code, None, "{v}: {a:?}");
+            assert_eq!(a.severity, Severity::Info, "{v}: {a:?}");
+        }
+        // HRESULT alongside a canonical code: no conflict, the
+        // canonical code stands, uncertainty is disclosed.
+        let d = dev(
+            Status::Unknown,
+            vec![("Problem code", "28"), ("Error code", "0x80070005")],
+        );
+        assert_eq!(reported_problem_code(&d), Some(28));
+        assert!(!problem_evidence_ambiguous(&d));
+        // Small parseable Error code still conflicts as before.
+        let d = dev(
+            Status::Unknown,
+            vec![("Problem code", "28"), ("Error code", "10")],
+        );
+        assert_eq!(reported_problem_code(&d), None);
+        assert!(problem_evidence_ambiguous(&d));
+    }
+
+    #[test]
+    fn parenthetical_contradiction_refused() {
+        for v in [
+            "28 (device is working properly)",
+            "0 (drivers not installed)",
+            "43 (drivers not installed)",
+            "28 (CM_PROB_DISABLED)",
+            "22 (device is enabled)",
+            "10 (restart required)",
+        ] {
+            let d = dev(Status::Unknown, vec![("Problem code", v)]);
+            assert_eq!(reported_problem_code(&d), None, "{v}");
+        }
+        for (v, code) in [
+            ("28 (drivers not installed)", 28),
+            ("0 (no problem)", 0),
+            ("22 (device is disabled)", 22),
+            ("14 (restart required)", 14),
+            ("28 (CM_PROB_FAILED_INSTALL)", 28),
+        ] {
+            let d = dev(Status::Unknown, vec![("Problem code", v)]);
+            assert_eq!(reported_problem_code(&d), Some(code), "{v}");
+        }
+    }
+
+    #[test]
+    fn remediation_kind_is_status_aware() {
+        // NoDriver + restart code: install, not restart.
+        let plan = remediation_plan(&[dev(Status::NoDriver, vec![("Problem code", "14")])]);
+        assert_eq!(plan.counts.install_driver, 1, "{plan:?}");
+        assert_eq!(plan.counts.restart_required, 0, "{plan:?}");
+        // Disabled + reinstall code: enable, not install.
+        let plan = remediation_plan(&[dev(Status::Disabled, vec![("Problem code", "28")])]);
+        assert_eq!(plan.counts.enable, 1, "{plan:?}");
+        assert_eq!(plan.counts.install_driver, 0, "{plan:?}");
+        // Working + reported code contradiction: investigate.
+        let plan = remediation_plan(&[dev(Status::Working, vec![("Problem code", "28")])]);
+        assert_eq!(plan.counts.investigate, 1, "{plan:?}");
+        assert_eq!(plan.counts.install_driver, 0, "{plan:?}");
+        // Firmware-disabled cannot be OS-enabled: investigate.
+        let plan = remediation_plan(&[dev(Status::Disabled, vec![("Hardware disabled", "true")])]);
+        assert_eq!(plan.counts.enable, 0, "{plan:?}");
+        assert_eq!(plan.counts.investigate, 1, "{plan:?}");
+    }
+
+    #[test]
+    fn duplicates_tuple_keys_and_batch_redactor() {
+        // Separator injection: distinct tuples, no group.
+        let mut a = dev(Status::Working, vec![]);
+        a.id = "a:1".into();
+        a.name = "Alpha".into();
+        a.bus = "a|b".into();
+        a.location = "c".into();
+        let mut b = dev(Status::Working, vec![]);
+        b.id = "b:1".into();
+        b.name = "Beta".into();
+        b.category = Category::Usb;
+        b.bus = "a".into();
+        b.location = "b|c".into();
+        assert!(find_duplicates(&[a, b]).is_empty());
+        // Batch redactor covers non-member peers: group members
+        // quoting a peer's serial redact it.
+        let mut m1 = dev(Status::Working, vec![]);
+        m1.id = "dup".into();
+        m1.name = "Widget PEERSECRET9".into();
+        let mut m2 = m1.clone();
+        m2.location = "other slot".into();
+        let mut peer = dev(Status::Working, vec![("Serial Number", "PEERSECRET9")]);
+        peer.id = "peer:1".into();
+        peer.name = "Peer".into();
+        peer.bus = "usb".into();
+        peer.location = "port 9".into();
+        let groups = find_duplicates(&[m1, m2, peer]);
+        assert!(!groups.is_empty());
+        assert!(!format!("{groups:?}").contains("PEERSECRET9"), "{groups:?}");
     }
 }

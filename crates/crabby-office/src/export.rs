@@ -38,7 +38,7 @@
 //! grid (column XFD / row 1048576) are dropped, and characters
 //! XML 1.0 cannot represent are stripped.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crabby_core::ZipWriter;
 
@@ -565,10 +565,41 @@ pub fn export_docx(doc: &Document) -> Vec<u8> {
 
 // ---------------- XLSX ----------------
 
+/// Claim `base` (or its first free `candidate(base, n)`
+/// suffix form, n from 2) against the folded used-name
+/// set. Scanning the used list per candidate -- and
+/// restarting the suffix search at 2 for every duplicate
+/// base -- was quadratic in the sheet count for
+/// many-same-name workbooks. The per-base suffix hint
+/// only skips candidates already found occupied (names
+/// are never freed), so the claimed name is exactly the
+/// one the old scan picked.
+fn claim_sheet_name(
+    base: &str,
+    used: &mut HashSet<String>,
+    next_suffix: &mut HashMap<String, u32>,
+    candidate: impl Fn(&str, u32) -> String,
+) -> String {
+    if used.insert(base.to_ascii_lowercase()) {
+        return base.to_string();
+    }
+    let folded_base = base.to_ascii_lowercase();
+    let mut n = next_suffix.get(&folded_base).copied().unwrap_or(2);
+    loop {
+        let name = candidate(base, n);
+        n += 1;
+        if used.insert(name.to_ascii_lowercase()) {
+            next_suffix.insert(folded_base, n);
+            return name;
+        }
+    }
+}
+
 /// Excel sheet names: at most 31 chars, none of `[]:*?/\`,
 /// not blank, unique case-insensitively within the workbook.
 fn sheet_names(sheets: &[Sheet]) -> Vec<String> {
-    let mut used: Vec<String> = Vec::new();
+    let mut used: HashSet<String> = HashSet::new();
+    let mut next_suffix: HashMap<String, u32> = HashMap::new();
     let mut names = Vec::with_capacity(sheets.len());
     for (i, sheet) in sheets.iter().enumerate() {
         let cleaned: String = sheet
@@ -601,15 +632,11 @@ fn sheet_names(sheets: &[Sheet]) -> Vec<String> {
         if base.is_empty() || base.eq_ignore_ascii_case("History") {
             base = format!("Sheet{}", i + 1);
         }
-        let mut name = base.clone();
-        let mut n = 2;
-        while used.iter().any(|u| u.eq_ignore_ascii_case(&name)) {
+        let name = claim_sheet_name(&base, &mut used, &mut next_suffix, |base, n| {
             let suffix = format!(" ({n})");
             let keep = 31usize.saturating_sub(suffix.chars().count());
-            name = format!("{}{suffix}", base.chars().take(keep).collect::<String>());
-            n += 1;
-        }
-        used.push(name.clone());
+            format!("{}{suffix}", base.chars().take(keep).collect::<String>())
+        });
         names.push(name);
     }
     names
@@ -626,26 +653,67 @@ fn num_fmt_id(fmt: NumFmt) -> u32 {
     }
 }
 
-/// Deduplicated style tables for `xl/styles.xml`.
+/// Intern `key` in a deduplicated style table: first
+/// insertion order (hence every emitted style id) is exactly
+/// what the old linear `position` scan produced, but lookup
+/// is hashed instead of rescanning the table per cell --
+/// with many distinct colours/formats that scan was
+/// quadratic in the formatted-cell count.
+fn intern_style<K: Eq + std::hash::Hash + Clone>(
+    table: &mut Vec<K>,
+    index: &mut HashMap<K, usize>,
+    key: K,
+) -> usize {
+    match index.get(&key) {
+        Some(&i) => i,
+        None => {
+            let i = table.len();
+            index.insert(key.clone(), i);
+            table.push(key);
+            i
+        }
+    }
+}
+
+/// Hashable spelling of a `CfStyle` (the model type carries
+/// no `Hash` derive): every field, in order.
+type CfStyleKey = (Option<u32>, Option<u32>, Option<bool>, Option<bool>);
+
+fn cf_style_key(style: &CfStyle) -> CfStyleKey {
+    (style.fill, style.ink, style.bold, style.italic)
+}
+
+/// Deduplicated style tables for `xl/styles.xml`, each with
+/// a hash index mirroring the table (see `intern_style`).
 #[derive(Default)]
 struct XlsxStyles {
     fonts: Vec<(bool, bool, Option<u32>)>,
+    font_index: HashMap<(bool, bool, Option<u32>), usize>,
     fills: Vec<Option<u32>>,
+    fill_index: HashMap<u32, usize>,
     xfs: Vec<(u32, usize, usize, bool)>, // numFmtId, fontId, fillId, align_right
+    xf_index: HashMap<(u32, usize, usize, bool), usize>,
     /// Differential formats: colour filters (Leap-18, with a
     /// sentinel preserving explicit no-fill/automatic) and
     /// conditional formatting (Leap-20, sentinel `None`).
     dxfs: Vec<(CfStyle, Option<(Option<u32>, bool)>)>,
+    dxf_index: HashMap<(CfStyleKey, Option<(Option<u32>, bool)>), usize>,
 }
 
 impl XlsxStyles {
     fn new() -> Self {
-        // Fills 0 and 1 are reserved (none / gray125).
+        // Fills 0 and 1 are reserved (none / gray125); they
+        // hold no colour, so the fill index starts empty and
+        // the first real fill still lands at id 2.
         Self {
             fonts: vec![(false, false, None)],
+            font_index: HashMap::from([((false, false, None), 0)]),
             fills: vec![None, None],
+            fill_index: HashMap::new(),
             xfs: vec![(0, 0, 0, false)],
+            xf_index: HashMap::from([((0, 0, 0, false), 0)]),
             dxfs: Vec::new(),
+            dxf_index: HashMap::new(),
         }
     }
 
@@ -675,32 +743,30 @@ impl XlsxStyles {
     }
 
     fn dxf_entry(&mut self, style: CfStyle, sentinel: Option<(Option<u32>, bool)>) -> usize {
-        let entry = (style, sentinel);
-        match self.dxfs.iter().position(|d| *d == entry) {
-            Some(i) => i,
+        let key = (cf_style_key(&style), sentinel);
+        match self.dxf_index.get(&key) {
+            Some(&i) => i,
             None => {
-                self.dxfs.push(entry);
-                self.dxfs.len() - 1
+                let i = self.dxfs.len();
+                self.dxf_index.insert(key, i);
+                self.dxfs.push((style, sentinel));
+                i
             }
         }
     }
 
     fn xf_index(&mut self, format: &CellFormat) -> usize {
         let font = (format.bold, format.italic, format.ink);
-        let font_id = match self.fonts.iter().position(|f| *f == font) {
-            Some(i) => i,
-            None => {
-                self.fonts.push(font);
-                self.fonts.len() - 1
-            }
-        };
+        let font_id = intern_style(&mut self.fonts, &mut self.font_index, font);
         let fill_id = match format.fill {
             None => 0,
-            Some(color) => match self.fills.iter().position(|f| *f == Some(color)) {
-                Some(i) => i,
+            Some(color) => match self.fill_index.get(&color) {
+                Some(&i) => i,
                 None => {
+                    let i = self.fills.len();
+                    self.fill_index.insert(color, i);
                     self.fills.push(Some(color));
-                    self.fills.len() - 1
+                    i
                 }
             },
         };
@@ -710,13 +776,7 @@ impl XlsxStyles {
             fill_id,
             format.align_right,
         );
-        match self.xfs.iter().position(|x| *x == xf) {
-            Some(i) => i,
-            None => {
-                self.xfs.push(xf);
-                self.xfs.len() - 1
-            }
-        }
+        intern_style(&mut self.xfs, &mut self.xf_index, xf)
     }
 
     fn xml(&self) -> String {
@@ -909,15 +969,6 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
     // here would make the whole workbook invalid to Excel.
     let mut merges = sanitize_merges(sheet.merges());
     merges.sort_by_key(|(a, _)| (a.row, a.col));
-    let covered = |addr: CellAddr| {
-        merges.iter().any(|(a, b)| {
-            addr != *a
-                && addr.col >= a.col
-                && addr.col <= b.col
-                && addr.row >= a.row
-                && addr.row <= b.row
-        })
-    };
     let mut cells: Vec<(CellAddr, &crate::sheet::Cell)> = sheet
         .cells
         .iter()
@@ -925,6 +976,38 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
         .map(|(addr, cell)| (*addr, cell))
         .collect();
     cells.sort_by_key(|(addr, _)| (addr.row, addr.col));
+    // Covered-by-a-merge flags in one sweep (cells and
+    // merges both in row order; active merges are
+    // column-disjoint because sanitized merges never
+    // overlap, so a predecessor lookup decides), instead
+    // of rescanning every merge per cell -- quadratic on
+    // merge-heavy sheets at export.
+    let covered_flags: Vec<bool> = {
+        let mut active: BTreeMap<(u32, u32), (u32, CellAddr)> = BTreeMap::new();
+        let mut ends: Vec<(u32, u32, u32)> =
+            merges.iter().map(|(a, b)| (b.row, a.col, a.row)).collect();
+        ends.sort_unstable();
+        let mut next = 0;
+        let mut ending = 0;
+        cells
+            .iter()
+            .map(|(addr, _)| {
+                while next < merges.len() && merges[next].0.row <= addr.row {
+                    let (a, b) = merges[next];
+                    active.insert((a.col, a.row), (b.col, a));
+                    next += 1;
+                }
+                while ending < ends.len() && ends[ending].0 < addr.row {
+                    active.remove(&(ends[ending].1, ends[ending].2));
+                    ending += 1;
+                }
+                active
+                    .range(..=(addr.col, u32::MAX))
+                    .next_back()
+                    .is_some_and(|(_, (hi_col, anchor))| addr.col <= *hi_col && addr != anchor)
+            })
+            .collect()
+    };
 
     let mut out = format!(
         "{XML_DECL}<worksheet \
@@ -992,7 +1075,7 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
     }
     out.push_str("<sheetData>");
     let mut current_row: Option<u32> = None;
-    for (addr, cell) in &cells {
+    for ((addr, cell), is_covered) in cells.iter().zip(&covered_flags) {
         if current_row != Some(addr.row) {
             if current_row.is_some() {
                 out.push_str("</row>");
@@ -1006,7 +1089,7 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
         }
         let xf = styles.xf_index(&cell.format);
         let value = sheet.value(*addr);
-        if covered(*addr) {
+        if *is_covered {
             // Only the merge anchor carries a value in Excel;
             // covered cells keep formatting only.
             if xf != 0 {
@@ -1068,10 +1151,14 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
         }
         out.push_str("</mergeCells>");
     }
-    if let Some(f) = &sheet.filter {
+    if let Some(f) = sheet.filter.as_ref().filter(|f| f.in_grid()) {
         // CT_Worksheet: autoFilter follows mergeCells.
         out.push_str(&format!("<autoFilter ref=\"{}\">", f.reference()));
-        for (col, column) in &f.criteria {
+        for (col, column) in f
+            .criteria
+            .iter()
+            .filter(|(col, _)| **col >= f.lo.col && **col <= f.hi.col)
+        {
             if let Some(top) = &column.top {
                 out.push_str(&format!(
                     "<filterColumn colId=\"{}\"><top10 top=\"{}\" percent=\"{}\" val=\"{}\"/></filterColumn>",
@@ -1468,16 +1555,18 @@ fn dv_date_operand(text: &str) -> String {
             parts[1].parse::<u32>(),
             parts[2].parse::<u32>(),
         ) {
-            // Days from civil (Howard Hinnant's algorithm),
-            // then offset to the Excel 1900 system (serial 1 =
-            // 1900-01-01, with the fictitious 1900-02-29).
-            let yy = if m <= 2 { y - 1 } else { y };
-            let era = yy.div_euclid(400);
-            let yoe = yy.rem_euclid(400);
-            let mp = ((m + 9) % 12) as i64;
-            let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
-            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-            let days = era * 146_097 + doe - 719_468; // since 1970-01-01
+            // Days from civil, then offset to the Excel 1900
+            // system (serial 1 = 1900-01-01, with the fictitious
+            // 1900-02-29). Preserve the legacy out-of-range month
+            // mapping (`mp = (m + 9) % 12`, year shifted only for
+            // `m <= 2`) while delegating the arithmetic: pick the
+            // canonical month with the same `mp`, and offset the
+            // year so foundation's own Jan/Feb shift lands on the
+            // same base year.
+            let mp = m.wrapping_add(9) % 12;
+            let canonical_month = if mp < 10 { mp + 3 } else { mp - 9 };
+            let canonical_year = y + i64::from(canonical_month <= 2) - i64::from(m <= 2);
+            let days = foundation::time::days_from_civil(canonical_year, canonical_month, d);
             let serial = days + 25_569; // 1970-01-01 = serial 25569
             if serial >= 1 {
                 return serial.to_string();
@@ -1881,7 +1970,8 @@ const ODF_NS: &str = "xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:offic
 /// ODF table names: none of `[]:*?/\`, not blank, unique
 /// case-insensitively. Unlike Excel there is no 31-char cap.
 fn ods_sheet_names(sheets: &[Sheet]) -> Vec<String> {
-    let mut used: Vec<String> = Vec::new();
+    let mut used: HashSet<String> = HashSet::new();
+    let mut next_suffix: HashMap<String, u32> = HashMap::new();
     let mut names = Vec::with_capacity(sheets.len());
     for (i, sheet) in sheets.iter().enumerate() {
         let cleaned: String = sheet
@@ -1899,13 +1989,9 @@ fn ods_sheet_names(sheets: &[Sheet]) -> Vec<String> {
         if base.is_empty() {
             base = format!("Sheet{}", i + 1);
         }
-        let mut name = base.clone();
-        let mut n = 2;
-        while used.iter().any(|u| u.eq_ignore_ascii_case(&name)) {
-            name = format!("{base} ({n})");
-            n += 1;
-        }
-        used.push(name.clone());
+        let name = claim_sheet_name(&base, &mut used, &mut next_suffix, |base, n| {
+            format!("{base} ({n})")
+        });
         names.push(name);
     }
     names
@@ -2320,8 +2406,25 @@ type OdsStyleMap = (String, String, String);
 #[derive(Default)]
 struct OdsStyles {
     cells: Vec<(CellFormat, Vec<OdsStyleMap>)>,
+    // Hash index over every CellFormat field (num_fmt by its
+    // distinct ECMA id) plus the style:map list; mirrors
+    // `cells` in first-insertion order (see `intern_style`).
+    cell_index: HashMap<
+        (
+            bool,
+            bool,
+            Option<u32>,
+            Option<u32>,
+            bool,
+            u32,
+            Vec<OdsStyleMap>,
+        ),
+        usize,
+    >,
     columns: Vec<String>,
+    column_index: HashMap<String, usize>,
     cf_styles: Vec<CfStyle>,
+    cf_index: HashMap<CfStyleKey, usize>,
 }
 
 impl OdsStyles {
@@ -2329,12 +2432,22 @@ impl OdsStyles {
         if *format == CellFormat::default() && maps.is_empty() {
             return None;
         }
-        let key = (*format, maps);
-        let idx = match self.cells.iter().position(|c| *c == key) {
-            Some(i) => i,
+        let key = (
+            format.bold,
+            format.italic,
+            format.fill,
+            format.ink,
+            format.align_right,
+            num_fmt_id(format.num_fmt),
+            maps.clone(),
+        );
+        let idx = match self.cell_index.get(&key) {
+            Some(&i) => i,
             None => {
-                self.cells.push(key);
-                self.cells.len() - 1
+                let i = self.cells.len();
+                self.cell_index.insert(key, i);
+                self.cells.push((*format, maps));
+                i
             }
         };
         Some(format!("ce{}", idx + 1))
@@ -2342,11 +2455,14 @@ impl OdsStyles {
 
     /// Applied style for a CF rule (`cfN`), deduplicated.
     fn cf_style(&mut self, style: &CfStyle) -> String {
-        let idx = match self.cf_styles.iter().position(|c| c == style) {
-            Some(i) => i,
+        let key = cf_style_key(style);
+        let idx = match self.cf_index.get(&key) {
+            Some(&i) => i,
             None => {
+                let i = self.cf_styles.len();
+                self.cf_index.insert(key, i);
                 self.cf_styles.push(*style);
-                self.cf_styles.len() - 1
+                i
             }
         };
         format!("cf{}", idx + 1)
@@ -2355,13 +2471,7 @@ impl OdsStyles {
     fn column_style(&mut self, px: f32) -> String {
         // Model widths are px at 96 dpi; ODF wants a length.
         let cm = format!("{:.3}cm", (px.clamp(16.0, 800.0) as f64) * 2.54 / 96.0);
-        let idx = match self.columns.iter().position(|w| *w == cm) {
-            Some(i) => i,
-            None => {
-                self.columns.push(cm);
-                self.columns.len() - 1
-            }
-        };
+        let idx = intern_style(&mut self.columns, &mut self.column_index, cm);
         format!("co{}", idx + 1)
     }
 
@@ -2546,7 +2656,8 @@ fn ods_error_xml(code: &str) -> (String, String) {
 const ODS_MATERIALISE_MAX_CELLS: u64 = 100_000;
 
 fn ods_range_cells(lo: CellAddr, hi: CellAddr) -> u64 {
-    u64::from(hi.col.abs_diff(lo.col) + 1) * u64::from(hi.row.abs_diff(lo.row) + 1)
+    // Widen before +1 (full-width abs_diff is u32::MAX).
+    (u64::from(hi.col.abs_diff(lo.col)) + 1).saturating_mul(u64::from(hi.row.abs_diff(lo.row)) + 1)
 }
 
 /// Sheet-qualified ODF address: `Data.A1`, `'My Sheet'.A1`.
@@ -3501,7 +3612,7 @@ fn ods_content_xml(sheets: &[Sheet], names: &[String]) -> String {
     let filtered: Vec<(&Sheet, &String)> = sheets
         .iter()
         .zip(names)
-        .filter(|(sh, _)| sh.filter.is_some())
+        .filter(|(sh, _)| sh.filter.as_ref().is_some_and(|f| f.in_grid()))
         .collect();
     if !filtered.is_empty() {
         db_ranges.push_str("<table:database-ranges>");
@@ -3517,7 +3628,11 @@ fn ods_content_xml(sheets: &[Sheet], names: &[String]) -> String {
             ));
             if !f.criteria.is_empty() {
                 db_ranges.push_str("<table:filter><table:filter-and>");
-                for (col, column) in &f.criteria {
+                for (col, column) in f
+                    .criteria
+                    .iter()
+                    .filter(|(col, _)| **col >= f.lo.col && **col <= f.hi.col)
+                {
                     let field = col - f.lo.col;
                     if let Some(top) = &column.top {
                         // ODF top/bottom values/percent
@@ -5015,8 +5130,11 @@ fn odp_y(v: f32) -> String {
 #[derive(Default)]
 struct OdpStyles {
     graphic: Vec<(Option<u32>, Option<u32>, u32)>,
+    graphic_index: HashMap<(Option<u32>, Option<u32>, u32), usize>,
     para: Vec<(TextAlign, u32, bool, Option<u32>)>,
+    para_index: HashMap<(TextAlign, u32, bool, Option<u32>), usize>,
     page: Vec<u32>,
+    page_index: HashMap<u32, usize>,
 }
 
 impl OdpStyles {
@@ -5026,13 +5144,7 @@ impl OdpStyles {
             stroke.map(|c| c & 0xFF_FFFF),
             stroke_w.clamp(0.25, 20.0).to_bits(),
         );
-        let idx = match self.graphic.iter().position(|k| *k == key) {
-            Some(i) => i,
-            None => {
-                self.graphic.push(key);
-                self.graphic.len() - 1
-            }
-        };
+        let idx = intern_style(&mut self.graphic, &mut self.graphic_index, key);
         format!("gr{}", idx + 1)
     }
 
@@ -5049,25 +5161,13 @@ impl OdpStyles {
             bold,
             ink.map(|c| c & 0xFF_FFFF),
         );
-        let idx = match self.para.iter().position(|k| *k == key) {
-            Some(i) => i,
-            None => {
-                self.para.push(key);
-                self.para.len() - 1
-            }
-        };
+        let idx = intern_style(&mut self.para, &mut self.para_index, key);
         format!("Pp{}", idx + 1)
     }
 
     fn page_style(&mut self, background: u32) -> String {
         let key = background & 0xFF_FFFF;
-        let idx = match self.page.iter().position(|c| *c == key) {
-            Some(i) => i,
-            None => {
-                self.page.push(key);
-                self.page.len() - 1
-            }
-        };
+        let idx = intern_style(&mut self.page, &mut self.page_index, key);
         format!("dp{}", idx + 1)
     }
 
@@ -5665,10 +5765,15 @@ fn odf_inline_text(text: &str) -> String {
 #[derive(Default)]
 struct OdtStyles {
     paras: Vec<(ParaStyle, Align, u8, String)>,
+    para_index: HashMap<(ParaStyle, Align, u8, String), usize>,
     texts: Vec<(bool, bool, bool, bool, String, Option<u32>)>,
+    text_index: HashMap<(bool, bool, bool, bool, String, Option<u32>), usize>,
     lists: Vec<[ListKind; 5]>,
+    list_index: HashMap<[ListKind; 5], usize>,
     columns: Vec<String>,
+    column_index: HashMap<String, usize>,
     cells: Vec<bool>,
+    cell_index: HashMap<bool, usize>,
 }
 
 impl OdtStyles {
@@ -5686,13 +5791,7 @@ impl OdtStyles {
             indent,
             odt_pt(para.space_after_pt.clamp(0.0, 72.0)),
         );
-        let idx = match self.paras.iter().position(|k| *k == key) {
-            Some(i) => i,
-            None => {
-                self.paras.push(key);
-                self.paras.len() - 1
-            }
-        };
+        let idx = intern_style(&mut self.paras, &mut self.para_index, key);
         format!("P{}", idx + 1)
     }
 
@@ -5705,46 +5804,22 @@ impl OdtStyles {
             odt_pt(style.size_pt.clamp(4.0, 96.0)),
             style.color.map(|c| c & 0xFF_FFFF),
         );
-        let idx = match self.texts.iter().position(|k| *k == key) {
-            Some(i) => i,
-            None => {
-                self.texts.push(key);
-                self.texts.len() - 1
-            }
-        };
+        let idx = intern_style(&mut self.texts, &mut self.text_index, key);
         format!("T{}", idx + 1)
     }
 
     fn list_style(&mut self, kinds: [ListKind; 5]) -> String {
-        let idx = match self.lists.iter().position(|k| *k == kinds) {
-            Some(i) => i,
-            None => {
-                self.lists.push(kinds);
-                self.lists.len() - 1
-            }
-        };
+        let idx = intern_style(&mut self.lists, &mut self.list_index, kinds);
         format!("L{}", idx + 1)
     }
 
     fn column_style(&mut self, width_cm: String) -> String {
-        let idx = match self.columns.iter().position(|w| *w == width_cm) {
-            Some(i) => i,
-            None => {
-                self.columns.push(width_cm);
-                self.columns.len() - 1
-            }
-        };
+        let idx = intern_style(&mut self.columns, &mut self.column_index, width_cm);
         format!("Co{}", idx + 1)
     }
 
     fn cell_style(&mut self, header: bool) -> String {
-        let idx = match self.cells.iter().position(|h| *h == header) {
-            Some(i) => i,
-            None => {
-                self.cells.push(header);
-                self.cells.len() - 1
-            }
-        };
+        let idx = intern_style(&mut self.cells, &mut self.cell_index, header);
         format!("Ce{}", idx + 1)
     }
 
@@ -6596,6 +6671,145 @@ mod tests {
     }
 
     #[test]
+    fn xlsx_many_merges_covered_sweep_keeps_neighbours() {
+        // Pinning for the covered-flag sweep: with merges
+        // stacked down the sheet, anchor values, the cells
+        // between merges and the cells right of each merge
+        // all survive export (expiry/predecessor mistakes
+        // would silently drop them as covered).
+        let mut sheet = Sheet::new("Stacked");
+        for r in 0..200u32 {
+            sheet.set(CellAddr::new(0, r * 2), &format!("anchor-{r}"));
+            sheet.set(CellAddr::new(2, r * 2), &format!("right-{r}"));
+            sheet.set(CellAddr::new(0, r * 2 + 1), &format!("between-{r}"));
+            assert!(sheet.merge_cells(CellAddr::new(0, r * 2), CellAddr::new(1, r * 2)));
+        }
+        let bytes = export_xlsx(&[sheet], 0);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(xml.contains("<mergeCells count=\"200\">"), "{xml}");
+        let shared = part(&bytes, "xl/sharedStrings.xml");
+        for r in [0, 1, 99, 199] {
+            for label in ["anchor", "right", "between"] {
+                assert!(
+                    shared.contains(&format!("{label}-{r}")),
+                    "{label}-{r} missing from shared strings"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn xlsx_multirow_merges_gap_cell_and_covered_values_absent() {
+        // Remy #2219 note pin: side-by-side multi-row merges
+        // with a one-column gap. Covered values must be absent
+        // from the package entirely (not just unreferenced),
+        // the gap column and the row below the merges must
+        // survive (predecessor + expiry paths of the sweep).
+        let mut sheet = Sheet::new("Gapped");
+        sheet.set(CellAddr::new(0, 0), "left-anchor");
+        sheet.set(CellAddr::new(1, 0), "covered-b1");
+        sheet.set(CellAddr::new(0, 1), "covered-a2");
+        sheet.set(CellAddr::new(1, 1), "covered-b2");
+        sheet.set(CellAddr::new(2, 0), "gap-c1");
+        sheet.set(CellAddr::new(2, 1), "gap-c2");
+        sheet.set(CellAddr::new(3, 0), "right-anchor");
+        sheet.set(CellAddr::new(4, 0), "covered-e1");
+        sheet.set(CellAddr::new(3, 1), "covered-d2");
+        sheet.set(CellAddr::new(4, 1), "covered-e2");
+        sheet.set(CellAddr::new(0, 2), "below-left");
+        sheet.set(CellAddr::new(3, 2), "below-right");
+        assert!(sheet.merge_cells(CellAddr::new(0, 0), CellAddr::new(1, 1)));
+        assert!(sheet.merge_cells(CellAddr::new(3, 0), CellAddr::new(4, 1)));
+        let bytes = export_xlsx(&[sheet], 0);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(
+            xml.contains(
+                "<mergeCells count=\"2\"><mergeCell ref=\"A1:B2\"/>\
+                 <mergeCell ref=\"D1:E2\"/></mergeCells>"
+            ),
+            "{xml}"
+        );
+        let shared = part(&bytes, "xl/sharedStrings.xml");
+        for kept in [
+            "left-anchor",
+            "right-anchor",
+            "gap-c1",
+            "gap-c2",
+            "below-left",
+            "below-right",
+        ] {
+            assert!(shared.contains(kept), "{kept} missing: {shared}");
+        }
+        for covered in [
+            "covered-b1",
+            "covered-a2",
+            "covered-b2",
+            "covered-e1",
+            "covered-d2",
+            "covered-e2",
+        ] {
+            assert!(
+                !shared.contains(covered) && !xml.contains(covered),
+                "{covered} leaked into the package"
+            );
+        }
+    }
+
+    #[test]
+    fn xlsx_and_ods_style_interning_keeps_first_insertion_ids() {
+        // Pinning for the hash-indexed style tables: many
+        // distinct fills intern once each in first-use order,
+        // a repeat reuses its id, and the reserved fills keep
+        // the first real fill at id 2.
+        let mut sheet = Sheet::new("Styled");
+        for i in 0..64u32 {
+            sheet.set(CellAddr::new(0, i), "x");
+            sheet.set_format(
+                CellAddr::new(0, i),
+                CellFormat {
+                    fill: Some(i),
+                    ..Default::default()
+                },
+            );
+        }
+        // Repeat of the first and last fills.
+        sheet.set(CellAddr::new(1, 0), "x");
+        sheet.set_format(
+            CellAddr::new(1, 0),
+            CellFormat {
+                fill: Some(0),
+                ..Default::default()
+            },
+        );
+        sheet.set(CellAddr::new(1, 1), "x");
+        sheet.set_format(
+            CellAddr::new(1, 1),
+            CellFormat {
+                fill: Some(63),
+                ..Default::default()
+            },
+        );
+        let bytes = export_xlsx(std::slice::from_ref(&sheet), 0);
+        let styles = part(&bytes, "xl/styles.xml");
+        assert!(styles.contains("<fills count=\"66\">"), "{styles}");
+        assert!(styles.contains("<cellXfs count=\"65\">"), "{styles}");
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        // Row-major interning: A1 (fill 0) is style 1 and B1
+        // repeats it; B2 (fill 63) is style 3 and A64, far
+        // below, repeats that same id.
+        assert!(xml.contains("<c r=\"A1\" s=\"1\""), "{xml}");
+        assert!(xml.contains("<c r=\"B1\" s=\"1\""), "{xml}");
+        assert!(xml.contains("<c r=\"B2\" s=\"3\""), "{xml}");
+        assert!(xml.contains("<c r=\"A64\" s=\"3\""), "{xml}");
+        // ODS cell styles intern the same way: 64 ceN styles,
+        // B1 reuses A1's ce1.
+        let ods = export_ods(&[sheet], 0);
+        let content = part(&ods, "content.xml");
+        assert!(content.contains("style:name=\"ce64\""), "{content}");
+        assert!(!content.contains("style:name=\"ce65\""), "{content}");
+    }
+
+    #[test]
     fn xlsx_defined_names_round_trip() {
         let mut sheet = Sheet::new("My Budget");
         sheet.set(CellAddr::new(0, 0), "10");
@@ -6642,6 +6856,82 @@ mod tests {
         let (back, _) = import_xlsx_bytes(&bytes).expect("reimport empty workbook");
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].name, "Sheet1");
+    }
+
+    #[test]
+    fn chief0541_sheet_name_claiming_suffixes_and_case() {
+        // Hash-set claiming with a per-base suffix hint:
+        // many same-base sheets get sequential suffixes, a
+        // literal "Data (2)" sheet occupies that suffix for
+        // later duplicates, and case variants collide.
+        let sheets = vec![
+            Sheet::new("Data"),
+            Sheet::new("Data (2)"),
+            Sheet::new("data"),
+            Sheet::new("DATA"),
+            Sheet::new("Data"),
+        ];
+        assert_eq!(
+            sheet_names(&sheets),
+            vec!["Data", "Data (2)", "data (3)", "DATA (4)", "Data (5)"]
+        );
+        assert_eq!(
+            ods_sheet_names(&sheets),
+            vec!["Data", "Data (2)", "data (3)", "DATA (4)", "Data (5)"]
+        );
+        // Long bases: suffix still fits the 31-char Excel cap.
+        let long = "A very long sheet name that exceeds";
+        let sheets: Vec<Sheet> = (0..12).map(|_| Sheet::new(long)).collect();
+        let names = sheet_names(&sheets);
+        assert!(names.iter().all(|n| n.chars().count() <= 31), "{names:?}");
+        let folded: std::collections::HashSet<String> =
+            names.iter().map(|n| n.to_ascii_lowercase()).collect();
+        assert_eq!(folded.len(), names.len(), "{names:?}");
+        assert!(names[11].ends_with(" (12)"), "{names:?}");
+    }
+
+    #[test]
+    fn chief0541_odp_odt_style_interning_ids_stable() {
+        // Hash-indexed style tables: first-insertion order
+        // (hence every emitted id) is unchanged and repeats
+        // reuse the first id.
+        let mut odp = OdpStyles::default();
+        assert_eq!(odp.graphic_style(Some(0x112233), None, 1.0), "gr1");
+        assert_eq!(odp.graphic_style(Some(0x445566), None, 1.0), "gr2");
+        assert_eq!(odp.graphic_style(Some(0x112233), None, 1.0), "gr1");
+        assert_eq!(odp.para_style(TextAlign::Left, 12.0, false, None), "Pp1");
+        assert_eq!(odp.para_style(TextAlign::Right, 12.0, false, None), "Pp2");
+        assert_eq!(odp.para_style(TextAlign::Left, 12.0, false, None), "Pp1");
+        assert_eq!(odp.page_style(0xABCDEF), "dp1");
+        assert_eq!(odp.page_style(0x123456), "dp2");
+        assert_eq!(odp.page_style(0xABCDEF), "dp1");
+
+        let mut odt = OdtStyles::default();
+        let para = Paragraph::styled("x", ParaStyle::Normal);
+        assert_eq!(odt.para_style(&para), "P1");
+        let mut centered = para.clone();
+        centered.align = Align::Center;
+        assert_eq!(odt.para_style(&centered), "P2");
+        assert_eq!(odt.para_style(&para), "P1");
+        assert_eq!(odt.text_style(&CharStyle::default()), "T1");
+        assert_eq!(
+            odt.text_style(&CharStyle {
+                bold: true,
+                ..Default::default()
+            }),
+            "T2"
+        );
+        assert_eq!(odt.text_style(&CharStyle::default()), "T1");
+        assert_eq!(
+            odt.list_style([ListKind::Bullet; 5]),
+            odt.list_style([ListKind::Bullet; 5])
+        );
+        assert_eq!(odt.column_style("3cm".into()), "Co1");
+        assert_eq!(odt.column_style("4cm".into()), "Co2");
+        assert_eq!(odt.column_style("3cm".into()), "Co1");
+        assert_eq!(odt.cell_style(true), "Ce1");
+        assert_eq!(odt.cell_style(false), "Ce2");
+        assert_eq!(odt.cell_style(true), "Ce1");
     }
 
     #[test]

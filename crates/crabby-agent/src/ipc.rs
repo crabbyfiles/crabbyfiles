@@ -68,14 +68,7 @@ pub fn request_json(
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for i in 0..a.len() {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
+    foundation::checksum::constant_time_eq(a, b)
 }
 
 /// Dispatch one parsed IPC request through the host gate.
@@ -275,19 +268,20 @@ pub fn read_token(dir: &std::path::Path) -> std::io::Result<String> {
             "token path is not a small regular file; refusing",
         ));
     }
-    // Open without following a swapped-in symlink, then judge
-    // the opened handle (not the path): a group/world-readable
+    // Open without following a swapped-in symlink and without
+    // blocking on a swapped-in FIFO/device, then judge the
+    // opened handle (not the path): a group/world-readable
     // credential is false-ready and refused.
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-        #[cfg(target_os = "macos")]
-        const O_NOFOLLOW: i32 = 0x0100;
-        #[cfg(not(target_os = "macos"))]
-        const O_NOFOLLOW: i32 = 0o400_000;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const FLAGS: i32 = 0o400_000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK (macOS/BSD)
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(O_NOFOLLOW)
+            .custom_flags(FLAGS)
             .open(&path)?;
         let opened = file.metadata()?;
         if !opened.is_file() || opened.len() > 4096 || opened.mode() & 0o077 != 0 {

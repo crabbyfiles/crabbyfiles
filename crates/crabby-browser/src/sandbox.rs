@@ -54,23 +54,87 @@ impl RendererPolicy {
     }
 }
 /// Site-isolation key: scheme + registrable domain (curated PSL).
+/// chief1111: parse properly -- the old split-on-':' keyed
+/// every IPv6 origin to "https://[", polluted the key with
+/// userinfo, and preserved scheme case. Opaque origins
+/// (file/data/about/blob/view-source/unparseable) key per-URL
+/// by hash so unrelated opaque documents never share a process,
+/// even when the parser yields a host (`file://server/...`).
 pub fn isolation_key(url: &str) -> String {
-    let scheme = url.split("://").next().unwrap_or("about");
-    let host = url
-        .split("://")
-        .nth(1)
-        .unwrap_or("")
-        .split(['/', ':', '?', '#'])
-        .next()
-        .unwrap_or("");
-    format!(
-        "{scheme}://{}",
-        crate::public_suffix::registrable_domain(host).unwrap_or_else(|| host.to_string())
-    )
+    match crate::url::parse_absolute(url) {
+        Some(parsed)
+            if !parsed.host.is_empty()
+                && !matches!(
+                    parsed.scheme.as_str(),
+                    "file" | "data" | "about" | "blob" | "view-source"
+                ) =>
+        {
+            let site = crate::public_suffix::registrable_domain(&parsed.host)
+                .unwrap_or_else(|| parsed.host.clone());
+            let site = if site.contains(':') {
+                format!("[{site}]")
+            } else {
+                site
+            };
+            format!("{}://{}", parsed.scheme, site)
+        }
+        _ => {
+            let digest = foundation::crypto::sha256(url.as_bytes());
+            let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+            format!("opaque://{hex}")
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_isolation_key_ipv6_userinfo_opaque() {
+        assert_ne!(
+            isolation_key("https://[2001:db8::1]/"),
+            isolation_key("https://[::1]/")
+        );
+        assert_eq!(
+            isolation_key("HTTPS://user:pass@www.example.com/a"),
+            "https://example.com"
+        );
+        assert_ne!(
+            isolation_key("file:///a.html"),
+            isolation_key("file:///b.html")
+        );
+        assert_ne!(
+            isolation_key("data:text/html,a"),
+            isolation_key("data:text/html,b")
+        );
+    }
+    #[test]
+    fn opaque_schemes_key_per_url_even_with_host() {
+        // Host-form opaque URLs must not share a process key just
+        // because the parser yields a non-empty host.
+        assert_ne!(
+            isolation_key("file://localhost/a.html"),
+            isolation_key("file://localhost/b.html")
+        );
+        assert_ne!(
+            isolation_key("file://server/share/a.html"),
+            isolation_key("file://server/share/b.html")
+        );
+        assert_ne!(
+            isolation_key("blob:https://example.com/11111111-1111-1111-1111-111111111111"),
+            isolation_key("blob:https://example.com/22222222-2222-2222-2222-222222222222")
+        );
+        assert_ne!(
+            isolation_key("view-source:https://example.com/a"),
+            isolation_key("view-source:https://example.com/b")
+        );
+        assert_ne!(isolation_key("about:blank"), isolation_key("about:srcdoc"));
+        // Tuple origins still key by site.
+        assert_eq!(
+            isolation_key("https://www.example.com/a"),
+            isolation_key("https://api.example.com/b")
+        );
+    }
     #[test]
     fn deny_by_default() {
         let p = RendererPolicy::for_origin("https://example.com");

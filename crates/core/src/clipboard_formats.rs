@@ -2320,7 +2320,7 @@ impl FileClipboardOffer {
 /// macOS filenames, URI list, and only then plain text (effect is
 /// lost, so it pastes as copy — the safe reading).
 pub fn best_file_clipboard_target<'a>(offered: &[&'a str]) -> Option<&'a str> {
-    for want in [
+    const WANTED: [&str; 11] = [
         "x-special/gnome-copied-files",
         CRABBY_CLIP_TARGET,
         "CF_HDROP",
@@ -2332,18 +2332,28 @@ pub fn best_file_clipboard_target<'a>(offered: &[&'a str]) -> Option<&'a str> {
         "text/plain",
         "TEXT",
         "STRING",
-    ] {
-        if let Some(found) = offered.iter().find(|o| {
-            o.split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .eq_ignore_ascii_case(want)
-        }) {
-            return Some(found);
+    ];
+    // One pass over the offered list (another app controls
+    // its length): the old loop rescanned it once per wanted
+    // target, re-splitting/trimming every entry each time.
+    // Best rank wins; first occurrence of that rank, exactly
+    // as the per-target `find` returned.
+    let mut best: Option<(usize, &'a str)> = None;
+    for offer in offered {
+        let essence = offer.split(';').next().unwrap_or("").trim();
+        if let Some(rank) = WANTED
+            .iter()
+            .position(|want| essence.eq_ignore_ascii_case(want))
+        {
+            if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+                if rank == 0 {
+                    return Some(offer);
+                }
+                best = Some((rank, offer));
+            }
         }
     }
-    None
+    best.map(|(_, offer)| offer)
 }
 
 /// Parse bytes served for one clipboard target back into a file
@@ -3887,6 +3897,29 @@ mod tests {
             Some(ClipboardEffect::Move)
         );
         assert!(parse_clipboard_target("Preferred DropEffect", &[2, 0, 0, 0], None).is_none());
+    }
+
+    #[test]
+    fn chief0641_best_target_first_of_best_rank_in_long_offer_list() {
+        let mut offered: Vec<&str> = vec!["image/png"; 10_000];
+        offered.push("text/plain;charset=utf-8");
+        offered.push("TEXT");
+        offered.push(" text/uri-list ; charset=utf-8");
+        offered.push("text/uri-list");
+        // uri-list outranks plain/text; first uri-list wins.
+        assert_eq!(
+            best_file_clipboard_target(&offered),
+            Some(" text/uri-list ; charset=utf-8")
+        );
+        offered.push("cf_hdrop");
+        assert_eq!(best_file_clipboard_target(&offered), Some("cf_hdrop"));
+        offered.push("x-special/gnome-copied-files");
+        offered.push("x-special/gnome-copied-files");
+        assert_eq!(
+            best_file_clipboard_target(&offered),
+            Some("x-special/gnome-copied-files")
+        );
+        assert_eq!(best_file_clipboard_target(&[]), None);
     }
 
     #[test]

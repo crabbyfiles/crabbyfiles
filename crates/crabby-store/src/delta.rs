@@ -31,6 +31,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use crate::{hex_encode, MAX_ARTIFACT_BYTES};
 
@@ -64,8 +65,18 @@ fn index_stride(base_len: usize, block: usize) -> usize {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeltaError {
     Invalid(String),
-    BaseMismatch { expected: String, actual: String },
-    TargetMismatch { expected: String, actual: String },
+    BaseMismatch {
+        expected: String,
+        actual: String,
+    },
+    TargetMismatch {
+        expected: String,
+        actual: String,
+    },
+    /// Reading the base/delta or writing the reconstructed
+    /// target failed ([`apply_delta_streaming`] only; the
+    /// in-memory [`apply_delta`] has no I/O to fail).
+    Io(String),
 }
 impl fmt::Display for DeltaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -79,6 +90,7 @@ impl fmt::Display for DeltaError {
                 f,
                 "delta reconstructed wrong artifact (expected sha256 {expected}, got {actual}); refusing"
             ),
+            DeltaError::Io(m) => write!(f, "delta I/O error: {m}"),
         }
     }
 }
@@ -401,6 +413,180 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn delta_io(e: io::Error) -> DeltaError {
+    DeltaError::Io(e.to_string())
+}
+
+/// Read exactly `buf.len()` delta bytes; EOF before that is a
+/// truncated (invalid) delta, any other failure is I/O.
+fn read_delta_exact(delta: &mut dyn Read, buf: &mut [u8], truncated: &str) -> Result<()> {
+    delta.read_exact(buf).map_err(|e| {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            DeltaError::Invalid(truncated.into())
+        } else {
+            delta_io(e)
+        }
+    })
+}
+
+fn read_delta_u64(delta: &mut dyn Read) -> Result<u64> {
+    let mut bytes = [0u8; 8];
+    read_delta_exact(delta, &mut bytes, "truncated delta")?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+/// Streaming twin of [`apply_delta`] with the identical trust
+/// model: the header is validated, the base is stream-hashed
+/// and must match the pinned size+SHA-256, every op is
+/// bounds-checked against the base and the declared target
+/// length (zero-length and unknown ops refused, output capped
+/// by the header's `target_len`, itself capped at
+/// `MAX_ARTIFACT_BYTES`), trailing delta bytes are refused,
+/// and the reconstructed target's SHA-256 is verified before
+/// success. Neither the base, the delta, nor the target is
+/// ever held whole: all movement is in 64 KiB chunks and a
+/// literal op's declared length is never allocated.
+///
+/// `base` is read from its start: it is seeked to offset 0
+/// before hashing regardless of its incoming position, and
+/// copy ops seek it again, so its final position is
+/// unspecified. `delta` is consumed from its current
+/// position. On any error `out` may already contain partial
+/// (unverified) bytes — the caller must discard them, e.g.
+/// by writing to a temp file that is deleted on failure and
+/// only staged/renamed after this returns `Ok`. Returns the
+/// reconstructed target length.
+pub fn apply_delta_streaming<B: Read + Seek>(
+    base: &mut B,
+    delta: &mut dyn Read,
+    out: &mut dyn Write,
+) -> Result<u64> {
+    let mut header_bytes = [0u8; HEADER_LEN];
+    read_delta_exact(delta, &mut header_bytes, "missing CRABDLT1 header")?;
+    // Reuse the in-memory header validation (magic, size caps,
+    // block-size range). `header.delta_len` is just the header
+    // length here, not the delta's total length; nothing below
+    // may use it as such.
+    let header = inspect_delta(&header_bytes)?;
+
+    let mut buf = vec![0u8; 64 * 1024];
+    // Stream-hash the whole base from its start. Reading past
+    // the artifact cap is refused outright (the header already
+    // caps the declared base at the cap, so a longer base can
+    // never match); a base within the cap is hashed to the end
+    // so a mismatch reports its actual SHA-256.
+    base.seek(SeekFrom::Start(0)).map_err(delta_io)?;
+    let mut base_hasher = foundation::crypto::Sha256::new();
+    let mut base_len = 0u64;
+    loop {
+        let n = base.read(&mut buf).map_err(delta_io)?;
+        if n == 0 {
+            break;
+        }
+        base_hasher.update(&buf[..n]);
+        base_len = base_len.saturating_add(n as u64);
+        if base_len > MAX_ARTIFACT_BYTES {
+            return invalid("base exceeds size cap");
+        }
+    }
+    let base_actual = hex_encode(&base_hasher.finalize());
+    if base_len != header.base_len || base_actual != header.base_sha256_hex {
+        return Err(DeltaError::BaseMismatch {
+            expected: header.base_sha256_hex.clone(),
+            actual: base_actual,
+        });
+    }
+
+    let mut target_hasher = foundation::crypto::Sha256::new();
+    let mut produced = 0u64;
+    while produced < header.target_len {
+        let mut tag = [0u8; 1];
+        read_delta_exact(delta, &mut tag, "delta ends before target is complete")?;
+        match tag[0] {
+            OP_COPY => {
+                let offset = read_delta_u64(delta)?;
+                let len = read_delta_u64(delta)?;
+                if len == 0 {
+                    return invalid("zero-length copy op");
+                }
+                if offset > MAX_ARTIFACT_BYTES || len > MAX_ARTIFACT_BYTES {
+                    return invalid("copy op outside base");
+                }
+                // The base was just verified to be exactly
+                // `header.base_len` bytes, so that is the bound.
+                let in_base = offset
+                    .checked_add(len)
+                    .is_some_and(|end| end <= header.base_len);
+                if !in_base {
+                    return invalid("copy op outside base");
+                }
+                if produced + len > header.target_len {
+                    return invalid("copy op overruns target");
+                }
+                base.seek(SeekFrom::Start(offset)).map_err(delta_io)?;
+                let mut remaining = len;
+                while remaining > 0 {
+                    let want = remaining.min(buf.len() as u64) as usize;
+                    let n = base.read(&mut buf[..want]).map_err(delta_io)?;
+                    if n == 0 {
+                        // Bounds were checked against the
+                        // verified length, so this means the
+                        // base shrank under us mid-apply.
+                        return Err(DeltaError::Io(
+                            "base ended inside a copy op (changed during apply?)".into(),
+                        ));
+                    }
+                    target_hasher.update(&buf[..n]);
+                    out.write_all(&buf[..n]).map_err(delta_io)?;
+                    remaining -= n as u64;
+                }
+                produced += len;
+            }
+            OP_LITERAL => {
+                let len = read_delta_u64(delta)?;
+                if len > MAX_ARTIFACT_BYTES {
+                    return invalid("literal op overruns target");
+                }
+                if len == 0 {
+                    return invalid("zero-length literal op");
+                }
+                if produced + len > header.target_len {
+                    return invalid("literal op overruns target");
+                }
+                // Stream the literal in chunks; its declared
+                // length is never allocated up front.
+                let mut remaining = len;
+                while remaining > 0 {
+                    let want = remaining.min(buf.len() as u64) as usize;
+                    let n = delta.read(&mut buf[..want]).map_err(delta_io)?;
+                    if n == 0 {
+                        return invalid("literal op truncated");
+                    }
+                    target_hasher.update(&buf[..n]);
+                    out.write_all(&buf[..n]).map_err(delta_io)?;
+                    remaining -= n as u64;
+                }
+                produced += len;
+            }
+            other => return invalid(format!("unknown delta op {other}")),
+        }
+    }
+    // No trailing bytes: one extra read must hit EOF exactly.
+    let mut extra = [0u8; 1];
+    if delta.read(&mut extra).map_err(delta_io)? != 0 {
+        return invalid("trailing bytes after delta");
+    }
+    let actual = hex_encode(&target_hasher.finalize());
+    if actual != header.target_sha256_hex {
+        return Err(DeltaError::TargetMismatch {
+            expected: header.target_sha256_hex,
+            actual,
+        });
+    }
+    out.flush().map_err(delta_io)?;
+    Ok(header.target_len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,5 +753,150 @@ mod tests {
         d[8 + 8 + 32..8 + 8 + 32 + 8].copy_from_slice(&MAX_ARTIFACT_BYTES.to_le_bytes());
         d.truncate(HEADER_LEN);
         assert!(apply_delta(&base, &d).is_err());
+    }
+
+    fn stream_apply(base: &[u8], delta: &[u8]) -> (Result<u64>, Vec<u8>) {
+        let mut out = Vec::new();
+        let result = apply_delta_streaming(
+            &mut io::Cursor::new(base),
+            &mut io::Cursor::new(delta),
+            &mut out,
+        );
+        (result, out)
+    }
+
+    #[test]
+    fn chief1741_streaming_roundtrip_empty_small_and_multi_chunk() {
+        // Empty and small targets, including from an empty base.
+        for (base, target) in [
+            (vec![], vec![]),
+            (vec![], b"new".to_vec()),
+            (b"old".to_vec(), vec![]),
+            (b"same bytes".to_vec(), b"same bytes".to_vec()),
+        ] {
+            let d = create_delta(&base, &target);
+            let (result, out) = stream_apply(&base, &d);
+            assert_eq!(result.unwrap(), target.len() as u64);
+            assert_eq!(out, target);
+        }
+        // Small edit in a multi-chunk base.
+        let base = pseudo_random(21, 300 * 1024);
+        let mut edited = base.clone();
+        edited[150_000..150_050].copy_from_slice(&[0xAB; 50]);
+        let d = create_delta(&base, &edited);
+        let (result, out) = stream_apply(&base, &d);
+        assert_eq!(result.unwrap(), edited.len() as u64);
+        assert_eq!(out, edited);
+        // >256 KiB base/target with a >64 KiB inserted literal
+        // between copies, so both op kinds stream over several
+        // chunks. The base cursor deliberately starts mid-stream:
+        // apply must seek it back to its start.
+        let mut target = base[..100 * 1024].to_vec();
+        target.extend_from_slice(&pseudo_random(22, 100 * 1024));
+        target.extend_from_slice(&base[100 * 1024..]);
+        assert!(target.len() > 256 * 1024);
+        let d = create_delta(&base, &target);
+        let mut base_cursor = io::Cursor::new(&base);
+        base_cursor.set_position(12345);
+        let mut out = Vec::new();
+        let written =
+            apply_delta_streaming(&mut base_cursor, &mut io::Cursor::new(&d), &mut out).unwrap();
+        assert_eq!(written, target.len() as u64);
+        assert_eq!(out, target);
+    }
+
+    #[test]
+    fn chief1741_streaming_wrong_base_refused_with_actual_hash() {
+        let base = pseudo_random(23, 32 * 1024);
+        let mut target = base.clone();
+        target[10] ^= 0xff;
+        let d = create_delta(&base, &target);
+        let other = pseudo_random(24, 32 * 1024);
+        let (result, out) = stream_apply(&other, &d);
+        match result {
+            Err(DeltaError::BaseMismatch { expected, actual }) => {
+                assert_eq!(expected, hex_encode(&sha(&base)));
+                assert_eq!(actual, hex_encode(&sha(&other)));
+            }
+            other_result => panic!("expected BaseMismatch, got {other_result:?}"),
+        }
+        assert!(out.is_empty(), "nothing written before base verifies");
+        // A shorter base is a mismatch too, not a truncation.
+        let (result, _) = stream_apply(&base[..100], &d);
+        assert!(matches!(result, Err(DeltaError::BaseMismatch { .. })));
+    }
+
+    #[test]
+    fn chief1741_streaming_tampered_truncated_trailing_refused() {
+        let base = pseudo_random(25, 32 * 1024);
+        let mut target = base.clone();
+        target[10] ^= 0xff;
+        let d = create_delta(&base, &target);
+        // Tampered literal byte (literal-only delta from a
+        // sub-block base): target hash refuses.
+        let lit_base = pseudo_random(26, 100);
+        let lit_target = pseudo_random(27, 200);
+        let mut bad = create_delta(&lit_base, &lit_target);
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        let (result, _) = stream_apply(&lit_base, &bad);
+        assert!(
+            matches!(result, Err(DeltaError::TargetMismatch { .. })),
+            "{result:?}"
+        );
+        // Tampered header base hash.
+        let mut bad = d.clone();
+        bad[20] ^= 0xff;
+        assert!(stream_apply(&base, &bad).0.is_err());
+        // Truncated inside the header, inside the ops, and
+        // with the target incomplete.
+        assert!(stream_apply(&base, &d[..HEADER_LEN - 1]).0.is_err());
+        assert!(stream_apply(&base, &d[..d.len() - 3]).0.is_err());
+        assert!(stream_apply(&base, &d[..HEADER_LEN]).0.is_err());
+        // Trailing garbage after a complete target.
+        let mut long = d.clone();
+        long.push(0);
+        let (result, _) = stream_apply(&base, &long);
+        assert!(matches!(result, Err(DeltaError::Invalid(_))), "{result:?}");
+    }
+
+    #[test]
+    fn chief1741_streaming_crafted_out_of_bounds_copy_refused() {
+        let base = b"0123456789".to_vec();
+        let target = b"0123456789".to_vec();
+        let craft = |ops: &[u8]| {
+            let mut d = create_delta_with_block_size(&base, &target, 64);
+            d.truncate(HEADER_LEN);
+            d.extend_from_slice(ops);
+            d
+        };
+        // Copy far outside the base.
+        let mut ops = vec![OP_COPY];
+        ops.extend_from_slice(&1_000_000u64.to_le_bytes());
+        ops.extend_from_slice(&10u64.to_le_bytes());
+        assert!(matches!(
+            stream_apply(&base, &craft(&ops)).0,
+            Err(DeltaError::Invalid(_))
+        ));
+        // Copy starting in bounds but running past the end.
+        let mut ops = vec![OP_COPY];
+        ops.extend_from_slice(&5u64.to_le_bytes());
+        ops.extend_from_slice(&10u64.to_le_bytes());
+        assert!(stream_apply(&base, &craft(&ops)).0.is_err());
+        // Zero-length copy and literal ops.
+        let mut ops = vec![OP_COPY];
+        ops.extend_from_slice(&0u64.to_le_bytes());
+        ops.extend_from_slice(&0u64.to_le_bytes());
+        assert!(stream_apply(&base, &craft(&ops)).0.is_err());
+        let mut ops = vec![OP_LITERAL];
+        ops.extend_from_slice(&0u64.to_le_bytes());
+        assert!(stream_apply(&base, &craft(&ops)).0.is_err());
+        // Literal claiming more than the target.
+        let mut ops = vec![OP_LITERAL];
+        ops.extend_from_slice(&11u64.to_le_bytes());
+        ops.extend_from_slice(b"0123456789X");
+        assert!(stream_apply(&base, &craft(&ops)).0.is_err());
+        // Unknown op tag.
+        assert!(stream_apply(&base, &craft(&[0x7f])).0.is_err());
     }
 }

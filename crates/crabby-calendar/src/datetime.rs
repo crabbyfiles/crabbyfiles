@@ -100,22 +100,11 @@ impl Weekday {
 }
 
 pub fn is_leap_year(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    foundation::time::is_leap_year(i64::from(year))
 }
 
 pub fn days_in_month(year: i32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
+    foundation::time::days_in_month(i64::from(year), month)
 }
 
 pub const MONTH_NAMES: [&str; 12] = [
@@ -153,40 +142,15 @@ impl Date {
 
     /// Days since 1970-01-01 (Howard Hinnant's days_from_civil).
     pub fn to_days(self) -> i64 {
-        let y = if self.month <= 2 {
-            self.year as i64 - 1
-        } else {
-            self.year as i64
-        };
-        let era = if y >= 0 { y } else { y - 399 } / 400;
-        let yoe = y - era * 400; // [0, 399]
-        let mp = if self.month > 2 {
-            self.month as i64 - 3
-        } else {
-            self.month as i64 + 9
-        }; // Mar=0 .. Feb=11
-        let doy = (153 * mp + 2) / 5 + self.day as i64 - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era * 146_097 + doe - 719_468
+        foundation::time::days_from_civil(self.year as i64, self.month, self.day)
     }
 
     pub fn from_days(days: i64) -> Date {
         // Clamp to the representable i32-year range instead of
         // overflowing/wrapping into a plausible different date.
-        // Bounds are Date::new(i32::MIN/MAX, 1, 1).to_days()-ish,
-        // padded inward so the arithmetic below cannot overflow.
         let days = days.clamp(-784_353_015_833, 784_351_576_776);
-        let z = days + 719_468;
-        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-        let doe = z - era * 146_097; // [0, 146096]
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let y = yoe + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153; // Mar=0 .. Feb=11
-        let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-        let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-        let year = if month <= 2 { y + 1 } else { y } as i32;
-        Date { year, month, day }
+        let (year, month, day) = foundation::time::civil_from_days(days);
+        Date { year: year as i32, month, day }
     }
 
     pub fn weekday(self) -> Weekday {
@@ -224,7 +188,12 @@ impl Date {
     }
 
     pub fn month_name(self) -> &'static str {
-        MONTH_NAMES[(self.month - 1) as usize]
+        // Pub fields: an unvalidated month outside 1..=12 must
+        // not underflow/index-panic a display path.
+        self.month
+            .checked_sub(1)
+            .and_then(|i| MONTH_NAMES.get(i as usize).copied())
+            .unwrap_or("Unknown")
     }
 
     /// `2026-12-15`
@@ -1059,5 +1028,18 @@ mod etc_gmt_and_windows_tests {
             "2026-01-14 22:00",
             "Sydney is on AEDT (+11) in January"
         );
+    }
+
+    #[test]
+    fn month_name_survives_hostile_unvalidated_month() {
+        // Date fields are pub; a directly-constructed month
+        // outside 1..=12 must not underflow/index-panic in
+        // month_name()/pretty() (display paths).
+        for month in [0, 13, u32::MAX] {
+            let d = Date { year: 2026, month, day: 1 };
+            assert_eq!(d.month_name(), "Unknown");
+            assert!(d.pretty().contains("Unk"), "{}", d.pretty());
+        }
+        assert_eq!(Date::new(2026, 12, 15).unwrap().month_name(), "December");
     }
 }

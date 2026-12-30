@@ -475,6 +475,10 @@ pub(crate) fn parse_reg_export(text: &str, home: &Path) -> Vec<ImportCandidate> 
     }
     let mut section = String::new();
     let mut out: Vec<ImportCandidate> = Vec::new();
+    // Mapped paths already emitted, for O(1) dedupe instead
+    // of scanning `out` per value (quadratic on a large
+    // .reg export). Unmapped candidates are never deduped.
+    let mut seen_mapped: HashSet<PathBuf> = HashSet::new();
     for line in &lines {
         let line = line.trim();
         if line.starts_with('[') && line.ends_with(']') {
@@ -488,7 +492,10 @@ pub(crate) fn parse_reg_export(text: &str, home: &Path) -> Vec<ImportCandidate> 
         let Some(eq) = line.find('=') else { continue };
         let name_part = line[..eq].trim().trim_matches('"');
         let value_part = line[eq + 1..].trim();
-        let value = if value_part.len() > 7 && value_part[..7].eq_ignore_ascii_case("hex(2):") {
+        let value = if value_part
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("hex(2):"))
+        {
             decode_hex2(&value_part[7..])
         } else if value_part.starts_with('"') && value_part.ends_with('"') && value_part.len() >= 2
         {
@@ -526,11 +533,10 @@ pub(crate) fn parse_reg_export(text: &str, home: &Path) -> Vec<ImportCandidate> 
                 other => other.to_string(),
             }
         };
-        if out
-            .iter()
-            .any(|c: &ImportCandidate| c.mapped.is_some() && c.mapped == mapped)
-        {
-            continue;
+        if let Some(p) = &mapped {
+            if !seen_mapped.insert(p.clone()) {
+                continue;
+            }
         }
         out.push(ImportCandidate::new(
             label,
@@ -548,22 +554,31 @@ pub(crate) fn parse_reg_export(text: &str, home: &Path) -> Vec<ImportCandidate> 
 /// re-imported; the .reg path covers coming *from* Windows.
 pub(crate) fn discover_candidates(home: &Path) -> Vec<ImportCandidate> {
     let mut out = Vec::new();
+    // Bounded single-open reads (16 MiB, the core sidecar
+    // cap; bookmark files are line lists): a FIFO/device at a
+    // bookmark path refuses promptly instead of hanging the
+    // wizard, over-cap skips that source like unreadable,
+    // and symlinked bookmark files still load.
+    let read_bookmarks = |path: &Path| -> Option<String> {
+        foundation::fs::read_bytes_bounded(path, 16 * 1024 * 1024, true)
+            .ok()
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+    };
     for rel in [".config/gtk-3.0/bookmarks", ".config/gtk-4.0/bookmarks"] {
-        if let Ok(text) = std::fs::read_to_string(home.join(rel)) {
+        if let Some(text) = read_bookmarks(&home.join(rel)) {
             out.extend(parse_gtk_bookmarks(&text));
         }
     }
-    if let Ok(text) = std::fs::read_to_string(home.join(".local/share/user-places.xbel")) {
+    if let Some(text) = read_bookmarks(&home.join(".local/share/user-places.xbel")) {
         out.extend(parse_dolphin_places(&text));
     }
     // De-duplicate by mapped path, first source wins.
-    let mut seen: Vec<PathBuf> = Vec::new();
+    // HashSet, not a Vec scan: bookmark files may hold
+    // tens of thousands of lines (16 MiB read bound).
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     out.retain(|c| match &c.mapped {
-        Some(p) if seen.contains(p) => false,
-        Some(p) => {
-            seen.push(p.clone());
-            true
-        }
+        Some(p) => seen.insert(p.clone()),
         None => true,
     });
     out
@@ -913,9 +928,16 @@ impl App {
         let home = crabby_core::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let mut candidates = discover_candidates(&home);
         // Already-pinned folders start unselected (nothing to do).
+        let pinned: HashSet<&Path> = self
+            .library
+            .favorites
+            .items
+            .iter()
+            .map(|p| p.as_path())
+            .collect();
         for c in &mut candidates {
             if let Some(p) = &c.mapped {
-                if self.library.favorites.contains(p) {
+                if pinned.contains(p.as_path()) {
                     c.selected = false;
                     c.note = i18n::t("mig.already_pinned");
                 }
@@ -958,7 +980,23 @@ impl App {
         let home = crabby_core::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let Some(dlg) = &mut self.wizard else { return };
         let path = crate::settings::expand_home(dlg.reg_field.text().trim());
-        match std::fs::read(&path) {
+        // Bounded single-open read of the user-picked .reg
+        // export (64 MiB: a shell-folders export is kilobytes,
+        // a whole-hive export still fits; beyond that the
+        // wizard could not usefully scan it anyway). A
+        // FIFO/device refuses promptly instead of hanging,
+        // over-cap takes the same could-not-read status, and
+        // a symlinked export still loads.
+        let read =
+            foundation::fs::read_bytes_bounded(&path, 64 * 1024 * 1024, true).and_then(|bytes| {
+                bytes.ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "file exceeds 67108864 bytes",
+                    )
+                })
+            });
+        match read {
             Ok(bytes) => {
                 let text = decode_reg_bytes(&bytes);
                 let found = parse_reg_export(&text, &home);
@@ -967,12 +1005,17 @@ impl App {
                         i18n::tf("mig.no_paths_reg", &[("path", &path.display().to_string())]);
                 } else {
                     let mut added = 0;
+                    let mut seen_mapped: HashSet<PathBuf> = dlg
+                        .candidates
+                        .iter()
+                        .filter_map(|c| c.mapped.clone())
+                        .collect();
                     for cand in found {
-                        if !dlg
-                            .candidates
-                            .iter()
-                            .any(|c| c.mapped.is_some() && c.mapped == cand.mapped)
-                        {
+                        let duplicate = match &cand.mapped {
+                            Some(p) => !seen_mapped.insert(p.clone()),
+                            None => false,
+                        };
+                        if !duplicate {
                             dlg.candidates.push(cand);
                             added += 1;
                         }
@@ -1867,6 +1910,29 @@ mod tests {
     }
 
     #[test]
+    fn chief1341_oversized_bookmarks_source_skipped() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-migration-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".config/gtk-3.0")).unwrap();
+        std::fs::create_dir_all(dir.join(".local/share")).unwrap();
+        let big = dir.join(".config/gtk-3.0/bookmarks");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(16 * 1024 * 1024 + 1).unwrap();
+        drop(file);
+        std::fs::write(
+            dir.join(".local/share/user-places.xbel"),
+            "<xbel><bookmark href=\"file:///home/roshan/Projects\">\
+             <title>Projects</title></bookmark></xbel>",
+        )
+        .unwrap();
+        let found = discover_candidates(&dir);
+        assert_eq!(found.len(), 1, "only the in-cap xbel source loads");
+        assert_eq!(found[0].label, "Projects");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn gtk_bookmarks_parse() {
         let text = "file:///home/roshan/Documents\n\
                     file:///home/roshan/My%20Projects Work Stuff\n\
@@ -2026,5 +2092,25 @@ mod tests {
         // GTK label format chars stripped too.
         let found = parse_gtk_bookmarks("file:///home/roshan/Docs Evil\u{2066}Label\n");
         assert!(!found[0].label.contains('\u{2066}'));
+    }
+
+    #[test]
+    fn chief0941_reg_multibyte_value_and_unmapped_dedup() {
+        // A value whose 7th byte falls inside a multibyte char
+        // panicked on the fixed &value_part[..7] hex(2) probe.
+        // Unmapped (None) candidates are never deduped away.
+        let text = "[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\QuickAccess]\n\
+                    \"0\"=ééééx\n\
+                    \"1\"=\"C:\\\\Program Files\\\\Git\"\n\
+                    \"2\"=\"C:\\\\Windows\\\\System32\"\n\
+                    \"3\"=\"C:\\\\Users\\\\Roshan\\\\Documents\"\n\
+                    \"4\"=\"C:\\\\Users\\\\Roshan\\\\Documents\"\n";
+        let found = parse_reg_export(text, &home());
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert_eq!(found.iter().filter(|c| c.mapped.is_none()).count(), 2);
+        assert_eq!(
+            found[2].mapped.as_deref(),
+            Some(Path::new("/home/roshan/Documents"))
+        );
     }
 }

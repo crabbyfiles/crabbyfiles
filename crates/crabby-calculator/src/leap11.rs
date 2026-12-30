@@ -78,11 +78,7 @@ pub const MAX_CHEB_DEGREE: usize = 1024;
 pub const MAX_LINEAR_CODE_ENUM: usize = 1 << 20;
 
 fn fin(v: f64) -> Option<f64> {
-    if v.is_finite() {
-        Some(v)
-    } else {
-        None
-    }
+    foundation::text::finite_or_none(v)
 }
 
 fn prob(v: f64) -> Option<f64> {

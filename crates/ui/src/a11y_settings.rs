@@ -1072,15 +1072,7 @@ impl AccessibilitySettings {
                 seen.push(key_owned.clone());
             }
             fn canonical_i64(v: &str) -> Option<i64> {
-                let digits = v.strip_prefix('-').unwrap_or(v);
-                if digits.is_empty()
-                    || !digits.bytes().all(|b| b.is_ascii_digit())
-                    || (digits.len() > 1 && digits.starts_with('0'))
-                    || v == "-0"
-                {
-                    return None;
-                }
-                v.parse().ok()
+                foundation::text::canonical_i64_option(v)
             }
             fn canonical_f32(v: &str) -> Option<f32> {
                 let body = v.strip_prefix('-').unwrap_or(v);

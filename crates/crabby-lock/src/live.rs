@@ -50,7 +50,7 @@ use crate::model::{
     LockNotification, MediaSession, NetworkKind, NetworkStatus, PlaybackState, SecureAuthenticator,
     UserAccount,
 };
-use crate::shell::sanitize_display_text;
+use crate::shell::{sanitize_display_text, sanitize_redacted};
 
 const MAX_PASSWD_BYTES: u64 = 1024 * 1024;
 const MAX_USERS: usize = 512;
@@ -70,6 +70,14 @@ fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
 /// (lock5): battery attribute files inside a real device
 /// directory must not redirect the read outside the root.
 fn read_bounded_follow(path: &Path, max_bytes: u64, follow: bool) -> std::io::Result<String> {
+    read_bounded_file(open_bounded_file(path, follow)?, max_bytes)
+}
+
+/// Open a feed file without reading it, so a caller that
+/// must trust the file (notification history) can `fstat`
+/// the very descriptor it will read from instead of
+/// trusting a path checked before a swap (lock-depth2).
+fn open_bounded_file(path: &Path, follow: bool) -> std::io::Result<std::fs::File> {
     if !follow && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -81,10 +89,34 @@ fn read_bounded_follow(path: &Path, max_bytes: u64, follow: bool) -> std::io::Re
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        // Per-OS O_NONBLOCK: a guessed flag value is a
+        // different flag on some systems (illumos/solaris
+        // O_NONBLOCK is 0x80, not the BSD 0x0004), so an
+        // unlisted OS gets no flag rather than a wrong one.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let mut flags = 0o4000; // O_NONBLOCK
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let mut flags = 0o4000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
         let mut flags = 0x0004;
+        #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+        let mut flags = 0x0080;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly",
+            target_os = "illumos",
+            target_os = "solaris"
+        )))]
+        let mut flags = 0;
         if !follow {
             // Per-OS O_NOFOLLOW (lock6, mirroring persist):
             // BSD/illumos values differ and a guessed flag
@@ -108,6 +140,9 @@ fn read_bounded_follow(path: &Path, max_bytes: u64, follow: bool) -> std::io::Re
                 flags |= 0x20000;
             }
         }
+        // On an unlisted OS no flag bits are ever set;
+        // keep `mut` honest there too.
+        let _ = &mut flags;
         options.custom_flags(flags);
     }
     let file = options.open(path)?;
@@ -117,6 +152,10 @@ fn read_bounded_follow(path: &Path, max_bytes: u64, follow: bool) -> std::io::Re
             "not a regular file",
         ));
     }
+    Ok(file)
+}
+
+fn read_bounded_file(file: std::fs::File, max_bytes: u64) -> std::io::Result<String> {
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)?;
@@ -132,7 +171,79 @@ fn read_bounded_follow(path: &Path, max_bytes: u64, follow: bool) -> std::io::Re
 }
 
 fn clean_error(e: &dyn std::fmt::Display) -> String {
-    sanitize_display_text(&e.to_string(), 160)
+    // Redact before capping (lock-depth2): sanitising first
+    // could truncate a long digit run (a code, uid, or
+    // account number echoed in an error) to a partial value
+    // that is still most of the secret. Digit runs of 4+
+    // are replaced whole; short runs (os error numbers)
+    // stay useful.
+    let raw = e.to_string();
+    let mut redacted = String::with_capacity(raw.len().min(4096));
+    let mut digits = String::new();
+    for c in raw.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            continue;
+        }
+        if digits.len() >= 4 {
+            redacted.push_str("<redacted>");
+        } else {
+            redacted.push_str(&digits);
+        }
+        digits.clear();
+        redacted.push(c);
+        if redacted.len() > 8192 {
+            break;
+        }
+    }
+    if digits.len() >= 4 {
+        redacted.push_str("<redacted>");
+    } else {
+        redacted.push_str(&digits);
+    }
+    // Then secret-shape redaction (residuals): digit runs
+    // alone left `password=…`/`Bearer …`/userinfo in an
+    // echoed path/error untouched, partial at the cap.
+    sanitize_redacted(&redacted, 160)
+}
+
+/// D-Bus errors are peer-controlled text: a fake player or
+/// bus can echo track metadata (or anything else) in its
+/// error message, and sanitising is not redaction. Report
+/// only the error class, plus the remote error *name* when
+/// it has canonical D-Bus name shape; the message body
+/// never reaches a display sink (lock-depth2).
+#[cfg(unix)]
+fn clean_dbus_error(e: &platform::dbus_client::ClientError) -> String {
+    use platform::dbus_client::ClientError;
+    match e {
+        ClientError::Timeout => "D-Bus call timed out".into(),
+        ClientError::Closed => "D-Bus connection closed by peer".into(),
+        ClientError::Auth(_) => "D-Bus authentication failed".into(),
+        ClientError::InvalidAddress(_) => "invalid D-Bus address".into(),
+        ClientError::Unsupported(_) => "unsupported D-Bus feature".into(),
+        ClientError::Io(_) => "D-Bus I/O error".into(),
+        ClientError::Codec(_) => "D-Bus codec error".into(),
+        ClientError::Remote { name, .. } => {
+            let canonical = name.len() <= 255
+                && name.contains('.')
+                && name.split('.').all(|el| {
+                    !el.is_empty()
+                        && el
+                            .bytes()
+                            .next()
+                            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                        && el
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                });
+            if canonical {
+                format!("D-Bus error {name}")
+            } else {
+                "D-Bus remote error".into()
+            }
+        }
+    }
 }
 
 // ---------- current user ----------
@@ -302,6 +413,16 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
     // (proof171, login parity) additionally remove both rows
     // when a differing duplicate reaches validation.
     let mut claimed_names: HashSet<String> = HashSet::new();
+    // First canonical uid claimed per name (lock-depth2):
+    // a later same-name row under a different (or
+    // non-canonical) uid is name-resolution ambiguity --
+    // PAM/unix_chkpwd resolve by name, so the listed row
+    // could be verified against another account. Such a
+    // name is poisoned below in either row order, matching
+    // `username_for_uid`, instead of first-row-wins when
+    // the conflicting row happens to come second (e.g. a
+    // login-range `root` listed before the real uid-0 row).
+    let mut claimed_name_uid: HashMap<String, Option<u32>> = HashMap::new();
     let mut claimed_uids: HashSet<u32> = HashSet::new();
     type Sig = (String, String, u32, String, String, String);
     let mut sig_by_name: HashMap<String, Sig> = HashMap::new();
@@ -343,6 +464,21 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         let canonical = head.next().and_then(parse_canonical_id);
         let gid_canonical = head.next().and_then(parse_canonical_id).is_some();
         let duplicate_name = !claimed_names.insert(username.to_string());
+        match claimed_name_uid.get(username) {
+            None => {
+                claimed_name_uid.insert(username.to_string(), canonical);
+            }
+            Some(first) if *first != canonical => {
+                poisoned_names.insert(username.to_string());
+                if let Some(uid) = *first {
+                    poisoned_uids.insert(uid);
+                }
+                if let Some(uid) = canonical {
+                    poisoned_uids.insert(uid);
+                }
+            }
+            _ => {}
+        }
         let duplicate_uid = match canonical {
             Some(uid) => !claimed_uids.insert(uid),
             None => false,
@@ -427,7 +563,7 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         }
         sig_by_name.insert(username.to_string(), signature.clone());
         sig_by_uid.insert(uid, signature);
-        let gecos = sanitize_display_text(f[4].split(',').next().unwrap_or(""), 64);
+        let gecos = sanitize_redacted(f[4].split(',').next().unwrap_or(""), 64);
         let display = if gecos.is_empty() {
             username.to_string()
         } else {
@@ -449,6 +585,41 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         ));
     }
     rows.retain(|(uid, u)| !poisoned_names.contains(&u.id) && !poisoned_uids.contains(uid));
+    // GECOS is attacker-chosen display text (lock-depth2):
+    // a display name that impersonates a reserved/system
+    // identity, the current-user marker, or another listed
+    // account's id would misdirect which account a person
+    // at the lock screen believes they are unlocking.
+    // Fall back to the account's own id for those rows.
+    {
+        let ids: HashSet<String> = rows.iter().map(|(_, u)| u.id.to_lowercase()).collect();
+        for (_, u) in &mut rows {
+            let display = u.display_name.to_lowercase();
+            if display != u.id.to_lowercase()
+                && (ids.contains(&display)
+                    || matches!(
+                        display.as_str(),
+                        "root"
+                            | "daemon"
+                            | "nobody"
+                            | "admin"
+                            | "administrator"
+                            | "system"
+                            | "current user"
+                            | "signed in"
+                    ))
+            {
+                u.display_name = u.id.clone();
+            }
+        }
+    }
+    // Signatures retained the password field for duplicate
+    // comparison; on a host whose passwd still carries a
+    // hash there, that copy must not be dropped unwiped
+    // (lock-depth2).
+    for sig in sig_by_name.values_mut().chain(sig_by_uid.values_mut()) {
+        wipe_bytes(unsafe { sig.1.as_bytes_mut() });
+    }
     rows.sort_by(|a, b| {
         b.1.signed_in
             .cmp(&a.1.signed_in)
@@ -608,7 +779,9 @@ pub fn discover_users() -> (Vec<UserAccount>, String, Option<String>) {
             let users = parse_passwd_users(&content, uid);
             let current =
                 current_username(Some(&content), uid, std::env::var("USER").ok().as_deref());
-            let label = format!("/etc/passwd: {} login user(s)", users.len());
+            // "shown": the list is capped, so the count is
+            // not a claim about the whole file.
+            let label = format!("/etc/passwd: {} login user(s) shown", users.len());
             (users, label, current)
         }
         Err(e) => (
@@ -716,9 +889,17 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return (
             BatteryStatus::no_battery(),
-            format!("{} unavailable: no battery reported", root.display()),
+            // The root path is caller/hostile text (it can
+            // carry newlines or a home path): sanitise and
+            // redact digit runs before it reaches a label.
+            format!(
+                "{} unavailable: no battery reported",
+                clean_error(&root.display())
+            ),
         );
     };
+    // Canonical root once, not per symlinked entry.
+    let canonical_root = std::fs::canonicalize(root).ok();
     // Filter-after-cap crowd-out (proof18): scan a large
     // bounded prefix so junk/peripheral entries cannot hide
     // the real battery; evaluation below filters by type.
@@ -745,7 +926,9 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
         if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
             let inside = std::fs::canonicalize(&dir).is_ok_and(|target| {
                 target.starts_with("/sys")
-                    || std::fs::canonicalize(root).is_ok_and(|r| target.starts_with(r))
+                    || canonical_root
+                        .as_ref()
+                        .is_some_and(|r| target.starts_with(r))
             });
             if !inside {
                 continue;
@@ -790,7 +973,13 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => continue,
         }
-        match read_bounded_follow(&dir.join("status"), 4096, false) {
+        // Read status once and judge that same text
+        // (lock-depth2): validating one read and parsing a
+        // second let a swapped file pass validation with
+        // one state and report another. The redundant
+        // second `present` re-read (weaker trim check) is
+        // likewise gone; the exact check above stands.
+        let status_raw = match read_bounded_follow(&dir.join("status"), 4096, false) {
             Ok(raw) => {
                 if !matches!(
                     sysfs_exact(&raw),
@@ -798,33 +987,50 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
                 ) {
                     continue;
                 }
+                raw
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(_) => continue,
-        }
-        // A readable present file must say exactly "1"
-        // (proof23): garbage/2/01 is not a present battery.
-        match read_bounded_follow(&dir.join("present"), 4096, false) {
-            Ok(present) if present.trim() != "1" => continue,
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => continue,
-        }
+        };
         let name = dir
             .file_name()
-            .map(|n| sanitize_display_text(&n.to_string_lossy(), 32))
+            .map(|n| sanitize_redacted(&n.to_string_lossy(), 32))
             .unwrap_or_else(|| "battery".into());
-        let state = parse_battery_state(
-            &read_bounded_follow(&dir.join("status"), 4096, false).unwrap_or_default(),
-        );
-        let capacity = read_sys_i64(&dir, "capacity").filter(|c| (0..=100).contains(c));
+        let state = parse_battery_state(&status_raw);
+        let energy_now = read_sys_i64(&dir, "energy_now");
+        let energy_full = read_sys_i64(&dir, "energy_full");
+        let charge_now = read_sys_i64(&dir, "charge_now");
+        let charge_full = read_sys_i64(&dir, "charge_full");
+        let mut capacity = read_sys_i64(&dir, "capacity").filter(|c| (0..=100).contains(c));
+        // Capacity/counter coherence (lock-depth2): a
+        // spliced `capacity=100` beside energy counters at
+        // 2% must not report full (or hide a low battery
+        // from the ranking below). When a counter ratio
+        // disagrees with capacity by more than rounding/
+        // calibration slack, neither number is trusted as
+        // the percent; minutes still come from the
+        // counters' own ratio/rate.
+        if let Some(cap) = capacity {
+            let incoherent = [(energy_now, energy_full), (charge_now, charge_full)]
+                .into_iter()
+                .any(|(now, full)| match (now, full) {
+                    (Some(now), Some(full)) if full > 0 && (0..=full).contains(&now) => {
+                        let ratio = (now as i128 * 100) / full as i128;
+                        (ratio - cap as i128).abs() > 15
+                    }
+                    _ => false,
+                });
+            if incoherent {
+                capacity = None;
+            }
+        }
         let minutes = battery_minutes(
             state,
-            read_sys_i64(&dir, "energy_now"),
-            read_sys_i64(&dir, "energy_full"),
+            energy_now,
+            energy_full,
             read_sys_i64(&dir, "power_now"),
-            read_sys_i64(&dir, "charge_now"),
-            read_sys_i64(&dir, "charge_full"),
+            charge_now,
+            charge_full,
             read_sys_i64(&dir, "current_now"),
         );
         let status = BatteryStatus {
@@ -848,14 +1054,17 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
             std::cmp::Reverse(capacity.unwrap_or(101)),
         );
         if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
-            best = Some((score, status, format!("/sys/class/power_supply/{name}")));
+            // Generic source label: with an injected root
+            // the hardcoded /sys path was a false claim,
+            // and echoing the root path leaks it.
+            best = Some((score, status, format!("power_supply/{name}")));
         }
     }
     match best {
         Some((_, status, label)) => (status, label),
         None => (
             BatteryStatus::no_battery(),
-            "/sys/class/power_supply: no battery".into(),
+            "power_supply: no battery".into(),
         ),
     }
 }
@@ -1055,7 +1264,11 @@ pub fn parse_wireless(content: &str) -> Vec<(String, f64)> {
         return Vec::new();
     }
     let mut out: Vec<(String, f64)> = Vec::new();
-    let mut conflicted: Vec<String> = Vec::new();
+    // Hash index/set, not Vec scans (lock-depth2): a
+    // hostile wireless file with tens of thousands of
+    // distinct ifaces made duplicate detection quadratic.
+    let mut out_index: HashMap<String, usize> = HashMap::new();
+    let mut conflicted: HashSet<String> = HashSet::new();
     // Junk lines must not crowd out the real iface row
     // (proof18): scan a large bounded prefix, keep only
     // valid rows.
@@ -1088,21 +1301,22 @@ pub fn parse_wireless(content: &str) -> Vec<(String, f64)> {
             // Link quality is 0..=70 or a percent; >100 is
             // incoherent, not full signal (proof18).
             if (0.0..=100.0).contains(&link) {
-                match out.iter().find(|(n, _)| n == iface) {
+                match out_index.get(iface) {
                     // Conflicting duplicate rows drop the iface:
                     // the first row must not spoof full signal.
-                    Some((_, prev)) if *prev != link => {
-                        if !conflicted.iter().any(|n| n == iface) {
-                            conflicted.push(iface.to_string());
-                        }
+                    Some(&slot) if out[slot].1 != link => {
+                        conflicted.insert(iface.to_string());
                     }
                     Some(_) => {}
-                    None => out.push((iface.to_string(), link)),
+                    None => {
+                        out_index.insert(iface.to_string(), out.len());
+                        out.push((iface.to_string(), link));
+                    }
                 }
             }
         }
     }
-    out.retain(|(n, _)| !conflicted.iter().any(|c| c == n));
+    out.retain(|(n, _)| !conflicted.contains(n));
     out
 }
 
@@ -1216,7 +1430,14 @@ pub fn network_status(
             vpn_active,
         };
     }
-    if iface.starts_with("wl") {
+    // Predictable Wi-Fi names only (lock-depth2): a bare
+    // `wl` prefix also matches an Ethernet interface that
+    // merely starts with those letters.
+    if ["wlan", "wlp", "wlx"].iter().any(|p| {
+        iface
+            .strip_prefix(p)
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    }) {
         return NetworkStatus {
             kind: NetworkKind::Wifi,
             ssid: None,
@@ -1252,23 +1473,34 @@ pub fn read_network() -> (NetworkStatus, String) {
             );
         }
     };
-    let wireless =
-        read_bounded(Path::new("/proc/net/wireless"), MAX_SMALL_FILE_BYTES).unwrap_or_default();
+    let (wireless, wireless_ok) =
+        match read_bounded(Path::new("/proc/net/wireless"), MAX_SMALL_FILE_BYTES) {
+            Ok(wireless) => (wireless, true),
+            Err(_) => (String::new(), false),
+        };
     let mut operstates = Vec::new();
     if let Some(iface) = parse_default_route(&route).filter(|n| is_valid_iface(n)) {
-        let raw = read_bounded(
+        // Final component no-follow: the iface directory
+        // is a sysfs symlink, but `operstate` itself is a
+        // regular attribute file, never a link to honour.
+        let raw = read_bounded_follow(
             &Path::new("/sys/class/net").join(&iface).join("operstate"),
             4096,
+            false,
         )
         .unwrap_or_default();
         let state = sysfs_exact(&raw).unwrap_or(&raw).to_string();
         operstates.push((iface, state));
     }
     let status = network_status(&route, &wireless, &operstates);
-    (
-        status,
-        "/proc/net/route + /proc/net/wireless + /sys/class/net".into(),
-    )
+    // Honest partial source label: an unreadable wireless
+    // file is not a source that was consulted.
+    let label = if wireless_ok {
+        "/proc/net/route + /proc/net/wireless + /sys/class/net"
+    } else {
+        "/proc/net/route + /sys/class/net (wireless source unavailable)"
+    };
+    (status, label.into())
 }
 
 // ---------- notifications from Crabby Shell history ----------
@@ -1344,6 +1576,14 @@ fn unescape_field(s: &str) -> Option<String> {
 /// Malformed rows are skipped, never guessed at.
 pub fn parse_notifications(content: &str) -> Vec<LockNotification> {
     parse_notifications_at(content, crate::now_unix())
+}
+
+/// Wipe every content field of a notification that is
+/// about to be dropped (duplicate, tombstone, cap tail).
+fn wipe_note(n: &mut LockNotification) {
+    wipe_bytes(unsafe { n.app.as_bytes_mut() });
+    wipe_bytes(unsafe { n.title.as_bytes_mut() });
+    wipe_bytes(unsafe { n.body.as_bytes_mut() });
 }
 
 /// As [`parse_notifications`], with an injected clock so
@@ -1508,36 +1748,99 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
         // category/icon/actions. A malformed category escape
         // previously defaulted to "" and failed sensitivity
         // open; now the row is malformed, full stop.
-        let (Some(app), Some(title), Some(body), Some(_icon), Some(category), Some(_actions)) = (
+        let (
+            Some(mut raw_app),
+            Some(mut raw_title),
+            Some(mut raw_body),
+            Some(mut raw_icon),
+            Some(mut category),
+            Some(mut raw_actions),
+        ) = (
             unescape_field(f[5]),
             unescape_field(f[6]),
             unescape_field(f[7]),
             unescape_field(f[8]),
             unescape_field(f[9]),
             unescape_field(f[10]),
-        ) else {
+        )
+        else {
             malformed_ids.insert(id);
             if let Some(&slot) = out_index.get(&id) {
                 out[slot].sensitive = true;
             }
             continue;
         };
-        let app = sanitize_display_text(&app, 64);
-        let title = sanitize_display_text(&title, 120);
-        let body = sanitize_display_text(&body, 240);
-        if title.is_empty() && body.is_empty() {
-            // A blank twin still carries an unclassifiable
-            // category/app (proof24): fail closed.
-            mark_malformed(&mut malformed_ids, &mut out);
-            continue; // nothing to show; a blank row is not a notification
-        }
+        let mut app = sanitize_display_text(&raw_app, 64);
+        let mut title = sanitize_display_text(&raw_title, 120);
+        let mut body = sanitize_display_text(&raw_body, 240);
         // Sensitivity is judged on the content with the shared
         // normalising classifier (zero-width/homoglyph/leet/
         // spaced obfuscation and bare digit codes included),
         // not only the category an app chose.
+        // Classify before the display cap bites
+        // (lock-depth2, redact-before-cap): judging only
+        // the sanitised 64/120/240-char prefixes let a code
+        // straddling the cap boundary show as a partial
+        // code under a non-sensitive flag. The raw fields
+        // are judged over a bounded prefix window (content
+        // past it cannot reach the capped display unless
+        // sanitising collapses padding, which the
+        // sanitised-field classification already covers).
+        fn raw_window<'a>(v: &'a str) -> std::borrow::Cow<'a, str> {
+            match v.char_indices().nth(2048) {
+                Some((idx, _)) => std::borrow::Cow::Owned(v[..idx].to_string()),
+                None => std::borrow::Cow::Borrowed(v),
+            }
+        }
+        let mut windows = [
+            raw_window(&raw_app),
+            raw_window(&raw_title),
+            raw_window(&raw_body),
+        ];
         let sensitive = notification_is_sensitive(&app, &title, &body, &category)
+            || notification_is_sensitive(&windows[0], &windows[1], &windows[2], "")
             || malformed_ids.contains(&id);
-        let note = LockNotification {
+        // Store redacted (residuals): classification above
+        // judged the raw/capped text first, so redaction
+        // cannot weaken sensitivity detection; the retained
+        // fields then carry no secret shape (`Bearer …`,
+        // `Cookie: …`, userinfo) the classifier has no term
+        // for, and no cap-straddling fragment. Wipe the
+        // pre-redaction capped copies before replacing them.
+        for field in [&mut app, &mut title, &mut body] {
+            wipe_bytes(unsafe { field.as_bytes_mut() });
+        }
+        app = sanitize_redacted(&raw_app, 64);
+        title = sanitize_redacted(&raw_title, 120);
+        body = sanitize_redacted(&raw_body, 240);
+        for window in &mut windows {
+            if let std::borrow::Cow::Owned(text) = window {
+                wipe_bytes(unsafe { text.as_bytes_mut() });
+            }
+        }
+        // Raw unescaped copies (icon/actions/category
+        // included) are wiped, never dropped with content
+        // intact (lock-depth2).
+        for raw in [
+            &mut raw_app,
+            &mut raw_title,
+            &mut raw_body,
+            &mut raw_icon,
+            &mut category,
+            &mut raw_actions,
+        ] {
+            wipe_bytes(unsafe { raw.as_bytes_mut() });
+        }
+        if title.is_empty() && body.is_empty() {
+            // A blank twin still carries an unclassifiable
+            // category/app (proof24): fail closed.
+            for field in [&mut app, &mut title, &mut body] {
+                wipe_bytes(unsafe { field.as_bytes_mut() });
+            }
+            mark_malformed(&mut malformed_ids, &mut out);
+            continue; // nothing to show; a blank row is not a notification
+        }
+        let mut note = LockNotification {
             id,
             app,
             title,
@@ -1546,6 +1849,7 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
             sensitive,
         };
         if conflicted_ids.contains(&id) {
+            wipe_note(&mut note);
             continue;
         }
         if let Some(&slot) = out_index.get(&id) {
@@ -1581,10 +1885,15 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
                 // drops the slot. Index stays stable, so
                 // parsing stays linear in file size.
                 conflicted_ids.insert(id);
+                wipe_note(&mut note);
             } else {
                 out[slot].sensitive = sensitive;
+                // Older/identical duplicate: its copy is
+                // dropped wiped, not intact (lock-depth2).
+                wipe_note(&mut note);
             }
         } else if seen_ids.contains(&id) {
+            wipe_note(&mut note);
             continue; // a read row already claimed this id
         } else {
             seen_ids.insert(id);
@@ -1596,8 +1905,7 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
     // (lock7): read/conflicted sensitive rows included.
     for n in &mut out {
         if read_ids.contains(&n.id) || conflicted_ids.contains(&n.id) {
-            wipe_bytes(unsafe { n.body.as_bytes_mut() });
-            wipe_bytes(unsafe { n.title.as_bytes_mut() });
+            wipe_note(n);
         }
     }
     out.retain(|n| !read_ids.contains(&n.id) && !conflicted_ids.contains(&n.id));
@@ -1619,6 +1927,11 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
         out.select_nth_unstable_by(MAX_NOTIFICATIONS, |a, b| {
             b.at_unix.cmp(&a.at_unix).then(b.id.cmp(&a.id))
         });
+        // Cap tail is dropped wiped (lock-depth2), not
+        // with private text intact in freed buffers.
+        for n in &mut out[MAX_NOTIFICATIONS..] {
+            wipe_note(n);
+        }
         out.truncate(MAX_NOTIFICATIONS);
     }
     out.sort_by(|a, b| b.at_unix.cmp(&a.at_unix).then(b.id.cmp(&a.id)));
@@ -1636,56 +1949,104 @@ pub fn read_notifications() -> (Vec<LockNotification>, String) {
 /// or world-writable-non-sticky parent. Missing is the
 /// ordinary no-history state.
 fn read_notifications_from(path: &Path) -> (Vec<LockNotification>, String) {
-    let trusted = (|| -> bool {
-        let Ok(md) = std::fs::symlink_metadata(path) else {
-            return false;
-        };
-        if md.file_type().is_symlink() || !md.is_file() {
-            return false;
+    // Missing is the ordinary no-history state; present
+    // but untrusted/unreadable is reported as refused,
+    // not dressed as absence (lock-depth2 honest state).
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (Vec::new(), "no Crabby Shell notification history".into());
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if md.mode() & 0o022 != 0 {
-                return false;
-            }
-            if let Some(uid) = current_uid() {
-                if md.uid() != uid && md.uid() != 0 {
-                    return false;
-                }
-            }
-            if let Some(parent) = path.parent() {
-                // Parent swap is the attack (lock7): a
-                // group/world-writable or other-owned parent
-                // lets another user replace the checked file
-                // before open. Refuse; metadata error refuses
-                // too (was silently trusted).
-                match std::fs::symlink_metadata(parent) {
-                    Ok(pmd) => {
-                        if pmd.file_type().is_symlink()
-                            || !pmd.is_dir()
-                            || pmd.mode() & 0o022 != 0
-                            || current_uid().is_some_and(|uid| pmd.uid() != uid && pmd.uid() != 0)
-                        {
-                            return false;
-                        }
-                    }
-                    Err(_) => return false,
-                }
-            }
+        Err(_) => {
+            return (
+                Vec::new(),
+                "Crabby Shell notification history refused (unreadable)".into(),
+            );
         }
-        true
-    })();
-    if !trusted {
-        return (Vec::new(), "no Crabby Shell notification history".into());
+        Ok(md) if md.file_type().is_symlink() || !md.is_file() => {
+            return (
+                Vec::new(),
+                "Crabby Shell notification history refused (untrusted)".into(),
+            );
+        }
+        Ok(_) => {}
     }
-    match read_bounded_follow(path, MAX_NOTIFICATION_BYTES, false) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(parent) = path.parent() {
+            // Parent swap is the attack (lock7): a
+            // group/world-writable or other-owned parent
+            // lets another user replace the checked file
+            // before open. Refuse; metadata error refuses
+            // too (was silently trusted).
+            let parent_trusted = match std::fs::symlink_metadata(parent) {
+                Ok(pmd) => {
+                    !pmd.file_type().is_symlink()
+                        && pmd.is_dir()
+                        && pmd.mode() & 0o022 == 0
+                        && !current_uid().is_some_and(|uid| pmd.uid() != uid && pmd.uid() != 0)
+                }
+                Err(_) => false,
+            };
+            if !parent_trusted {
+                return (
+                    Vec::new(),
+                    "Crabby Shell notification history refused (untrusted)".into(),
+                );
+            }
+        }
+    }
+    // Open first, then trust-check the descriptor itself
+    // (lock-depth2 fd trust): owner/mode are judged on
+    // the very file that will be read, so a swap between
+    // a path check and the read cannot substitute an
+    // other-owned or writable history. O_NOFOLLOW in
+    // `open_bounded_file` refuses a symlinked final
+    // component at open time.
+    let file = match open_bounded_file(path, false) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (Vec::new(), "no Crabby Shell notification history".into());
+        }
+        Err(_) => {
+            return (
+                Vec::new(),
+                "Crabby Shell notification history refused (unreadable)".into(),
+            );
+        }
+    };
+    let fd_trusted = match file.metadata() {
+        Ok(md) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                md.is_file()
+                    && md.mode() & 0o022 == 0
+                    && !current_uid().is_some_and(|uid| md.uid() != uid && md.uid() != 0)
+            }
+            #[cfg(not(unix))]
+            {
+                md.is_file()
+            }
+        }
+        Err(_) => false,
+    };
+    if !fd_trusted {
+        return (
+            Vec::new(),
+            "Crabby Shell notification history refused (untrusted)".into(),
+        );
+    }
+    match read_bounded_file(file, MAX_NOTIFICATION_BYTES) {
         Ok(content) => {
             let items = parse_notifications(&content);
-            let label = format!("Crabby Shell history ({} unread)", items.len());
+            let label = format!("Crabby Shell history ({} unread shown)", items.len());
             (items, label)
         }
-        Err(_) => (Vec::new(), "no Crabby Shell notification history".into()),
+        Err(_) => (
+            Vec::new(),
+            "Crabby Shell notification history refused (unreadable)".into(),
+        ),
     }
 }
 
@@ -1764,30 +2125,76 @@ fn production_helper_trusted(helper: &Path) -> bool {
         {
             return false;
         }
-        let mut cur = helper.parent();
-        while let Some(dir) = cur {
-            if dir.as_os_str().is_empty() {
-                break;
+        // Parent chain: root-owned, not group/world
+        // writable. A root-owned symlinked parent dir is
+        // honoured only when its canonical target chain
+        // is equally trusted (lock-depth2): usrmerged
+        // layouts symlink /usr/sbin -> bin, and refusing
+        // that made production auth unavailable there,
+        // while a user-planted link still fails the
+        // root-ownership checks on link and target.
+        fn trusted_dir_chain(start: &Path, depth: usize) -> bool {
+            use std::os::unix::fs::MetadataExt;
+            if depth > 8 {
+                return false;
             }
-            match std::fs::symlink_metadata(dir) {
-                Ok(md) => {
-                    if !md.is_dir()
-                        || md.file_type().is_symlink()
-                        || md.uid() != 0
-                        || md.mode() & 0o022 != 0
-                    {
-                        return false;
-                    }
+            let mut cur = Some(start);
+            while let Some(dir) = cur {
+                if dir.as_os_str().is_empty() {
+                    break;
                 }
-                Err(_) => return false,
+                match std::fs::symlink_metadata(dir) {
+                    Ok(md) if md.file_type().is_symlink() => {
+                        if md.uid() != 0 {
+                            return false;
+                        }
+                        let Ok(target) = std::fs::canonicalize(dir) else {
+                            return false;
+                        };
+                        if !trusted_dir_chain(&target, depth + 1) {
+                            return false;
+                        }
+                    }
+                    Ok(md) => {
+                        if !md.is_dir() || md.uid() != 0 || md.mode() & 0o022 != 0 {
+                            return false;
+                        }
+                    }
+                    Err(_) => return false,
+                }
+                cur = dir.parent();
             }
-            cur = dir.parent();
+            true
         }
-        true
+        match helper.parent() {
+            Some(parent) => trusted_dir_chain(parent, 0),
+            None => false,
+        }
     }
     #[cfg(not(unix))]
     {
         false
+    }
+}
+
+/// Bounded reap (lock-depth2): `Child::wait` after a kill
+/// blocks without limit if the helper is stuck in
+/// uninterruptible sleep, freezing the lock screen on a
+/// check that has already failed closed. Poll for a short
+/// grace, then abandon the zombie to process exit rather
+/// than hang; the verdict is unaffected.
+fn reap_bounded(child: &mut std::process::Child) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 }
 
@@ -1882,7 +2289,7 @@ impl SecureAuthenticator for UnixChkpwdAuthenticator {
             Err(_) => {
                 wipe_bytes(&mut payload);
                 let _ = child.kill();
-                let _ = child.wait();
+                reap_bounded(&mut child);
                 return AuthOutcome::BackendUnavailable;
             }
         };
@@ -1891,25 +2298,27 @@ impl SecureAuthenticator for UnixChkpwdAuthenticator {
             // payload, kill+reap the helper, fail closed.
             wipe_bytes(&mut payload);
             let _ = child.kill();
-            let _ = child.wait();
+            reap_bounded(&mut child);
             let _ = writer.join();
             return AuthOutcome::BackendUnavailable;
         }
-        let deadline = std::time::Instant::now() + self.timeout.min(Duration::from_secs(60));
+        let deadline = std::time::Instant::now()
+            .checked_add(self.timeout.min(Duration::from_secs(60)))
+            .unwrap_or_else(std::time::Instant::now);
         let code = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.code(),
                 Ok(None) => {
                     if std::time::Instant::now() >= deadline {
                         let _ = child.kill();
-                        let _ = child.wait();
+                        reap_bounded(&mut child);
                         break None;
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(_) => {
                     let _ = child.kill();
-                    let _ = child.wait();
+                    reap_bounded(&mut child);
                     break None;
                 }
             }
@@ -1971,7 +2380,7 @@ fn capability_value(items: &[Value], key: &str) -> Option<bool> {
 
 fn as_str(v: Option<&Value>) -> Option<String> {
     match v {
-        Some(Value::String(s)) => Some(sanitize_display_text(s, 160)),
+        Some(Value::String(s)) => Some(sanitize_redacted(s, 160)),
         _ => None,
     }
 }
@@ -1993,6 +2402,13 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
         Some(Value::Array { items, .. }) => items,
         _ => return None,
     };
+    // Bounded examination (lock-depth2): a real GetAll
+    // reply carries a handful of properties; an unbounded
+    // dict made every per-key scan below linear in a
+    // hostile reply size, repeatedly.
+    if items.len() > 512 {
+        return None;
+    }
     // Duplicate known keys are ambiguous evidence (proof14,
     // extending proof13 capability handling): first-wins
     // status/metadata/volume/position is not a session.
@@ -2022,8 +2438,12 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
         _ => return None,
     };
     let metadata = match dict_get(items, "Metadata") {
-        Some(Value::Array { items, .. }) => items.as_slice(),
-        _ => &[],
+        Some(Value::Array { items, .. }) if items.len() <= 512 => items.as_slice(),
+        // Absent metadata is an unknown-title session;
+        // present-but-wrong-typed or oversized metadata
+        // is a malformed reply, not a session.
+        None => &[],
+        _ => return None,
     };
     // Duplicate metadata keys poison that field only
     // (main, proof171): dict_get returns None for a
@@ -2054,7 +2474,7 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
             .join(", "),
         other => as_str(other).unwrap_or_default(),
     };
-    let artist = sanitize_display_text(&artist, 160);
+    let artist = sanitize_redacted(&artist, 160);
     let album = as_str(dict_get(metadata, "xesam:album")).unwrap_or_default();
     // Out-of-range times are unknown (0), not clamped into
     // plausible facts: a hostile length of i64::MAX is not a
@@ -2150,12 +2570,17 @@ pub fn mpris_refresh(conn: &mut Connection) -> Result<Option<MprisPlayer>, Strin
             &[],
             timeout,
         )
-        .map_err(|e| clean_error(&e))?;
+        .map_err(|e| clean_dbus_error(&e))?;
+    // A malformed ListNames reply is unavailable, not
+    // "no player" (lock-depth2 honest partial state).
+    let Some(Value::Array { items, .. }) = names.first() else {
+        return Err("MPRIS unavailable: malformed ListNames reply".into());
+    };
     // Filter/dedupe over the whole (already received) name
     // list before capping: unique :1.NNN names must not
     // crowd out the real player (proof18).
     let mut players: Vec<String> = Vec::new();
-    if let Some(Value::Array { items, .. }) = names.first() {
+    {
         let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for item in items {
             if let Value::String(name) = item {
@@ -2166,8 +2591,10 @@ pub fn mpris_refresh(conn: &mut Connection) -> Result<Option<MprisPlayer>, Strin
         }
     }
     players.sort();
+    let total_players = players.len();
     players.truncate(64);
     let mut best: Option<MprisPlayer> = None;
+    let mut queried = 0usize;
     for name in players {
         let Some(timeout) = dbus_timeout_until(deadline, std::time::Instant::now()) else {
             break;
@@ -2178,6 +2605,7 @@ pub fn mpris_refresh(conn: &mut Connection) -> Result<Option<MprisPlayer>, Strin
         {
             break;
         }
+        queried += 1;
         let props = conn.call_timeout(
             Some(&name),
             "/org/mpris/MediaPlayer2",
@@ -2209,7 +2637,78 @@ pub fn mpris_refresh(conn: &mut Connection) -> Result<Option<MprisPlayer>, Strin
             });
         }
     }
+    // Players existed but none was readable, or the
+    // deadline/cap left some unqueried: that is
+    // unavailable/partial, never a clean "no player"
+    // (lock-depth2).
+    if best.is_none() && total_players > 0 && queried < total_players {
+        return Err("MPRIS unavailable: player scan incomplete".into());
+    }
+    if best.is_none() && total_players > 0 {
+        return Err("MPRIS unavailable: no readable player".into());
+    }
     Ok(best)
+}
+
+/// Canonical D-Bus unique name (`:1.42`): identifies one
+/// connection, unlike a well-known name that a different
+/// player can re-acquire after the original exits.
+#[cfg(any(unix, test))]
+fn valid_unique_bus_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(':') else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let digit_run = |v: Option<&str>| {
+        v.is_some_and(|v| !v.is_empty() && v.len() <= 10 && v.bytes().all(|b| b.is_ascii_digit()))
+    };
+    digit_run(parts.next()) && digit_run(parts.next()) && parts.next().is_none()
+}
+
+/// Resolve the player's *current* owner to its unique
+/// name and re-read its session from that connection
+/// (lock-depth2 wrong-target): capabilities captured at
+/// refresh time must not authorise driving whoever owns
+/// the well-known name now. Control/volume calls are
+/// then addressed to the unique name, which cannot be
+/// re-acquired by a different player.
+#[cfg(unix)]
+fn mpris_fresh_target(
+    conn: &mut Connection,
+    bus_name: &str,
+    deadline: std::time::Instant,
+) -> Result<(String, MediaSession), String> {
+    let timeout = dbus_timeout_until(deadline, std::time::Instant::now())
+        .ok_or("MPRIS unavailable: D-Bus deadline exceeded")?;
+    let owner = conn
+        .call_timeout(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetNameOwner",
+            &[Value::String(bus_name.to_string())],
+            timeout,
+        )
+        .map_err(|e| clean_dbus_error(&e))?;
+    let unique = match owner.first() {
+        Some(Value::String(name)) if valid_unique_bus_name(name) => name.clone(),
+        _ => return Err("MPRIS unavailable: malformed GetNameOwner reply".into()),
+    };
+    let timeout = dbus_timeout_until(deadline, std::time::Instant::now())
+        .ok_or("MPRIS unavailable: D-Bus deadline exceeded")?;
+    let props = conn
+        .call_timeout(
+            Some(&unique),
+            "/org/mpris/MediaPlayer2",
+            Some("org.freedesktop.DBus.Properties"),
+            "GetAll",
+            &[Value::String("org.mpris.MediaPlayer2.Player".into())],
+            timeout,
+        )
+        .map_err(|e| clean_dbus_error(&e))?;
+    let session =
+        extract_mpris(&props, None).ok_or("MPRIS unavailable: player session unreadable")?;
+    Ok((unique, session))
 }
 
 fn valid_mpris_bus_name(name: &str) -> bool {
@@ -2262,16 +2761,27 @@ pub fn mpris_control(
     if !valid_mpris_bus_name(&player.bus_name) || !mpris_control_allowed(&player.session, method) {
         return Err("refused: transport not advertised by this player".into());
     }
+    // Revalidate against the current owner and address
+    // its unique name (lock-depth2): the well-known name
+    // may have been re-acquired by a different player
+    // since refresh, whose capabilities were never read.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let (unique, fresh) = mpris_fresh_target(conn, &player.bus_name, deadline)?;
+    if !mpris_control_allowed(&fresh, method) {
+        return Err("refused: transport not advertised by this player".into());
+    }
+    let timeout = dbus_timeout_until(deadline, std::time::Instant::now())
+        .ok_or("MPRIS unavailable: D-Bus deadline exceeded")?;
     conn.call_timeout(
-        Some(&player.bus_name),
+        Some(&unique),
         "/org/mpris/MediaPlayer2",
         Some("org.mpris.MediaPlayer2.Player"),
         method,
         &[],
-        DBUS_TIMEOUT,
+        timeout,
     )
     .map(|_| ())
-    .map_err(|e| clean_error(&e))
+    .map_err(|e| clean_dbus_error(&e))
 }
 
 /// Set player volume (0..=100) via the `Volume` property.
@@ -2304,10 +2814,18 @@ pub fn mpris_set_volume(
     {
         return Err("refused: volume not controllable on this player".into());
     }
+    // Same fresh-owner revalidation as transport control.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let (unique, fresh) = mpris_fresh_target(conn, &player.bus_name, deadline)?;
+    if !fresh.can_control || fresh.volume.is_none() {
+        return Err("refused: volume not controllable on this player".into());
+    }
     let value =
         Value::variant(Value::Double(percent as f64 / 100.0)).map_err(|e| clean_error(&e))?;
+    let timeout = dbus_timeout_until(deadline, std::time::Instant::now())
+        .ok_or("MPRIS unavailable: D-Bus deadline exceeded")?;
     conn.call_timeout(
-        Some(&player.bus_name),
+        Some(&unique),
         "/org/mpris/MediaPlayer2",
         Some("org.freedesktop.DBus.Properties"),
         "Set",
@@ -2316,10 +2834,10 @@ pub fn mpris_set_volume(
             Value::String("Volume".into()),
             value,
         ],
-        DBUS_TIMEOUT,
+        timeout,
     )
     .map(|_| ())
-    .map_err(|e| clean_error(&e))
+    .map_err(|e| clean_dbus_error(&e))
 }
 
 #[cfg(not(unix))]
@@ -2334,8 +2852,8 @@ pub fn session_bus() -> Result<Connection, String> {
     // fake bus with spoofed metadata/transport targets.
     let uid = current_uid().ok_or("session bus unavailable: no uid")?;
     let address = format!("unix:path=/run/user/{uid}/bus");
-    let addresses = parse_bus_addresses(&address).map_err(|e| clean_error(&e))?;
-    Connection::connect_any(&addresses).map_err(|e| clean_error(&e))
+    let addresses = parse_bus_addresses(&address).map_err(|e| clean_dbus_error(&e))?;
+    Connection::connect_any(&addresses).map_err(|e| clean_dbus_error(&e))
 }
 
 // ---------- logind lock request (request-only) ----------
@@ -2350,12 +2868,14 @@ pub fn system_bus() -> Result<Connection, String> {
     // the lock-screen environment point logind calls at a fake
     // bus.
     let address = "unix:path=/run/dbus/system_bus_socket".to_string();
-    let addresses = parse_bus_addresses(&address).map_err(|e| clean_error(&e))?;
-    Connection::connect_any(&addresses).map_err(|e| clean_error(&e))
+    let addresses = parse_bus_addresses(&address).map_err(|e| clean_dbus_error(&e))?;
+    Connection::connect_any(&addresses).map_err(|e| clean_dbus_error(&e))
 }
 
-/// Ask logind to lock this session (`Session.Lock()`), falling
-/// back to `Manager.LockSessions()`. This is a *request*: the OS
+/// Ask logind to lock this session (`Session.Lock()`).
+/// There is deliberately no `Manager.LockSessions()`
+/// fallback: a failed per-session lookup must not widen
+/// the request to every session. This is a *request*: the OS
 /// owns the real lock surface, so the result is reported as a
 /// request outcome and never as "session locked by Crabby".
 #[cfg(not(unix))]
@@ -2400,7 +2920,7 @@ pub fn request_system_lock() -> Result<String, String> {
             &[],
             DBUS_TIMEOUT,
         )
-        .map_err(|e| format!("logind refused the lock request: {}", clean_error(&e)))?;
+        .map_err(|e| format!("logind refused the lock request: {}", clean_dbus_error(&e)))?;
         return Ok("Lock requested from the system (logind Session.Lock). \
              The system owns the lock surface; this window did not lock the session."
             .into());
@@ -4799,7 +5319,7 @@ mod lock6_tests {
         // Group/world-writable: planted phishing content.
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o666)).unwrap();
         let (items, label) = read_notifications_from(&real);
-        assert!(items.is_empty() && label.contains("no Crabby Shell"));
+        assert!(items.is_empty() && label.contains("refused"), "{label}");
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
         let link = dir.join("link.txt");
         std::os::unix::fs::symlink(&real, &link).unwrap();
@@ -4810,5 +5330,263 @@ mod lock6_tests {
         let (items, _) = read_notifications_from(&real);
         assert!(items.is_empty(), "group-writable parent refused");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod lock_depth2_tests {
+    use super::*;
+
+    #[test]
+    fn same_name_different_uid_poisons_list_in_either_order() {
+        // Name-based PAM resolution ambiguity: a login-range
+        // `root` must not list when a uid-0 `root` row exists,
+        // whichever row comes first; same for a non-canonical
+        // second uid spelling.
+        for content in [
+            "root:x:1000:1000::/home/root:/bin/bash\nroot:x:0:0::/root:/bin/bash\nalice:x:1001:1001:Alice:/home/alice:/bin/bash\n",
+            "root:x:0:0::/root:/bin/bash\nroot:x:1000:1000::/home/root:/bin/bash\nalice:x:1001:1001:Alice:/home/alice:/bin/bash\n",
+            "alice:x:1000:1000:Alice:/home/alice:/bin/bash\nalice:x:+1000:1000:Alice:/home/alice:/bin/bash\nbob:x:1001:1001:Bob:/home/bob:/bin/bash\n",
+        ] {
+            let users = parse_passwd_users(content, None);
+            assert_eq!(users.len(), 1, "{content:?} -> {users:?}");
+            assert!(users[0].id == "alice" || users[0].id == "bob");
+        }
+    }
+
+    #[test]
+    fn gecos_impersonation_falls_back_to_account_id() {
+        let content = "alice:x:1000:1000:root:/home/alice:/bin/bash\n\
+                       bob:x:1001:1001:alice:/home/bob:/bin/bash\n\
+                       carol:x:1002:1002:Carol Danvers:/home/carol:/bin/bash\n";
+        let users = parse_passwd_users(content, None);
+        let display = |id: &str| {
+            users
+                .iter()
+                .find(|u| u.id == id)
+                .map(|u| u.display_name.as_str())
+        };
+        assert_eq!(display("alice"), Some("alice"));
+        assert_eq!(display("bob"), Some("bob"));
+        assert_eq!(display("carol"), Some("Carol Danvers"));
+    }
+
+    #[test]
+    fn clean_error_redacts_digit_runs_before_cap() {
+        let msg = format!("{} code 123456 tail", "x".repeat(150));
+        let cleaned = clean_error(&msg);
+        assert!(!cleaned.contains("123456"), "{cleaned}");
+        assert!(!cleaned.contains("12345"), "partial code leaked: {cleaned}");
+        // Short digit runs (os error numbers) stay readable.
+        assert!(clean_error(&"failed (os error 13)").contains("13"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dbus_remote_error_message_never_echoed() {
+        let e = platform::dbus_client::ClientError::Remote {
+            name: "org.example.PlayerError".into(),
+            message: "secret track title 123456".into(),
+        };
+        assert_eq!(clean_dbus_error(&e), "D-Bus error org.example.PlayerError");
+        let hostile = platform::dbus_client::ClientError::Remote {
+            name: "not a name\n123456".into(),
+            message: "secret".into(),
+        };
+        assert_eq!(clean_dbus_error(&hostile), "D-Bus remote error");
+    }
+
+    #[test]
+    fn battery_capacity_incoherent_with_counters_is_unknown() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-lock-depth2-batt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bat = root.join("BAT0");
+        std::fs::create_dir_all(&bat).unwrap();
+        for (name, value) in [
+            ("type", "Battery"),
+            ("present", "1"),
+            ("status", "Discharging"),
+            ("capacity", "100"),
+            ("energy_now", "1000000"),
+            ("energy_full", "50000000"),
+            ("power_now", "10000000"),
+        ] {
+            std::fs::write(bat.join(name), value).unwrap();
+        }
+        let (status, label) = read_battery_from(&root);
+        assert_eq!(status.percent, None, "spliced capacity trusted: {status:?}");
+        assert!(label.contains("BAT0"), "{label}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wireless_many_ifaces_and_conflict_drop() {
+        let mut content = String::new();
+        for i in 0..5000 {
+            content.push_str(&format!("wlan{i}: 0000 49. -61. -256 0 0 0\n"));
+        }
+        content.push_str("wlan7: 0000 70. -40. -256 0 0 0\n");
+        let out = parse_wireless(&content);
+        assert_eq!(out.len(), 4999);
+        assert!(out.iter().all(|(n, _)| n != "wlan7"));
+    }
+
+    #[test]
+    fn wifi_kind_requires_predictable_wifi_name() {
+        let route = |iface: &str| {
+            format!(
+                "Iface Destination Gateway Flags RefCnt Use Metric Mask\n\
+                 {iface} 00000000 0101A8C0 0003 0 0 100 00000000\n"
+            )
+        };
+        let oper = |iface: &str| vec![(iface.to_string(), "up".to_string())];
+        assert_eq!(
+            network_status(&route("wllama0"), "", &oper("wllama0")).kind,
+            NetworkKind::Ethernet
+        );
+        assert_eq!(
+            network_status(&route("wlp3s0"), "", &oper("wlp3s0")).kind,
+            NetworkKind::Wifi
+        );
+    }
+
+    #[test]
+    fn notification_code_straddling_display_cap_is_sensitive() {
+        // Code/keyword sit past the 240-char body cap: judging
+        // only the sanitised prefix missed them and could show
+        // a partial code under a non-sensitive flag.
+        let body = format!("{}verification code 123456", "hello ".repeat(45));
+        let content =
+            format!("crabby-shell-notifications 1\n1\t100\t1\t0\t0\tMail\tHello\t{body}\t\t\t\n");
+        let items = parse_notifications_at(&content, 200);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].sensitive, "cap-straddling code not sensitive");
+        assert!(items[0].body.is_empty(), "sensitive body retained");
+    }
+
+    #[test]
+    fn mpris_oversized_or_wrong_typed_metadata_refused() {
+        let entry = |k: &str, v: Value| (Value::String(k.into()), Value::variant(v).unwrap());
+        let mut entries = vec![entry("PlaybackStatus", Value::String("Playing".into()))];
+        for i in 0..600 {
+            entries.push(entry(&format!("Junk{i}"), Value::Int32(i)));
+        }
+        let props = vec![Value::dict("s", "v", entries)];
+        assert!(
+            extract_mpris(&props, None).is_none(),
+            "oversized dict accepted"
+        );
+        let props = vec![Value::dict(
+            "s",
+            "v",
+            vec![
+                entry("PlaybackStatus", Value::String("Playing".into())),
+                entry("Metadata", Value::String("not a dict".into())),
+            ],
+        )];
+        assert!(
+            extract_mpris(&props, None).is_none(),
+            "wrong-typed metadata accepted"
+        );
+    }
+
+    #[test]
+    fn unique_bus_name_shape() {
+        assert!(valid_unique_bus_name(":1.42"));
+        assert!(!valid_unique_bus_name("org.mpris.MediaPlayer2.vlc"));
+        assert!(!valid_unique_bus_name(":1."));
+        assert!(!valid_unique_bus_name(":1.42.7"));
+        assert!(!valid_unique_bus_name(":a.b"));
+    }
+}
+
+#[cfg(test)]
+mod residuals_tests {
+    use super::*;
+
+    #[test]
+    fn clean_error_redacts_secret_shapes_before_cap() {
+        for (msg, secret) in [
+            (
+                "/tmp/db_password=hunter2pw unavailable".to_string(),
+                "hunter2pw",
+            ),
+            ("Bearer abcdef123456 refused".to_string(), "abcdef123456"),
+            ("Cookie: session=abcdef123456".to_string(), "abcdef123456"),
+            (
+                format!("{} x-api-key=abcdef123456", "x ".repeat(70)),
+                "abcdef123456",
+            ),
+        ] {
+            let cleaned = clean_error(&msg);
+            assert!(!cleaned.contains(secret), "{cleaned}");
+            assert!(cleaned.chars().count() <= 160, "{cleaned}");
+        }
+    }
+
+    #[test]
+    fn notification_storage_redacted_classification_kept() {
+        // Bearer/Cookie shapes have no classifier keyword:
+        // stored fields must still carry no secret.
+        let content = "crabby-shell-notifications 1\n\
+            1\t100\t1\t0\t0\tMail\tBearer abcdef123456\tCookie: session=abcdef123456\t\t\t\n\
+            2\t101\t1\t0\t0\tMail\tHello\tdb_password=hunter2pw\t\t\t\n";
+        let items = parse_notifications_at(content, 200);
+        assert_eq!(items.len(), 2);
+        let rendered = format!(
+            "{:?}",
+            items
+                .iter()
+                .map(|n| (&n.app, &n.title, &n.body))
+                .collect::<Vec<_>>()
+        );
+        assert!(!rendered.contains("abcdef123456"), "{rendered}");
+        assert!(!rendered.contains("hunter2pw"), "{rendered}");
+        // db_password body still classified sensitive (and
+        // therefore wiped) — redaction did not weaken it.
+        assert!(items.iter().any(|n| n.sensitive && n.body.is_empty()));
+    }
+
+    #[test]
+    fn mpris_metadata_redacted_before_cap() {
+        let entry = |k: &str, v: Value| (Value::String(k.into()), Value::variant(v).unwrap());
+        let metadata = Value::dict(
+            "s",
+            "v",
+            vec![
+                entry("xesam:title", Value::String("Bearer abcdef123456".into())),
+                entry(
+                    "xesam:artist",
+                    Value::String("Cookie: session=abcdef123456".into()),
+                ),
+                entry("xesam:album", Value::String("Secret Track".into())),
+            ],
+        );
+        let props = vec![Value::dict(
+            "s",
+            "v",
+            vec![
+                entry("PlaybackStatus", Value::String("Playing".into())),
+                entry("Metadata", metadata),
+            ],
+        )];
+        let m = extract_mpris(&props, None).expect("session");
+        assert!(!m.title.contains("abcdef123456"), "{}", m.title);
+        assert!(!m.artist.contains("abcdef123456"), "{}", m.artist);
+        assert_eq!(m.album, "Secret Track");
+    }
+
+    #[test]
+    fn gecos_secret_shape_redacted_username_kept() {
+        let content = "alice:x:1000:1000:db_password=hunter2pw:/home/alice:/bin/bash\n";
+        let users = parse_passwd_users(content, None);
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].id, "alice");
+        assert!(
+            !users[0].display_name.contains("hunter2pw"),
+            "{}",
+            users[0].display_name
+        );
     }
 }

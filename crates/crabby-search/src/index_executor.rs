@@ -60,8 +60,8 @@ use std::time::Duration;
 use crabby_core::watch::{native_backend, WatchBackend, WatchEvent, WatchKind, Watcher};
 
 use crate::index_maintenance::{
-    exclusion_for, plan_index_maintenance, MaintenanceConditions, MaintenancePlan,
-    MaintenancePolicy, RootAction, RootKind, RootState,
+    plan_index_maintenance, ExclusionLabelFolder, MaintenanceConditions, MaintenancePlan,
+    MaintenancePolicy, PreparedExclusionLabel, PreparedExclusions, RootAction, RootKind, RootState,
 };
 
 pub const MANIFEST_VERSION: u32 = 1;
@@ -79,7 +79,7 @@ pub const MAX_MANIFEST_QUERY_CHARS: usize = 1_024;
 
 fn valid_rel_path(rel: &str) -> bool {
     !rel.is_empty()
-        && rel.chars().count() <= MAX_REL_PATH_CHARS
+        && !crate::char_count_exceeds(rel, MAX_REL_PATH_CHARS)
         && !rel.starts_with('/')
         // Backslash is a separator on Windows: `a\..\evil`
         // and drive-spelled `C:/evil` are not relative paths.
@@ -177,13 +177,33 @@ impl Manifest {
         // a foreign/future/malformed header are not an index
         // this build can claim to have read.
         let header_ok = match lines.next() {
-            Some(header) => {
-                let parts: Vec<&str> = header.split('\t').collect();
+            // Length first, like entry lines below: a writer
+            // header is the magic, schema `1`, a non-negative
+            // i64 timestamp, and a label capped at 512 chars
+            // (<= 4 bytes each), so anything past this bound
+            // is foreign and must not be split-scanned for
+            // tabs or digit-scanned whole by `canonical_*`
+            // (an unbounded digit field would otherwise be
+            // walked end to end before rejection).
+            Some(header) if header.len() <= 512 * 4 + 128 => {
+                let parts: Vec<&str> = header.splitn(5, '\t').collect();
                 match parts.as_slice() {
                     ["crabby-index-manifest", schema, built, label]
                         if crate::model::canonical_u64(schema)
                             == Some(u64::from(MANIFEST_VERSION))
                             && crate::model::canonical_i64(built).is_some_and(|t| t >= 0)
+                            // Bound before trim: the writer caps
+                            // the stored label at 512 chars
+                            // (`stored_label`), so a longer label
+                            // is foreign and must be rejected
+                            // after scanning at most 513 chars --
+                            // never trim-scanned whole first (a
+                            // multi-MB whitespace label would
+                            // otherwise be walked end to end
+                            // before the bound ever ran). The
+                            // trim/control scans below then only
+                            // ever see <= 512 chars.
+                            && label.chars().take(513).count() <= 512
                             && !label.trim().is_empty()
                             && !label
                                 .chars()
@@ -197,6 +217,7 @@ impl Manifest {
                     _ => false,
                 }
             }
+            Some(_) => false,
             None => return m,
         };
         if !header_ok {
@@ -209,6 +230,14 @@ impl Manifest {
         // multiple are counted skipped, not parsed.
         let mut lines = lines.peekable();
         for line in lines.by_ref().take(MAX_SCAN_ENTRIES * 2) {
+            // A valid line is bounded (two numbers + a
+            // capped relative path); an oversized line is
+            // skipped evidence, never scanned whole by
+            // `valid_rel_path`.
+            if line.len() > MAX_REL_PATH_CHARS * 4 + 64 {
+                m.skipped_lines += 1;
+                continue;
+            }
             let parts: Vec<&str> = line.splitn(3, '\t').collect();
             let parsed = (|| {
                 let [size, mtime, rel] = parts.as_slice() else {
@@ -366,13 +395,18 @@ impl ScanReport {
 /// ([`MAX_PENDING_SCAN_DIRS`]); hitting the cap marks
 /// the scan truncated, so absence claims stay honest.
 pub fn scan_root(root: &Path, exclusion_patterns: &[String]) -> ScanReport {
-    scan_root_with_pending_cap("", root, exclusion_patterns, MAX_PENDING_SCAN_DIRS)
+    scan_root_with_pending_cap(
+        "",
+        root,
+        &PreparedExclusions::new(exclusion_patterns),
+        MAX_PENDING_SCAN_DIRS,
+    )
 }
 
 fn scan_root_with_pending_cap(
     label: &str,
     root: &Path,
-    exclusion_patterns: &[String],
+    exclusions: &PreparedExclusions,
     pending_cap: usize,
 ) -> ScanReport {
     use crate::store_paths::{fs_identity, VerifiedDir};
@@ -383,11 +417,11 @@ fn scan_root_with_pending_cap(
     // carry the excluded components, so without this check
     // the whole tree would enter the manifest. Privacy
     // patterns match any path component, root included.
-    if root_is_excluded(label, root, exclusion_patterns) {
+    if root_is_excluded_prepared(label, root, exclusions) {
         report.excluded_skipped = 1;
         return report;
     }
-    let prefixes = root_context_prefixes(label, root, exclusion_patterns);
+    let prefixes = root_context_prefixes(label, root, exclusions);
     let root_dir = match VerifiedDir::open_root(root) {
         Ok(d) => d,
         Err(_) => {
@@ -397,19 +431,24 @@ fn scan_root_with_pending_cap(
         }
     };
     // Stack entries: (open path under the resolved root,
-    // relative path, depth, identity captured at listing).
+    // relative path, depth, identity captured at listing,
+    // folded label of the relative path). Carrying the
+    // folded parent label means each entry folds only
+    // its own name, not every ancestor again.
     let mut stack: Vec<(
         PathBuf,
         String,
         usize,
         Option<crate::store_paths::FsIdentity>,
+        PreparedExclusionLabel,
     )> = vec![(
         root_dir.path().to_path_buf(),
         String::new(),
         0,
         root_dir.identity(),
+        PreparedExclusionLabel::default(),
     )];
-    while let Some((dir_path, rel, depth, identity)) = stack.pop() {
+    while let Some((dir_path, rel, depth, identity, rel_label)) = stack.pop() {
         // Breadth bound: millions of empty dirs must not keep
         // the walk (and stack) growing past the entry cap.
         if report.dirs_visited >= 50_000 {
@@ -454,12 +493,12 @@ fn scan_root_with_pending_cap(
             // represented in the manifest; lossy spelling
             // would index a path that does not exist and
             // could collide with a sibling. Skip honestly.
-            let Some(name) = name_os.to_str().map(str::to_string) else {
+            let Some(name) = name_os.to_str() else {
                 report.record_error(&rel);
                 continue;
             };
             let child_rel = if rel.is_empty() {
-                name.clone()
+                name.to_string()
             } else {
                 format!("{rel}/{name}")
             };
@@ -475,7 +514,12 @@ fn scan_root_with_pending_cap(
                 report.symlinks_skipped += 1;
                 continue;
             }
-            if excluded_in_context(exclusion_patterns, &prefixes, &child_rel) {
+            let child_label = if exclusions.is_empty() {
+                PreparedExclusionLabel::default()
+            } else {
+                rel_label.child(name)
+            };
+            if excluded_in_context_label(exclusions, &prefixes, &child_label) {
                 report.excluded_skipped += 1;
                 continue;
             }
@@ -507,9 +551,10 @@ fn scan_root_with_pending_cap(
                     child_rel,
                     depth + 1,
                     fs_identity(&meta),
+                    child_label,
                 ));
             } else if meta.is_file() {
-                if child_rel.chars().count() > MAX_REL_PATH_CHARS {
+                if crate::char_count_exceeds(&child_rel, MAX_REL_PATH_CHARS) {
                     report.record_error(&child_rel);
                     continue;
                 }
@@ -554,7 +599,12 @@ pub fn diff_manifest(
     scan: &ScanReport,
     exclusion_patterns: &[String],
 ) -> ManifestDiff {
-    diff_manifest_in_context(manifest, scan, exclusion_patterns, &[])
+    diff_manifest_in_context(
+        manifest,
+        scan,
+        &PreparedExclusions::new(exclusion_patterns),
+        &[],
+    )
 }
 
 /// Diff with root-context prefixes, so an entry indexed
@@ -565,8 +615,8 @@ pub fn diff_manifest(
 fn diff_manifest_in_context(
     manifest: &Manifest,
     scan: &ScanReport,
-    exclusion_patterns: &[String],
-    prefixes: &[String],
+    exclusions: &PreparedExclusions,
+    prefixes: &[PreparedExclusionLabel],
 ) -> ManifestDiff {
     let mut diff = ManifestDiff::default();
     let scanned: BTreeMap<&str, &ManifestEntry> = scan
@@ -605,8 +655,14 @@ fn diff_manifest_in_context(
             }
         }
     };
+    // Sorted manifest keys share parents in runs; the
+    // folder caches each distinct parent's folded label
+    // so only the final component folds per entry.
+    let mut label_folder = ExclusionLabelFolder::default();
     for rel in manifest.entries.keys() {
-        if excluded_in_context(exclusion_patterns, prefixes, rel) {
+        if !exclusions.is_empty()
+            && excluded_in_context_label(exclusions, prefixes, &label_folder.label(rel))
+        {
             diff.now_excluded.push(rel.clone());
         } else if !scanned.contains_key(rel.as_str()) && !absence_unproven(rel) {
             // A truncated or errored scan cannot prove
@@ -636,11 +692,12 @@ fn diff_manifest_in_context(
 /// hole without un-anchoring the pattern grammar itself.
 /// Empty when no pattern is multi-component: single-
 /// component patterns already match any component.
-fn root_context_prefixes(label: &str, root: &Path, exclusion_patterns: &[String]) -> Vec<String> {
-    let multi = exclusion_patterns
-        .iter()
-        .any(|p| p.trim().trim_matches(['/', '\\']).contains(['/', '\\']));
-    if !multi {
+fn root_context_prefixes(
+    label: &str,
+    root: &Path,
+    exclusions: &PreparedExclusions,
+) -> Vec<PreparedExclusionLabel> {
+    if !exclusions.has_multi_component() {
         return Vec::new();
     }
     let mut prefixes: Vec<String> = Vec::new();
@@ -664,18 +721,44 @@ fn root_context_prefixes(label: &str, root: &Path, exclusion_patterns: &[String]
     if let Ok(canonical) = std::fs::canonicalize(root) {
         add_suffixes(&canonical.to_string_lossy());
     }
+    // Fold each suffix once here; per-entry checks reuse
+    // them instead of reformatting and refolding
+    // `prefix/rel` for every entry.
     prefixes
+        .iter()
+        .map(|suffix| PreparedExclusionLabel::new(suffix))
+        .collect()
 }
 
 /// Exclusion test for a root-relative path, including
 /// root-context completions (see `root_context_prefixes`).
-fn excluded_in_context(exclusion_patterns: &[String], prefixes: &[String], rel: &str) -> bool {
-    if exclusion_for(exclusion_patterns, rel).is_some() {
-        return true;
+fn excluded_in_context(
+    exclusions: &PreparedExclusions,
+    prefixes: &[PreparedExclusionLabel],
+    rel: &str,
+) -> bool {
+    if exclusions.is_empty() {
+        return false;
     }
-    prefixes
-        .iter()
-        .any(|prefix| exclusion_for(exclusion_patterns, &format!("{prefix}/{rel}")).is_some())
+    excluded_in_context_label(exclusions, prefixes, &PreparedExclusionLabel::new(rel))
+}
+
+/// [`excluded_in_context`] for a label the caller
+/// already folded (incrementally from its parent in a
+/// tree walk, or via [`ExclusionLabelFolder`] in a flat
+/// pass): no component refolds here, however many
+/// patterns and root-context prefixes it is checked
+/// against.
+fn excluded_in_context_label(
+    exclusions: &PreparedExclusions,
+    prefixes: &[PreparedExclusionLabel],
+    rel: &PreparedExclusionLabel,
+) -> bool {
+    !exclusions.is_empty()
+        && (exclusions.matches_label(rel)
+            || prefixes
+                .iter()
+                .any(|prefix| exclusions.matches_prefixed(prefix, rel)))
 }
 
 /// True when the root itself is covered by an exclusion
@@ -695,33 +778,23 @@ fn excluded_in_context(exclusion_patterns: &[String], prefixes: &[String], rel: 
 /// a root symlink retargeted into an excluded tree after
 /// indexing is purged/hidden on the next run/query
 /// instead of staying searchable.
-fn root_is_excluded(label: &str, root: &Path, exclusion_patterns: &[String]) -> bool {
-    if exclusion_patterns.is_empty() {
+fn root_is_excluded_prepared(label: &str, root: &Path, exclusions: &PreparedExclusions) -> bool {
+    if exclusions.is_empty() {
         return false;
     }
-    if exclusion_for(exclusion_patterns, label).is_some()
-        || exclusion_for(
-            exclusion_patterns,
-            &root.to_string_lossy().replace('\\', "/"),
-        )
-        .is_some()
-    {
+    if exclusions.matches(label) || exclusions.matches(&root.to_string_lossy().replace('\\', "/")) {
         return true;
     }
     // Multi-component pattern matching the root itself or
     // an ancestor suffix of it.
-    if root_context_prefixes(label, root, exclusion_patterns)
+    if root_context_prefixes(label, root, exclusions)
         .iter()
-        .any(|suffix| exclusion_for(exclusion_patterns, suffix).is_some())
+        .any(|suffix| exclusions.matches_label(suffix))
     {
         return true;
     }
     match std::fs::canonicalize(root) {
-        Ok(canonical) => exclusion_for(
-            exclusion_patterns,
-            &canonical.to_string_lossy().replace('\\', "/"),
-        )
-        .is_some(),
+        Ok(canonical) => exclusions.matches(&canonical.to_string_lossy().replace('\\', "/")),
         // Unresolvable. A plain missing root (unmounted
         // drive, deleted folder) keeps its literal verdict
         // so the offline index stays queryable. But when
@@ -752,7 +825,14 @@ pub fn root_state_from_disk(
     manifest: &Manifest,
     exclusion_patterns: &[String],
 ) -> (RootState, ScanReport, ManifestDiff) {
-    root_state_from_disk_inner(label, kind, root, manifest, exclusion_patterns, None)
+    root_state_from_disk_inner(
+        label,
+        kind,
+        root,
+        manifest,
+        &PreparedExclusions::new(exclusion_patterns),
+        None,
+    )
 }
 
 fn root_state_from_disk_inner(
@@ -760,11 +840,11 @@ fn root_state_from_disk_inner(
     kind: RootKind,
     root: &Path,
     manifest: &Manifest,
-    exclusion_patterns: &[String],
+    exclusions: &PreparedExclusions,
     manifest_path: Option<&Path>,
 ) -> (RootState, ScanReport, ManifestDiff) {
     let available = root.is_dir();
-    if root_is_excluded(label, root, exclusion_patterns) {
+    if root_is_excluded_prepared(label, root, exclusions) {
         // Do not even scan an excluded root, and every
         // indexed entry under it is now-excluded: the
         // planner's purge must empty the manifest, not
@@ -796,7 +876,7 @@ fn root_state_from_disk_inner(
         // Label-aware scan: an entry excluded only via the
         // root label must never enter the scan (and thus a
         // rebuild manifest) in the first place.
-        scan_root_with_pending_cap(label, root, exclusion_patterns, MAX_PENDING_SCAN_DIRS)
+        scan_root_with_pending_cap(label, root, exclusions, MAX_PENDING_SCAN_DIRS)
     } else {
         ScanReport::default()
     };
@@ -825,8 +905,8 @@ fn root_state_from_disk_inner(
             });
         }
     }
-    let prefixes = root_context_prefixes(label, root, exclusion_patterns);
-    let diff = diff_manifest_in_context(manifest, &scan, exclusion_patterns, &prefixes);
+    let prefixes = root_context_prefixes(label, root, exclusions);
+    let diff = diff_manifest_in_context(manifest, &scan, exclusions, &prefixes);
     let state = RootState {
         label: label.to_string(),
         kind,
@@ -875,7 +955,11 @@ impl ExecutionReport {
                 )
             })
             .count();
-        let total: usize = self.roots.iter().map(|r| r.indexed_after).sum();
+        // Saturating: pub indexed_after is unvalidated.
+        let total: usize = self
+            .roots
+            .iter()
+            .fold(0usize, |acc, r| acc.saturating_add(r.indexed_after));
         format!(
             "index execution: {} root(s), {} acted, {} entries indexed",
             self.roots.len(),
@@ -1010,6 +1094,8 @@ pub fn run_maintenance(
     // planner sees real stats; scanning roots it will
     // ignore is pure waste. Ignored roots get a cheap
     // state so planner warnings/counts stay honest.
+    // Patterns fold once for every root's scan + diff.
+    let exclusions = PreparedExclusions::new(&policy.exclusion_patterns);
     let mut measured = Vec::with_capacity(roots.len());
     let mut seen_labels: std::collections::BTreeSet<String> = Default::default();
     for (i, r) in roots.iter().enumerate() {
@@ -1026,7 +1112,7 @@ pub fn run_maintenance(
                 r.kind,
                 &r.root,
                 &r.manifest,
-                &policy.exclusion_patterns,
+                &exclusions,
                 Some(&r.manifest_path),
             ));
         } else {
@@ -1073,22 +1159,29 @@ pub fn run_maintenance(
     let plan = plan_index_maintenance(&states, &conditions, policy);
     let mut report = ExecutionReport::default();
 
-    let mut used = vec![false; roots.len()];
+    // Plan labels are truncated to MAX_LABEL_CHARS; match
+    // on the truncated form (first unused) so a long-label
+    // root is executed, not silently skipped. Truncated
+    // labels are computed once and queued per label in
+    // root order, so each plan root pops exactly the first
+    // unused root the old position scan found, instead of
+    // re-truncating every label per plan root.
+    let mut roots_by_label: HashMap<String, std::collections::VecDeque<usize>> = HashMap::new();
+    for (i, r) in roots.iter().enumerate() {
+        let truncated: String = r
+            .label
+            .chars()
+            .take(crate::index_maintenance::MAX_LABEL_CHARS)
+            .collect();
+        roots_by_label.entry(truncated).or_default().push_back(i);
+    }
     for root_plan in &plan.roots {
-        // Plan labels are truncated to MAX_LABEL_CHARS; match
-        // on the truncated form (first unused) so a long-label
-        // root is executed, not silently skipped.
-        let Some(idx) = roots.iter().enumerate().position(|(i, r)| {
-            !used[i]
-                && r.label
-                    .chars()
-                    .take(crate::index_maintenance::MAX_LABEL_CHARS)
-                    .collect::<String>()
-                    == root_plan.label
-        }) else {
+        let Some(idx) = roots_by_label
+            .get_mut(&root_plan.label)
+            .and_then(|q| q.pop_front())
+        else {
             continue;
         };
-        used[idx] = true;
         let (_, scan, diff) = &measured[idx];
         let root = &mut roots[idx];
         let mut exec = RootExecution {
@@ -1266,6 +1359,172 @@ pub struct IndexHit {
     pub sensitive: bool,
 }
 
+/// Fold `path` into a reused buffer, exactly
+/// `path.to_lowercase()`: char-wise folding differs from
+/// whole-string folding only for capital sigma, whose
+/// final form (ς vs σ) depends on word context, so a
+/// path containing `Σ` takes the allocating whole-string
+/// path and every other path folds in place with no
+/// per-entry allocation after the buffer warms up.
+pub(crate) fn fold_lowercase_into(buf: &mut String, path: &str) {
+    if path.contains('Σ') {
+        *buf = path.to_lowercase();
+        return;
+    }
+    buf.clear();
+    for c in path.chars() {
+        buf.extend(c.to_lowercase());
+    }
+}
+
+/// Score one entry against already-lowercased `terms`
+/// (and the `.ext` suffix, when present), or `None` when
+/// it does not match. `path_l` is the entry path already
+/// folded with `str::to_lowercase`; this is the exact
+/// historical matching/ranking rule.
+fn query_entry_score_folded(
+    path_l: &str,
+    terms: &[String],
+    ext_suffix: Option<&str>,
+) -> Option<i64> {
+    let name_l = path_l.rsplit('/').next().unwrap_or(path_l);
+    if let Some(suffix) = ext_suffix {
+        if !name_l.ends_with(suffix) {
+            return None;
+        }
+    }
+    if !terms.iter().all(|t| path_l.contains(t.as_str())) {
+        return None;
+    }
+    let mut score: i64 = 0;
+    for t in terms {
+        if name_l == t.as_str() {
+            score += 100;
+        } else if name_l.starts_with(t.as_str()) {
+            score += 60;
+        } else if name_l.contains(t.as_str()) {
+            score += 40;
+        } else {
+            score += 10;
+        }
+    }
+    Some(score)
+}
+
+/// `hay` (ASCII) folded byte-wise equals `needle`
+/// (already lowercased, possibly non-ASCII: its bytes
+/// then simply never equal an ASCII haystack byte).
+fn ascii_folded_eq(hay: &[u8], needle: &[u8]) -> bool {
+    hay.len() == needle.len()
+        && hay
+            .iter()
+            .zip(needle)
+            .all(|(h, n)| h.to_ascii_lowercase() == *n)
+}
+
+/// A needle prepared once per query for linear-time
+/// substring search over ASCII-folded haystack bytes
+/// (Knuth-Morris-Pratt). The naive windows scan is
+/// quadratic on near-match input (`a^511+b` against a
+/// 1024-char `a…` path, per entry over up to 200k
+/// entries; likewise clipboard bodies). The needle is
+/// stored as given (callers pass it already lowercased);
+/// haystack bytes fold via `to_ascii_lowercase`, so a
+/// non-ASCII needle byte never equals an ASCII haystack
+/// byte, exactly as the windows scan behaved. An empty
+/// needle matches everywhere; callers whose contract
+/// differs guard before calling.
+pub(crate) struct FoldedNeedle {
+    needle: Vec<u8>,
+    lps: Vec<usize>,
+}
+
+impl FoldedNeedle {
+    pub(crate) fn new(needle: &[u8]) -> Self {
+        let mut lps = vec![0usize; needle.len()];
+        let mut len = 0usize;
+        for i in 1..needle.len() {
+            while len > 0 && needle[i] != needle[len] {
+                len = lps[len - 1];
+            }
+            if needle[i] == needle[len] {
+                len += 1;
+            }
+            lps[i] = len;
+        }
+        Self {
+            needle: needle.to_vec(),
+            lps,
+        }
+    }
+
+    pub(crate) fn contains_in(&self, hay: &[u8]) -> bool {
+        if self.needle.is_empty() {
+            return true;
+        }
+        if self.needle.len() > hay.len() {
+            return false;
+        }
+        let mut matched = 0usize;
+        for &byte in hay {
+            let byte = byte.to_ascii_lowercase();
+            while matched > 0 && byte != self.needle[matched] {
+                matched = self.lps[matched - 1];
+            }
+            if byte == self.needle[matched] {
+                matched += 1;
+                if matched == self.needle.len() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Allocation-free [`query_entry_score_folded`] for an
+/// ASCII relative path: its `to_lowercase()` is exactly
+/// ASCII folding, so matching borrows the original path
+/// and folds bytes on the fly instead of lowercasing
+/// (and allocating) the whole path per entry. The name
+/// boundary is the same `/` in both spellings, since
+/// folding never produces or removes a `/`.
+fn query_entry_score_ascii(
+    rel_path: &str,
+    terms: &[String],
+    needles: &[FoldedNeedle],
+    ext_suffix: Option<&str>,
+) -> Option<i64> {
+    debug_assert!(rel_path.is_ascii());
+    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    if let Some(suffix) = ext_suffix {
+        let name = name.as_bytes();
+        let suffix = suffix.as_bytes();
+        if name.len() < suffix.len() || !ascii_folded_eq(&name[name.len() - suffix.len()..], suffix)
+        {
+            return None;
+        }
+    }
+    if !needles.iter().all(|n| n.contains_in(rel_path.as_bytes())) {
+        return None;
+    }
+    let mut score: i64 = 0;
+    for (t, needle) in terms.iter().zip(needles) {
+        if ascii_folded_eq(name.as_bytes(), t.as_bytes()) {
+            score += 100;
+        } else if name.len() >= t.len()
+            && ascii_folded_eq(&name.as_bytes()[..t.len()], t.as_bytes())
+        {
+            score += 60;
+        } else if needle.contains_in(name.as_bytes()) {
+            score += 40;
+        } else {
+            score += 10;
+        }
+    }
+    Some(score)
+}
+
 /// Metadata query: whitespace terms must all match the path
 /// (case-insensitive substring), `ext:pdf` filters extension.
 /// Ranking: exact file-name match > name prefix > name
@@ -1284,7 +1543,7 @@ pub fn query_manifests(
     // Query length cap, refused whole: truncating a long
     // query would silently drop constraints and widen the
     // result set.
-    if query.chars().count() > MAX_MANIFEST_QUERY_CHARS {
+    if crate::char_count_exceeds(query, MAX_MANIFEST_QUERY_CHARS) {
         return Vec::new();
     }
     let limit = limit.clamp(1, MAX_QUERY_RESULTS);
@@ -1300,7 +1559,7 @@ pub fn query_manifests(
         if let Some(e) = tok.strip_prefix("ext:") {
             let e = e.trim_start_matches('.').to_lowercase();
             if e.is_empty()
-                || e.chars().count() > 16
+                || crate::char_count_exceeds(&e, 16)
                 || !e.chars().all(|c| c.is_ascii_alphanumeric())
                 || ext.is_some()
             {
@@ -1312,6 +1571,11 @@ pub fn query_manifests(
         }
     }
     let ext_suffix = ext.as_ref().map(|e| format!(".{e}"));
+    // KMP automata per term, prepared once for all entries.
+    let needles: Vec<FoldedNeedle> = terms
+        .iter()
+        .map(|t| FoldedNeedle::new(t.as_bytes()))
+        .collect();
     // Bounded top-`limit` selection: at most `limit` hits
     // are ever retained, however many entries match. The
     // heap holds the current best set with the worst of
@@ -1348,37 +1612,41 @@ pub fn query_manifests(
     let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<Ranked>> =
         std::collections::BinaryHeap::with_capacity(limit + 1);
     let mut seq: u64 = 0;
+    // Exclusion patterns fold once for the whole query,
+    // not once per entry (and per root-context prefix).
+    let exclusions = PreparedExclusions::new(exclusion_patterns);
+    // Manifest entries are sorted by relative path, so
+    // parents repeat in runs across the whole query;
+    // cache each distinct parent's folded label and fold
+    // only the final component per entry.
+    let mut label_folder = ExclusionLabelFolder::default();
+    // Reused fold buffer for non-ASCII paths; ASCII paths
+    // match allocation-free against the original spelling.
+    let mut folded_path = String::new();
     for root in roots {
-        if root_is_excluded(&root.label, &root.root, exclusion_patterns) {
+        if root_is_excluded_prepared(&root.label, &root.root, &exclusions) {
             continue;
         }
-        let prefixes = root_context_prefixes(&root.label, &root.root, exclusion_patterns);
+        let prefixes = root_context_prefixes(&root.label, &root.root, &exclusions);
         for e in root.manifest.entries.values() {
-            if excluded_in_context(exclusion_patterns, &prefixes, &e.rel_path) {
+            if !exclusions.is_empty()
+                && excluded_in_context_label(
+                    &exclusions,
+                    &prefixes,
+                    &label_folder.label(&e.rel_path),
+                )
+            {
                 continue;
             }
-            let path_l = e.rel_path.to_lowercase();
-            let name_l = path_l.rsplit('/').next().unwrap_or(&path_l);
-            if let Some(suffix) = &ext_suffix {
-                if !name_l.ends_with(suffix.as_str()) {
-                    continue;
-                }
-            }
-            if !terms.iter().all(|t| path_l.contains(t.as_str())) {
+            let score = if e.rel_path.is_ascii() {
+                query_entry_score_ascii(&e.rel_path, &terms, &needles, ext_suffix.as_deref())
+            } else {
+                fold_lowercase_into(&mut folded_path, &e.rel_path);
+                query_entry_score_folded(&folded_path, &terms, ext_suffix.as_deref())
+            };
+            let Some(score) = score else {
                 continue;
-            }
-            let mut score: i64 = 0;
-            for t in &terms {
-                if name_l == t.as_str() {
-                    score += 100;
-                } else if name_l.starts_with(t.as_str()) {
-                    score += 60;
-                } else if name_l.contains(t.as_str()) {
-                    score += 40;
-                } else {
-                    score += 10;
-                }
-            }
+            };
             seq += 1;
             if heap.len() >= limit {
                 // Compare against the worst retained hit
@@ -1457,13 +1725,13 @@ pub const MIN_REARM_SECS: i64 = 60;
 /// scheduled stale run's size+mtime diff, not the watcher,
 /// and the label says so.
 pub fn root_signature(root: &Path) -> Vec<(String, i64)> {
-    root_signature_excluding("", root, &[])
+    root_signature_excluding("", root, &PreparedExclusions::default())
 }
 
 fn root_signature_excluding(
     label: &str,
     root: &Path,
-    exclusion_patterns: &[String],
+    exclusions: &PreparedExclusions,
 ) -> Vec<(String, i64)> {
     use crate::store_paths::{fs_identity, VerifiedDir};
     fn mtime_of(meta: &std::fs::Metadata) -> i64 {
@@ -1483,7 +1751,7 @@ fn root_signature_excluding(
             return vec![(String::new(), mtime)];
         }
     };
-    let prefixes = root_context_prefixes(label, root, exclusion_patterns);
+    let prefixes = root_context_prefixes(label, root, exclusions);
     let mut out: Vec<(String, i64)> = Vec::new();
     // Pending stack is capped like the scan's: signature
     // polling runs on a timer and must not allocate for a
@@ -1491,18 +1759,22 @@ fn root_signature_excluding(
     // (deterministic subset) and the scheduled stale
     // rescan is the backstop.
     const MAX_PENDING_SIGNATURE_DIRS: usize = 1024;
+    // Stack also carries each directory's folded label,
+    // so a child folds only its own name (see scan).
     let mut stack: Vec<(
         PathBuf,
         String,
         usize,
         Option<crate::store_paths::FsIdentity>,
+        PreparedExclusionLabel,
     )> = vec![(
         root_dir.path().to_path_buf(),
         String::new(),
         0,
         root_dir.identity(),
+        PreparedExclusionLabel::default(),
     )];
-    while let Some((dir_path, rel, depth, identity)) = stack.pop() {
+    while let Some((dir_path, rel, depth, identity, rel_label)) = stack.pop() {
         if out.len() >= MAX_SIGNATURE_DIRS {
             break;
         }
@@ -1540,6 +1812,11 @@ fn root_signature_excluding(
                 break;
             }
             let name = name_os.to_string_lossy().into_owned();
+            let child_label = if exclusions.is_empty() {
+                PreparedExclusionLabel::default()
+            } else {
+                rel_label.child(&name)
+            };
             let child_rel = if rel.is_empty() {
                 name
             } else {
@@ -1548,7 +1825,7 @@ fn root_signature_excluding(
             // Excluded subtrees are not even polled: their
             // names/mtimes stay out of the signature and
             // writes there do not dirty the host.
-            if excluded_in_context(exclusion_patterns, &prefixes, &child_rel) {
+            if excluded_in_context_label(exclusions, &prefixes, &child_label) {
                 continue;
             }
             stack.push((
@@ -1556,6 +1833,7 @@ fn root_signature_excluding(
                 child_rel,
                 depth + 1,
                 fs_identity(&meta),
+                child_label,
             ));
         }
     }
@@ -1587,26 +1865,31 @@ pub fn collect_watch_dirs(
     exclusion_patterns: &[String],
     budget: usize,
 ) -> (Vec<PathBuf>, bool) {
-    collect_watch_dirs_labeled("", root, exclusion_patterns, budget)
+    collect_watch_dirs_labeled(
+        "",
+        root,
+        &PreparedExclusions::new(exclusion_patterns),
+        budget,
+    )
 }
 
 fn collect_watch_dirs_labeled(
     label: &str,
     root: &Path,
-    exclusion_patterns: &[String],
+    exclusions: &PreparedExclusions,
     budget: usize,
 ) -> (Vec<PathBuf>, bool) {
     use crate::store_paths::{fs_identity, VerifiedDir};
     // An excluded root — including a symlink alias into an
     // excluded tree, or a root that *is* a multi-component
     // pattern's directory — is not even watched.
-    if root_is_excluded(label, root, exclusion_patterns) {
+    if root_is_excluded_prepared(label, root, exclusions) {
         return (Vec::new(), false);
     }
     if budget == 0 {
         return (Vec::new(), root.is_dir());
     }
-    let prefixes = root_context_prefixes(label, root, exclusion_patterns);
+    let prefixes = root_context_prefixes(label, root, exclusions);
     let root_dir = match VerifiedDir::open_root(root) {
         Ok(d) => d,
         Err(_) => return (Vec::new(), false),
@@ -1618,20 +1901,24 @@ fn collect_watch_dirs_labeled(
     // entries are capped by the budget itself: more
     // pending dirs than watches available is truncation,
     // reported as partial coverage by the caller.
+    // Stack also carries each directory's folded label,
+    // so a child folds only its own name (see scan).
     let mut stack: Vec<(
         PathBuf,
         PathBuf,
         String,
         usize,
         Option<crate::store_paths::FsIdentity>,
+        PreparedExclusionLabel,
     )> = vec![(
         root.to_path_buf(),
         root_dir.path().to_path_buf(),
         String::new(),
         0,
         root_dir.identity(),
+        PreparedExclusionLabel::default(),
     )];
-    while let Some((display, open_path, rel, depth, identity)) = stack.pop() {
+    while let Some((display, open_path, rel, depth, identity, rel_label)) = stack.pop() {
         if out.len() >= budget {
             truncated = true;
             break;
@@ -1672,12 +1959,17 @@ fn collect_watch_dirs_labeled(
                 continue;
             }
             let name = name_os.to_string_lossy().into_owned();
+            let child_label = if exclusions.is_empty() {
+                PreparedExclusionLabel::default()
+            } else {
+                rel_label.child(&name)
+            };
             let child_rel = if rel.is_empty() {
                 name
             } else {
                 format!("{rel}/{name}")
             };
-            if excluded_in_context(exclusion_patterns, &prefixes, &child_rel) {
+            if excluded_in_context_label(exclusions, &prefixes, &child_label) {
                 continue;
             }
             if depth >= WATCH_DEPTH {
@@ -1697,6 +1989,7 @@ fn collect_watch_dirs_labeled(
                 child_rel,
                 depth + 1,
                 fs_identity(&meta),
+                child_label,
             ));
         }
     }
@@ -1897,16 +2190,13 @@ impl IndexHost {
     /// pruned) and arm one inotify watch per directory.
     fn arm_per_directory(&mut self, backend: WatchBackend) {
         let label = backend.label();
+        let exclusions = PreparedExclusions::new(&self.policy.exclusion_patterns);
         let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
         let mut partial = false;
         for root in &self.roots {
             let budget = MAX_WATCH_DIRS.saturating_sub(dirs.len());
-            let (found, truncated) = collect_watch_dirs_labeled(
-                &root.label,
-                &root.root,
-                &self.policy.exclusion_patterns,
-                budget,
-            );
+            let (found, truncated) =
+                collect_watch_dirs_labeled(&root.label, &root.root, &exclusions, budget);
             // Truncation (budget, depth, enumeration cap,
             // swapped/unreadable dirs) is partial native
             // coverage, labelled as such with the stale
@@ -1960,12 +2250,12 @@ impl IndexHost {
         // recursive kernel watch either: a subtree watch on
         // an alias into `.ssh` would observe the whole
         // excluded tree and only filter afterwards.
+        let exclusions = PreparedExclusions::new(&self.policy.exclusion_patterns);
         let roots: Vec<PathBuf> = self
             .roots
             .iter()
             .filter(|r| {
-                r.root.is_dir()
-                    && !root_is_excluded(&r.label, &r.root, &self.policy.exclusion_patterns)
+                r.root.is_dir() && !root_is_excluded_prepared(&r.label, &r.root, &exclusions)
             })
             .map(|r| r.root.clone())
             .collect();
@@ -2011,7 +2301,7 @@ impl IndexHost {
     /// state dir sits inside a root) and excluded paths
     /// never dirty the index; opens and unknown kinds are
     /// noise.
-    fn event_is_relevant(&self, ev: &WatchEvent) -> bool {
+    fn event_is_relevant(&self, ev: &WatchEvent, exclusions: &PreparedExclusions) -> bool {
         match ev.kind {
             WatchKind::Opened | WatchKind::Other => return false,
             _ => {}
@@ -2036,15 +2326,12 @@ impl IndexHost {
                 // path carries no excluded component, so the
                 // entry-level check alone would let excluded
                 // writes dirty the index.
-                if root_is_excluded(&root.label, &root.root, &self.policy.exclusion_patterns) {
+                if root_is_excluded_prepared(&root.label, &root.root, exclusions) {
                     return false;
                 }
                 let rel = rel.to_string_lossy().replace('\\', "/");
-                let prefixes =
-                    root_context_prefixes(&root.label, &root.root, &self.policy.exclusion_patterns);
-                if !rel.is_empty()
-                    && excluded_in_context(&self.policy.exclusion_patterns, &prefixes, &rel)
-                {
+                let prefixes = root_context_prefixes(&root.label, &root.root, exclusions);
+                if !rel.is_empty() && excluded_in_context(exclusions, &prefixes, &rel) {
                     return false;
                 }
             }
@@ -2086,10 +2373,13 @@ impl IndexHost {
             self.refresh_signatures();
             return true;
         }
+        // Patterns fold once for the whole event batch,
+        // not once per event/root/entry check.
+        let exclusions = PreparedExclusions::new(&self.policy.exclusion_patterns);
         let mut changed = false;
         let mut new_dirs: Vec<PathBuf> = Vec::new();
         for ev in &events {
-            if !self.event_is_relevant(ev) {
+            if !self.event_is_relevant(ev, &exclusions) {
                 continue;
             }
             changed = true;
@@ -2118,8 +2408,7 @@ impl IndexHost {
         }
         for dir in new_dirs {
             let budget = MAX_WATCH_DIRS.saturating_sub(self.watched.len());
-            let (found, truncated) =
-                collect_watch_dirs(&dir, &self.policy.exclusion_patterns, budget);
+            let (found, truncated) = collect_watch_dirs_labeled("", &dir, &exclusions, budget);
             if truncated {
                 // Partial coverage from here on: keep the
                 // watches that arm, label the gap, and let
@@ -2197,13 +2486,14 @@ impl IndexHost {
         roots: &[ManagedRoot],
         exclusion_patterns: &[String],
     ) -> Vec<Vec<(String, i64)>> {
+        let exclusions = PreparedExclusions::new(exclusion_patterns);
         roots
             .iter()
             .map(|r| {
-                if root_is_excluded(&r.label, &r.root, exclusion_patterns) {
+                if root_is_excluded_prepared(&r.label, &r.root, &exclusions) {
                     Vec::new()
                 } else {
-                    root_signature_excluding(&r.label, &r.root, exclusion_patterns)
+                    root_signature_excluding(&r.label, &r.root, &exclusions)
                 }
             })
             .collect()
@@ -2403,6 +2693,26 @@ pub fn manifest_path_for_root(state_dir: &Path, label: &str, root: &Path) -> Pat
 mod tests {
     use super::*;
 
+    #[test]
+    fn summary_saturates_extreme_indexed_counts() {
+        // Pub indexed_after is unvalidated; summary sum must
+        // clamp, not panic (debug) or wrap (release).
+        let root = |indexed_after| RootExecution {
+            label: "r".into(),
+            action: RootAction::Incremental,
+            added: 0,
+            changed: 0,
+            removed: 0,
+            purged: 0,
+            indexed_after,
+            note: String::new(),
+        };
+        let report = ExecutionReport {
+            roots: vec![root(usize::MAX), root(1)],
+        };
+        assert!(report.summary().contains(&usize::MAX.to_string()));
+    }
+
     fn temp_root(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "crabby-index-executor-{name}-{}",
@@ -2541,6 +2851,101 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert!(query_manifests(&roots, "nonexistent", 10, &[]).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_scoring_matches_whole_path_lowercase_reference() {
+        // The ASCII allocation-free path and the reused
+        // fold buffer must reproduce, exactly, scoring
+        // against `rel_path.to_lowercase()` — including
+        // final-sigma context, expanding folds, and
+        // non-ASCII terms against ASCII paths.
+        fn reference(rel: &str, terms: &[String], ext: Option<&str>) -> Option<i64> {
+            let path_l = rel.to_lowercase();
+            let name_l = path_l.rsplit('/').next().unwrap_or(&path_l);
+            if let Some(suffix) = ext {
+                if !name_l.ends_with(suffix) {
+                    return None;
+                }
+            }
+            if !terms.iter().all(|t| path_l.contains(t.as_str())) {
+                return None;
+            }
+            let mut score = 0;
+            for t in terms {
+                if name_l == t.as_str() {
+                    score += 100;
+                } else if name_l.starts_with(t.as_str()) {
+                    score += 60;
+                } else if name_l.contains(t.as_str()) {
+                    score += 40;
+                } else {
+                    score += 10;
+                }
+            }
+            Some(score)
+        }
+        let paths = [
+            "Docs/Report.PDF",
+            "docs/report-final.pdf",
+            "REPORT",
+            "a/b/c.TXT",
+            "noext",
+            "trailing/",
+            "/leading.txt",
+            "Äpfel/Kuchen.TXT",
+            "STRASSE/id",
+            "straße/İSTANBUL.txt",
+            "ΟΔΟΣ/ΣΑΣ.txt",
+            "Σ/ΟΣ",
+            "ﬀoo/ǅenana.txt",
+            "ΚΣ/ΑΣΑ.txt",
+        ];
+        let term_sets: Vec<Vec<String>> = [
+            vec![],
+            vec!["report".into()],
+            vec!["docs".into(), "report".into()],
+            vec!["report.pdf".into()],
+            vec!["äpfel".into()],
+            vec!["strasse".into()],
+            vec!["i̇stanbul".into()],
+            vec!["οδος".into()],
+            vec!["σας".into()],
+            vec!["ος".into()],
+            vec!["ﬀoo".into()],
+            vec!["ǆenana".into()],
+            vec!["missing".into()],
+        ]
+        .into_iter()
+        .collect();
+        let mut buf = String::new();
+        for rel in paths {
+            // Buffer reuse across entries, sigma and
+            // non-sigma alike, must not leak prior folds.
+            fold_lowercase_into(&mut buf, rel);
+            assert_eq!(buf, rel.to_lowercase(), "fold {rel:?}");
+            for terms in &term_sets {
+                for ext in [None, Some(".pdf"), Some(".txt")] {
+                    let expected = reference(rel, terms, ext);
+                    assert_eq!(
+                        query_entry_score_folded(&buf, terms, ext),
+                        expected,
+                        "folded {rel:?} {terms:?} {ext:?}"
+                    );
+                    if rel.is_ascii() {
+                        let needles: Vec<FoldedNeedle> = terms
+                            .iter()
+                            .map(|t| FoldedNeedle::new(t.as_bytes()))
+                            .collect();
+                        assert_eq!(
+                            query_entry_score_ascii(rel, terms, &needles, ext),
+                            expected,
+                            "ascii {rel:?} {terms:?} {ext:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2906,6 +3311,76 @@ mod proof65_tests {
         assert!(!back.entries.contains_key("forged.txt"));
         assert!(!back.entries.contains_key("forged2.txt"));
     }
+
+    #[test]
+    fn manifest_header_label_and_entry_lines_are_bounded() {
+        // The writer caps the stored label at 512 chars; a
+        // longer header label is foreign, not retained whole.
+        let ok_label = "l".repeat(512);
+        let m = Manifest::from_text(&format!(
+            "crabby-index-manifest\t1\t9\t{ok_label}\n1\t2\tok.txt\n"
+        ));
+        assert_eq!(m.entries.len(), 1);
+        assert_eq!(m.root_label, ok_label);
+        let big_label = "l".repeat(100_000);
+        let m = Manifest::from_text(&format!(
+            "crabby-index-manifest\t1\t9\t{big_label}\n1\t2\tok.txt\n"
+        ));
+        assert!(m.entries.is_empty());
+        assert!(m.incomplete);
+        assert!(m.root_label.len() <= 512);
+        // A huge whitespace (or whitespace-padded) label is
+        // rejected by the 513-char bound before any trim scan
+        // can walk it whole; same foreign-header outcome.
+        for hostile in [" ".repeat(1_000_000), format!("{}x", " ".repeat(1_000_000))] {
+            let m = Manifest::from_text(&format!(
+                "crabby-index-manifest\t1\t9\t{hostile}\n1\t2\tok.txt\n"
+            ));
+            assert!(m.entries.is_empty());
+            assert!(m.incomplete);
+            assert!(m.root_label.len() <= 512);
+        }
+        // A whitespace-padded label totalling exactly 512
+        // chars is writer-valid (`stored_label` preserves
+        // padding) and still loads byte-exact.
+        let padded = format!("{}x{}", " ".repeat(255), " ".repeat(256));
+        assert_eq!(padded.chars().count(), 512);
+        let m = Manifest::from_text(&format!(
+            "crabby-index-manifest\t1\t9\t{padded}\n1\t2\tok.txt\n"
+        ));
+        assert_eq!(m.entries.len(), 1);
+        assert_eq!(m.root_label, padded);
+        // The header line itself is length-capped before
+        // split/digit scans: unbounded schema/built digit
+        // fields are foreign, same outcome as a big label.
+        for hostile in [
+            format!("crabby-index-manifest\t{}\t9\thome", "1".repeat(1_000_000)),
+            format!("crabby-index-manifest\t1\t{}\thome", "9".repeat(1_000_000)),
+        ] {
+            let m = Manifest::from_text(&format!("{hostile}\n1\t2\tok.txt\n"));
+            assert!(m.entries.is_empty());
+            assert!(m.incomplete);
+            assert_eq!(m.skipped_lines, 2);
+        }
+        // A max-size writer-valid header still loads: label
+        // of 512 four-byte chars and an i64::MAX timestamp.
+        let wide_label = "\u{20000}".repeat(512);
+        let m = Manifest::from_text(&format!(
+            "crabby-index-manifest\t1\t{}\t{wide_label}\n1\t2\tok.txt\n",
+            i64::MAX
+        ));
+        assert_eq!(m.entries.len(), 1);
+        assert_eq!(m.root_label, wide_label);
+        assert_eq!(m.built_at_unix, i64::MAX);
+        // An oversized entry line is skipped evidence; the
+        // valid line after it still loads.
+        let tabs = "\t".repeat(100_000);
+        let m = Manifest::from_text(&format!(
+            "crabby-index-manifest\t1\t9\thome\n{tabs}\n1\t2\tok.txt\n"
+        ));
+        assert_eq!(m.entries.len(), 1);
+        assert_eq!(m.skipped_lines, 1);
+    }
 }
 
 #[cfg(test)]
@@ -3120,11 +3595,15 @@ mod search2_tests {
         // plain missing root keeps the literal verdict.
         let dangling = dir.join("dangling");
         std::os::unix::fs::symlink(dir.join(".ssh-gone"), &dangling).unwrap();
-        assert!(root_is_excluded("docs", &dangling, &[".ssh".into()]));
-        assert!(!root_is_excluded(
+        assert!(root_is_excluded_prepared(
+            "docs",
+            &dangling,
+            &PreparedExclusions::new(&[".ssh".into()])
+        ));
+        assert!(!root_is_excluded_prepared(
             "docs",
             &dir.join("missing"),
-            &[".ssh".into()]
+            &PreparedExclusions::new(&[".ssh".into()])
         ));
         // A symlink root into a non-excluded tree still
         // indexes normally.
@@ -3374,7 +3853,7 @@ mod hardening_tests {
         for i in 0..12 {
             write(&dir, &format!("d{i}/f.txt"), "x");
         }
-        let scan = scan_root_with_pending_cap("", &dir, &[], 2);
+        let scan = scan_root_with_pending_cap("", &dir, &PreparedExclusions::default(), 2);
         assert!(scan.truncated, "pending cap must mark truncated");
         assert!(scan.entries.len() < 12, "{scan:?}");
         assert!(!scan.is_complete());
@@ -3677,5 +4156,109 @@ mod search6_tests {
         let hits = query_manifests(&[root], "id_rsa", 10, &[]);
         assert_eq!(hits.len(), 1);
         assert!(hits[0].sensitive);
+    }
+}
+
+#[cfg(test)]
+mod chief2141_lane3_tests {
+    use super::*;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-index-executor-lane3-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn duplicate_truncated_labels_execute_first_unused_root() {
+        // Two roots whose labels collide after truncation
+        // to MAX_LABEL_CHARS: the planner emits one plan
+        // entry for the shared label and the executor must
+        // run it against the first root, never the second.
+        let dir_a = temp_root("dup-label-a");
+        let dir_b = temp_root("dup-label-b");
+        std::fs::write(dir_a.join("a.txt"), "a").unwrap();
+        std::fs::write(dir_b.join("b.txt"), "b").unwrap();
+        std::fs::write(dir_b.join("c.txt"), "c").unwrap();
+        let shared = "x".repeat(crate::index_maintenance::MAX_LABEL_CHARS);
+        let label_a = format!("{shared}-first");
+        let label_b = format!("{shared}-second");
+        let mut roots = vec![
+            ManagedRoot::open(
+                &label_a,
+                RootKind::Documents,
+                dir_a.clone(),
+                dir_a.with_extension("a.manifest"),
+            ),
+            ManagedRoot::open(
+                &label_b,
+                RootKind::Documents,
+                dir_b.clone(),
+                dir_b.with_extension("b.manifest"),
+            ),
+        ];
+        let policy = MaintenancePolicy {
+            stale_after_secs: 0,
+            ..Default::default()
+        };
+        let conditions = MaintenanceConditions {
+            now: 1_000,
+            ..Default::default()
+        };
+        let (plan, report) = run_maintenance(&mut roots, &policy, conditions);
+        assert_eq!(plan.roots.len(), 1, "{plan:?}");
+        assert_eq!(report.roots.len(), 1);
+        assert_eq!(report.roots[0].label, label_a);
+        assert_eq!(report.roots[0].indexed_after, 1);
+        assert!(roots[0].manifest.entries.contains_key("a.txt"));
+        assert!(roots[1].manifest.entries.is_empty());
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn chief2341_folded_needle_matches_naive_reference() {
+        fn naive(hay: &[u8], needle: &[u8]) -> bool {
+            needle.is_empty()
+                || (needle.len() <= hay.len()
+                    && hay.windows(needle.len()).any(|w| {
+                        w.iter()
+                            .zip(needle)
+                            .all(|(h, n)| h.to_ascii_lowercase() == *n)
+                    }))
+        }
+        let hays: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"a".to_vec(),
+            b"AbAbAb".to_vec(),
+            format!("{}b", "a".repeat(600)).into_bytes(),
+            "a".repeat(600).into_bytes(),
+            b"Docs/Report.PDF".to_vec(),
+            b"aaaaabaaaaac".to_vec(),
+        ];
+        let needles: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"a".to_vec(),
+            b"ab".to_vec(),
+            b"abab".to_vec(),
+            format!("{}b", "a".repeat(511)).into_bytes(),
+            format!("{}c", "a".repeat(511)).into_bytes(),
+            b"report.pdf".to_vec(),
+            "äpfel".as_bytes().to_vec(),
+            b"longer-than-any-haystack-needle".to_vec(),
+        ];
+        for hay in &hays {
+            for needle in &needles {
+                assert_eq!(
+                    FoldedNeedle::new(needle).contains_in(hay),
+                    naive(hay, needle),
+                    "hay {hay:?} needle {needle:?}"
+                );
+            }
+        }
     }
 }

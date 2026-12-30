@@ -246,6 +246,12 @@ pub enum SkipReason {
     },
     /// Delivery queue full while starting.
     QueueFull,
+    /// Generation counter exhausted (crafted/restored state
+    /// at u64::MAX - 1 or above; u64::MAX is reserved and
+    /// never issued): refusing the wake keeps the
+    /// generation a valid, persistable stale-completion
+    /// token instead of issuing one decode rejects.
+    GenerationExhausted,
     /// Injected clock moved backwards; nothing mutated.
     ClockRegression,
 }
@@ -477,12 +483,7 @@ impl BackgroundHost {
             .as_ref()
             .map(BackgroundKind::from_background);
         validate_kind(manifest.manifest_version, &kind)?;
-        let mut granted: Vec<String> = granted.to_vec();
-        granted.sort();
-        granted.dedup();
-        if granted.len() > 512 || granted.iter().any(|g| g.len() > 128) {
-            return Err("granted permission list over cap".to_string());
-        }
+        let granted = validate_granted(granted)?;
         self.tracked.insert(
             extension_id.to_string(),
             Tracked {
@@ -523,14 +524,17 @@ impl BackgroundHost {
             .as_ref()
             .map(BackgroundKind::from_background);
         validate_kind(manifest.manifest_version, &kind)?;
+        // Same cap as register: update previously stored an
+        // unbounded list that per-wake scans walked linearly
+        // and encode_state emitted past decode's own cap.
+        // Validated before any state mutation, so a refused
+        // update leaves the prior descriptor intact.
+        let granted = validate_granted(granted)?;
         let Some(tracked) = self.tracked.get_mut(extension_id) else {
             return Ok(WakeOutcome::Skipped(SkipReason::UnknownExtension));
         };
         tracked.manifest_version = manifest.manifest_version;
         tracked.kind = kind;
-        let mut granted: Vec<String> = granted.to_vec();
-        granted.sort();
-        granted.dedup();
         tracked.granted = granted;
         tracked.state = HostState::Stopped;
         tracked.listeners.clear();
@@ -710,8 +714,22 @@ impl BackgroundHost {
                 }
             }
         }
-        tracked.generation += 1;
-        let generation = tracked.generation;
+        // Checked, never saturating: a saturated counter
+        // reuses u64::MAX forever, so a stale incarnation's
+        // completion/crash would match the new one. Refuse
+        // the wake fail-closed instead. u64::MAX itself is
+        // reserved (never issued): decode rejects it, so
+        // issuing it from MAX-1 would produce state that
+        // encode writes but decode then refuses whole,
+        // losing every tracked extension on restore.
+        let Some(generation) = tracked
+            .generation
+            .checked_add(1)
+            .filter(|generation| *generation != u64::MAX)
+        else {
+            return WakeOutcome::Skipped(SkipReason::GenerationExhausted);
+        };
+        tracked.generation = generation;
         tracked.state = HostState::Starting {
             generation,
             since_ms: now_ms,
@@ -1023,15 +1041,15 @@ impl BackgroundHost {
                 continue;
             }
             let deadline = match &tracked.state {
-                HostState::Starting { since_ms, .. } => since_ms + START_TIMEOUT_MS,
+                HostState::Starting { since_ms, .. } => since_ms.saturating_add(START_TIMEOUT_MS),
                 HostState::Running {
                     since_ms,
                     last_activity_ms,
                     ..
                 } => {
-                    let idle = last_activity_ms + IDLE_TIMEOUT_MS;
+                    let idle = last_activity_ms.saturating_add(IDLE_TIMEOUT_MS);
                     if tracked.kind.as_ref().is_some_and(|k| k.is_service_worker()) {
-                        idle.min(since_ms + MAX_LIFETIME_MS)
+                        idle.min(since_ms.saturating_add(MAX_LIFETIME_MS))
                     } else {
                         idle
                     }
@@ -1184,6 +1202,12 @@ impl BackgroundHost {
             let enabled = reader.bool()?;
             let granted = reader.strings(512, 128)?;
             let generation = reader.u64()?;
+            if generation == u64::MAX {
+                // No fresh generation remains; accepting it
+                // would make every later incarnation reuse
+                // the same stale-completion token.
+                return Err("background state generation exhausted".to_string());
+            }
             let listener_count = reader.u32()? as usize;
             if listener_count > MAX_LISTENERS_PER_EXTENSION {
                 return Err("background state listener cap".to_string());
@@ -1245,6 +1269,24 @@ impl BackgroundHost {
         }
         Ok(host)
     }
+}
+
+/// Granted-permission list, capped before clone/sort:
+/// raw count and per-item length are checked on the
+/// borrowed slice first (cloning a hostile 100k x 10 KB
+/// list to discover it is over cap is the amplification),
+/// then deduped and capped at 512 as decode re-validates.
+fn validate_granted(granted: &[String]) -> Result<Vec<String>, String> {
+    if granted.len() > 8192 || granted.iter().any(|g| g.len() > 128) {
+        return Err("granted permission list over cap".to_string());
+    }
+    let mut granted: Vec<String> = granted.to_vec();
+    granted.sort();
+    granted.dedup();
+    if granted.len() > 512 {
+        return Err("granted permission list over cap".to_string());
+    }
+    Ok(granted)
 }
 
 fn validate_kind(manifest_version: u8, kind: &Option<BackgroundKind>) -> Result<(), String> {
@@ -2038,5 +2080,70 @@ mod tests {
             let bytes = host.encode_state();
             assert!(BackgroundHost::decode_state(&bytes).is_ok());
         }
+    }
+
+    #[test]
+    fn chief0641b_update_granted_cap_and_saturating_generation() {
+        let mut host = BackgroundHost::new();
+        host.register(ID_A, &mv3(), &granted(), true).unwrap();
+        // Over-cap update refuses and leaves state intact.
+        let many: Vec<String> = (0..513).map(|i| format!("perm{i}")).collect();
+        assert!(host.update(ID_A, &mv3(), &many, 1_000).is_err());
+        let long = vec!["x".repeat(129)];
+        assert!(host.update(ID_A, &mv3(), &long, 1_000).is_err());
+        // A valid update still works and round-trips state.
+        host.update(ID_A, &mv3(), &granted(), 1_000).unwrap();
+        let encoded = host.encode_state();
+        assert!(BackgroundHost::decode_state(&encoded).is_ok());
+        // validate_granted checks before clone/sort.
+        assert!(validate_granted(&vec!["x".repeat(10_000); 100]).is_err());
+        assert_eq!(
+            validate_granted(&["b".into(), "a".into(), "b".into()]).unwrap(),
+            vec!["a".to_string(), "b".to_string()]
+        );
+    }
+
+    #[test]
+    fn chief0711_generation_exhaustion_refuses_wake_and_decode() {
+        // Crafted state at u64::MAX: saturating_add reused
+        // MAX for every incarnation, so a stale completion
+        // matched the new start. Wake now refuses by name
+        // and decode rejects MAX outright.
+        let mut host = BackgroundHost::new();
+        host.register(ID_A, &mv3(), &granted(), true).unwrap();
+        host.tracked.get_mut(ID_A).unwrap().generation = u64::MAX;
+        assert_eq!(
+            host.install(ID_A, 1_000),
+            WakeOutcome::Skipped(SkipReason::GenerationExhausted)
+        );
+        assert_eq!(host.snapshot(ID_A).unwrap().state, HostState::Stopped);
+        let encoded = host.encode_state();
+        assert!(BackgroundHost::decode_state(&encoded).is_err());
+        // MAX is reserved, never issued: wake from MAX-1
+        // refuses instead of issuing a generation encode
+        // would write but decode rejects whole. The
+        // refused state still round-trips, preserving
+        // every tracked extension.
+        host.tracked.get_mut(ID_A).unwrap().generation = u64::MAX - 1;
+        assert_eq!(
+            host.install(ID_A, 2_000),
+            WakeOutcome::Skipped(SkipReason::GenerationExhausted)
+        );
+        assert_eq!(host.snapshot(ID_A).unwrap().state, HostState::Stopped);
+        let encoded = host.encode_state();
+        let restored = BackgroundHost::decode_state(&encoded).unwrap();
+        assert_eq!(restored.snapshot(ID_A).unwrap().generation, u64::MAX - 1);
+        // MAX-2 still gets exactly one fresh generation,
+        // and that issued state round-trips too.
+        host.tracked.get_mut(ID_A).unwrap().generation = u64::MAX - 2;
+        assert_eq!(
+            host.install(ID_A, 3_000),
+            WakeOutcome::Started {
+                generation: u64::MAX - 1
+            }
+        );
+        let encoded = host.encode_state();
+        let restored = BackgroundHost::decode_state(&encoded).unwrap();
+        assert_eq!(restored.snapshot(ID_A).unwrap().generation, u64::MAX - 1);
     }
 }

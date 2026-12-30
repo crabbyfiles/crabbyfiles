@@ -93,16 +93,11 @@ fn bounded_unix16(unix: i64) -> bool {
 }
 
 fn finite_in16(value: f64, lo: f64, hi: f64) -> bool {
-    value.is_finite() && value >= lo && value <= hi
+    foundation::text::finite_in(value, lo, hi)
 }
 
 fn norm360_16(deg: f64) -> f64 {
-    let d = deg % 360.0;
-    if d < 0.0 {
-        d + 360.0
-    } else {
-        d
-    }
+    foundation::checksum::norm360(deg)
 }
 
 /// Signed smallest angular difference `a - b`, degrees in
@@ -1878,18 +1873,7 @@ pub fn quartz_parse16(expression: &str) -> Option<QuartzCron16> {
 }
 
 fn days_in_month16(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
+    foundation::time::days_in_month(year, month)
 }
 
 impl QuartzCron16 {

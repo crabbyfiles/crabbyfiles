@@ -773,15 +773,7 @@ fn lex(input: &str) -> Result<Vec<Lexed>, SieveError> {
 }
 
 fn utf8_len(first: u8) -> usize {
-    if first < 0x80 {
-        1
-    } else if first >> 5 == 0b110 {
-        2
-    } else if first >> 4 == 0b1110 {
-        3
-    } else {
-        4
-    }
+    foundation::text::utf8_len(first)
 }
 
 // ---------------- parser ----------------
@@ -2798,11 +2790,51 @@ impl SieveOutcome {
     }
 }
 
-fn fold(s: &str, comparator: &Comparator) -> String {
-    match comparator {
-        Comparator::Octet | Comparator::Unknown(_) | Comparator::AsciiNumeric => s.to_string(),
-        Comparator::AsciiCasemap => s.to_ascii_lowercase(),
+/// Substring test under the comparator without folding
+/// copies of either side (the value can be a whole body,
+/// folded per key before). KMP over bytes with ASCII
+/// casemap equality: O(value + key), no allocation beyond
+/// the key-length failure table.
+fn contains_folded(value: &str, key: &str, comparator: &Comparator) -> bool {
+    let casemap = *comparator == Comparator::AsciiCasemap;
+    let eq = |a: u8, b: u8| {
+        if casemap {
+            a.eq_ignore_ascii_case(&b)
+        } else {
+            a == b
+        }
+    };
+    let (val, pat) = (value.as_bytes(), key.as_bytes());
+    if pat.is_empty() {
+        return true;
     }
+    if pat.len() > val.len() {
+        return false;
+    }
+    let mut fail = vec![0usize; pat.len()];
+    let mut k = 0usize;
+    for i in 1..pat.len() {
+        while k > 0 && !eq(pat[i], pat[k]) {
+            k = fail[k - 1];
+        }
+        if eq(pat[i], pat[k]) {
+            k += 1;
+        }
+        fail[i] = k;
+    }
+    let mut k = 0usize;
+    for &b in val {
+        while k > 0 && !eq(b, pat[k]) {
+            k = fail[k - 1];
+        }
+        if eq(b, pat[k]) {
+            k += 1;
+            if k == pat.len() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Sieve `:matches` glob: `*` any run, `?` one octet (the
@@ -2811,13 +2843,36 @@ fn fold(s: &str, comparator: &Comparator) -> String {
 /// names `\*`, `\?`, `\\`; other escaped octets match
 /// themselves, as deployed servers treat them).
 pub fn sieve_matches(pattern: &str, value: &str, comparator: &Comparator) -> bool {
-    let pat = fold(pattern, comparator);
-    let val = fold(value, comparator);
-    let (pat, val) = (pat.as_bytes(), val.as_bytes());
-    // Iterative glob with backtracking on the last '*'.
+    // No folded copies: the value can be a whole message
+    // body, and folding it per key was a body-sized
+    // allocation per comparison. ASCII casemap compares
+    // byte-wise instead (folding is ASCII-only, so this
+    // is exact).
+    let casemap = *comparator == Comparator::AsciiCasemap;
+    let eq = |a: u8, b: u8| {
+        if casemap {
+            a.eq_ignore_ascii_case(&b)
+        } else {
+            a == b
+        }
+    };
+    let (pat, val) = (pattern.as_bytes(), value.as_bytes());
+    // Iterative glob with backtracking on the last '*',
+    // under a step budget: a pattern like `*aaaa...ab`
+    // over a long run of `a` rescans the segment per
+    // backtrack (pattern x value). Past the budget the
+    // bitset DP below answers in O(tokens x value / 64).
+    let budget = 16usize
+        .saturating_mul(pat.len().saturating_add(val.len()))
+        .saturating_add(4096);
+    let mut steps = 0usize;
     let (mut p, mut v) = (0usize, 0usize);
     let (mut star, mut star_v): (Option<usize>, usize) = (None, 0);
     while v < val.len() {
+        steps += 1;
+        if steps > budget {
+            return sieve_matches_dp(pat, val, casemap);
+        }
         if p < pat.len() {
             match pat[p] {
                 b'*' => {
@@ -2832,13 +2887,13 @@ pub fn sieve_matches(pattern: &str, value: &str, comparator: &Comparator) -> boo
                     continue;
                 }
                 b'\\' if p + 1 < pat.len() => {
-                    if pat[p + 1] == val[v] {
+                    if eq(pat[p + 1], val[v]) {
                         p += 2;
                         v += 1;
                         continue;
                     }
                 }
-                c if c == val[v] => {
+                c if eq(c, val[v]) => {
                     p += 1;
                     v += 1;
                     continue;
@@ -2859,6 +2914,146 @@ pub fn sieve_matches(pattern: &str, value: &str, comparator: &Comparator) -> boo
         p += 1;
     }
     p == pat.len()
+}
+
+/// Bitset-DP fallback for [`sieve_matches`] when the
+/// two-pointer scan exceeds its step budget (hostile
+/// star/segment shapes). Two reachability rows, literal
+/// masks built in one pass over the value. Values past
+/// 4 MiB fail closed here: stored bodies are capped at
+/// 2 MiB, so this only refuses crafted oversize values
+/// under a pathological pattern, never a normal match.
+fn sieve_matches_dp(pat: &[u8], val: &[u8], casemap: bool) -> bool {
+    if val.len() > 4 * 1024 * 1024 {
+        return false;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Tok {
+        Star,
+        Any,
+        Lit(u8),
+    }
+    let fold = |c: u8| if casemap { c.to_ascii_lowercase() } else { c };
+    let mut toks: Vec<Tok> = Vec::new();
+    let mut non_stars = 0usize;
+    let mut i = 0;
+    while i < pat.len() {
+        let tok = match pat[i] {
+            b'*' => {
+                i += 1;
+                // Consecutive stars collapse for match-only.
+                if toks.last() == Some(&Tok::Star) {
+                    continue;
+                }
+                Tok::Star
+            }
+            b'?' => {
+                i += 1;
+                Tok::Any
+            }
+            b'\\' if i + 1 < pat.len() => {
+                let c = pat[i + 1];
+                i += 2;
+                Tok::Lit(fold(c))
+            }
+            c => {
+                i += 1;
+                Tok::Lit(fold(c))
+            }
+        };
+        if tok != Tok::Star {
+            non_stars += 1;
+            if non_stars > val.len() {
+                return false;
+            }
+        }
+        toks.push(tok);
+    }
+    let n = val.len();
+    let words = n / 64 + 1;
+    // Bound mask memory and DP work: distinct-literal
+    // masks cost distinct x words u64s and each token row
+    // costs words operations. Past the budget, fail
+    // closed like the oversize-value case above.
+    let distinct = {
+        let mut seen = [false; 256];
+        let mut d = 0usize;
+        for tok in &toks {
+            if let Tok::Lit(c) = tok {
+                if !seen[*c as usize] {
+                    seen[*c as usize] = true;
+                    d += 1;
+                }
+            }
+        }
+        d
+    };
+    const MAX_MASK_WORDS: usize = 1 << 20; // 8 MiB of masks
+    const MAX_DP_WORD_OPS: usize = 1 << 26;
+    if distinct.saturating_mul(words) > MAX_MASK_WORDS
+        || toks.len().saturating_mul(words) > MAX_DP_WORD_OPS
+    {
+        return false;
+    }
+    let mut masks: Vec<Option<Vec<u64>>> = (0..256).map(|_| None).collect();
+    for tok in &toks {
+        if let Tok::Lit(c) = tok {
+            if masks[*c as usize].is_none() {
+                masks[*c as usize] = Some(vec![0u64; words]);
+            }
+        }
+    }
+    for (vi, &b) in val.iter().enumerate() {
+        if let Some(mask) = &mut masks[fold(b) as usize] {
+            mask[vi / 64] |= 1u64 << (vi % 64);
+        }
+    }
+    let top_mask = if n % 64 == 63 {
+        u64::MAX
+    } else {
+        (1u64 << (n % 64 + 1)) - 1
+    };
+    // next[vi] bit: remaining tokens match val[vi..].
+    let mut next = vec![0u64; words];
+    next[n / 64] = 1u64 << (n % 64);
+    let mut row = vec![0u64; words];
+    for tok in toks.iter().rev() {
+        match tok {
+            Tok::Star => {
+                let mut higher_any = false;
+                for w in (0..words).rev() {
+                    if higher_any {
+                        row[w] = u64::MAX;
+                    } else {
+                        let mut x = next[w];
+                        x |= x >> 1;
+                        x |= x >> 2;
+                        x |= x >> 4;
+                        x |= x >> 8;
+                        x |= x >> 16;
+                        x |= x >> 32;
+                        row[w] = x;
+                        higher_any = next[w] != 0;
+                    }
+                }
+            }
+            Tok::Any => {
+                for w in 0..words {
+                    row[w] = next[w] >> 1 | if w + 1 < words { next[w + 1] << 63 } else { 0 };
+                }
+            }
+            Tok::Lit(c) => {
+                let mask = masks[*c as usize].as_deref().unwrap_or(&[]);
+                for w in 0..words {
+                    row[w] = (next[w] >> 1 | if w + 1 < words { next[w + 1] << 63 } else { 0 })
+                        & mask.get(w).copied().unwrap_or(0);
+                }
+            }
+        }
+        row[words - 1] &= top_mask;
+        std::mem::swap(&mut next, &mut row);
+    }
+    next[0] & 1 == 1
 }
 
 struct EvalState {
@@ -2942,13 +3137,15 @@ fn key_matches(
     for value in values {
         for key in keys {
             let hit = match mt {
-                MatchType::Contains => fold(value, comparator).contains(&fold(key, comparator)),
+                MatchType::Contains => contains_folded(value, key, comparator),
                 MatchType::Is => {
                     if *comparator == Comparator::AsciiNumeric {
                         crate::sieve_ext::compare_values(value, key, true, false)
                             == std::cmp::Ordering::Equal
+                    } else if *comparator == Comparator::AsciiCasemap {
+                        value.eq_ignore_ascii_case(key)
                     } else {
-                        fold(value, comparator) == fold(key, comparator)
+                        value == key
                     }
                 }
                 MatchType::Matches => {
@@ -3249,13 +3446,15 @@ fn eval_test(
             .all(|n| !part_header_values(state, msg, n).is_empty()),
         SieveTest::Size { over, bytes } => {
             let size = ctx.size_bytes.unwrap_or_else(|| {
-                (msg.subject.len()
-                    + msg.body_text.len()
-                    + msg
-                        .attachments
-                        .iter()
-                        .map(|a| a.size_bytes as usize)
-                        .sum::<usize>()) as u64
+                (msg.subject
+                    .len()
+                    .saturating_add(msg.body_text.len())
+                    .saturating_add(
+                        msg.attachments
+                            .iter()
+                            .map(|a| usize::try_from(a.size_bytes).unwrap_or(usize::MAX))
+                            .fold(0usize, usize::saturating_add),
+                    )) as u64
             });
             if *over {
                 size > *bytes
@@ -3957,7 +4156,10 @@ pub fn plan_vacation_reply(
             let original = msg.subject.trim();
             if original.is_empty() {
                 "Re: (no subject)".to_string()
-            } else if original.len() >= 3 && original[..3].eq_ignore_ascii_case("re:") {
+            } else if original
+                .get(..3)
+                .is_some_and(|p| p.eq_ignore_ascii_case("re:"))
+            {
                 original.to_string()
             } else {
                 format!("Re: {original}")
@@ -4193,10 +4395,7 @@ impl VacationConfig {
     }
 
     fn esc(s: &str) -> String {
-        s.replace('\\', "\\\\")
-            .replace('\t', "\\t")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r")
+        foundation::text::escape_field_replace_chain(s)
     }
     fn unesc(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
@@ -4298,28 +4497,13 @@ pub struct VacationForm {
 }
 
 /// Days from civil date (Howard Hinnant's algorithm), the
-/// inverse of [`civil_from_days`]. Pure arithmetic, no deps.
+/// inverse of [`civil_from_days`]. Delegates to `foundation::time`.
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
-    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    foundation::time::days_from_civil(year, month, day)
 }
 
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if month <= 2 { y + 1 } else { y }, month, day)
+    foundation::time::civil_from_days(days)
 }
 
 /// `YYYY-MM-DD` (UTC) for a unix time, `""` for 0 (unbounded).
@@ -5466,6 +5650,63 @@ mod tests {
     fn eval(script: &str, m: &Message) -> SieveOutcome {
         let parsed = parse_sieve(script).expect("parse");
         evaluate_sieve(&parsed, m, &SieveContext::default())
+    }
+
+    #[test]
+    fn chief1111_sieve_matches_segment_bomb_and_contains_kmp() {
+        // Long literal segment after a star over a long
+        // run: two-pointer rescans quadratically, the
+        // budget hands off to the bitset DP.
+        let pat = format!("*{}b", "a".repeat(2000));
+        assert!(!sieve_matches(
+            &pat,
+            &"a".repeat(200_000),
+            &Comparator::Octet
+        ));
+        assert!(sieve_matches(
+            &pat,
+            &format!("{}b", "a".repeat(200_000)),
+            &Comparator::Octet
+        ));
+        assert!(sieve_matches(
+            "*SALE*",
+            "big sale today",
+            &Comparator::AsciiCasemap
+        ));
+        assert!(!sieve_matches(
+            "*SALE*",
+            "big sale today",
+            &Comparator::Octet
+        ));
+        // KMP contains: casemap, empty key, pathological
+        // self-overlapping key over a long value.
+        assert!(contains_folded(
+            "Hello World",
+            "o w",
+            &Comparator::AsciiCasemap
+        ));
+        assert!(!contains_folded("Hello World", "o w", &Comparator::Octet));
+        assert!(contains_folded("anything", "", &Comparator::Octet));
+        assert!(!contains_folded(
+            &"a".repeat(100_000),
+            &format!("{}b", "a".repeat(1000)),
+            &Comparator::AsciiCasemap
+        ));
+        assert!(contains_folded(
+            &format!("{}B", "a".repeat(100_000)),
+            &format!("{}b", "A".repeat(1000)),
+            &Comparator::AsciiCasemap
+        ));
+        // Mask budget: many distinct literals over a large
+        // value fail closed instead of allocating a mask
+        // per distinct byte at value/8 bytes each.
+        let tail: String = (33u8..233).map(|b| b as char).collect();
+        let pat = format!("*{}b{tail}", "a".repeat(2000));
+        assert!(!sieve_matches(
+            &pat,
+            &"a".repeat(4 * 1024 * 1024),
+            &Comparator::Octet
+        ));
     }
 
     #[test]

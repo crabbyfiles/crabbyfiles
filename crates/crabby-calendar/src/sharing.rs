@@ -29,7 +29,32 @@ use crate::ics::escape_text;
 use crate::model::{CalendarStore, Event, EventStatus};
 
 pub const MAX_ATTENDEES: usize = 5_000;
+/// Examination budget for [`attendees_of`] /
+/// [`store_attendee_states`]: junk (over-long, duplicate)
+/// entries are filtered during the scan so they cannot
+/// evict valid attendees the way taking the first
+/// `MAX_ATTENDEES` entries before filtering did, but the
+/// scan is capped so a hand-built event with millions of
+/// entries is never walked whole. Tradeoff: valid entries
+/// past 10x the kept cap are not recovered.
+pub const MAX_ATTENDEES_EXAMINED: usize = 50_000;
+/// Per-address byte bound in [`attendees_of`] /
+/// [`store_attendee_states`], checked before any clone or
+/// lowercasing: a legitimate address is at most
+/// `MAX_TEXT` (512) chars, i.e. 2048 UTF-8 bytes, and
+/// anything longer is refused whole by the ICS writer
+/// anyway. Over-long entries are skipped, never truncated
+/// into a different person.
+pub const MAX_ATTENDEE_ADDRESS_BYTES: usize = 2_048;
 pub const MAX_SHARE_GRANTS: usize = 512;
+/// Longest ATTENDEE content line parsed; longer lines are
+/// refused whole rather than split into unbounded params.
+pub const MAX_ATTENDEE_LINE_BYTES: usize = 8 * 1024;
+/// Bounds for the share-list text format: total size, one
+/// line, and the calendar-id / grantee fields.
+pub const MAX_SHARE_TEXT_BYTES: usize = 256 * 1024;
+pub const MAX_SHARE_LINE_BYTES: usize = 2 * 1024;
+pub const MAX_SHARE_FIELD_BYTES: usize = 512;
 const MAX_TEXT: usize = 512;
 
 /// RFC 5545 `PARTSTAT` for a `VEVENT` attendee.
@@ -177,10 +202,43 @@ impl Attendee {
     }
 
     /// Serialize as one (unfolded) `ATTENDEE` content line.
-    pub fn to_ics_line(&self) -> String {
+    /// `None` when the address is over-long: writing it
+    /// truncated would name a different person, so write
+    /// refuses whole like parse does. An over-long
+    /// `DELEGATED-TO` is dropped, also like parse.
+    pub fn to_ics_line(&self) -> Option<String> {
+        // An empty/whitespace-only CN carries no identity:
+        // emitting it would make parse recover an empty
+        // address and merge every such attendee. Treat it
+        // as absent everywhere.
+        let display_name = self
+            .display_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty());
+        // Name-only identity: parse recovers the person
+        // from CN (the display name when present, else the
+        // address), so anything write/parse would alter in
+        // that CN — truncation past the cap, filtered
+        // controls, a rewritten quote, trimmed edge
+        // whitespace, or an `@` that re-reads as a mail
+        // address — merges distinct people. Refuse whole.
+        // For an email attendee CN is display only and
+        // sanitisation stays.
+        let name_only_cn = if self.address.contains('@') {
+            if sanitize_addr(&self.address).is_none() {
+                return None;
+            }
+            None
+        } else {
+            let cn = display_name.unwrap_or(&self.address);
+            if !cn_identity_faithful(cn) {
+                return None;
+            }
+            Some(cn)
+        };
         let mut line = String::from("ATTENDEE");
-        if let Some(name) = &self.display_name {
-            line.push_str(&format!(";CN={}", param_value(name)));
+        if let Some(cn) = name_only_cn.or(display_name) {
+            line.push_str(&format!(";CN={}", param_value(cn)));
         }
         if self.cutype != CutType::Individual {
             line.push_str(&format!(";CUTYPE={}", self.cutype.ics_name()));
@@ -192,20 +250,19 @@ impl Attendee {
         if self.rsvp_requested {
             line.push_str(";RSVP=TRUE");
         }
-        if let Some(to) = &self.delegated_to {
-            line.push_str(&format!(";DELEGATED-TO=\"mailto:{}\"", sanitize_addr(to)));
+        if let Some(to) = self.delegated_to.as_deref().and_then(sanitize_addr) {
+            line.push_str(&format!(";DELEGATED-TO=\"mailto:{to}\""));
         }
         if self.address.contains('@') {
-            line.push_str(&format!(":mailto:{}", sanitize_addr(&self.address)));
+            // Checked above; `?` keeps the refusal total.
+            line.push_str(&format!(":mailto:{}", sanitize_addr(&self.address)?));
         } else {
-            // Name-only attendee: keep the name in CN, empty value,
-            // matching the existing writer's convention.
-            if self.display_name.is_none() {
-                line.push_str(&format!(";CN={}", param_value(&self.address)));
-            }
+            // Name-only attendee: the name is in CN (above),
+            // empty value, matching the existing writer's
+            // convention.
             line.push(':');
         }
-        line
+        Some(line)
     }
 }
 
@@ -217,12 +274,37 @@ fn normalize_address(addr: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn sanitize_addr(addr: &str) -> String {
-    normalize_address(addr)
+/// Sanitised address, or `None` when it exceeds the cap
+/// or carries a character sanitisation would filter:
+/// truncating or filtering an identity would silently
+/// name a different person (and merge distinct addresses
+/// sharing a prefix, or differing only in filtered
+/// characters), so such addresses are refused whole.
+/// Case, surrounding whitespace, and a `mailto:` prefix
+/// are canonicalised, as address comparison already
+/// treats them as the same person.
+fn sanitize_addr(addr: &str) -> Option<String> {
+    let clean = normalize_address(addr);
+    if clean
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, ' ' | '"' | ';' | ':' | ','))
-        .take(MAX_TEXT)
-        .collect()
+        .any(|c| c.is_control() || matches!(c, ' ' | '"' | ';' | ':' | ','))
+    {
+        return None;
+    }
+    (clean.chars().take(MAX_TEXT + 1).count() <= MAX_TEXT).then_some(clean)
+}
+
+/// Would a name-only CN survive write + parse unchanged?
+/// `param_value` filters controls, rewrites `"` and
+/// truncates at the cap; parse trims edge whitespace; an
+/// `@` re-reads as a mail address on the next write.
+/// Any of those alterations merges distinct identities,
+/// so the caller refuses whole instead.
+fn cn_identity_faithful(cn: &str) -> bool {
+    !cn.trim().is_empty()
+        && cn.trim() == cn
+        && cn.chars().take(MAX_TEXT + 1).count() <= MAX_TEXT
+        && !cn.chars().any(|c| c.is_control() || matches!(c, '"' | '@'))
 }
 
 /// Quote a parameter value when it contains `:` `;` `,` or `"`.
@@ -243,6 +325,9 @@ fn param_value(value: &str) -> String {
 /// the rich model. Unknown parameters are ignored; a line
 /// with neither an address nor a CN is `None`.
 pub fn parse_attendee_line(line: &str) -> Option<Attendee> {
+    if line.len() > MAX_ATTENDEE_LINE_BYTES {
+        return None;
+    }
     let (head, value) = split_unquoted_colon(line)?;
     let mut parts = split_unquoted(head, ';').into_iter();
     let name = parts.next()?;
@@ -255,9 +340,12 @@ pub fn parse_attendee_line(line: &str) -> Option<Attendee> {
         let Some((key, raw)) = param.split_once('=') else {
             continue;
         };
-        let raw = raw.trim().trim_matches('"');
+        let raw = raw.trim().trim_matches('"').trim();
         match key.trim().to_ascii_uppercase().as_str() {
-            "CN" => attendee.display_name = Some(raw.chars().take(MAX_TEXT).collect()),
+            // An empty/whitespace-only CN is absent, not an
+            // identity: storing it would recover an empty
+            // address below and merge every such attendee.
+            "CN" if !raw.is_empty() => attendee.display_name = Some(raw.to_string()),
             "PARTSTAT" => {
                 if let Some(p) = PartStat::from_ics(raw) {
                     attendee.partstat = p;
@@ -275,17 +363,39 @@ pub fn parse_attendee_line(line: &str) -> Option<Attendee> {
             }
             "RSVP" => attendee.rsvp_requested = raw.eq_ignore_ascii_case("TRUE"),
             "DELEGATED-TO" => {
-                attendee.delegated_to = Some(normalize_address(raw));
+                // An over-long or filter-altered delegate
+                // is dropped, not truncated/filtered into
+                // a different person. (CN truncation for
+                // an email attendee is display-only.)
+                attendee.delegated_to = sanitize_addr(raw);
             }
             _ => {}
         }
     }
+    // Refuse an over-long or filter-altered address whole
+    // rather than store a truncated/filtered, different
+    // identity (distinct long addresses sharing a prefix
+    // would also dedupe into one person). The same
+    // judgement write applies, so parse-then-write holds.
     let addr = normalize_address(value);
     if addr.contains('@') {
-        attendee.address = addr;
+        attendee.address = sanitize_addr(&addr)?;
+        // Email CN is display only: truncate at the cap.
+        if let Some(cn) = &mut attendee.display_name {
+            *cn = cn.chars().take(MAX_TEXT).collect();
+        }
     } else if let Some(cn) = &attendee.display_name {
+        // Name-only: CN is the identity, so it must be
+        // faithful whole — an over-long/control/quote/`@`
+        // CN is refused, not truncated into a merge.
+        if !cn_identity_faithful(cn) {
+            return None;
+        }
         attendee.address = cn.clone();
     } else if !addr.is_empty() {
+        if !cn_identity_faithful(&addr) {
+            return None;
+        }
         attendee.address = addr;
     } else {
         return None;
@@ -331,25 +441,56 @@ fn split_unquoted(text: &str, sep: char) -> Vec<&str> {
 /// PARTSTAT yet, and this says so rather than inventing
 /// replies). Dedupes case-insensitively, caps the list.
 pub fn attendees_of(event: &Event) -> Vec<Attendee> {
+    // Indexed lookups: the previous form rescanned the
+    // partstat list per attendee and rescanned the output
+    // (re-normalising both addresses per comparison) for
+    // dedupe -- quadratic at the 5,000-attendee cap.
+    let mut partstat_by_addr: std::collections::HashMap<String, PartStat> =
+        std::collections::HashMap::new();
+    // Filter during the scan within the examined budget:
+    // over-long addresses/partstats are skipped before any
+    // clone or lowercasing, duplicates do not consume the
+    // kept cap, and the scan stops once it fills.
+    // Unparseable partstats (and NEEDS-ACTION, which is
+    // absence of state) are filtered too, so a junk entry
+    // cannot evict the valid RSVP behind it, and both
+    // sides key by the same normalize_address identity
+    // (trim/mailto/case) the dedupe uses.
+    for (addr, partstat) in event.attendee_partstats.iter().take(MAX_ATTENDEES_EXAMINED) {
+        if partstat_by_addr.len() >= MAX_ATTENDEES {
+            break;
+        }
+        if addr.len() > MAX_ATTENDEE_ADDRESS_BYTES || partstat.len() > 64 {
+            continue;
+        }
+        let Some(parsed) = PartStat::from_ics(partstat) else {
+            continue;
+        };
+        if parsed == PartStat::NeedsAction {
+            continue;
+        }
+        partstat_by_addr
+            .entry(normalize_address(addr))
+            .or_insert(parsed);
+    }
     let mut out: Vec<Attendee> = Vec::new();
-    for raw in &event.attendees {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for raw in event.attendees.iter().take(MAX_ATTENDEES_EXAMINED) {
         if out.len() >= MAX_ATTENDEES {
             break;
         }
+        if raw.len() > MAX_ATTENDEE_ADDRESS_BYTES {
+            continue;
+        }
+        if !seen.insert(normalize_address(raw)) {
+            continue;
+        }
         let mut attendee = Attendee::new(raw.clone());
         // Leap-15: durable RSVP state stored on the event.
-        if let Some((_, partstat)) = event
-            .attendee_partstats
-            .iter()
-            .find(|(a, _)| a.eq_ignore_ascii_case(raw))
-        {
-            if let Some(parsed) = PartStat::from_ics(partstat) {
-                attendee.partstat = parsed;
-            }
+        if let Some(partstat) = partstat_by_addr.get(&normalize_address(raw)) {
+            attendee.partstat = *partstat;
         }
-        if !out.iter().any(|a: &Attendee| a.is(&attendee.address)) {
-            out.push(attendee);
-        }
+        out.push(attendee);
     }
     out
 }
@@ -358,16 +499,52 @@ pub fn attendees_of(event: &Event) -> Vec<Attendee> {
 /// durable storage (Leap-15). NEEDS-ACTION entries are
 /// dropped (absence means needs-action).
 pub fn store_attendee_states(event: &mut Event, attendees: &[Attendee]) {
-    event.attendees = attendees
-        .iter()
-        .take(MAX_ATTENDEES)
-        .map(|a| a.address.clone())
-        .collect();
-    event.attendee_partstats = attendees
-        .iter()
-        .filter(|a| a.partstat != PartStat::NeedsAction)
-        .map(|a| (a.address.clone(), a.partstat.ics_name().to_string()))
-        .collect();
+    // One filter-during-scan pass within the examined
+    // budget: over-long addresses are skipped before
+    // cloning (never truncated into a different person,
+    // matching the ICS writer's refusal) and do not evict
+    // valid attendees; duplicates by the same
+    // normalize_address identity attendees_of dedupes by
+    // are filtered during the scan too, so a duplicate
+    // flood cannot consume the kept cap. A later
+    // duplicate carrying a partstat still records it
+    // (first recorded state wins) against the kept
+    // address form. The partstat side is derived from
+    // the same kept set so the two lists cannot disagree
+    // about who was kept.
+    let mut kept_attendees: Vec<String> = Vec::new();
+    let mut kept_partstats: Vec<(String, String)> = Vec::new();
+    let mut kept_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut stated: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for attendee in attendees.iter().take(MAX_ATTENDEES_EXAMINED) {
+        if attendee.address.len() > MAX_ATTENDEE_ADDRESS_BYTES {
+            continue;
+        }
+        let identity = normalize_address(&attendee.address);
+        if let Some(&index) = kept_index.get(&identity) {
+            if attendee.partstat != PartStat::NeedsAction && stated.insert(identity) {
+                kept_partstats.push((
+                    kept_attendees[index].clone(),
+                    attendee.partstat.ics_name().to_string(),
+                ));
+            }
+            continue;
+        }
+        if kept_attendees.len() >= MAX_ATTENDEES {
+            break;
+        }
+        if attendee.partstat != PartStat::NeedsAction {
+            stated.insert(identity.clone());
+            kept_partstats.push((
+                attendee.address.clone(),
+                attendee.partstat.ics_name().to_string(),
+            ));
+        }
+        kept_index.insert(identity, kept_attendees.len());
+        kept_attendees.push(attendee.address.clone());
+    }
+    event.attendees = kept_attendees;
+    event.attendee_partstats = kept_partstats;
 }
 
 /// Response tally for the event detail surface.
@@ -441,37 +618,17 @@ pub fn apply_rsvp(
 }
 
 fn fold_line(line: &str, out: &mut String) {
-    // RFC 5545 folding at 75 octets, UTF-8 boundary safe.
-    let mut rest = line;
-    let mut first = true;
-    loop {
-        let budget = if first { 75 } else { 74 };
-        if rest.len() <= budget {
-            if !first {
-                out.push(' ');
-            }
-            out.push_str(rest);
-            out.push_str("\r\n");
-            return;
-        }
-        let mut cut = budget;
-        while !rest.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        if !first {
-            out.push(' ');
-        }
-        out.push_str(&rest[..cut]);
-        out.push_str("\r\n");
-        rest = &rest[cut..];
-        first = false;
-    }
+    foundation::text::fold_line(line, out)
 }
 
 fn utc_stamp(dt: DateTime) -> String {
-    format!(
-        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
-        dt.date.year, dt.date.month, dt.date.day, dt.time.hour, dt.time.minute, dt.time.second
+    foundation::time::utc_stamp(
+        dt.date.year,
+        dt.date.month,
+        dt.date.day,
+        dt.time.hour,
+        dt.time.minute,
+        dt.time.second,
     )
 }
 
@@ -516,13 +673,16 @@ pub fn build_rsvp_reply(
     push(format!("DTEND:{}", utc_stamp(event.end)));
     push(format!("SEQUENCE:{}", event.sequence));
     push(format!("SUMMARY:{}", escape_text(&event.title)));
-    if !event.organizer.is_empty() && event.organizer.contains('@') {
-        push(format!(
-            "ORGANIZER:mailto:{}",
-            sanitize_addr(&event.organizer)
-        ));
+    if let Some(organizer) =
+        sanitize_addr(&event.organizer).filter(|_| event.organizer.contains('@'))
+    {
+        push(format!("ORGANIZER:mailto:{organizer}"));
     }
-    push(attendee.to_ics_line());
+    // An over-long attendee address is omitted rather than
+    // written truncated as a different person.
+    if let Some(line) = attendee.to_ics_line() {
+        push(line);
+    }
     if let Some(comment) = comment.filter(|c| !c.trim().is_empty()) {
         push(format!(
             "COMMENT:{}",
@@ -616,6 +776,9 @@ impl ShareList {
         now_unix: i64,
         expires_at_unix: Option<i64>,
     ) -> bool {
+        if calendar_id.len() > MAX_SHARE_FIELD_BYTES || grantee.len() > MAX_SHARE_FIELD_BYTES {
+            return false;
+        }
         let grantee = normalize_address(grantee);
         // Owner is never a local grant (ownership transfer is
         // a server/account operation); refuse here so every
@@ -743,6 +906,9 @@ impl ShareList {
     }
 
     pub fn from_text(text: &str) -> Result<ShareList, String> {
+        if text.len() > MAX_SHARE_TEXT_BYTES {
+            return Err(format!("shares text exceeds {MAX_SHARE_TEXT_BYTES} bytes"));
+        }
         fn unesc(v: &str) -> Result<String, String> {
             let mut out = String::new();
             let mut chars = v.chars();
@@ -763,14 +929,26 @@ impl ShareList {
         let mut lines = text.lines();
         match lines.next() {
             Some("crabby-shares 1") => {}
-            other => return Err(format!("bad shares header: {other:?}")),
+            // Bounded snippet: never echo a hostile header
+            // whole into an error/log.
+            other => {
+                return Err(format!(
+                    "bad shares header: {:?}",
+                    other.map(|h| h.chars().take(80).collect::<String>())
+                ))
+            }
         }
         let mut list = ShareList::new();
         for line in lines {
             if line.is_empty() {
                 continue;
             }
-            let fields: Vec<&str> = line.split('\t').collect();
+            if line.len() > MAX_SHARE_LINE_BYTES {
+                return Err(format!("shares line exceeds {MAX_SHARE_LINE_BYTES} bytes"));
+            }
+            // splitn caps the field Vec: a line of tabs must
+            // not materialise unbounded fields.
+            let fields: Vec<&str> = line.splitn(7, '\t').collect();
             if fields.len() != 6 || fields[0] != "grant" {
                 return Err(format!(
                     "bad shares line: {}",
@@ -780,8 +958,12 @@ impl ShareList {
             if list.grants.len() >= MAX_SHARE_GRANTS {
                 return Err("too many share grants".into());
             }
-            let permission = SharePermission::parse(fields[3])
-                .ok_or_else(|| format!("bad share permission {:?}", fields[3]))?;
+            let permission = SharePermission::parse(fields[3]).ok_or_else(|| {
+                format!(
+                    "bad share permission {:?}",
+                    fields[3].chars().take(80).collect::<String>()
+                )
+            })?;
             let granted_at_unix: i64 = fields[4]
                 .parse()
                 .map_err(|_| "bad granted time".to_string())?;
@@ -796,6 +978,11 @@ impl ShareList {
             };
             let calendar_id = unesc(fields[1])?;
             let grantee = normalize_address(&unesc(fields[2])?);
+            if calendar_id.len() > MAX_SHARE_FIELD_BYTES || grantee.len() > MAX_SHARE_FIELD_BYTES {
+                return Err(format!(
+                    "share grant field exceeds {MAX_SHARE_FIELD_BYTES} bytes"
+                ));
+            }
             if calendar_id.trim().is_empty() || !grantee.contains('@') {
                 return Err("share grant with empty calendar or bad grantee".into());
             }
@@ -804,7 +991,10 @@ impl ShareList {
                 .iter()
                 .any(|g| g.calendar_id == calendar_id && g.grantee == grantee)
             {
-                return Err(format!("duplicate share grant for {grantee}"));
+                return Err(format!(
+                    "duplicate share grant for {}",
+                    grantee.chars().take(80).collect::<String>()
+                ));
             }
             list.grants.push(ShareGrant {
                 calendar_id,
@@ -868,8 +1058,8 @@ pub fn write_freebusy(
     push(format!("DTSTAMP:{}", utc_stamp(dtstamp_utc)));
     push(format!("DTSTART:{}", utc_stamp(range_start)));
     push(format!("DTEND:{}", utc_stamp(range_end)));
-    if owner_address.contains('@') {
-        push(format!("ORGANIZER:mailto:{}", sanitize_addr(owner_address)));
+    if let Some(owner) = sanitize_addr(owner_address).filter(|_| owner_address.contains('@')) {
+        push(format!("ORGANIZER:mailto:{owner}"));
     }
     for (start, end) in store.free_busy(range_start, range_end) {
         push(format!(
@@ -968,10 +1158,163 @@ mod tests {
         assert_eq!(attendee.role, AttendeeRole::Optional);
         assert_eq!(attendee.partstat, PartStat::Tentative);
         assert!(attendee.rsvp_requested);
-        let back = parse_attendee_line(&attendee.to_ics_line()).unwrap();
+        let back = parse_attendee_line(&attendee.to_ics_line().unwrap()).unwrap();
         assert_eq!(back, attendee);
         assert!(parse_attendee_line("ATTENDEE:").is_none());
         assert!(parse_attendee_line("ORGANIZER:mailto:a@b.example").is_none());
+    }
+
+    #[test]
+    fn attendee_write_refuses_overlong_identity() {
+        // 500-char local part + long domain: parse refuses
+        // this whole, so write must not truncate it into a
+        // different, parseable person.
+        let long = format!("{}@example.com.evil.example", "a".repeat(500));
+        assert!(Attendee::new(long).to_ics_line().is_none());
+        // Distinct long addresses sharing a prefix must not
+        // serialize to byte-identical lines.
+        let a = Attendee::new(format!("{}@example.com.aaa", "a".repeat(500)));
+        let b = Attendee::new(format!("{}@example.com.bbb", "a".repeat(500)));
+        assert!(a.to_ics_line().is_none() && b.to_ics_line().is_none());
+        // Exactly at the cap writes and round-trips whole.
+        let exact = format!(
+            "{}@example.com",
+            "a".repeat(MAX_TEXT - "@example.com".len())
+        );
+        let line = Attendee::new(exact.clone()).to_ics_line().unwrap();
+        assert_eq!(parse_attendee_line(&line).unwrap().address, exact);
+        // Name-only identity lives in CN: an over-long
+        // display name must refuse whole, not truncate
+        // into a merged identity, whether the bare
+        // addresses differ or match.
+        for address in ["alice", "bob"] {
+            let mut a = Attendee::new(address);
+            a.display_name = Some(format!("{}A", "x".repeat(600)));
+            let mut b = Attendee::new(address);
+            b.display_name = Some(format!("{}B", "x".repeat(600)));
+            assert!(a.to_ics_line().is_none() && b.to_ics_line().is_none());
+        }
+        // Exactly at the cap, a name-only CN writes and
+        // round-trips as the recovered identity; one past
+        // refuses. An email attendee's over-long CN is
+        // display-only and still writes (truncated).
+        let mut named = Attendee::new("alice");
+        named.display_name = Some("n".repeat(MAX_TEXT));
+        let line = named.to_ics_line().unwrap();
+        assert_eq!(
+            parse_attendee_line(&line).unwrap().address,
+            "n".repeat(MAX_TEXT)
+        );
+        named.display_name = Some("n".repeat(MAX_TEXT + 1));
+        assert!(named.to_ics_line().is_none());
+        let mut emailed = Attendee::new("alice@example.com");
+        emailed.display_name = Some("n".repeat(MAX_TEXT + 100));
+        let line = emailed.to_ics_line().unwrap();
+        assert_eq!(
+            parse_attendee_line(&line).unwrap().address,
+            "alice@example.com"
+        );
+        // Over-long delegate is dropped, attendee kept.
+        let mut attendee = Attendee::new("me@example.com");
+        attendee.delegated_to = Some(format!("{}@example.com", "d".repeat(600)));
+        let line = attendee.to_ics_line().unwrap();
+        assert!(!line.contains("DELEGATED-TO"), "{line}");
+        assert!(parse_attendee_line(&line).unwrap().delegated_to.is_none());
+        // Over-long organizer is omitted, not truncated, in
+        // both documents that emit one.
+        let mut event = Event::new(
+            "e1",
+            "cal",
+            "Planning",
+            dt(2026, 12, 20, 9, 0),
+            dt(2026, 12, 20, 10, 0),
+        );
+        event.organizer = format!("{}@example.com", "o".repeat(600));
+        let doc = build_rsvp_reply(
+            &event,
+            &Attendee::new("me@example.com"),
+            None,
+            dt(2026, 12, 18, 12, 0),
+        );
+        assert!(!doc.contains("ORGANIZER"), "{doc}");
+        let store = CalendarStore::default();
+        let doc = write_freebusy(
+            &store,
+            &event.organizer,
+            dt(2026, 12, 20, 0, 0),
+            dt(2026, 12, 21, 0, 0),
+            dt(2026, 12, 18, 12, 0),
+        );
+        assert!(!doc.contains("ORGANIZER"), "{doc}");
+    }
+
+    #[test]
+    fn attendee_name_only_cn_identity_not_altered() {
+        // Empty/whitespace CN is absent: write falls back
+        // to the address CN and parse recovers the person,
+        // instead of merging into the empty identity.
+        for empty in ["", " ", "\t"] {
+            let mut attendee = Attendee::new("alice");
+            attendee.display_name = Some(empty.to_string());
+            let line = attendee.to_ics_line().unwrap();
+            assert!(!line.contains("CN=;") && !line.contains("CN=:"), "{line}");
+            assert_eq!(parse_attendee_line(&line).unwrap().address, "alice");
+        }
+        // Parse likewise: empty CN falls back to the value,
+        // and with no value there is no attendee at all.
+        assert_eq!(
+            parse_attendee_line("ATTENDEE;CN=:alice").unwrap().address,
+            "alice"
+        );
+        assert_eq!(
+            parse_attendee_line("ATTENDEE;CN= :alice").unwrap().address,
+            "alice"
+        );
+        assert!(parse_attendee_line("ATTENDEE;CN=:").is_none());
+        assert!(parse_attendee_line("ATTENDEE;CN= :").is_none());
+        // CN sanitisation must not merge distinct
+        // name-only identities: control, quote, edge
+        // whitespace, and `@` shapes refuse whole on
+        // write, whether they arrive via display_name or
+        // a bare address.
+        for altered in ["a\u{1}b", "A\"B", " alice", "alice ", "\talice", "a@b"] {
+            let mut attendee = Attendee::new("alice");
+            attendee.display_name = Some(altered.to_string());
+            assert!(attendee.to_ics_line().is_none(), "{altered:?}");
+            // A bare `a@b` is an email attendee, not
+            // name-only, so it writes as one.
+            if altered != "a@b" {
+                assert!(
+                    Attendee::new(altered).to_ics_line().is_none(),
+                    "{altered:?}"
+                );
+            }
+        }
+        // The unaltered neighbours still round-trip,
+        // including quoted separators in the name.
+        for name in ["alice", "Alice Smith", "Doe; Jane", "a:b", "a,b"] {
+            let line = Attendee::new(name).to_ics_line().unwrap();
+            assert_eq!(parse_attendee_line(&line).unwrap().address, name);
+        }
+        // Parse refuses a name-only CN it would have to
+        // truncate or alter, instead of storing a merge.
+        let long_cn = format!("ATTENDEE;CN={}:", "x".repeat(MAX_TEXT + 1));
+        assert!(parse_attendee_line(&long_cn).is_none());
+        assert!(parse_attendee_line("ATTENDEE;CN=a\u{1}b:").is_none());
+        // Filtered-character addresses refuse/drop/omit
+        // rather than serialize as a different person:
+        // attendee whole, delegate dropped.
+        assert!(Attendee::new("a b@example.com").to_ics_line().is_none());
+        assert!(parse_attendee_line("ATTENDEE:mailto:a b@example.com").is_none());
+        let mut attendee = Attendee::new("me@example.com");
+        attendee.delegated_to = Some("a b@example.com".to_string());
+        let line = attendee.to_ics_line().unwrap();
+        assert!(!line.contains("DELEGATED-TO"), "{line}");
+        let parsed = parse_attendee_line(
+            "ATTENDEE;DELEGATED-TO=\"mailto:a b@example.com\":mailto:me@example.com",
+        )
+        .unwrap();
+        assert!(parsed.delegated_to.is_none());
     }
 
     #[test]
@@ -1164,6 +1507,111 @@ mod tests {
     }
 
     #[test]
+    fn attendees_junk_does_not_evict_valid_within_budget() {
+        let mut event = Event::new(
+            "e",
+            "cal",
+            "Big",
+            dt(2026, 12, 20, 9, 0),
+            dt(2026, 12, 20, 10, 0),
+        );
+        // More over-long + duplicate entries than the kept
+        // cap, then valid attendees (one with a partstat
+        // recorded after junk partstat entries).
+        event.attendees = vec!["x".repeat(MAX_ATTENDEE_ADDRESS_BYTES + 1); MAX_ATTENDEES + 10];
+        event
+            .attendees
+            .extend(vec!["dup@example.com".into(); MAX_ATTENDEES + 10]);
+        event.attendees.push("ok@example.com".into());
+        event.attendee_partstats = vec![
+            (
+                "y".repeat(MAX_ATTENDEE_ADDRESS_BYTES + 1),
+                "ACCEPTED".into()
+            );
+            MAX_ATTENDEES + 10
+        ];
+        event
+            .attendee_partstats
+            .push(("ok@example.com".into(), "ACCEPTED".into()));
+        let attendees = attendees_of(&event);
+        assert_eq!(attendees.len(), 2);
+        let ok = attendees
+            .iter()
+            .find(|a| a.address == "ok@example.com")
+            .unwrap();
+        assert_eq!(ok.partstat, PartStat::Accepted);
+        // Past the examined budget the scan stops
+        // (documented tradeoff).
+        event.attendees = vec!["dup@example.com".into(); MAX_ATTENDEES_EXAMINED];
+        event.attendees.push("ok@example.com".into());
+        event.attendee_partstats.clear();
+        let attendees = attendees_of(&event);
+        assert_eq!(attendees.len(), 1);
+        // store_attendee_states: over-long skipped, valid kept.
+        let mut rich: Vec<Attendee> = (0..MAX_ATTENDEES + 10)
+            .map(|_| Attendee::new("x".repeat(MAX_ATTENDEE_ADDRESS_BYTES + 1)))
+            .collect();
+        let mut ok = Attendee::new("ok@example.com");
+        ok.partstat = PartStat::Accepted;
+        rich.push(ok);
+        store_attendee_states(&mut event, &rich);
+        assert_eq!(event.attendees, vec!["ok@example.com".to_string()]);
+        assert_eq!(
+            event.attendee_partstats,
+            vec![("ok@example.com".to_string(), "ACCEPTED".to_string())]
+        );
+    }
+
+    #[test]
+    fn attendee_store_dedupes_and_partstat_identity_normalises() {
+        let mut event = Event::new(
+            "e",
+            "cal",
+            "Big",
+            dt(2026, 12, 20, 9, 0),
+            dt(2026, 12, 20, 10, 0),
+        );
+        // Duplicate flood past the kept cap, then a later
+        // duplicate carrying the partstat, then a valid
+        // attendee: neither the flood nor the duplicate may
+        // evict ok, and dup's RSVP must survive.
+        let mut rich: Vec<Attendee> = (0..MAX_ATTENDEES + 10)
+            .map(|_| Attendee::new("dup@example.com"))
+            .collect();
+        let mut dup_rsvp = Attendee::new(" mailto:DUP@example.com ");
+        dup_rsvp.partstat = PartStat::Accepted;
+        rich.push(dup_rsvp);
+        let mut ok = Attendee::new("ok@example.com");
+        ok.partstat = PartStat::Declined;
+        rich.push(ok);
+        store_attendee_states(&mut event, &rich);
+        assert_eq!(
+            event.attendees,
+            vec!["dup@example.com".to_string(), "ok@example.com".to_string()]
+        );
+        assert_eq!(
+            event.attendee_partstats,
+            vec![
+                ("dup@example.com".to_string(), "ACCEPTED".to_string()),
+                ("ok@example.com".to_string(), "DECLINED".to_string())
+            ]
+        );
+        // Junk partstat first must not block the valid RSVP,
+        // and mailto/whitespace/case variants are one
+        // identity on both sides.
+        event.attendees = vec!["ok@example.com".into(), " mailto:two@example.com ".into()];
+        event.attendee_partstats = vec![
+            ("ok@example.com".into(), "JUNK".into()),
+            (" mailto:OK@example.com ".into(), "ACCEPTED".into()),
+            ("two@example.com".into(), "DECLINED".into()),
+        ];
+        let attendees = attendees_of(&event);
+        assert_eq!(attendees.len(), 2);
+        assert_eq!(attendees[0].partstat, PartStat::Accepted);
+        assert_eq!(attendees[1].partstat, PartStat::Declined);
+    }
+
+    #[test]
     fn share_list_text_round_trips_and_rejects_corruption() {
         let mut list = ShareList::new();
         assert!(list.grant(
@@ -1193,5 +1641,56 @@ mod tests {
             SharePermission::Editor.next_grantable(),
             SharePermission::FreeBusyOnly
         );
+    }
+
+    #[test]
+    fn hostile_share_text_and_attendee_lines_bounded() {
+        // Over-long ATTENDEE line refused whole.
+        let long = format!("ATTENDEE;CN={}:mailto:a@example.com", "x".repeat(9_000));
+        assert!(parse_attendee_line(&long).is_none());
+        // An over-long address is refused whole, not
+        // truncated into a different identity; same for an
+        // over-long delegate (the attendee itself stays).
+        let line = format!(
+            "ATTENDEE:mailto:{}@example.com.evil.example",
+            "a".repeat(500)
+        );
+        assert!(parse_attendee_line(&line).is_none());
+        let line = format!(
+            "ATTENDEE;DELEGATED-TO=\"mailto:{}@example.com\":mailto:a@example.com",
+            "d".repeat(600)
+        );
+        let attendee = parse_attendee_line(&line).unwrap();
+        assert_eq!(attendee.address, "a@example.com");
+        assert!(attendee.delegated_to.is_none());
+        // Exactly at the cap is kept whole.
+        let exact = format!("{}@example.com", "a".repeat(MAX_TEXT - 12));
+        let line = format!("ATTENDEE:mailto:{exact}");
+        assert_eq!(parse_attendee_line(&line).unwrap().address, exact);
+        // Share text: total/line/field caps, bounded errors.
+        assert!(ShareList::from_text(&"x".repeat(MAX_SHARE_TEXT_BYTES + 1)).is_err());
+        let bad_header = "x".repeat(5_000);
+        let err = ShareList::from_text(&bad_header).unwrap_err();
+        assert!(err.len() < 200, "{err}");
+        let long_line = format!(
+            "crabby-shares 1\ngrant\t{}\ta@example.com\tviewer\t1\t-\n",
+            "c".repeat(3_000)
+        );
+        assert!(ShareList::from_text(&long_line).is_err());
+        let long_field = format!(
+            "crabby-shares 1\ngrant\t{}\ta@example.com\tviewer\t1\t-\n",
+            "c".repeat(MAX_SHARE_FIELD_BYTES + 1)
+        );
+        assert!(ShareList::from_text(&long_field).is_err());
+        // Grant refuses over-long fields before copying.
+        let mut list = ShareList::new();
+        assert!(!list.grant(
+            &"c".repeat(MAX_SHARE_FIELD_BYTES + 1),
+            "a@example.com",
+            SharePermission::Viewer,
+            0,
+            None
+        ));
+        assert!(list.grants().is_empty());
     }
 }

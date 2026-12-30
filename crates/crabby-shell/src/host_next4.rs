@@ -58,22 +58,7 @@ use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 
-use crate::host_exec::{hash_hex, journal, scoped_dir};
-use crate::settings_applet_backends::write_atomic_0600;
-
-fn ensure_dir(dir: &Path) -> Result<(), String> {
-    scoped_dir(dir)?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    scoped_dir(dir)?;
-    Ok(())
-}
-
-fn write_scoped(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        ensure_dir(parent)?;
-    }
-    write_atomic_0600(path, text)
-}
+use crate::host_exec::{ensure_dir, hash_hex, ipp_attr as ipp4_attr, journal, write_scoped};
 
 fn read_scoped_text(path: &Path, cap: usize) -> Result<Option<String>, String> {
     // Single-open bounded enforcement in core; vocabulary here.
@@ -732,9 +717,7 @@ pub fn dbus_fixture_message(
     body: &[u8],
 ) -> Vec<u8> {
     fn pad(buf: &mut Vec<u8>, align: usize) {
-        while buf.len() % align != 0 {
-            buf.push(0);
-        }
+        foundation::text::pad_align(buf, align)
     }
     fn put_string(buf: &mut Vec<u8>, s: &str) {
         buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
@@ -932,9 +915,7 @@ pub fn dbus_parse_getall_body(body: &[u8]) -> Option<(usize, usize, usize, usize
 
 fn dbus_fixture_getall_body() -> Vec<u8> {
     fn pad(buf: &mut Vec<u8>, align: usize) {
-        while buf.len() % align != 0 {
-            buf.push(0);
-        }
+        foundation::text::pad_align(buf, align)
     }
     fn entry(buf: &mut Vec<u8>, key: &str, sig: &str, value: &[u8]) {
         pad(buf, 8);
@@ -3082,14 +3063,6 @@ pub struct IppJobPlan {
     pub op_name: &'static str,
     pub encoded_len: usize,
     pub document_format: String,
-}
-
-fn ipp4_attr(out: &mut Vec<u8>, tag: u8, name: &str, value: &[u8]) {
-    out.push(tag);
-    out.extend_from_slice(&(name.len() as u16).to_be_bytes());
-    out.extend_from_slice(name.as_bytes());
-    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
-    out.extend_from_slice(value);
 }
 
 /// Document formats this leg will plan for (allowlist).

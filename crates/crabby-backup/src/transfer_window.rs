@@ -21,6 +21,7 @@
 //! in the job directory; symlink / corrupt / oversized
 //! files are refused and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -165,7 +166,7 @@ impl TransferWindow {
         let (mut start, mut end) = (0u32, 0u32);
         let mut metered = MeteredPolicy::Allow;
         let mut battery = false;
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         // Exact grammar (proof153): padded parts refuse
         // instead of trimming into key=value identity.
         for part in spec.split(',') {
@@ -175,10 +176,9 @@ impl TransferWindow {
             let (key, value) = part
                 .split_once('=')
                 .ok_or_else(|| format!("transfer window spec part {part:?} is not key=value"))?;
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!("transfer window spec repeats {key:?}; refusing"));
             }
-            seen.push(key);
             match key {
                 "rate" => {
                     rate = crate::parse_canonical_u64(value)
@@ -361,6 +361,14 @@ impl TransferWindow {
     }
 
     pub fn decode(text: &str) -> Result<TransferWindow, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_WINDOW_BYTES {
+            return Err("transfer-window file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-backup-transfer-window v1") {
             return Err("transfer-window file has an unknown header".into());
@@ -596,6 +604,12 @@ pub fn save_window(job_dir: &Path, window: &TransferWindow) -> Result<PathBuf, S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = TransferWindow::decode(&"x".repeat(MAX_WINDOW_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]

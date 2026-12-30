@@ -1563,12 +1563,7 @@ mod tests {
         "c32ec5c139c9cc56d629cef74f6209f5bd5d8e43c22925901c9c86",
     );
 
-    fn unhex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
+    use crate::text::unhex;
     fn tampered(bytes: &[u8]) -> Vec<u8> {
         let mut b = bytes.to_vec();
         let mid = b.len() / 2;
@@ -1632,7 +1627,7 @@ mod tests {
         );
     }
     fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        crate::text::hex_encode(bytes)
     }
 
     #[test]

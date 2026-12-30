@@ -14,6 +14,7 @@
 //! owner-only (0600); symlink / corrupt / oversized files
 //! are refused and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -94,21 +95,7 @@ impl LinkState {
 }
 
 fn is_format_char(c: char) -> bool {
-    // Canonical invisible/format set (incl. noncharacters):
-    // a recorded label must not visually impersonate another
-    // or hide credential material from review.
-    (c as u32 & 0xffff) >= 0xfffe
-        || matches!(c,
-            '\u{00ad}' | '\u{034f}' | '\u{061c}'
-            | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
-            | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
-            | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
-            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-            | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
-            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+    foundation::text::is_format_char(c)
 }
 
 fn valid_label(text: &str, what: &str) -> Result<(), String> {
@@ -274,13 +261,11 @@ impl ExternalLinks {
                 "external links already record {MAX_LINKS} links; refusing"
             ));
         }
-        for (i, link) in self.links.iter().enumerate() {
+        let mut seen_links_name: HashSet<String> = HashSet::new();
+        for link in &self.links {
             valid_label(&link.name, "name")?;
             valid_target(&link.target)?;
-            if self.links[..i]
-                .iter()
-                .any(|l| l.name.eq_ignore_ascii_case(&link.name))
-            {
+            if !seen_links_name.insert(link.name.to_ascii_lowercase()) {
                 return Err(format!(
                     "external links already record {:?}; refusing a duplicate",
                     link.name
@@ -530,6 +515,14 @@ impl ExternalLinks {
     }
 
     pub fn decode(text: &str) -> Result<ExternalLinks, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_EXTERNAL_LINKS_BYTES {
+            return Err("external-links file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-external-links v1") {
             return Err("external links file has an unknown header".into());
@@ -569,10 +562,7 @@ impl ExternalLinks {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -635,6 +625,18 @@ pub fn load_external_links(dir: &Path) -> Result<Option<ExternalLinks>, String> 
 
 pub fn save_external_links(dir: &Path, links: &ExternalLinks) -> Result<PathBuf, String> {
     links.validate()?;
+    // Encode and size-check before touching disk: a
+    // cap-legal book can encode past the load cap
+    // (escape expansion / multibyte text), and saving it
+    // would brick the sidecar -- load would refuse the
+    // file save just wrote.
+    let encoded = links.encode();
+    if encoded.len() > MAX_EXTERNAL_LINKS_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_EXTERNAL_LINKS_BYTES}-byte file cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = external_links_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -661,8 +663,7 @@ pub fn save_external_links(dir: &Path, links: &ExternalLinks) -> Result<PathBuf,
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(links.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -682,6 +683,12 @@ pub fn save_external_links(dir: &Path, links: &ExternalLinks) -> Result<PathBuf,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = ExternalLinks::decode(&"x".repeat(MAX_EXTERNAL_LINKS_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]

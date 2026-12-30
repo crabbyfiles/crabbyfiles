@@ -12,12 +12,24 @@ use crate::url::SearchEngine;
 
 // ---------------- find in page ----------------
 
+/// Matches retained at most per search. A one-char query
+/// over a huge page otherwise stores one offset per char;
+/// past the cap the count is the cap (labeled subset limit,
+/// matching browser find bars that stop counting).
+pub const MAX_FIND_MATCHES: usize = 100_000;
+
 #[derive(Clone, Debug, Default)]
 pub struct FindInPage {
     pub query: String,
     pub case_sensitive: bool,
     pub whole_word: bool,
     matches: Vec<usize>, // byte offsets into the searched text
+    // Byte offset one past each match. Tracked separately
+    // because case folding can change byte length (Kelvin
+    // sign U+212A is 3 bytes, folds to 1-byte 'k'): deriving
+    // the end from the query length sliced inside a char
+    // or past the text and panicked in whole-word mode.
+    match_ends: Vec<usize>,
     current: Option<usize>,
 }
 
@@ -31,50 +43,93 @@ impl FindInPage {
     pub fn search(&mut self, text: &str, query: &str) -> usize {
         self.query = query.to_string();
         self.matches.clear();
+        self.match_ends.clear();
         self.current = None;
         if query.is_empty() || text.is_empty() {
             return 0;
         }
-        if self.case_sensitive {
-            let mut from = 0;
-            while let Some(rel) = text[from..].find(query) {
-                self.matches.push(from + rel);
-                from += rel + query.len();
-            }
-        } else {
-            // Char-wise compare so offsets stay valid for the
-            // original text even where lowercasing changes length.
-            let hay: Vec<(usize, char)> = text.char_indices().collect();
-            let needle: Vec<char> = query.chars().collect();
-            let mut i = 0;
-            while i + needle.len() <= hay.len() {
-                let hit = needle
-                    .iter()
-                    .enumerate()
-                    .all(|(j, nc)| hay[i + j].1.to_lowercase().eq(nc.to_lowercase()));
-                if hit {
-                    self.matches.push(hay[i].0);
-                    i += needle.len();
-                } else {
-                    i += 1;
-                }
-            }
-        }
-        if self.whole_word {
-            let qlen = query.len();
-            self.matches.retain(|&at| {
-                let before_ok = text[..at]
+        // Whole-word is decided inline at match time: the
+        // cap binds retained (post-filter) matches. Filtering
+        // after a capped raw scan let a run of intra-word
+        // matches exhaust the cap and hide a later standalone
+        // match entirely.
+        let whole_word = self.whole_word;
+        let keep = |at: usize, end: usize| {
+            !whole_word
+                || (text[..at]
                     .chars()
                     .next_back()
                     .map(|c| !c.is_alphanumeric() && c != '_')
-                    .unwrap_or(true);
-                let after_ok = text[at + qlen..]
-                    .chars()
-                    .next()
-                    .map(|c| !c.is_alphanumeric() && c != '_')
-                    .unwrap_or(true);
-                before_ok && after_ok
-            });
+                    .unwrap_or(true)
+                    && text[end..]
+                        .chars()
+                        .next()
+                        .map(|c| !c.is_alphanumeric() && c != '_')
+                        .unwrap_or(true))
+        };
+        if self.case_sensitive {
+            let mut from = 0;
+            while self.matches.len() < MAX_FIND_MATCHES {
+                let Some(rel) = text[from..].find(query) else {
+                    break;
+                };
+                let at = from + rel;
+                let end = at + query.len();
+                if keep(at, end) {
+                    self.matches.push(at);
+                    self.match_ends.push(end);
+                }
+                from = end;
+            }
+        } else {
+            // KMP over chars, equality by full lowercase
+            // sequence: the naive rescan was quadratic on
+            // repetitive text/query pairs (a*100k vs
+            // a*50k+b), and collecting every (offset, char)
+            // amplified the resident text. A ring of the
+            // last needle-length offsets gives match starts
+            // without materializing the haystack.
+            let needle: Vec<char> = query.chars().collect();
+            let eq = |a: char, b: char| a.to_lowercase().eq(b.to_lowercase());
+            let mut pi = vec![0usize; needle.len()];
+            let mut k = 0usize;
+            for i in 1..needle.len() {
+                while k > 0 && !eq(needle[i], needle[k]) {
+                    k = pi[k - 1];
+                }
+                if eq(needle[i], needle[k]) {
+                    k += 1;
+                }
+                pi[i] = k;
+            }
+            let mut offsets: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+            let mut j = 0usize;
+            for (at, c) in text.char_indices() {
+                if self.matches.len() >= MAX_FIND_MATCHES {
+                    break;
+                }
+                offsets.push_back(at);
+                if offsets.len() > needle.len() {
+                    offsets.pop_front();
+                }
+                while j > 0 && !eq(c, needle[j]) {
+                    j = pi[j - 1];
+                }
+                if eq(c, needle[j]) {
+                    j += 1;
+                }
+                if j == needle.len() {
+                    let start = offsets.front().copied().unwrap_or(at);
+                    let end = at + c.len_utf8();
+                    if keep(start, end) {
+                        self.matches.push(start);
+                        self.match_ends.push(end);
+                    }
+                    // Non-overlapping: restart after the match.
+                    j = 0;
+                    offsets.clear();
+                }
+            }
         }
         if !self.matches.is_empty() {
             self.current = Some(0);
@@ -122,6 +177,7 @@ impl FindInPage {
     pub fn clear(&mut self) {
         self.query.clear();
         self.matches.clear();
+        self.match_ends.clear();
         self.current = None;
     }
 }
@@ -254,70 +310,193 @@ const DROP_TAGS: [&str; 10] = [
 /// (`p`, `h1`-`h3`, `li`, `blockquote`) become paragraphs;
 /// chrome/script/style subtrees are dropped. This is a text
 /// heuristic, not rendering — links, images and layout are lost.
+///
+/// Single pass, ASCII-case-insensitive tag matching. The
+/// previous spelling lowercased the whole document per
+/// dropped element and `replace_range`d it out (quadratic
+/// on many small script/nav blocks, and lowercasing can
+/// change byte lengths, so offsets taken from the lowered
+/// copy could slice the original inside a char), then
+/// rescanned the remainder for every block-tag kind per
+/// paragraph (quadratic when a kind is absent).
 pub fn extract_reader(html: &str) -> ReaderDoc {
-    let lower = html.to_lowercase();
-    let title = extract_between(html, &lower, "<title", "</title>")
-        .map(|t| collapse_ws(&html_unescape(&strip_tags(&t))))
-        .unwrap_or_default();
-
-    // Remove dropped subtrees.
-    let mut cleaned = html.to_string();
-    let mut cleaned_lower = lower.clone();
-    for tag in DROP_TAGS {
-        loop {
-            let open = format!("<{tag}");
-            let close = format!("</{tag}>");
-            let Some(start) = cleaned_lower.find(&open) else {
-                break;
-            };
-            let end = cleaned_lower[start..]
-                .find(&close)
-                .map(|rel| start + rel + close.len())
-                .unwrap_or(cleaned.len());
-            cleaned.replace_range(start..end, " ");
-            cleaned_lower = cleaned.to_lowercase();
-        }
-    }
-
-    // Paragraphs from block elements, in document order.
+    const BLOCK_TAGS: [&str; 6] = ["p", "h1", "h2", "h3", "li", "blockquote"];
+    let bytes = html.as_bytes();
+    let mut title = String::new();
+    let mut title_seen = false;
+    let mut in_title = false;
+    let mut title_text = String::new();
+    // Dropped subtrees, by tag name; nesting counts, so a
+    // nested same-tag element cannot end the drop early and
+    // leak the rest of the chrome into the text.
+    let mut drop_stack: Vec<&'static str> = Vec::new();
     let mut paragraphs: Vec<String> = Vec::new();
-    let cl = cleaned.to_lowercase();
-    let mut cursor = 0;
-    while cursor < cleaned.len() {
-        // Find the next block open tag.
-        let mut best: Option<(usize, &'static str)> = None;
-        for tag in ["p", "h1", "h2", "h3", "li", "blockquote"] {
-            if let Some(rel) = cl[cursor..].find(&format!("<{tag}")) {
-                let at = cursor + rel;
-                // Ensure a tag boundary (space, '>' or '/').
-                let after = cleaned[at + 1 + tag.len()..].chars().next();
-                if matches!(after, Some(' ' | '>' | '/' | '\t' | '\n')) {
-                    if best.map(|(b, _)| at < b).unwrap_or(true) {
-                        best = Some((at, tag));
+    // Current open block element and its collected text
+    // (tags inside become spaces, as strip-tags did).
+    let mut block: Option<(&'static str, String)> = None;
+    // All visible text, for the no-paragraphs fallback.
+    // Collection stops once a paragraph exists.
+    let mut fallback = String::new();
+
+    let push_text = |text: &str,
+                         block: &mut Option<(&'static str, String)>,
+                         fallback: &mut String,
+                         paragraphs_empty: bool| {
+        if let Some((_, inner)) = block {
+            inner.push_str(text);
+        }
+        if paragraphs_empty {
+            fallback.push_str(text);
+        }
+    };
+
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            let next = html[i..]
+                .find('<')
+                .map(|rel| i + rel)
+                .unwrap_or(bytes.len());
+            if drop_stack.is_empty() {
+                if in_title {
+                    title_text.push_str(&html[i..next]);
+                }
+                let empty = paragraphs.is_empty();
+                push_text(&html[i..next], &mut block, &mut fallback, empty);
+            }
+            i = next;
+            continue;
+        }
+        // Comment: skip to `-->`, not the first `>`.
+        if html[i..].starts_with("<!--") {
+            i = html[i + 4..]
+                .find("-->")
+                .map(|rel| i + 4 + rel + 3)
+                .unwrap_or(bytes.len());
+            continue;
+        }
+        let mut j = i + 1;
+        let closing = j < bytes.len() && bytes[j] == b'/';
+        if closing {
+            j += 1;
+        }
+        let name_start = j;
+        while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+            j += 1;
+        }
+        if j == name_start {
+            // Not a tag (`< `, `<!doctype`, `<?`): for `!`/`?`
+            // skip the declaration; a bare `<` is text.
+            if j < bytes.len() && (bytes[j] == b'!' || bytes[j] == b'?') {
+                i = html[j..]
+                    .find('>')
+                    .map(|rel| j + rel + 1)
+                    .unwrap_or(bytes.len());
+            } else {
+                if drop_stack.is_empty() {
+                    if in_title {
+                        title_text.push('<');
+                    }
+                    let empty = paragraphs.is_empty();
+                    push_text("<", &mut block, &mut fallback, empty);
+                }
+                i += 1;
+            }
+            continue;
+        }
+        let name = &html[name_start..j];
+        // Tag boundary: the byte after the name must not
+        // extend it (`<paragraph>` is not `<p>`, `<scriptx>`
+        // is not `<script>`).
+        let boundary =
+            j >= bytes.len() || matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/');
+        // End of tag, respecting quoted attribute values.
+        let mut k = j;
+        let mut quote = 0u8;
+        while k < bytes.len() {
+            let b = bytes[k];
+            if quote != 0 {
+                if b == quote {
+                    quote = 0;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = b;
+            } else if b == b'>' {
+                break;
+            }
+            k += 1;
+        }
+        i = if k < bytes.len() { k + 1 } else { bytes.len() };
+        if !boundary {
+            continue;
+        }
+        let lower_name = |want: &str| name.eq_ignore_ascii_case(want);
+        if let Some(drop) = DROP_TAGS.iter().find(|t| lower_name(t)) {
+            if closing {
+                if drop_stack.last() == Some(drop) {
+                    drop_stack.pop();
+                } else if let Some(pos) = drop_stack.iter().rposition(|t| t == drop) {
+                    // Misnested close: drop through the match.
+                    drop_stack.truncate(pos);
+                }
+            } else {
+                drop_stack.push(drop);
+            }
+            continue;
+        }
+        if !drop_stack.is_empty() {
+            continue;
+        }
+        if lower_name("title") {
+            if closing {
+                if in_title {
+                    in_title = false;
+                    title = collapse_ws(&html_unescape(&title_text));
+                }
+            } else if !title_seen {
+                title_seen = true;
+                in_title = true;
+            }
+            continue;
+        }
+        if let Some(tag) = BLOCK_TAGS.iter().find(|t| lower_name(t)) {
+            if closing {
+                if block.as_ref().is_some_and(|(open, _)| open == tag) {
+                    let (_, inner) = block.take().unwrap();
+                    let text = collapse_ws(&html_unescape(&inner));
+                    if text.chars().take(2).count() >= 2 {
+                        paragraphs.push(text);
                     }
                 }
+                continue;
             }
+            if block.is_none() {
+                block = Some((tag, String::new()));
+                continue;
+            }
+            // Nested block open inside a block: a tag, hence
+            // a space in the collected text (below).
         }
-        let Some((start, tag)) = best else { break };
-        let Some(gt_rel) = cleaned[start..].find('>') else {
-            break;
-        };
-        let inner_start = start + gt_rel + 1;
-        let close = format!("</{tag}>");
-        let Some(close_rel) = cl[inner_start..].find(&close) else {
-            break;
-        };
-        let inner = &cleaned[inner_start..inner_start + close_rel];
-        let text = collapse_ws(&html_unescape(&strip_tags(inner)));
-        if text.chars().count() >= 2 {
+        // Any other tag is a word separator in collected text.
+        if in_title {
+            title_text.push(' ');
+        }
+        let empty = paragraphs.is_empty();
+        push_text(" ", &mut block, &mut fallback, empty);
+    }
+    // Unclosed title/block at EOF: keep what was collected
+    // rather than discarding the tail of the document.
+    if in_title && title.is_empty() {
+        title = collapse_ws(&html_unescape(&title_text));
+    }
+    if let Some((_, inner)) = block.take() {
+        let text = collapse_ws(&html_unescape(&inner));
+        if text.chars().take(2).count() >= 2 {
             paragraphs.push(text);
         }
-        cursor = inner_start + close_rel + close.len();
     }
-
     if paragraphs.is_empty() {
-        // Fall back to all visible text as one paragraph.
-        let text = collapse_ws(&html_unescape(&strip_tags(&cleaned)));
+        let text = collapse_ws(&html_unescape(&fallback));
         if !text.is_empty() {
             paragraphs.push(text);
         }
@@ -331,30 +510,6 @@ pub fn extract_reader(html: &str) -> ReaderDoc {
         paragraphs,
         word_count,
     }
-}
-
-fn extract_between(html: &str, lower: &str, open: &str, close: &str) -> Option<String> {
-    let start = lower.find(open)?;
-    let gt = html[start..].find('>')? + start + 1;
-    let end = lower[gt..].find(close)? + gt;
-    Some(html[gt..end].to_string())
-}
-
-fn strip_tags(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    for c in html.chars() {
-        match c {
-            '<' => {
-                in_tag = true;
-                out.push(' ');
-            }
-            '>' => in_tag = false,
-            c if !in_tag => out.push(c),
-            _ => {}
-        }
-    }
-    out
 }
 
 fn collapse_ws(s: &str) -> String {
@@ -867,5 +1022,71 @@ mod tests {
             1
         );
         assert!(suggestions_with_reading("crab", &h, &b, &r, 0).is_empty());
+    }
+
+    #[test]
+    fn chief0841_find_whole_word_fold_length_and_cap() {
+        // Kelvin sign (3 bytes) folds to 'k' (1 byte): whole
+        // word used the query byte length for the match end
+        // and panicked slicing past/inside the char.
+        let mut f = FindInPage::new();
+        f.whole_word = true;
+        assert_eq!(f.search("k", "\u{212a}"), 1);
+        assert_eq!(f.search("\u{212a}", "k"), 1);
+        assert_eq!(f.search("akb", "\u{212a}"), 0);
+        // Repetitive near-match stays linear (KMP) and the
+        // retained match count is capped.
+        let text = "a".repeat(200_000);
+        let query = format!("{}b", "a".repeat(50_000));
+        assert_eq!(f.search(&text, &query), 0);
+        f.whole_word = false;
+        assert_eq!(f.search(&text, "a"), MAX_FIND_MATCHES);
+        assert_eq!(f.count(), MAX_FIND_MATCHES);
+    }
+
+    #[test]
+    fn chief1011_find_whole_word_cap_binds_retained_matches() {
+        // Remy repro: 100,000 intra-word matches must not
+        // exhaust the cap before the standalone match.
+        let text = format!("{} a", "a".repeat(MAX_FIND_MATCHES));
+        for case_sensitive in [false, true] {
+            let mut f = FindInPage::new();
+            f.whole_word = true;
+            f.case_sensitive = case_sensitive;
+            assert_eq!(f.search(&text, "a"), 1, "case_sensitive={case_sensitive}");
+            assert_eq!(f.matches(), &[MAX_FIND_MATCHES + 1]);
+        }
+        // Retained matches still cap at MAX_FIND_MATCHES.
+        let mut f = FindInPage::new();
+        f.whole_word = true;
+        let text = "a ".repeat(MAX_FIND_MATCHES + 10);
+        assert_eq!(f.search(&text, "a"), MAX_FIND_MATCHES);
+    }
+
+    #[test]
+    fn chief1011_reader_linear_shapes_and_fold_offsets() {
+        // Many dropped blocks + many paragraphs with no
+        // blockquote: the old per-element/per-paragraph
+        // rescans were quadratic on exactly this shape.
+        let mut html = String::from("<html><head><title>İ Title</title></head><body>");
+        for i in 0..2_000 {
+            html.push_str(&format!("<script>var x{i} = '<p>junk</p>';</script>"));
+            html.push_str(&format!("<p>Paragraph {i} text</p>"));
+        }
+        html.push_str("</body></html>");
+        let doc = extract_reader(&html);
+        assert_eq!(doc.title, "İ Title");
+        assert_eq!(doc.paragraphs.len(), 2_000);
+        assert_eq!(doc.paragraphs[0], "Paragraph 0 text");
+        assert_eq!(doc.paragraphs[1_999], "Paragraph 1999 text");
+        // Nested chrome does not leak its tail.
+        let doc = extract_reader("<nav><nav>inner</nav>leaked?</nav><p>Real text here</p>");
+        assert_eq!(doc.paragraphs, vec!["Real text here".to_string()]);
+        // Unclosed final block keeps its text.
+        let doc = extract_reader("<p>First para</p><p>Second para");
+        assert_eq!(
+            doc.paragraphs,
+            vec!["First para".to_string(), "Second para".to_string()]
+        );
     }
 }

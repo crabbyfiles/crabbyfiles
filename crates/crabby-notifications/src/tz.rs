@@ -231,7 +231,7 @@ fn rule_instant(year: i64, rule: &DstRule, std_off: i32, dst_off: i32, is_start:
 }
 
 pub fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    foundation::time::is_leap_year(year)
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date
@@ -407,6 +407,84 @@ impl TimeZone {
         self.footer
             .as_ref()
             .and_then(|f| f.next_transition_after(unix_secs))
+    }
+
+    /// Every Unix instant at which the local wall time
+    /// `local_days` (days since 1970-01-01, local) +
+    /// `secs_of_day` occurs in this zone, ascending: zero
+    /// when the wall time falls in a spring-forward gap, two
+    /// when it repeats at fall-back, one otherwise. This is
+    /// the inverse of [`TimeZone::civil_at`] that a
+    /// wall-clock delta cannot express: "07:00 tomorrow" is
+    /// 8 elapsed hours away on the spring-forward night and
+    /// 10 on the fall-back night, not 9. Out-of-range
+    /// `secs_of_day` and arithmetic overflow yield no
+    /// instants (fail closed, never a saturated guess).
+    pub fn unix_instants_for_local(&self, local_days: i64, secs_of_day: u32) -> Vec<i64> {
+        if secs_of_day >= 86_400 {
+            return Vec::new();
+        }
+        let Some(wall) = local_days
+            .checked_mul(86_400)
+            .and_then(|d| d.checked_add(i64::from(secs_of_day)))
+        else {
+            return Vec::new();
+        };
+        // Candidate offsets: every recorded type plus the
+        // footer rule's types (a footer may name offsets no
+        // recorded type carries). A candidate instant counts
+        // only if that offset really is in force there.
+        let mut offsets: Vec<i32> = self.types.iter().map(|t| t.offset_secs).collect();
+        if let Some(footer) = &self.footer {
+            offsets.push(footer.std_type.offset_secs);
+            if let Some((dst, _, _)) = &footer.dst {
+                offsets.push(dst.offset_secs);
+            }
+        }
+        offsets.sort_unstable();
+        offsets.dedup();
+        let mut instants: Vec<i64> = offsets
+            .iter()
+            .filter_map(|off| wall.checked_sub(i64::from(*off)))
+            .filter(|t| t.checked_add(i64::from(self.offset_at(*t).offset_secs)) == Some(wall))
+            .collect();
+        instants.sort_unstable();
+        instants.dedup();
+        instants
+    }
+
+    /// Offset-transition instants in `(start, end]`,
+    /// ascending: recorded transitions plus POSIX-footer
+    /// transitions generated for the years the range spans.
+    /// Bounded scan for schedule wake-up computation: a
+    /// range wider than 400 days (or empty/reversed) yields
+    /// no instants rather than generating unbounded years.
+    pub(crate) fn transitions_between(&self, start: i64, end: i64) -> Vec<i64> {
+        if end <= start || end.saturating_sub(start) > 400 * 86_400 {
+            return Vec::new();
+        }
+        let mut out: Vec<i64> = self
+            .transitions
+            .iter()
+            .map(|(t, _)| *t)
+            .filter(|t| *t > start && *t <= end)
+            .collect();
+        if let Some(footer) = &self.footer {
+            if footer.dst.is_some() {
+                let first_year = civil_from_days(start.div_euclid(86_400)).0;
+                let last_year = civil_from_days(end.div_euclid(86_400)).0;
+                for year in first_year.saturating_sub(1)..=last_year.saturating_add(1) {
+                    for (instant, _) in footer.transitions_for_year(year) {
+                        if instant > start && instant <= end {
+                            out.push(instant);
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// (weekday 0=Mon, minute of day) in this zone, matching
@@ -1056,6 +1134,44 @@ impl LocalClock {
     pub fn is_zone(&self) -> bool {
         matches!(self, Self::Zone(_))
     }
+
+    /// Local day count (days since 1970-01-01, local) at an
+    /// instant, for wall-time conversion below.
+    pub(crate) fn local_days_at(&self, unix_secs: i64) -> i64 {
+        unix_secs
+            .saturating_add(i64::from(self.offset_secs_at(unix_secs)))
+            .div_euclid(86_400)
+    }
+
+    /// Unix instants at which a local wall time occurs; see
+    /// [`TimeZone::unix_instants_for_local`]. A fixed offset
+    /// has exactly one occurrence (or none on overflow).
+    pub(crate) fn unix_instants_for_local(&self, local_days: i64, secs_of_day: u32) -> Vec<i64> {
+        match self {
+            Self::Zone(zone) => zone.unix_instants_for_local(local_days, secs_of_day),
+            Self::FixedOffsetMin(min) => {
+                if secs_of_day >= 86_400 {
+                    return Vec::new();
+                }
+                let offset = i64::from((*min).clamp(-14 * 60, 14 * 60)) * 60;
+                local_days
+                    .checked_mul(86_400)
+                    .and_then(|d| d.checked_add(i64::from(secs_of_day)))
+                    .and_then(|wall| wall.checked_sub(offset))
+                    .into_iter()
+                    .collect()
+            }
+        }
+    }
+
+    /// Offset-transition instants in `(start, end]`; a fixed
+    /// offset never transitions.
+    pub(crate) fn transitions_between(&self, start: i64, end: i64) -> Vec<i64> {
+        match self {
+            Self::Zone(zone) => zone.transitions_between(start, end),
+            Self::FixedOffsetMin(_) => Vec::new(),
+        }
+    }
 }
 
 pub fn format_utc_offset(offset_secs: i32) -> String {
@@ -1234,6 +1350,46 @@ mod tests {
         let winter_2040 = days_from_civil(2040, 1, 15) * 86_400;
         assert_eq!(zone.offset_at(summer_2040).abbrev, "EDT");
         assert_eq!(zone.offset_at(winter_2040).abbrev, "EST");
+    }
+
+    #[test]
+    fn unix_instants_for_local_gap_repeat_and_bounds() {
+        let zone = TimeZone::from_posix_rule("EST5EDT,M3.2.0/2,M11.1.0/2").unwrap();
+        // Ordinary wall time: one instant.
+        let day = days_from_civil(2026, 12, 16);
+        assert_eq!(
+            zone.unix_instants_for_local(day, 12 * 3600),
+            vec![day * 86_400 + 17 * 3600] // 12:00 EST = 17:00Z
+        );
+        // Spring gap: 2026-03-08 02:30 never occurs.
+        let day = days_from_civil(2026, 3, 8);
+        assert!(zone
+            .unix_instants_for_local(day, 2 * 3600 + 1800)
+            .is_empty());
+        // Fall repeat: 2026-11-01 01:30 occurs at 05:30Z
+        // (EDT) and again at 06:30Z (EST).
+        let day = days_from_civil(2026, 11, 1);
+        assert_eq!(
+            zone.unix_instants_for_local(day, 3600 + 1800),
+            vec![
+                day * 86_400 + 5 * 3600 + 1800,
+                day * 86_400 + 6 * 3600 + 1800
+            ]
+        );
+        // Out-of-range and overflow inputs fail closed.
+        assert!(zone.unix_instants_for_local(day, 86_400).is_empty());
+        assert!(zone.unix_instants_for_local(i64::MAX, 0).is_empty());
+        assert!(zone.unix_instants_for_local(i64::MIN, 0).is_empty());
+        // Transition scan: recorded + footer, bounded range.
+        let spring = days_from_civil(2026, 3, 8) * 86_400;
+        assert_eq!(
+            zone.transitions_between(spring, spring + 86_400),
+            vec![SPRING_2026]
+        );
+        assert!(zone.transitions_between(spring, spring).is_empty());
+        assert!(zone
+            .transitions_between(spring, spring + 401 * 86_400)
+            .is_empty());
     }
 
     #[test]
@@ -1614,5 +1770,22 @@ mod resume_extreme_tests {
             LocalClock::FixedOffsetMin(-840)
         );
         assert_eq!(format_utc_offset(i32::MIN), "UTC-596523:14:08");
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5b_tests {
+    use super::*;
+
+    #[test]
+    fn chief1541_is_leap_year_delegates_to_foundation() {
+        for year in [-400i64, -100, -4, 0, 1900, 2000, 2023, 2024, 2100, 2400] {
+            assert_eq!(
+                is_leap_year(year),
+                foundation::time::is_leap_year(year),
+                "{year}"
+            );
+        }
+        assert!(is_leap_year(2000) && !is_leap_year(1900) && is_leap_year(2024));
     }
 }

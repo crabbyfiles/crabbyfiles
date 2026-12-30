@@ -1704,12 +1704,14 @@ impl SoundSettings {
         if self.system_sounds.theme.trim().is_empty() {
             errors.push(SoundError::EmptyName("sound theme"));
         }
-        let mut seen: Vec<&str> = Vec::new();
+        // Seen-set: per_app is uncapped in the state file, so
+        // the Vec scan was quadratic in app count. Duplicate
+        // errors still fire per repeat occurrence, in order.
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for app in &self.per_app {
-            if seen.contains(&app.app_id.as_str()) {
+            if !seen.insert(app.app_id.as_str()) {
                 errors.push(SoundError::DuplicateApp(app.app_id.clone()));
             }
-            seen.push(&app.app_id);
             if !app.volume.is_valid(false) {
                 errors.push(SoundError::InvalidVolume {
                     field: "per-app",
@@ -1720,10 +1722,23 @@ impl SoundSettings {
                 errors.push(SoundError::EmptyName("per-app display name"));
             }
         }
-        if !devices.is_empty() {
+        // Only build the device index when some stored id will
+        // actually be checked against it.
+        let any_device_check = self.output_device_id.is_some()
+            || self.input_device_id.is_some()
+            || self.per_app.iter().any(|a| a.output_device_id.is_some());
+        if !devices.is_empty() && any_device_check {
+            // First device per id, indexed once: checking every
+            // per-app output device with a linear find was
+            // per_app x devices. First match wins, as `find` did.
+            let mut device_by_id: std::collections::HashMap<&str, &AudioDevice> =
+                std::collections::HashMap::new();
+            for d in devices {
+                device_by_id.entry(d.id.as_str()).or_insert(d);
+            }
             let check = |id: &Option<String>, dir: Direction, errors: &mut Vec<SoundError>| {
                 if let Some(id) = id {
-                    match devices.iter().find(|d| &d.id == id) {
+                    match device_by_id.get(id.as_str()).copied() {
                         None => errors.push(SoundError::UnknownDevice(id.clone())),
                         Some(d) if d.direction != dir => {
                             errors.push(SoundError::WrongDirection { device: id.clone() })
@@ -1850,11 +1865,7 @@ impl SoundSettings {
 // ---------------------------------------------------------------------------
 
 fn bool_str(b: bool) -> &'static str {
-    if b {
-        "true"
-    } else {
-        "false"
-    }
+    foundation::text::bool_str(b)
 }
 
 fn parse_bool(text: &str) -> Option<bool> {
@@ -2079,7 +2090,11 @@ impl SoundSettings {
     pub fn from_config_text(text: &str) -> Result<SoundSettings, Vec<SoundError>> {
         let mut s = SoundSettings::default();
         let mut errors: Vec<SoundError> = Vec::new();
-        let mut seen: Vec<String> = Vec::new();
+        // Seen-set: a 1 MiB state file holds ~50k indexed
+        // app keys, and the Vec scan made parsing quadratic.
+        // Canonicalised keys, first wins, duplicate error
+        // wording/line order unchanged.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         // Indexed app/micapp entries assembled after the scan.
         let mut apps: BTreeMap<usize, PerAppVolume> = BTreeMap::new();
         let mut mic_apps: BTreeMap<usize, (Option<String>, Option<bool>)> = BTreeMap::new();
@@ -2111,14 +2126,13 @@ impl SoundSettings {
                     Some(format!("{prefix}{i}.{field}"))
                 })
                 .unwrap_or_else(|| key.clone());
-            if seen.contains(&seen_key) {
+            if !seen.insert(seen_key) {
                 errors.push(SoundError::ParseError {
                     line,
                     message: format!("duplicate key {key}"),
                 });
                 continue;
             }
-            seen.push(seen_key);
             let mut err = |message: &str| {
                 errors.push(SoundError::ParseError {
                     line,
@@ -7466,5 +7480,89 @@ mod proof32_tests {
         );
         assert_eq!(s[0].volume, Some(Volume::new(60)));
         assert_eq!(s[0].muted, Some(false));
+    }
+}
+
+#[cfg(test)]
+mod chief0741_tests {
+    use super::*;
+
+    #[test]
+    fn chief0741_sound_seen_set_semantics() {
+        // Canonicalised indexed keys still collide (app.01 is
+        // app.1), duplicate error keeps original spelling and
+        // line, and many unique apps parse without the
+        // quadratic seen scan.
+        let mut text = String::new();
+        for i in 0..20_000 {
+            text.push_str(&format!("app.{i}.app_id=a{i}\napp.{i}.display_name=A{i}\n"));
+        }
+        text.push_str("app.01.app_id=evil\n");
+        let errors = SoundSettings::from_config_text(&text).unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(matches!(
+            &errors[0],
+            SoundError::ParseError { line, message }
+                if *line == 40_001 && message == "duplicate key app.01.app_id"
+        ));
+        // Validate: duplicate app errors per repeat, in order.
+        let mut s = SoundSettings::default();
+        for id in ["a", "b", "a", "a", "b"] {
+            s.per_app.push(PerAppVolume::new(id, id));
+        }
+        let dups: Vec<String> = s
+            .validate(&[])
+            .into_iter()
+            .filter_map(|e| match e {
+                SoundError::DuplicateApp(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dups, ["a", "a", "b"]);
+    }
+}
+
+#[cfg(test)]
+mod chief1011_tests {
+    use super::*;
+
+    #[test]
+    fn chief1011_device_by_id_duplicate_first_wins() {
+        // Duplicate device ids in the enumerated list: the
+        // first device wins the index, as the old linear
+        // `find` did. Exercised through a validate path that
+        // actually checks devices (non-empty list, stored id
+        // present), both ways round.
+        let mut s = SoundSettings::default();
+        s.output_device_id = Some("dup".into());
+        let out_first = [
+            AudioDevice::new("dup", "Out", Direction::Output),
+            AudioDevice::new("dup", "In", Direction::Input),
+        ];
+        assert!(
+            s.validate(&out_first).is_empty(),
+            "{:?}",
+            s.validate(&out_first)
+        );
+        let in_first = [
+            AudioDevice::new("dup", "In", Direction::Input),
+            AudioDevice::new("dup", "Out", Direction::Output),
+        ];
+        let errors = s.validate(&in_first);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(matches!(
+            &errors[0],
+            SoundError::WrongDirection { device } if device == "dup"
+        ));
+        // Per-app ids check against the same first-wins index.
+        let mut s = SoundSettings::default();
+        let mut app = PerAppVolume::new("a", "A");
+        app.output_device_id = Some("dup".into());
+        s.per_app.push(app);
+        assert!(s.validate(&out_first).is_empty());
+        assert_eq!(s.validate(&in_first).len(), 1);
+        // No stored ids: devices are not consulted at all.
+        let s = SoundSettings::default();
+        assert!(s.validate(&in_first).is_empty());
     }
 }

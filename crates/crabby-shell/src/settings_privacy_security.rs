@@ -2389,7 +2389,8 @@ impl PrivacySecuritySettings {
                 "No password is required when the device wakes",
             ));
         }
-        let mut seen: Vec<(&str, PermissionKind)> = Vec::new();
+        let mut seen: std::collections::HashSet<(&str, PermissionKind)> =
+            std::collections::HashSet::new();
         for g in &self.app_grants {
             if !valid_app_id(&g.app_id) {
                 issues.push(Issue::error(
@@ -2410,7 +2411,7 @@ impl PrivacySecuritySettings {
                     ),
                 ));
             } else {
-                seen.push((&g.app_id, g.kind));
+                seen.insert((g.app_id.as_str(), g.kind));
             }
             if g.kind != PermissionKind::Files && g.scope.is_some() {
                 issues.push(Issue::error(
@@ -2646,7 +2647,9 @@ impl PrivacySecuritySettings {
         let mut issues = Vec::new();
         // First value wins for scalar keys: an appended
         // duplicate must not weaken an earlier strict value.
-        let mut seen_scalars: Vec<String> = Vec::new();
+        // Seen-set: unknown keys inserted too; even bounded
+        // at 8192 lines the Vec scan was quadratic.
+        let mut seen_scalars: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (lineno, raw) in text.lines().take(8192).enumerate() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -2661,14 +2664,14 @@ impl PrivacySecuritySettings {
             };
             let (key, value) = (key.trim(), value.trim());
             if key != "app_permission" && key != "agent_permission" {
-                if seen_scalars.iter().any(|k| k == key) {
+                if seen_scalars.contains(key) {
                     issues.push(Issue::warn(
                         "config-duplicate-key",
                         format!("duplicate {key} ignored; first value wins"),
                     ));
                     continue;
                 }
-                seen_scalars.push(key.to_string());
+                seen_scalars.insert(key.to_string());
             }
             let bool_field = |slot: &mut bool, issues: &mut Vec<Issue>| match parse_bool(value) {
                 Some(b) => *slot = b,
@@ -4501,6 +4504,32 @@ mod proof26_tests {
         assert_ne!(
             s.check_app_at("org.example.Files", PermissionKind::Files, None, 0),
             Access::Allowed
+        );
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_validate_duplicate_grants() {
+        let mut s = PrivacySecuritySettings::default();
+        s.app_grants = (0..5000)
+            .map(|i| AppGrant {
+                app_id: format!("app{}", i % 10),
+                kind: PermissionKind::Camera,
+                decision: Decision::Ask,
+                scope: None,
+            })
+            .collect();
+        let issues = s.validate(0);
+        assert_eq!(
+            issues
+                .iter()
+                .filter(|i| i.code == "duplicate-app-grant")
+                .count(),
+            4990
         );
     }
 }

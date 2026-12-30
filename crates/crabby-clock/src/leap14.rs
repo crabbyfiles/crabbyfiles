@@ -83,7 +83,7 @@ fn bounded_unix(unix: i64) -> bool {
 }
 
 fn finite_in(value: f64, lo: f64, hi: f64) -> bool {
-    value.is_finite() && value >= lo && value <= hi
+    foundation::text::finite_in(value, lo, hi)
 }
 
 /// A computed result, refused (`None`) when it is not
@@ -114,14 +114,8 @@ fn pow2_scale14(max_abs: f64) -> f64 {
 /// cancellation would have exposed it — `(1e17 + 1) -
 /// 1e17` summed to 0, not 1 — while the compensated pair
 /// keeps the unit term in the compensation.
-fn compensated_add14((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
-    let total = sum + x;
-    let error = if sum.abs() >= x.abs() {
-        (sum - total) + x
-    } else {
-        (x - total) + sum
-    };
-    (total, compensation + error)
+fn compensated_add14(state: (f64, f64), x: f64) -> (f64, f64) {
+    foundation::checksum::compensated_add(state, x)
 }
 
 /// Mean that stays accurate at both ends of the range:
@@ -152,12 +146,7 @@ fn mean_scaled14(values: &[f64]) -> f64 {
 }
 
 fn norm360(deg: f64) -> f64 {
-    let d = deg % 360.0;
-    if d < 0.0 {
-        d + 360.0
-    } else {
-        d
-    }
+    foundation::checksum::norm360(deg)
 }
 
 /// Signed smallest angular difference `a - b`, -180..180.
@@ -1279,7 +1268,7 @@ pub struct IsoWeekDate {
 }
 
 fn gregorian_leap(year: i64) -> bool {
-    year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0)
+    foundation::time::days_in_month(year, 2) == 29
 }
 
 /// Weeks in an ISO year: 53 when Jan 1 is a Thursday, or a

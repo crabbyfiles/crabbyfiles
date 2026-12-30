@@ -390,13 +390,11 @@ pub fn order_windows(
         AltTabOrder::Creation => {
             picked.sort_by(|a, b| a.created_ms.cmp(&b.created_ms).then(a.id.cmp(&b.id)))
         }
-        AltTabOrder::Alphabetical => picked.sort_by(|a, b| {
-            a.app
-                .to_lowercase()
-                .cmp(&b.app.to_lowercase())
-                .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-                .then(a.id.cmp(&b.id))
-        }),
+        // Cached key (chief0941): fold app/title once per
+        // window, not once per comparison.
+        AltTabOrder::Alphabetical => {
+            picked.sort_by_cached_key(|w| (w.app.to_lowercase(), w.title.to_lowercase(), w.id))
+        }
     }
     picked.iter().map(|w| w.id).collect()
 }
@@ -2054,7 +2052,8 @@ impl MultitaskingSettings {
             "false" => Some(false),
             _ => None,
         };
-        let mut seen_keys: Vec<&str> = Vec::new();
+        // Seen-set: unknown keys inserted too (quadratic Vec).
+        let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -2064,10 +2063,9 @@ impl MultitaskingSettings {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
-            if seen_keys.contains(&k) {
+            if !seen_keys.insert(k) {
                 continue;
             }
-            seen_keys.push(k);
             match k {
                 "snap.enabled" => {
                     if let Some(b) = bool_of(v) {
@@ -3147,11 +3145,7 @@ pub enum Effect {
 }
 
 fn on_off(b: bool) -> &'static str {
-    if b {
-        "on"
-    } else {
-        "off"
-    }
+    foundation::text::on_off(b)
 }
 
 /// Apply one settings-page interaction. The result is re-sanitized,

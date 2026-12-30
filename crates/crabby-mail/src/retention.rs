@@ -749,8 +749,12 @@ impl RetentionPlan {
 }
 
 fn truncate_subject(subject: &str) -> String {
-    let mut out: String = subject.chars().take(MAX_RETENTION_SUBJECT_CHARS).collect();
-    if subject.chars().count() > MAX_RETENTION_SUBJECT_CHARS {
+    // One bounded pass: counting every char of a hostile
+    // subject just to learn it exceeds the cap rescanned
+    // the whole string.
+    let mut chars = subject.chars();
+    let mut out: String = chars.by_ref().take(MAX_RETENTION_SUBJECT_CHARS).collect();
+    if chars.next().is_some() {
         out.push_str("...");
     }
     out
@@ -760,11 +764,11 @@ fn attachment_bytes(msg: &Message) -> u64 {
     msg.attachments
         .iter()
         .map(|a| a.size_bytes.max(a.data.len() as u64))
-        .sum()
+        .fold(0u64, u64::saturating_add)
 }
 
 fn age_days(now_unix: i64, date_unix: i64) -> i64 {
-    (now_unix - date_unix).div_euclid(DAY_SECS)
+    now_unix.saturating_sub(date_unix).div_euclid(DAY_SECS)
 }
 
 fn top_buckets(map: HashMap<String, (usize, u64)>) -> Vec<RetentionBucket> {
@@ -1315,6 +1319,18 @@ mod tests {
     }
 
     #[test]
+    fn hostile_attachment_sizes_saturate() {
+        // Server/store-supplied sizes are uncapped metadata;
+        // their total must saturate, not overflow.
+        let mut m = msg("huge", "inbox", "a@example.com", 1);
+        m.attachments = vec![
+            Attachment::metadata("a.pdf", "application/pdf", u64::MAX),
+            Attachment::metadata("b.pdf", "application/pdf", u64::MAX),
+        ];
+        assert_eq!(attachment_bytes(&m), u64::MAX);
+    }
+
+    #[test]
     fn first_matching_policy_decides_and_protection_wins() {
         let mut flagged = msg("flagged", "inbox", "a@news.example.com", 400);
         flagged.flags.flagged = true;
@@ -1586,5 +1602,16 @@ mod tests {
         assert!(valid_domain("bank.example.com"));
         assert!(!valid_domain("bank"));
         assert!(!valid_domain("-bank.example.com"));
+    }
+
+    #[test]
+    fn age_and_truncate_at_extremes() {
+        assert_eq!(age_days(i64::MAX, i64::MIN), i64::MAX / DAY_SECS);
+        assert_eq!(age_days(i64::MIN, i64::MAX), i64::MIN.div_euclid(DAY_SECS));
+        let long = "x".repeat(MAX_RETENTION_SUBJECT_CHARS + 50);
+        let truncated = truncate_subject(&long);
+        assert_eq!(truncated.len(), MAX_RETENTION_SUBJECT_CHARS + 3);
+        assert!(truncated.ends_with("..."));
+        assert_eq!(truncate_subject("short"), "short");
     }
 }

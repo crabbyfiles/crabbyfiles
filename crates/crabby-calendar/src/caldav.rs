@@ -22,7 +22,7 @@
 //! - The planner never deletes on both-sides-changed: that is a
 //!   [`SyncAction::Conflict`] for the user to resolve.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -646,66 +646,417 @@ fn local_name(tag: &str) -> &str {
     tag.rsplit(':').next().unwrap_or(tag)
 }
 
-/// Extract text of every element with the given local name, in
-/// order. Deliberately a small tolerant scanner, not a general XML
-/// parser: CalDAV multistatus bodies are machine-generated, and we
-/// only need href/getetag/displayname/sync-token/getctag/
-/// calendar-data/status text plus resourcetype/calendar presence.
-/// CDATA is unwrapped; entities are decoded (calendar-data arrives
-/// entity-escaped from most servers).
-fn element_texts(xml: &str, want: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = xml;
-    loop {
-        let Some(lt) = rest.find('<') else { break };
-        let tail = &rest[lt..];
-        if tail.starts_with("<!--") {
-            match tail.find("-->") {
-                Some(end) => rest = &tail[end + 3..],
-                None => break,
+/// One markup token at the start of a `<...` tail. Every
+/// scanner in this module (and `caldav_schedule`, which
+/// shares them) tokenizes through `scan_markup`, so the
+/// noise rules cannot drift between callers: comments,
+/// CDATA, processing instructions and declarations
+/// (including a DOCTYPE internal subset) are data, never
+/// structure, and a `>` or markup-like text inside a
+/// quoted attribute value does not end or spoof a tag.
+enum Markup<'a> {
+    /// Comment / PI / declaration: skip this many bytes.
+    Skip(usize),
+    /// CDATA section: verbatim content and total length.
+    CData(&'a str, usize),
+    /// A start, end or self-closing tag.
+    Tag {
+        len: usize,
+        local: &'a str,
+        closing: bool,
+        self_closing: bool,
+        /// Between `<` and `>` (attributes live here).
+        inner: &'a str,
+    },
+    /// A `<` that starts no markup: literal text.
+    Text,
+    /// Unterminated comment/CDATA/PI/declaration/tag:
+    /// scanning stops rather than treating the remainder
+    /// as markup.
+    Unterminated,
+}
+
+fn is_name_start(c: char) -> bool {
+    c.is_alphabetic() || c == '_'
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')
+}
+
+/// Index of the `>` ending a tag, honouring quoted
+/// attribute values. A bare `<` outside quotes is
+/// malformed markup, not an attribute value.
+fn tag_end(tail: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (i, b) in tail.bytes().enumerate().skip(1) {
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
             }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => return Some(i),
+                b'<' => return None,
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+/// Length of a `<!...>` declaration (DOCTYPE with an
+/// optional internal subset, ENTITY, ...): quoted strings
+/// and the `[...]` subset, whose member declarations
+/// carry their own `>` and markup-like quoted values, do
+/// not end it early. Comments inside are skipped whole.
+fn declaration_len(tail: &str) -> Option<usize> {
+    let bytes = tail.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut subset_depth = 0usize;
+    let mut i = 2usize;
+    while i < bytes.len() {
+        if quote.is_none() && tail[i..].starts_with("<!--") {
+            let end = tail[i + 4..].find("-->")?;
+            i += 4 + end + 3;
             continue;
         }
-        let Some(gt) = tail.find('>') else { break };
-        let tag_inner = tail[1..gt].trim();
-        let self_closing = tag_inner.ends_with('/');
-        let name = local_name(
-            tag_inner
-                .trim_end_matches('/')
-                .split_whitespace()
-                .next()
-                .unwrap_or(""),
-        );
-        let after = &tail[gt + 1..];
-        if name == want && !tag_inner.starts_with('/') {
-            if self_closing {
-                out.push(String::new());
-                rest = after;
-                continue;
-            }
-            if let Some(cdata) = after.strip_prefix("<![CDATA[") {
-                if let Some(end) = cdata.find("]]>") {
-                    out.push(cdata[..end].to_string());
-                    rest = &cdata[end + 3..];
-                    continue;
+        if quote.is_none() && tail[i..].starts_with("<?") {
+            let end = tail[i + 2..].find("?>")?;
+            i += 2 + end + 2;
+            continue;
+        }
+        if quote.is_none() && tail[i..].starts_with("<![") {
+            // Conditional section in the internal subset:
+            // its content is declarations, not document
+            // markup, however markup-like it looks.
+            let end = tail[i + 3..].find("]]>")?;
+            i += 3 + end + 3;
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if bytes[i] == q {
+                    quote = None;
                 }
             }
-            // Text up to the matching close tag (nested markup in
-            // calendar-data is not legal; href is a nested element
-            // inside current-user-principal, handled by callers
-            // searching for href directly).
-            let close = format!("</");
-            if let Some(end) = after.find(&close) {
-                let text = &after[..end];
-                if !text.contains('<') {
-                    out.push(xml_unescape(text.trim()));
-                }
-                rest = &after[end..];
-                continue;
-            }
+            None => match bytes[i] {
+                b'"' | b'\'' => quote = Some(bytes[i]),
+                b'[' => subset_depth += 1,
+                b']' => subset_depth = subset_depth.saturating_sub(1),
+                b'>' if subset_depth == 0 => return Some(i + 1),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
+}
+
+fn scan_markup(tail: &str) -> Markup<'_> {
+    debug_assert!(tail.starts_with('<'));
+    if let Some(rest) = tail.strip_prefix("<!--") {
+        return match rest.find("-->") {
+            Some(end) => Markup::Skip(end + 7),
+            None => Markup::Unterminated,
+        };
+    }
+    if let Some(rest) = tail.strip_prefix("<![CDATA[") {
+        return match rest.find("]]>") {
+            Some(end) => Markup::CData(&rest[..end], end + 12),
+            None => Markup::Unterminated,
+        };
+    }
+    if tail.starts_with("<?") {
+        return match tail[2..].find("?>") {
+            Some(end) => Markup::Skip(end + 4),
+            None => Markup::Unterminated,
+        };
+    }
+    if tail.starts_with("<!") {
+        return match declaration_len(tail) {
+            Some(len) => Markup::Skip(len),
+            None => Markup::Unterminated,
+        };
+    }
+    let (closing, name_start) = if tail.starts_with("</") {
+        (true, 2)
+    } else {
+        (false, 1)
+    };
+    let mut chars = tail[name_start..].char_indices();
+    match chars.next() {
+        Some((_, c)) if is_name_start(c) => {}
+        _ => return Markup::Text,
+    }
+    let mut name_end = tail.len();
+    for (i, c) in tail[name_start..].char_indices() {
+        if !is_name_char(c) {
+            name_end = name_start + i;
             break;
         }
-        rest = after;
+    }
+    let Some(gt) = tag_end(tail) else {
+        return Markup::Unterminated;
+    };
+    let inner = &tail[1..gt];
+    Markup::Tag {
+        len: gt + 1,
+        local: local_name(&tail[name_start..name_end]),
+        closing,
+        self_closing: !closing && inner.trim_end().ends_with('/'),
+        inner,
+    }
+}
+
+/// Value of attribute `want` on a tag's inner text,
+/// parsed quote-aware (an attribute value that merely
+/// contains `name=`-like text is not an attribute).
+fn tag_attribute(inner: &str, want: &str) -> Option<String> {
+    let mut rest = inner.trim_start();
+    // Skip the tag name itself.
+    rest = rest.trim_start_matches(|c: char| is_name_char(c));
+    loop {
+        rest = rest.trim_start().trim_start_matches('/');
+        if rest.is_empty() {
+            return None;
+        }
+        let name_len = rest
+            .char_indices()
+            .find(|(_, c)| !is_name_char(*c))
+            .map_or(rest.len(), |(i, _)| i);
+        if name_len == 0 {
+            return None;
+        }
+        let (name, after_name) = rest.split_at(name_len);
+        let after_name = after_name.trim_start();
+        let Some(after_eq) = after_name.strip_prefix('=') else {
+            rest = after_name;
+            continue;
+        };
+        let after_eq = after_eq.trim_start();
+        let (value, after_value) = match after_eq.chars().next() {
+            Some(quote @ ('"' | '\'')) => {
+                let body = &after_eq[quote.len_utf8()..];
+                let end = body.find(quote)?;
+                (&body[..end], &body[end + quote.len_utf8()..])
+            }
+            _ => {
+                let end = after_eq
+                    .char_indices()
+                    .find(|(_, c)| c.is_whitespace())
+                    .map_or(after_eq.len(), |(i, _)| i);
+                after_eq.split_at(end)
+            }
+        };
+        if local_name(name) == want {
+            return Some(xml_unescape(value));
+        }
+        rest = after_value;
+    }
+}
+
+/// Extract text of every element with the given local
+/// name, in order. Deliberately a small tolerant scanner,
+/// not a general XML parser: CalDAV multistatus bodies
+/// are machine-generated, and we only need href/getetag/
+/// displayname/sync-token/getctag/calendar-data/status
+/// text plus resourcetype/calendar presence.
+///
+/// Content is scanned token by token, so CDATA is
+/// recognised wherever it appears inside the element —
+/// after whitespace, a comment or plain text, mixed with
+/// text, carrying a fake close tag — not only immediately
+/// after the open tag. Text runs are entity-decoded
+/// (calendar-data arrives entity-escaped from most
+/// servers), CDATA is verbatim, comments/PIs contribute
+/// nothing, and the pieces concatenate in order. An
+/// element whose content carries nested markup is not a
+/// text element and is dropped whole (callers that need
+/// the raw inner XML use `element_chunks`). A lone CDATA
+/// section is preserved verbatim; any other content is
+/// trimmed at the edges, as plain text always was.
+pub(crate) fn element_texts(xml: &str, want: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    'outer: loop {
+        let Some(lt) = rest.find('<') else { break };
+        let tail = &rest[lt..];
+        let content_start = match scan_markup(tail) {
+            Markup::Skip(len) | Markup::CData(_, len) => {
+                rest = &tail[len..];
+                continue;
+            }
+            Markup::Text => {
+                rest = &tail[1..];
+                continue;
+            }
+            Markup::Unterminated => break,
+            Markup::Tag {
+                len,
+                local,
+                closing,
+                self_closing,
+                ..
+            } => {
+                if closing || local != want {
+                    rest = &tail[len..];
+                    continue;
+                }
+                if self_closing {
+                    out.push(String::new());
+                    rest = &tail[len..];
+                    continue;
+                }
+                len
+            }
+        };
+        // Inside the wanted element: collect text/CDATA
+        // until its matching close, consuming any nested
+        // markup (which disqualifies the element as text)
+        // with same-name depth tracking.
+        let mut scan = &tail[content_start..];
+        let mut text = String::new();
+        let mut cdata_sections = 0usize;
+        let mut other_content = false;
+        let mut has_markup = false;
+        let mut depth = 1usize;
+        loop {
+            let Some(lt) = scan.find('<') else {
+                break 'outer;
+            };
+            if lt > 0 {
+                text.push_str(&xml_unescape(&scan[..lt]));
+                other_content = true;
+                scan = &scan[lt..];
+                continue;
+            }
+            match scan_markup(scan) {
+                Markup::Skip(len) => {
+                    other_content = true;
+                    scan = &scan[len..];
+                }
+                Markup::CData(content, len) => {
+                    text.push_str(content);
+                    cdata_sections += 1;
+                    scan = &scan[len..];
+                }
+                Markup::Text => {
+                    text.push('<');
+                    other_content = true;
+                    scan = &scan[1..];
+                }
+                Markup::Unterminated => break 'outer,
+                Markup::Tag {
+                    len,
+                    local,
+                    closing,
+                    self_closing,
+                    ..
+                } => {
+                    scan = &scan[len..];
+                    if closing && local == want {
+                        depth -= 1;
+                        if depth == 0 {
+                            if !has_markup {
+                                if cdata_sections == 1 && !other_content {
+                                    out.push(text);
+                                } else {
+                                    out.push(text.trim().to_string());
+                                }
+                            }
+                            rest = scan;
+                            continue 'outer;
+                        }
+                    } else {
+                        has_markup = true;
+                        if !closing && !self_closing && local == want {
+                            depth += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Raw inner XML of every element with the given local
+/// name (nested markup included), for callers that then
+/// extract a nested element from it. Same token rules as
+/// `element_texts`: a fake close inside CDATA, a comment,
+/// a PI, a DOCTYPE subset or a quoted attribute value
+/// does not end the chunk early.
+pub(crate) fn element_chunks(xml: &str, want: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    'outer: loop {
+        let Some(lt) = rest.find('<') else { break };
+        let tail = &rest[lt..];
+        let content_start = match scan_markup(tail) {
+            Markup::Skip(len) | Markup::CData(_, len) => {
+                rest = &tail[len..];
+                continue;
+            }
+            Markup::Text => {
+                rest = &tail[1..];
+                continue;
+            }
+            Markup::Unterminated => break,
+            Markup::Tag {
+                len,
+                local,
+                closing,
+                self_closing,
+                ..
+            } => {
+                if closing || local != want {
+                    rest = &tail[len..];
+                    continue;
+                }
+                if self_closing {
+                    out.push(String::new());
+                    rest = &tail[len..];
+                    continue;
+                }
+                len
+            }
+        };
+        let inner = &tail[content_start..];
+        let mut scan = inner;
+        let mut depth = 1usize;
+        loop {
+            let Some(lt) = scan.find('<') else {
+                break 'outer;
+            };
+            scan = &scan[lt..];
+            match scan_markup(scan) {
+                Markup::Skip(len) | Markup::CData(_, len) => scan = &scan[len..],
+                Markup::Text => scan = &scan[1..],
+                Markup::Unterminated => break 'outer,
+                Markup::Tag {
+                    len,
+                    local,
+                    closing,
+                    self_closing,
+                    ..
+                } => {
+                    if closing && local == want {
+                        depth -= 1;
+                        if depth == 0 {
+                            out.push(inner[..inner.len() - scan.len()].to_string());
+                            rest = &scan[len..];
+                            continue 'outer;
+                        }
+                    } else if !closing && !self_closing && local == want {
+                        depth += 1;
+                    }
+                    scan = &scan[len..];
+                }
+            }
+        }
     }
     out
 }
@@ -718,18 +1069,23 @@ fn element_texts(xml: &str, want: &str) -> Vec<String> {
 fn parse_supported_components(chunk: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut rest = chunk;
-    while let Some(lt) = rest.find('<') {
+    loop {
+        let Some(lt) = rest.find('<') else { break };
         let tail = &rest[lt..];
-        let Some(gt) = tail.find('>') else { break };
-        let inner = tail[1..gt].trim().trim_end_matches('/');
-        let name = local_name(inner.split_whitespace().next().unwrap_or(""));
-        if name == "comp" {
-            if let Some(pos) = inner.find("name=") {
-                let after = &inner[pos + 5..];
-                let quote = after.chars().next().unwrap_or('"');
-                if quote == '"' || quote == '\'' {
-                    if let Some(end) = after[1..].find(quote) {
-                        let comp = after[1..1 + end].trim().to_ascii_uppercase();
+        match scan_markup(tail) {
+            Markup::Skip(len) | Markup::CData(_, len) => rest = &tail[len..],
+            Markup::Text => rest = &tail[1..],
+            Markup::Unterminated => break,
+            Markup::Tag {
+                len,
+                local,
+                closing,
+                inner,
+                ..
+            } => {
+                if !closing && local == "comp" {
+                    if let Some(name) = tag_attribute(inner, "name") {
+                        let comp = name.trim().to_ascii_uppercase();
                         if !comp.is_empty()
                             && comp.len() <= 32
                             && comp.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
@@ -740,9 +1096,9 @@ fn parse_supported_components(chunk: &str) -> Vec<String> {
                         }
                     }
                 }
+                rest = &tail[len..];
             }
         }
-        rest = &tail[gt + 1..];
     }
     out
 }
@@ -750,11 +1106,16 @@ fn parse_supported_components(chunk: &str) -> Vec<String> {
 /// Split a multistatus body into per-`<response>` chunks. The
 /// top-level sync-token lives outside any response.
 pub fn parse_multistatus(xml: &str) -> Result<MultiStatus> {
-    if !xml.contains("multistatus") {
+    // Structural, not substring: the word inside a
+    // comment, CDATA, PI, DOCTYPE subset or attribute
+    // value is not a multistatus document, and a spoofed
+    // truncation marker there must not mark a complete
+    // listing partial (or vice versa).
+    if find_open_tag(xml, "multistatus").is_none() {
         return err("response is not a DAV multistatus document");
     }
     let mut out = MultiStatus {
-        truncated: xml.contains("number-of-matches-within-limits"),
+        truncated: find_open_tag(xml, "number-of-matches-within-limits").is_some(),
         ..MultiStatus::default()
     };
     // Response chunks: find each <...:response> ... </...:response>,
@@ -811,9 +1172,12 @@ pub fn parse_multistatus(xml: &str) -> Result<MultiStatus> {
                 .filter(|s| !s.is_empty()),
             // Structural: a <calendar> element inside the
             // resourcetype, not the substring ":calendar"
-            // (calendar-home-set etc. are not calendars).
-            is_calendar: chunk.contains("resourcetype")
-                && find_open_tag(chunk, "calendar").is_some(),
+            // (calendar-home-set etc. are not calendars,
+            // and a calendar element elsewhere in the
+            // response does not make this one a calendar).
+            is_calendar: element_chunks(chunk, "resourcetype")
+                .iter()
+                .any(|inner| find_open_tag(inner, "calendar").is_some()),
             sync_token: element_texts(chunk, "sync-token")
                 .into_iter()
                 .next()
@@ -849,42 +1213,70 @@ pub fn parse_multistatus(xml: &str) -> Result<MultiStatus> {
 
 fn find_open_tag(xml: &str, local: &str) -> Option<usize> {
     let mut rest = xml;
-    let mut offset = 0;
+    let mut offset = 0usize;
     loop {
         let lt = rest.find('<')?;
         let tail = &rest[lt..];
-        let gt = tail.find('>')?;
-        let inner = tail[1..gt].trim();
-        if !inner.starts_with('/') && !inner.starts_with('?') && !inner.starts_with('!') {
-            let name = local_name(
-                inner
-                    .trim_end_matches('/')
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or(""),
-            );
-            if name == local {
-                return Some(offset + lt);
+        match scan_markup(tail) {
+            Markup::Skip(len) | Markup::CData(_, len) => {
+                offset += lt + len;
+                rest = &tail[len..];
+            }
+            Markup::Text => {
+                offset += lt + 1;
+                rest = &tail[1..];
+            }
+            Markup::Unterminated => return None,
+            Markup::Tag {
+                len,
+                local: name,
+                closing,
+                ..
+            } => {
+                if !closing && name == local {
+                    return Some(offset + lt);
+                }
+                offset += lt + len;
+                rest = &tail[len..];
             }
         }
-        offset += lt + gt + 1;
-        rest = &rest[lt + gt + 1..];
     }
 }
 
+/// Offset just past the first close tag with this local
+/// name. Noise-aware like every other scanner: a fake
+/// close inside CDATA, a comment, a PI, a DOCTYPE subset
+/// or a quoted attribute value is data, not the end of
+/// the element.
 fn find_close_tag(xml: &str, local: &str) -> Option<usize> {
     let mut rest = xml;
-    let mut offset = 0;
+    let mut offset = 0usize;
     loop {
-        let lt = rest.find("</")?;
+        let lt = rest.find('<')?;
         let tail = &rest[lt..];
-        let gt = tail.find('>')?;
-        let name = local_name(tail[2..gt].trim());
-        if name == local {
-            return Some(offset + lt + gt + 1);
+        match scan_markup(tail) {
+            Markup::Skip(len) | Markup::CData(_, len) => {
+                offset += lt + len;
+                rest = &tail[len..];
+            }
+            Markup::Text => {
+                offset += lt + 1;
+                rest = &tail[1..];
+            }
+            Markup::Unterminated => return None,
+            Markup::Tag {
+                len,
+                local: name,
+                closing,
+                ..
+            } => {
+                if closing && name == local {
+                    return Some(offset + lt + len);
+                }
+                offset += lt + len;
+                rest = &tail[len..];
+            }
         }
-        offset += lt + gt + 1;
-        rest = &rest[lt + gt + 1..];
     }
 }
 
@@ -904,15 +1296,8 @@ pub fn first_href(xml: &str) -> Option<String> {
 /// wrong collection, so the search is scoped to the
 /// property element itself.
 pub fn href_in_element(xml: &str, local: &str) -> Option<String> {
-    let start = find_open_tag(xml, local)?;
-    let tail = &xml[start..];
-    let gt = tail.find('>')?;
-    if tail[..gt].trim_end().ends_with('/') {
-        return None; // self-closing property: no href inside
-    }
-    let inner = &tail[gt + 1..];
-    let end = find_close_tag(inner, local)?;
-    element_texts(&inner[..end], "href")
+    let chunk = element_chunks(xml, local).into_iter().next()?;
+    element_texts(&chunk, "href")
         .into_iter()
         .next()
         .filter(|s| !s.is_empty())
@@ -966,7 +1351,9 @@ pub fn plan_sync(
     let remote_by_href: BTreeMap<&str, &RemoteResource> =
         remote.iter().map(|r| (r.href.as_str(), r)).collect();
     let mut actions = Vec::new();
-    let mut seen_remote: Vec<&str> = Vec::new();
+    // Membership only; duplicate local hrefs collapse,
+    // exactly as Vec::contains membership meant.
+    let mut seen_remote: HashSet<&str> = HashSet::new();
 
     for l in local {
         let r = l
@@ -974,7 +1361,7 @@ pub fn plan_sync(
             .as_deref()
             .and_then(|h| remote_by_href.get(h).copied());
         if let Some(r) = r {
-            seen_remote.push(r.href.as_str());
+            seen_remote.insert(r.href.as_str());
         }
         match (l.deleted, l.dirty, &l.etag, r) {
             // Local tombstone, server copy still there.
@@ -1062,7 +1449,7 @@ pub fn plan_sync(
     // (some servers include it in sync-collection replies) and
     // non-calendar members (attachments) are not events.
     for r in remote {
-        if seen_remote.contains(&r.href.as_str()) || r.deleted || r.is_calendar {
+        if seen_remote.contains(r.href.as_str()) || r.deleted || r.is_calendar {
             continue;
         }
         if let Some(ct) = &r.content_type {
@@ -1099,6 +1486,31 @@ mod tests {
             "https://dav.example.com/dav/cal/a.ics"
         );
         assert!(base.resolve_href("https://evil.example/a.ics").is_err());
+    }
+
+    #[test]
+    fn cdata_markup_cannot_spoof_href_or_truncate_response() {
+        // calendar-data in CDATA carrying fake structural
+        // markup before the real href/status.
+        let xml = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response><c:calendar-data><![CDATA[BEGIN:VCALENDAR
+DESCRIPTION:x><href>/evil.ics</href></d:response><status>HTTP/1.1 404 Not Found</status>
+END:VCALENDAR]]></c:calendar-data>
+    <d:href>/dav/cal/real.ics</d:href>
+    <d:getetag>"e-real"</d:getetag>
+    <d:status>HTTP/1.1 200 OK</d:status>
+  </d:response>
+</d:multistatus>"#;
+        let parsed = parse_multistatus(xml).unwrap();
+        assert_eq!(parsed.resources.len(), 1);
+        assert_eq!(parsed.resources[0].href, "/dav/cal/real.ics");
+        assert_eq!(parsed.resources[0].etag.as_deref(), Some("\"e-real\""));
+        assert!(!parsed.resources[0].deleted);
+        assert!(parsed.resources[0]
+            .calendar_data
+            .as_deref()
+            .unwrap()
+            .contains("/evil.ics"));
     }
 
     #[test]
@@ -1157,6 +1569,69 @@ END:VCALENDAR</c:calendar-data>
         assert!(ms.resources[2].deleted);
         assert_eq!(ms.sync_token.as_deref(), Some("token-10"));
         assert!(parse_multistatus("<html>nope</html>").is_err());
+    }
+
+    #[test]
+    fn planner_duplicate_hrefs_seen_once() {
+        // Two local entries share one href; the remote listing
+        // repeats that href and an unknown href twice. The
+        // unknown href downloads exactly as many times as it
+        // is listed (seen-set only suppresses known hrefs),
+        // and the known href never downloads.
+        let local = vec![
+            LocalState {
+                uid: "a".into(),
+                href: Some("/c/a.ics".into()),
+                etag: Some("e1".into()),
+                dirty: false,
+                deleted: false,
+            },
+            LocalState {
+                uid: "a-copy".into(),
+                href: Some("/c/a.ics".into()),
+                etag: Some("e1".into()),
+                dirty: false,
+                deleted: false,
+            },
+        ];
+        let remote = vec![
+            RemoteResource {
+                href: "/c/a.ics".into(),
+                etag: Some("e1".into()),
+                ..Default::default()
+            },
+            RemoteResource {
+                href: "/c/a.ics".into(),
+                etag: Some("e1".into()),
+                ..Default::default()
+            },
+            RemoteResource {
+                href: "/c/new.ics".into(),
+                etag: Some("e2".into()),
+                ..Default::default()
+            },
+            RemoteResource {
+                href: "/c/new.ics".into(),
+                etag: Some("e2".into()),
+                ..Default::default()
+            },
+        ];
+        let plan = plan_sync(&local, &remote, false);
+        assert_eq!(
+            plan.iter()
+                .filter(|a| matches!(a, SyncAction::Download(_)))
+                .count(),
+            2,
+            "{plan:?}"
+        );
+        assert!(!plan.contains(&SyncAction::Download("/c/a.ics".into())));
+        assert_eq!(
+            plan.iter()
+                .filter(|a| matches!(a, SyncAction::Unchanged(_)))
+                .count(),
+            2,
+            "{plan:?}"
+        );
     }
 
     #[test]
@@ -1384,5 +1859,160 @@ END:VCALENDAR</c:calendar-data>
         let req = calendar_sync_token_request("https://d.example/cal/".into());
         assert_eq!(req.method, "PROPFIND");
         assert!(req.headers.contains(&("Depth".into(), "0".into())));
+    }
+    // ---- Remy #2543 must-fix 4 ----
+
+    #[test]
+    fn remy_2543_caldav_cdata_anywhere_in_content() {
+        // Whitespace before CDATA.
+        assert_eq!(
+            element_texts(
+                "<c:calendar-data>\n  <![CDATA[BEGIN:VCALENDAR\nEND:VCALENDAR]]>\n</c:calendar-data>",
+                "calendar-data"
+            ),
+            vec!["BEGIN:VCALENDAR\nEND:VCALENDAR".to_string()]
+        );
+        // Comment and PI before CDATA.
+        assert_eq!(
+            element_texts(
+                "<d:href><!-- x --><?pi y?><![CDATA[/dav/cal/a.ics]]></d:href>",
+                "href"
+            ),
+            vec!["/dav/cal/a.ics".to_string()]
+        );
+        // Mixed text + CDATA + text, in order; entities
+        // decode in text runs only, never inside CDATA.
+        assert_eq!(
+            element_texts(
+                "<c:calendar-data>BEGIN:VCALENDAR &amp; <![CDATA[SUMMARY:a &amp; b\n]]><!-- mid -->END:VCALENDAR</c:calendar-data>",
+                "calendar-data"
+            ),
+            vec!["BEGIN:VCALENDAR & SUMMARY:a &amp; b\nEND:VCALENDAR".to_string()]
+        );
+        // Text before CDATA with no whitespace at all.
+        assert_eq!(
+            element_texts(
+                "<d:displayname>Tea <![CDATA[& biscuits]]></d:displayname>",
+                "displayname"
+            ),
+            vec!["Tea & biscuits".to_string()]
+        );
+        // Fake close tags inside CDATA and comments do not
+        // end the element; the real close does.
+        assert_eq!(
+            element_texts(
+                "<c:calendar-data> <![CDATA[DESCRIPTION:x</c:calendar-data><d:href>/evil.ics</d:href>]]>\n</c:calendar-data><d:href>/real.ics</d:href>",
+                "calendar-data"
+            ),
+            vec![
+                "DESCRIPTION:x</c:calendar-data><d:href>/evil.ics</d:href>".to_string()
+            ]
+        );
+        assert_eq!(
+            element_texts(
+                "<d:href><!-- </d:href><d:href>/evil.ics</d:href> -->/real.ics</d:href>",
+                "href"
+            ),
+            vec!["/real.ics".to_string()]
+        );
+        // Benign entity-escaped calendar-data, exact.
+        assert_eq!(
+            element_texts(
+                "<c:calendar-data>BEGIN:VCALENDAR\r\nSUMMARY:Tea &amp; biscuits &lt;3\r\nEND:VCALENDAR</c:calendar-data>",
+                "calendar-data"
+            ),
+            vec!["BEGIN:VCALENDAR\r\nSUMMARY:Tea & biscuits <3\r\nEND:VCALENDAR".to_string()]
+        );
+        // A lone CDATA keeps its exact bytes; nested
+        // markup is not text; self-closing is empty.
+        assert_eq!(
+            element_texts(
+                "<d:displayname><![CDATA[  padded  ]]></d:displayname>",
+                "displayname"
+            ),
+            vec!["  padded  ".to_string()]
+        );
+        assert!(element_texts("<d:href>/a<b>/b</b></d:href>", "href").is_empty());
+        assert_eq!(
+            element_texts("<d:getetag/><d:getetag>\"e\"</d:getetag>", "getetag"),
+            vec![String::new(), "\"e\"".to_string()]
+        );
+    }
+
+    #[test]
+    fn remy_2543_caldav_scanner_noise_and_attribute_spoofs() {
+        // PI, DOCTYPE internal subset, comment and CDATA
+        // all carrying fake structure before the real
+        // multistatus; a markup-like attribute value on
+        // the response element; whitespace-before-CDATA
+        // calendar-data with a fake response close inside.
+        let xml = r#"<?xml version="1.0"?>
+<?render <d:href>/evil-pi.ics</d:href>?>
+<!DOCTYPE d:multistatus [ <!ENTITY x "<d:href>/evil-doctype.ics</d:href>">
+  <!ENTITY y '</d:response><d:number-of-matches-within-limits/>'>
+  <?pi <d:href>/evil-subset-pi.ics</d:href>?>
+  <![IGNORE[ <d:href>/evil-conditional.ics</d:href> ]]> ]>
+<!-- <d:href>/evil-comment.ics</d:href> -->
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response note="</d:response><d:href>/evil-attr.ics</d:href>" other='a>b'>
+    <d:href>/dav/cal/real.ics</d:href>
+    <c:calendar-data>
+      <![CDATA[BEGIN:VCALENDAR
+DESCRIPTION:x</d:response><d:status>HTTP/1.1 404 Not Found</d:status>
+END:VCALENDAR]]>
+    </c:calendar-data>
+    <d:getetag>"e-real"</d:getetag>
+    <d:status>HTTP/1.1 200 OK</d:status>
+  </d:response>
+  <d:sync-token>tok-1</d:sync-token>
+</d:multistatus>"#;
+        let parsed = parse_multistatus(xml).unwrap();
+        assert_eq!(parsed.resources.len(), 1, "{parsed:?}");
+        assert_eq!(parsed.resources[0].href, "/dav/cal/real.ics");
+        assert_eq!(parsed.resources[0].etag.as_deref(), Some("\"e-real\""));
+        assert!(!parsed.resources[0].deleted);
+        assert!(!parsed.truncated, "spoofed marker must not truncate");
+        assert_eq!(parsed.sync_token.as_deref(), Some("tok-1"));
+        let data = parsed.resources[0].calendar_data.as_deref().unwrap();
+        assert!(data.starts_with("BEGIN:VCALENDAR"), "{data}");
+        assert!(data.contains("</d:response>"), "{data}");
+        assert!(data.ends_with("END:VCALENDAR"), "{data}");
+
+        // A calendar element outside resourcetype does not
+        // make the resource a calendar; a spoofed
+        // truncation marker in CDATA does not truncate.
+        let xml = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response><d:href>/dav/cal/a.ics</d:href>
+    <c:calendar-data><![CDATA[<d:number-of-matches-within-limits/>]]></c:calendar-data>
+    <c:calendar/><d:status>HTTP/1.1 200 OK</d:status></d:response>
+</d:multistatus>"#;
+        let parsed = parse_multistatus(xml).unwrap();
+        assert!(!parsed.resources[0].is_calendar);
+        assert!(!parsed.truncated);
+
+        // Supported components: attribute values that look
+        // like a name attribute, and comps inside noise,
+        // do not register.
+        let chunk = r#"<c:supported-calendar-component-set>
+          <!-- <c:comp name="VFAKE"/> -->
+          <c:comp note='name="VALSOFAKE"' name="VEVENT"/>
+          <c:comp name='VTODO'/>
+        </c:supported-calendar-component-set>"#;
+        assert_eq!(
+            parse_supported_components(chunk),
+            vec!["VEVENT".to_string(), "VTODO".to_string()]
+        );
+
+        // href_in_element: fake hrefs in the property's
+        // attribute and in CDATA before the real href.
+        let xml = r#"<d:prop><d:current-user-principal note="<d:href>/evil-attr</d:href>">
+          <![CDATA[<d:href>/evil-cdata</d:href>]]>
+          <d:href>/principals/me/</d:href>
+        </d:current-user-principal></d:prop>"#;
+        assert_eq!(
+            href_in_element(xml, "current-user-principal").as_deref(),
+            Some("/principals/me/")
+        );
+        assert_eq!(first_href(xml).as_deref(), Some("/principals/me/"));
     }
 }

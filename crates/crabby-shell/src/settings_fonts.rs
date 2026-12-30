@@ -268,16 +268,25 @@ impl FontInventory {
 
     pub fn search(&self, query: &str) -> Vec<String> {
         let q = query.to_lowercase();
-        self.families(false)
+        // Distinct families by reference first: families()
+        // cloned and sorted every family, then search
+        // lowercased each clone, even for non-matches. The
+        // BTreeSet keeps the same sorted-distinct order;
+        // only matches are cloned.
+        let distinct: std::collections::BTreeSet<&str> =
+            self.faces.iter().map(|f| f.family.as_str()).collect();
+        distinct
             .into_iter()
             .filter(|f| f.to_lowercase().contains(&q))
+            .map(str::to_string)
             .collect()
     }
 
     pub fn to_text(&self) -> String {
         // Canonical export (proof24): valid faces only,
         // first twin wins, capped.
-        let mut seen: Vec<(String, String)> = Vec::new();
+        let mut seen: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         self.faces
             .iter()
             .filter(|f| {
@@ -290,11 +299,7 @@ impl FontInventory {
                     return false;
                 }
                 let key = (f.family.to_lowercase(), f.style.to_lowercase());
-                if seen.contains(&key) {
-                    return false;
-                }
-                seen.push(key);
-                true
+                seen.insert(key)
             })
             .map(|f| {
                 format!(
@@ -358,10 +363,7 @@ impl FontInventory {
 }
 
 fn esc(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace(':', "%3A")
-        .replace('=', "%3D")
-        .replace('\n', "%0A")
+    foundation::text::escape_colon_equals_field(s)
 }
 
 fn unesc(s: &str) -> String {
@@ -776,5 +778,42 @@ mod proof24_tests {
             back.preview_text
         );
         assert!(!back.preview_text.contains('\u{7}'));
+    }
+}
+
+#[cfg(test)]
+mod chief0311_tests {
+    use super::*;
+
+    fn face(family: &str, style: &str) -> FontFace {
+        FontFace {
+            family: family.into(),
+            style: style.into(),
+            weight: 400,
+            format: FontFormat::TrueType,
+            source: FontSource::User,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn chief0311_search_and_export_dedup_case_folded() {
+        let mut inv = FontInventory::default();
+        // Forged duplicates pushed directly, bypassing install.
+        inv.faces = vec![
+            face("Inter", "Regular"),
+            face("inter", "regular"),
+            face("Inter", "Bold"),
+            face("Fira Code", "Regular"),
+            face("Fira Code", "Regular"),
+        ];
+        // Exact-case distinct families both match, sorted.
+        assert_eq!(inv.search("INT"), vec!["Inter", "inter"]);
+        assert_eq!(inv.search("code"), vec!["Fira Code"]);
+        assert_eq!(inv.search(""), vec!["Fira Code", "Inter", "inter"]);
+        let text = inv.to_text();
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(text.contains("font.Inter:Regular="), "{text}");
+        assert!(!text.contains("font.inter:regular="), "{text}");
     }
 }

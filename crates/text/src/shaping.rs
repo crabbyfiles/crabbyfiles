@@ -554,6 +554,11 @@ impl Shaper {
         };
         let mut glyphs: Vec<(GlyphId, usize)> =
             chars.iter().map(|&(c, i)| (font.glyph_id(c), i)).collect();
+        // Parallel contiguous ids so ligature lookup can borrow
+        // `&ids[i..i + len]` as the hash-map key. The old form
+        // allocated a fresh `Vec<GlyphId>` for every position
+        // and every candidate length tried.
+        let mut ids: Vec<GlyphId> = glyphs.iter().map(|g| g.0).collect();
         // Arabic positional forms via GSUB single substitution.
         if !self.forms.is_empty() && chars.iter().any(|(c, _)| is_arabic(*c)) {
             let plain: Vec<char> = chars.iter().map(|c| c.0).collect();
@@ -561,6 +566,7 @@ impl Shaper {
                 if let Some(form) = form {
                     if let Some(repl) = self.single_subst(form.feature(), glyphs[idx].0) {
                         glyphs[idx].0 = repl;
+                        ids[idx] = repl;
                     }
                 }
             }
@@ -568,9 +574,10 @@ impl Shaper {
         for feature in features {
             if !matches!(feature, b"isol" | b"init" | b"medi" | b"fina") {
                 if let Some(map) = self.forms.get(feature) {
-                    for g in glyphs.iter_mut() {
+                    for (g, id) in glyphs.iter_mut().zip(ids.iter_mut()) {
                         if let Some(repl) = map.get(&g.0) {
                             g.0 = *repl;
+                            *id = *repl;
                         }
                     }
                 }
@@ -583,8 +590,7 @@ impl Shaper {
             if self.max_ligature_len >= 2 {
                 let max = self.max_ligature_len.min(glyphs.len() - i);
                 for len in (2..=max).rev() {
-                    let seq: Vec<GlyphId> = glyphs[i..i + len].iter().map(|g| g.0).collect();
-                    if let Some(lig) = self.ligatures.get(&seq) {
+                    if let Some(lig) = self.ligatures.get(&ids[i..i + len]) {
                         matched = Some((*lig, len));
                         break;
                     }

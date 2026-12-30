@@ -15,6 +15,7 @@
 //! (0600); symlink / corrupt / oversized files are
 //! refused and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -162,9 +163,10 @@ impl RestoreTagsBook {
         if self.points.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} restore points; refusing"));
         }
-        for (i, point) in self.points.iter().enumerate() {
+        let mut seen_points: HashSet<&str> = HashSet::new();
+        for point in &self.points {
             point.validate()?;
-            if self.points[..i].iter().any(|p| p.point == point.point) {
+            if !seen_points.insert(point.point.as_str()) {
                 return Err(format!(
                     "restore point {:?} is recorded twice; refusing",
                     point.point
@@ -403,7 +405,10 @@ impl RestoreTagsBook {
             "restore tags: {} point(s), {} pinned, {} MB recorded",
             self.points.len(),
             self.pinned_count(),
-            self.points.iter().map(|p| p.size_mb).sum::<u64>()
+            self.points
+                .iter()
+                .map(|p| p.size_mb)
+                .fold(0u64, u64::saturating_add)
         )
     }
     pub fn lines(&self, max: usize) -> Vec<String> {
@@ -451,6 +456,14 @@ impl RestoreTagsBook {
         out
     }
     pub fn decode(text: &str) -> Result<RestoreTagsBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("restore-tags file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-backup-restore-tags v1") {
             return Err("restore tags file has an unknown header".into());
@@ -640,7 +653,22 @@ pub fn save_restore_tags(dir: &Path, book: &RestoreTagsBook) -> Result<PathBuf, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = RestoreTagsBook::decode(&"x".repeat(MAX_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
+
+    #[test]
+    fn chief1111_extreme_sizes_saturate() {
+        let mut book = RestoreTagsBook::demo();
+        for point in &mut book.points {
+            point.size_mb = u64::MAX;
+        }
+        assert!(book.summary().contains(&u64::MAX.to_string()));
+    }
 
     #[test]
     #[cfg(unix)]

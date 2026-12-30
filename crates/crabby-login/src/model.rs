@@ -34,6 +34,93 @@ pub use crabby_auth::{
     LockoutPolicy, LockoutState, UnavailableAuthenticator,
 };
 
+// ---------- secret-residue helpers (login8) ----------
+
+/// Best-effort wipe the compiler may not elide.
+pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: b is a valid, uniquely borrowed byte.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::hint::black_box(bytes);
+}
+
+fn wipe_spare(bytes: &mut Vec<u8>) {
+    for slot in bytes.spare_capacity_mut() {
+        // SAFETY: slot is valid, uniquely borrowed memory.
+        unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
+    }
+    std::hint::black_box(bytes);
+}
+
+/// Wipe a `String`'s live bytes and spare capacity in place.
+/// The length is unchanged (the bytes become NULs, still valid
+/// UTF-8); callers drop or clear the string right after.
+pub(crate) fn wipe_string(s: &mut String) {
+    // SAFETY: uniquely borrowed; wiping to NUL bytes keeps the
+    // buffer valid UTF-8, and no length/capacity invariant is
+    // touched.
+    let bytes = unsafe { s.as_mut_vec() };
+    wipe_bytes(bytes);
+    wipe_spare(bytes);
+}
+
+/// Wipe only spare capacity: a caller-built string can carry
+/// residue past its length (push/pop, truncate) into retention.
+fn wipe_spare_string(s: &mut String) {
+    // SAFETY: uniquely borrowed; spare bytes are not live UTF-8.
+    wipe_spare(unsafe { s.as_mut_vec() });
+}
+
+/// Wipe a replaced family gate's retained identity text.
+fn wipe_family_gate(gate: &mut FamilyGate) {
+    wipe_string(&mut gate.child);
+    wipe_string(&mut gate.date);
+    if let Some(category) = &mut gate.category {
+        wipe_string(category);
+    }
+    if let Some(app) = &mut gate.app {
+        wipe_string(app);
+    }
+}
+
+/// Cap retained free text (source labels, gate load errors)
+/// so a hostile/buggy caller cannot park an unbounded
+/// string in the controller. Secret-redacted on a wide
+/// scan before the cap (a secret straddling the cap leaks
+/// no prefix, and shrinkage cannot pull a second secret
+/// in), truncation marked, never silent; the discarded
+/// original is wiped, as source labels / gate errors can
+/// embed tokens.
+fn capped_text(mut text: String, max_chars: usize) -> String {
+    let mut out = crate::shell::sanitize_redacted(&text, max_chars);
+    wipe_string(&mut text);
+    // Spare capacity of the retained copy carries no residue.
+    wipe_spare_string(&mut out);
+    out
+}
+
+/// Owned text that wipes itself on drop and is neither
+/// `Clone` nor `Debug`: the entry binding copies the launch
+/// target (`Exec=` can embed tokens), so that copy must not
+/// be duplicable, loggable, or left in freed heap.
+struct WipedString(String);
+
+impl WipedString {
+    fn new(text: &str) -> Self {
+        Self(text.to_string())
+    }
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for WipedString {
+    fn drop(&mut self) {
+        wipe_string(&mut self.0);
+    }
+}
+
 // ---------- users ----------
 
 #[derive(Clone, PartialEq, Eq)]
@@ -49,17 +136,46 @@ pub struct LoginUser {
     pub sample: bool,
 }
 
-/// Debug carries no shell/hint/uid (login5): those are
-/// readout fields a log line must not leak, mirroring the
-/// DesktopSession Exec redaction. Display name is capped.
+/// Debug carries no raw username/display name (and no
+/// shell/hint/uid): a log line must not become a record of
+/// who was at the greeter, mirroring the DesktopSession
+/// Exec/id redaction. Presence and the sample flag are
+/// all a log may learn.
 impl std::fmt::Debug for LoginUser {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let name: String = self.display_name.chars().take(64).collect();
         f.debug_struct("LoginUser")
-            .field("username", &self.username)
-            .field("display_name", &name)
+            .field(
+                "username",
+                &if self.username.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field(
+                "display_name",
+                &if self.display_name.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
             .field("sample", &self.sample)
             .finish_non_exhaustive()
+    }
+}
+
+/// Readout strings are wiped on drop (login8): shell/hint
+/// (and a token-bearing field in a hostile readout) must not
+/// sit in freed heap after a refresh replaces the user list.
+/// `Clone` still duplicates them while alive — callers that
+/// clone a user own that copy until it too is dropped.
+impl Drop for LoginUser {
+    fn drop(&mut self) {
+        wipe_string(&mut self.username);
+        wipe_string(&mut self.display_name);
+        wipe_string(&mut self.shell);
+        wipe_string(&mut self.hint);
     }
 }
 
@@ -72,14 +188,21 @@ impl LoginUser {
         hint: impl Into<String>,
         sample: bool,
     ) -> Self {
-        Self {
+        let mut user = Self {
             username: username.into(),
             display_name: display_name.into(),
             uid,
             shell: shell.into(),
             hint: hint.into(),
             sample,
-        }
+        };
+        // Caller-built strings can carry spare-capacity
+        // residue into the retained readout row.
+        wipe_spare_string(&mut user.username);
+        wipe_spare_string(&mut user.display_name);
+        wipe_spare_string(&mut user.shell);
+        wipe_spare_string(&mut user.hint);
+        user
     }
 
     /// Up-to-two-letter avatar initials drawn in a circle.
@@ -87,8 +210,8 @@ impl LoginUser {
         // A word starting with a format/combining character
         // (bidi override, stray accent) must not yield that
         // invisible mark as the avatar initial.
-        let bounded: String = self.display_name.chars().take(256).collect();
-        let cleaned: String = bounded
+        let mut bounded: String = self.display_name.chars().take(256).collect();
+        let mut cleaned: String = bounded
             .split_whitespace()
             .map(|word| {
                 word.trim_start_matches(|c: char| {
@@ -100,7 +223,15 @@ impl LoginUser {
             .filter(|w| !w.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        crabby_auth::initials_for(&cleaned, &self.username)
+        // Username bounded like the display name: a hand-built
+        // megabyte username must not be scanned whole for two
+        // initials.
+        let mut bounded_username: String = self.username.chars().take(256).collect();
+        let initials = crabby_auth::initials_for(&cleaned, &bounded_username);
+        wipe_string(&mut bounded);
+        wipe_string(&mut cleaned);
+        wipe_string(&mut bounded_username);
+        initials
     }
 }
 
@@ -170,20 +301,39 @@ pub struct DesktopSession {
     pub source: String,
 }
 
-/// Debug never carries the `Exec=` line: it is model text
-/// that can embed arguments/tokens and is excluded from the
-/// agent tree for the same reason.
+/// Debug never carries the raw session id/name or the
+/// `Exec=` line: the id is an identity, the name is
+/// readout text that can embed secrets, and `Exec=` can
+/// embed arguments/tokens. Presence, kind only.
 impl std::fmt::Debug for DesktopSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let id: String = self.id.chars().take(64).collect();
-        let name: String = self.name.chars().take(64).collect();
         f.debug_struct("DesktopSession")
-            .field("id", &id)
-            .field("name", &name)
+            .field("id", &if self.id.is_empty() { "" } else { "<redacted>" })
+            .field(
+                "name",
+                &if self.name.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
             .field("kind", &self.kind)
             .field("exec", &"<redacted>")
             .field("source", &"<redacted>")
             .finish()
+    }
+}
+
+/// `Exec=`/source are wiped on drop (login8), like
+/// `LoginUser`: an `Exec=` line can embed arguments/tokens
+/// and must not outlive the session list in freed heap.
+/// `Clone` still duplicates them while alive.
+impl Drop for DesktopSession {
+    fn drop(&mut self) {
+        wipe_string(&mut self.id);
+        wipe_string(&mut self.name);
+        wipe_string(&mut self.exec);
+        wipe_string(&mut self.source);
     }
 }
 
@@ -788,32 +938,20 @@ impl AccessibilitySettings {
 
 // ---------- secure entry (greetd mode only) ----------
 
-/// Best-effort wipe the compiler may not elide.
-pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
-    for b in bytes.iter_mut() {
-        // SAFETY: b is a valid, uniquely borrowed byte.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    std::hint::black_box(bytes);
-}
-
-fn wipe_spare(bytes: &mut Vec<u8>) {
-    for slot in bytes.spare_capacity_mut() {
-        // SAFETY: slot is valid, uniquely borrowed memory.
-        unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
-    }
-    std::hint::black_box(bytes);
-}
-
 /// Capped answer buffer used ONLY in `--greetd` mode, where typed
 /// characters must reach greetd as PAM answers. In every other
 /// mode the controller never constructs one. Wiped on clear,
 /// backspace (spare capacity included), kind switch, user/session
 /// switch, cancel, submit and drop. No `Clone`/`Display`,
 /// redacted `Debug`. Not `mlock`ed — an honest limit.
+/// Kind-locked (login8): the first accepted character fixes
+/// the credential kind until the buffer empties, so a PIN
+/// typed into this buffer can never be extended/submitted
+/// as a password (or vice versa) through direct access.
 pub struct SecureEntry {
     bytes: Vec<u8>,
     chars: usize,
+    kind: Option<CredentialKind>,
 }
 
 impl SecureEntry {
@@ -821,6 +959,7 @@ impl SecureEntry {
         Self {
             bytes: Vec::with_capacity(128 * 4), // preallocated to max credential: no realloc leaving unwiped prefix
             chars: 0,
+            kind: None,
         }
     }
     pub fn char_len(&self) -> usize {
@@ -828,6 +967,10 @@ impl SecureEntry {
     }
     pub fn is_empty(&self) -> bool {
         self.chars == 0
+    }
+    /// Kind the sitting entry was typed as, `None` while empty.
+    pub fn kind(&self) -> Option<CredentialKind> {
+        self.kind
     }
     pub fn push(&mut self, kind: CredentialKind, c: char) -> bool {
         let ok = match kind {
@@ -847,11 +990,22 @@ impl SecureEntry {
                 !c.is_control()
                     && !crabby_auth::is_format_spoof(c)
                     // Tag chars past the shared set's U+E007F end
-                    // (proof23 explicit list) stay refused too.
-                    && !matches!(c, '\u{1d17b}'..='\u{1d182}' | '\u{e0080}'..='\u{e00ff}')
+                    // (proof23 explicit list) stay refused too,
+                    // as do the Khitan filler and musical null
+                    // notehead (login8): invisible in a masked
+                    // field, so never part of a typed secret.
+                    && !matches!(
+                        c,
+                        '\u{1d17b}'..='\u{1d182}'
+                            | '\u{e0080}'..='\u{e00ff}'
+                            | '\u{16fe4}'
+                            | '\u{1d159}'
+                    )
             }
         };
-        if !ok || self.chars >= kind.max_len() {
+        // Kind lock (login8): a non-empty buffer only accepts
+        // more of the kind it was started as.
+        if !ok || self.chars >= kind.max_len() || self.kind.is_some_and(|k| k != kind) {
             return false;
         }
         let mut buf = [0u8; 4];
@@ -862,6 +1016,7 @@ impl SecureEntry {
         // the stack slot.
         wipe_bytes(&mut buf);
         self.chars += 1;
+        self.kind = Some(kind);
         true
     }
     pub fn backspace(&mut self) -> bool {
@@ -875,6 +1030,9 @@ impl SecureEntry {
         }
         wipe_spare(&mut self.bytes);
         self.chars -= 1;
+        if self.chars == 0 {
+            self.kind = None;
+        }
         true
     }
     pub fn clear(&mut self) {
@@ -882,6 +1040,7 @@ impl SecureEntry {
         self.bytes.clear();
         wipe_spare(&mut self.bytes);
         self.chars = 0;
+        self.kind = None;
     }
     /// The answer text, for a *visible* PAM prompt only (the UI
     /// shows what was typed, by definition of that prompt kind)
@@ -1044,11 +1203,33 @@ pub(crate) fn valid_identity(id: &str) -> bool {
     // shapes) are refused, as is any `..` run. Ordinary
     // usernames (incl. `user@domain`, Samba `name$`) and
     // desktop-file stems (`org.gnome.Shell`) still pass.
-    !id.is_empty()
-        && id.len() <= 256
-        && !id.starts_with(['-', '.'])
-        && !id.ends_with('.')
+    // Shape rules (login8): the first character is
+    // alphanumeric/`_` (a leading `+` is the passwd NIS
+    // netgroup shape, `@`/`$` lead nothing real), the last
+    // is alphanumeric/`_`/`$` (trailing `-`/`+`/`@`/`.` is
+    // punctuation junk, not an identity), `@` appears at
+    // most once, and `$` only as the single final character.
+    // Length first: chars().last() on a megabyte id walks it
+    // whole just to reject it for length afterwards.
+    if id.is_empty() || id.len() > 256 {
+        return false;
+    }
+    let first_ok = id
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    let last_ok = id
+        .chars()
+        .last()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'));
+    first_ok
+        && last_ok
         && !id.contains("..")
+        && id.bytes().filter(|b| *b == b'@').count() <= 1
+        && id
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b != b'$' || i + 1 == id.len())
         && id
             .chars()
             // ASCII only (login5): discovery is ASCII, and a
@@ -1081,17 +1262,20 @@ pub(crate) fn signin_eligible_user(u: &LoginUser) -> bool {
 /// change without `select_user`/`select_session`; the binding
 /// is what stops a credential typed for one target being
 /// submitted to another. A mismatch clears/refuses the entry.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// No `Clone`/`Debug` (login8): the binding copies the
+/// launch target, and `Exec=` can embed tokens — that copy
+/// must not be duplicable or loggable, and it wipes itself
+/// on drop via `WipedString`.
 struct EntryBinding {
-    username: String,
+    username: WipedString,
     uid: u32,
-    session_id: Option<String>,
+    session_id: Option<WipedString>,
     /// The actual launch target, not just its id: a readout
     /// refresh (or public-field write) that swaps `Exec=`,
     /// source or kind under a constant session id must not
     /// inherit a credential typed for the old target.
-    session_exec: Option<String>,
-    session_source: Option<String>,
+    session_exec: Option<WipedString>,
+    session_source: Option<WipedString>,
     session_kind: Option<SessionKind>,
     kind: CredentialKind,
 }
@@ -1143,6 +1327,31 @@ pub struct GreeterController {
     family_offset_min: Option<i32>,
 }
 
+/// Dropping the controller wipes what it retains (login8):
+/// the secure entry and entry binding wipe themselves, the
+/// readout rows wipe themselves, and the free-text fields
+/// (announcement, source labels, gate load error, lockout
+/// keys) are wiped here. No `Clone`/`Debug` is derived for
+/// the controller, so none of this is duplicable/loggable
+/// through the model.
+impl Drop for GreeterController {
+    fn drop(&mut self) {
+        self.entry_clear();
+        wipe_string(&mut self.announcement);
+        wipe_string(&mut self.users_source);
+        wipe_string(&mut self.sessions_source);
+        if let Some(error) = &mut self.family_gate_error {
+            wipe_string(error);
+        }
+        if let Some(gate) = &mut self.family_gate {
+            wipe_family_gate(gate);
+        }
+        for (username, _) in &mut self.lockouts {
+            wipe_string(username);
+        }
+    }
+}
+
 impl GreeterController {
     pub fn new(
         users: Vec<LoginUser>,
@@ -1162,8 +1371,11 @@ impl GreeterController {
             phase: GreeterPhase::Greeter,
             lockouts: Vec::new(),
             announcement: "Sign in. Choose a user and enter your password.".into(),
-            users_source,
-            sessions_source,
+            // Source labels are display text, capped on entry
+            // (login8); direct assignment to the public
+            // fields afterwards remains the caller's bound.
+            users_source: capped_text(users_source, 256),
+            sessions_source: capped_text(sessions_source, 256),
             family_gate: None,
             family_gate_error: None,
             family_offset_min: Some(0),
@@ -1201,17 +1413,35 @@ impl GreeterController {
         self.secure_entry.as_mut()
     }
 
+    /// Snapshot the current target as an entry binding.
+    /// Callers must have capped the copied fields first
+    /// (`entry_push` does): copying an unbounded hostile
+    /// `Exec=`/source/username per first keystroke is the
+    /// amplification this binding must not reintroduce.
     fn current_binding(&self) -> Option<EntryBinding> {
         let user = self.current_user()?;
         Some(EntryBinding {
-            username: user.username.clone(),
+            username: WipedString::new(&user.username),
             uid: user.uid,
-            session_id: self.current_session().map(|s| s.id.clone()),
-            session_exec: self.current_session().map(|s| s.exec.clone()),
-            session_source: self.current_session().map(|s| s.source.clone()),
+            session_id: self.current_session().map(|s| WipedString::new(&s.id)),
+            session_exec: self.current_session().map(|s| WipedString::new(&s.exec)),
+            session_source: self.current_session().map(|s| WipedString::new(&s.source)),
             session_kind: self.current_session().map(|s| s.kind),
             kind: self.entry.kind(),
         })
+    }
+    /// Binding fields over the discovery/greetd caps: typing
+    /// for such a target would clone an unbounded readout
+    /// field into the binding, so it is refused in every
+    /// mode (login8), matching `signin_blocked_reason`.
+    fn binding_target_oversized(&self) -> bool {
+        let user_over = self
+            .current_user()
+            .is_some_and(|u| u.username.len() > 256 || u.display_name.len() > 256);
+        let session_over = self.current_session().is_some_and(|s| {
+            s.id.len() > 256 || s.exec.len() > 512 || s.source.len() > 1024 || s.name.len() > 256
+        });
+        user_over || session_over
     }
     /// True when a non-empty entry was typed for a different
     /// (username, session, kind) than the current selection —
@@ -1239,11 +1469,14 @@ impl GreeterController {
                     return true;
                 };
                 let session = self.current_session();
-                binding.username != user.username
+                binding.username.as_str() != user.username.as_str()
                     || binding.uid != user.uid
-                    || binding.session_id.as_deref() != session.map(|s| s.id.as_str())
-                    || binding.session_exec.as_deref() != session.map(|s| s.exec.as_str())
-                    || binding.session_source.as_deref() != session.map(|s| s.source.as_str())
+                    || binding.session_id.as_ref().map(|s| s.as_str())
+                        != session.map(|s| s.id.as_str())
+                    || binding.session_exec.as_ref().map(|s| s.as_str())
+                        != session.map(|s| s.exec.as_str())
+                    || binding.session_source.as_ref().map(|s| s.as_str())
+                        != session.map(|s| s.source.as_str())
                     || binding.session_kind != session.map(|s| s.kind)
                     || binding.kind != self.entry.kind()
             }
@@ -1251,9 +1484,15 @@ impl GreeterController {
         }
     }
     fn entry_desynced(&self) -> bool {
+        // Length *and* kind (login8): a direct buffer push
+        // that keeps the length but changes the kind (PIN
+        // digits under a password mirror) is still a secret
+        // the mirror/binding never vouched for.
         self.secure_entry
             .as_ref()
-            .map(|e| e.char_len() != self.entry.len())
+            .map(|e| {
+                e.char_len() != self.entry.len() || e.kind().is_some_and(|k| k != self.entry.kind())
+            })
             .unwrap_or(false)
     }
     fn username_duplicated(&self, username: &str) -> bool {
@@ -1356,6 +1595,21 @@ impl GreeterController {
             self.entry_clear();
             return false;
         }
+        // A stale binding left by direct buffer/mirror clears
+        // (entry empty, binding still holding a copied
+        // `Exec=`) is wiped before anything else can refuse
+        // this keystroke and leave it sitting (login8).
+        if self.entry.is_empty() && self.secure_entry.as_ref().is_none_or(|e| e.is_empty()) {
+            self.entry_binding = None;
+        }
+        // Oversized readout / binding fields refuse typing in
+        // every mode (login8): sign-in is already blocked for
+        // them, and the first keystroke must not clone an
+        // unbounded hostile field into the entry binding.
+        if self.readout_oversized() || self.binding_target_oversized() {
+            self.entry_clear();
+            return false;
+        }
         // Non-empty unbound entry was seeded outside
         // entry_push (login6): never retroactively bind it
         // to the current target; wipe and refuse.
@@ -1402,6 +1656,20 @@ impl GreeterController {
             self.entry_clear();
             return false;
         }
+        // Same invalid-target rule as typing (login8): if the
+        // target became untypeable after the secret was typed
+        // (signed-in phase, no user, oversized readout, or a
+        // secure target that would now be refused), backspace
+        // wipes instead of leaving a shortened secret sitting.
+        if self.phase != GreeterPhase::Greeter
+            || self.current_user().is_none()
+            || self.readout_oversized()
+            || self.binding_target_oversized()
+            || (self.secure_entry.is_some() && self.secure_target_blocked())
+        {
+            self.entry_clear();
+            return false;
+        }
         if let Some(secure) = &mut self.secure_entry {
             secure.backspace();
         }
@@ -1436,6 +1704,12 @@ impl GreeterController {
     /// identity (login6): duplicate/sample/ineligible rows
     /// must not mint or reset lockout state.
     fn auth_outcome_identity_ok(&self, username: &str) -> bool {
+        // Cap before any scan/compare (login8): an unbounded
+        // outcome username is not an identity this model
+        // records state for, however the readout looks.
+        if !valid_identity(username) {
+            return false;
+        }
         let mut matches = self.users.iter().filter(|u| u.username == username);
         match (matches.next(), matches.next()) {
             (Some(u), None) => !u.sample && valid_identity(&u.username) && signin_eligible_user(u),
@@ -1539,7 +1813,9 @@ impl GreeterController {
         if !self.entry.is_empty() {
             match &self.entry_binding {
                 None => return Some("credential entry is not bound to this user and session"),
-                Some(binding) if self.current_binding().as_ref() != Some(binding) => {
+                // Field-wise compare (login8), not a fresh
+                // binding clone of the launch target per call.
+                Some(_) if self.entry_binding_mismatch() => {
                     return Some("credential was typed for a different user or session")
                 }
                 _ => {}
@@ -1591,6 +1867,14 @@ impl GreeterController {
             Some(s) if !valid_identity(&s.id) || self.session_id_duplicated(&s.id) => {
                 return Some("invalid or duplicate session id cannot sign in")
             }
+            // Oversized session readout (login8): typing and
+            // submit refuse it, so this predicate must too —
+            // it must never announce "ready" for a refused
+            // sign-in. Empty `Exec=` stays a preview sample
+            // shape and is not blocked here.
+            Some(s) if s.exec.len() > 512 || s.source.len() > 1024 || s.name.len() > 256 => {
+                return Some("session readout is oversized; sign-in refused")
+            }
             _ => {}
         }
         if self.entry_binding_mismatch() {
@@ -1616,6 +1900,27 @@ impl GreeterController {
     /// while a gate is installed; with no gate installed it
     /// has nothing to evaluate and blocks nobody.
     pub fn set_family_gate(&mut self, gate: Option<FamilyGate>, offset_min: i32) {
+        // A hand-built gate with unbounded fields is not
+        // parser output (login8): retaining/comparing it on
+        // every refresh is unbounded work, so it installs as
+        // a load error instead — same fail-closed verdict,
+        // bounded retention.
+        let gate = match gate {
+            Some(mut g)
+                if g.child.len() > 256
+                    || g.date.len() > 32
+                    || g.category.as_ref().is_some_and(|c| c.len() > 256)
+                    || g.app.as_ref().is_some_and(|a| a.len() > 256) =>
+            {
+                wipe_family_gate(&mut g);
+                self.set_family_gate_load_error(
+                    Some("family gate readout is oversized".into()),
+                    offset_min,
+                );
+                return;
+            }
+            gate => gate,
+        };
         // Installing a *changed* gate can block the sitting
         // entry; wipe it rather than leave a secret waiting
         // (login5). Reinstalling the identical gate on the
@@ -1628,7 +1933,21 @@ impl GreeterController {
         {
             self.entry_clear();
         }
-        self.family_gate = gate;
+        // Replaced (or identically reinstalled) gate text
+        // is wiped, never dropped into freed heap.
+        if self.family_gate == gate {
+            if let Some(mut duplicate) = gate {
+                wipe_family_gate(&mut duplicate);
+            }
+        } else {
+            if let Some(old) = &mut self.family_gate {
+                wipe_family_gate(old);
+            }
+            self.family_gate = gate;
+        }
+        if let Some(old) = &mut self.family_gate_error {
+            wipe_string(old);
+        }
         self.family_gate_error = None;
         self.family_offset_min = valid_family_offset(offset_min);
     }
@@ -1640,13 +1959,26 @@ impl GreeterController {
     /// so the block is not scoped to one account. The offset
     /// is validated exactly as in `set_family_gate`.
     pub fn set_family_gate_load_error(&mut self, error: Option<String>, offset_min: i32) {
+        // Cap before compare/retain (login8): the error text
+        // is display data, and an unbounded one must not be
+        // parked in the controller or compared whole on
+        // every refresh. Two errors differing only past the
+        // cap install identically — the verdict (corrupt
+        // state) is the same either way.
+        let error = error.map(|e| capped_text(e, 256));
         if self.family_gate_error != error
             || self.family_gate.is_some()
             || valid_family_offset(offset_min) != self.family_offset_min
         {
             self.entry_clear();
         }
+        if let Some(old) = &mut self.family_gate {
+            wipe_family_gate(old);
+        }
         self.family_gate = None;
+        if let Some(old) = &mut self.family_gate_error {
+            wipe_string(old);
+        }
         self.family_gate_error = error;
         self.family_offset_min = valid_family_offset(offset_min);
     }
@@ -1721,10 +2053,10 @@ impl GreeterController {
     /// its real session id as the identity being launched.
     pub fn family_session_launch_verdict(&self, now_unix: i64) -> Option<GateVerdict> {
         match self.current_session() {
-            Some(s) => {
-                let session_id = s.id.clone();
-                self.family_launch_verdict(now_unix, &session_id)
-            }
+            // Borrow, never clone (login8): a hostile session
+            // id must not be copied whole per verdict call.
+            // The gate validator caps the app identity itself.
+            Some(s) => self.family_launch_verdict(now_unix, &s.id),
             None if self.family_gate.is_some() || self.family_gate_error.is_some() => {
                 Some(GateVerdict::Blocked(GateDecision::CorruptState))
             }
@@ -1815,28 +2147,46 @@ impl GreeterController {
         if let Some(u) = self.current_user() {
             // Duplicate display names are indistinguishable
             // targets (login5): name the username too then.
-            let announced = crate::shell::sanitize_display_text(&u.display_name, 64);
-            let dup_label = self
-                .users
-                .iter()
-                .filter(|other| {
-                    crate::shell::sanitize_display_text(&other.display_name, 64) == announced
-                })
-                .take(2)
-                .count()
-                > 1;
-            self.announcement = if dup_label {
-                format!(
-                    "Signing in as {} ({}). Enter your password.",
-                    crate::shell::sanitize_display_text(&u.display_name, 64),
-                    crate::shell::sanitize_display_text(&u.username, 64)
-                )
+            // An empty/sanitised-away/oversized display name
+            // names nobody (login8): fall back to the
+            // username so the announcement always identifies
+            // the target. The duplicate scan is bounded:
+            // an oversized readout (or any oversized display
+            // name in it) counts as ambiguous without walking
+            // or sanitising unbounded fields.
+            // Redact before the 64 cap: a secret-shaped
+            // display name/username must not leak whole or
+            // as a cap-straddling prefix into the stored
+            // announcement (tree/render re-clean it, but
+            // the stored text itself is a sink).
+            let mut announced = if u.display_name.len() > 256 {
+                String::new()
             } else {
-                format!(
-                    "Signing in as {}. Enter your password.",
-                    crate::shell::sanitize_display_text(&u.display_name, 64)
-                )
+                crate::shell::sanitize_redacted(&u.display_name, 64)
             };
+            let mut username = crate::shell::sanitize_redacted(&u.username, 64);
+            let dup_label = announced.is_empty()
+                || self.users.len() > 512
+                || self
+                    .users
+                    .iter()
+                    .filter(|other| {
+                        other.display_name.len() > 256
+                            || crate::shell::sanitize_redacted(&other.display_name, 64) == announced
+                    })
+                    .take(2)
+                    .count()
+                    > 1;
+            wipe_string(&mut self.announcement);
+            self.announcement = if announced.is_empty() {
+                format!("Signing in as {username}. Enter your password.")
+            } else if dup_label {
+                format!("Signing in as {announced} ({username}). Enter your password.")
+            } else {
+                format!("Signing in as {announced}. Enter your password.")
+            };
+            wipe_string(&mut announced);
+            wipe_string(&mut username);
         }
         changed
     }
@@ -1855,31 +2205,39 @@ impl GreeterController {
         self.entry_clear();
         self.phase = GreeterPhase::Greeter;
         if let Some(s) = self.current_session() {
-            let announced = crate::shell::sanitize_display_text(&s.name, 64);
-            let dup_label = self
-                .sessions
-                .iter()
-                .filter(|other| {
-                    crate::shell::sanitize_display_text(&other.name, 64) == announced
-                        && other.kind == s.kind
-                })
-                .take(2)
-                .count()
-                > 1;
-            self.announcement = if dup_label {
-                format!(
-                    "Session: {} ({}, {}).",
-                    crate::shell::sanitize_display_text(&s.name, 64),
-                    s.kind.label(),
-                    crate::shell::sanitize_display_text(&s.id, 64)
-                )
+            // Empty/oversized session name falls back to the
+            // session id (login8), and the duplicate scan is
+            // bounded exactly as in `select_user`.
+            let mut announced = if s.name.len() > 256 {
+                String::new()
             } else {
-                format!(
-                    "Session: {} ({}).",
-                    crate::shell::sanitize_display_text(&s.name, 64),
-                    s.kind.label()
-                )
+                crate::shell::sanitize_redacted(&s.name, 64)
             };
+            let mut id = crate::shell::sanitize_redacted(&s.id, 64);
+            let kind = s.kind.label();
+            let dup_label = announced.is_empty()
+                || self.sessions.len() > 128
+                || self
+                    .sessions
+                    .iter()
+                    .filter(|other| {
+                        other.kind == s.kind
+                            && (other.name.len() > 256
+                                || crate::shell::sanitize_redacted(&other.name, 64) == announced)
+                    })
+                    .take(2)
+                    .count()
+                    > 1;
+            wipe_string(&mut self.announcement);
+            self.announcement = if announced.is_empty() {
+                format!("Session: {id} ({kind}).")
+            } else if dup_label {
+                format!("Session: {announced} ({kind}, {id}).")
+            } else {
+                format!("Session: {announced} ({kind}).")
+            };
+            wipe_string(&mut announced);
+            wipe_string(&mut id);
         }
         changed
     }
@@ -1890,32 +2248,67 @@ impl GreeterController {
         // Entries for users no longer in the readout go first;
         // the hard cap then drops the oldest other entry.
         if self.lockouts.len() >= 512 && !self.lockouts.iter().any(|(id, _)| id == username) {
-            let known: std::collections::HashSet<&str> =
-                self.users.iter().map(|u| u.username.as_str()).collect();
+            // Guarded callers refuse an oversized readout
+            // before here; never hash an unbounded user list
+            // into the known set regardless (login8).
+            let known: std::collections::HashSet<&str> = if self.users.len() > 512 {
+                std::collections::HashSet::new()
+            } else {
+                // Lockout keys are valid identities (<=256
+                // bytes); longer readout usernames can never
+                // match one and are not hashed into the set.
+                self.users
+                    .iter()
+                    .map(|u| u.username.as_str())
+                    .filter(|name| name.len() <= 256)
+                    .collect()
+            };
             // Churn must not erase active throttling (login6):
             // only zero-failure entries for departed users go.
-            self.lockouts
-                .retain(|(id, s)| known.contains(id.as_str()) || s.consecutive_failures() > 0);
+            // Manual retain: `Vec::retain` would drop the
+            // evicted username keys unwiped.
+            let mut kept = Vec::with_capacity(self.lockouts.len());
+            for (mut id, state) in std::mem::take(&mut self.lockouts) {
+                if known.contains(id.as_str()) || state.consecutive_failures() > 0 {
+                    kept.push((id, state));
+                } else {
+                    wipe_string(&mut id);
+                }
+            }
+            self.lockouts = kept;
             while self.lockouts.len() >= 512 {
-                // Never evict an entry with failures/lockout
-                // (login5): a success for a new user must not
-                // erase another user's active throttling.
-                // Zero-failure entries go first; guarded
-                // callers (oversized readout refused) make
-                // the all-active case unreachable for a new
-                // known user, and only then is the oldest
-                // unlocked entry dropped.
+                // Eviction preference (login5/8): departed
+                // before present, zero-failure before failed,
+                // unlocked before locked. A present user's
+                // active throttling is the last thing erased;
+                // the all-present/all-locked case is
+                // unreachable for a new known user under the
+                // readout cap, and only then does the oldest
+                // entry go (the cap itself is not negotiable).
+                let departed = |id: &String| !known.contains(id.as_str());
                 let pos = self
                     .lockouts
                     .iter()
-                    .position(|(_, s)| s.consecutive_failures() == 0)
+                    .position(|(id, s)| departed(id) && s.consecutive_failures() == 0)
+                    .or_else(|| {
+                        self.lockouts
+                            .iter()
+                            .position(|(_, s)| s.consecutive_failures() == 0)
+                    })
+                    .or_else(|| {
+                        self.lockouts
+                            .iter()
+                            .position(|(id, s)| departed(id) && s.locked_until_unix().is_none())
+                    })
                     .or_else(|| {
                         self.lockouts
                             .iter()
                             .position(|(_, s)| s.locked_until_unix().is_none())
                     })
+                    .or_else(|| self.lockouts.iter().position(|(id, _)| departed(id)))
                     .unwrap_or(0);
-                self.lockouts.remove(pos);
+                let (mut evicted, _) = self.lockouts.remove(pos);
+                wipe_string(&mut evicted);
             }
         }
         if let Some(pos) = self.lockouts.iter().position(|(id, _)| id == username) {
@@ -1928,6 +2321,12 @@ impl GreeterController {
     }
 
     pub fn lockout_state(&self, username: &str) -> LockoutState {
+        // Keys are valid identities (<=256 bytes); anything
+        // longer cannot match and must not be compared
+        // against every key (login8).
+        if username.len() > 256 {
+            return LockoutState::default();
+        }
         self.lockouts
             .iter()
             .find(|(id, _)| id == username)
@@ -1972,14 +2371,15 @@ impl GreeterController {
             // greetd mode relays answers itself; the length-only
             // path must never see (or keep) a real secret.
             self.entry_clear();
+            wipe_string(&mut self.announcement);
             self.announcement = "Sign-in is handled by greetd in this mode.".into();
             return SubmitResult::BackendUnavailable;
         }
-        let Some(username) = self.current_user().map(|u| u.username.clone()) else {
+        if self.current_user().is_none() {
             // Nothing may stay entered with nobody to submit to.
             self.entry_clear();
             return SubmitResult::NoUserSelected;
-        };
+        }
         if self.phase == GreeterPhase::SignedInDemo {
             self.entry_clear();
             return SubmitResult::AlreadySignedInDemo;
@@ -1990,6 +2390,7 @@ impl GreeterController {
         // target. Not a credential failure: no lockout.
         if self.entry_binding_mismatch() {
             self.entry_clear();
+            wipe_string(&mut self.announcement);
             self.announcement =
                 "Entry was typed for a different user or session and was cleared.".into();
             return SubmitResult::EntryBindingMismatch;
@@ -1997,28 +2398,42 @@ impl GreeterController {
         // Duplicate/empty/control identities are a corrupt
         // readout, not a sign-in target: the authenticator
         // is not consulted and no lockout is recorded.
-        let uid = self.current_user().map(|u| u.uid).unwrap_or(0);
-        let sample = self.current_user().map(|u| u.sample).unwrap_or(false);
-        if self.readout_oversized()
-            || !valid_identity(&username)
-            || self.username_duplicated(&username)
-            || self.uid_duplicated(uid)
-            || (!sample
-                && !self
-                    .current_user()
-                    .map(signin_eligible_user)
-                    .unwrap_or(false))
-        {
+        // Judged on the borrowed readout (login8) — the
+        // username is cloned only after `valid_identity`
+        // caps it, never whole from a hostile field — and
+        // mirroring `signin_blocked_reason` exactly,
+        // display-name cap included.
+        let user_invalid = match self.current_user() {
+            None => true,
+            Some(u) => {
+                self.readout_oversized()
+                    || u.display_name.len() > 256
+                    || !valid_identity(&u.username)
+                    || self.username_duplicated(&u.username)
+                    || self.uid_duplicated(u.uid)
+                    || (!u.sample && !signin_eligible_user(u))
+            }
+        };
+        if user_invalid {
             self.entry_clear();
+            wipe_string(&mut self.announcement);
             self.announcement =
                 "Selected user identity is invalid or duplicated; sign-in refused.".into();
             return SubmitResult::InvalidIdentity;
         }
+        // Wiped on every return path below: the clone is
+        // identity text, not a plain `String` to drop raw.
+        let username = WipedString(
+            self.current_user()
+                .map(|u| u.username.clone())
+                .unwrap_or_default(),
+        );
         // Family limits refuse before lockout/authenticator:
         // not a wrong credential, so no penalty, and the entry
         // is cleared rather than left sitting in the field.
         if let Some(reason) = self.family_blocked_reason(now_unix) {
             self.entry_clear();
+            wipe_string(&mut self.announcement);
             self.announcement = format!("{reason} Preview only: does not log you in.");
             return SubmitResult::FamilyBlocked { reason };
         }
@@ -2029,28 +2444,52 @@ impl GreeterController {
         // `family_session_launch_blocked_reason`.
         if let Some(reason) = self.family_session_launch_blocked_reason(now_unix) {
             self.entry_clear();
+            wipe_string(&mut self.announcement);
             self.announcement = format!("{reason} Preview only: does not log you in.");
             return SubmitResult::FamilyBlocked { reason };
         }
-        let Some(session_id) = self.current_session().map(|s| s.id.clone()) else {
+        if self.current_session().is_none() {
             // No session selected is not a sign-in target; an
             // empty session id must not reach the authenticator,
             // and it is not a credential failure (no lockout).
             self.entry_clear();
+            wipe_string(&mut self.announcement);
             self.announcement = "No desktop session is available to sign into.".into();
             return SubmitResult::NoSessionSelected;
+        }
+        // Borrowed judgement, clone after the cap (login8),
+        // mirroring `signin_blocked_reason` including the
+        // oversized-session fields.
+        let session_invalid = match self.current_session() {
+            None => true,
+            Some(s) => {
+                !valid_identity(&s.id)
+                    || self.session_id_duplicated(&s.id)
+                    || s.exec.len() > 512
+                    || s.source.len() > 1024
+                    || s.name.len() > 256
+            }
         };
-        if !valid_identity(&session_id) || self.session_id_duplicated(&session_id) {
+        if session_invalid {
             self.entry_clear();
+            wipe_string(&mut self.announcement);
             self.announcement =
                 "Selected session identity is invalid or duplicated; sign-in refused.".into();
             return SubmitResult::InvalidIdentity;
         }
-        let remaining = self.lockout_state(&username).remaining_secs(now_unix);
+        let session_id = WipedString(
+            self.current_session()
+                .map(|s| s.id.clone())
+                .unwrap_or_default(),
+        );
+        let remaining = self
+            .lockout_state(username.as_str())
+            .remaining_secs(now_unix);
         if remaining > 0 {
             // A credential typed during lockout must not sit
             // in the field until the lockout expires.
             self.entry_clear();
+            wipe_string(&mut self.announcement);
             self.announcement = format!(
                 "Too many attempts. Try again in {}.",
                 crate::time::format_countdown(remaining)
@@ -2061,30 +2500,33 @@ impl GreeterController {
         }
         if !self.entry.is_submittable() {
             self.entry_clear();
+            wipe_string(&mut self.announcement);
             self.announcement =
                 format!("Enter at least {} characters.", self.entry.kind().min_len());
             return SubmitResult::EntryTooShort;
         }
         let outcome = auth.verify(&AuthContext {
-            user_id: &username,
-            session_id: Some(&session_id),
+            user_id: username.as_str(),
+            session_id: Some(session_id.as_str()),
             kind: self.entry.kind(),
             entry_len: self.entry.len(),
         });
         self.entry_clear(); // cleared on every submit path
         match outcome {
             AuthOutcome::Accepted => {
-                self.lockout_mut(&username).record_success();
+                self.lockout_mut(username.as_str()).record_success();
                 self.phase = GreeterPhase::SignedInDemo;
+                wipe_string(&mut self.announcement);
                 self.announcement =
                     "Preview only: does not log you in. Demo stub accepted the entry.".into();
                 SubmitResult::AcceptedDemo
             }
             AuthOutcome::Rejected => {
                 let policy = self.policy;
-                let state = self.lockout_mut(&username);
+                let state = self.lockout_mut(username.as_str());
                 let lockout_secs = state.record_failure(&policy, now_unix);
                 let failures = state.consecutive_failures();
+                wipe_string(&mut self.announcement);
                 self.announcement = if lockout_secs > 0 {
                     format!(
                         "Incorrect {}. Try again in {}.",
@@ -2100,6 +2542,7 @@ impl GreeterController {
                 }
             }
             AuthOutcome::BackendUnavailable => {
+                wipe_string(&mut self.announcement);
                 self.announcement =
                     "Preview only: does not log you in. No authentication backend is wired up."
                         .into();
@@ -2112,12 +2555,16 @@ impl GreeterController {
     pub fn sign_out_demo(&mut self) {
         if self.secure_entry.is_some() {
             // Demo sign-out is meaningless (and misleading) in
-            // greetd mode; just wipe any sitting entry.
+            // greetd mode; wipe any sitting entry and never
+            // leave a forged demo signed-in phase standing in
+            // secure mode (login8).
+            self.phase = GreeterPhase::Greeter;
             self.entry_clear();
             return;
         }
         self.phase = GreeterPhase::Greeter;
         self.entry_clear();
+        wipe_string(&mut self.announcement);
         self.announcement = "Sign in. Choose a user and enter your password.".into();
     }
 }
@@ -3806,5 +4253,606 @@ mod login7_tests {
         assert!(c.entry_push('y'));
         c.set_family_gate_load_error(None, 120);
         assert!(c.entry.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod login8_tests {
+    use super::*;
+
+    fn real() -> GreeterController {
+        GreeterController::new(
+            vec![
+                LoginUser::new("alice", "Alice", 1000, "/bin/bash", "", false),
+                LoginUser::new("bob", "Bob", 1001, "/bin/bash", "", false),
+            ],
+            vec![DesktopSession {
+                id: "gnome".into(),
+                name: "GNOME".into(),
+                kind: SessionKind::Wayland,
+                exec: "/usr/bin/gnome-session".into(),
+                source: "/usr/share/wayland-sessions/gnome.desktop".into(),
+            }],
+            "passwd".into(),
+            "sessions".into(),
+        )
+    }
+
+    struct PanicAuth;
+    impl LoginAuthenticator for PanicAuth {
+        fn verify(&mut self, _ctx: &AuthContext<'_>) -> AuthOutcome {
+            panic!("authenticator consulted for a refused target")
+        }
+        fn backend_label(&self) -> &'static str {
+            "panic"
+        }
+    }
+
+    #[test]
+    fn login8_secure_entry_kind_locked_and_invisible_fillers_refused() {
+        let mut e = SecureEntry::new();
+        assert_eq!(e.kind(), None);
+        for c in "1234".chars() {
+            assert!(e.push(CredentialKind::Pin, c));
+        }
+        assert_eq!(e.kind(), Some(CredentialKind::Pin));
+        // A PIN in the buffer cannot be extended as a password.
+        assert!(!e.push(CredentialKind::Password, 'x'));
+        assert_eq!(e.as_str(), "1234");
+        // Emptying releases the kind lock.
+        for _ in 0..4 {
+            assert!(e.backspace());
+        }
+        assert_eq!(e.kind(), None);
+        assert!(e.push(CredentialKind::Password, 'x'));
+        assert!(!e.push(CredentialKind::Pin, '1'));
+        assert_eq!(e.take_string(), "x");
+        assert_eq!(e.kind(), None);
+        for c in ['\u{16fe4}', '\u{1d159}'] {
+            let mut e = SecureEntry::new();
+            assert!(
+                !e.push(CredentialKind::Password, c) && e.is_empty(),
+                "invisible U+{:04X} accepted",
+                c as u32
+            );
+        }
+    }
+
+    #[test]
+    fn login8_debug_caps_username_and_wipe_string_zeroes() {
+        let u = LoginUser::new("a".repeat(500), "Alice", 1000, "/bin/bash", "hint", false);
+        let d = format!("{u:?}");
+        assert!(!d.contains(&"a".repeat(65)), "debug dumped username: {d}");
+        let mut s = String::with_capacity(64);
+        s.push_str("secret-token");
+        wipe_string(&mut s);
+        assert_eq!(s.len(), "secret-token".len());
+        assert!(s.bytes().all(|b| b == 0), "wipe left live bytes");
+    }
+
+    #[test]
+    fn login8_identity_shape_rules() {
+        for bad in [
+            "+alice", "@alice", "$alice", "alice-", "alice+", "alice@", "a@b@c", "a$b", "a$$",
+            "alice.",
+        ] {
+            assert!(!valid_identity(bad), "{bad:?} accepted");
+        }
+        for good in [
+            "alice",
+            "_alice",
+            "user@domain",
+            "machine$",
+            "org.gnome.Shell",
+        ] {
+            assert!(valid_identity(good), "{good:?} refused");
+        }
+    }
+
+    #[test]
+    fn login8_typing_refused_for_oversized_readout_and_binding_fields() {
+        // Oversized readout: preview typing refuses too, not
+        // only secure typing / submit.
+        let users: Vec<LoginUser> = (0..513)
+            .map(|i| {
+                LoginUser::new(
+                    format!("user{i}"),
+                    "User",
+                    1000 + i as u32,
+                    "/bin/bash",
+                    "",
+                    false,
+                )
+            })
+            .collect();
+        let mut c = GreeterController::new(users, sample_sessions(), "s".into(), "s".into());
+        assert!(!c.entry_push('x'), "typed into oversized readout");
+        assert!(c.entry.is_empty());
+        // Oversized Exec= must not be cloned into the binding.
+        let mut c = real();
+        c.sessions[0].exec = "x".repeat(513);
+        assert!(!c.entry_push('x'));
+        assert!(c.entry_binding.is_none());
+        assert_eq!(
+            c.signin_blocked_reason(0),
+            Some("session readout is oversized; sign-in refused")
+        );
+        for ch in "secret".chars() {
+            c.entry.push(ch);
+        }
+        assert_eq!(c.submit(&mut PanicAuth, 0), SubmitResult::InvalidIdentity);
+        // Oversized display name: submit mirrors the predicate.
+        let mut c = real();
+        c.users[0].display_name = "A".repeat(257);
+        assert!(c.signin_blocked_reason(0).is_some());
+        assert!(!c.entry_push('x'));
+        for ch in "secret".chars() {
+            c.entry.push(ch);
+        }
+        assert_eq!(c.submit(&mut PanicAuth, 0), SubmitResult::InvalidIdentity);
+        assert!(c.entry.is_empty());
+    }
+
+    #[test]
+    fn login8_backspace_and_stale_binding_wipe_secret() {
+        // Backspace after the target became invalid wipes.
+        let mut c = real();
+        c.enable_secure_entry();
+        for ch in "secret".chars() {
+            assert!(c.entry_push(ch));
+        }
+        c.users[0].sample = true;
+        assert!(!c.entry_backspace());
+        assert!(c.secure_entry().unwrap().is_empty());
+        assert!(c.entry.is_empty());
+        // Backspace in a signed-in phase wipes, never edits.
+        let mut c = real();
+        c.enable_secure_entry();
+        for ch in "secret".chars() {
+            assert!(c.entry_push(ch));
+        }
+        c.phase = GreeterPhase::SignedInDemo;
+        assert!(!c.entry_backspace());
+        assert!(c.secure_entry().unwrap().is_empty());
+        // Stale binding from direct clears is wiped on the
+        // next keystroke even when that keystroke is refused.
+        let mut c = real();
+        c.enable_secure_entry();
+        for ch in "secret".chars() {
+            assert!(c.entry_push(ch));
+        }
+        c.entry.clear();
+        c.secure_entry_mut().unwrap().clear();
+        assert!(c.entry_binding.is_some(), "stale binding setup");
+        assert!(!c.entry_push('\n'));
+        assert!(c.entry_binding.is_none(), "stale binding left sitting");
+    }
+
+    #[test]
+    fn login8_secure_kind_desync_refused() {
+        let mut c = real();
+        c.enable_secure_entry();
+        for ch in "1234".chars() {
+            assert!(c.entry_push(ch));
+        }
+        // Same length, different kind, via direct access.
+        let secure = c.secure_entry_mut().unwrap();
+        secure.clear();
+        for ch in "9876".chars() {
+            assert!(secure.push(CredentialKind::Pin, ch));
+        }
+        assert!(c.greetd_blocked_reason(0).is_some(), "kind desync passed");
+        assert!(!c.entry_push('x'));
+        assert!(c.secure_entry().unwrap().is_empty());
+        assert!(c.entry.is_empty());
+    }
+
+    #[test]
+    fn login8_announcement_names_target_when_label_empty_or_oversized() {
+        let mut c = real();
+        c.users[0].display_name = "\u{202e}\u{200b}".into();
+        assert!(!c.select_user(0));
+        assert!(
+            c.announcement.contains("alice"),
+            "empty label announced nobody: {}",
+            c.announcement
+        );
+        c.sessions[0].name = String::new();
+        assert!(!c.select_session(0));
+        assert!(
+            c.announcement.contains("gnome"),
+            "empty session name announced nothing: {}",
+            c.announcement
+        );
+        // Oversized readout: duplicate scan is skipped and
+        // the username disambiguates instead.
+        let users: Vec<LoginUser> = (0..600)
+            .map(|i| {
+                LoginUser::new(
+                    format!("user{i}"),
+                    "Alice",
+                    1000 + i as u32,
+                    "/bin/bash",
+                    "",
+                    false,
+                )
+            })
+            .collect();
+        let mut c = GreeterController::new(users, sample_sessions(), "s".into(), "s".into());
+        assert!(!c.select_user(0));
+        assert!(
+            c.announcement.contains("(user0)"),
+            "oversized readout announcement ambiguous: {}",
+            c.announcement
+        );
+    }
+
+    #[test]
+    fn login8_family_gate_and_error_retention_capped() {
+        let mut c = real();
+        let gate = FamilyGate {
+            child: "x".repeat(300),
+            date: "1970-01-01".into(),
+            hour: 0,
+            decision: GateDecision::Allowed,
+            remaining_mins: None,
+            category: None,
+            app: None,
+            writer_pid: None,
+            updated_epoch_secs: None,
+        };
+        c.set_family_gate(Some(gate), 0);
+        assert!(c.family_gate().is_none(), "oversized gate retained");
+        assert!(c.family_gate_error().is_some());
+        assert_eq!(
+            c.family_verdict(0),
+            Some(GateVerdict::Blocked(GateDecision::CorruptState))
+        );
+        // Load-error text is capped, and reinstalling the
+        // same oversized error does not wipe typing again.
+        let mut c =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        c.set_family_gate_load_error(Some("e".repeat(10_000)), 0);
+        let stored = c.family_gate_error().unwrap();
+        assert!(stored.chars().count() <= 257, "error retained whole");
+        assert!(stored.ends_with('\u{2026}'), "truncation unmarked");
+        assert!(c.entry_push('x'));
+        c.set_family_gate_load_error(Some("e".repeat(10_000)), 0);
+        assert_eq!(c.entry.len(), 1, "identical error reinstall wiped entry");
+        // Source labels capped at construction.
+        let c = GreeterController::new(
+            sample_users(),
+            sample_sessions(),
+            "u".repeat(10_000),
+            "s".repeat(10_000),
+        );
+        assert!(c.users_source.chars().count() <= 257);
+        assert!(c.sessions_source.chars().count() <= 257);
+    }
+
+    #[test]
+    fn login8_lockout_eviction_prefers_departed_and_caps_outcome_names() {
+        let mut c = real();
+        let locked = |policy: &LockoutPolicy| {
+            let mut st = LockoutState::default();
+            for i in 0..4 {
+                st.record_failure(policy, 100 + i);
+            }
+            st
+        };
+        let policy = c.policy;
+        c.lockouts.push(("alice".into(), locked(&policy)));
+        for i in 0..511 {
+            c.lockouts.push((format!("gone{i}"), locked(&policy)));
+        }
+        let _ = c.lockout_mut("newuser");
+        assert_eq!(
+            c.lockout_state("alice").consecutive_failures(),
+            4,
+            "present user's throttling evicted before departed"
+        );
+        assert_eq!(c.lockout_state("gone0").consecutive_failures(), 0);
+        assert_eq!(c.lockouts.len(), 512);
+        // Unbounded outcome/state usernames never scan/record.
+        let mut c = real();
+        c.enable_secure_entry();
+        for ch in "secret".chars() {
+            assert!(c.entry_push(ch));
+        }
+        assert_eq!(c.note_auth_failure_known(&"x".repeat(10_000), 0), None);
+        assert!(c.secure_entry().unwrap().is_empty());
+        assert_eq!(
+            c.lockout_state(&"x".repeat(10_000)).consecutive_failures(),
+            0
+        );
+    }
+
+    #[test]
+    fn login8_sign_out_demo_secure_resets_phase() {
+        let mut c = real();
+        c.enable_secure_entry();
+        for ch in "secret".chars() {
+            assert!(c.entry_push(ch));
+        }
+        c.phase = GreeterPhase::SignedInDemo;
+        c.sign_out_demo();
+        assert_eq!(c.phase, GreeterPhase::Greeter);
+        assert!(c.secure_entry().unwrap().is_empty());
+    }
+
+    #[test]
+    fn login8_power_forged_deadline_and_double_confirm() {
+        // A forged far-future deadline is outside the
+        // confirmation window and cannot confirm.
+        let mut p = PowerMenu::default();
+        p.phase = PowerPhase::Confirming(PowerAction::ShutDown);
+        p.confirm_deadline_unix = Some(1_000_000);
+        p.other_sessions_at_request = Some(0);
+        assert_eq!(p.confirm_at(1_000), None);
+        assert_eq!(p.phase, PowerPhase::Idle);
+        // A confirmed plan cannot be confirmed twice.
+        let mut p = PowerMenu::default();
+        p.request_at(PowerAction::Restart, 100);
+        assert!(p.confirm_at(101).is_some());
+        assert_eq!(p.confirm_at(102), None);
+        assert_eq!(
+            p.phase,
+            PowerPhase::PlannedNotExecuted(PowerAction::Restart)
+        );
+    }
+
+    #[test]
+    fn login8_locale_grammar_edges() {
+        assert_eq!(
+            LocalePicker::from_lang("C.UTF-8@euro").locale().code,
+            "en_US.UTF-8"
+        );
+        assert_eq!(
+            LocalePicker::from_lang("de_de.UTF-8").locale().code,
+            "en_US.UTF-8"
+        );
+        assert_eq!(
+            LocalePicker::from_lang("es_419@euro").locale().code,
+            "es_ES.UTF-8"
+        );
+        assert_eq!(
+            LocalePicker::from_lang("en_001.UTF-8").locale().code,
+            "en_US.UTF-8"
+        );
+    }
+}
+
+#[cfg(test)]
+mod login_depth2_tests {
+    use super::*;
+
+    fn spare_is_zeroed(s: &String) -> bool {
+        let spare = s.capacity() - s.len();
+        // SAFETY: spare capacity is allocated and uniquely owned.
+        let slice = unsafe { std::slice::from_raw_parts(s.as_ptr().add(s.len()), spare) };
+        slice.iter().all(|b| *b == 0)
+    }
+
+    #[test]
+    fn depth2_debug_neutralises_hostile_chars_before_cap() {
+        let u = LoginUser::new(
+            "al\nice\u{202e}bob",
+            "Al\u{200b}ice",
+            1000,
+            "/bin/bash",
+            "hint",
+            false,
+        );
+        let d = format!("{u:?}");
+        assert!(
+            !d.contains('\n') && !d.contains('\u{202e}') && !d.contains('\u{200b}'),
+            "{d}"
+        );
+        // Raw username/display name never ride into Debug.
+        assert!(
+            !d.contains("alice") && !d.contains("bob") && d.contains("<redacted>"),
+            "{d}"
+        );
+        let s = DesktopSession {
+            id: "gno\u{202e}me".into(),
+            name: "GN\nOME".into(),
+            kind: SessionKind::Wayland,
+            exec: "/usr/bin/x --token hunter2".into(),
+            source: "/x".into(),
+        };
+        let d = format!("{s:?}");
+        assert!(
+            !d.contains("hunter2")
+                && !d.contains("gno")
+                && !d.contains("GN")
+                && !d.contains('\u{202e}'),
+            "{d}"
+        );
+    }
+
+    #[test]
+    fn depth2_retained_strings_carry_no_spare_residue() {
+        // Caller string with secret residue past its length.
+        let mut name = String::with_capacity(64);
+        name.push_str("alice-hunter2");
+        name.truncate(5);
+        let u = LoginUser::new(name, "Alice", 1000, "/bin/bash", "", false);
+        assert!(spare_is_zeroed(&u.username), "spare residue retained");
+        // capped_text retained path wipes spare; truncated
+        // path still caps and marks.
+        let mut label = String::with_capacity(64);
+        label.push_str("source-hunter2");
+        label.truncate(6);
+        let capped = capped_text(label, 256);
+        assert_eq!(capped, "source");
+        assert!(spare_is_zeroed(&capped), "capped spare residue");
+        let capped = capped_text("x".repeat(300), 256);
+        assert_eq!(capped.chars().count(), 256);
+        assert!(capped.ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn depth2_identical_gate_reinstall_keeps_entry_changed_wipes() {
+        let mut c =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        let gate = |child: &str| FamilyGate {
+            child: child.into(),
+            date: "1970-01-01".into(),
+            hour: 0,
+            decision: GateDecision::Allowed,
+            remaining_mins: None,
+            category: None,
+            app: None,
+            writer_pid: None,
+            updated_epoch_secs: None,
+        };
+        c.set_family_gate(Some(gate("alice")), 0);
+        assert!(c.entry_push('x'));
+        c.set_family_gate(Some(gate("alice")), 0);
+        assert_eq!(c.entry.len(), 1, "identical reinstall wiped entry");
+        c.set_family_gate(Some(gate("bob")), 0);
+        assert_eq!(c.entry.len(), 0, "changed gate kept entry");
+        assert_eq!(c.family_gate().unwrap().child, "bob");
+        c.set_family_gate_load_error(Some("boom".into()), 0);
+        assert!(c.family_gate().is_none());
+    }
+}
+
+#[cfg(test)]
+mod login_residual_model_tests {
+    use super::*;
+
+    #[test]
+    fn residual_debug_never_leaks_identity_or_secret() {
+        let u = LoginUser::new(
+            "alicex",
+            "Alice password=hunter2x",
+            1000,
+            "/bin/bash",
+            "hint",
+            false,
+        );
+        let d = format!("{u:?}");
+        assert!(
+            !d.contains("alicex") && !d.contains("Alice") && !d.contains("hunter2x"),
+            "{d}"
+        );
+        let s = DesktopSession {
+            id: "gnome-secret-id".into(),
+            name: "GNOME token=hunter2x".into(),
+            kind: SessionKind::Wayland,
+            exec: "/usr/bin/x".into(),
+            source: "/x".into(),
+        };
+        let d = format!("{s:?}");
+        assert!(
+            !d.contains("gnome-secret-id") && !d.contains("GNOME") && !d.contains("hunter2x"),
+            "{d}"
+        );
+    }
+
+    #[test]
+    fn residual_capped_text_redacts_before_cap_and_shrinkage() {
+        // Secret straddling the 256 cap.
+        let text = format!("{} password=hunter2x", "x".repeat(248));
+        let capped = capped_text(text, 256);
+        assert!(!capped.contains("hunter"), "{capped}");
+        // Long secret shrinks, pulling a userinfo whose @
+        // sits past the wide scan into the retained text.
+        let text = format!("password={} alice:hunter2x@example.com", "y".repeat(600));
+        let capped = capped_text(text, 256);
+        assert!(
+            !capped.contains("alice") && !capped.contains("hunter"),
+            "{capped}"
+        );
+        let text = format!("password={} alice:hunter2x@example.com", "y".repeat(1900));
+        let capped = capped_text(text, 256);
+        assert!(
+            !capped.contains("alice") && !capped.contains("hunter"),
+            "{capped}"
+        );
+    }
+
+    #[test]
+    fn residual_announcement_redacts_secret_shaped_names() {
+        let users = vec![LoginUser::new(
+            "alicex",
+            format!("{} password=hunter2x", "A".repeat(58)),
+            1000,
+            "/bin/bash",
+            "",
+            false,
+        )];
+        let mut c = GreeterController::new(users, sample_sessions(), "s".into(), "s".into());
+        c.select_user(0);
+        assert!(!c.announcement.contains("hunter"), "{}", c.announcement);
+        let sessions = vec![DesktopSession {
+            id: "gnome".into(),
+            name: format!("{} https://alice:hunter2x@example.com", "B".repeat(40)),
+            kind: SessionKind::Wayland,
+            exec: "/usr/bin/x".into(),
+            source: "/x".into(),
+        }];
+        let mut c = GreeterController::new(sample_users(), sessions, "s".into(), "s".into());
+        c.select_session(0);
+        assert!(
+            !c.announcement.contains("hunter") && !c.announcement.contains("alice:"),
+            "{}",
+            c.announcement
+        );
+    }
+}
+
+#[cfg(test)]
+mod chief1141_tests {
+    use super::*;
+
+    #[test]
+    fn chief1141_valid_identity_length_boundary() {
+        assert!(valid_identity(&"a".repeat(256)));
+        assert!(!valid_identity(&"a".repeat(257)));
+        assert!(!valid_identity(&"a".repeat(1_000_000)));
+        assert!(valid_identity("alice"));
+        assert!(!valid_identity(""));
+        assert!(!valid_identity("-alice"));
+    }
+
+    #[test]
+    fn chief1141_initials_bounded_username() {
+        let u = LoginUser::new(
+            "a".repeat(1_000_000),
+            "Alice Smith",
+            1000,
+            "/bin/bash",
+            "",
+            false,
+        );
+        assert_eq!(u.initials(), "AS");
+    }
+
+    #[test]
+    fn chief1141_lockout_eviction_ignores_oversize_usernames() {
+        // Readout usernames past the identity cap can never be a
+        // lockout key; eviction must still work (and not hash
+        // megabyte names into the known set).
+        let users: Vec<LoginUser> = (0..512)
+            .map(|i| {
+                LoginUser::new(
+                    format!("{}{i}", "u".repeat(100_000)),
+                    "User",
+                    1000 + i as u32,
+                    "/bin/bash",
+                    "",
+                    false,
+                )
+            })
+            .collect();
+        let mut c = GreeterController::new(users, sample_sessions(), "s".into(), "s".into());
+        c.lockouts = (0..512)
+            .map(|i| (format!("departed{i}"), LockoutState::default()))
+            .collect();
+        let _ = c.lockout_mut("newuser");
+        assert!(c.lockouts.len() <= 512);
+        assert!(c.lockouts.iter().any(|(id, _)| id == "newuser"));
     }
 }

@@ -79,7 +79,7 @@
 //!   metadata, md5sums verification, tar payload in any codec
 //!   this crate decodes; maintainer scripts listed, never run,
 //!   `_gpg*` signatures reported, not verified)
-//! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/bzip2/delta coders) + writer (solid Copy/Deflate/LZMA)
+//! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/bzip2/delta coders) + writers (buffered solid Copy/Deflate/LZMA, streaming Copy)
 //! - [`rar`]: RAR5 + RAR4 reader (RAR5 stored + compressed and
 //!   RAR4 stored + unpack-version-29 compressed entries
 //!   readable, incl. split volume sets and AES encrypted
@@ -241,10 +241,10 @@ pub use archive::{
     inflate_consumed, inflate_consumed_capped, list_archive, list_zip, mtime_warning_summary,
     open_contained_file, prepare_dest, read_archive_entry, read_zip_entry, safe_join,
     write_contained_file, write_zip_file, ArchiveEntry, ArchiveError, ArchiveFormat,
-    ExtractionBudget, ExtractionLimits, ExtractionReport, MtimeRestorer, MtimeWarning, ZipEntry,
-    ZipWriter,
+    DeflateStreamWriter, ExtractionBudget, ExtractionLimits, ExtractionReport, MtimeRestorer,
+    MtimeWarning, ZipEntry, ZipStreamWriter, ZipWriter,
 };
-pub use bzip2::{decode_bzip2, is_bzip2};
+pub use bzip2::{decode_bzip2, decode_bzip2_capped, is_bzip2};
 pub use cab::{is_cab, list_cab, read_cab_entry, CabCompression, CabEntry};
 pub use checksum::{
     build_manifest, create_manifest, find_manifest, format_manifest, is_manifest_name,
@@ -301,12 +301,12 @@ pub use grouping::{
     civil_from_days, date_bucket, days_from_civil, group_entries, grouped_content_height,
     grouped_grid_cell_top, grouped_grid_cell_top_with_tops, grouped_grid_col,
     grouped_grid_content_height, grouped_grid_header_top, grouped_grid_header_tops,
-    grouped_grid_hit, grouped_header_top, grouped_hit, grouped_row_top, grouped_visible_order,
-    is_structured_filter_query, local_day, local_utc_offset_minutes, name_bucket, parse_date,
-    parse_filter_query, parse_size, posix_tz_utc_offset_minutes, size_bucket, sort_entries_spec,
-    summarize_selection, tzif_utc_offset_minutes, weekday_mon0, wildcard_match, CollapsedGroups,
-    EntryFilter, EntryGroup, FilterParseError, FolderPlacement, GroupHeader, GroupKey, GroupedHit,
-    GroupedVisible, SelectionSummary, SortLevel, SortSpec,
+    grouped_grid_hit, grouped_grid_hit_with_tops, grouped_header_top, grouped_hit, grouped_row_top,
+    grouped_visible_order, is_structured_filter_query, local_day, local_utc_offset_minutes,
+    name_bucket, parse_date, parse_filter_query, parse_size, posix_tz_utc_offset_minutes,
+    size_bucket, sort_entries_spec, summarize_selection, tzif_utc_offset_minutes, weekday_mon0,
+    wildcard_match, CollapsedGroups, EntryFilter, EntryGroup, FilterParseError, FolderPlacement,
+    GroupHeader, GroupKey, GroupedHit, GroupedVisible, SelectionSummary, SortLevel, SortSpec,
 };
 pub use index::{
     CrawlStats, FileIndex, IndexError, IndexOptions, IndexedEntry, RankedHit, SearchHit,
@@ -411,7 +411,7 @@ pub use sevenzip::{
     extract_7z, extract_7z_with_password, extract_7z_with_password_with_report,
     extract_7z_with_report, is_7z, list_7z, list_7z_with_password, read_7z_entry,
     read_7z_entry_index_with_password, read_7z_entry_with_password, SevenZipCoder, SevenZipEntry,
-    SevenZipWriter,
+    SevenZipStreamWriter, SevenZipWriter,
 };
 pub use sha256::{sha256_hex, Sha256};
 pub use speedtest::{
@@ -436,8 +436,8 @@ pub use tar::{
     gzip_filename, gzip_mtime, is_gzip, list_tar, list_tar_gz, looks_like_tar, read_tar_entry,
     write_tar_file, write_tar_gz_file, TarEntry, TarKind, TarWriter,
 };
-pub use xz::{decode_xz, encode_xz, is_xz};
-pub use zstd::{decode_zstd, is_zstd};
+pub use xz::{decode_xz, decode_xz_capped, encode_xz, is_xz};
+pub use zstd::{decode_zstd, decode_zstd_capped, is_zstd};
 
 pub use preview::{
     detect_encoding, image_metadata, metadata_for, metadata_from_bytes, mp4_metadata, parse_exif,
@@ -490,21 +490,23 @@ pub use watch_snapshot::{
 };
 
 pub use net::{
-    base64_encode, build_http_request, decode_chunked, format_mlsd_time, parse_epsv_response,
-    parse_feat_reply, parse_list_line, parse_mlsd_line, parse_mlsd_time, parse_multistatus,
-    parse_pasv_response, percent_decode, percent_encode, xml_escape, DavCapabilities, DavClient,
-    DavEntry, DavHead, DavLock, DavRange, FtpClient, FtpEntry, HttpClient, HttpResponse, NetError,
-    Url,
+    base64_encode, build_http_request, decode_chunked, decode_chunked_capped, format_mlsd_time,
+    parse_epsv_response, parse_feat_reply, parse_list_line, parse_mlsd_line, parse_mlsd_time,
+    parse_multistatus, parse_pasv_response, percent_decode, percent_encode, xml_escape,
+    DavCapabilities, DavClient, DavEntry, DavHead, DavLock, DavRange, FtpClient, FtpEntry,
+    HttpBodyReader, HttpClient, HttpResponse, HttpStreamingResponse, NetError, Url,
+    MAX_DAV_LISTING_BYTES, MAX_FTP_FILE_BYTES, MAX_FTP_LISTING_BYTES, MAX_FTP_REPLY_BYTES,
+    MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADERS, MAX_HTTP_HEAD_BYTES, MAX_NET_LINE_BYTES,
 };
 
 pub use library::{
     compare_trees, history_navigate, history_step, parse_sections, plan_organize, plan_sync, quote,
     unique_path, unquote, unquote_array, Collection, CompareOptions, DiffEntry, DiffKind,
     Favorites, FolderViewState, FolderViewStore, ItemMeta, LibraryStore, OrganizeMove,
-    OrganizePlan, OrganizeRule, PaneState, Recents, Section, Session, SyncAction, SyncActionKind,
-    SyncDirection, SyncPlan, TabState, TabViewState, ViewMode, FOLDER_VIEW_CAP, SESSION_CLOSED_CAP,
-    SESSION_FORMAT_VERSION, SESSION_HISTORY_CAP, SESSION_MAX_TABS, SESSION_PATH_MAX_BYTES,
-    SESSION_TAB_SELECTION_CAP,
+    OrganizePlan, OrganizeRule, PaneState, Recents, RootSet, Section, Session, SyncAction,
+    SyncActionKind, SyncDirection, SyncPlan, TabState, TabViewState, ViewMode, FOLDER_VIEW_CAP,
+    SESSION_CLOSED_CAP, SESSION_FORMAT_VERSION, SESSION_HISTORY_CAP, SESSION_MAX_TABS,
+    SESSION_PATH_MAX_BYTES, SESSION_TAB_SELECTION_CAP,
 };
 
 pub use sftp::{

@@ -507,7 +507,7 @@ fn parse_readback_inner(
             return None;
         }
         let mut entries: Vec<(&str, bool, Option<bool>)> = Vec::new();
-        let mut names: Vec<&str> = Vec::new();
+        let mut names: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut pending_kind: Option<&str> = None;
         let mut last_index: Option<u64> = None;
         // 0 = expect header, 1 = expect soft, 2 = expect hard/header
@@ -557,11 +557,11 @@ fn parse_readback_inner(
                             | "FM"
                             | "NFC"
                     )
-                    || names.contains(&name)
+                    || names.contains(name)
                 {
                     return None;
                 }
-                names.push(name);
+                names.insert(name);
                 pending_kind = Some(kind);
                 let index: u64 = index.parse().ok()?;
                 if last_index.is_some_and(|last| index <= last) {
@@ -577,8 +577,15 @@ fn parse_readback_inner(
         // Missing hard lines are unknown=false only when no
         // entry carries one (older rfkill); a partial set is
         // malformed.
-        let any_hard = entries.iter().any(|e| e.2.is_some());
-        if any_hard && entries.iter().any(|e| e.2.is_none()) {
+        let (mut any_hard, mut any_missing) = (false, false);
+        for e in &entries {
+            if e.2.is_some() {
+                any_hard = true;
+            } else {
+                any_missing = true;
+            }
+        }
+        if any_hard && any_missing {
             return None;
         }
         Some(
@@ -766,13 +773,13 @@ fn parse_readback_inner(
             }
             let channels = first.strip_prefix("Volume: ")?;
             let mut pcts: Vec<i64> = Vec::new();
-            let mut seen_channels: Vec<&str> = Vec::new();
+            let mut seen_channels: std::collections::HashSet<&str> =
+                std::collections::HashSet::new();
             for channel in channels.split(",   ") {
                 let (name, rest) = channel.split_once(": ")?;
-                if seen_channels.contains(&name) {
+                if !seen_channels.insert(name) {
                     return None;
                 }
-                seen_channels.push(name);
                 if name.is_empty()
                     || name.len() > 32
                     || name.starts_with('-')
@@ -802,7 +809,15 @@ fn parse_readback_inner(
                 }
                 let pct: i64 = pct_digits.parse().ok()?;
                 // pactl pads the percent to width 3 (" 45%").
-                if pct_s != format!("{pct:>3}%") || !(0..=150).contains(&pct) {
+                // Checked in place: the digit spelling is
+                // already proven canonical above, so only the
+                // padding width remains to verify.
+                if !(0..=150).contains(&pct)
+                    || pct_s.len() != pct_digits.len().max(3) + 1
+                    || !pct_s[..pct_s.len() - pct_digits.len() - 1]
+                        .bytes()
+                        .all(|b| b == b' ')
+                {
                     return None;
                 }
                 // Raw is percent of 65536 (100% == 65536), up to

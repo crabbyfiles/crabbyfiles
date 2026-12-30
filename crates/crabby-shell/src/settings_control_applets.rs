@@ -1247,23 +1247,29 @@ pub struct Coverage {
     pub not_implemented: usize,
 }
 
+/// Share of `total` in tenths of a percent, capped at
+/// 100.0%: u128 math so huge/forged counts cannot overflow
+/// the old `as u32 * 1000` (chief0941).
+fn pct_tenths(part: usize, total: usize) -> u32 {
+    if total == 0 {
+        return 0;
+    }
+    ((part as u128 * 1000) / total as u128).min(1000) as u32
+}
+
 impl Coverage {
     pub fn mapped(&self) -> usize {
-        self.total - self.not_implemented
+        // Saturating (chief0941): the fields are public, so a
+        // forged/inconsistent count must not underflow.
+        self.total.saturating_sub(self.not_implemented)
     }
     /// Mapped share in tenths of a percent (integer math; the UI
     /// formats `mapped_pct_tenths() / 10` with one decimal).
     pub fn mapped_pct_tenths(&self) -> u32 {
-        if self.total == 0 {
-            return 0;
-        }
-        (self.mapped() as u32 * 1000) / self.total as u32
+        pct_tenths(self.mapped(), self.total)
     }
     pub fn available_pct_tenths(&self) -> u32 {
-        if self.total == 0 {
-            return 0;
-        }
-        (self.available as u32 * 1000) / self.total as u32
+        pct_tenths(self.available, self.total)
     }
 }
 
@@ -2487,6 +2493,34 @@ mod tests {
             .map(|cat| coverage_in(*cat).total)
             .sum();
         assert_eq!(per_cat, c.total);
+    }
+
+    #[test]
+    fn chief0941_coverage_forged_counts_saturate() {
+        // Regression (chief0941): Coverage fields are public, so
+        // a forged/inconsistent count (not_implemented > total,
+        // or a huge total) underflowed/overflowed mapped() and
+        // the percent math (panic in debug, wrap in release).
+        let forged = Coverage {
+            total: 3,
+            available: usize::MAX,
+            partial: 0,
+            model_only: 0,
+            not_implemented: 9,
+        };
+        assert_eq!(forged.mapped(), 0);
+        assert_eq!(forged.mapped_pct_tenths(), 0);
+        assert_eq!(forged.available_pct_tenths(), 1000);
+        let huge = Coverage {
+            total: usize::MAX,
+            available: usize::MAX / 2,
+            partial: 0,
+            model_only: 0,
+            not_implemented: 0,
+        };
+        assert_eq!(huge.mapped(), usize::MAX);
+        assert_eq!(huge.mapped_pct_tenths(), 1000);
+        assert_eq!(huge.available_pct_tenths(), 499);
     }
 
     #[test]

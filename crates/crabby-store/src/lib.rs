@@ -81,6 +81,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
+use crabby_suite_ui::{adler32, png_chunk};
+
 pub mod agent;
 pub mod i18n;
 pub use i18n::{availability_label, category_label, tr, Locale};
@@ -323,21 +325,24 @@ pub use version_range::{
     MAX_OPTIONAL_RELATIONS, MAX_RANGE_TEXT_LEN, MAX_UNION_ALTERNATIVES,
 };
 
-pub use delta::{apply_delta, create_delta, inspect_delta, is_worthwhile, DeltaError, DeltaHeader};
+pub use delta::{
+    apply_delta, apply_delta_streaming, create_delta, inspect_delta, is_worthwhile, DeltaError,
+    DeltaHeader,
+};
 pub use remote::{
     accept_fetched_manifest, cached_manifest_epoch, check_remote_updates,
     check_remote_updates_gated, check_remote_updates_gated_report,
     check_remote_updates_gated_report_with_digest, check_remote_updates_gated_with_digest,
-    discard_staged, download_and_stage, download_delta_and_stage, fetch_bytes,
-    fetch_bytes_conditional, fetch_remote_manifest, fetch_remote_signed_manifest,
-    gate_fetched_manifest, gate_fetched_manifest_with_digest, install_staged, load_cached_manifest,
-    load_cached_validators, parse_pubkey_hex, parse_retry_after, pending_staged, plan_download,
-    redact_url_for_display, remote_config_from_env, require_secure_url, resolve_remote_config,
-    resolve_remote_config_with_mirrors, save_cached_manifest, save_cached_validators,
-    stage_artifact_bytes, uninstall_artifact, CachedManifest, DownloadPlan, FetchOutcome,
-    GatedCheckReport, InstalledArtifact, RemoteConfig, RemoteError, StagedInstall, Validators,
-    ENV_MANIFEST_MIRRORS, MAX_MANIFEST_MIRRORS, STORE_MANIFEST_MIRRORS, STORE_MANIFEST_URL,
-    STORE_PUBLIC_KEY,
+    discard_staged, download_and_stage, download_delta_and_stage, download_delta_and_stage_reader,
+    fetch_bytes, fetch_bytes_conditional, fetch_remote_manifest, fetch_remote_signed_manifest,
+    fetch_streaming, gate_fetched_manifest, gate_fetched_manifest_with_digest, install_staged,
+    load_cached_manifest, load_cached_validators, parse_pubkey_hex, parse_retry_after,
+    pending_staged, plan_download, redact_url_for_display, remote_config_from_env,
+    require_secure_url, resolve_remote_config, resolve_remote_config_with_mirrors,
+    save_cached_manifest, save_cached_validators, stage_artifact_bytes, stage_artifact_reader,
+    uninstall_artifact, CachedManifest, DownloadPlan, FetchOutcome, GatedCheckReport,
+    InstalledArtifact, RemoteConfig, RemoteError, StagedInstall, Validators, ENV_MANIFEST_MIRRORS,
+    MAX_MANIFEST_MIRRORS, STORE_MANIFEST_MIRRORS, STORE_MANIFEST_URL, STORE_PUBLIC_KEY,
 };
 
 // ------------------------------------------------------------------ version
@@ -581,39 +586,109 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    /// First app with exactly this id, if any. A single
+    /// lookup is a linear scan by design: `apps` is a
+    /// public, unsorted vec (a merged remote catalog can
+    /// hold far more than the builtin 21), so there is
+    /// no index to binary-search and building one for
+    /// one lookup would cost more than the scan. Batch
+    /// callers use [`Catalog::get_many`].
     pub fn get(&self, id: &str) -> Option<&AppEntry> {
         self.apps.iter().find(|a| a.id == id)
+    }
+
+    /// [`Catalog::get`] for a batch of ids, in input
+    /// order (duplicates included, first match per id,
+    /// exact case-sensitive identity as `get`). Small
+    /// batches keep the per-id scan; larger ones build
+    /// a borrowed first-match index once instead of
+    /// rescanning the whole catalog per id.
+    pub fn get_many(&self, ids: &[&str]) -> Vec<Option<&AppEntry>> {
+        if ids.len() <= 8 {
+            return ids.iter().map(|id| self.get(id)).collect();
+        }
+        let mut index: std::collections::HashMap<&str, &AppEntry> =
+            std::collections::HashMap::with_capacity(self.apps.len());
+        for app in &self.apps {
+            index.entry(app.id.as_str()).or_insert(app);
+        }
+        ids.iter().map(|id| index.get(id).copied()).collect()
     }
     /// Case-insensitive search: every whitespace-separated token
     /// must appear in the name, tagline, description, category,
     /// publisher, or app id, optionally restricted to one
     /// category. Empty query = all (in category).
     pub fn search<'a>(&'a self, query: &str, category: Option<Category>) -> Vec<&'a AppEntry> {
-        let tokens: Vec<String> = query
-            .split_whitespace()
-            .take(16)
-            .map(|t| t.to_lowercase())
-            .collect();
-        self.apps
-            .iter()
-            .filter(|a| category.is_none_or(|c| a.category == c))
-            .filter(|a| {
-                if tokens.is_empty() {
-                    return true;
+        // The 16-token cap applies before deduplication, as
+        // before: a 17th token is ignored even when the
+        // first 16 repeat. Exact duplicate tokens are then
+        // folded away (an `all` over duplicates is the same
+        // verdict), so a repeated token is not rescanned
+        // against every app.
+        let mut tokens: Vec<String> = Vec::new();
+        for token in query.split_whitespace().take(16) {
+            let token = token.to_lowercase();
+            if !tokens.contains(&token) {
+                tokens.push(token);
+            }
+        }
+        if tokens.is_empty() {
+            return self
+                .apps
+                .iter()
+                .filter(|a| category.is_none_or(|c| a.category == c))
+                .collect();
+        }
+        // One reused haystack buffer instead of a fresh
+        // `format!` + `to_lowercase` allocation per app
+        // (the catalog is caller-sized: a merged remote
+        // catalog can hold far more than the builtin 21).
+        // ASCII text lowercases in place, which is exactly
+        // `to_lowercase` for ASCII; other text folds
+        // char-wise into a second reused buffer, except
+        // text containing `Σ`, whose whole-string final
+        // sigma form is context-dependent and keeps the
+        // allocating reference path.
+        let mut haystack = String::new();
+        let mut folded = String::new();
+        let mut hits = Vec::new();
+        for app in &self.apps {
+            if !category.is_none_or(|c| app.category == c) {
+                continue;
+            }
+            haystack.clear();
+            for (i, field) in [
+                app.name.as_str(),
+                app.tagline.as_str(),
+                app.description.as_str(),
+                app.category.label(),
+                app.publisher.as_str(),
+                app.id.as_str(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if i > 0 {
+                    haystack.push(' ');
                 }
-                let haystack = format!(
-                    "{} {} {} {} {} {}",
-                    a.name,
-                    a.tagline,
-                    a.description,
-                    a.category.label(),
-                    a.publisher,
-                    a.id
-                )
-                .to_lowercase();
+                haystack.push_str(field);
+            }
+            let matched = if haystack.is_ascii() {
+                haystack.make_ascii_lowercase();
                 tokens.iter().all(|t| haystack.contains(t))
-            })
-            .collect()
+            } else if haystack.contains('\u{3a3}') {
+                let lowered = haystack.to_lowercase();
+                tokens.iter().all(|t| lowered.contains(t))
+            } else {
+                folded.clear();
+                folded.extend(haystack.chars().flat_map(char::to_lowercase));
+                tokens.iter().all(|t| folded.contains(t))
+            };
+            if matched {
+                hits.push(app);
+            }
+        }
+        hits
     }
 }
 
@@ -1624,6 +1699,13 @@ impl ManifestEntry {
     }
 
     /// The signed revocation of exactly `version`, if any.
+    /// First match wins for a hand-built duplicate list.
+    /// Linear by design: a validated manifest caps this
+    /// list at [`MAX_REVOKED_PER_APP`] and the vec is
+    /// public/unsorted, so sorting or indexing per
+    /// lookup would cost more than the bounded scan
+    /// (and a binary search would be wrong on an
+    /// unsorted hand-built entry).
     pub fn revocation(&self, version: &Version) -> Option<&RevokedVersion> {
         self.revoked.iter().find(|r| &r.version == version)
     }
@@ -1643,6 +1725,11 @@ impl ManifestEntry {
 
     /// Delta usable from exactly this installed version+hash, if
     /// the manifest carries one and it is actually smaller.
+    /// First usable match wins (a duplicate source whose
+    /// hash mismatches or whose delta is not worthwhile
+    /// is skipped, not terminal). Linear by design, as
+    /// [`ManifestEntry::revocation`]: validation caps
+    /// deltas at 64 per app and the vec is unsorted.
     pub fn delta_for(&self, from: &Version, from_sha256_hex: &str) -> Option<&DeltaEntry> {
         self.deltas.iter().find(|d| {
             &d.from_version == from
@@ -1711,29 +1798,7 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T, ManifestError> {
 /// identity or verdict text (zero-width, bidi controls and
 /// isolates, BOM, soft hyphen, Arabic letter mark).
 pub fn is_format_char(c: char) -> bool {
-    // Canonical extended set (proof93-98 parity, proof100):
-    // soft hyphen, combining grapheme joiner, Arabic letter
-    // mark, Hangul fillers, Khmer inherent, Mongolian
-    // separators, line/paragraph separators, bidi controls,
-    // invisible operators incl. unassigned U+2065, braille
-    // blank, Hangul/halfwidth fillers, variation selectors,
-    // interlinear annotation, object replacement, shorthand
-    // and musical format chars, tag characters and the
-    // variation-selector supplement. Proof114 parity
-    // completion: Egyptian format controls, unassigned
-    // specials and plane noncharacters (the proof106-113
-    // canonical additions) were still missing.
-    (c as u32 & 0xffff) >= 0xfffe
-        || matches!(c,
-            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
-            | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
-            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-            | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
-            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}'
-            | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+    foundation::text::is_format_char(c)
 }
 
 /// Canonical unsigned decimal: the only spelling `encode`/
@@ -2042,7 +2107,11 @@ impl Manifest {
             if e.deltas.len() > 64 {
                 return invalid(format!("too many deltas for {}", e.app_id));
             }
-            let mut delta_from: Vec<Version> = Vec::new();
+            // Borrowed-version set (semantic `Ord`
+            // identity): membership was a linear scan
+            // plus a version clone per delta, per entry.
+            let mut delta_from: std::collections::BTreeSet<&Version> =
+                std::collections::BTreeSet::new();
             for d in &e.deltas {
                 if d.from_version >= e.version {
                     return invalid(format!(
@@ -2051,10 +2120,9 @@ impl Manifest {
                     ));
                 }
                 // Semantic duplicate: 1.2 and 1.2.0 are one version.
-                if delta_from.contains(&d.from_version) {
+                if !delta_from.insert(&d.from_version) {
                     return invalid(format!("duplicate delta source version for {}", e.app_id));
                 }
-                delta_from.push(d.from_version.clone());
                 if d.size_bytes == 0 || d.size_bytes >= e.size_bytes {
                     return invalid(format!(
                         "delta for {} is not smaller than the full artifact",
@@ -2096,15 +2164,15 @@ impl Manifest {
                     e.app_id
                 ));
             }
-            let mut revoked_seen: Vec<Version> = Vec::new();
+            let mut revoked_seen: std::collections::BTreeSet<&Version> =
+                std::collections::BTreeSet::new();
             for r in &e.revoked {
-                if revoked_seen.contains(&r.version) {
+                if !revoked_seen.insert(&r.version) {
                     return invalid(format!(
                         "duplicate revoked version {} for {}",
                         r.version, e.app_id
                     ));
                 }
-                revoked_seen.push(r.version.clone());
                 // Revoking a version newer than the offer is a
                 // publisher error (nothing to yank yet); revoking
                 // the offered version itself is the emergency
@@ -2134,7 +2202,12 @@ impl Manifest {
                     e.app_id
                 ));
             }
-            let mut dep_seen: Vec<String> = Vec::new();
+            // Folded-id hash sets, each id folded once:
+            // the old Vec scans refolded (allocating) up
+            // to three times per conflict/range row and
+            // linearly probed every earlier row, per
+            // manifest entry. Error order is unchanged.
+            let mut dep_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             for dep in &e.depends_on {
                 if !app_id_ok(&dep.app_id) {
                     return invalid(format!(
@@ -2145,15 +2218,15 @@ impl Manifest {
                 if dep.app_id.eq_ignore_ascii_case(&e.app_id) {
                     return invalid(format!("{} depends on itself", e.app_id));
                 }
-                if dep_seen.contains(&dep.app_id.to_ascii_lowercase()) {
+                if !dep_seen.insert(dep.app_id.to_ascii_lowercase()) {
                     return invalid(format!(
                         "duplicate dependency {} for {}",
                         dep.app_id, e.app_id
                     ));
                 }
-                dep_seen.push(dep.app_id.to_ascii_lowercase());
             }
-            let mut conflict_seen: Vec<String> = Vec::new();
+            let mut conflict_seen: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for conflict in &e.conflicts_with {
                 if !app_id_ok(conflict) {
                     return invalid(format!("bad conflict id {conflict:?} for {}", e.app_id));
@@ -2161,16 +2234,16 @@ impl Manifest {
                 if conflict.eq_ignore_ascii_case(&e.app_id) {
                     return invalid(format!("{} conflicts with itself", e.app_id));
                 }
-                if dep_seen.contains(&conflict.to_ascii_lowercase()) {
+                let folded = conflict.to_ascii_lowercase();
+                if dep_seen.contains(&folded) {
                     return invalid(format!(
                         "{} both depends on and conflicts with {conflict}",
                         e.app_id
                     ));
                 }
-                if conflict_seen.contains(&conflict.to_ascii_lowercase()) {
+                if !conflict_seen.insert(folded) {
                     return invalid(format!("duplicate conflict {conflict} for {}", e.app_id));
                 }
-                conflict_seen.push(conflict.to_ascii_lowercase());
             }
             if e.range_relations.len() > MAX_RANGE_RELATIONS_PER_APP {
                 return invalid(format!(
@@ -2178,7 +2251,8 @@ impl Manifest {
                     e.app_id
                 ));
             }
-            let mut range_seen: Vec<String> = Vec::new();
+            let mut range_seen: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for rel in &e.range_relations {
                 if !app_id_ok(&rel.dependency) {
                     return invalid(format!(
@@ -2189,23 +2263,23 @@ impl Manifest {
                 if rel.dependency.eq_ignore_ascii_case(&e.app_id) {
                     return invalid(format!("{} range-depends on itself", e.app_id));
                 }
-                if range_seen.contains(&rel.dependency.to_ascii_lowercase()) {
+                let folded = rel.dependency.to_ascii_lowercase();
+                if range_seen.contains(&folded) {
                     return invalid(format!(
                         "duplicate ranged relation {} for {}",
                         rel.dependency, e.app_id
                     ));
                 }
-                range_seen.push(rel.dependency.to_ascii_lowercase());
                 // One relation per target: a plain depends or a
                 // conflict on the same app would make the
                 // signed intent ambiguous.
-                if dep_seen.contains(&rel.dependency.to_ascii_lowercase()) {
+                if dep_seen.contains(&folded) {
                     return invalid(format!(
                         "{} both depends on and range-depends on {}",
                         e.app_id, rel.dependency
                     ));
                 }
-                if conflict_seen.contains(&rel.dependency.to_ascii_lowercase()) {
+                if conflict_seen.contains(&folded) {
                     return invalid(format!(
                         "{} both conflicts with and range-depends on {}",
                         e.app_id, rel.dependency
@@ -2217,6 +2291,7 @@ impl Manifest {
                         rel.dependency, e.app_id, rel.range
                     ));
                 }
+                range_seen.insert(folded);
             }
             if e.release_notes.contains(['|', '\n', '\r'])
                 || e.release_notes
@@ -2367,6 +2442,23 @@ impl Manifest {
             (Some(entry), None) => Some(entry),
             _ => None,
         }
+    }
+
+    /// [`Manifest::entry`] for a batch of ids, in input
+    /// order (duplicates included; a case-variant
+    /// duplicated entry is ambiguous and finds none, as
+    /// `entry`). Small batches keep the per-id scan;
+    /// larger ones binary-search a sorted folded-id
+    /// index built once instead of rescanning every
+    /// entry per id.
+    pub fn entries_for(&self, ids: &[&str]) -> Vec<Option<&ManifestEntry>> {
+        if ids.len() <= 8 {
+            return ids.iter().map(|id| self.entry(id)).collect();
+        }
+        let order = manifest_order(self);
+        ids.iter()
+            .map(|id| manifest_entry_in_order(self, &order, id))
+            .collect()
     }
 }
 
@@ -2763,49 +2855,7 @@ impl SignedManifest {
 /// Places where a hard link is an escape from a contained
 /// tree (Notes ENEX attachments, installer os-release)
 /// refuse it at that call site instead.
-pub fn open_regular_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    #[cfg(not(unix))]
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "not a regular non-symlink file; refusing",
-            ));
-        }
-        Ok(_) => {}
-        Err(e) => return Err(e),
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        ))]
-        options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK (BSD)
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        )))]
-        options.custom_flags(0o400_000 | 0o4_000); // O_NOFOLLOW | O_NONBLOCK (Linux)
-    }
-    let file = options.open(path)?;
-    match file.metadata() {
-        Ok(meta) if meta.is_file() => Ok(file),
-        _ => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "not a regular file (FIFO/device/directory refused)",
-        )),
-    }
-}
+pub use foundation::fs::open_regular_nofollow;
 
 /// Load + verify a signed manifest from a local file (USB, shared
 /// folder, downloaded by hand). The remote transport in
@@ -2815,60 +2865,12 @@ pub fn load_signed_manifest_file(
     path: &Path,
     public_key: &[u8; 32],
 ) -> Result<Manifest, ManifestError> {
-    // Single open, bounded read: O_NOFOLLOW|O_NONBLOCK on Unix
-    // so a symlink is not followed and a FIFO/device swapped
-    // in at the path cannot hang the open; regular-file check
-    // by fstat on the opened handle (the inode checked is the
-    // inode read); at most MAX_MANIFEST_BYTES + 1 bytes read.
-    // Windows has no O_NOFOLLOW in std, so it keeps a metadata
-    // pre-check there.
-    #[cfg(not(unix))]
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            return Err(ManifestError::Io(format!(
-                "{}: not a regular non-symlink file; refusing",
-                path.display()
-            )))
-        }
-        Ok(_) => {}
-        Err(e) => return Err(ManifestError::Io(format!("{}: {e}", path.display()))),
-    }
+    // Single open via foundation, bounded read (see
+    // foundation::fs::open_regular_nofollow).
     let text = {
         use std::io::Read as _;
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            #[cfg(any(
-                target_os = "macos",
-                target_os = "freebsd",
-                target_os = "netbsd",
-                target_os = "openbsd",
-                target_os = "dragonfly"
-            ))]
-            options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK (BSD)
-            #[cfg(not(any(
-                target_os = "macos",
-                target_os = "freebsd",
-                target_os = "netbsd",
-                target_os = "openbsd",
-                target_os = "dragonfly"
-            )))]
-            options.custom_flags(0o400_000 | 0o4_000); // O_NOFOLLOW | O_NONBLOCK (Linux)
-        }
-        let file = options
-            .open(path)
+        let file = open_regular_nofollow(path)
             .map_err(|e| ManifestError::Io(format!("{}: {e}", path.display())))?;
-        match file.metadata() {
-            Ok(meta) if meta.is_file() => {}
-            _ => {
-                return Err(ManifestError::Io(format!(
-                    "{}: not a regular file (FIFO/device/directory refused)",
-                    path.display()
-                )))
-            }
-        }
         let mut buf = Vec::new();
         file.take((MAX_MANIFEST_BYTES + 1) as u64)
             .read_to_end(&mut buf)
@@ -2939,45 +2941,129 @@ impl UpdateOffer {
     }
 }
 
+/// ASCII-folded app-id ordering, matching
+/// `eq_ignore_ascii_case` identity without allocating a
+/// lowercased key per row.
+fn cmp_ascii_folded(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+/// Manifest entry indices sorted by ASCII-folded app id, so
+/// repeated lookups binary-search instead of rescanning
+/// every entry per installed row (`Manifest::entry` is a
+/// linear scan; a validated manifest caps entries at 1024,
+/// but these functions do not validate and `installed` has
+/// no cap at this layer).
+fn manifest_order(manifest: &Manifest) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..manifest.entries.len()).collect();
+    order.sort_by(|&a, &b| {
+        cmp_ascii_folded(&manifest.entries[a].app_id, &manifest.entries[b].app_id)
+    });
+    order
+}
+
+/// The unique manifest entry for `app_id` under
+/// [`manifest_order`], with `Manifest::entry` semantics: a
+/// case-variant duplicate is ambiguous and finds none.
+fn manifest_entry_in_order<'m>(
+    manifest: &'m Manifest,
+    order: &[usize],
+    app_id: &str,
+) -> Option<&'m ManifestEntry> {
+    let at = order
+        .binary_search_by(|&i| cmp_ascii_folded(&manifest.entries[i].app_id, app_id))
+        .ok()?;
+    let duplicated = [at.checked_sub(1), at.checked_add(1)]
+        .into_iter()
+        .flatten()
+        .filter_map(|j| order.get(j))
+        .any(|&i| manifest.entries[i].app_id.eq_ignore_ascii_case(app_id));
+    if duplicated {
+        None
+    } else {
+        Some(&manifest.entries[order[at]])
+    }
+}
+
+/// Installed-row indices sorted by ASCII-folded app id
+/// (input order breaking ties), for repeated first-match
+/// lookups against a caller-sized installed set.
+pub(crate) fn folded_installed_order(installed: &[(String, Version)]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..installed.len()).collect();
+    order.sort_by(|&a, &b| cmp_ascii_folded(&installed[a].0, &installed[b].0).then(a.cmp(&b)));
+    order
+}
+
+/// First installed version for `app_id` (ASCII
+/// case-insensitive), exactly the row a linear `find`
+/// returns, via [`folded_installed_order`].
+pub(crate) fn installed_first_match<'a>(
+    installed: &'a [(String, Version)],
+    order: &[usize],
+    app_id: &str,
+) -> Option<&'a Version> {
+    let at = order.partition_point(|&i| {
+        cmp_ascii_folded(&installed[i].0, app_id) == std::cmp::Ordering::Less
+    });
+    let &i = order.get(at)?;
+    installed[i]
+        .0
+        .eq_ignore_ascii_case(app_id)
+        .then(|| &installed[i].1)
+}
+
 /// Compare installed versions against a verified manifest. Only
 /// strictly newer versions are offered (downgrades and same-version
 /// entries are ignored); manifest entries for apps that are not
 /// installed are not updates and are skipped.
 pub fn check_updates(installed: &[(String, Version)], manifest: &Manifest) -> Vec<UpdateOffer> {
+    // Both inputs are caller-sized here (a validated manifest
+    // caps entries at 1024, but this function does not
+    // validate, and `installed` has no cap at this layer), so
+    // the old shape was quadratic three ways: a `seen` Vec
+    // linearly probed (with a fresh lowercase allocation)
+    // twice per installed row, an `offers` scan per row, and
+    // `Manifest::entry` rescanning every manifest entry per
+    // row. Sorting borrowed indices by ASCII-folded app id
+    // makes grouping and lookup O((n + m) log (n + m)) with
+    // no per-row allocation. Semantics are preserved
+    // exactly: app identity is ASCII case-insensitive, the
+    // first row per app (by input order) supplies the
+    // spelling and version, rows disagreeing on the version
+    // are ambiguous and yield no offer, an ambiguous
+    // (case-variant duplicated) manifest entry yields none,
+    // and offers are sorted by app id as before (offer ids
+    // are unique case-insensitively, so generation order
+    // cannot affect the sorted result).
+    let order = manifest_order(manifest);
+    let manifest_entry = |app_id: &str| manifest_entry_in_order(manifest, &order, app_id);
+    let mut installed_order: Vec<usize> = (0..installed.len()).collect();
+    installed_order
+        .sort_by(|&a, &b| cmp_ascii_folded(&installed[a].0, &installed[b].0).then(a.cmp(&b)));
     let mut offers = Vec::new();
-    // Case-insensitive identity: duplicate installed rows
-    // for one app yield one offer, and rows that disagree
-    // on the installed version are ambiguous facts that
-    // yield none (never a guess at which build is live).
-    let mut seen: Vec<(String, Version, bool)> = Vec::new();
-    for (app_id, version) in installed {
-        let key = app_id.to_ascii_lowercase();
-        if let Some((_, first, ambiguous)) = seen.iter_mut().find(|(k, _, _)| *k == key) {
-            if first != version {
-                *ambiguous = true;
-            }
-            continue;
-        }
-        seen.push((key, version.clone(), false));
-    }
-    for (app_id, version) in installed {
-        let key = app_id.to_ascii_lowercase();
-        let Some((_, first, ambiguous)) = seen.iter().find(|(k, _, _)| *k == key) else {
-            continue;
-        };
-        if *ambiguous || first != version {
-            continue;
-        }
-        // Only the first row per app reaches here; later
-        // identical rows were folded above, so mark the
-        // app consumed by clearing via offers check below.
-        if offers
-            .iter()
-            .any(|o: &UpdateOffer| o.app_id.eq_ignore_ascii_case(app_id))
+    let mut group_start = 0;
+    while group_start < installed_order.len() {
+        let first = installed_order[group_start];
+        let (app_id, version) = &installed[first];
+        let mut group_end = group_start + 1;
+        let mut ambiguous = false;
+        while group_end < installed_order.len()
+            && installed[installed_order[group_end]]
+                .0
+                .eq_ignore_ascii_case(app_id)
         {
+            if installed[installed_order[group_end]].1 != *version {
+                ambiguous = true;
+            }
+            group_end += 1;
+        }
+        group_start = group_end;
+        if ambiguous {
             continue;
         }
-        if let Some(entry) = manifest.entry(app_id) {
+        if let Some(entry) = manifest_entry(app_id) {
             // A yanked offered version is never an update,
             // however new: the publisher pulled that build.
             if entry.version > *version && !entry.offered_revoked() {
@@ -3023,9 +3109,19 @@ pub fn revoked_installed(
     installed: &[(String, Version)],
     manifest: &Manifest,
 ) -> Vec<RevokedInstalled> {
+    // Same caller-sized-input discipline as
+    // `check_updates`: binary-search a sorted manifest
+    // index instead of rescanning every manifest entry
+    // per installed row. Semantics are unchanged: every
+    // installed row is judged on its own (duplicates each
+    // name their yank, unlike `check_updates` grouping),
+    // an ambiguous case-variant-duplicated manifest entry
+    // finds none, and the stable sort by app id keeps
+    // input order among equal ids.
+    let order = manifest_order(manifest);
     let mut out = Vec::new();
     for (app_id, version) in installed {
-        if let Some(entry) = manifest.entry(app_id) {
+        if let Some(entry) = manifest_entry_in_order(manifest, &order, app_id) {
             if let Some(r) = entry.revocation(version) {
                 out.push(RevokedInstalled {
                     app_id: app_id.clone(),
@@ -3079,6 +3175,41 @@ pub fn apply_update_offers(store: &mut Store, offers: &[UpdateOffer], known_ids:
 /// resulting `source_label`.
 pub fn merge_remote_catalog(base: &Catalog, manifest: &Manifest, source_label: &str) -> Catalog {
     let mut apps = base.apps.clone();
+    // Folded-id index over the growing catalog: `Some(i)`
+    // is the unique app with that ASCII-folded id, `None`
+    // an ambiguous case-variant duplicate pair (or worse)
+    // that merges into neither. The old shape counted
+    // matches over the whole catalog and then rescanned
+    // for the match, per manifest entry -- quadratic in
+    // caller-sized base + manifest, since neither is
+    // validated here. Newly pushed apps join the index,
+    // so a later manifest entry for the same app merges
+    // into the pushed row exactly as the rescan found it.
+    let mut index: std::collections::HashMap<String, Option<usize>> =
+        std::collections::HashMap::with_capacity(apps.len());
+    for (i, app) in apps.iter().enumerate() {
+        match index.entry(app.id.to_ascii_lowercase()) {
+            std::collections::hash_map::Entry::Occupied(mut slot) => *slot.get_mut() = None,
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Some(i));
+            }
+        }
+    }
+    // Release-note versions already present, per app,
+    // seeded lazily on the first note merge for that app:
+    // repeated merges into one app otherwise rescanned a
+    // note list that grows with every merged version.
+    let mut note_versions: std::collections::HashMap<usize, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    // Notes merged into an existing app, in merge order,
+    // applied as one prepend per app after the loop:
+    // inserting each at index 0 memmoved the whole note
+    // list per merged version (quadratic when one app
+    // merges many versions). Final order is the old one:
+    // latest merged note first, then earlier merged
+    // notes, then the notes the app already carried.
+    let mut pending_notes: std::collections::HashMap<usize, Vec<ReleaseNote>> =
+        std::collections::HashMap::new();
     for entry in &manifest.entries {
         // Never present a yanked build as the catalog version
         // or flip a planned app to available on its strength.
@@ -3100,17 +3231,14 @@ pub fn merge_remote_catalog(base: &Catalog, manifest: &Manifest, source_label: &
         // installed record's downgrade protection. An
         // ambiguous catalog (case-variant duplicates) merges
         // into neither.
-        let matches = apps
-            .iter()
-            .filter(|a| a.id.eq_ignore_ascii_case(&entry.app_id))
-            .count();
-        if matches > 1 {
-            continue;
-        }
-        if let Some(app) = apps
-            .iter_mut()
-            .find(|a| a.id.eq_ignore_ascii_case(&entry.app_id))
-        {
+        let key = entry.app_id.to_ascii_lowercase();
+        let existing = match index.get(&key) {
+            Some(None) => continue,
+            Some(Some(i)) => Some(*i),
+            None => None,
+        };
+        if let Some(i) = existing {
+            let app = &mut apps[i];
             let newer = app.version.as_ref().is_none_or(|v| entry.version >= *v);
             if newer {
                 app.version = Some(entry.version.clone());
@@ -3119,8 +3247,16 @@ pub fn merge_remote_catalog(base: &Catalog, manifest: &Manifest, source_label: &
                 // release, whatever the local preview label said.
                 app.availability = Availability::Available;
                 if let Some(note) = note {
-                    if !app.release_notes.iter().any(|n| n.version == note.version) {
-                        app.release_notes.insert(0, note);
+                    let seen = note_versions.entry(i).or_insert_with(|| {
+                        apps[i]
+                            .release_notes
+                            .iter()
+                            .map(|n| n.version.clone())
+                            .collect()
+                    });
+                    if !seen.contains(&note.version) {
+                        seen.insert(note.version.clone());
+                        pending_notes.entry(i).or_default().push(note);
                     }
                 }
             }
@@ -3152,7 +3288,13 @@ pub fn merge_remote_catalog(base: &Catalog, manifest: &Manifest, source_label: &
                 platforms: vec![],
                 release_notes: note.into_iter().collect(),
             });
+            index.insert(key, Some(apps.len() - 1));
         }
+    }
+    for (i, mut notes) in pending_notes {
+        notes.reverse();
+        notes.extend(std::mem::take(&mut apps[i].release_notes));
+        apps[i].release_notes = notes;
     }
     Catalog {
         apps,
@@ -3203,13 +3345,7 @@ pub fn generated_at_epoch(generated_at: &str) -> Option<i64> {
     {
         return None;
     }
-    let y_adj = if m <= 2 { y - 1 } else { y };
-    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
-    let yoe = y_adj - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
+    let days = foundation::time::days_from_civil(y, m as u32, d as u32);
     Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
 }
 
@@ -3361,11 +3497,7 @@ pub fn key_fingerprint(public_key: &[u8; 32]) -> String {
 // ------------------------------------------------------------------ helpers
 
 pub fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
+    foundation::text::hex_encode(bytes)
 }
 
 pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
@@ -3443,40 +3575,6 @@ pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
     png_chunk(&mut png, b"IDAT", &zlib);
     png_chunk(&mut png, b"IEND", &[]);
     png
-}
-
-fn png_chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    png.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    png.extend_from_slice(kind);
-    png.extend_from_slice(data);
-    let mut crc_input = Vec::with_capacity(4 + data.len());
-    crc_input.extend_from_slice(kind);
-    crc_input.extend_from_slice(data);
-    png.extend_from_slice(&crc32(&crc_input).to_be_bytes());
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for &byte in data {
-        a = (a + byte as u32) % 65521;
-        b = (b + a) % 65521;
-    }
-    (b << 16) | a
 }
 
 // -------------------------------------------------------------------- tests
@@ -4670,6 +4768,617 @@ mod tests {
     }
 
     #[test]
+    fn check_updates_matches_naive_reference_and_scales() {
+        // Naive reference: the pre-index algorithm verbatim in
+        // shape (seen-Vec probes, offers scan, linear
+        // `Manifest::entry`), so equivalence is pinned against
+        // the old semantics, not the new code's own logic.
+        fn naive(installed: &[(String, Version)], manifest: &Manifest) -> Vec<UpdateOffer> {
+            let mut offers = Vec::new();
+            let mut seen: Vec<(String, Version, bool)> = Vec::new();
+            for (app_id, version) in installed {
+                let key = app_id.to_ascii_lowercase();
+                if let Some((_, first, ambiguous)) = seen.iter_mut().find(|(k, _, _)| *k == key) {
+                    if first != version {
+                        *ambiguous = true;
+                    }
+                    continue;
+                }
+                seen.push((key, version.clone(), false));
+            }
+            for (app_id, version) in installed {
+                let key = app_id.to_ascii_lowercase();
+                let Some((_, first, ambiguous)) = seen.iter().find(|(k, _, _)| *k == key) else {
+                    continue;
+                };
+                if *ambiguous || first != version {
+                    continue;
+                }
+                if offers
+                    .iter()
+                    .any(|o: &UpdateOffer| o.app_id.eq_ignore_ascii_case(app_id))
+                {
+                    continue;
+                }
+                if let Some(entry) = manifest.entry(app_id) {
+                    if entry.version > *version && !entry.offered_revoked() {
+                        offers.push(UpdateOffer {
+                            app_id: app_id.clone(),
+                            installed: version.clone(),
+                            available: entry.version.clone(),
+                            size_bytes: entry.size_bytes,
+                            release_notes: entry.release_notes.clone(),
+                            delta_size_bytes: entry
+                                .deltas
+                                .iter()
+                                .filter(|d| &d.from_version == version)
+                                .map(|d| d.size_bytes)
+                                .filter(|n| delta::is_worthwhile(*n, entry.size_bytes))
+                                .min(),
+                            security_floor: entry.security_floor.clone(),
+                            installed_revocation: entry
+                                .revocation(version)
+                                .map(|r| r.reason.clone()),
+                        });
+                    }
+                }
+            }
+            offers.sort_by(|a, b| a.app_id.cmp(&b.app_id));
+            offers
+        }
+        fn entry(app_id: &str, version: &str) -> ManifestEntry {
+            ManifestEntry {
+                app_id: app_id.into(),
+                version: v(version),
+                size_bytes: 100_000,
+                sha256_hex: "a".repeat(64),
+                url: "artifacts/x.zip".into(),
+                release_notes: format!("notes for {app_id}"),
+                deltas: Vec::new(),
+                security_floor: None,
+                revoked: Vec::new(),
+                depends_on: Vec::new(),
+                conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
+            }
+        }
+        let mut m = demo_manifest();
+        m.entries = vec![
+            entry("com.example.Alpha", "2.0.0"),
+            entry("com.example.beta", "1.0.0"),
+            entry("COM.EXAMPLE.BETA", "3.0.0"), // ambiguous manifest pair
+            entry("com.example.gamma", "1.5.0"),
+            entry("com.example.delta", "0.9.0"),
+        ];
+        m.entries[0].deltas.push(DeltaEntry {
+            from_version: v("1.0.0"),
+            from_sha256_hex: "c".repeat(64),
+            size_bytes: 4_096,
+            sha256_hex: "d".repeat(64),
+            url: "artifacts/alpha.crabdlt".into(),
+        });
+        m.entries[0].revoked.push(RevokedVersion {
+            version: v("1.0.0"),
+            reason: "yanked".into(),
+        });
+        m.entries[3].revoked.push(RevokedVersion {
+            version: v("1.5.0"),
+            reason: "offer yanked".into(),
+        });
+        let cases: Vec<Vec<(String, Version)>> = vec![
+            vec![],
+            // Case-variant duplicates, agreeing: one offer,
+            // first spelling wins.
+            vec![
+                ("COM.EXAMPLE.ALPHA".into(), v("1.0.0")),
+                ("com.example.alpha".into(), v("1.0")),
+                ("com.example.Alpha".into(), v("1.0.0")),
+            ],
+            // Disagreeing duplicates (incl. semantic-equal
+            // spelling first): ambiguous, no offer.
+            vec![
+                ("com.example.alpha".into(), v("1.0")),
+                ("COM.EXAMPLE.ALPHA".into(), v("1.0.1")),
+            ],
+            vec![
+                ("com.example.alpha".into(), v("1.0.1")),
+                ("com.example.alpha".into(), v("1.0.1")),
+                ("com.example.alpha".into(), v("1.0.0")),
+            ],
+            // Ambiguous manifest entry, yanked offer,
+            // downgrade, unknown app, and a plain offer
+            // interleaved out of sorted order.
+            vec![
+                ("com.example.beta".into(), v("0.1.0")),
+                ("com.example.gamma".into(), v("1.0.0")),
+                ("com.example.delta".into(), v("1.0.0")),
+                ("com.example.unknown".into(), v("1.0.0")),
+                ("com.example.alpha".into(), v("1.0.0")),
+            ],
+            // Non-ASCII ids fold ASCII-only, never Unicode.
+            vec![
+                ("com.example.\u{130}stanbul".into(), v("1.0.0")),
+                ("com.example.alpha".into(), v("2.0.0")),
+            ],
+        ];
+        for installed in &cases {
+            assert_eq!(
+                check_updates(installed, &m),
+                naive(installed, &m),
+                "{installed:?}"
+            );
+        }
+        // Large N: 20,000 installed rows (half case-variant
+        // duplicates, a slice ambiguous) against 5,000
+        // manifest entries. The old shape probed ~10^8 rows
+        // here; the indexed one returns promptly. Exact
+        // expected shape is asserted, not just completion.
+        let mut big = demo_manifest();
+        big.entries = (0..5_000)
+            .map(|i| entry(&format!("com.example.app{i:05}"), "2.0.0"))
+            .collect();
+        let mut installed: Vec<(String, Version)> = Vec::new();
+        for i in 0..10_000 {
+            installed.push((format!("com.example.app{:05}", i % 5_000), v("1.0.0")));
+            installed.push((format!("COM.EXAMPLE.APP{:05}", i % 5_000), v("1.0.0")));
+        }
+        // Make app00042 ambiguous and app00043 already current.
+        installed.push(("com.example.app00042".into(), v("1.0.1")));
+        installed.retain(|(id, _)| !id.eq_ignore_ascii_case("com.example.app00043"));
+        installed.push(("com.example.app00043".into(), v("2.0.0")));
+        let offers = check_updates(&installed, &big);
+        assert_eq!(offers.len(), 5_000 - 2);
+        assert!(offers.iter().all(|o| o.available == v("2.0.0")));
+        assert!(!offers
+            .iter()
+            .any(|o| o.app_id.eq_ignore_ascii_case("com.example.app00042")));
+        assert!(!offers
+            .iter()
+            .any(|o| o.app_id.eq_ignore_ascii_case("com.example.app00043")));
+        assert!(offers.windows(2).all(|w| w[0].app_id < w[1].app_id));
+        // First spelling wins at scale too.
+        assert_eq!(offers[0].app_id, "com.example.app00000");
+    }
+
+    fn scan_app(id: &str, name: &str, description: &str, category: Category) -> AppEntry {
+        AppEntry {
+            id: id.into(),
+            name: name.into(),
+            tagline: "tag".into(),
+            description: description.into(),
+            category,
+            version: Some(v("1.0.0")),
+            size_bytes: None,
+            publisher: "Pub".into(),
+            license: "MIT".into(),
+            availability: Availability::Preview,
+            platforms: vec![],
+            release_notes: Vec::new(),
+        }
+    }
+
+    fn scan_manifest_entry(app_id: &str, version: &str) -> ManifestEntry {
+        ManifestEntry {
+            app_id: app_id.into(),
+            version: v(version),
+            size_bytes: 100,
+            sha256_hex: "a".repeat(64),
+            url: "artifacts/x.zip".into(),
+            release_notes: String::new(),
+            deltas: Vec::new(),
+            security_floor: None,
+            revoked: Vec::new(),
+            depends_on: Vec::new(),
+            conflicts_with: Vec::new(),
+            range_relations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn catalog_search_matches_naive_reference_and_scales() {
+        // Naive reference: the pre-buffer algorithm
+        // verbatim in shape (fresh format + whole-string
+        // lowercase per app, no token dedup).
+        fn naive<'a>(
+            catalog: &'a Catalog,
+            query: &str,
+            category: Option<Category>,
+        ) -> Vec<&'a str> {
+            let tokens: Vec<String> = query
+                .split_whitespace()
+                .take(16)
+                .map(|t| t.to_lowercase())
+                .collect();
+            catalog
+                .apps
+                .iter()
+                .filter(|a| category.is_none_or(|c| a.category == c))
+                .filter(|a| {
+                    if tokens.is_empty() {
+                        return true;
+                    }
+                    let haystack = format!(
+                        "{} {} {} {} {} {}",
+                        a.name,
+                        a.tagline,
+                        a.description,
+                        a.category.label(),
+                        a.publisher,
+                        a.id
+                    )
+                    .to_lowercase();
+                    tokens.iter().all(|t| haystack.contains(t))
+                })
+                .map(|a| a.id.as_str())
+                .collect()
+        }
+        let catalog = Catalog {
+            apps: vec![
+                scan_app(
+                    "com.example.alpha",
+                    "Alpha Tools",
+                    "w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15",
+                    Category::System,
+                ),
+                // Final-sigma and dotted-capital-I folding
+                // must keep whole-string semantics.
+                scan_app(
+                    "com.example.greek",
+                    "\u{39f}\u{394}\u{39f}\u{3a3}",
+                    "\u{130}STANBUL guide",
+                    Category::Files,
+                ),
+                scan_app(
+                    "com.example.beta",
+                    "Beta",
+                    "alpha beta gamma",
+                    Category::System,
+                ),
+            ],
+            source_label: "test".into(),
+        };
+        let queries = [
+            "",
+            "alpha",
+            "ALPHA alpha Alpha",
+            "alpha beta",
+            "alpha missing",
+            // 16 tokens match; the 17th is past the cap.
+            "w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 missing",
+            // Duplicates consume cap slots before dedup:
+            // 16 alphas, then a 17th token that is ignored.
+            "alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha missing",
+            // ...but a missing 16th token still refuses.
+            "alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha missing",
+            "\u{3bf}\u{3b4}\u{3bf}\u{3c2}",
+            "\u{3bf}\u{3b4}\u{3bf}\u{3c3}",
+            "\u{130}stanbul",
+            "i\u{307}stanbul",
+            "system pub",
+            "com.example.beta",
+        ];
+        for query in queries {
+            for category in [None, Some(Category::System), Some(Category::Files)] {
+                let got: Vec<&str> = catalog
+                    .search(query, category)
+                    .iter()
+                    .map(|a| a.id.as_str())
+                    .collect();
+                assert_eq!(
+                    got,
+                    naive(&catalog, query, category),
+                    "{query:?} {category:?}"
+                );
+            }
+        }
+        // Large N: 20,000 apps, a repeated-token query.
+        let big = Catalog {
+            apps: (0..20_000)
+                .map(|i| {
+                    scan_app(
+                        &format!("com.example.app{i:05}"),
+                        "App",
+                        if i % 1_000 == 0 {
+                            "common special"
+                        } else {
+                            "common plain"
+                        },
+                        Category::Suite,
+                    )
+                })
+                .collect(),
+            source_label: "test".into(),
+        };
+        assert_eq!(big.search("common common special", None).len(), 20);
+        assert_eq!(big.search("common", None).len(), 20_000);
+        assert!(big.search("common missing", None).is_empty());
+    }
+
+    #[test]
+    fn revoked_installed_matches_naive_reference_and_scales() {
+        fn naive(installed: &[(String, Version)], manifest: &Manifest) -> Vec<RevokedInstalled> {
+            let mut out = Vec::new();
+            for (app_id, version) in installed {
+                if let Some(entry) = manifest.entry(app_id) {
+                    if let Some(r) = entry.revocation(version) {
+                        out.push(RevokedInstalled {
+                            app_id: app_id.clone(),
+                            installed: version.clone(),
+                            reason: r.reason.clone(),
+                            replacement: (entry.version > *version && !entry.offered_revoked())
+                                .then(|| entry.version.clone()),
+                        });
+                    }
+                }
+            }
+            out.sort_by(|a, b| a.app_id.cmp(&b.app_id));
+            out
+        }
+        let mut m = demo_manifest();
+        let mut alpha = scan_manifest_entry("com.example.Alpha", "2.0.0");
+        alpha.revoked = vec![
+            RevokedVersion {
+                version: v("1.0.0"),
+                reason: "alpha one".into(),
+            },
+            RevokedVersion {
+                version: v("1.1.0"),
+                reason: "alpha two".into(),
+            },
+        ];
+        let mut yanked_offer = scan_manifest_entry("com.example.gamma", "1.5.0");
+        yanked_offer.revoked = vec![
+            RevokedVersion {
+                version: v("1.0.0"),
+                reason: "gamma old".into(),
+            },
+            RevokedVersion {
+                version: v("1.5.0"),
+                reason: "gamma offer".into(),
+            },
+        ];
+        m.entries = vec![
+            alpha,
+            scan_manifest_entry("com.example.beta", "1.0.0"),
+            scan_manifest_entry("COM.EXAMPLE.BETA", "3.0.0"),
+            yanked_offer,
+        ];
+        // Ambiguous manifest pair: even a revoked-looking
+        // install finds no entry.
+        m.entries[1].revoked.push(RevokedVersion {
+            version: v("0.9.0"),
+            reason: "beta yank".into(),
+        });
+        let cases: Vec<Vec<(String, Version)>> = vec![
+            vec![],
+            vec![
+                ("com.example.alpha".into(), v("1.0.0")),
+                ("COM.EXAMPLE.ALPHA".into(), v("1.1.0")),
+                // Exact duplicate row: named again, stable
+                // order among equal ids.
+                ("com.example.alpha".into(), v("1.1.0")),
+                ("com.example.alpha".into(), v("1.0.0")),
+                ("com.example.beta".into(), v("0.9.0")),
+                ("com.example.gamma".into(), v("1.0.0")),
+                ("com.example.gamma".into(), v("1.5.0")),
+                ("com.example.unknown".into(), v("1.0.0")),
+                ("com.example.alpha".into(), v("1.2.0")),
+            ],
+        ];
+        for installed in &cases {
+            assert_eq!(revoked_installed(installed, &m), naive(installed, &m));
+        }
+        let named = revoked_installed(&cases[1], &m);
+        assert_eq!(named.len(), 6);
+        assert!(named
+            .iter()
+            .filter(|n| n.app_id == "com.example.alpha")
+            .map(|n| n.reason.as_str())
+            .eq(["alpha one", "alpha two", "alpha one"]));
+        // Large N: 20,000 installed rows against 5,000
+        // manifest entries, every row yanked.
+        let mut big = demo_manifest();
+        big.entries = (0..5_000)
+            .map(|i| {
+                let mut e = scan_manifest_entry(&format!("com.example.app{i:05}"), "2.0.0");
+                e.revoked.push(RevokedVersion {
+                    version: v("1.0.0"),
+                    reason: "yanked".into(),
+                });
+                e
+            })
+            .collect();
+        let installed: Vec<(String, Version)> = (0..20_000)
+            .map(|i| (format!("COM.EXAMPLE.APP{:05}", i % 5_000), v("1.0.0")))
+            .collect();
+        let named = revoked_installed(&installed, &big);
+        assert_eq!(named.len(), 20_000);
+        assert!(named.iter().all(|n| n.replacement == Some(v("2.0.0"))));
+        assert!(named.windows(2).all(|w| w[0].app_id <= w[1].app_id));
+    }
+
+    #[test]
+    fn merge_remote_catalog_indexed_semantics_and_scales() {
+        let mut planned = scan_app("com.example.planned", "Planned", "later", Category::Suite);
+        planned.version = None;
+        planned.availability = Availability::Planned;
+        let base = Catalog {
+            apps: vec![
+                scan_app("com.example.alpha", "Alpha", "a", Category::System),
+                scan_app("com.example.dup", "Dup One", "d", Category::System),
+                scan_app("COM.EXAMPLE.DUP", "Dup Two", "d", Category::System),
+                planned,
+            ],
+            source_label: "base".into(),
+        };
+        let mut m = demo_manifest();
+        let note = |e: &mut ManifestEntry, text: &str| e.release_notes = text.into();
+        let mut entries = Vec::new();
+        // Case-variant merge into the unique alpha.
+        let mut e = scan_manifest_entry("COM.EXAMPLE.ALPHA", "2.0.0");
+        e.size_bytes = 200;
+        note(&mut e, "alpha two");
+        entries.push(e);
+        // Same version again: size follows the later
+        // entry, the first note for the version is kept.
+        let mut e = scan_manifest_entry("com.example.alpha", "2.0.0");
+        e.size_bytes = 201;
+        note(&mut e, "alpha two rewritten");
+        entries.push(e);
+        // Older: no downgrade, no note.
+        let mut e = scan_manifest_entry("com.example.alpha", "1.5.0");
+        note(&mut e, "alpha old");
+        entries.push(e);
+        // Ambiguous base pair merges into neither and
+        // pushes no third row.
+        entries.push(scan_manifest_entry("com.example.dup", "9.0.0"));
+        // Planned app becomes available.
+        entries.push(scan_manifest_entry("com.example.planned", "0.5.0"));
+        // New app pushed, then a case-variant second entry
+        // merges into the pushed row instead of duplicating.
+        let mut e = scan_manifest_entry("com.example.new-tool", "1.0.0");
+        note(&mut e, "new one");
+        entries.push(e);
+        let mut e = scan_manifest_entry("COM.EXAMPLE.NEW-TOOL", "1.1.0");
+        e.size_bytes = 300;
+        note(&mut e, "new two");
+        entries.push(e);
+        // Yanked offer: never pushed, never merged.
+        let mut e = scan_manifest_entry("com.example.yanked", "1.0.0");
+        e.revoked.push(RevokedVersion {
+            version: v("1.0.0"),
+            reason: "bad".into(),
+        });
+        entries.push(e);
+        let mut e = scan_manifest_entry("com.example.alpha", "3.0.0");
+        e.revoked.push(RevokedVersion {
+            version: v("3.0.0"),
+            reason: "bad".into(),
+        });
+        entries.push(e);
+        m.entries = entries;
+        let merged = merge_remote_catalog(&base, &m, "Remote");
+        assert_eq!(merged.apps.len(), 5);
+        let alpha = merged.get("com.example.alpha").unwrap();
+        assert_eq!(alpha.version, Some(v("2.0.0")));
+        assert_eq!(alpha.size_bytes, Some(201));
+        assert_eq!(alpha.availability, Availability::Available);
+        assert_eq!(alpha.release_notes.len(), 1);
+        assert_eq!(alpha.release_notes[0].highlights, ["alpha two"]);
+        for id in ["com.example.dup", "COM.EXAMPLE.DUP"] {
+            let dup = merged.apps.iter().find(|a| a.id == id).unwrap();
+            assert_eq!(dup.version, Some(v("1.0.0")), "{id}");
+        }
+        let planned = merged.get("com.example.planned").unwrap();
+        assert_eq!(planned.version, Some(v("0.5.0")));
+        assert_eq!(planned.availability, Availability::Available);
+        let new_tool = merged.get("com.example.new-tool").unwrap();
+        assert_eq!(new_tool.version, Some(v("1.1.0")));
+        assert_eq!(new_tool.size_bytes, Some(300));
+        assert_eq!(
+            new_tool
+                .release_notes
+                .iter()
+                .map(|n| n.highlights[0].as_str())
+                .collect::<Vec<_>>(),
+            ["new two", "new one"]
+        );
+        assert!(merged.get("com.example.yanked").is_none());
+        // Large N: 5,000 base apps, 15,000 manifest
+        // entries (5,000 merges, 5,000 pushes, 5,000
+        // repeat merges whose notes dedup).
+        let base = Catalog {
+            apps: (0..5_000)
+                .map(|i| {
+                    scan_app(
+                        &format!("com.example.app{i:05}"),
+                        "App",
+                        "d",
+                        Category::Suite,
+                    )
+                })
+                .collect(),
+            source_label: "base".into(),
+        };
+        let mut m = demo_manifest();
+        m.entries = (0..5_000)
+            .map(|i| {
+                let mut e = scan_manifest_entry(&format!("com.example.app{i:05}"), "2.0.0");
+                e.release_notes = "two".into();
+                e
+            })
+            .chain(
+                (0..5_000)
+                    .map(|i| scan_manifest_entry(&format!("com.example.extra{i:05}"), "1.0.0")),
+            )
+            .chain((0..5_000).map(|i| {
+                let mut e = scan_manifest_entry(&format!("COM.EXAMPLE.APP{i:05}"), "2.0.0");
+                e.release_notes = "two again".into();
+                e
+            }))
+            .collect();
+        let merged = merge_remote_catalog(&base, &m, "Remote");
+        assert_eq!(merged.apps.len(), 10_000);
+        assert!(merged.apps[..5_000]
+            .iter()
+            .all(|a| a.version == Some(v("2.0.0")) && a.release_notes.len() == 1));
+        assert!(merged.apps[5_000..]
+            .iter()
+            .all(|a| a.version == Some(v("1.0.0"))));
+    }
+
+    #[test]
+    fn merge_remote_catalog_note_order_latest_first_over_existing() {
+        // Pinning for the deferred note prepend: several
+        // versions merging into one app land latest-first
+        // ahead of the notes it already carried, a repeated
+        // version keeps its first note, and a pushed app
+        // merged again orders the same way.
+        let mut alpha = scan_app("com.example.alpha", "Alpha", "a", Category::System);
+        alpha.release_notes = vec![ReleaseNote {
+            version: "1.0.0".into(),
+            date: "2026-01-01".into(),
+            highlights: vec!["alpha one".into()],
+        }];
+        let base = Catalog {
+            apps: vec![alpha],
+            source_label: "base".into(),
+        };
+        let mut m = demo_manifest();
+        let entry = |id: &str, version: &str, note: &str| {
+            let mut e = scan_manifest_entry(id, version);
+            e.release_notes = note.into();
+            e
+        };
+        m.entries = vec![
+            entry("com.example.alpha", "2.0.0", "alpha two"),
+            entry("com.example.new", "1.0.0", "new one"),
+            entry("com.example.alpha", "3.0.0", "alpha three"),
+            entry("com.example.alpha", "3.0.0", "alpha three rewritten"),
+            entry("com.example.new", "2.0.0", "new two"),
+            entry("com.example.new", "3.0.0", "new three"),
+        ];
+        let merged = merge_remote_catalog(&base, &m, "Remote");
+        let notes = |id: &str| {
+            merged
+                .get(id)
+                .unwrap()
+                .release_notes
+                .iter()
+                .map(|n| n.highlights[0].as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            notes("com.example.alpha"),
+            ["alpha three", "alpha two", "alpha one"]
+        );
+        assert_eq!(
+            notes("com.example.new"),
+            ["new three", "new two", "new one"]
+        );
+    }
+
+    #[test]
     fn local_manifest_file_roundtrip_and_tamper() {
         let pubkey = foundation::verify::ed25519_public_key(&TEST_SEED);
         let signed = SignedManifest::sign(demo_manifest(), &TEST_SEED).unwrap();
@@ -5054,5 +5763,249 @@ mod store3_tests {
         let mut w = Version::parse("1.2.3").unwrap();
         w.parts = [9, 9, 9];
         assert!(!w.is_canonical());
+    }
+}
+
+#[cfg(test)]
+mod chief1241_tests {
+    use super::*;
+
+    fn v(s: &str) -> Version {
+        Version::parse(s).unwrap()
+    }
+
+    fn manifest_entry(id: &str, version: &str) -> ManifestEntry {
+        ManifestEntry {
+            app_id: id.into(),
+            version: v(version),
+            size_bytes: 1_000,
+            sha256_hex: "a".repeat(64),
+            url: format!("https://example.invalid/{id}"),
+            release_notes: String::new(),
+            deltas: Vec::new(),
+            security_floor: None,
+            revoked: Vec::new(),
+            depends_on: Vec::new(),
+            conflicts_with: Vec::new(),
+            range_relations: Vec::new(),
+        }
+    }
+
+    fn manifest(entries: Vec<ManifestEntry>) -> Manifest {
+        Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-15T00:00:00Z".into(),
+            expires_at: None,
+            rollout_percent: None,
+            entries,
+        }
+    }
+
+    #[test]
+    fn chief1241_catalog_get_many_first_match_order_and_scale() {
+        // Large catalog with a duplicate id: first match
+        // wins, input order and duplicates are preserved,
+        // exact case-sensitive identity (as `get`), and
+        // the batch result equals per-id `get` exactly.
+        let mut apps: Vec<AppEntry> = (0..2_000)
+            .map(|i| {
+                entry(
+                    &format!("com.example.app{i:04}"),
+                    &format!("App {i}"),
+                    "",
+                    "",
+                    Category::Suite,
+                    Some("1.0.0"),
+                    Availability::Available,
+                    Vec::new(),
+                )
+            })
+            .collect();
+        apps.push(entry(
+            "com.example.app0007",
+            "Duplicate Seven",
+            "",
+            "",
+            Category::Suite,
+            Some("2.0.0"),
+            Availability::Available,
+            Vec::new(),
+        ));
+        let catalog = Catalog {
+            apps,
+            source_label: "test".into(),
+        };
+        let mut ids: Vec<String> = (0..2_000)
+            .rev()
+            .map(|i| format!("com.example.app{i:04}"))
+            .collect();
+        ids.push("com.example.app0007".into());
+        ids.push("COM.EXAMPLE.APP0007".into());
+        ids.push("com.example.missing".into());
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let batch = catalog.get_many(&id_refs);
+        let naive: Vec<Option<&AppEntry>> = id_refs.iter().map(|id| catalog.get(id)).collect();
+        assert_eq!(batch.len(), naive.len());
+        for (got, want) in batch.iter().zip(naive.iter()) {
+            assert_eq!(got.map(|a| a.name.as_str()), want.map(|a| a.name.as_str()));
+        }
+        assert_eq!(batch[2_000].unwrap().name, "App 7");
+        assert!(batch[2_001].is_none(), "case-sensitive, as get");
+        assert!(batch[2_002].is_none());
+        // Small-batch path agrees too.
+        assert_eq!(
+            catalog.get_many(&["com.example.app0007", "nope"])[0]
+                .unwrap()
+                .name,
+            "App 7"
+        );
+    }
+
+    #[test]
+    fn chief1241_manifest_entries_for_ambiguity_order_and_scale() {
+        // Case-variant duplicates are ambiguous (None),
+        // unique ids match case-insensitively, input
+        // order/duplicates preserved, batch equals
+        // per-id `entry` exactly at scale.
+        let mut entries: Vec<ManifestEntry> = (0..1_000)
+            .map(|i| manifest_entry(&format!("com.example.app{i:04}"), "1.0.0"))
+            .collect();
+        entries.push(manifest_entry("COM.EXAMPLE.APP0007", "2.0.0"));
+        let m = manifest(entries);
+        let mut ids: Vec<String> = (0..1_000)
+            .map(|i| format!("com.example.app{i:04}"))
+            .collect();
+        ids.push("Com.Example.App0008".into());
+        ids.push("com.example.missing".into());
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let batch = m.entries_for(&id_refs);
+        for (id, got) in id_refs.iter().zip(batch.iter()) {
+            assert_eq!(
+                got.map(|e| e.version.raw.as_str()),
+                m.entry(id).map(|e| e.version.raw.as_str()),
+                "{id}"
+            );
+        }
+        assert!(batch[7].is_none(), "ambiguous case-variant duplicate");
+        assert_eq!(batch[1_000].unwrap().app_id, "com.example.app0008");
+        assert!(batch[1_001].is_none());
+    }
+
+    #[test]
+    fn chief1241_revocation_and_delta_first_usable_match() {
+        // Unsorted, hand-built duplicate lists: the
+        // bounded linear scans keep first-match /
+        // first-usable-match semantics a binary search
+        // over an assumed-sorted list would break.
+        let mut e = manifest_entry("com.example.app", "3.0.0");
+        e.revoked = vec![
+            RevokedVersion {
+                version: v("2.0.0"),
+                reason: "first".into(),
+            },
+            RevokedVersion {
+                version: v("1.0.0"),
+                reason: "older".into(),
+            },
+            RevokedVersion {
+                version: v("2.0"),
+                reason: "second".into(),
+            },
+        ];
+        assert_eq!(e.revocation(&v("2.0.0")).unwrap().reason, "first");
+        assert_eq!(e.revocation(&v("1.0.0")).unwrap().reason, "older");
+        assert!(e.revocation(&v("3.0.0")).is_none());
+
+        let delta = |from: &str, from_hash: &str, size: u64, url: &str| DeltaEntry {
+            from_version: v(from),
+            from_sha256_hex: from_hash.into(),
+            size_bytes: size,
+            sha256_hex: "b".repeat(64),
+            url: url.into(),
+        };
+        e.deltas = vec![
+            // Hash mismatch: skipped, not terminal.
+            delta(
+                "2.0.0",
+                &"c".repeat(64),
+                10,
+                "https://example.invalid/wrong",
+            ),
+            // Not worthwhile (not smaller): skipped.
+            delta(
+                "2.0.0",
+                &"d".repeat(64),
+                1_000,
+                "https://example.invalid/big",
+            ),
+            delta("2.0.0", &"d".repeat(64), 10, "https://example.invalid/good"),
+            delta(
+                "1.0.0",
+                &"d".repeat(64),
+                10,
+                "https://example.invalid/older",
+            ),
+        ];
+        let got = e.delta_for(&v("2.0.0"), &"D".repeat(64)).unwrap();
+        assert_eq!(got.url, "https://example.invalid/good");
+        assert!(e.delta_for(&v("2.0.0"), &"e".repeat(64)).is_none());
+    }
+
+    #[test]
+    fn chief1241_validate_duplicate_sets_keep_error_order() {
+        // Semantic-version duplicates (1.2 == 1.2.0) and
+        // case-insensitive relation duplicates still
+        // refuse with the same messages, at the cap.
+        let mut e = manifest_entry("com.example.app", "3.0.0");
+        e.revoked = (0..64)
+            .map(|i| RevokedVersion {
+                version: v(&format!("1.0.{i}")),
+                reason: "yanked".into(),
+            })
+            .collect();
+        assert!(manifest(vec![e.clone()]).validate().is_ok());
+        e.revoked.push(RevokedVersion {
+            version: v("1.0.0"),
+            reason: "again".into(),
+        });
+        // Over the 64 cap refuses before duplicate naming.
+        let err = manifest(vec![e.clone()]).validate().unwrap_err();
+        assert!(err.to_string().contains("too many revoked"), "{err}");
+        e.revoked.truncate(64);
+        e.revoked[63].version = v("1.0");
+        let err = manifest(vec![e.clone()]).validate().unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate revoked version 1.0"),
+            "{err}"
+        );
+
+        let mut e = manifest_entry("com.example.app", "3.0.0");
+        e.depends_on = vec![
+            deps::Dependency {
+                app_id: "com.example.lib".into(),
+                min_version: None,
+            },
+            deps::Dependency {
+                app_id: "COM.EXAMPLE.LIB".into(),
+                min_version: None,
+            },
+        ];
+        let err = manifest(vec![e]).validate().unwrap_err();
+        assert!(err.to_string().contains("duplicate dependency"), "{err}");
+
+        // Depends+conflicts on one target names that
+        // clash before any duplicate-conflict naming.
+        let mut e = manifest_entry("com.example.app", "3.0.0");
+        e.depends_on = vec![deps::Dependency {
+            app_id: "com.example.lib".into(),
+            min_version: None,
+        }];
+        e.conflicts_with = vec!["COM.EXAMPLE.LIB".into(), "com.example.lib".into()];
+        let err = manifest(vec![e]).validate().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("both depends on and conflicts with"),
+            "{err}"
+        );
     }
 }

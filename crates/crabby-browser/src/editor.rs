@@ -172,13 +172,15 @@ impl ChromeEditor {
     /// (group editor) focus stays put.
     pub fn focus_next(&mut self) {
         if !self.fields.is_empty() {
-            self.focus = (self.focus + 1) % self.fields.len();
+            self.focus = self.focus.saturating_add(1) % self.fields.len(); // chief1111
         }
     }
 
     pub fn focus_prev(&mut self) {
         if !self.fields.is_empty() {
-            self.focus = (self.focus + self.fields.len() - 1) % self.fields.len();
+            self.focus =
+                (self.focus % self.fields.len() + self.fields.len() - 1) % self.fields.len();
+            // chief1111
         }
     }
 

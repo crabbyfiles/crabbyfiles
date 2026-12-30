@@ -35,7 +35,7 @@
 
 use crate::table::{gpt_type_name, mbr_type_name, GptGeometry, PartitionTable, TablePartition};
 use crate::{human_bytes, Disk, DESTRUCTIVE_ACTIONS_ENABLED};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Default partition alignment: 1 MiB, the convention used by
 /// fdisk/parted/Windows for SSDs and Advanced Format disks.
@@ -184,6 +184,40 @@ pub fn alignment_sectors(sector_size: u64, alignment_bytes: u64) -> u64 {
     (alignment_bytes / sector_size).max(1)
 }
 
+/// Cap and strip control/format-spoof characters from an
+/// untrusted string before it rides into a plan message, preview
+/// label or cross-check report. A partition/disk name is an
+/// identity a human reads back at confirmation time: a newline,
+/// ANSI escape or bidi override in it must not spoof that
+/// confirmation, and a hostile megabyte-long name must not mint
+/// a megabyte-long plan. Redaction runs on a scan window past
+/// the 64-char cap before capping: sanitising/capping first
+/// leaked the prefix of a secret straddling the cap into the
+/// plan message.
+fn display_clean(s: &str) -> String {
+    display_clean_wide(s, 64)
+}
+
+/// [`display_clean`] with a wider cap, for a joined label /
+/// summary: redacting the joined text once (rather than each
+/// piece alone) is what catches a bare secret key in one piece
+/// whose credential-shaped value sits in the next piece
+/// (`#1 password (hunter2secret)`), while innocent joined
+/// labels (`#1 EFI System (Microsoft Basic Data)`) survive.
+/// Redaction still runs on a scan window past the cap before
+/// sanitising/capping, so no straddling secret prefix leaks.
+fn display_clean_wide(s: &str, cap_chars: usize) -> String {
+    crate::sanitize_untrusted(&crate::redact_display_text(s, cap_chars), cap_chars)
+}
+
+/// First `cap_chars` chars, bounding a raw piece before it is
+/// joined into a label that [`display_clean_wide`] then
+/// redacts as a whole: a hostile megabyte-long name/type must
+/// not mint a megabyte-long joined string first.
+fn bounded_prefix(s: &str, cap_chars: usize) -> String {
+    s.chars().take(cap_chars).collect()
+}
+
 // ---------- layout analysis ----------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,15 +270,26 @@ impl Default for LayoutOptions {
 
 /// A range claimed by the table structure itself (protective MBR,
 /// GPT headers/entry arrays, the MBR sector), never allocatable.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ReservedRegion {
     pub label: String,
     pub range: SectorRange,
 }
 
+/// Manual Debug: derived Debug would print a hand-built label
+/// verbatim, secret shapes included.
+impl std::fmt::Debug for ReservedRegion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReservedRegion")
+            .field("label", &crate::debug_redacted(&self.label))
+            .field("range", &self.range)
+            .finish()
+    }
+}
+
 /// A partition's claimed range, plus its intersection with the
 /// usable range (`None` when it lies entirely outside it).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct UsedRange {
     pub index: u32,
     pub type_name: String,
@@ -254,6 +299,23 @@ pub struct UsedRange {
     pub range: SectorRange,
     pub clipped_range: Option<SectorRange>,
     pub bootable: bool,
+}
+
+/// Manual Debug: derived Debug would print hand-built
+/// type/name strings verbatim, secret shapes included.
+impl std::fmt::Debug for UsedRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UsedRange")
+            .field("index", &self.index)
+            .field("type_name", &crate::debug_redacted(&self.type_name))
+            .field("raw_type", &crate::debug_redacted(&self.raw_type))
+            .field("attributes", &self.attributes)
+            .field("name", &crate::debug_redacted(&self.name))
+            .field("range", &self.range)
+            .field("clipped_range", &self.clipped_range)
+            .field("bootable", &self.bootable)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,12 +402,25 @@ pub enum OutOfBoundsKind {
     NoUsableRange,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OutOfBounds {
     pub index: u32,
     pub range: SectorRange,
     pub kind: OutOfBoundsKind,
     pub message: String,
+}
+
+/// Manual Debug: derived Debug would print a hand-built
+/// message verbatim, secret shapes included.
+impl std::fmt::Debug for OutOfBounds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutOfBounds")
+            .field("index", &self.index)
+            .field("range", &self.range)
+            .field("kind", &self.kind)
+            .field("message", &crate::debug_redacted(&self.message))
+            .finish()
+    }
 }
 
 /// A partition whose start is not on the alignment boundary.
@@ -361,7 +436,7 @@ pub struct AlignmentIssue {
 }
 
 /// Structural limits of the table kind, evaluated for this disk.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TableLimits {
     /// `None` when the kind has no fixed slot count we can state.
     pub max_partitions: Option<u32>,
@@ -371,6 +446,21 @@ pub struct TableLimits {
     pub max_addressable_sectors: Option<u64>,
     pub disk_exceeds_limit: bool,
     pub notes: Vec<String>,
+}
+
+/// Manual Debug: derived Debug would print hand-built notes
+/// verbatim, secret shapes included.
+impl std::fmt::Debug for TableLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TableLimits")
+            .field("max_partitions", &self.max_partitions)
+            .field("partition_count", &self.partition_count)
+            .field("slots_remaining", &self.slots_remaining)
+            .field("max_addressable_sectors", &self.max_addressable_sectors)
+            .field("disk_exceeds_limit", &self.disk_exceeds_limit)
+            .field("notes", &crate::debug_redacted_list(&self.notes))
+            .finish()
+    }
 }
 
 /// How scattered the free space is.
@@ -402,7 +492,7 @@ impl Fragmentation {
 }
 
 /// Full layout picture for one table on one disk geometry.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LayoutAnalysis {
     pub table_kind: TableKind,
     pub sector_size: u64,
@@ -439,6 +529,43 @@ pub struct LayoutAnalysis {
     pub fragmentation: Fragmentation,
     pub limits: TableLimits,
     pub warnings: Vec<String>,
+}
+
+/// Manual Debug: derived Debug would print hand-built warning
+/// strings (and, through the nested ranges, partition
+/// names/types) verbatim, secret shapes included. Nested
+/// values keep their own (redacting) Debug.
+impl std::fmt::Debug for LayoutAnalysis {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LayoutAnalysis")
+            .field("table_kind", &self.table_kind)
+            .field("sector_size", &self.sector_size)
+            .field("geometry_valid", &self.geometry_valid)
+            .field("disk_size_bytes", &self.disk_size_bytes)
+            .field("disk_sectors", &self.disk_sectors)
+            .field("alignment_sectors", &self.alignment_sectors)
+            .field("usable", &self.usable)
+            .field("reserved", &self.reserved)
+            .field("used", &self.used)
+            .field("invalid", &self.invalid)
+            .field("gaps", &self.gaps)
+            .field("overlaps", &self.overlaps)
+            .field("overlap_count", &self.overlap_count)
+            .field("overlaps_truncated", &self.overlaps_truncated)
+            .field("out_of_bounds", &self.out_of_bounds)
+            .field("alignment_issues", &self.alignment_issues)
+            .field("partition_sectors", &self.partition_sectors)
+            .field(
+                "used_within_usable_sectors",
+                &self.used_within_usable_sectors,
+            )
+            .field("free_sectors", &self.free_sectors)
+            .field("largest_gap", &self.largest_gap)
+            .field("fragmentation", &self.fragmentation)
+            .field("limits", &self.limits)
+            .field("warnings", &crate::debug_redacted_list(&self.warnings))
+            .finish()
+    }
 }
 
 impl LayoutAnalysis {
@@ -621,6 +748,13 @@ pub fn analyze_layout_with_options(
             ),
         );
         analysis.limits.partition_count = u32::try_from(table.partitions.len()).unwrap_or(u32::MAX);
+        // Slots were computed from the truncated count; recompute
+        // against the real count so the report never claims free
+        // slots the untruncated table does not have.
+        if let Some(max) = analysis.limits.max_partitions {
+            analysis.limits.slots_remaining =
+                Some(max.saturating_sub(analysis.limits.partition_count));
+        }
         return analysis;
     }
     let kind = TableKind::from_table_kind(table.kind);
@@ -646,7 +780,7 @@ pub fn analyze_layout_with_options(
     if kind == TableKind::Unknown {
         warnings.push(format!(
             "unrecognised table kind {:?}; no reserved-space model applied",
-            table.kind
+            display_clean(table.kind)
         ));
     }
 
@@ -762,6 +896,16 @@ pub fn analyze_layout_with_options(
                             "GPT entry count 0 supplied; assuming the conventional 128".into(),
                         );
                         GPT_DEFAULT_ENTRY_COUNT
+                    } else if options.gpt_entry_count > 4096 {
+                        // Same cap as parsed geometry: an uncapped
+                        // fallback count saturates the entry-array
+                        // math to zero sectors and invents a usable
+                        // range covering the reserved structures.
+                        warnings.push(format!(
+                            "GPT entry count {} supplied exceeds the 4096 cap; capped for analysis",
+                            options.gpt_entry_count
+                        ));
+                        4096
                     } else {
                         options.gpt_entry_count
                     };
@@ -863,12 +1007,16 @@ pub fn analyze_layout_with_options(
             warnings.push(format!("duplicate partition index #{}", p.index));
         }
         let range = SectorRange::new(p.first_lba, p.last_lba);
+        // Store display-clean copies, not the raw table
+        // strings: a hand-built/hostile type or name carrying
+        // a secret shape (or a megabyte of text) must not ride
+        // into the analysis, its Debug, or preview labels.
         let entry = UsedRange {
             index: p.index,
-            type_name: p.type_name.clone(),
-            raw_type: p.raw_type.clone(),
+            type_name: display_clean(&p.type_name),
+            raw_type: display_clean(&p.raw_type),
             attributes: p.attributes,
-            name: p.name.clone(),
+            name: display_clean(&p.name),
             range,
             clipped_range: usable.and_then(|u| range.intersection(&u)),
             bootable: p.bootable,
@@ -1108,10 +1256,21 @@ pub struct PartitionFlags {
 
 /// One blocker or warning. `code` is stable for programmatic use;
 /// `message` is the human explanation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PlanIssue {
     pub code: &'static str,
     pub message: String,
+}
+
+/// Manual Debug: derived Debug would print a hand-built
+/// code/message verbatim, secret shapes included.
+impl std::fmt::Debug for PlanIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlanIssue")
+            .field("code", &crate::debug_redacted(self.code))
+            .field("message", &crate::debug_redacted(&self.message))
+            .finish()
+    }
 }
 
 impl PlanIssue {
@@ -1169,7 +1328,7 @@ impl PlanStepKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PlanStep {
     /// 1-based position in the plan.
     pub order: u32,
@@ -1177,6 +1336,20 @@ pub struct PlanStep {
     pub description: String,
     pub destructive: bool,
     pub requires_confirmation: bool,
+}
+
+/// Manual Debug: derived Debug would print a hand-built
+/// description verbatim, secret shapes included.
+impl std::fmt::Debug for PlanStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlanStep")
+            .field("order", &self.order)
+            .field("kind", &self.kind)
+            .field("description", &crate::debug_redacted(&self.description))
+            .field("destructive", &self.destructive)
+            .field("requires_confirmation", &self.requires_confirmation)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1187,7 +1360,7 @@ pub enum PreviewKind {
     Free,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PreviewRange {
     /// Partition index; `None` for free space or a not-yet-numbered
     /// new partition.
@@ -1195,6 +1368,19 @@ pub struct PreviewRange {
     pub label: String,
     pub range: SectorRange,
     pub kind: PreviewKind,
+}
+
+/// Manual Debug: derived Debug would print a hand-built label
+/// verbatim, secret shapes included.
+impl std::fmt::Debug for PreviewRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreviewRange")
+            .field("index", &self.index)
+            .field("label", &crate::debug_redacted(&self.label))
+            .field("range", &self.range)
+            .field("kind", &self.kind)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1222,7 +1408,7 @@ impl PlanKind {
 /// "no blockers found by layout/state validation" — never "this
 /// build will run it": `execution_enabled` mirrors
 /// `DESTRUCTIVE_ACTIONS_ENABLED` and is false in the shipped build.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OperationPlan {
     pub kind: PlanKind,
     /// Existing partition index for delete/resize; the would-be
@@ -1236,6 +1422,13 @@ pub struct OperationPlan {
     /// a stored plan must never run against a swapped or
     /// repartitioned disk.
     pub expected_table_fingerprint: String,
+    /// Fingerprint of the live disk identity this plan was bound
+    /// to via `bind_plan_to_disk` (see
+    /// `disk_identity_fingerprint`); `None` until bound. A table
+    /// fingerprint alone cannot tell two cloned disks apart, so
+    /// an unbound plan must never be treated as naming a device:
+    /// `plan_matches_disk` refuses unbound plans.
+    pub expected_disk_fingerprint: Option<String>,
     pub blockers: Vec<PlanIssue>,
     pub warnings: Vec<PlanIssue>,
     pub notes: Vec<String>,
@@ -1277,17 +1470,89 @@ impl OperationPlan {
                 }
             )
         } else {
+            // Cap and redact the joined messages: a corrupt
+            // table can carry thousands of blockers (and a
+            // hand-built message can carry a secret shape, or
+            // a bare key whose value starts the next message),
+            // and a "one-line summary" must not mint an
+            // unbounded or secret-bearing string for logs/UI.
+            // Join a bounded scan window first, then redact
+            // the joined text once at summary length:
+            // `redact_display_text` scans past its cap but
+            // does not cap its result, so `display_clean_wide`
+            // sanitises/caps the redacted result at 1024.
+            let mut joined = String::new();
+            for (i, b) in self.blockers.iter().take(8).enumerate() {
+                if i > 0 {
+                    joined.push_str("; ");
+                }
+                let remaining = 8192usize.saturating_sub(joined.chars().count());
+                if remaining == 0 {
+                    break;
+                }
+                joined.extend(b.message.chars().take(remaining));
+            }
+            let shown = display_clean_wide(&joined, 1024);
+            let extra = self
+                .blockers
+                .len()
+                .saturating_sub(8.min(self.blockers.len()));
             format!(
-                "{} plan: blocked by {} issue(s): {}",
+                "{} plan: blocked by {} issue(s): {}{}",
                 self.kind.label(),
                 self.blockers.len(),
-                self.blockers
-                    .iter()
-                    .map(|b| b.message.as_str())
-                    .collect::<Vec<_>>()
-                    .join("; ")
+                shown,
+                if extra > 0 {
+                    format!("; +{extra} more")
+                } else {
+                    String::new()
+                }
             )
         }
+    }
+}
+
+/// Redacted `Debug`: a plan carries partition names, GUIDs and
+/// the confirmation fingerprints in its fields/messages; a stray
+/// `{:?}` in a log must not leak them whole or mint an unbounded
+/// string. Counts and ranges are enough to debug with.
+impl std::fmt::Debug for OperationPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn redacted(fp: &str) -> String {
+            // Only a canonical fingerprint (16 hex chars, the
+            // shape `table_fingerprint` mints) may show a
+            // prefix: capping first and redacting after would
+            // leak the head of a hand-built secret-shaped
+            // "fingerprint" (`password=hunter...`).
+            if fp.len() == 16 && fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+                format!("{}…(16 chars)", &fp[..4])
+            } else {
+                "[redacted]".to_string()
+            }
+        }
+        f.debug_struct("OperationPlan")
+            .field("kind", &self.kind)
+            .field("target_index", &self.target_index)
+            .field("feasible", &self.feasible)
+            .field("execution_enabled", &self.execution_enabled)
+            .field(
+                "expected_table_fingerprint",
+                &redacted(&self.expected_table_fingerprint),
+            )
+            .field(
+                "expected_disk_fingerprint",
+                &self.expected_disk_fingerprint.as_deref().map(redacted),
+            )
+            .field("blockers", &self.blockers.len())
+            .field("warnings", &self.warnings.len())
+            .field("notes", &self.notes.len())
+            .field("steps", &self.steps.len())
+            .field("resulting_range", &self.resulting_range)
+            .field("freed_range", &self.freed_range)
+            .field("consumed_range", &self.consumed_range)
+            .field("max_size_bytes", &self.max_size_bytes)
+            .field("min_size_bytes", &self.min_size_bytes)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1297,31 +1562,50 @@ impl OperationPlan {
 /// GUID/bootable flag and the GPT geometry,
 /// plus disk size and sector size. FNV-1a over a canonical
 /// encoding — corruption/staleness detection, not a MAC.
+// Length-prefixed, tag-separated FNV-1a encoding shared by the
+// table/plan/disk fingerprints: field boundaries are unambiguous
+// and None != Some("").
+fn fnv_mix_raw(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+fn mix(h: &mut u64, tag: &[u8], bytes: &[u8]) {
+    fnv_mix_raw(h, tag);
+    fnv_mix_raw(h, &(bytes.len() as u64).to_le_bytes());
+    fnv_mix_raw(h, bytes);
+    fnv_mix_raw(h, &[0xff]);
+}
+fn mix_opt(h: &mut u64, tag: &[u8], value: Option<&str>) {
+    match value {
+        None => mix(h, tag, &[0]),
+        Some(v) => {
+            mix(h, tag, &[1]);
+            mix(h, tag, v.as_bytes());
+        }
+    }
+}
+fn mix_u64(h: &mut u64, tag: &[u8], value: u64) {
+    mix(h, tag, &value.to_le_bytes());
+}
+fn mix_bool(h: &mut u64, tag: &[u8], value: bool) {
+    mix(h, tag, &[value as u8]);
+}
+fn mix_range(h: &mut u64, tag: &[u8], range: Option<SectorRange>) {
+    match range {
+        None => mix(h, tag, &[0]),
+        Some(r) => {
+            mix(h, tag, &[1]);
+            mix_u64(h, tag, r.first_lba);
+            mix_u64(h, tag, r.last_lba);
+        }
+    }
+}
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
 pub fn table_fingerprint(table: &PartitionTable, disk_size_bytes: u64, sector_size: u64) -> String {
-    // Length-prefixed, tag-separated encoding: field boundaries
-    // are unambiguous and None != Some("").
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    fn mix_raw(h: &mut u64, bytes: &[u8]) {
-        for &b in bytes {
-            *h ^= b as u64;
-            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    fn mix(h: &mut u64, tag: &[u8], bytes: &[u8]) {
-        mix_raw(h, tag);
-        mix_raw(h, &(bytes.len() as u64).to_le_bytes());
-        mix_raw(h, bytes);
-        mix_raw(h, &[0xff]);
-    }
-    fn mix_opt(h: &mut u64, tag: &[u8], value: Option<&str>) {
-        match value {
-            None => mix(h, tag, &[0]),
-            Some(v) => {
-                mix(h, tag, &[1]);
-                mix(h, tag, v.as_bytes());
-            }
-        }
-    }
+    let mut h: u64 = FNV_OFFSET;
     let crc_tag = |v: Option<bool>| match v {
         None => [0u8],
         Some(false) => [1u8],
@@ -1350,7 +1634,11 @@ pub fn table_fingerprint(table: &PartitionTable, disk_size_bytes: u64, sector_si
         b"warnings_count",
         &(table.warnings.len() as u64).to_le_bytes(),
     );
-    for w in table.warnings.iter().take(256) {
+    // Every warning is hashed: truncating the list would let two
+    // tables differing only past the cap share a fingerprint
+    // deterministically, not just by hash collision. Hashing is
+    // linear in input the caller already allocated.
+    for w in &table.warnings {
         mix(&mut h, b"warning", w.as_bytes());
     }
     mix(
@@ -1358,8 +1646,19 @@ pub fn table_fingerprint(table: &PartitionTable, disk_size_bytes: u64, sector_si
         b"partitions_count",
         &(table.partitions.len() as u64).to_le_bytes(),
     );
-    let mut parts: Vec<&TablePartition> = table.partitions.iter().take(8192).collect();
-    parts.sort_by_key(|p| (p.index, p.first_lba, p.last_lba));
+    // Same reasoning for partitions: all of them are hashed.
+    // Sorting is capped (a hostile hand-built table must not mint
+    // an unbounded sort); past the cap the original order is
+    // hashed with a marker, which can only make fingerprints
+    // differ more, never collide two different tables.
+    let parts: Box<dyn Iterator<Item = &TablePartition> + '_> = if table.partitions.len() <= 8192 {
+        let mut sorted: Vec<&TablePartition> = table.partitions.iter().collect();
+        sorted.sort_by_key(|p| (p.index, p.first_lba, p.last_lba));
+        Box::new(sorted.into_iter())
+    } else {
+        mix(&mut h, b"partitions_unsorted_over_cap", &[1]);
+        Box::new(table.partitions.iter())
+    };
     for part in parts {
         mix(&mut h, b"index", &part.index.to_le_bytes());
         mix(&mut h, b"type_name", part.type_name.as_bytes());
@@ -1376,7 +1675,11 @@ pub fn table_fingerprint(table: &PartitionTable, disk_size_bytes: u64, sector_si
 
 /// True only if `plan` was built from exactly this table and
 /// geometry. Executors must re-probe, call this, and re-plan on
-/// mismatch — never execute a stored plan directly.
+/// mismatch — never execute a stored plan directly. Note this
+/// says nothing about feasibility or about which physical disk
+/// the table came from: a blocked plan can match its table, and
+/// two cloned disks share a table fingerprint. Use
+/// `plan_matches_disk` for the execution gate.
 pub fn plan_matches_table(
     plan: &OperationPlan,
     table: &PartitionTable,
@@ -1385,6 +1688,240 @@ pub fn plan_matches_table(
 ) -> bool {
     !plan.expected_table_fingerprint.is_empty()
         && plan.expected_table_fingerprint == table_fingerprint(table, disk_size_bytes, sector_size)
+}
+
+/// Fingerprint of the *operation* a plan describes: kind,
+/// target, feasibility, table/disk bindings, blockers, warnings,
+/// notes, ordered steps, previews and resulting/freed/consumed
+/// ranges. The table fingerprint alone does not bind the
+/// operation — a create and a delete on the same table share
+/// it — so a confirmation flow must show/store this token
+/// separately and recompute it before acting; any field swapped
+/// after confirmation changes the token. FNV-1a, not a MAC: it
+/// detects staleness/tampering-by-accident, not a forger who can
+/// recompute it.
+pub fn plan_fingerprint(plan: &OperationPlan) -> String {
+    let mut h: u64 = FNV_OFFSET;
+    mix(&mut h, b"plan_kind", plan.kind.label().as_bytes());
+    match plan.target_index {
+        None => mix(&mut h, b"target", &[0]),
+        Some(i) => {
+            mix(&mut h, b"target", &[1]);
+            mix(&mut h, b"target", &i.to_le_bytes());
+        }
+    }
+    mix_bool(&mut h, b"feasible", plan.feasible);
+    mix_bool(&mut h, b"execution_enabled", plan.execution_enabled);
+    mix(
+        &mut h,
+        b"expected_table",
+        plan.expected_table_fingerprint.as_bytes(),
+    );
+    mix_opt(
+        &mut h,
+        b"expected_disk",
+        plan.expected_disk_fingerprint.as_deref(),
+    );
+    for (tag, issues) in [
+        (b"blocker".as_slice(), &plan.blockers),
+        (b"warning".as_slice(), &plan.warnings),
+    ] {
+        mix_u64(&mut h, tag, issues.len() as u64);
+        for issue in issues {
+            mix(&mut h, tag, issue.code.as_bytes());
+            mix(&mut h, tag, issue.message.as_bytes());
+        }
+    }
+    mix_u64(&mut h, b"notes_count", plan.notes.len() as u64);
+    for note in &plan.notes {
+        mix(&mut h, b"note", note.as_bytes());
+    }
+    mix_u64(&mut h, b"steps_count", plan.steps.len() as u64);
+    for s in &plan.steps {
+        mix(&mut h, b"step_order", &s.order.to_le_bytes());
+        mix(&mut h, b"step_kind", s.kind.label().as_bytes());
+        mix(&mut h, b"step_description", s.description.as_bytes());
+        mix_bool(&mut h, b"step_destructive", s.destructive);
+        mix_bool(&mut h, b"step_confirmation", s.requires_confirmation);
+    }
+    for (tag, preview) in [
+        (b"before".as_slice(), &plan.before),
+        (b"after".as_slice(), &plan.after),
+    ] {
+        mix_u64(&mut h, tag, preview.len() as u64);
+        for p in preview {
+            match p.index {
+                None => mix(&mut h, tag, &[0]),
+                Some(i) => {
+                    mix(&mut h, tag, &[1]);
+                    mix(&mut h, tag, &i.to_le_bytes());
+                }
+            }
+            mix(&mut h, tag, p.label.as_bytes());
+            mix_range(&mut h, tag, Some(p.range));
+            mix(&mut h, tag, format!("{:?}", p.kind).as_bytes());
+        }
+    }
+    mix_range(&mut h, b"resulting", plan.resulting_range);
+    mix_range(&mut h, b"freed", plan.freed_range);
+    mix_range(&mut h, b"consumed", plan.consumed_range);
+    for (tag, value) in [
+        (b"max_size".as_slice(), plan.max_size_bytes),
+        (b"min_size".as_slice(), plan.min_size_bytes),
+    ] {
+        match value {
+            None => mix(&mut h, tag, &[0]),
+            Some(v) => {
+                mix(&mut h, tag, &[1]);
+                mix_u64(&mut h, tag, v);
+            }
+        }
+    }
+    format!("{h:016x}")
+}
+
+/// Fingerprint of a live disk's identity as the snapshot model
+/// knows it: kernel name, kind, model/vendor/mapper name, size,
+/// removable/read-only/rotational, whole-device
+/// filesystem/label/UUID, and every live partition's
+/// name/parent/number/size/start/filesystem/label/UUID/mounts/
+/// read-only. The model carries no hardware serial, so this
+/// binds a plan to the snapshot identity available — two truly
+/// identical cloned disks with identical labels/UUIDs and the
+/// same kernel name at different times still collide, which is
+/// why the typed-confirmation step remains mandatory. Mount
+/// points are included: a plan confirmed while unmounted must
+/// not silently run after the target was mounted.
+pub fn disk_identity_fingerprint(disk: &Disk) -> String {
+    let mut h: u64 = FNV_OFFSET;
+    mix(&mut h, b"disk_name", disk.name.as_bytes());
+    mix(&mut h, b"disk_kind", format!("{:?}", disk.kind).as_bytes());
+    mix_opt(&mut h, b"model", disk.model.as_deref());
+    mix_opt(&mut h, b"vendor", disk.vendor.as_deref());
+    mix_opt(&mut h, b"mapper_name", disk.mapper_name.as_deref());
+    mix_u64(&mut h, b"size_bytes", disk.size_bytes);
+    mix_bool(&mut h, b"removable", disk.removable);
+    mix_bool(&mut h, b"read_only", disk.read_only);
+    match disk.rotational {
+        None => mix(&mut h, b"rotational", &[0]),
+        Some(v) => mix(&mut h, b"rotational", &[1, v as u8]),
+    }
+    mix_opt(&mut h, b"filesystem", disk.filesystem.as_deref());
+    mix_opt(&mut h, b"label", disk.label.as_deref());
+    mix_opt(&mut h, b"uuid", disk.uuid.as_deref());
+    mix_u64(&mut h, b"mounts_count", disk.mount_points.len() as u64);
+    for m in &disk.mount_points {
+        mix(&mut h, b"mount", m.as_bytes());
+    }
+    mix_u64(
+        &mut h,
+        b"live_partitions_count",
+        disk.partitions.len() as u64,
+    );
+    // All partitions hashed; sorting capped like the table
+    // fingerprint so a hostile snapshot cannot mint a huge sort.
+    let parts: Box<dyn Iterator<Item = &crate::Partition> + '_> = if disk.partitions.len() <= 8192 {
+        let mut sorted: Vec<&crate::Partition> = disk.partitions.iter().collect();
+        sorted.sort_by(|a, b| {
+            (a.number, a.name.as_str(), a.size_bytes).cmp(&(
+                b.number,
+                b.name.as_str(),
+                b.size_bytes,
+            ))
+        });
+        Box::new(sorted.into_iter())
+    } else {
+        mix(&mut h, b"live_partitions_unsorted_over_cap", &[1]);
+        Box::new(disk.partitions.iter())
+    };
+    for p in parts {
+        mix(&mut h, b"part_name", p.name.as_bytes());
+        mix(&mut h, b"part_parent", p.parent.as_bytes());
+        match p.number {
+            None => mix(&mut h, b"part_number", &[0]),
+            Some(n) => {
+                mix(&mut h, b"part_number", &[1]);
+                mix(&mut h, b"part_number", &n.to_le_bytes());
+            }
+        }
+        mix_u64(&mut h, b"part_size", p.size_bytes);
+        match p.start_sector {
+            None => mix(&mut h, b"part_start", &[0]),
+            Some(s) => {
+                mix(&mut h, b"part_start", &[1]);
+                mix_u64(&mut h, b"part_start", s);
+            }
+        }
+        mix_opt(&mut h, b"part_filesystem", p.filesystem.as_deref());
+        mix_opt(&mut h, b"part_label", p.label.as_deref());
+        mix_opt(&mut h, b"part_uuid", p.uuid.as_deref());
+        mix_u64(&mut h, b"part_mounts_count", p.mount_points.len() as u64);
+        for m in &p.mount_points {
+            mix(&mut h, b"part_mount", m.as_bytes());
+        }
+        mix_bool(&mut h, b"part_read_only", p.read_only);
+    }
+    format!("{h:016x}")
+}
+
+/// Bind `plan` to the live disk it was planned against. Callers
+/// must have cross-checked the table against this disk first;
+/// binding records the identity, it does not prove the table
+/// came from this disk. Returns false (and leaves the plan
+/// unchanged) for an infeasible plan, a disk whose size does not
+/// match the geometry the plan was built for, a blank disk
+/// identity (no kernel name to bind to) or blank plan
+/// fingerprint, or a plan already bound to a *different* disk:
+/// a confirmed binding must never be silently rebound or
+/// blanked by a later call. Re-binding to the same disk
+/// identity is idempotent and returns true.
+pub fn bind_plan_to_disk(plan: &mut OperationPlan, disk: &Disk, disk_size_bytes: u64) -> bool {
+    if !plan.feasible
+        || disk.size_bytes != disk_size_bytes
+        || disk_size_bytes == 0
+        || disk.name.trim().is_empty()
+        || plan.expected_table_fingerprint.trim().is_empty()
+    {
+        return false;
+    }
+    let fingerprint = disk_identity_fingerprint(disk);
+    if fingerprint.trim().is_empty() {
+        return false;
+    }
+    match &plan.expected_disk_fingerprint {
+        // Already bound: only the identical identity may
+        // re-bind; a different (or blank) stored fingerprint is
+        // left exactly as it was.
+        Some(existing) => existing == &fingerprint,
+        None => {
+            plan.expected_disk_fingerprint = Some(fingerprint);
+            true
+        }
+    }
+}
+
+/// Execution gate: true only for a feasible, disk-bound plan
+/// whose table fingerprint still matches a freshly probed table
+/// *and* whose disk identity still matches the freshly probed
+/// disk (same size, model, labels/UUIDs, live partitions and
+/// mount state). Unbound plans, blocked plans and any drift
+/// refuse. `execution_enabled` is checked by the caller/build
+/// posture, not here, so this can validate a plan in a
+/// planning-only build.
+pub fn plan_matches_disk(
+    plan: &OperationPlan,
+    disk: &Disk,
+    table: &PartitionTable,
+    disk_size_bytes: u64,
+    sector_size: u64,
+) -> bool {
+    plan.feasible
+        && disk.size_bytes == disk_size_bytes
+        && plan
+            .expected_disk_fingerprint
+            .as_deref()
+            .is_some_and(|fp| !fp.is_empty() && fp == disk_identity_fingerprint(disk))
+        && plan_matches_table(plan, table, disk_size_bytes, sector_size)
 }
 
 fn step(kind: PlanStepKind, description: String) -> PlanStep {
@@ -1433,6 +1970,18 @@ fn finish_plan(
     for (i, s) in steps.iter_mut().enumerate() {
         s.order = i as u32 + 1;
     }
+    if blockers.is_empty() {
+        // Honest partial-apply posture: the steps are a sequence,
+        // not a transaction. A failure after the partition entry
+        // is written (mkfs, filesystem grow, re-read) leaves the
+        // earlier steps applied; no rollback is promised.
+        notes.push(
+            "steps are not atomic: a failure mid-plan can leave earlier steps applied \
+             (e.g. a written partition entry without its filesystem); re-probe and \
+             re-plan before retrying, never resume a stored plan blindly"
+                .into(),
+        );
+    }
     if !DESTRUCTIVE_ACTIONS_ENABLED {
         notes.push(
             "planning only: destructive execution is disabled in this build \
@@ -1446,6 +1995,7 @@ fn finish_plan(
         feasible: blockers.is_empty(),
         execution_enabled: DESTRUCTIVE_ACTIONS_ENABLED,
         expected_table_fingerprint,
+        expected_disk_fingerprint: None,
         blockers,
         warnings,
         notes,
@@ -1466,11 +2016,18 @@ fn preview_existing(analysis: &LayoutAnalysis) -> Vec<PreviewRange> {
         .iter()
         .map(|u| PreviewRange {
             index: Some(u.index),
-            label: if u.name.is_empty() {
-                format!("#{} {}", u.index, u.type_name)
-            } else {
-                format!("#{} {} ({})", u.index, u.name, u.type_name)
-            },
+            // Redact the joined label once, not each piece
+            // alone: a bare secret key as the name with a
+            // credential-shaped type (or vice versa) is only
+            // recognisable across the join.
+            label: display_clean_wide(
+                &if u.name.is_empty() {
+                    format!("#{} {}", u.index, u.type_name)
+                } else {
+                    format!("#{} {} ({})", u.index, u.name, u.type_name)
+                },
+                256,
+            ),
             range: u.range,
             kind: PreviewKind::Existing,
         })
@@ -1521,15 +2078,33 @@ fn canonical_partition_type(p: &TablePartition) -> String {
             }
         }
     }
-    // Hand-built lowercase names still name the same type.
+    // Hand-built lowercase names still name the same type. The
+    // full known list matters: a lowercase "windows recovery" or
+    // "microsoft reserved" that failed to canonicalise would
+    // slip past the delete/resize system-partition guards, which
+    // match the canonical spelling. "Windows Basic Data" is the
+    // common alias of Microsoft Basic Data.
+    if p.type_name.eq_ignore_ascii_case("Windows Basic Data") {
+        return "Microsoft Basic Data".to_string();
+    }
     for known in [
         "EFI System",
         "BIOS Boot",
         "Microsoft Reserved",
+        "Microsoft Basic Data",
+        "Windows Recovery",
         "Linux filesystem",
         "Linux swap",
+        "Linux root (x86-64)",
+        "Linux home",
+        "Linux /var",
         "Linux LVM",
         "Linux RAID",
+        "NTFS/exFAT",
+        "FAT12",
+        "FAT16",
+        "FAT32",
+        "Linux",
         "Extended (logical container)",
     ] {
         if p.type_name.eq_ignore_ascii_case(known) {
@@ -1543,64 +2118,276 @@ fn is_extended_container(p: &TablePartition) -> bool {
     canonical_partition_type(p) == "Extended (logical container)"
 }
 
+/// Strip at most one pair of surrounding braces (the GUID
+/// spelling some tools emit). `{{guid}}` or `guid}` is malformed,
+/// not a spelling variant.
+fn strip_one_brace_pair(s: &str) -> &str {
+    s.strip_prefix('{')
+        .and_then(|r| r.strip_suffix('}'))
+        .unwrap_or(s)
+}
+
+const ZERO_GUID: &str = "00000000-0000-0000-0000-000000000000";
+
+/// Table-wide identity blockers: contradictory or malformed
+/// type/GUID/name/boot identity on *any* partition, not just the
+/// target. Rewriting a table whose other entries carry unknown
+/// semantics (reserved attribute bits, an empty/protective raw
+/// type dressed as a real partition, a PARTLABEL shared by two
+/// entries) can destroy or mis-target those entries even when
+/// the named target looks clean. `scanned` is the capped prefix
+/// of `table.partitions` the caller is willing to inspect; the
+/// caller blocks separately when the table exceeds the cap.
+/// Missing identity blocks too, not just malformed identity: a
+/// destructive plan on a table with no disk GUID/MBR signature,
+/// no raw type, or (GPT) no unique GUID binds to nothing a
+/// confirmation could name — the parser reports zero GUIDs /
+/// signatures as `None`, so `None` here *is* the empty-identity
+/// case, not a fixture convenience. The legitimately-absent
+/// fields stay absent: GPT partition names are optional, and
+/// MBR entries carry neither a name nor a PARTUUID.
+fn identity_blockers(
+    table: &PartitionTable,
+    kind: TableKind,
+    scanned: &[TablePartition],
+) -> Vec<PlanIssue> {
+    let mut out = Vec::new();
+    // Disk identity must be present, well-formed and non-zero:
+    // a missing/empty/all-zero disk GUID or MBR signature is
+    // shared by every uninitialised disk and binds nothing.
+    // (Unknown kind is already blocked as unmodelled; do not
+    // pile a second identity guess onto it.)
+    if kind != TableKind::Unknown {
+        let ok = match &table.disk_guid {
+            Some(g) => {
+                let g = g.trim();
+                match kind {
+                    TableKind::Gpt | TableKind::Hybrid => {
+                        let inner = strip_one_brace_pair(g);
+                        looks_like_guid(inner) && !inner.eq_ignore_ascii_case(ZERO_GUID)
+                    }
+                    TableKind::Mbr => g.strip_prefix("mbr-signature-").is_some_and(|hex| {
+                        hex.len() == 8
+                            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                            && hex.bytes().any(|b| b != b'0')
+                    }),
+                    TableKind::Unknown => true,
+                }
+            }
+            None => false,
+        };
+        if !ok {
+            out.push(PlanIssue::new(
+                "corrupt-disk-guid",
+                "disk GUID/signature is missing, empty, malformed or all-zero; disk identity is unbound".into(),
+            ));
+        }
+    }
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    let mut bootable_count = 0usize;
+    for p in scanned {
+        // Raw type identity must be present and name a real
+        // partition of this table kind. A zero GPT type GUID is
+        // an unused entry and MBR 0x00/0xee are empty/protective
+        // markers: listing one (or an empty raw type) as a
+        // partition with a friendly type name must not make it
+        // deletable/resizable.
+        let raw = p.raw_type.trim();
+        {
+            let ok = match kind {
+                TableKind::Gpt | TableKind::Hybrid => {
+                    let inner = strip_one_brace_pair(raw);
+                    looks_like_guid(inner) && !inner.eq_ignore_ascii_case(ZERO_GUID)
+                }
+                TableKind::Mbr => raw
+                    .strip_prefix("0x")
+                    .or_else(|| raw.strip_prefix("0X"))
+                    .is_some_and(|hex| {
+                        hex.len() == 2
+                            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                            && u8::from_str_radix(hex, 16)
+                                .is_ok_and(|byte| byte != 0x00 && byte != 0xee)
+                    }),
+                TableKind::Unknown => true,
+            };
+            if !ok {
+                out.push(PlanIssue::new(
+                    "corrupt-type-identity",
+                    format!(
+                        "partition #{} raw type {:?} is missing/empty or does not name a real {} partition type; refusing to guess its identity",
+                        p.index,
+                        display_clean(raw),
+                        kind.label()
+                    ),
+                ));
+            }
+        }
+        // Unique GUID: GPT entries must carry a real one
+        // (missing/empty/all-zero is the parser's "no identity"
+        // case and binds nothing); MBR entries must carry none
+        // (an MBR partition has no PARTUUID to reference, so a
+        // stated one is contradictory identity).
+        {
+            let bad = match (&p.unique_guid, kind) {
+                (None, TableKind::Gpt | TableKind::Hybrid) => true,
+                (None, TableKind::Mbr | TableKind::Unknown) => false,
+                (Some(_), TableKind::Mbr) => true,
+                (Some(g), _) => {
+                    let inner = strip_one_brace_pair(g.trim());
+                    !looks_like_guid(inner) || inner.eq_ignore_ascii_case(ZERO_GUID)
+                }
+            };
+            if bad {
+                out.push(PlanIssue::new(
+                    "corrupt-partition-guid",
+                    format!(
+                        "partition #{} unique GUID is missing, empty, malformed, all-zero, or stated on an MBR table; PARTUUID identity is unbound",
+                        p.index
+                    ),
+                ));
+            }
+        }
+        // Names: GPT names are optional (empty is legitimate,
+        // not missing identity), at most 36 UTF-16 units with no
+        // control/format characters, and a name shared by two
+        // entries makes by-partlabel references ambiguous. MBR
+        // entries have no name field, so a stated name is an
+        // identity the disk does not carry.
+        if !p.name.is_empty() {
+            let name_bad = match kind {
+                TableKind::Gpt | TableKind::Hybrid => {
+                    p.name.encode_utf16().count() > GPT_MAX_NAME_UTF16_UNITS
+                        || p.name
+                            .chars()
+                            .any(|c| c.is_control() || crate::is_format_spoof(c))
+                }
+                TableKind::Mbr => true,
+                TableKind::Unknown => false,
+            };
+            if name_bad {
+                out.push(PlanIssue::new(
+                    "corrupt-partition-name",
+                    format!(
+                        "partition #{} name {:?} is not a valid {} partition name; refusing to confirm against a spoofable identity",
+                        p.index,
+                        display_clean(&p.name),
+                        kind.label()
+                    ),
+                ));
+            } else if !names.insert(p.name.to_lowercase()) {
+                out.push(PlanIssue::new(
+                    "duplicate-partition-name",
+                    format!(
+                        "partition name {:?} is used by more than one entry; by-partlabel references are ambiguous",
+                        display_clean(&p.name)
+                    ),
+                ));
+            }
+        }
+        // Reserved GPT attribute bits (3..=47) have unknown
+        // semantics anywhere in the table; MBR entries carry no
+        // GPT attributes at all.
+        if p.attributes & ((1u64 << 48) - 1) & !0b111 != 0 {
+            out.push(PlanIssue::new(
+                "reserved-attributes",
+                format!(
+                    "partition #{} carries reserved GPT attribute bits {:#x}; refusing to plan on unknown semantics",
+                    p.index, p.attributes
+                ),
+            ));
+        } else if kind == TableKind::Mbr && p.attributes != 0 {
+            out.push(PlanIssue::new(
+                "corrupt-attributes",
+                format!(
+                    "partition #{} carries GPT attributes {:#x} on an MBR table; identity is contradictory",
+                    p.index, p.attributes
+                ),
+            ));
+        }
+        // Raw type and stored type name naming different known
+        // types is contradictory identity (displayed ESP, raw
+        // Linux), on any entry.
+        {
+            let canonical = canonical_partition_type(p);
+            let named = [
+                "EFI System",
+                "BIOS Boot",
+                "Microsoft Reserved",
+                "Linux filesystem",
+                "Linux swap",
+                "Linux root (x86-64)",
+                "Linux home",
+                "Linux /var",
+                "Windows Recovery",
+                "Microsoft Basic Data",
+                "Windows Basic Data",
+            ]
+            .iter()
+            .find(|k| p.type_name.eq_ignore_ascii_case(k));
+            if let Some(named) = named {
+                let alias_ok =
+                    canonical == "Microsoft Basic Data" && *named == "Windows Basic Data";
+                if !alias_ok
+                    && !canonical.eq_ignore_ascii_case(named)
+                    && canonical != "Unknown type"
+                {
+                    out.push(PlanIssue::new(
+                        "type-identity-contradiction",
+                        format!(
+                            "partition #{} type name {:?} contradicts raw type ({canonical}); refusing to guess",
+                            p.index,
+                            display_clean(&p.type_name)
+                        ),
+                    ));
+                }
+            }
+        }
+        // Bootable is legitimate on both families, with
+        // different meanings: the MBR 0x80 boot flag, or the GPT
+        // legacy-BIOS-bootable attribute (bit 2), which the
+        // parser surfaces as `bootable: true`. Neither is
+        // contradictory identity, and neither may brick planning
+        // for unrelated partitions. Only MBR counts toward the
+        // ambiguous-boot-target blocker (BIOS boot picks one
+        // flagged primary); GPT legacy-bootable is a per-entry
+        // attribute, and target-specific delete/shrink guards
+        // still protect a bootable partition itself.
+        if p.bootable && kind == TableKind::Mbr {
+            bootable_count += 1;
+        }
+    }
+    if bootable_count > 1 {
+        out.push(PlanIssue::new(
+            "ambiguous-boot-partition",
+            format!(
+                "{bootable_count} MBR partitions are marked bootable; the boot target is ambiguous"
+            ),
+        ));
+    }
+    out
+}
+
 /// GPT attribute guards for a target partition. Required (bit 0),
-/// hidden (bit 1) and no-automount (bit 2) block delete/shrink;
-/// growing one only warns.
+/// no-block-IO (bit 1) and legacy-BIOS-bootable (bit 2) block delete/shrink;
+/// growing one only warns. (Reserved bits and type-identity
+/// contradictions are table-wide: see `identity_blockers`.)
 fn attribute_issues(
     p: &TablePartition,
     destructive_shrink_or_delete: bool,
     blockers: &mut Vec<PlanIssue>,
     warnings: &mut Vec<PlanIssue>,
 ) {
-    // Reserved GPT attribute bits (3..=47) have unknown
-    // semantics; a hand-built table must not bypass the parser
-    // warning and plan a destructive op on them.
-    if p.attributes & ((1u64 << 48) - 1) & !0b111 != 0 {
-        blockers.push(PlanIssue::new(
-            "reserved-attributes",
-            format!(
-                "partition #{} carries reserved GPT attribute bits {:#x}; refusing to plan on unknown semantics",
-                p.index, p.attributes
-            ),
-        ));
-    }
-    // Raw type and stored type name naming different known
-    // types is contradictory identity (displayed ESP, raw Linux).
-    {
-        let canonical = canonical_partition_type(p);
-        let named = [
-            "EFI System",
-            "BIOS Boot",
-            "Microsoft Reserved",
-            "Linux filesystem",
-            "Linux swap",
-            "Linux root (x86-64)",
-            "Linux home",
-            "Linux /var",
-            "Windows Recovery",
-            "Windows Basic Data",
-        ]
-        .iter()
-        .find(|k| p.type_name.eq_ignore_ascii_case(k));
-        if let Some(named) = named {
-            if !canonical.eq_ignore_ascii_case(named) && canonical != "Unknown type" {
-                blockers.push(PlanIssue::new(
-                    "type-identity-contradiction",
-                    format!(
-                        "partition #{} type name {:?} contradicts raw type ({canonical}); refusing to guess",
-                        p.index, p.type_name
-                    ),
-                ));
-            }
-        }
-    }
     for (bit, code, label) in [
         (0u32, "required-partition", "required (GPT attribute bit 0)"),
-        (1, "hidden-partition", "hidden (GPT attribute bit 1)"),
+        (
+            1,
+            "no-block-io-partition",
+            "no-block-IO (GPT attribute bit 1)",
+        ),
         (
             2,
-            "no-automount-partition",
-            "no-automount (GPT attribute bit 2)",
+            "legacy-bootable-partition",
+            "legacy-BIOS-bootable (GPT attribute bit 2)",
         ),
     ] {
         if p.attributes & (1u64 << bit) != 0 {
@@ -1625,21 +2412,13 @@ fn attribute_issues(
     }
 }
 
-fn extended_blocker(p: &TablePartition, blockers: &mut Vec<PlanIssue>) {
-    if is_extended_container(p) {
-        let issue = PlanIssue::new(
-            "extended-container",
-            format!(
-                "partition #{} is an MBR extended container ({}); logical partitions/EBR chain are not modelled, refusing to plan on this table",
-                p.index,
-                if p.raw_type.is_empty() { "0x05/0x0f/0x85" } else { &p.raw_type }
-            ),
-        );
-        if !blockers.contains(&issue) {
-            blockers.push(issue);
-        }
-    }
-}
+/// Scan cap for table-wide planner checks, matching the
+/// analysis cap: parsers emit at most 4096 entries, and a
+/// hand-built table past that must not mint unbounded blockers
+/// or quadratic scans. Past the cap the plan blocks outright
+/// (`too-many-partitions`), so unscanned entries can never make
+/// a plan feasible.
+const MAX_PLANNED_PARTITIONS: usize = 4096;
 
 /// Blockers that apply to any operation on this table/geometry.
 /// `overlap_blocks` is false for delete, where only an overlap
@@ -1652,13 +2431,45 @@ fn common_blockers(
     options: LayoutOptions,
 ) -> Vec<PlanIssue> {
     let mut out = Vec::new();
+    let scanned = &table.partitions[..table.partitions.len().min(MAX_PLANNED_PARTITIONS)];
+    if table.partitions.len() > MAX_PLANNED_PARTITIONS {
+        out.push(PlanIssue::new(
+            "too-many-partitions",
+            format!(
+                "table lists {} partitions, past the {MAX_PLANNED_PARTITIONS} planner cap; refusing to plan on a table that cannot be fully inspected",
+                table.partitions.len()
+            ),
+        ));
+    }
     // An MBR extended container anywhere hides its EBR logical
     // chain, which is not modelled: a corrupt logical partition
     // can extend outside the container into any gap, so no
-    // operation on this table is plannable (like hybrid).
-    for p in &table.partitions {
-        extended_blocker(p, &mut out);
+    // operation on this table is plannable (like hybrid). One
+    // summary blocker, however many containers there are.
+    {
+        let mut extended = scanned.iter().filter(|p| is_extended_container(p));
+        if let Some(first) = extended.next() {
+            let extra = extended.count();
+            out.push(PlanIssue::new(
+                "extended-container",
+                format!(
+                    "partition #{} is an MBR extended container ({}){}; logical partitions/EBR chain are not modelled, refusing to plan on this table",
+                    first.index,
+                    if first.raw_type.trim().is_empty() {
+                        "0x05/0x0f/0x85".to_string()
+                    } else {
+                        display_clean(first.raw_type.trim())
+                    },
+                    if extra > 0 {
+                        format!(" (+{extra} more)")
+                    } else {
+                        String::new()
+                    }
+                ),
+            ));
+        }
     }
+    out.extend(identity_blockers(table, analysis.table_kind, scanned));
     if analysis.sector_size > 0
         && analysis.disk_size_bytes > 0
         && analysis.disk_size_bytes % analysis.sector_size != 0
@@ -1701,27 +2512,30 @@ fn common_blockers(
         };
         let mut seen: BTreeSet<u32> = BTreeSet::new();
         let mut duplicates: Vec<u32> = Vec::new();
-        for p in &table.partitions {
-            if !seen.insert(p.index) && !duplicates.contains(&p.index) {
+        let mut duplicates_seen: BTreeSet<u32> = BTreeSet::new();
+        // One summary blocker for corrupt indices, however many
+        // there are: per-entry blockers would let a hostile table
+        // mint thousands of messages.
+        let mut corrupt_indices: Vec<u32> = Vec::new();
+        for p in scanned {
+            if !seen.insert(p.index) && duplicates_seen.insert(p.index) {
                 duplicates.push(p.index);
             }
-            if p.index == 0 {
-                out.push(PlanIssue::new(
-                    "corrupt-partition-index",
-                    "a partition has index 0; partition numbering starts at 1".into(),
-                ));
-            } else if let Some(cap) = capacity {
-                if p.index > cap {
-                    out.push(PlanIssue::new(
-                        "corrupt-partition-index",
-                        format!(
-                            "partition index #{} exceeds the {} slot capacity {cap}",
-                            p.index,
-                            analysis.table_kind.label()
-                        ),
-                    ));
-                }
+            if p.index == 0 || capacity.is_some_and(|cap| p.index > cap) {
+                corrupt_indices.push(p.index);
             }
+        }
+        if !corrupt_indices.is_empty() {
+            out.push(PlanIssue::new(
+                "corrupt-partition-index",
+                format!(
+                    "{} partition(s) have a corrupt index (0 or past the {} slot capacity{}), first #{}",
+                    corrupt_indices.len(),
+                    analysis.table_kind.label(),
+                    capacity.map(|cap| format!(" {cap}")).unwrap_or_default(),
+                    corrupt_indices[0]
+                ),
+            ));
         }
         if !duplicates.is_empty() {
             out.push(PlanIssue::new(
@@ -1734,9 +2548,9 @@ fn common_blockers(
         }
         {
             let mut guids: BTreeSet<String> = BTreeSet::new();
-            for p in &table.partitions {
+            for p in scanned {
                 if let Some(g) = &p.unique_guid {
-                    let g = g.trim().trim_matches(['{', '}']).to_ascii_uppercase();
+                    let g = strip_one_brace_pair(g.trim()).to_ascii_uppercase();
                     if g.is_empty()
                         || g == "00000000-0000-0000-0000-000000000000"
                         || !guids.insert(g)
@@ -1826,7 +2640,7 @@ fn common_blockers(
             format!(
                 "partition table parse reported {} warning(s) (first: {});                  refusing to plan changes on a partial or unmodelled table",
                 table.warnings.len(),
-                table.warnings[0]
+                display_clean(&table.warnings[0])
             ),
         ));
     }
@@ -1938,6 +2752,9 @@ fn type_issues(
 ) {
     let t_owned = canonical_create_type(type_name);
     let t = t_owned.as_str();
+    // Echoed type names are capped/cleaned: a hostile megabyte
+    // "type" must not mint a megabyte blocker message.
+    let t_display = display_clean(t);
     if t.is_empty() {
         blockers.push(PlanIssue::new(
             "missing-type",
@@ -1955,7 +2772,7 @@ fn type_issues(
     if t == "Empty" || t == "GPT protective" {
         blockers.push(PlanIssue::new(
             "reserved-type",
-            format!("type {t:?} is a table-structure marker, not a usable partition type"),
+            format!("type {t_display:?} is a table-structure marker, not a usable partition type"),
         ));
         return;
     }
@@ -1981,13 +2798,15 @@ fn type_issues(
                 blockers.push(PlanIssue::new(
                     "type-kind-mismatch",
                     format!(
-                        "{t:?} is an MBR type name; on GPT use the corresponding GPT type (e.g. \"Linux filesystem\" or \"Microsoft Basic Data\") or a type GUID"
+                        "{t_display:?} is an MBR type name; on GPT use the corresponding GPT type (e.g. \"Linux filesystem\" or \"Microsoft Basic Data\") or a type GUID"
                     ),
                 ));
             } else {
                 blockers.push(PlanIssue::new(
                     "unknown-type",
-                    format!("unknown GPT type {t:?}; supply a known type name or a type GUID"),
+                    format!(
+                        "unknown GPT type {t_display:?}; supply a known type name or a type GUID"
+                    ),
                 ));
             }
         }
@@ -2002,19 +2821,19 @@ fn type_issues(
             } else if GPT_KNOWN_TYPES.contains(&t) {
                 blockers.push(PlanIssue::new(
                     "type-kind-mismatch",
-                    format!("{t:?} is a GPT-only type; it has no MBR type byte"),
+                    format!("{t_display:?} is a GPT-only type; it has no MBR type byte"),
                 ));
             } else {
                 blockers.push(PlanIssue::new(
                     "unknown-type",
-                    format!("unknown MBR type {t:?}; supply a known MBR type name"),
+                    format!("unknown MBR type {t_display:?}; supply a known MBR type name"),
                 ));
             }
         }
         TableKind::Unknown => {
             warnings.push(PlanIssue::new(
                 "type-unchecked",
-                format!("table kind unknown; type {t:?} not validated"),
+                format!("table kind unknown; type {t_display:?} not validated"),
             ));
         }
     }
@@ -2022,7 +2841,7 @@ fn type_issues(
 
 // ---------- create ----------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CreateRequest {
     /// The chosen free gap (or a sub-range of one), as reported by
     /// `LayoutAnalysis::gaps`. The new partition is placed at the
@@ -2038,6 +2857,23 @@ pub struct CreateRequest {
     /// Align start and size to the layout alignment (1 MiB default).
     pub align: bool,
     pub disk_read_only: bool,
+}
+
+/// Manual Debug: derived Debug would print hand-built
+/// type/name/filesystem strings verbatim, secret shapes
+/// included.
+impl std::fmt::Debug for CreateRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateRequest")
+            .field("gap", &self.gap)
+            .field("size_bytes", &self.size_bytes)
+            .field("type_name", &crate::debug_redacted(&self.type_name))
+            .field("name", &crate::debug_redacted(&self.name))
+            .field("filesystem", &crate::debug_redacted_opt(&self.filesystem))
+            .field("align", &self.align)
+            .field("disk_read_only", &self.disk_read_only)
+            .finish()
+    }
 }
 
 impl CreateRequest {
@@ -2089,6 +2925,7 @@ pub fn plan_create_with_options(
         blockers.push(PlanIssue::new("disk-read-only", "disk is read-only".into()));
     }
     let canonical_type = canonical_create_type(&request.type_name);
+    let canonical_display = display_clean(&canonical_type);
     type_issues(
         analysis.table_kind,
         &request.type_name,
@@ -2122,11 +2959,41 @@ pub fn plan_create_with_options(
             "MBR partitions have no name field; the name would be dropped".into(),
         ));
     }
+    if request.name.len() > 256 {
+        // Even where the name would be dropped (MBR), an unbounded
+        // name must not ride into preview labels/messages.
+        blockers.push(PlanIssue::new(
+            "invalid-name",
+            format!(
+                "partition name is {} bytes; names over 256 bytes are refused",
+                request.name.len()
+            ),
+        ));
+    }
+    if analysis.table_kind.is_gpt_family()
+        && !request.name.is_empty()
+        && table
+            .partitions
+            .iter()
+            .take(MAX_PLANNED_PARTITIONS)
+            .any(|p| p.name.eq_ignore_ascii_case(&request.name))
+    {
+        // A second entry with the same PARTLABEL makes
+        // by-partlabel references ambiguous (wrong-target risk).
+        blockers.push(PlanIssue::new(
+            "duplicate-partition-name",
+            format!(
+                "a partition named {:?} already exists; by-partlabel references would be ambiguous",
+                display_clean(&request.name)
+            ),
+        ));
+    }
     // Filesystem: a clean allowlist-shaped token only. Dirty
     // tokens (control/newline/space/shell-shaped) are rejected,
     // clean unknown tokens only warn.
     let mut filesystem_token: Option<String> = None;
     if let Some(fs) = &request.filesystem {
+        let fs_display = display_clean(fs);
         let token = fs.trim().to_ascii_lowercase();
         let clean = fs.trim() == fs
             && !token.is_empty()
@@ -2149,7 +3016,7 @@ pub fn plan_create_with_options(
             blockers.push(PlanIssue::new(
                 "invalid-filesystem",
                 format!(
-                    "filesystem {fs:?} is not a clean token (letters/digits/_+.- only, no whitespace or control characters)"
+                    "filesystem {fs_display:?} is not a clean token (letters/digits/_+.- only, no whitespace or control characters)"
                 ),
             ));
         } else {
@@ -2184,7 +3051,7 @@ pub fn plan_create_with_options(
             } else if token == "swap" && canonical_type != "Linux swap" {
                 warnings.push(PlanIssue::new(
                     "filesystem-type-mismatch",
-                    format!("swap filesystem on a {canonical_type} partition is unusual"),
+                    format!("swap filesystem on a {canonical_display} partition is unusual"),
                 ));
             }
             filesystem_token = Some(token);
@@ -2194,7 +3061,15 @@ pub fn plan_create_with_options(
     // Slot availability / would-be index: smallest unused index
     // within the table kind's slot count.
     let max_index = analysis.limits.max_partitions.unwrap_or(u32::MAX);
-    let used_indices: BTreeSet<u32> = table.partitions.iter().map(|p| p.index).collect();
+    // Capped scan: past the planner cap the plan already blocks
+    // (too-many-partitions), so an index chosen from the scanned
+    // prefix can never be acted on.
+    let used_indices: BTreeSet<u32> = table
+        .partitions
+        .iter()
+        .take(MAX_PLANNED_PARTITIONS)
+        .map(|p| p.index)
+        .collect();
     let new_index = (1..=max_index).find(|i| !used_indices.contains(i));
     if new_index.is_none() {
         blockers.push(PlanIssue::new(
@@ -2297,6 +3172,22 @@ pub fn plan_create_with_options(
                                     )),
                                 }
                             }
+                            // Sector rounding alone (align=false or
+                            // 1-sector alignment) also enlarges the
+                            // request; say so instead of silently
+                            // planning a bigger partition.
+                            if bytes_for_sectors(sectors, sector_size) != request.size_bytes
+                                && !warnings.iter().any(|w| w.code == "size-rounded-up")
+                            {
+                                warnings.push(PlanIssue::new(
+                                    "size-rounded-up",
+                                    format!(
+                                        "size rounded up from {} to {} to a whole number of sectors",
+                                        human_bytes(request.size_bytes),
+                                        human_bytes(bytes_for_sectors(sectors, sector_size))
+                                    ),
+                                ));
+                            }
                             if sectors > gap_sectors {
                                 blockers.push(PlanIssue::new(
                                     "gap-too-small",
@@ -2341,14 +3232,22 @@ pub fn plan_create_with_options(
     if let Some(range) = resulting {
         after.push(PreviewRange {
             index: new_index,
-            label: format!(
-                "new {} partition{}",
-                canonical_type,
-                if request.name.is_empty() {
-                    String::new()
-                } else {
-                    format!(" {:?}", request.name)
-                }
+            // Redact the joined label once (raw pieces,
+            // bounded before joining), not each piece alone:
+            // a bare secret key in the type with a
+            // credential-shaped name (or vice versa) is only
+            // recognisable across the join.
+            label: display_clean_wide(
+                &format!(
+                    "new {} partition{}",
+                    bounded_prefix(&canonical_type, 512),
+                    if request.name.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {:?}", bounded_prefix(&request.name, 512))
+                    }
+                ),
+                256,
             ),
             range,
             kind: PreviewKind::New,
@@ -2371,7 +3270,7 @@ pub fn plan_create_with_options(
             PlanStepKind::WritePartitionEntry,
             format!(
                 "Write partition #{index} ({}) at {range} ({})",
-                canonical_type,
+                canonical_display,
                 human_bytes(range.bytes(sector_size))
             ),
         ));
@@ -2473,7 +3372,8 @@ pub fn plan_delete(
                     format!("partition #{} has invalid range {range}", p.index),
                 ));
             }
-            extended_blocker(p, &mut blockers);
+            // Extended-container identity is table-wide in
+            // common_blockers; no per-target duplicate needed.
             attribute_issues(p, true, &mut blockers, &mut warnings);
             if request.flags.mounted {
                 blockers.push(PlanIssue::new(
@@ -2522,7 +3422,7 @@ pub fn plan_delete(
                     "boot-critical-type",
                     format!(
                         "partition #{} is a {} partition; deleting it can make the machine unbootable",
-                        p.index, canonical
+                        p.index, display_clean(&canonical)
                     ),
                 ));
             }
@@ -2550,7 +3450,7 @@ pub fn plan_delete(
                 format!(
                     "deleting partition #{} ({}, {}) destroys access to all data on it",
                     p.index,
-                    p.type_name,
+                    display_clean(&p.type_name),
                     human_bytes(range.bytes(sector_size))
                 ),
             ));
@@ -2577,7 +3477,8 @@ pub fn plan_delete(
             }
             if let Some(guid) = &p.unique_guid {
                 notes.push(format!(
-                    "unique GUID {guid} may be referenced by fstab/bootloader entries; update them after deletion"
+                    "unique GUID {} may be referenced by fstab/bootloader entries; update them after deletion",
+                    display_clean(guid)
                 ));
             }
         }
@@ -2723,7 +3624,6 @@ pub fn plan_resize(
         )),
         Some(p) => {
             let range = SectorRange::new(p.first_lba, p.last_lba);
-            extended_blocker(p, &mut blockers);
             let shrink_requested = request.new_size_bytes > 0
                 && range.is_valid()
                 && request.new_size_bytes < range.bytes(sector_size);
@@ -2781,6 +3681,20 @@ pub fn plan_resize(
                                     "aligned new size overflows the LBA space".into(),
                                 )),
                             }
+                        }
+                        // Sector rounding alone also enlarges the
+                        // request (see create); say so.
+                        if bytes_for_sectors(sectors, sector_size) != request.new_size_bytes
+                            && !warnings.iter().any(|w| w.code == "size-rounded-up")
+                        {
+                            warnings.push(PlanIssue::new(
+                                "size-rounded-up",
+                                format!(
+                                    "new size rounded up from {} to {} to a whole number of sectors",
+                                    human_bytes(request.new_size_bytes),
+                                    human_bytes(bytes_for_sectors(sectors, sector_size))
+                                ),
+                            ));
                         }
                         Some(sectors)
                     }
@@ -2952,6 +3866,8 @@ pub fn plan_resize(
                                         | "BIOS Boot"
                                         | "Microsoft Reserved"
                                         | "Linux root (x86-64)"
+                                        | "Linux home"
+                                        | "Linux /var"
                                         | "Windows Recovery"
                                 ) || request.flags.boot
                                     || p.bootable
@@ -2960,7 +3876,7 @@ pub fn plan_resize(
                                         "boot-partition-shrink",
                                         format!(
                                             "partition #{} is boot-critical ({}); shrinking it risks an unbootable machine",
-                                            p.index, canonical
+                                            p.index, display_clean(&canonical)
                                         ),
                                     ));
                                 }
@@ -3157,7 +4073,7 @@ impl MatchStatus {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CrossCheckEntry {
     /// Table index / live partition number, when either exists.
     pub index: Option<u32>,
@@ -3172,7 +4088,24 @@ pub struct CrossCheckEntry {
     pub messages: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Manual Debug: derived Debug would print a hand-built live
+/// name / messages verbatim, secret shapes included.
+impl std::fmt::Debug for CrossCheckEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CrossCheckEntry")
+            .field("index", &self.index)
+            .field("status", &self.status)
+            .field("table_range", &self.table_range)
+            .field("table_size_bytes", &self.table_size_bytes)
+            .field("live_name", &crate::debug_redacted_opt(&self.live_name))
+            .field("live_size_bytes", &self.live_size_bytes)
+            .field("live_first_lba", &self.live_first_lba)
+            .field("messages", &crate::debug_redacted_list(&self.messages))
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct CrossCheckReport {
     pub entries: Vec<CrossCheckEntry>,
     pub matched: usize,
@@ -3181,6 +4114,24 @@ pub struct CrossCheckReport {
     pub missing_live: usize,
     pub missing_in_table: usize,
     pub warnings: Vec<String>,
+}
+
+/// Manual Debug: derived Debug would print hand-built warning
+/// strings (and, through the entries, live names/messages)
+/// verbatim, secret shapes included. Entries keep their own
+/// (redacting) Debug.
+impl std::fmt::Debug for CrossCheckReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CrossCheckReport")
+            .field("entries", &self.entries)
+            .field("matched", &self.matched)
+            .field("start_unknown", &self.start_unknown)
+            .field("mismatched", &self.mismatched)
+            .field("missing_live", &self.missing_live)
+            .field("missing_in_table", &self.missing_in_table)
+            .field("warnings", &crate::debug_redacted_list(&self.warnings))
+            .finish()
+    }
 }
 
 impl CrossCheckReport {
@@ -3221,19 +4172,44 @@ pub fn cross_check_table_vs_disk(
 ) -> CrossCheckReport {
     let mut entries: Vec<CrossCheckEntry> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
-    if table.partitions.len() > 4096 || disk.partitions.len() > 4096 {
+    // The cap bounds the work, not just the report: past it the
+    // comparison is incomplete (and inconsistent), and only the
+    // capped prefix is inspected — a hostile snapshot must not
+    // mint quadratic matching or unbounded entries.
+    let table_parts = &table.partitions[..table.partitions.len().min(MAX_PLANNED_PARTITIONS)];
+    let live_parts = &disk.partitions[..disk.partitions.len().min(MAX_PLANNED_PARTITIONS)];
+    if table.partitions.len() > MAX_PLANNED_PARTITIONS
+        || disk.partitions.len() > MAX_PLANNED_PARTITIONS
+    {
         warnings.push(
             "partition count exceeds the 4096 cross-check cap; comparison is incomplete".into(),
         );
     }
     // An untrusted table cannot cross-check as consistent:
-    // parser warnings, CRC failure, hybrid kind, unknown disk
-    // size and index 0 are inconsistencies, not decoration.
+    // parser warnings, CRC failure/unverified, hybrid/unknown
+    // kind, unknown disk size and index 0 are inconsistencies,
+    // not decoration.
     for w in table.warnings.iter().take(16) {
-        warnings.push(format!("table warning: {w}"));
+        warnings.push(format!("table warning: {}", display_clean(w)));
     }
     if table.header_crc_ok == Some(false) || table.entries_crc_ok == Some(false) {
         warnings.push("table CRC check failed; table is untrusted".into());
+    }
+    let kind = TableKind::from_table_kind(table.kind);
+    match kind {
+        TableKind::Gpt | TableKind::Hybrid => {
+            if table.header_crc_ok != Some(true) || table.entries_crc_ok != Some(true) {
+                warnings.push(
+                    "GPT header/entries CRC not verified; cross-check cannot prove consistency"
+                        .into(),
+                );
+            }
+        }
+        TableKind::Unknown => warnings.push(format!(
+            "unrecognised table kind {:?}; cross-check cannot prove consistency",
+            display_clean(table.kind)
+        )),
+        TableKind::Mbr => {}
     }
     if table.kind == "hybrid" {
         warnings.push("hybrid MBR/GPT table; cross-check cannot prove consistency".into());
@@ -3241,9 +4217,7 @@ pub fn cross_check_table_vs_disk(
     if disk.size_bytes == 0 {
         warnings.push("live disk size is unknown (0); beyond-disk checks cannot pass".into());
     }
-    if table.partitions.iter().any(|p| p.index == 0)
-        || disk.partitions.iter().any(|p| p.number == Some(0))
-    {
+    if table_parts.iter().any(|p| p.index == 0) || live_parts.iter().any(|p| p.number == Some(0)) {
         warnings.push("partition index 0 is invalid".into());
     }
     let sector_valid = sector_size_valid(sector_size);
@@ -3251,13 +4225,86 @@ pub fn cross_check_table_vs_disk(
         warnings.push(format!(
             "sector size {sector_size} is invalid; comparisons cannot be trusted"
         ));
+    } else if disk.size_bytes > 0 && disk.size_bytes % sector_size != 0 {
+        warnings.push(format!(
+            "live disk size {} is not a multiple of the {sector_size}-byte sector size; geometry is not bound",
+            disk.size_bytes
+        ));
+    }
+    // Structural identity/layout defects are inconsistencies even
+    // when every live partition matches by number/size/start: an
+    // overlapping or reserved-space layout, a malformed raw type
+    // or a duplicated PARTLABEL is not a consistent table.
+    for issue in identity_blockers(table, kind, table_parts) {
+        warnings.push(issue.message);
+    }
+    if kind.is_gpt_family() {
+        let disk_sectors = if sector_valid {
+            disk.size_bytes / sector_size
+        } else {
+            0
+        };
+        for issue in gpt_geometry_issues(table, disk_sectors, sector_size)
+            .into_iter()
+            .take(8)
+        {
+            warnings.push(format!("GPT geometry inconsistent: {issue}"));
+        }
+    }
+    if sector_valid && disk.size_bytes > 0 {
+        let analysis = analyze_layout(table, disk.size_bytes, sector_size);
+        if analysis.overlap_count > 0 {
+            warnings.push(format!(
+                "table layout has {} overlapping partition pair(s)",
+                analysis.overlap_count
+            ));
+        }
+        if !analysis.out_of_bounds.is_empty() {
+            warnings.push(format!(
+                "{} table partition(s) lie outside the disk/usable range, first: {}",
+                analysis.out_of_bounds.len(),
+                analysis.out_of_bounds[0].message
+            ));
+        }
+        if table_parts.iter().any(|p| is_extended_container(p)) {
+            warnings.push(
+                "MBR extended container present; logical partitions are not modelled and cross-check cannot prove consistency"
+                    .into(),
+            );
+        }
+    }
+    // A live partition naming a different parent disk, or two
+    // live partitions sharing one device name, is a wrong-target
+    // ambiguity however well the numbers match.
+    {
+        let mut live_names: BTreeSet<&str> = BTreeSet::new();
+        let mut warned_names: BTreeSet<&str> = BTreeSet::new();
+        for p in live_parts {
+            if !p.parent.is_empty() && p.parent != disk.name {
+                warnings.push(format!(
+                    "live partition {} names parent {} but was reported on disk {}; matching is ambiguous",
+                    display_clean(&p.name),
+                    display_clean(&p.parent),
+                    display_clean(&disk.name)
+                ));
+            }
+            if !p.name.is_empty()
+                && !live_names.insert(p.name.as_str())
+                && warned_names.insert(p.name.as_str())
+            {
+                warnings.push(format!(
+                    "live disk reports partition name {} more than once",
+                    display_clean(&p.name)
+                ));
+            }
+        }
     }
     // Duplicate numbers on either side make matching ambiguous
     // and the report inconsistent.
     {
         let mut seen: BTreeSet<u32> = BTreeSet::new();
         let mut warned: BTreeSet<u32> = BTreeSet::new();
-        for p in &disk.partitions {
+        for p in live_parts {
             if let Some(n) = p.number {
                 if !seen.insert(n) && warned.insert(n) {
                     warnings.push(format!(
@@ -3268,7 +4315,7 @@ pub fn cross_check_table_vs_disk(
         }
         let mut seen: BTreeSet<u32> = BTreeSet::new();
         let mut warned: BTreeSet<u32> = BTreeSet::new();
-        for tp in &table.partitions {
+        for tp in table_parts {
             if !seen.insert(tp.index) && warned.insert(tp.index) {
                 warnings.push(format!(
                     "table reports partition index #{} more than once",
@@ -3278,8 +4325,18 @@ pub fn cross_check_table_vs_disk(
         }
     }
 
+    // First live partition per number (duplicates already warned
+    // and reported separately); map lookup keeps matching linearithmic
+    // instead of rescanning the live list per table entry.
+    let mut live_by_number: BTreeMap<u32, &crate::Partition> = BTreeMap::new();
+    for p in live_parts {
+        if let Some(n) = p.number {
+            live_by_number.entry(n).or_insert(p);
+        }
+    }
+    let table_indices: BTreeSet<u32> = table_parts.iter().map(|tp| tp.index).collect();
     let mut seen_table: BTreeSet<u32> = BTreeSet::new();
-    for tp in &table.partitions {
+    for tp in table_parts {
         let range = SectorRange::new(tp.first_lba, tp.last_lba);
         let table_size: Option<u64> = if range.is_valid() && sector_valid {
             range.sectors().checked_mul(sector_size)
@@ -3322,7 +4379,7 @@ pub fn cross_check_table_vs_disk(
             });
             continue;
         }
-        let live = disk.partitions.iter().find(|p| p.number == Some(tp.index));
+        let live = live_by_number.get(&tp.index).copied();
         match live {
             None => entries.push(CrossCheckEntry {
                 index: Some(tp.index),
@@ -3334,7 +4391,9 @@ pub fn cross_check_table_vs_disk(
                 live_first_lba: None,
                 messages: vec![format!(
                     "table partition #{} ({}) has no live counterpart on {}",
-                    tp.index, tp.type_name, disk.name
+                    tp.index,
+                    display_clean(&tp.type_name),
+                    display_clean(&disk.name)
                 )],
             }),
             Some(p) => {
@@ -3348,14 +4407,14 @@ pub fn cross_check_table_vs_disk(
                             .map(human_bytes)
                             .unwrap_or_else(|| "overflow/invalid".into()),
                         human_bytes(p.size_bytes),
-                        p.name
+                        display_clean(&p.name)
                     ));
                 }
                 let (live_first_lba, start_state) = match p.start_sector {
                     None => {
                         messages.push(format!(
                             "live partition {} reports no start sector; start unverified",
-                            p.name
+                            display_clean(&p.name)
                         ));
                         (None, None)
                     }
@@ -3366,7 +4425,7 @@ pub fn cross_check_table_vs_disk(
                             if !ok {
                                 messages.push(format!(
                                         "partition #{} start differs: table LBA {} vs live LBA {lba} ({})",
-                                        tp.index, tp.first_lba, p.name
+                                        tp.index, tp.first_lba, display_clean(&p.name)
                                     ));
                             }
                             (Some(lba), Some(ok))
@@ -3374,7 +4433,7 @@ pub fn cross_check_table_vs_disk(
                         _ => {
                             messages.push(format!(
                                     "live start of {} (512-byte sector {start512}) does not land on a {sector_size}-byte LBA boundary or overflows",
-                                    p.name
+                                    display_clean(&p.name)
                                 ));
                             (None, Some(false))
                         }
@@ -3392,7 +4451,7 @@ pub fn cross_check_table_vs_disk(
                     status,
                     table_range: Some(range),
                     table_size_bytes: table_size,
-                    live_name: Some(p.name.clone()),
+                    live_name: Some(display_clean(&p.name)),
                     live_size_bytes: Some(p.size_bytes),
                     live_first_lba,
                     messages,
@@ -3402,19 +4461,19 @@ pub fn cross_check_table_vs_disk(
     }
 
     let mut seen_live: BTreeSet<u32> = BTreeSet::new();
-    for p in &disk.partitions {
+    for p in live_parts {
         match p.number {
             None => entries.push(CrossCheckEntry {
                 index: None,
                 status: MatchStatus::UnnumberedLive,
                 table_range: None,
                 table_size_bytes: None,
-                live_name: Some(p.name.clone()),
+                live_name: Some(display_clean(&p.name)),
                 live_size_bytes: Some(p.size_bytes),
                 live_first_lba: None,
                 messages: vec![format!(
                     "live partition {} has no number and cannot be matched to the table",
-                    p.name
+                    display_clean(&p.name)
                 )],
             }),
             Some(n) if !seen_live.insert(n) => entries.push(CrossCheckEntry {
@@ -3422,30 +4481,32 @@ pub fn cross_check_table_vs_disk(
                 status: MatchStatus::DuplicateLive,
                 table_range: None,
                 table_size_bytes: None,
-                live_name: Some(p.name.clone()),
+                live_name: Some(display_clean(&p.name)),
                 live_size_bytes: Some(p.size_bytes),
                 live_first_lba: None,
                 messages: vec![format!(
                     "live partition {} duplicates number #{n}; matching is ambiguous",
-                    p.name
+                    display_clean(&p.name)
                 )],
             }),
-            Some(n) if !table.partitions.iter().any(|tp| tp.index == n) => {
+            Some(n) if !table_indices.contains(&n) => {
                 entries.push(CrossCheckEntry {
                     index: Some(n),
                     status: MatchStatus::MissingInTable,
                     table_range: None,
                     table_size_bytes: None,
-                    live_name: Some(p.name.clone()),
+                    live_name: Some(display_clean(&p.name)),
                     live_size_bytes: Some(p.size_bytes),
+                    // A start off the LBA boundary has no LBA;
+                    // flooring it would invent a position.
                     live_first_lba: p.start_sector.and_then(|st| {
                         st.checked_mul(512)
-                            .filter(|_| sector_valid)
+                            .filter(|b| sector_valid && b % sector_size == 0)
                             .map(|b| b / sector_size)
                     }),
                     messages: vec![format!(
                         "live partition {} (#{n}) is not in the table; the table may be stale or from another disk",
-                        p.name
+                        display_clean(&p.name)
                     )],
                 })
             }
@@ -3455,7 +4516,7 @@ pub fn cross_check_table_vs_disk(
 
     // Beyond-disk ends, with checked arithmetic (overflow is
     // beyond any disk).
-    for tp in &table.partitions {
+    for tp in table_parts {
         if !SectorRange::new(tp.first_lba, tp.last_lba).is_valid() {
             continue;
         }
@@ -3475,14 +4536,14 @@ pub fn cross_check_table_vs_disk(
                 "table partition #{} ends at {} but live disk {} is {}",
                 tp.index,
                 human_bytes(end),
-                disk.name,
+                display_clean(&disk.name),
                 human_bytes(disk.size_bytes)
             )),
             _ => {}
         }
     }
     if disk.size_bytes > 0 {
-        for p in &disk.partitions {
+        for p in live_parts {
             if let Some(start512) = p.start_sector {
                 let end = start512
                     .checked_mul(512)
@@ -3490,13 +4551,13 @@ pub fn cross_check_table_vs_disk(
                 match end {
                     None => warnings.push(format!(
                         "live partition {} end overflows byte arithmetic",
-                        p.name
+                        display_clean(&p.name)
                     )),
                     Some(end) if end > disk.size_bytes => warnings.push(format!(
                         "live partition {} ends at {} but disk {} is {}",
-                        p.name,
+                        display_clean(&p.name),
                         human_bytes(end),
-                        disk.name,
+                        display_clean(&disk.name),
                         human_bytes(disk.size_bytes)
                     )),
                     _ => {}
@@ -3567,7 +4628,11 @@ mod tests {
             first_lba: first,
             last_lba: last,
             name: String::new(),
-            unique_guid: None,
+            // GPT entries carry a PARTUUID; MBR entries (0x.. raw
+            // type) legitimately carry none. Missing identity is
+            // a planner blocker, so clean fixtures state theirs.
+            unique_guid: (!raw_type.starts_with("0x"))
+                .then(|| format!("{index:08x}-1234-1234-1234-1234567890ab")),
             bootable: false,
         }
     }
@@ -3588,7 +4653,13 @@ mod tests {
         let crc = if kind == "MBR" { None } else { Some(true) };
         PartitionTable {
             kind,
-            disk_guid: None,
+            // Clean fixtures carry a disk identity, as the parser
+            // reports for an initialised disk.
+            disk_guid: Some(if kind == "MBR" {
+                "mbr-signature-1234abcd".into()
+            } else {
+                "12345678-1234-1234-1234-1234567890ab".into()
+            }),
             // Geometry matching the 100 MiB / 512-byte fixture disk.
             gpt_geometry: if matches!(kind, "GPT" | "hybrid") {
                 geom(128, 34, 204_766, 204_799)
@@ -4418,11 +5489,11 @@ mod tests {
         let mut req = ResizeRequest::new(2, 10 * MIB);
         req.min_size_bytes = Some(MIB);
         assert!(plan_resize(&t, DISK, SECTOR, &req).has_blocker("extended-container"));
-        // Required/hidden/no-automount block delete and shrink.
+        // Required/no-block-IO/legacy-bootable block delete and shrink.
         for (bit, code) in [
             (1u64, "required-partition"),
-            (2, "hidden-partition"),
-            (4, "no-automount-partition"),
+            (2, "no-block-io-partition"),
+            (4, "legacy-bootable-partition"),
         ] {
             let mut t = gpt_two();
             t.partitions[1].attributes = bit;
@@ -4679,7 +5750,7 @@ mod disk4_opplan_tests {
     fn mbr(parts: Vec<TablePartition>) -> PartitionTable {
         PartitionTable {
             kind: "MBR",
-            disk_guid: None,
+            disk_guid: Some("mbr-signature-1234abcd".into()),
             gpt_geometry: None,
             partitions: parts,
             header_crc_ok: None,
@@ -4734,5 +5805,645 @@ mod disk4_opplan_tests {
         let plan = plan_delete(&t, 100 * 1024 * 1024 + 1, 512, &DeleteRequest::new(1));
         assert!(!plan.feasible);
         assert!(plan.blockers.iter().any(|b| b.code == "invalid-geometry"));
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    fn part(type_name: &str) -> TablePartition {
+        TablePartition {
+            index: 1,
+            type_name: type_name.into(),
+            raw_type: String::new(),
+            attributes: 0,
+            first_lba: 2048,
+            last_lba: 43007,
+            name: String::new(),
+            unique_guid: None,
+            bootable: false,
+        }
+    }
+
+    #[test]
+    fn lowercase_system_types_canonicalise_for_guards() {
+        for (given, want) in [
+            ("windows recovery", "Windows Recovery"),
+            ("microsoft reserved", "Microsoft Reserved"),
+            ("efi system", "EFI System"),
+            ("Windows Basic Data", "Microsoft Basic Data"),
+        ] {
+            assert_eq!(canonical_partition_type(&part(given)), want, "{given}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+    use crate::{DiskKind, Health, Partition};
+
+    const MIB: u64 = 1024 * 1024;
+    const DISK: u64 = 100 * MIB;
+    const SECTOR: u64 = 512;
+    const LINUX_FS_GUID: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
+    const LINUX_HOME_GUID: &str = "933AC7E1-2EB4-4F13-B844-0E14E2AEF915";
+
+    fn part(index: u32, first: u64, last: u64, type_name: &str, raw: &str) -> TablePartition {
+        TablePartition {
+            index,
+            type_name: type_name.into(),
+            raw_type: raw.into(),
+            attributes: 0,
+            first_lba: first,
+            last_lba: last,
+            name: String::new(),
+            // GPT entries carry a PARTUUID; MBR (0x.. raw) none.
+            unique_guid: (!raw.starts_with("0x") && !raw.starts_with("0X"))
+                .then(|| format!("{index:08x}-1234-1234-1234-1234567890ab")),
+            bootable: false,
+        }
+    }
+    fn gpt(parts: Vec<TablePartition>) -> PartitionTable {
+        PartitionTable {
+            kind: "GPT",
+            disk_guid: Some("12345678-1234-1234-1234-1234567890ab".into()),
+            gpt_geometry: Some(GptGeometry {
+                entry_count: 128,
+                entry_size: 128,
+                entries_lba: 2,
+                first_usable_lba: 34,
+                last_usable_lba: 204_766,
+                alternate_lba: 204_799,
+            }),
+            partitions: parts,
+            header_crc_ok: Some(true),
+            entries_crc_ok: Some(true),
+            warnings: Vec::new(),
+        }
+    }
+    fn mbr(parts: Vec<TablePartition>) -> PartitionTable {
+        PartitionTable {
+            kind: "MBR",
+            disk_guid: Some("mbr-signature-1234abcd".into()),
+            gpt_geometry: None,
+            partitions: parts,
+            header_crc_ok: None,
+            entries_crc_ok: None,
+            warnings: Vec::new(),
+        }
+    }
+    fn two() -> PartitionTable {
+        gpt(vec![
+            part(1, 2048, 43_007, "Linux filesystem", LINUX_FS_GUID),
+            part(2, 61_440, 102_399, "Linux filesystem", LINUX_FS_GUID),
+        ])
+    }
+    fn live_disk() -> Disk {
+        Disk {
+            name: "sda".into(),
+            kind: DiskKind::Physical,
+            model: Some("Example SSD".into()),
+            vendor: None,
+            mapper_name: None,
+            size_bytes: DISK,
+            removable: false,
+            read_only: false,
+            rotational: Some(false),
+            partitions: vec![
+                Partition {
+                    name: "sda1".into(),
+                    parent: "sda".into(),
+                    number: Some(1),
+                    size_bytes: 20 * MIB,
+                    start_sector: Some(2048),
+                    ..Default::default()
+                },
+                Partition {
+                    name: "sda2".into(),
+                    parent: "sda".into(),
+                    number: Some(2),
+                    size_bytes: 20 * MIB,
+                    start_sector: Some(61_440),
+                    ..Default::default()
+                },
+            ],
+            mount_points: Vec::new(),
+            filesystem: None,
+            label: None,
+            uuid: None,
+            usage: None,
+            health: Health::Unknown("test".into()),
+        }
+    }
+
+    #[test]
+    fn empty_or_malformed_raw_identity_never_feasible() {
+        // Zero GPT type GUID dressed as Linux filesystem.
+        let t = gpt(vec![part(
+            1,
+            2048,
+            43_007,
+            "Linux filesystem",
+            "00000000-0000-0000-0000-000000000000",
+        )]);
+        let plan = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(1));
+        assert!(
+            plan.has_blocker("corrupt-type-identity"),
+            "{}",
+            plan.summary()
+        );
+        // Malformed GPT raw type.
+        let t = gpt(vec![part(1, 2048, 43_007, "Linux filesystem", "0x83")]);
+        assert!(plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(1))
+            .has_blocker("corrupt-type-identity"));
+        // MBR empty (0x00) and protective (0xee) markers as partitions.
+        for raw in ["0x00", "0xee", "0x8", "0x+83", "garbage"] {
+            let t = mbr(vec![part(1, 2048, 43_007, "Linux", raw)]);
+            let plan = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(1));
+            assert!(
+                plan.has_blocker("corrupt-type-identity"),
+                "{raw}: {}",
+                plan.summary()
+            );
+        }
+        // Zero disk GUID and malformed unique GUID bind nothing.
+        let mut t = two();
+        t.disk_guid = Some("00000000-0000-0000-0000-000000000000".into());
+        assert!(
+            plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2)).has_blocker("corrupt-disk-guid")
+        );
+        let mut t = two();
+        t.partitions[1].unique_guid = Some("not-a-guid".into());
+        assert!(plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2))
+            .has_blocker("corrupt-partition-guid"));
+        // Double-braced GUID is malformed, not a spelling variant.
+        let mut t = two();
+        t.partitions[1].unique_guid = Some("{{12345678-1234-1234-1234-1234567890AB}}".into());
+        assert!(plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2))
+            .has_blocker("corrupt-partition-guid"));
+    }
+
+    #[test]
+    fn table_wide_identity_defects_block_any_operation() {
+        let gap = SectorRange::new(43_008, 61_439);
+        // Reserved attributes on a non-target entry block create.
+        let mut t = two();
+        t.partitions[0].attributes = 1 << 10;
+        let plan = plan_create(
+            &t,
+            DISK,
+            SECTOR,
+            &CreateRequest::new(gap, MIB, "Linux filesystem"),
+        );
+        assert!(
+            plan.has_blocker("reserved-attributes"),
+            "{}",
+            plan.summary()
+        );
+        // Duplicate PARTLABELs (case-insensitive) block create.
+        let mut t = two();
+        t.partitions[0].name = "Data".into();
+        t.partitions[1].name = "data".into();
+        let plan = plan_create(
+            &t,
+            DISK,
+            SECTOR,
+            &CreateRequest::new(gap, MIB, "Linux filesystem"),
+        );
+        assert!(
+            plan.has_blocker("duplicate-partition-name"),
+            "{}",
+            plan.summary()
+        );
+        // Creating a second entry with an existing name blocks too.
+        let mut t = two();
+        t.partitions[0].name = "data".into();
+        let mut req = CreateRequest::new(gap, MIB, "Linux filesystem");
+        req.name = "DATA".into();
+        assert!(plan_create(&t, DISK, SECTOR, &req).has_blocker("duplicate-partition-name"));
+        // Two MBR boot flags: ambiguous boot target.
+        let mut a = part(1, 2048, 43_007, "Linux", "0x83");
+        a.bootable = true;
+        let mut b = part(2, 61_440, 102_399, "Linux", "0x83");
+        b.bootable = true;
+        let t = mbr(vec![a, b]);
+        assert!(plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(1))
+            .has_blocker("ambiguous-boot-partition"));
+        // GPT legacy-BIOS-bootable is legitimate identity, not a
+        // stray MBR flag: deleting the *other* partition plans
+        // fine (see gpt_legacy_bootable_does_not_brick_planning).
+        let mut t = two();
+        t.partitions[0].bootable = true;
+        t.partitions[0].attributes = 0b100;
+        let plan = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+        assert!(plan.feasible, "{}", plan.summary());
+        // A name stated on MBR (no such field) blocks; so does an
+        // unbounded create name even where it would be dropped.
+        let mut p = part(1, 2048, 43_007, "Linux", "0x83");
+        p.name = "spoof".into();
+        let t = mbr(vec![p]);
+        assert!(plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(1))
+            .has_blocker("corrupt-partition-name"));
+        let t = mbr(vec![part(1, 2048, 43_007, "Linux", "0x83")]);
+        let mut req = CreateRequest::new(gap, MIB, "Linux");
+        req.name = "x".repeat(300);
+        assert!(plan_create(&t, DISK, SECTOR, &req).has_blocker("invalid-name"));
+    }
+
+    #[test]
+    fn gpt_legacy_bootable_does_not_brick_planning() {
+        // Parser shape for a legacy-BIOS-bootable GPT entry:
+        // attribute bit 2 set and bootable=true. That is
+        // legitimate identity, so plans that do not touch the
+        // bootable entry itself stay feasible.
+        let gap = SectorRange::new(43_008, 61_439);
+        let mut t = two();
+        t.partitions[0].bootable = true;
+        t.partitions[0].attributes = 0b100;
+        let plan = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+        assert!(plan.feasible, "{}", plan.summary());
+        assert!(!plan.has_blocker("corrupt-boot-flag"));
+        assert!(!plan.has_blocker("ambiguous-boot-partition"));
+        let plan = plan_create(
+            &t,
+            DISK,
+            SECTOR,
+            &CreateRequest::new(gap, MIB, "Linux filesystem"),
+        );
+        assert!(plan.feasible, "{}", plan.summary());
+        // Growing the other partition, and growing the bootable
+        // one itself (warning, not a blanket blocker).
+        let plan = plan_resize(&t, DISK, SECTOR, &ResizeRequest::new(2, 30 * MIB));
+        assert!(plan.feasible, "{}", plan.summary());
+        let plan = plan_resize(&t, DISK, SECTOR, &ResizeRequest::new(1, 29 * MIB));
+        assert!(plan.feasible, "{}", plan.summary());
+        assert!(plan.has_warning("system-or-boot-grow"));
+        // Target-specific protection remains: deleting or
+        // shrinking the bootable entry itself is refused.
+        assert!(plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(1)).has_blocker("boot-partition"));
+        let mut req = ResizeRequest::new(1, 10 * MIB);
+        req.min_size_bytes = Some(MIB);
+        assert!(plan_resize(&t, DISK, SECTOR, &req).has_blocker("boot-partition-shrink"));
+        // Two GPT legacy-bootable entries still do not brick an
+        // unrelated create (unlike two MBR boot flags, above).
+        let mut t = two();
+        for p in &mut t.partitions {
+            p.bootable = true;
+            p.attributes = 0b100;
+        }
+        let plan = plan_create(
+            &t,
+            DISK,
+            SECTOR,
+            &CreateRequest::new(gap, MIB, "Linux filesystem"),
+        );
+        assert!(plan.feasible, "{}", plan.summary());
+        assert!(!plan.has_blocker("ambiguous-boot-partition"));
+    }
+
+    #[test]
+    fn missing_or_empty_identity_never_feasible() {
+        let gap = SectorRange::new(43_008, 61_439);
+        // Clean baseline: GPT names are optional, so empty names
+        // with real GUIDs plan fine.
+        assert!(plan_delete(&two(), DISK, SECTOR, &DeleteRequest::new(2)).feasible);
+        // Missing/empty disk GUID blocks delete, create and
+        // resize alike (destructive ops bind to no disk).
+        for disk_guid in [None, Some(String::new()), Some("   ".into())] {
+            let mut t = two();
+            t.disk_guid = disk_guid;
+            let plan = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+            assert!(
+                !plan.feasible && plan.has_blocker("corrupt-disk-guid"),
+                "{}",
+                plan.summary()
+            );
+            assert!(plan_create(
+                &t,
+                DISK,
+                SECTOR,
+                &CreateRequest::new(gap, MIB, "Linux filesystem")
+            )
+            .has_blocker("corrupt-disk-guid"));
+            assert!(
+                plan_resize(&t, DISK, SECTOR, &ResizeRequest::new(2, 30 * MIB))
+                    .has_blocker("corrupt-disk-guid")
+            );
+            let mut req = ResizeRequest::new(2, 10 * MIB);
+            req.min_size_bytes = Some(MIB);
+            assert!(plan_resize(&t, DISK, SECTOR, &req).has_blocker("corrupt-disk-guid"));
+        }
+        // Missing/empty unique GUID on the target, and on a
+        // non-target entry (table-wide: rewriting the table
+        // would carry the unbound entry along).
+        for idx in [0, 1] {
+            for unique in [None, Some(String::new())] {
+                let mut t = two();
+                t.partitions[idx].unique_guid = unique;
+                let plan = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+                assert!(
+                    !plan.feasible && plan.has_blocker("corrupt-partition-guid"),
+                    "idx {idx}: {}",
+                    plan.summary()
+                );
+            }
+        }
+        // Empty raw type identity, target or not.
+        for idx in [0, 1] {
+            let mut t = two();
+            t.partitions[idx].raw_type = String::new();
+            let plan = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+            assert!(
+                !plan.feasible && plan.has_blocker("corrupt-type-identity"),
+                "idx {idx}: {}",
+                plan.summary()
+            );
+        }
+        // Empty GPT disk with no disk GUID cannot be created on.
+        let mut t = gpt(vec![]);
+        t.disk_guid = None;
+        assert!(plan_create(
+            &t,
+            DISK,
+            SECTOR,
+            &CreateRequest::new(SectorRange::new(2048, 43_007), MIB, "Linux filesystem")
+        )
+        .has_blocker("corrupt-disk-guid"));
+        // MBR: missing/zero/empty signature and empty raw type
+        // block; a clean MBR entry (no PARTUUID, no name — both
+        // legitimately absent) deletes fine.
+        let clean = mbr(vec![part(1, 2048, 43_007, "Linux", "0x83")]);
+        assert!(plan_delete(&clean, DISK, SECTOR, &DeleteRequest::new(1)).feasible);
+        for disk_guid in [
+            None,
+            Some(String::new()),
+            Some("mbr-signature-00000000".into()),
+        ] {
+            let mut t = clean.clone();
+            t.disk_guid = disk_guid;
+            let plan = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(1));
+            assert!(
+                !plan.feasible && plan.has_blocker("corrupt-disk-guid"),
+                "{}",
+                plan.summary()
+            );
+        }
+        let mut t = clean;
+        t.partitions[0].raw_type = String::new();
+        assert!(plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(1))
+            .has_blocker("corrupt-type-identity"));
+    }
+
+    #[test]
+    fn bind_plan_to_disk_never_rebinds_or_blanks() {
+        let t = two();
+        let disk = live_disk();
+        let mut plan = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+        assert!(plan.feasible, "{}", plan.summary());
+        assert!(bind_plan_to_disk(&mut plan, &disk, DISK));
+        let bound = plan.expected_disk_fingerprint.clone();
+        assert!(bound.as_deref().is_some_and(|fp| !fp.is_empty()));
+        // Re-binding the same identity is idempotent.
+        assert!(bind_plan_to_disk(&mut plan, &disk, DISK));
+        assert_eq!(plan.expected_disk_fingerprint, bound);
+        // A different disk (same size) cannot silently rebind a
+        // confirmed plan, and the stored fingerprint survives.
+        let mut other = live_disk();
+        other.name = "sdb".into();
+        assert!(!bind_plan_to_disk(&mut plan, &other, DISK));
+        assert_eq!(plan.expected_disk_fingerprint, bound);
+        let mut other = live_disk();
+        other.model = Some("Other SSD".into());
+        assert!(!bind_plan_to_disk(&mut plan, &other, DISK));
+        assert_eq!(plan.expected_disk_fingerprint, bound);
+        // Blank disk identity refuses and never blanks the
+        // existing binding.
+        let mut blank = live_disk();
+        blank.name = String::new();
+        assert!(!bind_plan_to_disk(&mut plan, &blank, DISK));
+        assert_eq!(plan.expected_disk_fingerprint, bound);
+        // Blank identity on an unbound plan leaves it unbound.
+        for name in ["", "   "] {
+            let mut fresh = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+            let mut blank = live_disk();
+            blank.name = name.into();
+            assert!(!bind_plan_to_disk(&mut fresh, &blank, DISK));
+            assert!(fresh.expected_disk_fingerprint.is_none());
+        }
+        // Blank plan fingerprints refuse, leaving the plan as-is:
+        // a blank table fingerprint, and a pre-existing blank or
+        // foreign disk fingerprint, are never overwritten.
+        let mut fresh = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+        fresh.expected_table_fingerprint = String::new();
+        assert!(!bind_plan_to_disk(&mut fresh, &disk, DISK));
+        assert!(fresh.expected_disk_fingerprint.is_none());
+        for existing in ["", "   ", "0123456789abcdef"] {
+            let mut fresh = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+            fresh.expected_disk_fingerprint = Some(existing.into());
+            assert!(!bind_plan_to_disk(&mut fresh, &disk, DISK));
+            assert_eq!(fresh.expected_disk_fingerprint.as_deref(), Some(existing));
+        }
+    }
+
+    #[test]
+    fn plan_fingerprint_binds_operation_not_just_table() {
+        let t = two();
+        let create = plan_create(
+            &t,
+            DISK,
+            SECTOR,
+            &CreateRequest::new(SectorRange::new(43_008, 61_439), MIB, "Linux filesystem"),
+        );
+        let delete = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+        assert!(create.feasible && delete.feasible);
+        // Same table fingerprint, different operation token.
+        assert_eq!(
+            create.expected_table_fingerprint,
+            delete.expected_table_fingerprint
+        );
+        assert_ne!(plan_fingerprint(&create), plan_fingerprint(&delete));
+        // Swapping the target after confirmation changes the token.
+        let mut swapped = delete.clone();
+        swapped.target_index = Some(1);
+        assert_ne!(plan_fingerprint(&delete), plan_fingerprint(&swapped));
+    }
+
+    #[test]
+    fn disk_binding_refuses_unbound_blocked_and_drifted() {
+        let t = two();
+        let disk = live_disk();
+        let mut plan = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(2));
+        assert!(plan.feasible, "{}", plan.summary());
+        // Unbound: table match alone never names a device.
+        assert!(plan_matches_table(&plan, &t, DISK, SECTOR));
+        assert!(!plan_matches_disk(&plan, &disk, &t, DISK, SECTOR));
+        // Wrong-sized disk cannot acquire the binding.
+        let mut wrong = live_disk();
+        wrong.size_bytes = DISK * 2;
+        assert!(!bind_plan_to_disk(&mut plan, &wrong, DISK));
+        assert!(plan.expected_disk_fingerprint.is_none());
+        assert!(bind_plan_to_disk(&mut plan, &disk, DISK));
+        assert!(plan_matches_disk(&plan, &disk, &t, DISK, SECTOR));
+        // Drift: model, kernel name, or a newly mounted target.
+        let mut drifted = live_disk();
+        drifted.model = Some("Other SSD".into());
+        assert!(!plan_matches_disk(&plan, &drifted, &t, DISK, SECTOR));
+        let mut drifted = live_disk();
+        drifted.name = "sdb".into();
+        assert!(!plan_matches_disk(&plan, &drifted, &t, DISK, SECTOR));
+        let mut drifted = live_disk();
+        drifted.partitions[1].mount_points = vec!["/data".into()];
+        assert!(!plan_matches_disk(&plan, &drifted, &t, DISK, SECTOR));
+        // A blocked plan cannot be bound.
+        let mut blocked = plan_delete(&t, DISK, SECTOR, &DeleteRequest::new(9));
+        assert!(!blocked.feasible);
+        assert!(!bind_plan_to_disk(&mut blocked, &disk, DISK));
+        assert!(!plan_matches_disk(&blocked, &disk, &t, DISK, SECTOR));
+    }
+
+    #[test]
+    fn fingerprint_hashes_past_old_caps() {
+        // Warnings differing only past the old 256 cap.
+        let mut a = two();
+        a.warnings = (0..300).map(|i| format!("w{i}")).collect();
+        let mut b = a.clone();
+        b.warnings[299] = "different".into();
+        assert_ne!(
+            table_fingerprint(&a, DISK, SECTOR),
+            table_fingerprint(&b, DISK, SECTOR)
+        );
+        // Partitions differing only past the old 8192 cap.
+        let mk = |last_name: &str| {
+            let mut parts: Vec<TablePartition> = (0..8193)
+                .map(|i| part(i + 1, 2048, 2048, "Linux filesystem", LINUX_FS_GUID))
+                .collect();
+            parts[8192].name = last_name.into();
+            gpt(parts)
+        };
+        assert_ne!(
+            table_fingerprint(&mk("a"), DISK, SECTOR),
+            table_fingerprint(&mk("b"), DISK, SECTOR)
+        );
+    }
+
+    #[test]
+    fn cross_check_structural_defects_and_caps() {
+        // Overlapping table partitions that both "match" live.
+        let t = gpt(vec![
+            part(1, 2048, 43_007, "Linux filesystem", LINUX_FS_GUID),
+            part(2, 40_000, 80_959, "Linux filesystem", LINUX_FS_GUID),
+        ]);
+        let mut disk = live_disk();
+        disk.partitions[1].start_sector = Some(40_000);
+        let report = cross_check_table_vs_disk(&t, &disk, SECTOR);
+        assert!(!report.is_consistent());
+        assert!(report.warnings.iter().any(|w| w.contains("overlap")));
+        // Unknown kind never proves consistency.
+        let mut t = two();
+        t.kind = "weird";
+        let report = cross_check_table_vs_disk(&t, &live_disk(), SECTOR);
+        assert!(!report.is_consistent());
+        // Live partition naming another parent disk.
+        let mut disk = live_disk();
+        disk.partitions[0].parent = "sdb".into();
+        let report = cross_check_table_vs_disk(&two(), &disk, SECTOR);
+        assert!(!report.is_consistent());
+        assert!(report.warnings.iter().any(|w| w.contains("parent")));
+        // Duplicate live device names.
+        let mut disk = live_disk();
+        disk.partitions[1].name = "sda1".into();
+        let report = cross_check_table_vs_disk(&two(), &disk, SECTOR);
+        assert!(!report.is_consistent());
+        // Past the cap, entries stay bounded and inconsistent.
+        let mut disk = live_disk();
+        disk.partitions = (0..5000)
+            .map(|i| Partition {
+                name: format!("sda{i}"),
+                parent: "sda".into(),
+                number: None,
+                size_bytes: MIB,
+                start_sector: None,
+                ..Default::default()
+            })
+            .collect();
+        let report = cross_check_table_vs_disk(&gpt(vec![]), &disk, SECTOR);
+        assert!(!report.is_consistent());
+        assert!(report.entries.len() <= MAX_PLANNED_PARTITIONS);
+    }
+
+    #[test]
+    fn sector_rounding_warned_and_shrink_home_blocked() {
+        let t = two();
+        let mut req = CreateRequest::new(
+            SectorRange::new(43_008, 61_439),
+            MIB + 100,
+            "Linux filesystem",
+        );
+        req.align = false;
+        let plan = plan_create(&t, DISK, SECTOR, &req);
+        assert!(plan.feasible, "{}", plan.summary());
+        assert!(plan.has_warning("size-rounded-up"));
+        assert_eq!(plan.resulting_range.unwrap().bytes(SECTOR), MIB + SECTOR);
+        let mut req = ResizeRequest::new(2, 21 * MIB + 100);
+        req.align_end = false;
+        let plan = plan_resize(&t, DISK, SECTOR, &req);
+        assert!(plan.feasible, "{}", plan.summary());
+        assert!(plan.has_warning("size-rounded-up"));
+        // Shrinking Linux home is refused like deleting it.
+        let t = gpt(vec![part(1, 2048, 43_007, "Linux home", LINUX_HOME_GUID)]);
+        let mut req = ResizeRequest::new(1, 10 * MIB);
+        req.min_size_bytes = Some(MIB);
+        let plan = plan_resize(&t, DISK, SECTOR, &req);
+        assert!(
+            plan.has_blocker("boot-partition-shrink"),
+            "{}",
+            plan.summary()
+        );
+    }
+
+    #[test]
+    fn debug_redacted_and_summary_capped() {
+        let t = two();
+        let mut req = CreateRequest::new(SectorRange::new(43_008, 61_439), MIB, "Linux filesystem");
+        req.name = "hunter2secret".into();
+        let mut plan = plan_create(&t, DISK, SECTOR, &req);
+        assert!(plan.feasible, "{}", plan.summary());
+        let dbg = format!("{plan:?}");
+        assert!(!dbg.contains("hunter2secret"), "{dbg}");
+        assert!(!dbg.contains(&plan.expected_table_fingerprint), "{dbg}");
+        plan.feasible = false;
+        plan.blockers = (0..20)
+            .map(|i| PlanIssue::new("x", format!("blocker-{i}")))
+            .collect();
+        let summary = plan.summary();
+        assert!(summary.contains("+12 more"), "{summary}");
+        assert!(!summary.contains("blocker-19"), "{summary}");
+        // Plan-message names redact before the 64-char cap: a
+        // secret straddling it, or containing separators past
+        // the scan window, leaks no prefix.
+        let name = format!("{} password=hunter2secret", "a".repeat(50));
+        assert!(!display_clean(&name).contains("hunter"));
+        let name = format!("alice:hunter2secret/{}", "hunter2secret".repeat(1000));
+        assert!(!display_clean(&name).contains("hunter"));
+        assert_eq!(display_clean("My Passport"), "My Passport");
+    }
+
+    #[test]
+    fn too_many_partitions_blocks_with_bounded_blockers() {
+        let parts: Vec<TablePartition> = (0..5000)
+            .map(|i| part(i + 1, 2048, 2048, "Linux filesystem", LINUX_FS_GUID))
+            .collect();
+        let t = gpt(parts);
+        let plan = plan_create(
+            &t,
+            DISK,
+            SECTOR,
+            &CreateRequest::new(SectorRange::new(43_008, 61_439), MIB, "Linux filesystem"),
+        );
+        assert!(!plan.feasible && plan.has_blocker("too-many-partitions"));
+        assert!(plan.blockers.len() < 2000, "{}", plan.blockers.len());
+        assert!(plan.steps.iter().all(|s| !s.destructive));
     }
 }

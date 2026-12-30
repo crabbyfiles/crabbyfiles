@@ -148,18 +148,22 @@ fn assess_mdn(message: &Message, body: &str) -> Option<DeliveryReport> {
 /// Addresses this account sent to (Sent folder recipients),
 /// for DSN matching. Bounded by the mailbox itself.
 pub fn sent_addresses(store: &MailStore, account_id: &str) -> Vec<String> {
-    let sent_folders: Vec<&str> = store
+    let sent_folders: std::collections::HashSet<&str> = store
         .folders
         .iter()
         .filter(|f| f.account_id == account_id && f.kind == crate::FolderKind::Sent)
         .map(|f| f.id.as_str())
         .collect();
+    // First-appearance order in `out`; mirror set so a
+    // large Sent folder does not rescan recipients (the
+    // old scan was quadratic in distinct recipients).
     let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for message in &store.messages {
-        if message.account_id == account_id && sent_folders.contains(&message.folder_id.as_str()) {
+        if message.account_id == account_id && sent_folders.contains(message.folder_id.as_str()) {
             for addr in message.to.iter().chain(message.cc.iter()) {
                 let email = addr.email.to_ascii_lowercase();
-                if !out.contains(&email) {
+                if seen.insert(email.clone()) {
                     out.push(email);
                 }
             }
@@ -281,6 +285,48 @@ mod tests {
     }
 
     const DSN: &str = "Reporting-MTA: dns; mx.example.com\n\nFinal-Recipient: rfc822; gone@example.com\nAction: failed\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550 user unknown\n\nFinal-Recipient: rfc822; stranger@example.com\nAction: failed\nStatus: 5.0.0\n";
+
+    #[test]
+    fn sent_addresses_dedup_case_variants_first_appearance_order() {
+        let mut store = crate::demo_mailbox(1_700_000_000);
+        let account = store.accounts[0].id.clone();
+        let sent = store
+            .system_folder(&account, crate::FolderKind::Sent)
+            .unwrap()
+            .id
+            .clone();
+        store.messages.retain(|m| m.folder_id != sent);
+        for (i, (to, cc)) in [
+            ("Bob@Example.com", "alice@example.com"),
+            ("bob@example.COM", "Carol@Example.com"),
+            ("ALICE@example.com", "bob@example.com"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut msg = message(None, Vec::new());
+            msg.id = format!("sent-{i}");
+            msg.account_id = account.clone();
+            msg.folder_id = sent.clone();
+            msg.to = vec![Address::new(None, to)];
+            msg.cc = vec![Address::new(None, cc)];
+            store.messages.push(msg);
+        }
+        // Same recipients under another account must not leak in.
+        let mut other = message(None, Vec::new());
+        other.account_id = "someone-else".into();
+        other.folder_id = sent;
+        other.to = vec![Address::new(None, "mallory@example.com")];
+        store.messages.push(other);
+        assert_eq!(
+            sent_addresses(&store, &account),
+            vec![
+                "bob@example.com".to_string(),
+                "alice@example.com".to_string(),
+                "carol@example.com".to_string(),
+            ]
+        );
+    }
 
     #[test]
     fn dsn_plan_matches_sent_set_and_flags_unmatched() {

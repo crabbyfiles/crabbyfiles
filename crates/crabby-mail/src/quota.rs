@@ -256,23 +256,11 @@ fn parse_string_or_atom(s: &str) -> Option<(String, &str)> {
 /// Canonical unsigned decimal: digits only, no sign, no leading
 /// zero unless the value is exactly zero.
 fn parse_canonical_u64(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_u64_option(s)
 }
 
 fn parse_canonical_i64(s: &str) -> Option<i64> {
-    let digits = s.strip_prefix('-').unwrap_or(s);
-    if digits.is_empty()
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-        || (digits.len() > 1 && digits.starts_with('0'))
-        || s == "-0"
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_i64_option(s)
 }
 
 /// Exact `* <KEYWORD> ` prefix: single SP separators, keyword a
@@ -481,36 +469,13 @@ pub struct QuotaBook {
 }
 
 fn escape_field(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            _ => out.push(ch),
-        }
-    }
-    out
+    foundation::text::escape_field(s)
 }
 
 fn unescape_field(s: &str) -> Option<String> {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next()? {
-                '\\' => out.push('\\'),
-                't' => out.push('\t'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                _ => return None,
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    Some(out)
+    // Foundation refuses exactly the unknown/trailing escapes
+    // this wrapper's `None` covered.
+    foundation::text::unescape_field(s).ok()
 }
 
 impl QuotaBook {
@@ -890,5 +855,15 @@ mod tests {
         assert!(QuotaBook::deserialize(padded).snapshots.is_empty());
         let good = "crabby-quota\tv1\nsnap\ta\tINBOX\troot\t1000\nres\tSTORAGE\t1\t2\n";
         assert_eq!(QuotaBook::deserialize(good).snapshots.len(), 1);
+    }
+
+    #[test]
+    fn delegated_field_escape_round_trips_and_refuses_bad_escapes() {
+        for raw in ["plain", "a\tb", "a\nb", "a\rb", "a\\b", "\\t\\n", ""] {
+            assert_eq!(unescape_field(&escape_field(raw)).as_deref(), Some(raw));
+        }
+        assert_eq!(escape_field("a\tb\nc\rd\\e"), "a\\tb\\nc\\rd\\\\e");
+        assert_eq!(unescape_field("bad\\x"), None);
+        assert_eq!(unescape_field("trailing\\"), None);
     }
 }

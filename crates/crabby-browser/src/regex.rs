@@ -866,7 +866,7 @@ fn class_node(kind: ClassKind) -> Node {
 impl Regex {
     pub fn compile(source: &str, flags_text: &str) -> Result<Regex, String> {
         let flags = Flags::parse(flags_text)?;
-        if source.chars().count() > MAX_PATTERN_CHARS {
+        if source.chars().take(MAX_PATTERN_CHARS + 1).count() > MAX_PATTERN_CHARS {
             return Err("pattern exceeds the Crabby JS regex subset cap".into());
         }
         let chars: Vec<char> = source.chars().collect();
@@ -1026,7 +1026,33 @@ fn chars_equal(a: char, b: char, ignore_case: bool) -> bool {
     if !ignore_case {
         return false;
     }
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(&b);
+    }
     a.to_lowercase().eq(b.to_lowercase())
+}
+
+/// Case-insensitive class-range membership for one char,
+/// folding once instead of once per range.
+fn class_range_matches(ranges: &[(char, char)], ch: char, ignore_case: bool) -> bool {
+    if ranges.iter().any(|(lo, hi)| *lo <= ch && ch <= *hi) {
+        return true;
+    }
+    if !ignore_case {
+        return false;
+    }
+    if ch.is_ascii() {
+        let lower = ch.to_ascii_lowercase();
+        let upper = ch.to_ascii_uppercase();
+        return ranges
+            .iter()
+            .any(|(lo, hi)| (*lo <= lower && lower <= *hi) || (*lo <= upper && upper <= *hi));
+    }
+    let lower = ch.to_lowercase().next();
+    let upper = ch.to_uppercase().next();
+    ranges.iter().any(|(lo, hi)| {
+        lower.is_some_and(|c| *lo <= c && c <= *hi) || upper.is_some_and(|c| *lo <= c && c <= *hi)
+    })
 }
 
 fn is_word(ch: char) -> bool {
@@ -1201,19 +1227,7 @@ impl<'a> Matcher<'a> {
                 };
                 let mut inside = kinds.iter().any(|kind| kind.matches(ch));
                 if !inside {
-                    inside = ranges.iter().any(|(lo, hi)| {
-                        (*lo <= ch && ch <= *hi)
-                            || (flags.ignore_case
-                                && ch
-                                    .to_lowercase()
-                                    .next()
-                                    .is_some_and(|lower| *lo <= lower && lower <= *hi))
-                            || (flags.ignore_case
-                                && ch
-                                    .to_uppercase()
-                                    .next()
-                                    .is_some_and(|upper| *lo <= upper && upper <= *hi))
-                    });
+                    inside = class_range_matches(ranges, ch, flags.ignore_case);
                 }
                 (inside != *negated) && cont(next, captures, steps)?
             }
@@ -1469,19 +1483,7 @@ impl<'a> Matcher<'a> {
                     let ch = text[start];
                     let mut inside = kinds.iter().any(|kind| kind.matches(ch));
                     if !inside {
-                        inside = ranges.iter().any(|(lo, hi)| {
-                            (*lo <= ch && ch <= *hi)
-                                || (flags.ignore_case
-                                    && ch
-                                        .to_lowercase()
-                                        .next()
-                                        .is_some_and(|lower| *lo <= lower && lower <= *hi))
-                                || (flags.ignore_case
-                                    && ch
-                                        .to_uppercase()
-                                        .next()
-                                        .is_some_and(|upper| *lo <= upper && upper <= *hi))
-                        });
+                        inside = class_range_matches(ranges, ch, flags.ignore_case);
                     }
                     inside != *negated
                 }
@@ -1714,6 +1716,16 @@ impl<'a> Matcher<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn case_insensitive_class_folds_ascii_and_unicode() {
+        assert!(Regex::compile("[k]", "i").unwrap().is_match("K"));
+        // Kelvin sign lowercases to k.
+        assert!(Regex::compile("[k]", "i").unwrap().is_match("\u{212a}"));
+        assert!(Regex::compile("[A-Z]", "i").unwrap().is_match("q"));
+        assert!(!Regex::compile("[A-Z]", "").unwrap().is_match("q"));
+        assert!(Regex::compile("AbC", "i").unwrap().is_match("aBc"));
+    }
 
     fn find(pattern: &str, flags: &str, text: &str) -> Option<Match> {
         Regex::compile(pattern, flags)

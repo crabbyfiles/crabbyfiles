@@ -19,6 +19,7 @@
 //!   a confirmation token over the job identity the human saw,
 //!   mirroring the stale-lock break flow.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use foundation::crypto::sha256;
@@ -143,12 +144,15 @@ pub fn unique_job_id(name: &str, existing: &[BackupJob]) -> Result<String> {
             "job name {name:?} has no letters or digits for an id"
         ));
     }
-    if !existing.iter().any(|j| j.id == base) {
+    // Index existing ids once: rescanning `existing` for
+    // every suffix candidate was O(candidates * jobs).
+    let taken: HashSet<&str> = existing.iter().map(|j| j.id.as_str()).collect();
+    if !taken.contains(base.as_str()) {
         return Ok(base);
     }
     for n in 2..10_000 {
         let candidate = format!("{base}-{n}");
-        if !existing.iter().any(|j| j.id == candidate) {
+        if !taken.contains(candidate.as_str()) {
             return Ok(candidate);
         }
     }
@@ -161,13 +165,14 @@ pub fn unique_job_id(name: &str, existing: &[BackupJob]) -> Result<String> {
 /// the field; edit the jobs file directly for those.
 pub fn parse_sources_field(text: &str) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     for part in text.split(['\n', ';']) {
         let part = part.trim();
         if part.is_empty() {
             continue;
         }
         let path = PathBuf::from(part);
-        if !out.contains(&path) {
+        if seen.insert(path.clone()) {
             out.push(path);
         }
     }
@@ -180,9 +185,10 @@ pub fn parse_sources_field(text: &str) -> Vec<PathBuf> {
 /// the jobs file / `--exclude` can carry it.)
 pub fn parse_excludes_field(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for part in text.split([',', '\n']) {
         let part = part.trim();
-        if !part.is_empty() && !out.iter().any(|p| p == part) {
+        if !part.is_empty() && seen.insert(part) {
             out.push(part.to_string());
         }
     }
@@ -356,17 +362,16 @@ pub fn orchestration_text(orch: &crate::orchestration::JobOrchestration) -> Stri
 
 pub fn parse_orchestration_text(text: &str) -> Result<crate::orchestration::JobOrchestration> {
     let mut orch = crate::orchestration::JobOrchestration::default();
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for pair in text.split_whitespace() {
         let Some((key, value)) = pair.split_once(':') else {
             return invalid(format!(
                 "bad orchestration {pair:?} (want key:value pairs: after:, group:, priority:, cpu:, io:, est-bytes:, est-secs:)"
             ));
         };
-        if seen.contains(&key) {
+        if !seen.insert(key) {
             return invalid(format!("orchestration key {key:?} listed twice"));
         }
-        seen.push(key);
         let num = |what: &str| -> Result<u64> {
             crate::parse_canonical_u64(value).ok_or_else(|| {
                 crate::BackupError::Invalid(format!(
@@ -376,12 +381,18 @@ pub fn parse_orchestration_text(text: &str) -> Result<crate::orchestration::JobO
         };
         match key {
             "after" => {
+                // Bounded collect: validate caps depends_on;
+                // take one past a generous bound first.
                 orch.depends_on = value
                     .split(',')
                     .map(str::trim)
                     .filter(|d| !d.is_empty())
+                    .take(65)
                     .map(str::to_string)
                     .collect();
+                if orch.depends_on.len() > 64 {
+                    return invalid("orchestration after: too many job ids");
+                }
                 if orch.depends_on.is_empty() {
                     return invalid("orchestration after: needs at least one job id");
                 }
@@ -399,8 +410,17 @@ pub fn parse_orchestration_text(text: &str) -> Result<crate::orchestration::JobO
                     ))
                 })?;
             }
-            "cpu" => orch.cpu_units = u32::try_from(num("cpu")?).unwrap_or(u32::MAX),
-            "io" => orch.io_units = u32::try_from(num("io")?).unwrap_or(u32::MAX),
+            // Refuse out-of-range instead of silently
+            // saturating to u32::MAX (identity change on
+            // re-render: cpu:4294967296 became 4294967295).
+            "cpu" => {
+                orch.cpu_units = u32::try_from(num("cpu")?)
+                    .map_err(|_| crate::BackupError::Invalid("cpu units out of range".into()))?
+            }
+            "io" => {
+                orch.io_units = u32::try_from(num("io")?)
+                    .map_err(|_| crate::BackupError::Invalid("io units out of range".into()))?
+            }
             "est-bytes" => orch.est_bytes = num("est-bytes")?,
             "est-secs" => orch.est_secs = num("est-secs")?,
             other => {
@@ -851,5 +871,38 @@ mod tests {
         ] {
             assert!(parse_orchestration_text(bad).is_err(), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod lane3_pinning_tests {
+    use super::*;
+
+    #[test]
+    fn dedup_fields_keep_first_occurrence_order() {
+        assert_eq!(
+            parse_sources_field("/b;/a\n/b; ;/c;/a"),
+            vec![
+                PathBuf::from("/b"),
+                PathBuf::from("/a"),
+                PathBuf::from("/c")
+            ]
+        );
+        assert_eq!(
+            parse_excludes_field("*.tmp, cache\n*.tmp,,docs ,cache"),
+            vec!["*.tmp".to_string(), "cache".to_string(), "docs".to_string()]
+        );
+    }
+
+    #[test]
+    fn unique_job_id_suffix_order_unchanged() {
+        let mk = |id: &str| {
+            let mut job = BackupJob::new(id, vec![PathBuf::from("/s")], PathBuf::from("/d"));
+            job.id = id.to_string();
+            job
+        };
+        let existing = vec![mk("docs"), mk("docs-3"), mk("docs-2")];
+        assert_eq!(unique_job_id("Docs", &existing).unwrap(), "docs-4");
+        assert_eq!(unique_job_id("Photos", &existing).unwrap(), "photos");
     }
 }

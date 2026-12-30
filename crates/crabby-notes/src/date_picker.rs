@@ -38,48 +38,22 @@ pub const MONTH_NAMES: [&str; 12] = [
 pub const WEEKDAY_HEADERS: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
 
 pub fn is_leap_year(year: i64) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    foundation::time::is_leap_year(year)
 }
 
 pub fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
+    foundation::time::days_in_month(year, month)
 }
 
 /// Days from civil date (Howard Hinnant's algorithm); inverse of
 /// [`civil_from_days`]. Valid for the full picker range and the
 /// adjacent-month spill either side of it.
 pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = ((month + 9) % 12) as i64;
-    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    foundation::time::days_from_civil_any_month(year, month, day)
 }
 
 pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if month <= 2 { y + 1 } else { y }, month, day)
+    foundation::time::civil_from_days(days)
 }
 
 /// Monday-first weekday of a civil date: 0 = Monday .. 6 = Sunday.
@@ -146,7 +120,12 @@ impl DatePicker {
     }
 
     fn view_index(&self) -> i64 {
-        self.view_year * 12 + (self.view_month as i64 - 1)
+        // Saturating: the fields are public, and a crafted
+        // extreme year must clamp in set_view_index, not
+        // overflow (debug panic / release wrap).
+        self.view_year
+            .saturating_mul(12)
+            .saturating_add(self.view_month as i64 - 1)
     }
 
     fn set_view_index(&mut self, index: i64) {
@@ -183,15 +162,24 @@ impl DatePicker {
             return false;
         }
         self.selected = (year, month, day);
-        self.set_view_index(year * 12 + (month as i64 - 1));
+        self.set_view_index(year.saturating_mul(12).saturating_add(month as i64 - 1));
         true
     }
 
     fn instant_in_range(&self, year: i64, month: u32, day: u32) -> bool {
-        let at = days_from_civil(year, month, day) * 86_400
-            + self.hour as i64 * 3600
-            + self.minute as i64 * 60;
-        (0..=MAX_REMINDER_AT).contains(&at)
+        (0..=MAX_REMINDER_AT).contains(&self.unix_seconds(year, month, day))
+    }
+
+    /// Unix seconds for a date at the picker's time of
+    /// day, saturating instead of overflowing on crafted
+    /// public-field extremes (the year is clamped far
+    /// outside the reminder range first, so the sign and
+    /// out-of-range verdict stay honest).
+    fn unix_seconds(&self, year: i64, month: u32, day: u32) -> i64 {
+        days_from_civil(year.clamp(-100_000, 100_000), month, day)
+            .saturating_mul(86_400)
+            .saturating_add((self.hour as i64).saturating_mul(3600))
+            .saturating_add((self.minute as i64).saturating_mul(60))
     }
 
     /// Jump selection and view to today (UTC), keeping the time
@@ -203,14 +191,14 @@ impl DatePicker {
 
     /// Step the hour by `delta`, wrapping within the day.
     pub fn step_hour(&mut self, delta: i64) {
-        self.hour = (self.hour as i64 + delta).rem_euclid(24) as u32;
+        self.hour = (self.hour as i64).saturating_add(delta).rem_euclid(24) as u32;
     }
 
     /// Step the minute by `delta` (the panel uses 15), wrapping
     /// within the hour; the hour does not carry, so stepping
     /// minutes never silently changes the picked day.
     pub fn step_minute(&mut self, delta: i64) {
-        self.minute = (self.minute as i64 + delta).rem_euclid(60) as u32;
+        self.minute = (self.minute as i64).saturating_add(delta).rem_euclid(60) as u32;
     }
 
     /// The picked instant as Unix seconds (UTC). Always inside
@@ -220,9 +208,7 @@ impl DatePicker {
     /// [`Self::in_range`] — the store refuses it either way.
     pub fn to_unix(&self) -> i64 {
         let (year, month, day) = self.selected;
-        days_from_civil(year, month, day) * 86_400
-            + self.hour as i64 * 3600
-            + self.minute as i64 * 60
+        self.unix_seconds(year, month, day)
     }
 
     pub fn in_range(&self) -> bool {
@@ -243,8 +229,12 @@ impl DatePicker {
     /// month, including adjacent-month spill so every row is
     /// full. `now` marks today.
     pub fn grid(&self, now: i64) -> [PickerDay; 42] {
-        let first = days_from_civil(self.view_year, self.view_month, 1);
-        let lead = weekday_monday_first(self.view_year, self.view_month, 1) as i64;
+        // Crafted public fields clamp to the navigable
+        // range instead of overflowing the civil math.
+        let view_year = self.view_year.clamp(MIN_PICKER_YEAR, MAX_PICKER_YEAR);
+        let view_month = self.view_month.clamp(1, 12);
+        let first = days_from_civil(view_year, view_month, 1);
+        let lead = weekday_monday_first(view_year, view_month, 1) as i64;
         let start = first - lead;
         let today = civil_from_days(now.div_euclid(86_400));
         std::array::from_fn(|i| {
@@ -253,7 +243,7 @@ impl DatePicker {
                 year,
                 month,
                 day,
-                in_month: year == self.view_year && month == self.view_month,
+                in_month: year == view_year && month == view_month,
                 is_today: (year, month, day) == today,
                 is_selected: (year, month, day) == self.selected,
                 selectable: self.instant_in_range(year, month, day),
@@ -289,6 +279,33 @@ mod tests {
         assert_eq!(days_in_month(2100, 2), 28);
         assert_eq!(days_in_month(2024, 2), 29);
         assert_eq!(days_in_month(2026, 13), 0);
+    }
+
+    #[test]
+    fn chief1011_picker_crafted_extremes_do_not_overflow() {
+        let mut picker = DatePicker {
+            view_year: i64::MAX,
+            view_month: u32::MAX,
+            selected: (i64::MAX, 12, 31),
+            hour: u32::MAX,
+            minute: u32::MAX,
+        };
+        assert!(!picker.in_range());
+        assert!(picker.to_unix() > MAX_REMINDER_AT);
+        let _ = picker.title();
+        let grid = picker.grid(i64::MAX);
+        assert_eq!(grid.len(), 42);
+        assert!(grid.iter().all(|cell| !cell.selectable));
+        picker.step_hour(i64::MAX);
+        picker.step_minute(i64::MIN);
+        assert!(picker.hour < 24 && picker.minute < 60);
+        assert!(!picker.select(i64::MAX, 1, 1));
+        assert!(!picker.select(i64::MIN, 1, 1));
+        let mut picker = DatePicker::from_unix(NOW);
+        assert!(!picker.shift_months(i64::MAX) || picker.view_year == MAX_PICKER_YEAR);
+        assert_eq!(picker.view_year, MAX_PICKER_YEAR);
+        let _ = DatePicker::default_for(i64::MAX);
+        let _ = DatePicker::default_for(i64::MIN);
     }
 
     #[test]

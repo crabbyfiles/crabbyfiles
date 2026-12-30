@@ -455,12 +455,8 @@ pub fn merge_similar(map: &SuperpixelMap, threshold: f32) -> SuperpixelMap {
     }
     let n = map.centers.len();
     let mut parent: Vec<usize> = (0..n).collect();
-    fn find(parent: &mut [usize], mut i: usize) -> usize {
-        while parent[i] != i {
-            parent[i] = parent[parent[i]];
-            i = parent[i];
-        }
-        i
+    fn find(parent: &mut [usize], i: usize) -> usize {
+        foundation::checksum::union_find(parent, i)
     }
     for edge in region_adjacency(map) {
         let (a, b) = (edge.a as usize, edge.b as usize);

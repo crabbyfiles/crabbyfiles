@@ -7,7 +7,6 @@
 //! production SHA-256 path. Our reference implementation remains
 //! in `foundation::crypto::reference` for dual-run tests.
 
-use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -34,20 +33,19 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 pub fn to_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
+    foundation::text::hex_encode(bytes)
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
     to_hex(&sha256(data))
 }
 
-/// Hash a file by streaming it in 64 KiB chunks.
+/// Hash a file by streaming it in 64 KiB chunks. The open is
+/// single, non-blocking, and regular-only: a FIFO/device
+/// swapped in after a caller's stat refuses promptly instead
+/// of hanging the hash; a symlink to a regular file hashes.
 pub fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
-    let mut file = File::open(path)?;
+    let mut file = foundation::fs::open_regular_nonblocking(path, true)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -72,7 +70,7 @@ pub fn hash_file_progress(
     path: &Path,
     progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> io::Result<Option<[u8; 32]>> {
-    let mut file = File::open(path)?;
+    let mut file = foundation::fs::open_regular_nonblocking(path, true)?;
     let total = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
@@ -100,7 +98,7 @@ pub fn hash_file_progress(
 /// the hash). Returns the digest and the exact byte count
 /// hashed, or `None` when the cap was exceeded.
 pub fn hash_file_capped(path: &Path, cap: u64) -> io::Result<Option<([u8; 32], u64)>> {
-    let mut file = File::open(path)?;
+    let mut file = foundation::fs::open_regular_nonblocking(path, true)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;

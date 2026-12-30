@@ -2037,7 +2037,7 @@ pub fn read_shortcut_file(path: &Path) -> LinkResult<ShortcutFile> {
         .ok_or_else(|| LinkError::Refused(format!("not a shortcut file: {}", path.display())))?;
     use std::io::Read;
     let mut buf = Vec::new();
-    fs::File::open(path)?
+    foundation::fs::open_regular_nonblocking(path, true)?
         .take((MAX_SHORTCUT_BYTES + 1) as u64)
         .read_to_end(&mut buf)?;
     if buf.len() > MAX_SHORTCUT_BYTES && format != ShortcutFormat::Lnk {

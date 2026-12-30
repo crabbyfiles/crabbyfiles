@@ -97,37 +97,10 @@ const MAX_CALENDARS: usize = 10_000;
 const MAX_EVENTS: usize = 1_000_000;
 
 // ----- field escaping (same scheme as the notes store) -----
-fn escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
+use foundation::text::escape_field as escape;
 
 fn unescape(s: &str) -> Result<String> {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('\\') => out.push('\\'),
-                Some('t') => out.push('\t'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                other => return Err(fmt_err(format!("bad escape \\{:?}", other))),
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    Ok(out)
+    foundation::text::unescape_field(s).map_err(fmt_err)
 }
 
 const HEADER: &str = "crabby-calendar-store\tv1";
@@ -352,7 +325,10 @@ fn event_zones(event: &Event) -> Vec<&TimeZone> {
 /// would likewise save a store the loader refuses. Erroring
 /// before anything is written keeps the previous store intact.
 fn check_vtimezone_definitions(store: &CalendarStore) -> Result<()> {
-    let mut seen: Vec<&VTimeZone> = Vec::new();
+    // First definition per TZID (the one later definitions
+    // are compared against, as the old linear find did);
+    // rescanning per event/zone was quadratic in events.
+    let mut seen: HashMap<&str, &VTimeZone> = HashMap::new();
     for event in &store.events {
         for zone in event_zones(event) {
             if zone.kind != TzKind::VTimeZoneDefined {
@@ -370,7 +346,7 @@ fn check_vtimezone_definitions(store: &CalendarStore) -> Result<()> {
                     zone.id, definition.tzid
                 )));
             }
-            match seen.iter().find(|d| d.tzid == definition.tzid) {
+            match seen.get(definition.tzid.as_str()) {
                 Some(previous) if *previous != definition => {
                     return Err(fmt_err(format!(
                         "conflicting VTIMEZONE definitions for {:?}: the store format holds one definition per TZID; refusing to save and drop one",
@@ -378,7 +354,9 @@ fn check_vtimezone_definitions(store: &CalendarStore) -> Result<()> {
                     )));
                 }
                 Some(_) => {}
-                None => seen.push(definition),
+                None => {
+                    seen.insert(definition.tzid.as_str(), definition);
+                }
             }
         }
     }
@@ -524,11 +502,16 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
     // sharing a TZID cannot both be held — `save_store*` refuses
     // such a store up front (`check_vtimezone_definitions`)
     // rather than letting this first-wins dedup drop one.
+    // First-appearance order in the Vec (output order);
+    // mirror set so serialization is not quadratic in
+    // events x distinct zones. First definition per TZID
+    // wins, as before.
     let mut definitions: Vec<&VTimeZone> = Vec::new();
+    let mut seen_tzids: HashSet<&str> = HashSet::new();
     for event in &store.events {
         for zone in event_zones(event) {
             if let Some(definition) = zone.vtimezone.as_deref() {
-                if !definitions.iter().any(|d| d.tzid == definition.tzid) {
+                if seen_tzids.insert(definition.tzid.as_str()) {
                     definitions.push(definition);
                 }
             }
@@ -818,7 +801,12 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
     let mut store = CalendarStore::new();
     let mut meta = StoreMeta::default();
     let mut calendar_ids: HashSet<String> = HashSet::new();
-    let mut event_ids: HashSet<String> = HashSet::new();
+    // Event id -> index into `store.events`, so resolving a
+    // sub-record is O(1). A linear scan per sub-record made
+    // loading quadratic: a ~3.6 MB store (50k events + 50k
+    // sub-records naming the last event) took over 100 s, and
+    // the 64 MiB / 1M-event caps allowed far worse.
+    let mut event_index: HashMap<String, usize> = HashMap::new();
     let mut definitions: HashMap<String, std::sync::Arc<VTimeZone>> = HashMap::new();
 
     for (index, line) in lines.enumerate() {
@@ -830,13 +818,14 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
         let at = |e: StoreError| fmt_err(format!("line {lineno}: {e}"));
         // Sub-records attach to an already-seen event (the writer
         // always emits them right after their event).
-        let event_mut = |store: &mut CalendarStore, raw_id: &str| -> Result<String> {
-            let id = unescape(raw_id).map_err(&at)?;
-            if store.event(&id).is_none() {
-                return Err(at(fmt_err(format!("record for unknown event {id:?}"))));
-            }
-            Ok(id)
-        };
+        let event_mut =
+            |event_index: &HashMap<String, usize>, raw_id: &str| -> Result<(String, usize)> {
+                let id = unescape(raw_id).map_err(&at)?;
+                match event_index.get(&id) {
+                    Some(&index) => Ok((id, index)),
+                    None => Err(at(fmt_err(format!("record for unknown event {id:?}")))),
+                }
+            };
         match fields[0] {
             // Verified above for v2; a stray end record in a
             // v1 file is corruption, not a record to skip.
@@ -1047,9 +1036,10 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     return Err(at(fmt_err(format!("too many events (limit {MAX_EVENTS})"))));
                 }
                 let id = unescape(fields[1]).map_err(&at)?;
-                if id.is_empty() || !event_ids.insert(id.clone()) {
+                if id.is_empty() || event_index.contains_key(&id) {
                     return Err(at(fmt_err(format!("duplicate or empty event id {id:?}"))));
                 }
+                event_index.insert(id.clone(), store.events.len());
                 let status = match fields[4] {
                     "CONFIRMED" => EventStatus::Confirmed,
                     "TENTATIVE" => EventStatus::Tentative,
@@ -1109,18 +1099,25 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                 });
             }
             "uid" | "organizer" | "category" | "url" if fields.len() == 3 => {
-                let id = event_mut(&mut store, fields[1])?;
+                let (_id, event_idx) = event_mut(&event_index, fields[1])?;
                 let value = unescape(fields[2]).map_err(&at)?;
-                let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
+                let event = &mut store.events[event_idx];
                 match fields[0] {
                     "uid" => event.uid = value,
                     "organizer" => event.organizer = value,
-                    "category" => event.categories.push(value),
+                    "category" => {
+                        if event.categories.len() >= 256 {
+                            return Err(at(fmt_err(
+                                "event has more than 256 category records".to_string(),
+                            )));
+                        }
+                        event.categories.push(value);
+                    }
                     _ => event.url = value,
                 }
             }
             "recurrence-id" if fields.len() == 6 || fields.len() == 7 => {
-                let id = event_mut(&mut store, fields[1])?;
+                let (_id, event_idx) = event_mut(&event_index, fields[1])?;
                 let when = parse_wall(fields[2], "recurrence-id").map_err(&at)?;
                 let kind = match fields[3] {
                     "utc" => TzKind::Utc,
@@ -1156,14 +1153,14 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                         return Err(at(fmt_err(format!("bad recurrence-id range {other:?}"))))
                     }
                 };
-                let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
+                let event = &mut store.events[event_idx];
                 event.recurrence_id = Some(when);
                 event.recurrence_id_timezone = zone;
                 event.recurrence_id_range_future = range_future;
             }
             "transp" if fields.len() == 3 => {
-                let id = event_mut(&mut store, fields[1])?;
-                let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
+                let (_id, event_idx) = event_mut(&event_index, fields[1])?;
+                let event = &mut store.events[event_idx];
                 event.busy = match fields[2] {
                     "OPAQUE" => true,
                     "TRANSPARENT" => false,
@@ -1171,48 +1168,56 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                 };
             }
             "sequence" if fields.len() == 3 => {
-                let id = event_mut(&mut store, fields[1])?;
+                let (_id, event_idx) = event_mut(&event_index, fields[1])?;
                 let n: u32 = fields[2]
                     .parse()
                     .map_err(|_| at(fmt_err(format!("bad sequence {:?}", fields[2]))))?;
-                store
-                    .events
-                    .iter_mut()
-                    .find(|e| e.id == id)
-                    .unwrap()
-                    .sequence = n;
+                store.events[event_idx].sequence = n;
             }
             "dtstamp" if fields.len() == 3 => {
-                let id = event_mut(&mut store, fields[1])?;
+                let (id, event_idx) = event_mut(&event_index, fields[1])?;
                 let when = parse_wall(fields[2], "dtstamp").map_err(&at)?;
-                let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
+                let event = &mut store.events[event_idx];
                 if event.dtstamp.is_some() {
                     return Err(at(fmt_err(format!("duplicate dtstamp for event {id:?}"))));
                 }
                 event.dtstamp = Some(when);
             }
             "rrule" if fields.len() == 3 => {
-                let id = event_mut(&mut store, fields[1])?;
+                let (id, event_idx) = event_mut(&event_index, fields[1])?;
                 let rule =
                     parse_rrule(fields[2], lineno).map_err(|e| at(fmt_err(e.to_string())))?;
-                let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
+                let event = &mut store.events[event_idx];
                 if event.recurrence.is_some() {
                     return Err(at(fmt_err(format!("duplicate rrule for event {id:?}"))));
                 }
                 event.recurrence = Some(rule);
             }
             "exdate" | "rdate" if fields.len() == 3 => {
-                let id = event_mut(&mut store, fields[1])?;
+                let (_id, event_idx) = event_mut(&event_index, fields[1])?;
                 let when = parse_wall(fields[2], fields[0]).map_err(&at)?;
-                let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
+                let event = &mut store.events[event_idx];
+                // Load enforces the same per-event caps save
+                // does; otherwise a crafted store loads lists
+                // every query rescans and can never re-save.
                 if fields[0] == "exdate" {
+                    if event.exdates.len() >= 10_000 {
+                        return Err(at(fmt_err(
+                            "event has more than 10000 exdate records".to_string(),
+                        )));
+                    }
                     event.exdates.push(when);
                 } else {
+                    if event.rdates.len() >= 10_000 {
+                        return Err(at(fmt_err(
+                            "event has more than 10000 rdate records".to_string(),
+                        )));
+                    }
                     event.rdates.push(when);
                 }
             }
             "reminder" if fields.len() == 4 || fields.len() == 6 => {
-                let id = event_mut(&mut store, fields[1])?;
+                let (_id, event_idx) = event_mut(&event_index, fields[1])?;
                 let minutes_before = parse_i64(fields[2], "reminder minutes").map_err(&at)?;
                 if minutes_before.unsigned_abs() > crate::model::MAX_REMINDER_LEAD_MINUTES as u64 {
                     return Err(at(fmt_err(format!(
@@ -1224,20 +1229,19 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     other => return Err(at(fmt_err(format!("bad reminder action {other:?}")))),
                 };
                 let repeat = parse_repeat(&fields, 4).map_err(&at)?;
-                store
-                    .events
-                    .iter_mut()
-                    .find(|e| e.id == id)
-                    .unwrap()
-                    .reminders
-                    .push(Reminder {
-                        trigger: ReminderTrigger::Relative { minutes_before },
-                        action,
-                        repeat,
-                    });
+                if store.events[event_idx].reminders.len() >= 256 {
+                    return Err(at(fmt_err(
+                        "event has more than 256 reminder records".to_string(),
+                    )));
+                }
+                store.events[event_idx].reminders.push(Reminder {
+                    trigger: ReminderTrigger::Relative { minutes_before },
+                    action,
+                    repeat,
+                });
             }
             "reminder-absolute" if fields.len() == 7 || fields.len() == 9 => {
-                let id = event_mut(&mut store, fields[1])?;
+                let (_id, event_idx) = event_mut(&event_index, fields[1])?;
                 let when = parse_wall(fields[2], "absolute reminder time").map_err(&at)?;
                 // Same legacy "named" re-resolution as event zones.
                 let kind = match fields[3] {
@@ -1265,43 +1269,41 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     other => return Err(at(fmt_err(format!("bad reminder action {other:?}")))),
                 };
                 let repeat = parse_repeat(&fields, 7).map_err(&at)?;
-                store
-                    .events
-                    .iter_mut()
-                    .find(|e| e.id == id)
-                    .unwrap()
-                    .reminders
-                    .push(Reminder {
-                        trigger: ReminderTrigger::Absolute {
-                            at: when,
-                            timezone: stored_timezone(
-                                unescape(fields[5]).map_err(&at)?,
-                                offset_minutes as i32,
-                                kind,
-                                &definitions,
-                            )
-                            .map_err(&at)?,
-                        },
-                        action,
-                        repeat,
-                    });
+                if store.events[event_idx].reminders.len() >= 256 {
+                    return Err(at(fmt_err(
+                        "event has more than 256 reminder records".to_string(),
+                    )));
+                }
+                store.events[event_idx].reminders.push(Reminder {
+                    trigger: ReminderTrigger::Absolute {
+                        at: when,
+                        timezone: stored_timezone(
+                            unescape(fields[5]).map_err(&at)?,
+                            offset_minutes as i32,
+                            kind,
+                            &definitions,
+                        )
+                        .map_err(&at)?,
+                    },
+                    action,
+                    repeat,
+                });
             }
             "attendee" if fields.len() == 3 => {
-                let id = event_mut(&mut store, fields[1])?;
+                let (_id, event_idx) = event_mut(&event_index, fields[1])?;
                 let attendee = unescape(fields[2]).map_err(&at)?;
-                store
-                    .events
-                    .iter_mut()
-                    .find(|e| e.id == id)
-                    .unwrap()
-                    .attendees
-                    .push(attendee);
+                if store.events[event_idx].attendees.len() >= 5_000 {
+                    return Err(at(fmt_err(
+                        "event has more than 5000 attendee records".to_string(),
+                    )));
+                }
+                store.events[event_idx].attendees.push(attendee);
             }
             "attendee-state" if fields.len() == 4 => {
-                let id = event_mut(&mut store, fields[1])?;
+                let (_id, event_idx) = event_mut(&event_index, fields[1])?;
                 let address = unescape(fields[2]).map_err(&at)?;
                 let partstat = unescape(fields[3]).map_err(&at)?;
-                let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
+                let event = &mut store.events[event_idx];
                 if event.attendee_partstats.len() >= 5_000 {
                     return Err(at(fmt_err(
                         "event has more than 5000 attendee-state records".to_string(),
@@ -2302,6 +2304,16 @@ mod tests {
         // one record serves both zones.
         store.events[1].recurrence_id_timezone = TimeZone::vtimezone_defined(definition(-5));
         save_store(&store, &path).unwrap();
+        // Exactly one definition record for the shared TZID.
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            saved
+                .lines()
+                .filter(|l| l.starts_with("vtimezone\t"))
+                .count(),
+            1,
+            "{saved}"
+        );
         assert_eq!(load_store(&path).unwrap(), store);
 
         // A vtimezone-kind zone carrying no definition would
@@ -2371,5 +2383,49 @@ mod range_future_persist_tests {
         // Legacy v1 (no trailer) still loads.
         let legacy = format!("{HEADER}\ncalendar\ta\t1\t15\t#111111\tA\n");
         assert!(deserialize_store(&legacy).is_ok());
+    }
+
+    #[test]
+    fn sub_records_for_last_event_do_not_scan_all_events_each() {
+        // Hostile/large store: many events, then many sub-records
+        // naming the last one. Resolving each sub-record with a
+        // linear scan over every event makes load quadratic in
+        // the file (50k x 50k here, far worse at the 64 MiB /
+        // 1M-event caps); an indexed lookup loads in well under
+        // a second. The bound is generous for slow debug builds
+        // while still failing the quadratic form by a wide margin.
+        const EVENTS: usize = 50_000;
+        const SUBS: usize = 50_000;
+        let mut text = String::with_capacity(EVENTS * 48 + SUBS * 24);
+        text.push_str(HEADER);
+        text.push_str("\ncalendar\ta\t1\t-\t#111111\tA\n");
+        for i in 0..EVENTS {
+            text.push_str(&format!(
+                "event\te{i}\ta\t0\tCONFIRMED\t0\t3600\tfloating\t0\tFloating\tT\t\t\n"
+            ));
+        }
+        // `url` overwrites, so 50k sub-records can name one
+        // event; list sub-records (category etc.) are now
+        // capped on load at the same limits save enforces.
+        for _ in 0..SUBS {
+            text.push_str(&format!("url\te{}\tx\n", EVENTS - 1));
+        }
+        let started = std::time::Instant::now();
+        let store = deserialize_store(&text).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(store.events.len(), EVENTS);
+        assert_eq!(store.events[EVENTS - 1].url, "x");
+        // Over-cap list sub-records are refused by name.
+        let mut over = String::from(HEADER);
+        over.push_str("\ncalendar\ta\t1\t-\t#111111\tA\n");
+        over.push_str("event\te0\ta\t0\tCONFIRMED\t0\t3600\tfloating\t0\tFloating\tT\t\t\n");
+        for _ in 0..257 {
+            over.push_str("category\te0\tx\n");
+        }
+        assert!(deserialize_store(&over).is_err());
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "store load took {elapsed:?}; sub-record lookup must not scan all events"
+        );
     }
 }

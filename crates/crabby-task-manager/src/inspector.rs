@@ -385,7 +385,7 @@ pub fn format_cpu_list(cpus: &[u32]) -> String {
     let mut start = sorted[0];
     let mut prev = sorted[0];
     for &cpu in &sorted[1..] {
-        if cpu == prev + 1 {
+        if prev.checked_add(1) == Some(cpu) {
             prev = cpu;
         } else {
             parts.push(range_label(start, prev));
@@ -1045,5 +1045,15 @@ mod tests {
         }
         body.push_str(&format!("{} 1 2 units\n", "x".repeat(600)));
         assert!(parse_limits(&body).len() <= 256);
+    }
+
+    #[test]
+    fn chief1141_format_cpu_list_max_boundary() {
+        assert_eq!(format_cpu_list(&[u32::MAX]), u32::MAX.to_string());
+        assert_eq!(
+            format_cpu_list(&[u32::MAX, u32::MAX - 1, u32::MAX]),
+            format!("{}-{}", u32::MAX - 1, u32::MAX)
+        );
+        assert_eq!(format_cpu_list(&[0, u32::MAX]), format!("0,{}", u32::MAX));
     }
 }

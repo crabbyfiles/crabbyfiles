@@ -56,7 +56,7 @@
 //! anything itself — suggestions are advisory and collision-
 //! checked against the sibling set under both equivalences.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -228,6 +228,26 @@ impl Default for NameAuditOptions {
 }
 
 fn is_reserved_stem(stem: &str) -> bool {
+    // Fast paths first (this runs per audited name and per
+    // suggestion): reserved spellings are at most 7 chars,
+    // and ASCII stems compare in place. Only a short
+    // non-ASCII stem (superscript digits, fold expansions)
+    // takes the allocating Unicode-uppercase path, whose
+    // semantics are unchanged.
+    if stem.chars().take(8).count() > 7 {
+        return false;
+    }
+    if stem.is_ascii() {
+        const RESERVED: &[&str] = &["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"];
+        if RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r)) {
+            return true;
+        }
+        let bytes = stem.as_bytes();
+        return bytes.len() == 4
+            && (bytes[..3].eq_ignore_ascii_case(b"COM")
+                || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+            && bytes[3].is_ascii_digit();
+    }
     // Windows compares the stem case-insensitively and also
     // reserves the superscript spellings COM¹..COM³ / LPT¹..LPT³.
     let upper: String = stem.chars().flat_map(|c| c.to_uppercase()).collect();
@@ -253,11 +273,15 @@ fn is_reserved_stem(stem: &str) -> bool {
 /// `report<U+13430>.txt` collides with `report.txt`, as it
 /// displays), then Unicode-lowercase folded.
 pub fn windows_equivalence_key(name: &str) -> String {
-    name.trim_end_matches(['.', ' '])
+    let mut key = String::with_capacity(name.len());
+    for c in name
+        .trim_end_matches(['.', ' '])
         .chars()
         .filter(|c| !crate::dup_detect::is_hostile_char(*c))
-        .flat_map(|c| c.to_lowercase())
-        .collect()
+    {
+        key.extend(c.to_lowercase());
+    }
+    key
 }
 
 /// Canonical-equivalence key: format/invisible characters removed
@@ -270,6 +294,11 @@ pub fn windows_equivalence_key(name: &str) -> String {
 /// merge them. Two distinct names with equal keys cannot coexist
 /// on APFS/HFS+ (and would be one name to the rename planner).
 pub fn normalization_equivalence_key(name: &str) -> String {
+    // Common case: no hostile characters, so no filtered
+    // copy is needed before folding.
+    if !name.chars().any(crate::dup_detect::is_hostile_char) {
+        return crate::unicode_norm::equivalence_key(name);
+    }
     let visible: String = name
         .chars()
         .filter(|c| !crate::dup_detect::is_hostile_char(*c))
@@ -306,30 +335,51 @@ pub fn audit_name(name: &str) -> Vec<NameIssueKind> {
     } else {
         // Judge the stem with format/invisible characters removed
         // too: `C<U+13430>ON` displays as the CON device name.
-        let visible_stem: String = stem
-            .trim_end_matches(['.', ' '])
-            .chars()
-            .filter(|c| !crate::dup_detect::is_hostile_char(*c))
-            .collect();
-        if is_reserved_stem(&visible_stem) {
+        // Borrow the trimmed stem when nothing needs removing.
+        let trimmed = stem.trim_end_matches(['.', ' ']);
+        let reserved = if trimmed.chars().any(crate::dup_detect::is_hostile_char) {
+            let visible_stem: String = trimmed
+                .chars()
+                .filter(|c| !crate::dup_detect::is_hostile_char(*c))
+                .collect();
+            is_reserved_stem(&visible_stem)
+        } else {
+            is_reserved_stem(trimmed)
+        };
+        if reserved {
             kinds.push(NameIssueKind::ReservedDevice);
         }
     }
+    // First-occurrence order is the issue order. A Vec scan
+    // is fine for ordinary names; a long hostile name with
+    // many distinct bad chars would make it quadratic, so
+    // long names switch to a set.
     let mut seen_invalid: Vec<char> = Vec::new();
+    let mut seen_set: Option<HashSet<char>> = (name.len() > 64).then(HashSet::new);
+    let mut first_seen = |c: char, seen_invalid: &mut Vec<char>| -> bool {
+        match &mut seen_set {
+            Some(set) => set.insert(c),
+            None => {
+                if seen_invalid.contains(&c) {
+                    false
+                } else {
+                    seen_invalid.push(c);
+                    true
+                }
+            }
+        }
+    };
     for c in name.chars() {
         if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
-            if !seen_invalid.contains(&c) {
-                seen_invalid.push(c);
+            if first_seen(c, &mut seen_invalid) {
                 kinds.push(NameIssueKind::InvalidChar(c));
             }
         } else if (c as u32) < 0x20 {
-            if !seen_invalid.contains(&c) {
-                seen_invalid.push(c);
+            if first_seen(c, &mut seen_invalid) {
                 kinds.push(NameIssueKind::ControlChar(c));
             }
         } else if crate::dup_detect::is_hostile_char(c) {
-            if !seen_invalid.contains(&c) {
-                seen_invalid.push(c);
+            if first_seen(c, &mut seen_invalid) {
                 kinds.push(NameIssueKind::FormatChar(c));
             }
         }
@@ -341,7 +391,11 @@ pub fn audit_name(name: &str) -> Vec<NameIssueKind> {
         kinds.push(NameIssueKind::LeadingSpace);
     }
     let bytes = name.len();
-    let utf16_units = name.encode_utf16().count();
+    let utf16_units = if name.is_ascii() {
+        bytes
+    } else {
+        name.encode_utf16().count()
+    };
     if bytes > MAX_COMPONENT || utf16_units > MAX_COMPONENT {
         kinds.push(NameIssueKind::ComponentTooLong { bytes, utf16_units });
     }
@@ -369,10 +423,10 @@ pub fn suggest_safe_name(name: &str, taken: &dyn Fn(&str) -> bool) -> String {
             }
         })
         .collect();
-    cleaned = cleaned
-        .trim_start_matches(' ')
-        .trim_end_matches(['.', ' '])
-        .to_string();
+    let trimmed = cleaned.trim_start_matches(' ').trim_end_matches(['.', ' ']);
+    if trimmed.len() != cleaned.len() {
+        cleaned = trimmed.to_string();
+    }
     if cleaned.is_empty() {
         cleaned = "file".to_string();
     }
@@ -415,42 +469,68 @@ fn split_extension(name: &str) -> (&str, &str) {
 }
 
 fn truncate_component(stem: &str, ext: &str) -> String {
-    let fits = |s: &str| s.len() <= MAX_COMPONENT && s.encode_utf16().count() <= MAX_COMPONENT;
-    let whole = format!("{stem}{ext}");
-    if fits(&whole) {
-        return whole;
+    // Byte/UTF-16 counts tracked incrementally: the old
+    // form cloned the growing stem and recounted UTF-16
+    // units for every character (quadratic on a long
+    // component). Acceptance of each character is the same
+    // `fits(out + c + ext)` test, evaluated from counts.
+    let utf16_len = |s: &str| {
+        if s.is_ascii() {
+            s.len()
+        } else {
+            s.encode_utf16().count()
+        }
+    };
+    let fits_counts = |bytes: usize, units: usize| bytes <= MAX_COMPONENT && units <= MAX_COMPONENT;
+    let (stem_bytes, stem_units) = (stem.len(), utf16_len(stem));
+    let (ext_bytes, ext_units) = (ext.len(), utf16_len(ext));
+    if fits_counts(stem_bytes + ext_bytes, stem_units + ext_units) {
+        return format!("{stem}{ext}");
     }
     // Keep the extension when it alone fits with room for a stem.
-    let ext = if fits(ext) && ext.len() < MAX_COMPONENT {
-        ext
-    } else {
-        ""
-    };
-    let mut out = String::new();
+    let (ext, ext_bytes, ext_units) =
+        if fits_counts(ext_bytes, ext_units) && ext.len() < MAX_COMPONENT {
+            (ext, ext_bytes, ext_units)
+        } else {
+            ("", 0, 0)
+        };
+    let mut out = String::with_capacity(stem.len().min(MAX_COMPONENT));
+    let (mut out_bytes, mut out_units) = (0usize, 0usize);
     for c in stem.chars() {
-        let mut trial = out.clone();
-        trial.push(c);
-        trial.push_str(ext);
-        if !fits(&trial) {
+        let c_bytes = c.len_utf8();
+        let c_units = c.len_utf16();
+        if !fits_counts(
+            out_bytes + c_bytes + ext_bytes,
+            out_units + c_units + ext_units,
+        ) {
             break;
         }
         out.push(c);
+        out_bytes += c_bytes;
+        out_units += c_units;
     }
     if out.is_empty() {
         // A retained extension can leave fewer than four bytes for the fallback.
         for c in "file".chars() {
-            if !fits(&format!("{out}{c}{ext}")) {
+            if !fits_counts(out_bytes + 1 + ext_bytes, out_units + 1 + ext_units) {
                 break;
             }
             out.push(c);
+            out_bytes += 1;
+            out_units += 1;
         }
     }
-    let mut out = out.trim_end_matches(['.', ' ']).to_string();
+    let trimmed = out.trim_end_matches(['.', ' ']);
+    let mut out = if trimmed.len() == out.len() {
+        out
+    } else {
+        trimmed.to_string()
+    };
     // Truncation and trimming can expose a reserved first-dot stem.
     let stem_end = out.find('.').unwrap_or(out.len());
     if is_reserved_stem(out[..stem_end].trim_end_matches(['.', ' '])) {
         out.insert(stem_end, '_');
-        if !fits(&format!("{out}{ext}")) {
+        if !fits_counts(out.len() + ext_bytes, utf16_len(&out) + ext_units) {
             // The added ASCII '_' costs one byte/unit. Remove one original
             // stem character, keeping both the correction and the extension.
             let end = if stem_end + 1 == out.len() {
@@ -476,36 +556,58 @@ fn truncate_component(stem: &str, ext: &str) -> String {
 /// entry listed twice, not a collision, and are not flagged.
 pub fn audit_names(names: &[String]) -> Vec<NameIssue> {
     let mut issues = Vec::new();
-    let mut first_by_windows_key: HashMap<String, String> = HashMap::new();
-    let mut first_by_norm_key: HashMap<String, String> = HashMap::new();
-    // (windows key, normalization key) of every suggestion made.
-    let mut suggested_keys: Vec<(String, String)> = Vec::new();
-    let taken = |candidate: &str,
-                 names: &[String],
-                 suggested_keys: &[(String, String)],
-                 except: &str|
-     -> bool {
-        let windows_key = windows_equivalence_key(candidate);
-        let norm_key = normalization_equivalence_key(candidate);
-        suggested_keys
-            .iter()
-            .any(|(w, n)| *w == windows_key || *n == norm_key)
-            || names.iter().any(|n| {
-                n != except
-                    && (windows_equivalence_key(n) == windows_key
-                        || normalization_equivalence_key(n) == norm_key)
-            })
+    // Both equivalence keys computed once per sibling. The
+    // old suggestion check recomputed every sibling's keys
+    // for every candidate `suggest_safe_name` probed --
+    // quadratic-to-cubic on a large directory (keys x
+    // siblings x suffix probes). Owners maps answer "does
+    // some *other* sibling carry this key" in O(1): the
+    // first distinct owner plus whether a second exists
+    // (the excepted name can be at most one of them).
+    let keys: Vec<(String, String)> = names
+        .iter()
+        .map(|n| (windows_equivalence_key(n), normalization_equivalence_key(n)))
+        .collect();
+    fn owners<'a>(
+        names: &'a [String],
+        keys: &'a [(String, String)],
+        pick: fn(&(String, String)) -> &str,
+    ) -> HashMap<&'a str, (&'a str, bool)> {
+        let mut map: HashMap<&str, (&str, bool)> = HashMap::new();
+        for (name, key) in names.iter().zip(keys) {
+            let entry = map.entry(pick(key)).or_insert((name.as_str(), false));
+            if entry.0 != name.as_str() {
+                entry.1 = true;
+            }
+        }
+        map
+    }
+    let windows_owners = owners(names, &keys, |k| &k.0);
+    let norm_owners = owners(names, &keys, |k| &k.1);
+    let other_carries = |map: &HashMap<&str, (&str, bool)>, key: &str, except: &str| {
+        map.get(key)
+            .is_some_and(|(first, has_second)| *has_second || *first != except)
     };
-    let mut seen_exact: Vec<&str> = Vec::new();
-    for name in names {
+    // Keys of every suggestion made so far.
+    let mut suggested_windows: HashSet<String> = HashSet::new();
+    let mut suggested_norm: HashSet<String> = HashSet::new();
+    let mut first_by_windows_key: HashMap<&str, &str> = HashMap::new();
+    let mut first_by_norm_key: HashMap<&str, &str> = HashMap::new();
+    let mut seen_exact: HashSet<&str> = HashSet::new();
+    for (name, (windows_key, norm_key)) in names.iter().zip(&keys) {
         let kinds = audit_name(name);
         if !kinds.is_empty() {
             let suggestion = {
-                let s = suggest_safe_name(name, &|c| taken(c, names, &suggested_keys, name));
-                suggested_keys.push((
-                    windows_equivalence_key(&s),
-                    normalization_equivalence_key(&s),
-                ));
+                let s = suggest_safe_name(name, &|candidate| {
+                    let candidate_windows = windows_equivalence_key(candidate);
+                    let candidate_norm = normalization_equivalence_key(candidate);
+                    suggested_windows.contains(&candidate_windows)
+                        || suggested_norm.contains(&candidate_norm)
+                        || other_carries(&windows_owners, &candidate_windows, name)
+                        || other_carries(&norm_owners, &candidate_norm, name)
+                });
+                suggested_windows.insert(windows_equivalence_key(&s));
+                suggested_norm.insert(normalization_equivalence_key(&s));
                 Some(s)
             };
             for kind in kinds {
@@ -517,17 +619,17 @@ pub fn audit_names(names: &[String]) -> Vec<NameIssue> {
                 });
             }
         }
-        let windows_key = windows_equivalence_key(name);
-        let norm_key = normalization_equivalence_key(name);
-        if !seen_exact.contains(&name.as_str()) {
-            let collision = match first_by_windows_key.get(&windows_key) {
-                Some(other) if other != name => Some(NameIssueKind::CaseCollision {
-                    other: other.clone(),
+        if seen_exact.insert(name.as_str()) {
+            let collision = match first_by_windows_key.get(windows_key.as_str()) {
+                Some(other) if *other != name.as_str() => Some(NameIssueKind::CaseCollision {
+                    other: (*other).to_string(),
                 }),
-                _ => match first_by_norm_key.get(&norm_key) {
-                    Some(other) if other != name => Some(NameIssueKind::NormalizationCollision {
-                        other: other.clone(),
-                    }),
+                _ => match first_by_norm_key.get(norm_key.as_str()) {
+                    Some(other) if *other != name.as_str() => {
+                        Some(NameIssueKind::NormalizationCollision {
+                            other: (*other).to_string(),
+                        })
+                    }
                     _ => None,
                 },
             };
@@ -539,14 +641,13 @@ pub fn audit_names(names: &[String]) -> Vec<NameIssue> {
                     suggestion: None,
                 });
             }
-            seen_exact.push(name.as_str());
         }
         first_by_windows_key
-            .entry(windows_key)
-            .or_insert_with(|| name.clone());
+            .entry(windows_key.as_str())
+            .or_insert(name.as_str());
         first_by_norm_key
-            .entry(norm_key)
-            .or_insert_with(|| name.clone());
+            .entry(norm_key.as_str())
+            .or_insert(name.as_str());
     }
     issues
 }
@@ -654,7 +755,7 @@ pub fn audit_tree(root: &Path, options: NameAuditOptions, cancel: &AtomicBool) -
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
             entries.push((entry.path(), entry.file_name(), is_dir));
         }
-        entries.sort_by(|a, b| a.1.cmp(&b.1));
+        entries.sort_unstable_by(|a, b| a.1.cmp(&b.1));
         let names: Vec<String> = entries
             .iter()
             .filter_map(|e| e.1.to_str().map(str::to_string))
@@ -663,15 +764,34 @@ pub fn audit_tree(root: &Path, options: NameAuditOptions, cancel: &AtomicBool) -
             .iter()
             .filter_map(|e| e.1.to_str().map(|n| (n, &e.0)))
             .collect();
-        let mut suggested: Vec<String> = Vec::new();
+        // Exact names + both equivalence keys of siblings
+        // and suggestions, indexed once: the non-UTF-8
+        // suggestion check below was a full sibling rescan
+        // (recomputing every key) per candidate probed.
+        // `n == candidate || names_collide(n, candidate)`
+        // over the set is exactly exact-hit or key-hit.
+        let mut taken_exact: HashSet<String> = names.iter().cloned().collect();
+        let mut taken_windows: HashSet<String> =
+            names.iter().map(|n| windows_equivalence_key(n)).collect();
+        let mut taken_norm: HashSet<String> = names
+            .iter()
+            .map(|n| normalization_equivalence_key(n))
+            .collect();
+        let note_suggestion = |suggestion: &str,
+                               taken_exact: &mut HashSet<String>,
+                               taken_windows: &mut HashSet<String>,
+                               taken_norm: &mut HashSet<String>| {
+            if taken_exact.insert(suggestion.to_string()) {
+                taken_windows.insert(windows_equivalence_key(suggestion));
+                taken_norm.insert(normalization_equivalence_key(suggestion));
+            }
+        };
         for mut issue in audit_names(&names) {
             if let Some(path) = by_name.get(issue.name.as_str()) {
                 issue.path = (*path).clone();
             }
             if let Some(s) = &issue.suggestion {
-                if !suggested.contains(s) {
-                    suggested.push(s.clone());
-                }
+                note_suggestion(s, &mut taken_exact, &mut taken_windows, &mut taken_norm);
             }
             audit.issues.push(issue);
         }
@@ -686,12 +806,16 @@ pub fn audit_tree(root: &Path, options: NameAuditOptions, cancel: &AtomicBool) -
             }
             let (cleaned, invalid_sequences) = decode_os_name(raw_name);
             let suggestion = suggest_safe_name(&cleaned, &|candidate| {
-                names
-                    .iter()
-                    .chain(suggested.iter())
-                    .any(|n| n == candidate || names_collide(n, candidate))
+                taken_exact.contains(candidate)
+                    || taken_windows.contains(&windows_equivalence_key(candidate))
+                    || taken_norm.contains(&normalization_equivalence_key(candidate))
             });
-            suggested.push(suggestion.clone());
+            note_suggestion(
+                &suggestion,
+                &mut taken_exact,
+                &mut taken_windows,
+                &mut taken_norm,
+            );
             let display = raw_name.to_string_lossy().into_owned();
             let mut kinds = vec![NameIssueKind::NonUtf8Name { invalid_sequences }];
             // The valid parts can carry their own problems
@@ -725,7 +849,17 @@ pub fn audit_tree(root: &Path, options: NameAuditOptions, cancel: &AtomicBool) -
             }
             audit.scanned += 1;
             if options.check_path_length {
-                let chars = path.to_string_lossy().chars().count();
+                // Byte length bounds char count, so only a
+                // path already past the cap in bytes needs
+                // the (allocating, for non-UTF-8) count.
+                let chars = if path.as_os_str().len() <= MAX_PATH_CHARS {
+                    0
+                } else {
+                    match path.to_str() {
+                        Some(text) => text.chars().count(),
+                        None => path.to_string_lossy().chars().count(),
+                    }
+                };
                 if chars > MAX_PATH_CHARS {
                     audit.issues.push(NameIssue {
                         name: path
@@ -1634,5 +1768,90 @@ mod chief1341b_tests {
             .expect("non-utf8 issue");
         assert_eq!(issue.suggestion.as_deref(), Some("caf\u{e9}_ (2).txt"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod chief1611_tests {
+    use super::*;
+
+    #[test]
+    fn audit_names_large_sibling_set_unchanged() {
+        let mut names: Vec<String> = (0..5_000).map(|i| format!("file-{i}.txt")).collect();
+        names.push("README.md".into());
+        names.push("readme.md".into());
+        names.push("CON.txt".into());
+        names.push("con_.txt".into());
+        names.push("bad<name>.txt".into());
+        let issues = audit_names(&names);
+        // Case collision on the second README spelling.
+        assert!(issues.iter().any(|i| {
+            i.name == "readme.md"
+                && matches!(&i.kind, NameIssueKind::CaseCollision { other } if other == "README.md")
+        }));
+        // CON suggestion must skip the taken con_.txt.
+        let con = issues
+            .iter()
+            .find(|i| i.name == "CON.txt" && i.suggestion.is_some())
+            .unwrap();
+        assert_eq!(con.suggestion.as_deref(), Some("CON_ (2).txt"));
+        let bad = issues
+            .iter()
+            .find(|i| i.name == "bad<name>.txt" && i.suggestion.is_some())
+            .unwrap();
+        assert_eq!(bad.suggestion.as_deref(), Some("bad_name_.txt"));
+        // Exact duplicates are not collisions.
+        let dup = audit_names(&["a.txt".into(), "a.txt".into()]);
+        assert!(dup.is_empty(), "{dup:?}");
+    }
+
+    #[test]
+    fn reserved_and_truncation_edges_unchanged() {
+        for name in [
+            "CON",
+            "con",
+            "ConIn$",
+            "CLOCK$",
+            "COM0",
+            "lpt9",
+            "COM\u{00b9}",
+        ] {
+            assert!(
+                audit_name(&format!("{name}.txt"))
+                    .iter()
+                    .any(|k| matches!(k, NameIssueKind::ReservedDevice)),
+                "{name}"
+            );
+        }
+        for name in ["CONSOLE", "COM10", "COMX", "auxiliary"] {
+            assert!(
+                !audit_name(&format!("{name}.txt"))
+                    .iter()
+                    .any(|k| matches!(k, NameIssueKind::ReservedDevice)),
+                "{name}"
+            );
+        }
+        // Long multibyte component truncates within both caps.
+        let input = format!("{}.txt", "\u{00e9}".repeat(300));
+        let suggestion = suggest_safe_name(&input, &|_| false);
+        assert!(suggestion.len() <= MAX_COMPONENT);
+        assert!(suggestion.encode_utf16().count() <= MAX_COMPONENT);
+        assert!(suggestion.ends_with(".txt"));
+        assert!(audit_name(&suggestion).is_empty());
+        // Many distinct bad chars: first-occurrence order kept.
+        let mut name = String::from("x");
+        for c in ['<', '>', ':', '"', '|', '?', '*', '<', '>'] {
+            name.push(c);
+            name.push_str(&"y".repeat(20));
+        }
+        let kinds = audit_name(&name);
+        let invalid: Vec<char> = kinds
+            .iter()
+            .filter_map(|k| match k {
+                NameIssueKind::InvalidChar(c) => Some(*c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(invalid, ['<', '>', ':', '"', '|', '?', '*']);
     }
 }

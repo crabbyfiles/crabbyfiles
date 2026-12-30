@@ -114,12 +114,7 @@ fn valid_pair(a: &Canvas, b: &Canvas) -> Option<(usize, usize)> {
 }
 
 fn channels(color: u32) -> (u8, u8, u8, u8) {
-    (
-        (color >> 24) as u8,
-        (color >> 16) as u8,
-        (color >> 8) as u8,
-        color as u8,
-    )
+    foundation::text::argb_channels(color)
 }
 
 fn luma(color: u32) -> f64 {
@@ -189,11 +184,7 @@ impl Rng {
         x.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
     fn below(&mut self, n: usize) -> usize {
-        if n == 0 {
-            0
-        } else {
-            (self.next_u64() % n as u64) as usize
-        }
+        foundation::checksum::below_with(n, || self.next_u64())
     }
 }
 

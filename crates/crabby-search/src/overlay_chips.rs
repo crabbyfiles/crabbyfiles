@@ -153,29 +153,58 @@ fn clean_label(raw: &str) -> String {
 }
 
 fn clean_bounded(raw: &str, max_chars: usize) -> String {
+    clean_bounded_chars(raw.chars(), max_chars)
+}
+
+/// [`clean_bounded`] over a char stream, so callers can
+/// clean a label with a prefix/suffix (`"phrase"`,
+/// `not term`, `key=value`) without formatting the whole
+/// unbounded label first (chief1441).
+fn clean_bounded_chars(raw: impl Iterator<Item = char>, max_chars: usize) -> String {
     let mut out = String::new();
+    let mut out_chars = 0usize;
     let mut last_space = true; // also trims leading space
-    for c in raw.chars() {
+    for c in raw {
         if c.is_control() || is_format_char(c) {
             continue;
         }
         if c.is_whitespace() {
             if !last_space {
                 out.push(' ');
+                out_chars += 1;
                 last_space = true;
             }
             continue;
         }
         out.push(c);
+        out_chars += 1;
         last_space = false;
+        // Early stop (chief1441): once the cleaned stream
+        // is two chars past the bound, the trimmed form
+        // is provably over it (trimming removes at most
+        // the one collapsed trailing space), and the
+        // result is its first `max_chars - 1` chars --
+        // already collected. Scanning/copying the rest of
+        // a hostile 16k-char label changed nothing.
+        if out_chars > max_chars + 1 {
+            let kept: String = out.chars().take(max_chars - 1).collect();
+            return format!("{}…", kept.trim_end());
+        }
     }
-    let trimmed = out.trim_end().to_string();
-    if trimmed.chars().count() > max_chars {
+    let trimmed = out.trim_end();
+    if out_chars - usize::from(trimmed.len() < out.len()) > max_chars {
         let kept: String = trimmed.chars().take(max_chars - 1).collect();
         format!("{}…", kept.trim_end())
     } else {
-        trimmed
+        trimmed.to_string()
     }
+}
+
+fn clean_label_parts(parts: &[&str]) -> String {
+    clean_bounded_chars(
+        parts.iter().flat_map(|part| part.chars()),
+        MAX_CHIP_LABEL_CHARS,
+    )
 }
 
 /// Collapse `chips` to at most `max`, replacing the tail with
@@ -228,46 +257,93 @@ pub fn build_overlay_chips(
     let parsed = parse_query(raw);
 
     // --- explanation chips ---
+    // Only the chips that survive bounding are cleaned
+    // (chief1441): cleaning every term/phrase/operator
+    // label and then truncating to the chip cap wasted
+    // the tail work per keystroke. The overflow count
+    // still reflects the full total, exactly as
+    // `bound_chips` computed it.
+    let browse_chip = explanation.is_browse && explanation.scope.is_none();
+    let total_chips = usize::from(explanation.scope.is_some())
+        + explanation.terms.len()
+        + explanation.phrases.len()
+        + explanation.exclusions.len()
+        + explanation.operators.len()
+        + usize::from(explanation.conversion.is_some())
+        + usize::from(browse_chip);
+    let keep = if total_chips > MAX_EXPLANATION_CHIPS {
+        MAX_EXPLANATION_CHIPS - 1
+    } else {
+        total_chips
+    };
     let mut chips: Vec<OverlayChip> = Vec::new();
+    let push_chip = |label: String, tone: ChipTone, chips: &mut Vec<OverlayChip>| {
+        if chips.len() < keep {
+            chips.push(OverlayChip::info(label, tone));
+        }
+    };
     if let Some(scope) = explanation.scope {
-        chips.push(OverlayChip::info(
-            clean_label(&format!("In {}", scope.label())),
-            ChipTone::Scope,
-        ));
+        if chips.len() < keep {
+            let label = clean_label_parts(&["In ", scope.label()]);
+            push_chip(label, ChipTone::Scope, &mut chips);
+        }
     }
     for term in &explanation.terms {
-        chips.push(OverlayChip::info(clean_label(term), ChipTone::Term));
+        if chips.len() >= keep {
+            break;
+        }
+        push_chip(clean_label(term), ChipTone::Term, &mut chips);
     }
     for phrase in &explanation.phrases {
-        chips.push(OverlayChip::info(
-            clean_label(&format!("\"{phrase}\"")),
+        if chips.len() >= keep {
+            break;
+        }
+        push_chip(
+            clean_label_parts(&["\"", phrase, "\""]),
             ChipTone::Phrase,
-        ));
+            &mut chips,
+        );
     }
     for exclusion in &explanation.exclusions {
-        chips.push(OverlayChip::info(
-            clean_label(&format!("not {exclusion}")),
+        if chips.len() >= keep {
+            break;
+        }
+        push_chip(
+            clean_label_parts(&["not ", exclusion]),
             ChipTone::Exclusion,
-        ));
+            &mut chips,
+        );
     }
     for (key, value) in &explanation.operators {
-        chips.push(OverlayChip::info(
-            clean_label(&format!("{key}={value}")),
+        if chips.len() >= keep {
+            break;
+        }
+        push_chip(
+            clean_label_parts(&[key, "=", value]),
             ChipTone::Operator,
-        ));
+            &mut chips,
+        );
     }
     if let Some(answer) = &explanation.conversion {
-        chips.push(OverlayChip::info(clean_label(answer), ChipTone::Conversion));
+        if chips.len() < keep {
+            push_chip(clean_label(answer), ChipTone::Conversion, &mut chips);
+        }
     }
-    if explanation.is_browse && explanation.scope.is_none() {
+    if browse_chip && chips.len() < keep {
         // Only negations / nothing positive: say so instead of
         // an empty row under a non-empty query.
-        chips.push(OverlayChip::info(
-            "Browsing recents".to_string(),
-            ChipTone::Scope,
-        ));
+        push_chip("Browsing recents".to_string(), ChipTone::Scope, &mut chips);
     }
-    let explanation_chips = bound_chips(chips, MAX_EXPLANATION_CHIPS);
+    let explanation_chips = if total_chips > MAX_EXPLANATION_CHIPS {
+        let hidden = total_chips - (MAX_EXPLANATION_CHIPS - 1);
+        chips.push(OverlayChip::info(
+            format!("+{hidden} more"),
+            ChipTone::Overflow,
+        ));
+        chips
+    } else {
+        chips
+    };
 
     // --- diagnostics + recovery (scope-stripped text) ---
     // Calculator text (`=128*46`) is not index grammar; the
@@ -302,10 +378,13 @@ pub fn build_overlay_chips(
         };
         diagnostic_chips.push(OverlayChip::info(clean_label(&label), tone));
         if let Some(fix) = &diagnostic.fix {
+            // Scope re-attached once (chief1441), not once
+            // for the label and again for the action.
+            let scoped = with_scope(explanation.scope, fix);
             diagnostic_chips.push(OverlayChip::actionable(
-                clean_label(&format!("Fix: {}", with_scope(explanation.scope, fix))),
+                clean_label_parts(&["Fix: ", &scoped]),
                 ChipTone::Fix,
-                ChipAction::ApplyQuery(with_scope(explanation.scope, fix)),
+                ChipAction::ApplyQuery(scoped),
             ));
         }
     }
@@ -649,5 +728,78 @@ mod resume2_tests {
         assert!(uncapped.iter().any(|(cat, label, enabled)| {
             *cat == Some(Category::Setting) && label == "Settings 0" && !enabled
         }));
+    }
+}
+
+#[cfg(test)]
+mod chief1441_tests {
+    use super::*;
+
+    #[test]
+    fn chief1441_clean_bounded_early_stop_matches_reference() {
+        fn reference(raw: &str, max_chars: usize) -> String {
+            let mut out = String::new();
+            let mut last_space = true;
+            for c in raw.chars() {
+                if c.is_control() || is_format_char(c) {
+                    continue;
+                }
+                if c.is_whitespace() {
+                    if !last_space {
+                        out.push(' ');
+                        last_space = true;
+                    }
+                    continue;
+                }
+                out.push(c);
+                last_space = false;
+            }
+            let trimmed = out.trim_end().to_string();
+            if trimmed.chars().count() > max_chars {
+                let kept: String = trimmed.chars().take(max_chars - 1).collect();
+                format!("{}…", kept.trim_end())
+            } else {
+                trimmed
+            }
+        }
+        let long = "word ".repeat(4_000);
+        let accents = "é".repeat(100);
+        for raw in [
+            "",
+            "  hello   world  ",
+            "a\u{202e}b\u{7}c",
+            "exactly forty-four characters long label!!",
+            "one two three four five six seven eight nine ten eleven",
+            long.as_str(),
+            "trailing space after a fairly long label here ",
+            accents.as_str(),
+        ] {
+            for max in [MAX_CHIP_LABEL_CHARS, MAX_HEADLINE_CHARS, 5, 1] {
+                assert_eq!(
+                    clean_bounded(raw, max),
+                    reference(raw, max),
+                    "{raw:?} {max}"
+                );
+            }
+        }
+        assert_eq!(
+            clean_label_parts(&["\"", "q3 plan", "\""]),
+            clean_label("\"q3 plan\"")
+        );
+        assert_eq!(clean_label_parts(&["ext", "=", "pdf"]), "ext=pdf");
+    }
+
+    #[test]
+    fn chief1441_explanation_overflow_counts_full_total() {
+        let query = (0..20)
+            .map(|i| format!("term{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let chips = build_overlay_chips(&query, 3, 3, None, &[]);
+        assert_eq!(chips.explanation.len(), MAX_EXPLANATION_CHIPS);
+        let last = chips.explanation.last().unwrap();
+        assert_eq!(last.tone, ChipTone::Overflow);
+        assert_eq!(last.label, "+11 more");
+        assert_eq!(chips.explanation[0].label, "term0");
     }
 }

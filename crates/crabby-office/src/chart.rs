@@ -415,6 +415,26 @@ pub fn analyse_chart(
     if spec.intercept.is_some() && spec.trend != TrendKind::Linear {
         return Err("a forced intercept applies to the linear trendline only".into());
     }
+    // Directly constructed specs bypass ChartSpec::parse
+    // bounds; revalidate here so a forecast of usize::MAX
+    // cannot materialise points until memory runs out.
+    if spec.forecast_forward > MAX_FORECAST || spec.forecast_back > MAX_FORECAST {
+        return Err(format!(
+            "forecast/back over the {MAX_FORECAST}-point bound; refusing, not truncating"
+        ));
+    }
+    if spec.intercept.is_some_and(|v| !v.is_finite()) {
+        return Err("intercept must be finite".into());
+    }
+    let error_ok = match spec.error {
+        ErrorKind::None | ErrorKind::StdErr => true,
+        ErrorKind::Fixed(v) => v.is_finite() && v >= 0.0,
+        ErrorKind::Percent(v) => v.is_finite() && (0.0..=1000.0).contains(&v),
+        ErrorKind::StdDev(v) => v.is_finite() && (0.0..=10.0).contains(&v),
+    };
+    if !error_ok {
+        return Err("error-bar value out of range; refusing".into());
+    }
     let n = values.len() as f64;
     let xs: Vec<f64> = (1..=values.len()).map(|i| i as f64).collect();
     let mean = values.iter().sum::<f64>() / n;
@@ -686,13 +706,18 @@ pub fn series_from_sheet(
     hi: crate::sheet::CellAddr,
 ) -> Result<(String, Vec<String>, Vec<f64>), String> {
     use crate::sheet::CellValue;
-    let cols = hi.col - lo.col + 1;
-    if cols > 2 {
+    // Widen first: a directly constructed full-width or
+    // inverted range overflowed/underflowed the u32 span.
+    let cols = u64::from(hi.col).saturating_sub(u64::from(lo.col)) + 1;
+    if hi.col < lo.col || cols > 2 {
         return Err(format!(
             "chart range has {cols} columns; use one numeric column or labels + values"
         ));
     }
-    let rows = hi.row - lo.row + 1;
+    let rows = u64::from(hi.row).saturating_sub(u64::from(lo.row)) + 1;
+    if hi.row < lo.row {
+        return Err("chart range is inverted".into());
+    }
     if rows as usize > MAX_CHART_POINTS + 1 {
         return Err(format!(
             "chart range has {rows} rows, over the {MAX_CHART_POINTS}-point bound"
@@ -802,6 +827,16 @@ mod tests {
         let forced = analyse_chart(&[], &[3.0, 5.0, 7.0], spec("intercept:1")).unwrap();
         assert_eq!(forced.equation, "y = 2x + 1");
         assert!(analyse_chart(&[], &[3.0, 5.0], spec("trend:log intercept:1")).is_err());
+        // Directly constructed spec bypassing parse bounds.
+        let mut direct = ChartSpec::default();
+        direct.forecast_forward = usize::MAX;
+        assert!(analyse_chart(&[], &[1.0, 2.0], direct).is_err());
+        direct.forecast_forward = 0;
+        direct.intercept = Some(f64::NAN);
+        assert!(analyse_chart(&[], &[1.0, 2.0], direct).is_err());
+        direct.intercept = None;
+        direct.error = ErrorKind::Percent(f64::INFINITY);
+        assert!(analyse_chart(&[], &[1.0, 2.0], direct).is_err());
         // Round-trip token spelling.
         let s = spec("trend:moving:3 forecast:2 error:stderr labels:share");
         assert_eq!(ChartSpec::parse(&s.token()).unwrap(), s);

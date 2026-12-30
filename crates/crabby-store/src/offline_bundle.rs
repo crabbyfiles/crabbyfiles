@@ -644,6 +644,18 @@ pub fn verify_bundle_contents(
         let mut orders: Vec<usize> = plan.items.iter().map(|i| i.install_order).collect();
         orders.sort_unstable();
         let orders_ok = orders.iter().copied().eq(0..plan.items.len());
+        // Per-volume (count, checked byte sum) in one pass:
+        // filtering every item per volume was
+        // O(volumes * items) -- up to 64 * MAX_BUNDLE_ITEMS
+        // on a hand-built plan. An overflowing volume sum
+        // stays `None`, exactly as the old checked fold.
+        let mut per_volume: std::collections::HashMap<usize, (usize, Option<u64>)> =
+            std::collections::HashMap::new();
+        for item in &plan.items {
+            let slot = per_volume.entry(item.volume).or_insert((0, Some(0)));
+            slot.0 += 1;
+            slot.1 = slot.1.and_then(|sum| sum.checked_add(item.size_bytes));
+        }
         let volumes_ok = plan.volumes.len() <= MAX_BUNDLE_VOLUMES
             && plan
                 .volumes
@@ -655,18 +667,14 @@ pub fn verify_bundle_contents(
                 .iter()
                 .all(|i| i.volume >= 1 && i.volume <= plan.volumes.len())
             && plan.volumes.iter().all(|v| {
-                let mine: Vec<&BundleItem> =
-                    plan.items.iter().filter(|i| i.volume == v.index).collect();
-                v.item_count == mine.len()
-                    && mine
-                        .iter()
-                        .try_fold(0u64, |acc, i| acc.checked_add(i.size_bytes))
-                        .is_some_and(|sum| {
-                            // used_bytes includes per-volume
-                            // overhead the plan does not carry.
-                            v.used_bytes >= sum
-                                && v.capacity_bytes.is_none_or(|cap| v.used_bytes <= cap)
-                        })
+                let (count, sum) = per_volume.get(&v.index).copied().unwrap_or((0, Some(0)));
+                v.item_count == count
+                    && sum.is_some_and(|sum| {
+                        // used_bytes includes per-volume
+                        // overhead the plan does not carry.
+                        v.used_bytes >= sum
+                            && v.capacity_bytes.is_none_or(|cap| v.used_bytes <= cap)
+                    })
             });
         let total_ok = plan
             .items
@@ -684,14 +692,22 @@ pub fn verify_bundle_contents(
     // Case-insensitive identity (app ids are directory names);
     // a case-variant duplicate is still a duplicate.
     let mut planned: BTreeMap<String, &BundleItem> = BTreeMap::new();
+    // Folded ids kept for the missing pass below, and a set
+    // mirroring the planned duplicates already reported:
+    // `report.duplicates.contains` per duplicate was
+    // quadratic on a plan full of distinct duplicated ids.
+    // The present-media duplicate pushes further down stay
+    // unconditional, exactly as before.
+    let mut planned_folded: Vec<String> = Vec::with_capacity(plan.items.len());
+    let mut reported_duplicates: HashSet<&str> = HashSet::new();
     for item in &plan.items {
-        if planned
-            .insert(item.app_id.to_ascii_lowercase(), item)
-            .is_some()
-            && !report.duplicates.contains(&item.app_id)
+        let folded = item.app_id.to_ascii_lowercase();
+        if planned.insert(folded.clone(), item).is_some()
+            && reported_duplicates.insert(item.app_id.as_str())
         {
             report.duplicates.push(item.app_id.clone());
         }
+        planned_folded.push(folded);
         // Hand-built malformed plan items never verify exact.
         if item.size_bytes == 0
             || item.sha256_hex.len() != 64
@@ -740,8 +756,8 @@ pub fn verify_bundle_contents(
             }
         }
     }
-    for item in &plan.items {
-        if !seen.contains(&item.app_id.to_ascii_lowercase()) {
+    for (item, folded) in plan.items.iter().zip(&planned_folded) {
+        if !seen.contains(folded) {
             report.missing.push(item.app_id.clone());
         }
     }
@@ -1024,6 +1040,67 @@ mod tests {
         let report = verify_bundle_contents(&p, &present).unwrap();
         assert!(!report.complete, "{}", report.summary());
         assert!(!report.duplicates.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn verify_volume_aggregation_and_duplicate_reporting() {
+        // Pinning for the one-pass per-volume aggregation and
+        // the reported-duplicates set: a multi-volume plan
+        // verifies exact, a tampered volume table does not,
+        // and each duplicated planned id is reported once, in
+        // first-repeat order.
+        let offered = vec![
+            entry("com.example.a", "1.0.0", 60),
+            entry("com.example.b", "1.0.0", 60),
+            entry("com.example.c", "1.0.0", 60),
+        ];
+        let policy = BundlePolicy {
+            volume_capacity_bytes: Some(130),
+            volume_overhead_bytes: 10,
+            ..BundlePolicy::default()
+        };
+        let p = plan(
+            &["com.example.a", "com.example.b", "com.example.c"],
+            &[],
+            &offered,
+            &[],
+            &policy,
+        );
+        assert_eq!(p.volumes.len(), 2);
+        let present: Vec<PresentArtifact> = p
+            .items
+            .iter()
+            .map(|i| PresentArtifact {
+                app_id: i.app_id.clone(),
+                version: i.version.raw.clone(),
+                size_bytes: i.size_bytes,
+                sha256_hex: i.sha256_hex.clone(),
+            })
+            .collect();
+        assert!(verify_bundle_contents(&p, &present).unwrap().complete);
+
+        let mut tampered = p.clone();
+        tampered.volumes[0].item_count += 1;
+        let report = verify_bundle_contents(&tampered, &present).unwrap();
+        assert!(!report.complete, "{report:?}");
+        assert!(
+            report
+                .mismatched
+                .iter()
+                .any(|m| m.contains("plan structure")),
+            "{report:?}"
+        );
+
+        let mut dup = p.clone();
+        dup.items.push(p.items[0].clone());
+        dup.items.push(p.items[1].clone());
+        dup.items.push(p.items[0].clone());
+        let report = verify_bundle_contents(&dup, &present).unwrap();
+        assert_eq!(
+            report.duplicates,
+            vec!["com.example.a".to_string(), "com.example.b".to_string()],
+            "{report:?}"
+        );
     }
 
     #[test]

@@ -4403,10 +4403,7 @@ fn default_settings_path() -> Option<PathBuf> {
 }
 
 fn escape_setting(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\t', "\\t")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+    foundation::text::escape_field_replace_chain(s)
 }
 
 /// Exact inverse of `escape_setting`: only `\\`, `\t`,

@@ -28,8 +28,8 @@ use std::sync::atomic::AtomicBool;
 use crabby_core::{FileIndex, IndexError, IndexOptions, UpdateStats};
 
 use crate::model::{
-    fuzzy_score, human_size, relative_time, Category, ItemAction, Preview, Provider, SearchItem,
-    SourceStatus,
+    human_size, relative_time, Category, ItemAction, PreparedField, PreparedQuery, Preview,
+    Provider, SearchItem, SourceStatus,
 };
 
 /// Overlay-sized index caps: big enough for a home document
@@ -296,7 +296,7 @@ impl IndexedFilesProvider {
         // Bounded like every other query path: an agent or a
         // pasted megabyte must not turn into unbounded index
         // work. Limit clamps to 1..=1000.
-        if query.chars().count() > crate::model::MAX_SEARCH_QUERY_CHARS {
+        if crate::char_count_exceeds(query, crate::model::MAX_SEARCH_QUERY_CHARS) {
             // Truncating could drop a trailing restrictive
             // operator and widen results; refuse whole.
             return (Vec::new(), 0);
@@ -508,22 +508,34 @@ impl Provider for IndexedFilesProvider {
     }
     fn items(&self, query: &str) -> Vec<SearchItem> {
         let now = crate::now_unix();
-        if query.chars().count() > crate::model::MAX_SEARCH_QUERY_CHARS {
+        if crate::char_count_exceeds(query, crate::model::MAX_SEARCH_QUERY_CHARS) {
             return Vec::new();
         }
         let query = query.trim();
         if query.is_empty() {
             // Most recently modified first, bounded: the empty
             // overlay is recents/suggestions, not a file dump.
-            let mut recent: Vec<_> = self.index.entries().iter().collect();
-            recent.sort_by(|a, b| {
-                b.modified_unix
-                    .cmp(&a.modified_unix)
-                    .then_with(|| a.path.cmp(&b.path))
-            });
+            // Select the top 50 instead of fully sorting up to
+            // the overlay index cap (60k entries) on every
+            // empty-query call (chief0941); the entry index
+            // tiebreak reproduces the old stable sort exactly.
+            let mut recent: Vec<_> = self.index.entries().iter().enumerate().collect();
+            let by_recency =
+                |a: &(usize, &crabby_core::IndexedEntry),
+                 b: &(usize, &crabby_core::IndexedEntry)| {
+                    b.1.modified_unix
+                        .cmp(&a.1.modified_unix)
+                        .then_with(|| a.1.path.cmp(&b.1.path))
+                        .then(a.0.cmp(&b.0))
+                };
+            if recent.len() > 50 {
+                recent.select_nth_unstable_by(50, by_recency);
+                recent.truncate(50);
+            }
+            recent.sort_by(by_recency);
             return recent
                 .into_iter()
-                .take(50)
+                .map(|(_, e)| e)
                 .enumerate()
                 .map(|(i, e)| {
                     self.entry_item(
@@ -560,23 +572,51 @@ impl Provider for IndexedFilesProvider {
         // rank below every real substring/operator hit.
         let parsed = crabby_core::parse_query(query);
         if !parsed.has_operators() && items.len() < 200 && query.split_whitespace().count() <= 8 {
-            let mut fuzzy: Vec<(i32, &crabby_core::IndexedEntry)> = self
+            // Tokens split once, scores summed without a
+            // per-entry Vec, and only the retained top-k
+            // selected instead of fully sorting every fuzzy
+            // match in a 60k-entry index (chief0941). The
+            // entry index tiebreak reproduces the old stable
+            // sort exactly.
+            // Each token folded once for the whole index, and
+            // each entry name folded once for all tokens:
+            // `fuzzy_score` per token per entry re-folded
+            // both sides up to 8 x 60k times per keystroke.
+            let tokens: Vec<PreparedQuery> = query
+                .split_whitespace()
+                .take(8)
+                .map(PreparedQuery::new)
+                .collect();
+            let keep = 200 - items.len();
+            let mut fuzzy: Vec<(i32, usize, &crabby_core::IndexedEntry)> = self
                 .index
                 .entries()
                 .iter()
-                .filter(|e| !seen.contains(e.path.as_ref()))
-                .filter_map(|e| {
+                .enumerate()
+                .filter(|(_, e)| !seen.contains(e.path.as_ref()))
+                .filter_map(|(i, e)| {
                     let name = e.name();
-                    query
-                        .split_whitespace()
-                        .take(8)
-                        .map(|t| fuzzy_score(t, &name).map(|(s, _)| s))
-                        .collect::<Option<Vec<_>>>()
-                        .map(|scores| (scores.iter().sum::<i32>() / 2 - 100, e))
+                    let field = PreparedField::new(&name);
+                    let mut total: i32 = 0;
+                    for t in &tokens {
+                        total += t.score(&field)?.0;
+                    }
+                    Some((total / 2 - 100, i, e))
                 })
                 .collect();
-            fuzzy.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
-            for (score, e) in fuzzy.into_iter().take(200 - items.len()) {
+            let by_score =
+                |a: &(i32, usize, &crabby_core::IndexedEntry),
+                 b: &(i32, usize, &crabby_core::IndexedEntry)| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| a.2.path.cmp(&b.2.path))
+                        .then(a.1.cmp(&b.1))
+                };
+            if fuzzy.len() > keep {
+                fuzzy.select_nth_unstable_by(keep, by_score);
+                fuzzy.truncate(keep);
+            }
+            fuzzy.sort_by(by_score);
+            for (score, _, e) in fuzzy {
                 seen.insert(e.path.to_path_buf());
                 items.push(self.entry_item(
                     &e.path,
@@ -677,11 +717,9 @@ impl SavedSearchStore {
     /// Most recently run first, then name.
     pub fn list(&self) -> Vec<&SavedSearch> {
         let mut out: Vec<&SavedSearch> = self.searches.iter().collect();
-        out.sort_by(|a, b| {
-            b.last_run_unix
-                .cmp(&a.last_run_unix)
-                .then_with(|| saved_name_key(&a.name).cmp(&saved_name_key(&b.name)))
-        });
+        // Cached key: the folded name is computed once per
+        // entry, not once per comparison (chief0941).
+        out.sort_by_cached_key(|s| (std::cmp::Reverse(s.last_run_unix), saved_name_key(&s.name)));
         out
     }
     pub fn get(&self, name: &str) -> Option<&SavedSearch> {
@@ -706,10 +744,10 @@ impl SavedSearchStore {
         if query.is_empty() {
             return Err(SavedSearchError::EmptyQuery);
         }
-        if name.chars().count() > 80 {
+        if crate::char_count_exceeds(&name, 80) {
             return Err(SavedSearchError::NameTooLong);
         }
-        if query.chars().count() > 500 {
+        if crate::char_count_exceeds(&query, 500) {
             return Err(SavedSearchError::QueryTooLong);
         }
         // Control characters would corrupt the line format
@@ -811,7 +849,16 @@ impl SavedSearchStore {
             if line.is_empty() {
                 continue;
             }
-            let parts: Vec<&str> = line.split('\t').collect();
+            // A valid line is bounded (80-char name + 500-char
+            // query, escaped, + three numbers): never split a
+            // hostile megabyte of tabs into a vector, or copy
+            // it through `unescape`, before rejecting it --
+            // the same guard `History::deserialize` applies.
+            if line.len() > (80 + 500) * 4 + 64 {
+                store.truncated = true;
+                continue;
+            }
+            let parts: Vec<&str> = line.splitn(6, '\t').collect();
             if parts.len() != 5 || store.searches.len() >= MAX_SAVED_SEARCHES {
                 store.truncated = true;
                 continue;
@@ -839,8 +886,8 @@ impl SavedSearchStore {
                 || query.trim().is_empty()
                 || name.trim() != name
                 || query.trim() != query
-                || name.chars().count() > 80
-                || query.chars().count() > 500
+                || crate::char_count_exceeds(&name, 80)
+                || crate::char_count_exceeds(&query, 500)
                 || name.chars().any(|c| {
                     (c.is_control() && c != '\t')
                         || crate::model::is_format_char(c)
@@ -940,10 +987,9 @@ impl SavedSearchStore {
 }
 
 fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\t', "\\t")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+    // Shared foundation field escape (byte-identical
+    // replace chain, delegated so copies cannot drift).
+    foundation::text::escape_field_replace_chain(s)
 }
 
 fn unescape(s: &str) -> Option<String> {
@@ -993,6 +1039,16 @@ mod tests {
         std::fs::write(dir.join("notes.md"), b"quarterly numbers and fox fox fox\n").unwrap();
         std::fs::write(dir.join("photo.jpg"), [0u8; 64]).unwrap();
         dir
+    }
+
+    #[test]
+    fn chief0041_escape_delegation_round_trip() {
+        assert_eq!(escape("a\tb\nc\\d\re"), "a\\tb\\nc\\\\d\\re");
+        assert_eq!(
+            unescape(&escape("a\tb\nc\\d\re")).as_deref(),
+            Some("a\tb\nc\\d\re")
+        );
+        assert_eq!(escape("plain"), "plain");
     }
 
     #[test]
@@ -1453,5 +1509,24 @@ mod search6_tests {
                    A\treport\t1\t0\t0\n\
                    a\tother\t1\t0\t0\n";
         assert!(SavedSearchStore::deserialize(dup).is_truncated());
+    }
+
+    #[test]
+    fn hostile_oversized_lines_are_skipped_not_split_or_copied() {
+        // One line of tabs (split-collect amplification) and
+        // one oversized name (unescape-copy amplification)
+        // must be dropped as truncated evidence while a
+        // max-size valid entry still loads.
+        let tabs = "\t".repeat(100_000);
+        let big_name = "n".repeat(100_000);
+        let max_name = "n".repeat(80);
+        let max_query = "q".repeat(500);
+        let text = format!(
+            "# crabby-search saved searches v1\n{tabs}\n{big_name}\treport\t1\t0\t0\n{max_name}\t{max_query}\t1\t0\t0\n"
+        );
+        let store = SavedSearchStore::deserialize(&text);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.list()[0].name, max_name);
+        assert!(store.is_truncated());
     }
 }

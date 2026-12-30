@@ -27,7 +27,11 @@
 //! deliberately. No revocation (CRL/OCSP) or CT checking is
 //! performed; a revoked-but-unexpired leaf is accepted. That
 //! is a prototype limit to close before any step-2 switch,
-//! not a property to inherit silently.
+//! not a property to inherit silently. Anchor validity is
+//! checked at conversion time only (webpki anchors carry no
+//! expiry), so a long-lived root store can age out; RSA
+//! moduli are trial-divided for small factors but a prime
+//! modulus is not detected.
 
 /// Whether the real rustls prototype is compiled in. `false` in
 /// every default build; the shipped app never enables it.

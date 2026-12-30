@@ -75,7 +75,7 @@ fn finite(x: f64) -> bool {
 }
 
 fn all_finite(xs: &[f64]) -> bool {
-    xs.iter().all(|x| x.is_finite())
+    foundation::text::all_finite(xs)
 }
 
 /// Charge `a * b` (and optionally `* c`) against a budget.
@@ -865,12 +865,8 @@ pub fn boruvka_mst(n: usize, edges: &[(usize, usize, f64)]) -> Option<(f64, Vec<
         return Some((0.0, Vec::new()));
     }
     let mut parent: Vec<usize> = (0..n).collect();
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
+    fn find(parent: &mut [usize], x: usize) -> usize {
+        foundation::checksum::union_find(parent, x)
     }
     let mut chosen: Vec<usize> = Vec::new();
     let mut components = n;

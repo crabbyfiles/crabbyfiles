@@ -282,9 +282,15 @@ impl Reviews {
         {
             match review.state {
                 ReviewState::Approved => {
-                    summary.approved += 1;
-                    stars_total += u64::from(review.stars);
-                    summary.distribution[usize::from(review.stars - 1)] += 1;
+                    // Directly constructed stars outside 1..=5
+                    // count toward nothing: approved, total,
+                    // and distribution stay consistent and the
+                    // average stays within 1..=5.
+                    if (1..=5).contains(&review.stars) {
+                        summary.approved += 1;
+                        stars_total += u64::from(review.stars);
+                        summary.distribution[usize::from(review.stars - 1)] += 1;
+                    }
                 }
                 ReviewState::Pending => summary.pending += 1,
                 ReviewState::Flagged => summary.flagged += 1,
@@ -365,11 +371,27 @@ impl Reviews {
     }
 
     pub fn decode(text: &str) -> Result<Reviews, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_REVIEWS_BYTES {
+            return Err("reviews file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-reviews v1") {
             return Err("reviews file has an unknown header".into());
         }
         let mut reviews = Reviews::default();
+        // Duplicate/active membership sets: rescanning the
+        // entries per record was quadratic at the review
+        // cap. ASCII folding matches the old
+        // `eq_ignore_ascii_case` pair test exactly, and the
+        // id refusal still precedes the active-repeat one.
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut active_authors: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         for line in lines {
             let rest = line
                 .strip_prefix("review: ")
@@ -422,22 +444,24 @@ impl Reviews {
             {
                 return Err(format!("review record {line:?} has a spoofed id"));
             }
-            if reviews.entries.iter().any(|r| r.id == review.id) {
+            if seen_ids.contains(&review.id) {
                 return Err(format!("reviews file duplicates {:?}", review.id));
             }
             // One active review per author per app, as submit
             // enforces; decode must not smuggle a second.
-            if review.state != ReviewState::Rejected
-                && reviews.entries.iter().any(|r| {
-                    r.app_id.eq_ignore_ascii_case(&review.app_id)
-                        && r.author.eq_ignore_ascii_case(&review.author)
-                        && r.state != ReviewState::Rejected
-                })
-            {
+            let active_key = (
+                review.app_id.to_ascii_lowercase(),
+                review.author.to_ascii_lowercase(),
+            );
+            if review.state != ReviewState::Rejected && active_authors.contains(&active_key) {
                 return Err(format!(
                     "reviews file repeats an active review by {:?} for {}",
                     review.author, review.app_id
                 ));
+            }
+            seen_ids.insert(review.id.clone());
+            if review.state != ReviewState::Rejected {
+                active_authors.insert(active_key);
             }
             reviews.entries.push(review);
         }
@@ -446,10 +470,7 @@ impl Reviews {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -615,6 +636,24 @@ mod tests {
     }
 
     #[test]
+    fn chief0541_decode_rejected_author_does_not_block_active() {
+        // Membership-set decode: a rejected review neither
+        // blocks nor is blocked by the same author's active
+        // review (case-insensitively), but a duplicate id
+        // still refuses even when the repeat is rejected.
+        let ok = "crabby-store-reviews v1\n\
+                  review: com.example.app#ada#1|com.example.app|Ada|5|T|B|1|rejected|0\n\
+                  review: com.example.app#ada#2|com.example.app|ada|4|T|B|2|approved|0\n\
+                  review: com.example.app#ada#3|com.example.app|ADA|1|T|B|3|rejected|0\n";
+        assert_eq!(Reviews::decode(ok).unwrap().entries.len(), 3);
+        let dup_id = "crabby-store-reviews v1\n\
+                      review: com.example.app#ada#1|com.example.app|Ada|5|T|B|1|approved|0\n\
+                      review: com.example.app#ada#1|com.example.app|Ada|5|T|B|1|rejected|0\n";
+        let err = Reviews::decode(dup_id).unwrap_err();
+        assert!(err.contains("duplicates"), "{err}");
+    }
+
+    #[test]
     fn encode_decode_strict_and_persistence_refusals() {
         let mut reviews = Reviews::default();
         reviews
@@ -654,5 +693,44 @@ mod tests {
             assert!(save_reviews(&home, &reviews).is_err());
         }
         let _ = fs::remove_dir_all(&home);
+    }
+    #[test]
+    fn chief1111_summary_for_invalid_stars_no_panic() {
+        let mut book = Reviews::default();
+        book.entries.push(Review {
+            id: "app#ada#1".into(),
+            app_id: "app".into(),
+            author: "Ada".into(),
+            stars: 0,
+            title: "T".into(),
+            body: "B".into(),
+            at_unix: 1,
+            state: ReviewState::Approved,
+            helpful: 0,
+        });
+        let app = "app".to_string();
+        let summary = book.summary_for(&app);
+        assert_eq!(summary.distribution, [0; 5]);
+        assert_eq!(summary.approved, 0);
+        assert_eq!(summary.average, None);
+        book.entries[0].stars = 255;
+        let summary = book.summary_for(&app);
+        assert_eq!(summary.distribution, [0; 5]);
+        assert_eq!(summary.approved, 0);
+        assert_eq!(summary.average, None);
+    }
+
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        let over = "x".repeat(MAX_REVIEWS_BYTES + 1);
+        assert_eq!(
+            Reviews::decode(&over).unwrap_err(),
+            "reviews file is too large"
+        );
+        let at = "x".repeat(MAX_REVIEWS_BYTES);
+        assert_ne!(
+            Reviews::decode(&at).unwrap_err(),
+            "reviews file is too large"
+        );
     }
 }

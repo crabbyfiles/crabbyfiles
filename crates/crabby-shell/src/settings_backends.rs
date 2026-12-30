@@ -813,16 +813,19 @@ pub fn parse_ip_brief(text: &str) -> Vec<(String, String)> {
         let digits = rest.strip_prefix(':').unwrap_or(rest);
         !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
     };
-    let mut seen: Vec<String> = Vec::new();
+    // Seen-set: interface names are uncapped in the text, so
+    // the Vec scan was quadratic. Loopback names are still
+    // not marked seen; first occurrence still wins.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     text.lines()
         .filter_map(|l| {
             let mut f = l.split_whitespace();
             let name = f.next()?.split('@').next()?.to_string();
             let state = f.next()?.to_string();
-            if is_loopback(&name) || seen.contains(&name) {
+            if is_loopback(&name) || seen.contains(name.as_str()) {
                 return None;
             }
-            seen.push(name.clone());
+            seen.insert(name.clone());
             Some((name, state))
         })
         .collect()
@@ -1382,14 +1385,14 @@ pub struct TimeLocaleState {
 pub fn parse_timedatectl_show(text: &str) -> TimeLocaleState {
     let mut st = TimeLocaleState::default();
     // Duplicate keys: first value wins (proof30).
-    let mut seen: Vec<&str> = Vec::new();
+    // Seen-set: unknown keys inserted too (quadratic Vec).
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for line in text.lines() {
         if let Some((k, v)) = line.split_once('=') {
             let k = k.trim();
-            if seen.contains(&k) {
+            if !seen.insert(k) {
                 continue;
             }
-            seen.push(k);
             match k {
                 // Garbage is unknown, not definite (proof31).
                 "Timezone" if valid_timezone(v.trim()) => st.timezone = Some(v.trim().into()),
@@ -2593,5 +2596,33 @@ mod proof32_tests {
         // No WWAN column at all may still derive.
         let st = parse_nmcli_radio("WIFI-HW  WIFI\nenabled  disabled\n");
         assert_eq!(st.airplane, Some(true));
+    }
+}
+
+#[cfg(test)]
+mod chief1011_tests {
+    use super::*;
+
+    #[test]
+    fn chief1011_ip_brief_and_timedatectl_seen_sets() {
+        // First interface wins, loopback aliases excluded and
+        // not marked seen, unique-heavy input stays ordered.
+        let mut text = String::from("lo UNKNOWN 127.0.0.1/8\nwlan0 UP 192.168.1.5/24\n");
+        for i in 0..20_000 {
+            text.push_str(&format!("eth{i} UP 10.0.0.1/24\n"));
+        }
+        text.push_str("wlan0 DOWN\nlo0 UP 127.0.0.1/8\n");
+        let ifaces = parse_ip_brief(&text);
+        assert_eq!(ifaces.len(), 20_001);
+        assert_eq!(ifaces[0], ("wlan0".to_string(), "UP".to_string()));
+        // Unknown keys claim their slot; first known wins.
+        let mut text = String::new();
+        for i in 0..20_000 {
+            text.push_str(&format!("Unknown{i}=x\n"));
+        }
+        text.push_str("Timezone=Europe/Berlin\nTimezone=America/New_York\nNTP=yes\nNTP=no\n");
+        let st = parse_timedatectl_show(&text);
+        assert_eq!(st.timezone.as_deref(), Some("Europe/Berlin"));
+        assert_eq!(st.ntp, Some(true));
     }
 }

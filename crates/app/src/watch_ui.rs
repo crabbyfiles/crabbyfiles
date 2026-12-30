@@ -43,7 +43,7 @@
 //! `CRABBY_INDEX_DISABLE=1` also disables index-root watching,
 //! since there is no index to keep fresh.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -72,6 +72,28 @@ pub(crate) fn watch_session_from_env() -> WatchSession {
         ..Default::default()
     };
     WatchSession::with_options(options)
+}
+
+/// First entry index per wanted path, in one listing pass.
+/// Only wanted paths are cloned into keys, so a coalesced
+/// edit batch against a huge folder costs
+/// O(entries + edited), not O(edited x entries) `find`
+/// scans. First duplicate entry wins, exactly the old
+/// `entries.iter_mut().find(|e| e.path == *path)`.
+fn first_entry_index_by_path(
+    entries: &[Entry],
+    wanted: &HashSet<&Path>,
+) -> HashMap<PathBuf, usize> {
+    let mut index: HashMap<PathBuf, usize> = HashMap::with_capacity(wanted.len());
+    for (i, entry) in entries.iter().enumerate() {
+        if wanted.contains(entry.path.as_path()) && !index.contains_key(&entry.path) {
+            index.insert(entry.path.clone(), i);
+            if index.len() == wanted.len() {
+                break;
+            }
+        }
+    }
+    index
 }
 
 impl App {
@@ -342,15 +364,29 @@ impl App {
                     if !plan.update_rows_in.contains(&state.current) {
                         return;
                     }
+                    // Index this folder's wanted rows once;
+                    // edited paths still apply in batch order
+                    // (duplicates re-stat/replace repeatedly,
+                    // missing/unstatable escalates to reload,
+                    // exactly as the per-path find did).
+                    let wanted: HashSet<&Path> = edited
+                        .iter()
+                        .copied()
+                        .filter(|p| p.parent() == Some(state.current.as_path()))
+                        .collect();
+                    if wanted.is_empty() {
+                        return;
+                    }
+                    let index = first_entry_index_by_path(&state.entries, &wanted);
                     let mut touched = false;
                     for path in &edited {
                         if path.parent() != Some(state.current.as_path()) {
                             continue;
                         }
-                        match state.entries.iter_mut().find(|e| e.path == *path) {
-                            Some(entry) => match Entry::from_path(path) {
+                        match index.get(*path) {
+                            Some(&i) => match Entry::from_path(path) {
                                 Ok(fresh) => {
-                                    *entry = fresh;
+                                    state.entries[i] = fresh;
                                     touched = true;
                                 }
                                 Err(_) => {
@@ -531,6 +567,44 @@ mod tests {
     /// pinned at the app layer: an external save in the active
     /// folder is a row update (no reload), a create reloads, a
     /// rename carries selection, background churn is a no-op.
+    #[test]
+    fn first_entry_index_first_duplicate_wins() {
+        let entry = |path: &str| Entry {
+            name: path.rsplit('/').next().unwrap_or(path).to_string(),
+            path: PathBuf::from(path),
+            is_dir: false,
+            is_symlink: false,
+            is_hidden: false,
+            size: 0,
+            modified_unix: 0,
+            kind: crabby_core::Kind::Other,
+            extension: String::new(),
+        };
+        let entries = vec![
+            entry("/data/a.txt"),
+            entry("/data/b.txt"),
+            entry("/data/a.txt"),
+            entry("/data/c.txt"),
+        ];
+        let wanted: HashSet<&Path> = [Path::new("/data/a.txt"), Path::new("/data/c.txt")]
+            .into_iter()
+            .collect();
+        let index = first_entry_index_by_path(&entries, &wanted);
+        assert_eq!(index.len(), 2);
+        assert_eq!(index[Path::new("/data/a.txt")], 0);
+        assert_eq!(index[Path::new("/data/c.txt")], 3);
+        // Path normalization: wanted spelled with a repeated
+        // separator finds the entry, and vice versa.
+        let wanted: HashSet<&Path> = [Path::new("/data//b.txt")].into_iter().collect();
+        let index = first_entry_index_by_path(&entries, &wanted);
+        assert_eq!(index[Path::new("/data/b.txt")], 1);
+        // Missing wanted path is absent; empty inputs index empty.
+        let wanted: HashSet<&Path> = [Path::new("/data/gone.txt")].into_iter().collect();
+        assert!(first_entry_index_by_path(&entries, &wanted).is_empty());
+        assert!(first_entry_index_by_path(&entries, &HashSet::new()).is_empty());
+        assert!(first_entry_index_by_path(&[], &wanted).is_empty());
+    }
+
     #[test]
     fn plan_contract_for_app_application() {
         let open = vec![PathBuf::from("/home/u/Docs")];

@@ -58,9 +58,25 @@
 
 use crate::*;
 use std::io::Read;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
+
+/// Append `item` to the metadata-strip report unless already
+/// listed (exact match, first-appearance order). The companion
+/// set keeps a many-file strip linear instead of rescanning
+/// `removed` per item; it clones only newly listed items.
+pub(crate) fn push_unique_removed(
+    removed: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    item: String,
+) {
+    if !seen.contains(item.as_str()) {
+        seen.insert(item.clone());
+        removed.push(item);
+    }
+}
 
 pub(crate) const PROP_TABS: [&str; 6] = [
     "prop.tab_general",
@@ -249,7 +265,7 @@ impl Md5 {
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    foundation::text::hex_encode(bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -384,7 +400,8 @@ fn hash_file(
     cancel: &AtomicBool,
     tx: &Sender<HashMsg>,
 ) -> Result<(String, String), String> {
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut file =
+        foundation::fs::open_regular_nonblocking(path, true).map_err(|e| e.to_string())?;
     let mut sha = crabby_core::Sha256::new();
     let mut md5 = Md5::new();
     let mut buf = vec![0u8; 256 * 1024];
@@ -1231,18 +1248,30 @@ impl App {
         let (acl, acl_read_error): (Option<crabby_core::Dacl>, Option<String>) = (None, None);
 
         let owner_name = uid.and_then(|u| {
-            std::fs::read_to_string("/etc/passwd")
-                .map(|t| parse_id_names(&t))
-                .unwrap_or_default()
-                .get(&u)
-                .cloned()
+            foundation::fs::read_bytes_bounded(
+                std::path::Path::new("/etc/passwd"),
+                4 * 1024 * 1024,
+                true,
+            )
+            .ok()
+            .flatten()
+            .map(|b| parse_id_names(&String::from_utf8_lossy(&b)))
+            .unwrap_or_default()
+            .get(&u)
+            .cloned()
         });
         let group_name = gid.and_then(|g| {
-            std::fs::read_to_string("/etc/group")
-                .map(|t| parse_id_names(&t))
-                .unwrap_or_default()
-                .get(&g)
-                .cloned()
+            foundation::fs::read_bytes_bounded(
+                std::path::Path::new("/etc/group"),
+                4 * 1024 * 1024,
+                true,
+            )
+            .ok()
+            .flatten()
+            .map(|b| parse_id_names(&String::from_utf8_lossy(&b)))
+            .unwrap_or_default()
+            .get(&g)
+            .cloned()
         });
 
         let (can_read, can_write, can_execute) = effective_access(&path);
@@ -1841,6 +1870,7 @@ impl App {
             preserve_modified: dlg.tag_preserve_modified,
         };
         let mut removed: Vec<String> = Vec::new();
+        let mut removed_seen: HashSet<String> = HashSet::new();
         let mut failures = 0usize;
         let mut first_error = String::new();
         for path in &paths {
@@ -1855,9 +1885,7 @@ impl App {
             ) {
                 Ok(report) => {
                     for item in report.removed {
-                        if !removed.contains(&item) {
-                            removed.push(item);
-                        }
+                        push_unique_removed(&mut removed, &mut removed_seen, item);
                     }
                 }
                 Err(error) => {
@@ -5197,5 +5225,26 @@ mod tests {
         app.refresh_folder_custom_cache(&dir, std::slice::from_ref(&folder));
         assert!(!app.folder_icon_cache.borrow().contains_key(&folder));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief2141_push_unique_removed_first_appearance() {
+        let mut removed: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        // Batches as successive files report them: duplicates
+        // across batches drop, exact-match only (case differs
+        // stays), first-appearance order preserved.
+        for batch in [
+            vec!["EXIF", "GPS"],
+            vec!["GPS", "exif", "Comment"],
+            vec![],
+            vec!["EXIF", "Comment"],
+        ] {
+            for item in batch {
+                push_unique_removed(&mut removed, &mut seen, item.to_string());
+            }
+        }
+        assert_eq!(removed, ["EXIF", "GPS", "exif", "Comment"]);
+        assert_eq!(seen.len(), removed.len());
     }
 }

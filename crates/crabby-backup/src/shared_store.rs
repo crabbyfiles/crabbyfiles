@@ -51,7 +51,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::dedup::{
-    chunk_path, chunk_present, read_chunk_plain, store_chunk_plain, store_chunks, ChunkRef, GcChunk,
+    chunk_path, chunk_present, read_chunk_plain, store_chunk_plain, store_chunks, ChunkRef,
+    GcChunk, MAX_GC_SCAN_SNAPSHOTS,
 };
 use crate::lock::JobLock;
 use crate::{
@@ -81,6 +82,23 @@ pub struct JobChunkInventory {
     pub legacy_bytes: u64,
 }
 
+/// Fold one snapshot manifest into a job inventory being
+/// built incrementally, so streaming callers never need to
+/// hold every manifest of a job at once. Chunk references
+/// are collected verbatim (the planner dedups); files
+/// without chunks count as legacy.
+fn inventory_add_manifest(inv: &mut JobChunkInventory, manifest: &SnapshotManifest) {
+    inv.snapshots += 1;
+    for file in &manifest.files {
+        if file.chunks.is_empty() {
+            inv.legacy_files += 1;
+            inv.legacy_bytes = inv.legacy_bytes.saturating_add(file.size);
+        } else {
+            inv.chunks.extend(file.chunks.iter().cloned());
+        }
+    }
+}
+
 /// Adapt snapshot manifests into one job inventory. Chunk
 /// references are collected verbatim (the planner dedups);
 /// files without chunks count as legacy.
@@ -90,18 +108,10 @@ pub fn inventory_from_manifests(
 ) -> JobChunkInventory {
     let mut inv = JobChunkInventory {
         job_id: job_id.into(),
-        snapshots: manifests.len(),
         ..Default::default()
     };
     for manifest in manifests {
-        for file in &manifest.files {
-            if file.chunks.is_empty() {
-                inv.legacy_files += 1;
-                inv.legacy_bytes = inv.legacy_bytes.saturating_add(file.size);
-            } else {
-                inv.chunks.extend(file.chunks.iter().cloned());
-            }
-        }
+        inventory_add_manifest(&mut inv, manifest);
     }
     inv
 }
@@ -732,7 +742,13 @@ fn write_membership(shared_store: &Path, members: &[(String, PathBuf)]) -> Resul
     result
 }
 
-fn load_job_manifests(job_dir: &Path) -> Result<Vec<(PathBuf, SnapshotManifest)>> {
+/// The job's snapshot directories in sorted order, after
+/// the catalog-shape validation GC/migration rely on: a
+/// real (non-symlink) `snapshots/`, no partial or hidden
+/// snapshot directories, every entry a real directory, and
+/// at most [`MAX_GC_SCAN_SNAPSHOTS`] snapshots. A missing
+/// `snapshots/` is an empty catalog, not an error.
+fn snapshot_dirs(job_dir: &Path) -> Result<Vec<PathBuf>> {
     let snapshots = job_dir.join("snapshots");
     // A symlinked snapshots/ would feed GC/migration a
     // foreign catalog (live chunks look unreferenced).
@@ -747,10 +763,9 @@ fn load_job_manifests(job_dir: &Path) -> Result<Vec<(PathBuf, SnapshotManifest)>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     }
-    let mut out = Vec::new();
     let entries = match fs::read_dir(&snapshots) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -791,15 +806,42 @@ fn load_job_manifests(job_dir: &Path) -> Result<Vec<(PathBuf, SnapshotManifest)>
                 dir.display()
             ));
         }
+        if dirs.len() >= MAX_GC_SCAN_SNAPSHOTS {
+            return invalid(format!(
+                "job in {} has more than {MAX_GC_SCAN_SNAPSHOTS} snapshots; GC/migration scan refused within the cap",
+                job_dir.display()
+            ));
+        }
         dirs.push(dir);
     }
     dirs.sort();
-    for dir in dirs {
-        let text = read_manifest_text(&dir)?;
+    Ok(dirs)
+}
+
+/// Visit each of the job's snapshot manifests one at a time
+/// in sorted snapshot-directory order, returning how many
+/// were visited. Only one parsed manifest (plus its raw
+/// text) is alive at a time: a job may hold up to
+/// [`MAX_GC_SCAN_SNAPSHOTS`] snapshots and each manifest
+/// may be up to `MAX_MANIFEST_BYTES` /
+/// `MAX_MANIFEST_RECORDS`, so materializing them all in a
+/// `Vec` first could exhaust memory before a caller's
+/// fail-closed aggregate cap (e.g.
+/// [`MAX_SHARED_CHUNK_REFS`] in GC planning) ever trips.
+/// A callback error stops the scan immediately; later
+/// manifests are not read or parsed.
+fn for_each_job_manifest<F>(job_dir: &Path, mut visit: F) -> Result<usize>
+where
+    F: FnMut(&Path, &SnapshotManifest) -> Result<()>,
+{
+    let dirs = snapshot_dirs(job_dir)?;
+    let count = dirs.len();
+    for dir in &dirs {
+        let text = read_manifest_text(dir)?;
         let manifest = SnapshotManifest::from_text(&text)?;
-        out.push((dir, manifest));
+        visit(dir, &manifest)?;
     }
-    Ok(out)
+    Ok(count)
 }
 
 /// Canonical form resolving the longest existing prefix, so
@@ -914,11 +956,17 @@ pub fn plan_shared_store_for_jobs(
     check_job_set(jobs, shared_store)?;
     let mut inventories = Vec::with_capacity(jobs.len());
     for job in jobs {
-        let manifests: Vec<SnapshotManifest> = load_job_manifests(&job.job_dir())?
-            .into_iter()
-            .map(|(_, m)| m)
-            .collect();
-        inventories.push(inventory_from_manifests(job.id.clone(), &manifests));
+        // Stream one manifest at a time into the inventory;
+        // only the aggregated chunk references are retained.
+        let mut inv = JobChunkInventory {
+            job_id: job.id.clone(),
+            ..Default::default()
+        };
+        for_each_job_manifest(&job.job_dir(), |_, manifest| {
+            inventory_add_manifest(&mut inv, manifest);
+            Ok(())
+        })?;
+        inventories.push(inv);
     }
     let mut plan = plan_shared_store(&inventories, policy);
     // The pure planner cannot see where anything lives, so
@@ -967,7 +1015,11 @@ pub struct SharedStoreMigrationReport {
 
 impl SharedStoreMigrationReport {
     pub fn summary(&self) -> String {
-        let retired: u64 = self.jobs.iter().map(|j| j.retired_bytes).sum();
+        // Saturating: pub retired_bytes are unvalidated.
+        let retired: u64 = self
+            .jobs
+            .iter()
+            .fold(0u64, |acc, j| acc.saturating_add(j.retired_bytes));
         format!(
             "shared store {}: {} union chunks ({} bytes), {} copied, {} already present, {} job(s) repointed, {} per-job bytes retired, saving {} bytes when retirement completes",
             self.shared_store.display(),
@@ -1082,13 +1134,22 @@ pub fn execute_shared_store_migration(
     let mut union: BTreeMap<String, (u32, Vec<String>)> = BTreeMap::new();
     let mut per_job_snapshots: Vec<(String, Vec<PathBuf>)> = Vec::new();
     for job in jobs {
-        let loaded = load_job_manifests(&job.job_dir())?;
-        per_job_snapshots.push((
-            job.id.clone(),
-            loaded.iter().map(|(dir, _)| dir.clone()).collect(),
-        ));
-        let manifests: Vec<SnapshotManifest> = loaded.into_iter().map(|(_, m)| m).collect();
-        let inv = inventory_from_manifests(job.id.clone(), &manifests);
+        // Stream one manifest at a time: retain only the
+        // snapshot directory list (for the retire-phase
+        // verify) and the deduplicated union. The plan
+        // above already refused unless total references are
+        // within MAX_SHARED_CHUNK_REFS, bounding the union.
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut inv = JobChunkInventory {
+            job_id: job.id.clone(),
+            ..Default::default()
+        };
+        for_each_job_manifest(&job.job_dir(), |dir, manifest| {
+            dirs.push(dir.to_path_buf());
+            inventory_add_manifest(&mut inv, manifest);
+            Ok(())
+        })?;
+        per_job_snapshots.push((job.id.clone(), dirs));
         let mut seen = BTreeSet::new();
         for chunk in inv.chunks {
             if seen.insert(chunk.sha256_hex.clone()) {
@@ -1190,14 +1251,38 @@ pub fn execute_shared_store_migration(
         write_marker(&job.job_dir(), shared_store, &plan.fingerprint, &job_ids)?;
     }
 
+    // Retire indexes, built once: rescanning the whole
+    // union (and each donor list) per job was
+    // jobs x chunks x donors, and finding each job's
+    // snapshot dirs rescanned the per-job list per job.
+    // Per-job chunk lists keep union (hash) order, exactly
+    // the order the old per-job union scan retired in;
+    // snapshot dirs keep first-match semantics.
+    // Gated on `retire`: without it the index is never read,
+    // and building it allocated O(donor refs) for nothing.
+    let mut chunks_by_job: BTreeMap<&str, Vec<(&String, &u32)>> = BTreeMap::new();
+    if retire {
+        for (hash, (len, donors)) in &union {
+            for donor in donors {
+                chunks_by_job
+                    .entry(donor.as_str())
+                    .or_default()
+                    .push((hash, len));
+            }
+        }
+    }
+    let mut snapshots_by_job: BTreeMap<&str, &Vec<PathBuf>> = BTreeMap::new();
+    for (id, dirs) in &per_job_snapshots {
+        snapshots_by_job.entry(id.as_str()).or_insert(dirs);
+    }
+
     // Retire phase, per job, after a healthy verify of every
     // snapshot against the shared store.
     for job in jobs {
-        let snapshot_dirs = per_job_snapshots
-            .iter()
-            .find(|(id, _)| id == &job.id)
-            .map(|(_, dirs)| dirs.clone())
-            .unwrap_or_default();
+        let snapshot_dirs: &[PathBuf] = snapshots_by_job
+            .get(job.id.as_str())
+            .map(|dirs| dirs.as_slice())
+            .unwrap_or(&[]);
         let mut row = SharedStoreJobReport {
             job_id: job.id.clone(),
             snapshots: snapshot_dirs.len(),
@@ -1210,7 +1295,7 @@ pub fn execute_shared_store_migration(
             continue;
         }
         let mut unhealthy: Option<String> = None;
-        for dir in &snapshot_dirs {
+        for dir in snapshot_dirs {
             match verify_snapshot(dir) {
                 Ok(v) if v.is_healthy() => {}
                 Ok(v) => {
@@ -1233,13 +1318,14 @@ pub fn execute_shared_store_migration(
             continue;
         }
         let per_job_store = job.job_dir().join("chunks");
-        for (hash, (len, donors)) in &union {
-            if !donors.contains(&job.id) {
-                continue;
-            }
+        for (hash, len) in chunks_by_job
+            .get(job.id.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
             let path = chunk_path(&per_job_store, hash)?;
             match fs::symlink_metadata(&path) {
-                Ok(md) if chunk_present(&per_job_store, hash, *len) => {
+                Ok(md) if chunk_present(&per_job_store, hash, **len) => {
                     // Leap-29: retired bytes are the stored
                     // (possibly compressed) bytes reclaimed.
                     let stored_len = md.len();
@@ -1498,9 +1584,11 @@ pub fn plan_shared_store_gc(jobs: &[BackupJob], shared_store: &Path) -> Result<S
     let mut snapshots_scanned = 0usize;
     let mut total_refs = 0usize;
     for job in jobs {
-        let loaded = load_job_manifests(&job.job_dir())?;
-        snapshots_scanned += loaded.len();
-        for (_, manifest) in &loaded {
+        // Stream one manifest at a time so the reference cap
+        // trips mid-scan: memory stays bounded by a single
+        // manifest plus the capped referenced map, however
+        // many/large the job's manifests are.
+        snapshots_scanned += for_each_job_manifest(&job.job_dir(), |_, manifest| {
             for file in &manifest.files {
                 for chunk in &file.chunks {
                     total_refs += 1;
@@ -1523,13 +1611,18 @@ pub fn plan_shared_store_gc(jobs: &[BackupJob], shared_store: &Path) -> Result<S
                                 chunk.sha256_hex, chunk.len
                             ))
                         }
-                        _ => {
+                        // Already kept at this length: do not
+                        // clone/reinsert the same hash for every
+                        // repeat reference across snapshots.
+                        Some(_) => {}
+                        None => {
                             referenced.insert(chunk.sha256_hex.clone(), chunk.len);
                         }
                     }
                 }
             }
-        }
+            Ok(())
+        })?;
     }
     let (on_disk, mut invalid_entries) = store_chunks(shared_store)?;
     // Our own membership record is expected store content,
@@ -1671,6 +1764,18 @@ pub fn execute_shared_store_gc(
 mod tests {
     use super::*;
     use crate::{FileEntry, SnapshotManifest};
+
+    #[test]
+    fn migration_summary_saturates_retired_bytes() {
+        let report = SharedStoreMigrationReport {
+            jobs: vec![
+                SharedStoreJobReport { retired_bytes: u64::MAX, ..Default::default() },
+                SharedStoreJobReport { retired_bytes: 1, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        assert!(report.summary().contains(&u64::MAX.to_string()));
+    }
 
     fn chunk(byte: u8, len: u32) -> ChunkRef {
         ChunkRef {
@@ -1919,6 +2024,75 @@ mod tests {
             &SharedStorePolicy::default()
         )
         .is_err());
+    }
+
+    #[test]
+    fn chief0541_retire_index_retires_exactly_each_jobs_own_chunks() {
+        // Retire walks a per-job chunk index now; each job
+        // must retire exactly the chunk files its own store
+        // held (shared + own), no more and no fewer.
+        fn count_files(dir: &Path) -> usize {
+            let mut n = 0;
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        n += count_files(&path);
+                    } else {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        }
+        let tmp = TempDir::new("retire-index");
+        let (alpha, beta) = two_jobs(&tmp.0);
+        let before: Vec<usize> = [&alpha, &beta]
+            .iter()
+            .map(|j| count_files(&j.job_dir().join("chunks")))
+            .collect();
+        assert!(before.iter().all(|&n| n >= 2), "{before:?}");
+        let shared = tmp.0.join("shared-chunks");
+        let jobs = vec![alpha, beta];
+        let plan =
+            plan_shared_store_for_jobs(&jobs, &shared, &SharedStorePolicy::default()).unwrap();
+        let report = execute_shared_store_migration(
+            &jobs,
+            &shared,
+            &SharedStorePolicy::default(),
+            &plan.fingerprint,
+            true,
+        )
+        .unwrap();
+        for (row, &held) in report.jobs.iter().zip(&before) {
+            assert_eq!(row.retired_chunks, held, "job {}", row.job_id);
+        }
+    }
+
+    #[test]
+    fn chief0741_no_retire_report_unchanged_without_retire_index() {
+        let tmp = TempDir::new("no-retire-index");
+        let (alpha, beta) = two_jobs(&tmp.0);
+        let shared = tmp.0.join("shared-chunks");
+        let jobs = vec![alpha, beta];
+        let plan =
+            plan_shared_store_for_jobs(&jobs, &shared, &SharedStorePolicy::default()).unwrap();
+        let report = execute_shared_store_migration(
+            &jobs,
+            &shared,
+            &SharedStorePolicy::default(),
+            &plan.fingerprint,
+            false,
+        )
+        .unwrap();
+        assert_eq!(report.jobs.len(), 2);
+        for row in &report.jobs {
+            assert!(row.repointed, "job {}", row.job_id);
+            assert!(row.snapshots >= 1, "job {}", row.job_id);
+            assert_eq!(row.retired_chunks, 0);
+            assert_eq!(row.retired_bytes, 0);
+            assert_eq!(row.kept_reason.as_deref(), Some("retire not requested"));
+        }
     }
 
     #[test]
@@ -2266,5 +2440,70 @@ mod tests {
             let snaps = crate::list_snapshots(job);
             assert!(verify_snapshot(&snaps[0].dir).unwrap().is_healthy());
         }
+    }
+
+    #[test]
+    fn streaming_manifest_scan_visits_sorted_and_stops_on_callback_error() {
+        fn write_manifest(job_dir: &Path, dir_name: &str, snapshot_id: &str) {
+            let dir = job_dir.join("snapshots").join(dir_name);
+            fs::create_dir_all(&dir).unwrap();
+            let manifest = SnapshotManifest {
+                version: 1,
+                snapshot_id: snapshot_id.into(),
+                job_id: "a".into(),
+                job_name: "A".into(),
+                created_unix: 0,
+                parent_id: None,
+                parent_manifest_sha256: None,
+                sources: vec![],
+                empty_dirs: vec![],
+                symlinks: vec![],
+                dirs: vec![],
+                files: vec![],
+            };
+            fs::write(dir.join(crate::MANIFEST_NAME), manifest.to_text()).unwrap();
+        }
+
+        // Created out of order; visits must follow sorted
+        // snapshot-directory order (the order the old bulk
+        // loader returned, so fingerprints are unchanged).
+        let tmp = TempDir::new("stream-order");
+        let job_dir = tmp.0.join("job");
+        write_manifest(&job_dir, "snap-c", "c");
+        write_manifest(&job_dir, "snap-a", "a");
+        write_manifest(&job_dir, "snap-b", "b");
+        let mut visited: Vec<String> = Vec::new();
+        let count = for_each_job_manifest(&job_dir, |dir, manifest| {
+            assert_eq!(
+                dir.file_name().unwrap().to_string_lossy(),
+                format!("snap-{}", manifest.snapshot_id)
+            );
+            visited.push(manifest.snapshot_id.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(visited, vec!["a", "b", "c"]);
+
+        // A callback error stops the scan at once: the later
+        // corrupt manifest is never parsed, so the sentinel
+        // error surfaces instead of the parse error. (Control:
+        // without the callback error the same catalog does
+        // fail on that corrupt manifest.)
+        let tmp2 = TempDir::new("stream-stop");
+        let job_dir2 = tmp2.0.join("job");
+        write_manifest(&job_dir2, "snap-a", "a");
+        let corrupt = job_dir2.join("snapshots").join("snap-b");
+        fs::create_dir_all(&corrupt).unwrap();
+        fs::write(corrupt.join(crate::MANIFEST_NAME), "not a manifest\n").unwrap();
+        let mut visited2: Vec<String> = Vec::new();
+        let err = for_each_job_manifest(&job_dir2, |_, manifest| {
+            visited2.push(manifest.snapshot_id.clone());
+            invalid("stop here sentinel")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("stop here sentinel"), "{err}");
+        assert_eq!(visited2, vec!["a"]);
+        assert!(for_each_job_manifest(&job_dir2, |_, _| Ok(())).is_err());
     }
 }

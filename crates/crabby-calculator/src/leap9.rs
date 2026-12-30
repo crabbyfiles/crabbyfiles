@@ -69,17 +69,13 @@ fn finite(v: f64) -> bool {
 }
 
 fn all_finite(vs: &[f64]) -> bool {
-    vs.iter().all(|v| v.is_finite())
+    foundation::text::all_finite(vs)
 }
 
 /// Finite-or-None guard for computed results: a result that
 /// overflowed to infinity or NaN is refused, never returned.
 fn ok(v: f64) -> Option<f64> {
-    if v.is_finite() {
-        Some(v)
-    } else {
-        None
-    }
+    foundation::text::finite_or_none(v)
 }
 
 fn ok_vec(vs: Vec<f64>) -> Option<Vec<f64>> {

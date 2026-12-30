@@ -142,9 +142,22 @@ pub(crate) fn format_crash_report(
     )
 }
 
+/// Crash logs kept at startup: newest this many, and none
+/// older than the age cap (the single newest always stays).
+pub(crate) const CRASH_LOG_KEEP: usize = 20;
+pub(crate) const CRASH_LOG_MAX_AGE_SECS: u64 = 30 * 86400;
+
 /// Install the panic hook writing into `crash_dir`. Chains to the
 /// previous hook so terminal output is preserved.
 pub(crate) fn install_panic_hook(crash_dir: PathBuf) {
+    // Startup pruning, best-effort: crash logs must not grow
+    // without bound across crashes.
+    let _ = prune_crash_logs(
+        &crash_dir,
+        CRASH_LOG_KEEP,
+        CRASH_LOG_MAX_AGE_SECS,
+        unix_now(),
+    );
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // The hook must never panic itself: everything is best-effort.
@@ -199,13 +212,39 @@ pub(crate) fn install_panic_hook(crash_dir: PathBuf) {
     }));
 }
 
-/// Newest crash log in the directory, if any. Only exact
-/// `crash-<unix>.log` / `crash-<unix>-<pid>.log` regular files
-/// count, compared numerically (lexicographic order breaks at
-/// digit-length boundaries and accepts planted names).
-pub(crate) fn latest_crash_log(crash_dir: &Path) -> Option<PathBuf> {
-    let mut best: Option<(u64, PathBuf)> = None;
-    for entry in std::fs::read_dir(crash_dir).ok()?.filter_map(|e| e.ok()) {
+/// Parse an exact `crash-<unix>.log` / `crash-<unix>-<pid>.log`
+/// name with canonical digits (no leading zeros), returning
+/// `(unix, pid)`. Anything else is not a crash log we wrote.
+fn parse_crash_log_name(name: &str) -> Option<(u64, Option<u64>)> {
+    let stamp = name.strip_prefix("crash-")?.strip_suffix(".log")?;
+    let (unix, pid) = match stamp.split_once('-') {
+        Some((u, p)) => (u, Some(p)),
+        None => (stamp, None),
+    };
+    let canonical = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && (s.len() == 1 || !s.starts_with('0'))
+    };
+    if !canonical(unix) || pid.is_some_and(|p| !canonical(p)) {
+        return None;
+    }
+    let unix = unix.parse::<u64>().ok()?;
+    // An absurdly long pid digit string still names a log we
+    // accept; saturate rather than reject it.
+    let pid = pid.map(|p| p.parse::<u64>().unwrap_or(u64::MAX));
+    Some((unix, pid))
+}
+
+/// Every valid crash log in the directory as `(unix, pid,
+/// path)`: exact-name regular files only, never symlinks or
+/// foreign entries.
+fn valid_crash_logs(crash_dir: &Path) -> Vec<(u64, Option<u64>, PathBuf)> {
+    let mut logs = Vec::new();
+    let Ok(read) = std::fs::read_dir(crash_dir) else {
+        return logs;
+    };
+    for entry in read.filter_map(|e| e.ok()) {
         let path = entry.path();
         if !entry.metadata().is_ok_and(|m| m.is_file())
             || std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
@@ -215,32 +254,61 @@ pub(crate) fn latest_crash_log(crash_dir: &Path) -> Option<PathBuf> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let Some(stamp) = name
-            .strip_prefix("crash-")
-            .and_then(|s| s.strip_suffix(".log"))
-        else {
-            continue;
-        };
-        let (unix, pid) = match stamp.split_once('-') {
-            Some((u, p)) => (u, Some(p)),
-            None => (stamp, None),
-        };
-        let canonical = |s: &str| {
-            !s.is_empty()
-                && s.bytes().all(|b| b.is_ascii_digit())
-                && (s.len() == 1 || !s.starts_with('0'))
-        };
-        if !canonical(unix) || pid.is_some_and(|p| !canonical(p)) {
-            continue;
+        if let Some((unix, pid)) = parse_crash_log_name(name) {
+            logs.push((unix, pid, path));
         }
-        let Ok(unix) = unix.parse::<u64>() else {
-            continue;
-        };
+    }
+    logs
+}
+
+/// Newest crash log in the directory, if any. Only exact
+/// `crash-<unix>.log` / `crash-<unix>-<pid>.log` regular files
+/// count, compared numerically (lexicographic order breaks at
+/// digit-length boundaries and accepts planted names).
+pub(crate) fn latest_crash_log(crash_dir: &Path) -> Option<PathBuf> {
+    let mut best: Option<(u64, PathBuf)> = None;
+    for (unix, _pid, path) in valid_crash_logs(crash_dir) {
         if best.as_ref().is_none_or(|(b, _)| unix >= *b) {
             best = Some((unix, path));
         }
     }
     best.map(|(_, p)| p)
+}
+
+/// Prune crash logs in `crash_dir`, returning how many were
+/// removed. Keeps the newest `keep` logs that are also within
+/// `max_age_secs` of `now_unix`, but never deletes the single
+/// newest log even when it is old (it may be the only evidence
+/// of the last crash). Foreign, symlink, and non-canonical
+/// entries are ignored; deletion is best-effort.
+pub(crate) fn prune_crash_logs(
+    crash_dir: &Path,
+    keep: usize,
+    max_age_secs: u64,
+    now_unix: u64,
+) -> usize {
+    let mut logs = valid_crash_logs(crash_dir);
+    // Newest first; pid then path break same-second ties
+    // deterministically.
+    logs.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.unwrap_or(0).cmp(&a.1.unwrap_or(0)))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    let mut removed = 0;
+    for (index, (unix, _pid, path)) in logs.iter().enumerate() {
+        if index == 0 {
+            continue; // the single newest always stays
+        }
+        let within_age = now_unix.saturating_sub(*unix) <= max_age_secs;
+        if index < keep && within_age {
+            continue;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 impl App {
@@ -725,6 +793,116 @@ mod tests {
         assert_eq!(report.matches("\nlocation:").count(), 1);
         assert_eq!(report.matches("\nthread:").count(), 1);
         assert!(!report.contains('\u{202e}'));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn chief1611_crash_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-chief1611-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn chief1611_prune_crash_logs_keeps_newest_twenty() {
+        let dir = chief1611_crash_dir("keep20");
+        let now = 1_800_000_000u64;
+        for i in 0..30u64 {
+            std::fs::write(dir.join(format!("crash-{}.log", now - i)), "x").unwrap();
+        }
+        let removed = prune_crash_logs(&dir, CRASH_LOG_KEEP, CRASH_LOG_MAX_AGE_SECS, now);
+        assert_eq!(removed, 10);
+        // Newest 20 remain, the 10 oldest are gone.
+        for i in 0..30u64 {
+            assert_eq!(
+                dir.join(format!("crash-{}.log", now - i)).exists(),
+                i < 20,
+                "log {i} from newest"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1611_prune_crash_logs_age_and_newest_always_kept() {
+        let now = 1_800_000_000u64;
+        let day = 86400u64;
+        // Within keep-count but past the age cap: removed,
+        // except the boundary-age log, which is within age.
+        let dir = chief1611_crash_dir("age");
+        for unix in [now, now - 30 * day, now - 31 * day, now - 32 * day] {
+            std::fs::write(dir.join(format!("crash-{unix}.log")), "x").unwrap();
+        }
+        let removed = prune_crash_logs(&dir, CRASH_LOG_KEEP, CRASH_LOG_MAX_AGE_SECS, now);
+        assert_eq!(removed, 2);
+        assert!(dir.join(format!("crash-{now}.log")).exists());
+        assert!(dir.join(format!("crash-{}.log", now - 30 * day)).exists());
+        assert!(!dir.join(format!("crash-{}.log", now - 31 * day)).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Every log old: the single newest still stays.
+        let dir = chief1611_crash_dir("allold");
+        for unix in [now - 40 * day, now - 41 * day, now - 42 * day] {
+            std::fs::write(dir.join(format!("crash-{unix}.log")), "x").unwrap();
+        }
+        let removed = prune_crash_logs(&dir, CRASH_LOG_KEEP, CRASH_LOG_MAX_AGE_SECS, now);
+        assert_eq!(removed, 2);
+        assert!(dir.join(format!("crash-{}.log", now - 40 * day)).exists());
+        assert!(!dir.join(format!("crash-{}.log", now - 41 * day)).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1611_prune_crash_logs_ignores_foreign_and_symlink() {
+        let dir = chief1611_crash_dir("foreign");
+        let now = 1_800_000_000u64;
+        for i in 0..25u64 {
+            std::fs::write(dir.join(format!("crash-{}.log", now - i)), "x").unwrap();
+        }
+        // Foreign / non-canonical / not-a-regular-file entries
+        // with newer-looking stamps must be untouched and must
+        // not count toward the keep set.
+        for name in [
+            "crash-evil.log",
+            "crash-0123.log",
+            "crash-123-0456.log",
+            "crash-9999999999.log.bak",
+            "other.log",
+        ] {
+            std::fs::write(dir.join(name), "keep").unwrap();
+        }
+        std::fs::create_dir(dir.join("crash-9999999998.log")).unwrap();
+        std::fs::write(dir.join("victim.txt"), "keep").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("victim.txt"), dir.join("crash-9999999997.log"))
+            .unwrap();
+
+        let removed = prune_crash_logs(&dir, CRASH_LOG_KEEP, CRASH_LOG_MAX_AGE_SECS, now);
+        assert_eq!(removed, 5);
+        for name in [
+            "crash-evil.log",
+            "crash-0123.log",
+            "crash-123-0456.log",
+            "crash-9999999999.log.bak",
+            "other.log",
+            "crash-9999999998.log",
+            "victim.txt",
+        ] {
+            assert!(dir.join(name).exists(), "{name} must be untouched");
+        }
+        #[cfg(unix)]
+        {
+            let link = dir.join("crash-9999999997.log");
+            assert!(std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(
+                std::fs::read_to_string(dir.join("victim.txt")).unwrap(),
+                "keep"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

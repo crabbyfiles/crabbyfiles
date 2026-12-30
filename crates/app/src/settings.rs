@@ -816,9 +816,26 @@ fn read_settings_config_state(path: &Path) -> (Config, bool) {
             crabby_core::library::preserve_unreadable(path);
             return (Config::default(), true);
         }
-        Ok(_) => match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(_) => {
+        // Bounded single-open read at the same sidecar cap the
+        // metadata check above uses: a file swapped for a
+        // FIFO/device or grown past the cap between check and
+        // read refuses promptly instead of hanging startup or
+        // loading whole; over-cap/invalid-UTF-8 take the same
+        // preserve-and-block path as an unreadable file. A
+        // symlink to a regular settings file still loads.
+        Ok(_) => match foundation::fs::read_bytes_bounded(
+            path,
+            crabby_core::library::MAX_SIDECAR_BYTES,
+            true,
+        ) {
+            Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(_) => {
+                    crabby_core::library::preserve_unreadable(path);
+                    return (Config::default(), true);
+                }
+            },
+            Ok(None) | Err(_) => {
                 crabby_core::library::preserve_unreadable(path);
                 return (Config::default(), true);
             }
@@ -4650,6 +4667,23 @@ mod tests {
         );
         assert!(dir.join("settings.toml.corrupt-backup").exists());
         assert!(path.exists(), "original kept until a save replaces it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1341_oversized_settings_blocked_and_preserved() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-settings-oversized-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(crabby_core::library::MAX_SIDECAR_BYTES + 1)
+            .unwrap();
+        drop(file);
+        let (_cfg, blocked) = read_settings_config_state(&path);
+        assert!(blocked, "over-cap settings must block saving");
+        assert!(dir.join("settings.toml.corrupt-backup").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

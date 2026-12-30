@@ -1393,10 +1393,50 @@ pub fn search(query: &str, all: &[(Category, Row)]) -> Vec<SearchHit> {
     // token must not crowd out a distinct AND token, and
     // more than 16 distinct tokens is refused rather than
     // silently truncated into a broader search.
+    // Tokenize the raw query and fold per token: folding the
+    // whole query first allocated the full (uncapped) query
+    // before the 4096-token cap applied. `fold` is per-char
+    // and never creates or removes whitespace, so raw tokens
+    // fold to exactly the old folded-query tokens; a token
+    // that folds away entirely (combining marks only) is
+    // skipped without consuming a cap slot, as before.
+    // Folding is chunked with an output bound: a token whose
+    // folded form exceeds 1024 chars cannot match any field
+    // (label/desc/id fold from 512 chars; keywords and
+    // category labels are short statics), so the AND search
+    // is empty — the same result, without allocating the
+    // hostile token.
+    fn fold_token(raw: &str) -> Option<String> {
+        use crate::settings_bundle::fold;
+        let mut out = String::new();
+        let mut chars = raw.chars();
+        loop {
+            let chunk: String = chars.by_ref().take(256).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            out.push_str(&fold(&chunk));
+            if out.chars().count() > 1024 {
+                return None;
+            }
+        }
+        Some(out)
+    }
     let mut tokens: Vec<String> = Vec::new();
-    for token in fold(query).split_whitespace().take(4096) {
-        if !tokens.iter().any(|t| t == token) {
-            tokens.push(token.to_string());
+    let mut seen_tokens = 0usize;
+    for raw in query.split_whitespace() {
+        if seen_tokens >= 4096 {
+            break;
+        }
+        let Some(token) = fold_token(raw) else {
+            return Vec::new();
+        };
+        if token.is_empty() {
+            continue;
+        }
+        seen_tokens += 1;
+        if !tokens.contains(&token) {
+            tokens.push(token);
             if tokens.len() > 16 {
                 return Vec::new();
             }
@@ -1415,52 +1455,69 @@ pub fn search(query: &str, all: &[(Category, Row)]) -> Vec<SearchHit> {
     fn fold_capped(s: &str) -> String {
         fold(&s.chars().take(512).collect::<String>())
     }
-    let mut hits: Vec<SearchHit> = all
-        .iter()
-        .take(16_384)
-        .filter(|(_, r)| !r.id.ends_with(".__header"))
-        .filter_map(|(cat, r)| {
-            let label = fold_capped(&r.label);
-            let desc = fold_capped(&r.desc);
-            let id = fold_capped(&r.id);
-            let keywords =
-                r.id.strip_prefix("ext.")
-                    .and_then(|rest| rest.split('.').next())
-                    .and_then(page_for_module)
+    // Category labels (16 categories x languages) and module
+    // keywords are row-invariant: fold them once per search,
+    // not once per row (this runs per draw frame).
+    let cat_labels: [String; 16] = Category::ALL.map(|cat| {
+        Lang::ALL
+            .iter()
+            .map(|l| fold(category_label(cat, *l)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    let mut keywords_cache: std::collections::HashMap<&str, String> =
+        std::collections::HashMap::new();
+    let mut hits: Vec<SearchHit> = Vec::new();
+    for (cat, r) in all.iter().take(16_384) {
+        if r.id.ends_with(".__header") {
+            continue;
+        }
+        let label = fold_capped(&r.label);
+        let desc = fold_capped(&r.desc);
+        let id = fold_capped(&r.id);
+        let module =
+            r.id.strip_prefix("ext.")
+                .and_then(|rest| rest.split('.').next());
+        let keywords: &str = match module {
+            Some(module) => keywords_cache.entry(module).or_insert_with(|| {
+                page_for_module(module)
                     .map(|p| fold(p.keywords))
-                    .unwrap_or_default();
-            let cat_labels = Lang::ALL
-                .iter()
-                .map(|l| fold(category_label(*cat, *l)))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let mut total = 0u32;
-            for tok in &tokens {
-                let score = if label.starts_with(tok.as_str()) {
-                    100
-                } else if label.contains(tok.as_str()) {
-                    60
-                } else if keywords
-                    .split_whitespace()
-                    .any(|k| k.starts_with(tok.as_str()))
-                {
-                    45
-                } else if desc.contains(tok.as_str()) || id.contains(tok.as_str()) {
-                    30
-                } else if cat_labels.contains(tok.as_str()) {
-                    10
-                } else {
-                    return None;
-                };
-                total += score;
-            }
-            Some(SearchHit {
+                    .unwrap_or_default()
+            }),
+            None => "",
+        };
+        let cat_index = Category::ALL.iter().position(|c| c == cat).unwrap_or(0);
+        let cat_labels = &cat_labels[cat_index];
+        let mut total = 0u32;
+        let mut matched = true;
+        for tok in &tokens {
+            let score = if label.starts_with(tok.as_str()) {
+                100
+            } else if label.contains(tok.as_str()) {
+                60
+            } else if keywords
+                .split_whitespace()
+                .any(|k| k.starts_with(tok.as_str()))
+            {
+                45
+            } else if desc.contains(tok.as_str()) || id.contains(tok.as_str()) {
+                30
+            } else if cat_labels.contains(tok.as_str()) {
+                10
+            } else {
+                matched = false;
+                break;
+            };
+            total += score;
+        }
+        if matched {
+            hits.push(SearchHit {
                 category: *cat,
                 row: r.clone(),
                 score: total,
-            })
-        })
-        .collect();
+            });
+        }
+    }
     // Deterministic even for duplicate labels/ids in a
     // caller-supplied corpus: score, label, category, id.
     hits.sort_by(|a, b| {
@@ -2092,6 +2149,23 @@ fn module_overrides(cfg: &Config, module: &str) -> Vec<(String, String)> {
 /// defaults (text-form modules: row ids are config keys).
 fn text_overlay(default_text: &str, overrides: &[(String, String)]) -> String {
     let mut lines: Vec<String> = default_text.lines().map(|l| l.to_string()).collect();
+    if overrides.is_empty() {
+        // Nothing will consult the index; do not build it.
+        return lines.join("\n");
+    }
+    // First line index per trimmed key, built once and
+    // extended on append: overrides come from the settings
+    // file with no key-count cap, and each one used to scan
+    // (and split) every line twice, so unknown-key overrides
+    // made the overlay quadratic. First matching line is
+    // still the one translated against and replaced; later
+    // duplicate default lines stay untouched.
+    let mut first_line: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (i, line) in lines.iter().enumerate() {
+        if let Some((k, _)) = line.split_once('=') {
+            first_line.entry(k.trim().to_string()).or_insert(i);
+        }
+    }
     for (key, value) in overrides {
         // An override is one key=value line (proof19): a
         // newline/control in key or value would smuggle a
@@ -2108,10 +2182,9 @@ fn text_overlay(default_text: &str, overrides: &[(String, String)]) -> String {
         // model line they replace: boolean lines take true/false,
         // numeric lines take the bare number. Anything else is
         // passed through for the module parser to judge.
-        let value = match lines
-            .iter()
-            .find(|l| l.split_once('=').map(|(k, _)| k.trim()) == Some(key.as_str()))
-            .and_then(|l| l.split_once('=').map(|(_, v)| v.trim().to_string()))
+        let slot = first_line.get(key.as_str()).copied();
+        let value = match slot
+            .and_then(|i| lines[i].split_once('=').map(|(_, v)| v.trim().to_string()))
         {
             Some(default) if matches!(default.as_str(), "true" | "false") => match value.as_str() {
                 "on" => "true".to_string(),
@@ -2147,12 +2220,12 @@ fn text_overlay(default_text: &str, overrides: &[(String, String)]) -> String {
             _ => value.clone(),
         };
         let new_line = format!("{key}={value}");
-        match lines
-            .iter_mut()
-            .find(|l| l.split_once('=').map(|(k, _)| k.trim()) == Some(key.as_str()))
-        {
-            Some(slot) => *slot = new_line,
-            None => lines.push(new_line),
+        match slot {
+            Some(i) => lines[i] = new_line,
+            None => {
+                first_line.insert(key.clone(), lines.len());
+                lines.push(new_line);
+            }
         }
     }
     lines.join("\n")
@@ -2177,8 +2250,19 @@ fn replay_overrides<F>(rows: &[Row], overrides: &[(String, String)], mut apply: 
 where
     F: FnMut(&str, Action),
 {
+    if overrides.is_empty() {
+        // Nothing will consult the index; do not build it.
+        return;
+    }
+    // First row per id, indexed once: overrides are uncapped
+    // settings-file keys, so a linear row scan per override
+    // was overrides x rows. First match wins, as `find` did.
+    let mut row_by_id: std::collections::HashMap<&str, &Row> = std::collections::HashMap::new();
+    for row in rows {
+        row_by_id.entry(row.id.as_str()).or_insert(row);
+    }
     for (native, value) in overrides {
-        let Some(row) = rows.iter().find(|r| &r.id == native) else {
+        let Some(row) = row_by_id.get(native.as_str()).copied() else {
             continue;
         };
         match &row.kind {
@@ -5077,5 +5161,133 @@ mod proof19_tests {
         assert!(search(&query, &all).is_empty(), "AND token crowded out");
         let query = format!("{}magnifier", "magnifier ".repeat(16));
         assert!(!search(&query, &all).is_empty(), "dupes broke search");
+    }
+
+    #[test]
+    fn chief2341_search_token_bounds_and_caches() {
+        let all: Vec<(Category, Row)> = Category::ALL
+            .iter()
+            .flat_map(|cat| category_rows(*cat).into_iter().map(move |r| (*cat, r)))
+            .collect();
+        // Combining-mark-only tokens fold away and do not
+        // consume the 4096-token cap or crowd out the real
+        // token after them.
+        let query = format!("{} magnifier", "\u{301} ".repeat(5000));
+        assert!(!search(&query, &all).is_empty());
+        // A token past the folded bound cannot match any
+        // field: empty, not a broader search.
+        let query = format!("magnifier {}", "x".repeat(5000));
+        assert!(search(&query, &all).is_empty());
+        // Category-label and keyword matches still land
+        // through the per-search caches.
+        assert!(!search("wifi", &all).is_empty());
+        assert!(!search("pantalla", &all).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod chief0741_tests {
+    use super::*;
+
+    #[test]
+    fn chief0741_text_overlay_index_semantics() {
+        // Duplicate default lines: only the first is replaced
+        // and translated against. Unknown keys append in
+        // override order; a repeated unknown override then
+        // replaces its own appended line. Bool/percent/slug
+        // translation unchanged at scale.
+        let mut overrides: Vec<(String, String)> = (0..20_000)
+            .map(|i| (format!("unknown{i}"), "x".to_string()))
+            .collect();
+        overrides.push(("enabled".into(), "on".into()));
+        overrides.push(("level".into(), "50%".into()));
+        overrides.push(("dock_pos".into(), "Top left".into()));
+        overrides.push(("unknown0".into(), "y".into()));
+        overrides.push(("bad key".into(), "z".into()));
+        let out = text_overlay(
+            "enabled=false\nenabled=false\nlevel=10\ndock_pos=bottom_left",
+            &overrides,
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "enabled=true");
+        assert_eq!(lines[1], "enabled=false");
+        assert_eq!(lines[2], "level=50");
+        assert_eq!(lines[3], "dock_pos=top_left");
+        assert_eq!(lines[4], "unknown0=y");
+        assert_eq!(lines[5], "unknown1=x");
+        assert_eq!(lines.len(), 4 + 20_000);
+        assert!(!out.contains("bad key"));
+    }
+}
+
+#[cfg(test)]
+mod chief1011_tests {
+    use super::*;
+
+    fn toggle(id: &str, on: bool, locked: bool) -> Row {
+        Row {
+            id: id.into(),
+            label: id.into(),
+            desc: String::new(),
+            kind: RowKind::Toggle { on, locked },
+        }
+    }
+
+    #[test]
+    fn chief1011_replay_overrides_first_row_wins() {
+        // Duplicate row ids: the first row is the one replay
+        // judges against, exactly as the old linear `find`
+        // did. First row already on + stored "on" = no toggle,
+        // even though the duplicate row is off; first row
+        // locked = no toggle even though the duplicate is not.
+        let rows = vec![
+            toggle("wifi", true, false),
+            toggle("wifi", false, false),
+            toggle("bt", false, true),
+            toggle("bt", false, false),
+            toggle("gps", false, false),
+        ];
+        let mut applied = Vec::new();
+        replay_overrides(
+            &rows,
+            &[
+                ("wifi".into(), "on".into()),
+                ("bt".into(), "on".into()),
+                ("gps".into(), "on".into()),
+                ("unknown".into(), "on".into()),
+            ],
+            |id, action| applied.push((id.to_string(), action)),
+        );
+        assert_eq!(applied, vec![("gps".to_string(), Action::Toggle)]);
+        // Empty overrides consult nothing and apply nothing.
+        let mut applied = Vec::new();
+        replay_overrides(&rows, &[], |id, action| {
+            applied.push((id.to_string(), action))
+        });
+        assert!(applied.is_empty());
+        // Empty overrides leave overlay text normalised only.
+        assert_eq!(text_overlay("a=1\nb=2\n", &[]), "a=1\nb=2");
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_overlay_rejects_padded_and_equals_keys() {
+        // Registry overlay validates keys before indexing
+        // (Remy #2356 note): padded/'=' keys never append,
+        // so they cannot become findable later either.
+        let out = text_overlay(
+            "a=1",
+            &[
+                (" b ".into(), "2".into()),
+                ("c=d".into(), "3".into()),
+                ("b".into(), "4".into()),
+                ("b".into(), "5".into()),
+            ],
+        );
+        assert_eq!(out, "a=1\nb=5");
     }
 }

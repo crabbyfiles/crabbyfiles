@@ -284,20 +284,26 @@ impl ThreadPlan {
 /// empty/oversized values and values still containing brackets
 /// or whitespace, lower-case only the domain part.
 pub fn canonical_message_id(raw: &str) -> Option<String> {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{200b}'..='\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2064}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}'
-                )
-        })
-        .collect();
+    // Borrow when nothing needs stripping (the common case,
+    // and the hostile oversized-header case: the length
+    // refusal below then happens without first allocating a
+    // cleaned copy of the whole value).
+    fn stripped(c: char) -> bool {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+            )
+    }
+    let cleaned: std::borrow::Cow<'_, str> = if raw.chars().any(stripped) {
+        std::borrow::Cow::Owned(raw.chars().filter(|c| !stripped(*c)).collect())
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
     let mut s = cleaned.trim();
     while s.len() >= 2 && s.starts_with('<') && s.ends_with('>') {
         s = s[1..s.len() - 1].trim();
@@ -310,8 +316,17 @@ pub fn canonical_message_id(raw: &str) -> Option<String> {
         return None;
     }
     Some(match s.rsplit_once('@') {
-        Some((local, domain)) if !local.is_empty() && !domain.is_empty() => {
-            format!("{local}@{}", domain.to_ascii_lowercase())
+        Some((local, domain))
+            if !local.is_empty()
+                && !domain.is_empty()
+                && domain.bytes().any(|b| b.is_ascii_uppercase()) =>
+        {
+            let mut out = String::with_capacity(s.len());
+            out.push_str(local);
+            out.push('@');
+            out.push_str(domain);
+            out[local.len() + 1..].make_ascii_lowercase();
+            out
         }
         _ => s.to_string(),
     })
@@ -365,8 +380,18 @@ fn strip_subject_prefix(s: &str) -> Option<&str> {
     if token_end == 0 {
         return None;
     }
-    let token = s[..token_end].to_lowercase();
-    if !SUBJECT_PREFIXES.contains(&token.as_str()) {
+    let token = &s[..token_end];
+    // Prefixes are ASCII: compare in place for ASCII tokens,
+    // keep the allocating Unicode fold for the rest (a
+    // non-ASCII letter can still lower-case into a prefix).
+    let is_prefix = if token.is_ascii() {
+        SUBJECT_PREFIXES
+            .iter()
+            .any(|p| token.eq_ignore_ascii_case(p))
+    } else {
+        SUBJECT_PREFIXES.contains(&token.to_lowercase().as_str())
+    };
+    if !is_prefix {
         return None;
     }
     let mut rest = s[token_end..].trim_start();
@@ -374,11 +399,11 @@ fn strip_subject_prefix(s: &str) -> Option<&str> {
     if let Some(stripped) = rest.strip_prefix('[').or_else(|| rest.strip_prefix('(')) {
         let close = if rest.starts_with('[') { ']' } else { ')' };
         let end = stripped.find(close)?;
-        if stripped[..end].chars().all(|c| c.is_ascii_digit()) && end > 0 {
+        if end > 0 && stripped[..end].bytes().all(|b| b.is_ascii_digit()) {
             rest = stripped[end + 1..].trim_start();
         }
     } else if let Some(stripped) = rest.strip_prefix('^') {
-        let digits: usize = stripped.chars().take_while(|c| c.is_ascii_digit()).count();
+        let digits: usize = stripped.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits > 0 {
             rest = stripped[digits..].trim_start();
         }
@@ -399,28 +424,32 @@ pub fn subject_has_reply_prefix(subject: &str) -> bool {
 /// and cap the length. Case is preserved for display; callers
 /// compare lower-cased.
 pub fn normalize_thread_subject(subject: &str) -> String {
-    let mut s = subject.trim().to_string();
+    // Slice-only stripping: each step returns a strict
+    // suffix, so a subject carrying thousands of stacked
+    // `Re:` / `[list]` prefixes is linear instead of
+    // copying the remaining string per prefix.
+    let mut s = subject.trim();
     loop {
-        let trimmed = s.trim_start().to_string();
-        let next = if let Some(rest) = strip_subject_prefix(&trimmed) {
-            Some(rest.to_string())
+        let trimmed = s.trim_start();
+        let next = if let Some(rest) = strip_subject_prefix(trimmed) {
+            Some(rest)
         } else if trimmed.starts_with('[') {
-            trimmed
-                .find(']')
-                .map(|end| trimmed[end + 1..].trim_start().to_string())
+            trimmed.find(']').map(|end| trimmed[end + 1..].trim_start())
         } else {
             None
         };
         match next {
-            Some(n) if n != s => s = n,
-            _ => break,
+            Some(n) => s = n,
+            None => break,
         }
     }
-    let lower = s.to_ascii_lowercase();
-    if lower.ends_with("(fwd)") {
-        s.truncate(s.len() - "(fwd)".len());
+    if s.len() >= "(fwd)".len()
+        && s.get(s.len() - "(fwd)".len()..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case("(fwd)"))
+    {
+        s = &s[..s.len() - "(fwd)".len()];
     }
-    sanitize_display_text(&s, MAX_THREAD_SUBJECT_CHARS)
+    sanitize_display_text(s, MAX_THREAD_SUBJECT_CHARS)
 }
 
 // ---------------- planner internals ----------------
@@ -554,11 +583,20 @@ pub fn plan_threads(inputs: &[ThreadInput], config: &ThreadingConfig) -> ThreadP
     for i in 0..kept.len() {
         let input = kept[i];
         let mut chain: Vec<String> = Vec::new();
+        // A hostile References list can carry far more
+        // entries than the 64 honoured; dedup by linear
+        // scan would be quadratic in its length. Small
+        // lists keep the scan (no extra allocation).
+        let mut seen: Option<HashSet<String>> = (input.references.len() > 128).then(HashSet::new);
         for raw in &input.references {
             match canonical_message_id(raw) {
                 Some(id) => {
                     if Some(&id) == own_header[i].as_ref() {
                         report.self_references += 1;
+                    } else if let Some(seen) = &mut seen {
+                        if seen.insert(id.clone()) {
+                            chain.push(id);
+                        }
                     } else if !chain.contains(&id) {
                         chain.push(id);
                     }
@@ -688,12 +726,18 @@ pub fn plan_threads(inputs: &[ThreadInput], config: &ThreadingConfig) -> ThreadP
     }
 
     // Depth cap: flatten nodes deeper than the cap onto their
-    // ancestor at depth `max_depth - 1`.
-    loop {
-        let depths = compute_depths(&nodes);
-        let Some(deep) = (0..nodes.len()).find(|&i| depths[i] > config.max_depth) else {
-            break;
-        };
+    // ancestor at depth `max_depth - 1`. Re-parenting only
+    // ever shallows the moved subtree, so the first too-deep
+    // node (by index) strictly advances: one index-order pass
+    // with maintained depths performs exactly the same caps,
+    // in the same order, as rescanning from scratch after
+    // every cap -- which was cubic on a deep reply chain
+    // (thousands of caps x quadratic depth recomputation).
+    let mut depths = compute_depths(&nodes);
+    for deep in 0..nodes.len() {
+        if depths[deep] <= config.max_depth {
+            continue;
+        }
         let mut ancestor = deep;
         while depths[ancestor] > config.max_depth.saturating_sub(1) {
             match nodes[ancestor].parent {
@@ -704,11 +748,20 @@ pub fn plan_threads(inputs: &[ThreadInput], config: &ThreadingConfig) -> ThreadP
         if ancestor == deep {
             break; // cannot happen with max_depth >= 1; stay safe
         }
+        let delta = depths[deep] - config.max_depth;
         if let Some(old) = nodes[deep].parent.take() {
             nodes[old].children.retain(|&c| c != deep);
         }
         nodes[deep].parent = Some(ancestor);
         nodes[ancestor].children.push(deep);
+        // The moved subtree shallows by exactly `delta`
+        // (the parent graph is acyclic: `link` refuses
+        // cycles), keeping `depths` exact for later nodes.
+        let mut stack = vec![deep];
+        while let Some(node) = stack.pop() {
+            depths[node] -= delta;
+            stack.extend_from_slice(&nodes[node].children);
+        }
         if nodes[deep].input.is_some() {
             nodes[deep].link = LinkKind::DepthCapped;
         }
@@ -716,14 +769,15 @@ pub fn plan_threads(inputs: &[ThreadInput], config: &ThreadingConfig) -> ThreadP
     }
 
     // Sort children deterministically, then emit threads.
-    let keys: Vec<(i64, String)> = nodes.iter().map(|n| (n.date_unix, n.id.clone())).collect();
-    for node in nodes.iter_mut() {
-        node.children.sort_by(|&a, &b| {
-            keys[a]
-                .0
-                .cmp(&keys[b].0)
-                .then_with(|| keys[a].1.cmp(&keys[b].1))
+    for i in 0..nodes.len() {
+        let mut children = std::mem::take(&mut nodes[i].children);
+        children.sort_by(|&a, &b| {
+            nodes[a]
+                .date_unix
+                .cmp(&nodes[b].date_unix)
+                .then_with(|| nodes[a].id.cmp(&nodes[b].id))
         });
+        nodes[i].children = children;
     }
     let depths = compute_depths(&nodes);
     let mut threads: Vec<PlannedThread> = Vec::new();
@@ -826,12 +880,21 @@ pub fn plan_threads(inputs: &[ThreadInput], config: &ThreadingConfig) -> ThreadP
             nodes: thread_nodes,
         });
     }
-    threads.sort_by(|a, b| {
-        b.latest_unix
-            .cmp(&a.latest_unix)
-            .then_with(|| a.subject.to_lowercase().cmp(&b.subject.to_lowercase()))
-            .then_with(|| a.root_id.cmp(&b.root_id))
+    // Lower-case each subject once, not per comparison.
+    let lowered: Vec<String> = threads.iter().map(|t| t.subject.to_lowercase()).collect();
+    let mut order: Vec<usize> = (0..threads.len()).collect();
+    order.sort_by(|&a, &b| {
+        threads[b]
+            .latest_unix
+            .cmp(&threads[a].latest_unix)
+            .then_with(|| lowered[a].cmp(&lowered[b]))
+            .then_with(|| threads[a].root_id.cmp(&threads[b].root_id))
     });
+    let mut slots: Vec<Option<PlannedThread>> = threads.into_iter().map(Some).collect();
+    let threads: Vec<PlannedThread> = order
+        .into_iter()
+        .map(|i| slots[i].take().expect("permutation index"))
+        .collect();
     report.thread_count = threads.len();
     ThreadPlan { threads, report }
 }
@@ -844,6 +907,50 @@ fn participant_addresses(input: &ThreadInput) -> Vec<String> {
 }
 
 fn compute_depths(nodes: &[Node]) -> Vec<usize> {
+    // Memoized ancestor walks: linear on a deep chain
+    // instead of one full walk per node.
+    const UNKNOWN: usize = usize::MAX;
+    let mut depths = vec![UNKNOWN; nodes.len()];
+    let mut visiting = vec![false; nodes.len()];
+    let mut path: Vec<usize> = Vec::new();
+    for i in 0..nodes.len() {
+        if depths[i] != UNKNOWN {
+            continue;
+        }
+        path.clear();
+        let mut cur = i;
+        let mut base = loop {
+            if depths[cur] != UNKNOWN {
+                break depths[cur];
+            }
+            if visiting[cur] {
+                // A parent cycle cannot arise through
+                // `link`; keep the old bounded-walk
+                // depths verbatim if one ever did.
+                return compute_depths_bounded(nodes);
+            }
+            match nodes[cur].parent {
+                Some(parent) => {
+                    visiting[cur] = true;
+                    path.push(cur);
+                    cur = parent;
+                }
+                None => {
+                    depths[cur] = 0;
+                    break 0;
+                }
+            }
+        };
+        for &node in path.iter().rev() {
+            base += 1;
+            depths[node] = base;
+            visiting[node] = false;
+        }
+    }
+    depths
+}
+
+fn compute_depths_bounded(nodes: &[Node]) -> Vec<usize> {
     let mut depths = vec![0usize; nodes.len()];
     for i in 0..nodes.len() {
         let mut depth = 0usize;
@@ -1334,5 +1441,99 @@ mod tests {
         };
         let plan = plan_threads(&[msg("a", 1), msg("b", 2)], &cfg);
         assert_eq!(plan.report.dropped_messages, 1);
+    }
+
+    #[test]
+    fn chief1441_deep_chain_depth_cap_exact() {
+        // A 900-deep reply chain: every node past the depth
+        // cap is flattened exactly once, the tree stays one
+        // thread, and no returned depth exceeds the cap.
+        let n = 900usize;
+        let mut inputs = vec![msg("m0", 0)];
+        for i in 1..n {
+            inputs.push(reply(
+                &format!("m{i}"),
+                i as i64,
+                &format!("m{}", i - 1),
+                &[&format!("m{}", i - 1)],
+            ));
+        }
+        let plan = plan_threads(&inputs, &ThreadingConfig::default());
+        assert_eq!(plan.threads.len(), 1);
+        let t = &plan.threads[0];
+        assert_eq!(t.message_count, MAX_THREAD_SIZE);
+        assert_eq!(t.truncated_count, n - MAX_THREAD_SIZE);
+        assert!(t.max_depth <= MAX_THREAD_DEPTH, "{}", t.max_depth);
+        assert_eq!(plan.report.depth_capped, n - 1 - MAX_THREAD_DEPTH);
+        let capped = t
+            .nodes
+            .iter()
+            .filter(|node| node.link == LinkKind::DepthCapped)
+            .count();
+        assert!(capped > 0);
+        // Parent of a capped node sits one level above it.
+        for node in &t.nodes {
+            if node.link == LinkKind::DepthCapped {
+                assert_eq!(node.depth, MAX_THREAD_DEPTH);
+            }
+        }
+    }
+
+    #[test]
+    fn chief1441_subject_and_message_id_slicing_exact() {
+        assert_eq!(
+            normalize_thread_subject("Re: [list] Fwd: Hello (FWD)"),
+            "Hello"
+        );
+        assert_eq!(normalize_thread_subject("AW: Antwort"), "Antwort");
+        assert_eq!(normalize_thread_subject("[a][b]Re[2]: X"), "X");
+        assert_eq!(normalize_thread_subject("Re^3: X"), "X");
+        // Stacked prefixes strip fully (linear slice walk).
+        let stacked = format!("{}Hello", "Re: ".repeat(5_000));
+        assert_eq!(normalize_thread_subject(&stacked), "Hello");
+        let stacked = format!("{}Hello", "[tag]".repeat(5_000));
+        assert_eq!(normalize_thread_subject(&stacked), "Hello");
+        // A non-prefix and a trailing (fwd) lookalike stay.
+        assert_eq!(
+            normalize_thread_subject("Regarding: Hello"),
+            "Regarding: Hello"
+        );
+        assert_eq!(normalize_thread_subject("Hello (fwd) x"), "Hello (fwd) x");
+        assert_eq!(
+            canonical_message_id(" <<AbC@EXAMPLE.com>> "),
+            Some("AbC@example.com".to_string())
+        );
+        assert_eq!(
+            canonical_message_id("<a\u{200b}b@EXAMPLE.com>"),
+            Some("ab@example.com".to_string())
+        );
+        assert_eq!(canonical_message_id(&"a".repeat(2_000)), None);
+        assert_eq!(canonical_message_id("<a b@example.com>"), None);
+        assert_eq!(
+            canonical_message_id("plain-id"),
+            Some("plain-id".to_string())
+        );
+    }
+
+    #[test]
+    fn chief1441_large_references_dedup_counts_exact() {
+        // >128 references take the hash-set dedup path;
+        // self/invalid/duplicate/truncated counts match the
+        // linear-scan semantics.
+        let mut a = msg("a", 100);
+        let mut refs: Vec<String> = (0..300).map(|i| format!("r{i}@example.com")).collect();
+        refs.extend((0..300).map(|i| format!("r{i}@example.com"))); // duplicates
+        refs.push("a@example.com".into()); // self
+        refs.push("not a valid id".into()); // invalid
+        a.references = refs;
+        a.in_reply_to = Some("r299@example.com".into());
+        let plan = plan_threads(&[a], &ThreadingConfig::default());
+        assert_eq!(plan.report.self_references, 1);
+        assert_eq!(plan.report.invalid_message_ids, 1);
+        assert_eq!(
+            plan.report.truncated_references,
+            300 - MAX_REFERENCES_PER_MESSAGE
+        );
+        assert_eq!(plan.report.placeholder_nodes, MAX_REFERENCES_PER_MESSAGE);
     }
 }

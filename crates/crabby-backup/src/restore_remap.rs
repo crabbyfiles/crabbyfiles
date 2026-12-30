@@ -14,6 +14,7 @@
 //! (0600); symlink / corrupt / oversized files are refused
 //! and bounds refuse rather than clamp.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -389,29 +390,28 @@ impl RestoreRemapPlan {
                 self.files.len()
             ));
         }
-        let mut froms: Vec<String> = Vec::new();
+        let mut froms: HashSet<String> = HashSet::new();
         for rule in &self.rules {
             rule.validate()?;
             // Case-folded: on Windows/macOS volumes `/A` and
             // `/a` are one prefix with two governing rules.
-            if froms.contains(&rule.from_prefix.to_lowercase()) {
+            // Fold once, not once to test and once to store.
+            if !froms.insert(rule.from_prefix.to_lowercase()) {
                 return Err(format!(
                     "restore remap plan {:?} repeats source prefix {:?}; refusing",
                     self.name, rule.from_prefix
                 ));
             }
-            froms.push(rule.from_prefix.to_lowercase());
         }
-        let mut paths: Vec<String> = Vec::new();
+        let mut paths: HashSet<String> = HashSet::new();
         for file in &self.files {
             file.validate()?;
-            if paths.contains(&file.path.to_lowercase()) {
+            if !paths.insert(file.path.to_lowercase()) {
                 return Err(format!(
                     "restore remap plan {:?} repeats file {:?}; refusing",
                     self.name, file.path
                 ));
             }
-            paths.push(file.path.to_lowercase());
         }
         Ok(())
     }
@@ -472,7 +472,11 @@ impl RestoreRemapPlan {
     }
 
     pub fn total_bytes(&self) -> u64 {
-        self.files.iter().map(|f| f.bytes).sum()
+        // Saturating: pub declared sizes are unvalidated and
+        // can sum past u64; clamp like SnapshotManifest.
+        self.files
+            .iter()
+            .fold(0u64, |acc, f| acc.saturating_add(f.bytes))
     }
 
     /// Exact alternate-location plan: every mapped target,
@@ -513,21 +517,38 @@ impl RestoreRemapPlan {
                 }
             }
         }
-        let mut collisions = 0usize;
-        for i in 0..targets.len() {
-            for j in (i + 1)..targets.len() {
-                if targets[i].0.to_lowercase() == targets[j].0.to_lowercase() {
-                    collisions += 1;
-                    lines.push(format!(
-                        "  collision: {:?} and {:?} both map to {:?} (governing strategies: {}, {}); resolve before any restore",
-                        targets[i].1,
-                        targets[j].1,
-                        targets[i].0,
-                        targets[i].2.key(),
-                        targets[j].2.key()
-                    ));
+        // Group target indices by case-folded target, then
+        // emit colliding pairs in the same (i, j) order the
+        // old pairwise scan produced. Folding every target
+        // once and grouping avoids the O(n^2) fold-and-compare
+        // when collisions are rare (the output itself is
+        // still one line per colliding pair).
+        let mut by_folded: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, target) in targets.iter().enumerate() {
+            by_folded
+                .entry(target.0.to_lowercase())
+                .or_default()
+                .push(i);
+        }
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for group in by_folded.values() {
+            for a in 0..group.len() {
+                for b in (a + 1)..group.len() {
+                    pairs.push((group[a], group[b]));
                 }
             }
+        }
+        pairs.sort_unstable();
+        let collisions = pairs.len();
+        for (i, j) in pairs {
+            lines.push(format!(
+                "  collision: {:?} and {:?} both map to {:?} (governing strategies: {}, {}); resolve before any restore",
+                targets[i].1,
+                targets[j].1,
+                targets[i].0,
+                targets[i].2.key(),
+                targets[j].2.key()
+            ));
         }
         lines.push(format!(
             "Plan summary: {} mapped, {} unmapped, {} collision(s).",
@@ -564,12 +585,10 @@ impl RestoreRemapBook {
         if self.plans.len() > MAX_PLANS {
             return Err(format!("already {MAX_PLANS} restore remap plans; refusing"));
         }
-        for (i, plan) in self.plans.iter().enumerate() {
+        let mut seen_plans_name: HashSet<String> = HashSet::new();
+        for plan in &self.plans {
             plan.validate()?;
-            if self.plans[..i]
-                .iter()
-                .any(|p| p.name.eq_ignore_ascii_case(&plan.name))
-            {
+            if !seen_plans_name.insert(plan.name.to_ascii_lowercase()) {
                 return Err(format!(
                     "restore remap plan {:?} is recorded twice; refusing",
                     plan.name
@@ -671,6 +690,14 @@ impl RestoreRemapBook {
     }
 
     pub fn decode(text: &str) -> Result<RestoreRemapBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_RESTORE_REMAP_BYTES {
+            return Err("restore-remap file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-backup-restore-remap v1") {
             return Err("restore remap file has an unknown header".into());
@@ -901,7 +928,35 @@ pub fn save_restore_remap(dir: &Path, book: &RestoreRemapBook) -> Result<PathBuf
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = RestoreRemapBook::decode(&"x".repeat(MAX_RESTORE_REMAP_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
+
+    #[test]
+    fn total_bytes_saturates_on_extreme_file_sizes() {
+        // Pub fields unvalidated: declared sizes can sum past
+        // u64; total is display/estimate and must clamp.
+        let plan = RestoreRemapPlan {
+            name: "x".into(),
+            snapshot: "s".into(),
+            rules: vec![],
+            files: vec![
+                RestoreFile {
+                    path: "/a".into(),
+                    bytes: u64::MAX,
+                },
+                RestoreFile {
+                    path: "/b".into(),
+                    bytes: 1,
+                },
+            ],
+        };
+        assert_eq!(plan.total_bytes(), u64::MAX);
+    }
 
     #[test]
     #[cfg(unix)]
@@ -1171,5 +1226,46 @@ mod tests {
         assert!(RestoreRemapPlan::parse_spec("p", "s", "/a>/b:skip;;/c>/d:rename", "").is_err());
         assert!(RestoreRemapPlan::parse_spec("p", "s", "/a>/b:skip", "/a.txt:1;").is_err());
         assert!(RestoreRemapPlan::parse_spec("p", "s", "/a>/b:skip", "").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod lane3_pinning_tests {
+    use super::*;
+
+    #[test]
+    fn collision_pairs_emit_in_pairwise_order() {
+        // Three files collide on one folded target and two on
+        // another; lines must stay in (i, j) pair order.
+        let plan = RestoreRemapPlan::parse_spec(
+            "move",
+            "snap-1",
+            "/a>/x:skip;/b>/X:skip;/c>/x:skip;/d>/y:skip;/e>/Y:skip",
+            "/a/f.txt:1;/b/f.txt:1;/c/f.txt:1;/d/g.txt:1;/e/g.txt:1",
+        )
+        .unwrap();
+        let lines = plan.plan_lines();
+        let collisions: Vec<&String> = lines.iter().filter(|l| l.contains("collision:")).collect();
+        assert_eq!(collisions.len(), 4, "{lines:?}");
+        assert!(
+            collisions[0].contains("\"/a/f.txt\" and \"/b/f.txt\""),
+            "{collisions:?}"
+        );
+        assert!(
+            collisions[1].contains("\"/a/f.txt\" and \"/c/f.txt\""),
+            "{collisions:?}"
+        );
+        assert!(
+            collisions[2].contains("\"/b/f.txt\" and \"/c/f.txt\""),
+            "{collisions:?}"
+        );
+        assert!(
+            collisions[3].contains("\"/d/g.txt\" and \"/e/g.txt\""),
+            "{collisions:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("4 collision(s)")),
+            "{lines:?}"
+        );
     }
 }

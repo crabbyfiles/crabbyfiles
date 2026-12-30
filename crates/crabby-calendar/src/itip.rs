@@ -404,7 +404,9 @@ pub fn apply_itip(
     dtstamp_utc: DateTime,
 ) -> Result<Vec<ItipOutcome>, String> {
     let message = parse_itip(text, calendar_id)?;
-    let sibling_rids: Vec<(String, DateTime)> = message
+    // Membership only (duplicate sibling components
+    // collapse, as the old linear `any` scan meant).
+    let sibling_rids: std::collections::HashSet<(String, DateTime)> = message
         .events
         .iter()
         .filter_map(|e| e.recurrence_id.map(|rid| (e.uid().to_string(), rid)))
@@ -545,7 +547,7 @@ fn upsert_component(
     incoming: &Event,
     existing: Option<&Event>,
     calendar_id: &str,
-    sibling_rids: &[(String, DateTime)],
+    sibling_rids: &std::collections::HashSet<(String, DateTime)>,
 ) -> Event {
     let uid = incoming.uid().to_string();
     let mut event = incoming.clone();
@@ -573,7 +575,11 @@ fn upsert_component(
         // Master landed: drop overrides the new master
         // EXDATEs (unless the same message re-supplies them),
         // and EXDATE-link the overrides that remain.
-        let exdates = stored.exdates.clone();
+        // Membership sets: a hostile master can carry
+        // thousands of EXDATEs and sibling overrides;
+        // per-event linear scans were quadratic in both.
+        let exdates: std::collections::HashSet<DateTime> =
+            stored.exdates.iter().copied().collect();
         let doomed: Vec<String> = store
             .events
             .iter()
@@ -587,7 +593,7 @@ fn upsert_component(
                         )
                         .unwrap_or(rid);
                         exdates.contains(&wall)
-                            && !sibling_rids.iter().any(|(u, r)| u == &uid && *r == rid)
+                            && !sibling_rids.contains(&(uid.clone(), rid))
                     })
             })
             .map(|e| e.id.clone())
@@ -645,7 +651,7 @@ fn apply_one(
     my_address: &str,
     dtstamp_utc: DateTime,
     warnings: &[String],
-    sibling_rids: &[(String, DateTime)],
+    sibling_rids: &std::collections::HashSet<(String, DateTime)>,
 ) -> ItipOutcome {
     let uid = incoming.uid().to_string();
     let exact = stored_component(store, &uid, incoming.recurrence_id).cloned();
@@ -758,12 +764,9 @@ fn apply_one(
             // with PARTSTATs is one attendee answering for
             // everyone; refuse it whole rather than recording
             // answers nobody gave.
-            let mut distinct: Vec<String> = Vec::new();
+            let mut distinct: std::collections::HashSet<String> = std::collections::HashSet::new();
             for (addr, _) in &incoming.attendee_partstats {
-                let norm = normalize_addr(addr);
-                if !distinct.contains(&norm) {
-                    distinct.push(norm);
-                }
+                distinct.insert(normalize_addr(addr));
             }
             if distinct.len() > 1 {
                 return outcome(
@@ -2422,36 +2425,17 @@ pub fn build_proposal_reply(
 }
 
 fn fold_line(line: &str, out: &mut String) {
-    let mut rest = line;
-    let mut first = true;
-    loop {
-        let budget = if first { 75 } else { 74 };
-        if rest.len() <= budget {
-            if !first {
-                out.push(' ');
-            }
-            out.push_str(rest);
-            out.push_str("\r\n");
-            return;
-        }
-        let mut cut = budget;
-        while !rest.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        if !first {
-            out.push(' ');
-        }
-        out.push_str(&rest[..cut]);
-        out.push_str("\r\n");
-        rest = &rest[cut..];
-        first = false;
-    }
+    foundation::text::fold_line(line, out)
 }
 
 fn utc_stamp(dt: DateTime) -> String {
-    format!(
-        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
-        dt.date.year, dt.date.month, dt.date.day, dt.time.hour, dt.time.minute, dt.time.second
+    foundation::time::utc_stamp(
+        dt.date.year,
+        dt.date.month,
+        dt.date.day,
+        dt.time.hour,
+        dt.time.minute,
+        dt.time.second,
     )
 }
 
@@ -2844,7 +2828,7 @@ pub fn build_invite_handoffs(
     let subject = format!("Invitation: {}", subject_title(&event.title));
     let summary = format!("Invitation to {}.", event.title.trim());
     let mut out = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for attendee in &event.attendees {
         let to = normalize_addr(attendee);
         if !valid_reply_addr(&to) {
@@ -2857,11 +2841,10 @@ pub fn build_invite_handoffs(
             notes.push(format!("Skipped {to}: that is the organizer."));
             continue;
         }
-        if seen.contains(&to) {
+        if !seen.insert(to.clone()) {
             notes.push(format!("Skipped duplicate attendee {to}."));
             continue;
         }
-        seen.push(to.clone());
         let plan = ReplyTransportPlan {
             state: ReplyTransportState::Blocked,
             method: Some(ItipMethod::Request),

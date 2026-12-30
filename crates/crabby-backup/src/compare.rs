@@ -272,6 +272,61 @@ impl RestoreSelection {
                     .is_some_and(|rest| rest.starts_with('/'))
         })
     }
+
+    /// Indexed form for bulk filtering: `includes` is a linear
+    /// scan over paths+prefixes, so filtering a whole plan (or
+    /// probing every prefix against a manifest) was quadratic
+    /// in selection size. Semantics are identical, including
+    /// trailing-slash trimming and `/`-boundary matching.
+    pub fn compile(&self) -> CompiledRestoreSelection {
+        let mut prefixes: std::collections::BTreeSet<String> = Default::default();
+        let mut empty_prefix = false;
+        for prefix in &self.prefixes {
+            let trimmed = prefix.trim_end_matches('/');
+            if trimmed.is_empty() {
+                empty_prefix = true;
+            } else {
+                prefixes.insert(trimmed.to_string());
+            }
+        }
+        CompiledRestoreSelection {
+            all: self.is_all(),
+            paths: self.paths.iter().cloned().collect(),
+            prefixes,
+            empty_prefix,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompiledRestoreSelection {
+    all: bool,
+    paths: HashSet<String>,
+    prefixes: std::collections::BTreeSet<String>,
+    empty_prefix: bool,
+}
+
+impl CompiledRestoreSelection {
+    pub fn includes(&self, rel_path: &str) -> bool {
+        if self.all || self.paths.contains(rel_path) {
+            return true;
+        }
+        if self.empty_prefix && (rel_path.is_empty() || rel_path.starts_with('/')) {
+            return true;
+        }
+        // A prefix matches the path itself or any ancestor
+        // directory of it (split at every `/`, so prefixes
+        // containing `//` keep their original meaning).
+        if self.prefixes.contains(rel_path) {
+            return true;
+        }
+        for (pos, _) in rel_path.match_indices('/') {
+            if self.prefixes.contains(&rel_path[..pos]) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Honest pre-write estimate for a (possibly selective) plan.
@@ -445,37 +500,51 @@ pub fn plan_selective_restore(
     selection: &RestoreSelection,
 ) -> Result<(RestorePlan, RestoreEstimate)> {
     let manifest = load_manifest(snapshot_dir)?;
+    // One sorted index of every manifest rel-path: probing
+    // each selected path/prefix with linear manifest scans
+    // (and filtering the plan with linear `includes`) was
+    // quadratic in (selection x manifest) size.
+    let manifest_paths: std::collections::BTreeSet<&str> = manifest
+        .files
+        .iter()
+        .map(|f| f.rel_path.as_str())
+        .chain(manifest.symlinks.iter().map(|l| l.rel_path.as_str()))
+        .chain(manifest.empty_dirs.iter().map(|d| d.as_str()))
+        .chain(manifest.dirs.iter().map(|d| d.rel_path.as_str()))
+        .collect();
     let mut unmatched: Vec<String> = Vec::new();
     for p in &selection.paths {
-        if manifest.get(p).is_none()
-            && manifest.get_link(p).is_none()
-            && !manifest.empty_dirs.contains(p)
-            && manifest.get_dir(p).is_none()
-        {
+        if !manifest_paths.contains(p.as_str()) {
             unmatched.push(p.clone());
         }
     }
     for prefix in &selection.prefixes {
-        let probe = RestoreSelection {
-            paths: Vec::new(),
-            prefixes: vec![prefix.clone()],
+        let trimmed = prefix.trim_end_matches('/');
+        let matched = if trimmed.is_empty() {
+            manifest_paths.contains("")
+                || manifest_paths
+                    .range("/"..)
+                    .next()
+                    .is_some_and(|first| first.starts_with('/'))
+        } else if manifest_paths.contains(trimmed) {
+            true
+        } else {
+            let child_prefix = format!("{trimmed}/");
+            manifest_paths
+                .range(child_prefix.as_str()..)
+                .next()
+                .is_some_and(|first| first.starts_with(&child_prefix))
         };
-        if !manifest.files.iter().any(|f| probe.includes(&f.rel_path))
-            && !manifest
-                .symlinks
-                .iter()
-                .any(|l| probe.includes(&l.rel_path))
-            && !manifest.empty_dirs.iter().any(|d| probe.includes(d))
-            && !manifest.dirs.iter().any(|d| probe.includes(&d.rel_path))
-        {
+        if !matched {
             unmatched.push(prefix.clone());
         }
     }
+    let compiled = selection.compile();
     let mut plan = plan_restore(snapshot_dir, target_root, policy)?;
-    plan.actions.retain(|a| selection.includes(&a.rel_path));
-    plan.empty_dirs.retain(|d| selection.includes(&d.rel_path));
-    plan.links.retain(|l| selection.includes(&l.rel_path));
-    plan.dir_meta.retain(|d| selection.includes(&d.rel_path));
+    plan.actions.retain(|a| compiled.includes(&a.rel_path));
+    plan.empty_dirs.retain(|d| compiled.includes(&d.rel_path));
+    plan.links.retain(|l| compiled.includes(&l.rel_path));
+    plan.dir_meta.retain(|d| compiled.includes(&d.rel_path));
     let estimate = estimate_plan(&plan, unmatched);
     Ok((plan, estimate))
 }
@@ -763,5 +832,74 @@ mod tests {
         assert_eq!(diff.added_bytes, u64::MAX);
         assert_eq!(diff.changed_bytes, u64::MAX);
         assert_eq!(diff.net_bytes, i64::MAX);
+    }
+
+    #[test]
+    fn selective_restore_many_prefixes_is_indexed() {
+        // Regression seed: plan_selective_restore probed every
+        // selection prefix against every manifest entry, then
+        // filtered the plan with a linear `includes` scan per
+        // action -- quadratic in (prefixes x files) for a
+        // many-folder selective restore.
+        let root = std::env::temp_dir().join(format!(
+            "crabby-backup-compare-many-prefixes-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let snap = root.join("snapshot");
+        fs::create_dir_all(&snap).unwrap();
+        let n = 12_000usize;
+        let files: Vec<(String, u64, String)> = (0..n)
+            .map(|i| (format!("dir{i:05}/f.txt"), 1, "a".repeat(64)))
+            .collect();
+        let refs: Vec<(&str, u64, &str)> = files
+            .iter()
+            .map(|(rel, size, hash)| (rel.as_str(), *size, hash.as_str()))
+            .collect();
+        let manifest = manifest("many", &refs);
+        fs::write(snap.join(crate::MANIFEST_NAME), manifest.to_text()).unwrap();
+        let selection = RestoreSelection {
+            paths: vec![],
+            prefixes: (0..n).map(|i| format!("dir{i:05}")).collect(),
+        };
+        let (plan, estimate) = plan_selective_restore(
+            &snap,
+            &root.join("restore"),
+            ConflictPolicy::FailOnConflict,
+            &selection,
+        )
+        .unwrap();
+        assert_eq!(plan.actions.len(), n);
+        assert!(estimate.unmatched.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compiled_selection_matches_linear_includes() {
+        let selections = [
+            RestoreSelection::all(),
+            RestoreSelection {
+                paths: vec!["a/b.txt".into(), "".into()],
+                prefixes: vec!["1-notes/".into(), "x//y".into(), "/".into(), "dir".into()],
+            },
+            RestoreSelection {
+                paths: vec![],
+                prefixes: vec!["".into()],
+            },
+        ];
+        let probes = [
+            "", "/", "/abs", "a/b.txt", "a/c.txt", "1-notes", "1-notes/deep/c.txt",
+            "1-notes-old/c.txt", "x//y", "x//y/z", "x/y/z", "dir", "dir/f", "dir-old/f",
+        ];
+        for sel in &selections {
+            let compiled = sel.compile();
+            for probe in probes {
+                assert_eq!(
+                    compiled.includes(probe),
+                    sel.includes(probe),
+                    "selection {sel:?} probe {probe:?}"
+                );
+            }
+        }
     }
 }

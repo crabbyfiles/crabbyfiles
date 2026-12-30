@@ -138,23 +138,7 @@ fn type_guid(partition: &ParsedPartition) -> [u8; 16] {
 
 /// CRC-32 (IEEE 802.3, as GPT requires).
 fn crc32(data: &[u8]) -> u32 {
-    let mut table = [0u32; 256];
-    for (i, slot) in table.iter_mut().enumerate() {
-        let mut c = i as u32;
-        for _ in 0..8 {
-            c = if c & 1 != 0 {
-                0xedb88320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-        }
-        *slot = c;
-    }
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc = table[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
-    }
-    crc ^ 0xffff_ffff
+    foundation::checksum::crc32(data)
 }
 
 fn compute_layout(

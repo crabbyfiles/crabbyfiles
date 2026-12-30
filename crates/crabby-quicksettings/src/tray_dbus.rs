@@ -113,13 +113,7 @@ pub fn valid_bus_name(name: &str) -> bool {
 /// no empty elements, no trailing slash (root `/` alone is not
 /// an item/menu path here).
 pub fn valid_object_path(path: &str) -> bool {
-    path.len() > 1
-        && path.len() <= 255
-        && path.starts_with('/')
-        && !path.ends_with('/')
-        && path[1..]
-            .split('/')
-            .all(|el| !el.is_empty() && el.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+    foundation::text::valid_object_path(path)
 }
 
 /// Split a RegisteredStatusNotifierItems entry
@@ -376,11 +370,17 @@ pub fn prop_pairs(v: &Value) -> Vec<(String, Value)> {
         "disposition",
         "accessible-desc",
     ];
-    let mut out: Vec<(String, Value)> = Vec::new();
-    let mut poisoned: Vec<String> = Vec::new();
+    // Tombstone slots + index: position scan and remove(i)
+    // per property were quadratic over the 8192-item scan.
+    // `live` tracks the old `out.len()` exactly, including
+    // the cap break, so pass/break timing is unchanged.
+    let mut out: Vec<Option<(String, Value)>> = Vec::new();
+    let mut live = 0usize;
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
     for pass in 0..2 {
         for item in items.iter().take(8192) {
-            if out.len() >= MAX_PROPS {
+            if live >= MAX_PROPS {
                 break;
             }
             if let Value::DictEntry(k, val) = item {
@@ -388,7 +388,7 @@ pub fn prop_pairs(v: &Value) -> Vec<(String, Value)> {
                     if (pass == 0) != KNOWN.contains(&key) {
                         continue;
                     }
-                    if key.len() > 128 || poisoned.iter().any(|k| k == key) {
+                    if key.len() > 128 || poisoned.contains(key) {
                         continue;
                     }
                     let inner = if PIXMAP_KEYS.contains(&key) {
@@ -407,19 +407,25 @@ pub fn prop_pairs(v: &Value) -> Vec<(String, Value)> {
                             other => bounded_clone(other, 0),
                         }
                     };
-                    match out.iter().position(|(k, _)| k == key) {
-                        Some(i) if out[i].1 == inner => {}
-                        Some(i) => {
-                            out.remove(i);
-                            poisoned.push(key.to_string());
+                    match index.get(key) {
+                        Some(&i) if out[i].as_ref().is_some_and(|(_, v)| *v == inner) => {}
+                        Some(&i) => {
+                            out[i] = None;
+                            live -= 1;
+                            index.remove(key);
+                            poisoned.insert(key.to_string());
                         }
-                        None => out.push((key.to_string(), inner)),
+                        None => {
+                            index.insert(key.to_string(), out.len());
+                            out.push(Some((key.to_string(), inner)));
+                            live += 1;
+                        }
                     }
                 }
             }
         }
     }
-    out
+    out.into_iter().flatten().collect()
 }
 
 /// Parse a `Properties.GetAll` reply body for an SNI item.
@@ -836,12 +842,16 @@ pub fn resolve_signal_item(
     // unique owner is the sender (learned at fetch time via
     // GetNameOwner — most items share /StatusNotifierItem, so
     // path alone cannot identify the sender's item).
-    let owned = |service: &str| {
-        service == sender
-            || owners
-                .iter()
-                .any(|(svc, owner)| svc == service && owner == sender)
-    };
+    // Services owned by the sender, indexed once: rescanning
+    // the owners list per registered item is items x owners
+    // string comparisons per signal, and a signal burst
+    // repeats it per message.
+    let owned_services: std::collections::HashSet<&str> = owners
+        .iter()
+        .filter(|(_, owner)| owner == sender)
+        .map(|(svc, _)| svc.as_str())
+        .collect();
+    let owned = |service: &str| service == sender || owned_services.contains(service);
     if let Some(item) = items
         .iter()
         .find(|i| owned(&i.service) && (i.path == path || i.menu_path == path))
@@ -888,13 +898,18 @@ pub fn parse_registered_reply(values: &[Value]) -> Option<Vec<(String, String)>>
         return None;
     }
     let mut seen: Vec<(String, String)> = Vec::new();
+    // Mirror set (chief0211): the Vec contains rescanned
+    // every kept pair per reply item from a hostile watcher.
+    // First-seen order in `seen` is unchanged.
+    let mut seen_set: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     // Junk strings must not crowd valid items out of the raw
     // scan cap; the stored list stays capped below.
     for item in items.iter().take(MAX_REGISTERED * 16) {
         // A non-string item breaks the `as` shape outright.
         let entry = as_str(item)?;
         if let Some(pair) = parse_registered(entry) {
-            if !seen.contains(&pair) {
+            if seen_set.insert(pair.clone()) {
                 seen.push(pair);
             }
         }
@@ -1064,12 +1079,15 @@ impl SniTransport {
             self.fetch_item(service, path);
         }
         // Drop items the watcher no longer lists.
+        // Membership set (chief0211): seen.contains per
+        // registered item was O(registry * seen).
+        let seen_set: std::collections::HashSet<&(String, String)> = seen.iter().collect();
         let stale: Vec<(String, String)> = self
             .registry
             .ordered()
             .iter()
             .map(|i| (i.service.clone(), i.path.clone()))
-            .filter(|k| !seen.contains(k))
+            .filter(|k| !seen_set.contains(k))
             .collect();
         for (service, path) in stale {
             self.registry.unregister(&service, &path);
@@ -2920,5 +2938,76 @@ mod icon_decode_tests {
         );
         let item = item_from_props(":1.42", "/StatusNotifierItem", &prop_pairs(&dup));
         assert!(item.icon.is_none());
+    }
+
+    #[test]
+    fn chief0211_registered_reply_dedup_order_semantics() {
+        // First-seen order kept, duplicates dropped.
+        let reply = vec![Value::variant(Value::array(
+            "s",
+            vec![
+                Value::String("org.example.B/StatusNotifierItem".into()),
+                Value::String("org.example.A/StatusNotifierItem".into()),
+                Value::String("org.example.B/StatusNotifierItem".into()),
+            ],
+        ))
+        .unwrap()];
+        assert_eq!(
+            parse_registered_reply(&reply),
+            Some(vec![
+                (
+                    "org.example.B".to_string(),
+                    "/StatusNotifierItem".to_string()
+                ),
+                (
+                    "org.example.A".to_string(),
+                    "/StatusNotifierItem".to_string()
+                ),
+            ])
+        );
+    }
+}
+
+#[cfg(test)]
+mod chief0641_tests {
+    use super::*;
+
+    #[test]
+    fn chief0641_signal_resolution_owner_index() {
+        let mut registry = TrayRegistry::new();
+        for (service, id) in [
+            ("org.example.Mail", "mail"),
+            ("org.example.Chat", "chat"),
+            ("org.example.News", "news"),
+        ] {
+            let item = item_from_props(
+                service,
+                "/StatusNotifierItem",
+                &[
+                    ("Id".to_string(), Value::String(id.into())),
+                    ("Title".to_string(), Value::String(id.into())),
+                ],
+            );
+            registry.try_register(item).unwrap();
+        }
+        // Many unrelated owners plus the real one: resolution
+        // still lands on the sender's registered service.
+        let mut owners: Vec<(String, String)> = (0..200)
+            .map(|i| (format!("org.example.Other{i}"), format!(":1.{}", 1000 + i)))
+            .collect();
+        owners.push(("org.example.Chat".to_string(), ":1.42".to_string()));
+        assert_eq!(
+            resolve_signal_item(&registry, &owners, ":1.42", "/StatusNotifierItem"),
+            Some((
+                "org.example.Chat".to_string(),
+                "/StatusNotifierItem".to_string()
+            ))
+        );
+        // A sender owning nothing at a shared path stays
+        // ambiguous, however many owners are recorded.
+        assert_eq!(
+            resolve_signal_item(&registry, &owners, ":1.7", "/StatusNotifierItem"),
+            None
+        );
     }
 }

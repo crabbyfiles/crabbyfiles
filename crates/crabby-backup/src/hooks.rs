@@ -26,6 +26,7 @@
 //! one job; symlink / corrupt / oversized files are
 //! refused and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -327,7 +328,7 @@ impl Hook {
                 self.env_names.len()
             ));
         }
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for name in &self.env_names {
             if name.contains('=') {
                 return Err(format!(
@@ -368,13 +369,12 @@ impl Hook {
                 }
                 None => {}
             }
-            if seen.contains(&upper) {
+            if !seen.insert(upper) {
                 return Err(format!(
                     "hook {:?} repeats env name {name:?}; refusing",
                     self.id
                 ));
             }
-            seen.push(upper);
         }
         Ok(())
     }
@@ -440,14 +440,13 @@ impl HooksBook {
         if self.hooks.len() > MAX_HOOKS {
             return Err(format!("already {MAX_HOOKS} hooks; refusing"));
         }
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for hook in &self.hooks {
             hook.validate()?;
             let key = hook.id.to_ascii_lowercase();
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!("hook {:?} repeats; refusing a duplicate", hook.id));
             }
-            seen.push(key);
         }
         Ok(())
     }
@@ -667,6 +666,14 @@ impl HooksBook {
     }
 
     pub fn decode(text: &str) -> Result<HooksBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_HOOKS_BYTES {
+            return Err("hooks file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-backup-job-hooks v1") {
             return Err("hooks file has an unknown header".into());
@@ -1198,6 +1205,12 @@ pub fn save_hooks(dir: &Path, book: &HooksBook) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = HooksBook::decode(&"x".repeat(MAX_HOOKS_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]

@@ -145,12 +145,7 @@ fn pack_rgb(r: f64, g: f64, b: f64) -> u32 {
 }
 
 fn channels(color: u32) -> (u8, u8, u8, u8) {
-    (
-        (color >> 24) as u8,
-        (color >> 16) as u8,
-        (color >> 8) as u8,
-        color as u8,
-    )
+    foundation::text::argb_channels(color)
 }
 
 fn luma(color: u32) -> f64 {
@@ -173,16 +168,11 @@ impl Rng {
         })
     }
     fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        foundation::checksum::xorshift64star_next(&mut self.0)
     }
     /// Uniform in [0, 1).
     fn unit(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+        foundation::checksum::unit_f64(self.next_u64())
     }
 }
 

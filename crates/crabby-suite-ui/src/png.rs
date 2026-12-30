@@ -11,57 +11,39 @@
 /// shared implementation apps must use instead of private
 /// copies (Backup/Task Manager/Archive/Store).
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
+    foundation::checksum::crc32(data)
 }
 
 /// Adler-32 (RFC 1950, zlib trailer): shared, see [`crc32`].
 pub fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for &x in data {
-        a = (a + x as u32) % 65521;
-        b = (b + a) % 65521;
-    }
-    (b << 16) | a
+    foundation::checksum::adler32(data)
 }
 
 /// Append one PNG chunk (`len | kind | data | crc32(kind|data)`,
 /// big-endian): shared, see [`crc32`].
 pub fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(kind);
-    out.extend_from_slice(data);
-    let mut crc_data = Vec::with_capacity(4 + data.len());
-    crc_data.extend_from_slice(kind);
-    crc_data.extend_from_slice(data);
-    out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+    foundation::checksum::png_chunk(out, kind, data)
 }
 
-struct BitWriter {
-    out: Vec<u8>,
-    acc: u32,
-    nbits: u32,
+/// LSB-first DEFLATE bit writer: the shared implementation
+/// apps must use instead of private copies (Disk Manager/Mail/
+/// Recovery/Task Manager). Fields stay public so existing
+/// capacity-hinted struct-literal construction is unchanged.
+pub struct BitWriter {
+    pub out: Vec<u8>,
+    pub acc: u32,
+    pub nbits: u32,
 }
 
 impl BitWriter {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             out: Vec::new(),
             acc: 0,
             nbits: 0,
         }
     }
-    fn bits(&mut self, value: u32, n: u32) {
+    pub fn bits(&mut self, value: u32, n: u32) {
         self.acc |= value << self.nbits;
         self.nbits += n;
         while self.nbits >= 8 {
@@ -71,10 +53,10 @@ impl BitWriter {
         }
     }
     /// Huffman codes go out most-significant-bit first.
-    fn code(&mut self, code: u32, n: u32) {
+    pub fn code(&mut self, code: u32, n: u32) {
         self.bits(code.reverse_bits() >> (32 - n), n);
     }
-    fn finish(mut self) -> Vec<u8> {
+    pub fn finish(mut self) -> Vec<u8> {
         if self.nbits > 0 {
             self.out.push((self.acc & 0xff) as u8);
         }
@@ -83,12 +65,7 @@ impl BitWriter {
 }
 
 fn lit_code(sym: u16) -> (u32, u32) {
-    match sym {
-        0..=143 => (0x30 + sym as u32, 8),
-        144..=255 => (0x190 + (sym as u32 - 144), 9),
-        256..=279 => (sym as u32 - 256, 7),
-        _ => (0xc0 + (sym as u32 - 280), 8),
-    }
+    foundation::checksum::lit_code(sym)
 }
 
 const LEN_BASE: [u16; 29] = [
@@ -363,5 +340,30 @@ mod tests {
         assert_eq!(&out[..4], &[0, 0, 0, 3]);
         assert_eq!(&out[4..7], b"teS");
         assert_eq!(out.len(), 4 + 4 + 3 + 4);
+    }
+
+    #[test]
+    fn shared_bit_writer_lsb_first_and_code_msb_first() {
+        // Empty writer finishes empty; a full byte flushes.
+        assert!(BitWriter::new().finish().is_empty());
+        let mut w = BitWriter::new();
+        w.bits(0xff, 8);
+        assert_eq!(w.finish(), vec![0xff]);
+        // LSB-first packing: 1 then 0b10 lands as 0b101.
+        let mut w = BitWriter::new();
+        w.bits(1, 1);
+        w.bits(0b10, 2);
+        assert_eq!(w.finish(), vec![0b101]);
+        // Crossing a byte boundary keeps the remainder pending.
+        let mut w = BitWriter::new();
+        w.bits(0x1ff, 9);
+        assert_eq!(w.finish(), vec![0xff, 1]);
+        // Huffman codes go out most-significant-bit first.
+        let mut w = BitWriter::new();
+        w.code(0b110, 3);
+        assert_eq!(w.finish(), vec![0b011]);
+        let mut w = BitWriter::new();
+        w.code(0x30, 8);
+        assert_eq!(w.finish(), vec![0x0c]);
     }
 }

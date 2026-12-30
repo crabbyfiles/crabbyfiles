@@ -2409,18 +2409,7 @@ fn read_base128(data: &[u8]) -> Res<(u64, usize)> {
     Err(err("der: base-128 too long"))
 }
 fn days_in_month(year: i32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
+    foundation::time::days_in_month(i64::from(year), month)
 }
 fn parse_der_time(s: &str, utc: bool) -> Res<(i32, u32, u32, u32, u32, u32)> {
     let b = s.as_bytes();
@@ -2509,25 +2498,11 @@ fn parse_der_time(s: &str, utc: bool) -> Res<(i32, u32, u32, u32, u32, u32)> {
 }
 /// Days since 1970-01-01 for a civil date (Howard Hinnant's
 fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y as i64 - 1 } else { y as i64 };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
-    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
+    foundation::time::days_from_civil(i64::from(y), m, d)
 }
 fn civil_from_days(z: i64) -> (i32, u32, u32) {
-    let z = z + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    ((y + if m <= 2 { 1 } else { 0 }) as i32, m, d)
+    let (y, m, d) = foundation::time::civil_from_days(z);
+    (y as i32, m, d)
 }
 fn der_read(data: &[u8], pos: &mut usize, depth: usize, nodes: &mut usize) -> Res<DerNode> {
     reject_if(depth > MAX_DEPTH, "der: nesting too deep")?;

@@ -66,7 +66,7 @@ use crabby_notes::{
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::chrome::hex;
-use crabby_suite_ui::chrome::{DamagePresenter, PresentDecision};
+use crabby_suite_ui::chrome::{theme_from_str, DamagePresenter, PresentDecision};
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y, Text, CRAB};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
@@ -168,14 +168,7 @@ fn parse_reminder_at(text: &str) -> Option<i64> {
     {
         return None;
     }
-    // Days from civil (Howard Hinnant's algorithm).
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = ((month + 9) % 12) as i64;
-    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
+    let days = foundation::time::days_from_civil(year, month, day);
     Some(days * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
@@ -821,7 +814,8 @@ fn read_enex_file(path: &Path) -> Result<String, String> {
     // pair lets a swapped/growing file (or a special file whose
     // metadata length is 0) be read without bound. The `take`
     // cap is the enforcement; the length check only fails fast.
-    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = foundation::fs::open_regular_nonblocking(path, true)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1332,8 +1326,9 @@ impl App {
         let cur = self
             .selected
             .and_then(|id| ids.iter().position(|x| *x == id))
-            .unwrap_or(0) as i32;
-        let next = (cur + delta).clamp(0, ids.len() as i32 - 1) as usize;
+            .unwrap_or(0) as i64;
+        // i64 so an extreme delta clamps instead of overflowing.
+        let next = (cur + i64::from(delta)).clamp(0, ids.len() as i64 - 1) as usize;
         self.select(ids[next]);
         if next < self.list_scroll {
             self.list_scroll = next;
@@ -2779,11 +2774,8 @@ impl App {
     /// and AT commands.
     fn activate(&mut self, id: &str) {
         if let Some(name) = id.strip_prefix("theme:") {
-            let kind = match name {
-                "light" => ThemeKind::Light,
-                "dark" => ThemeKind::Dark,
-                "glass" => ThemeKind::Glass,
-                _ => return,
+            let Some(kind) = theme_from_str(name) else {
+                return;
             };
             self.theme = theme_from(kind);
             self.status = format!(
@@ -6770,14 +6762,9 @@ fn main() {
         return;
     }
     let explicit_theme = args.theme.or_else(|| {
-        std::env::var("CRABBY_NOTES_THEME").ok().and_then(|v| {
-            match v.to_ascii_lowercase().as_str() {
-                "light" => Some(ThemeKind::Light),
-                "dark" => Some(ThemeKind::Dark),
-                "glass" => Some(ThemeKind::Glass),
-                _ => None,
-            }
-        })
+        std::env::var("CRABBY_NOTES_THEME")
+            .ok()
+            .and_then(|v| theme_from_str(&v))
     });
     let kind = explicit_theme.unwrap_or(ThemeKind::Light);
 

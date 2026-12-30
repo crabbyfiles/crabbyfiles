@@ -89,11 +89,11 @@ pub const MAX_AGE_MA20: f64 = 4_600.0;
 pub const MAX_KEPLER_ECC20: f64 = 0.999_999;
 
 fn finite_in20(value: f64, lo: f64, hi: f64) -> bool {
-    value.is_finite() && value >= lo && value <= hi
+    foundation::text::finite_in(value, lo, hi)
 }
 
 fn positive20(value: f64, hi: f64) -> bool {
-    finite_in20(value, f64::MIN_POSITIVE, hi)
+    foundation::text::positive(value, hi)
 }
 
 /// One Neumaier (improved Kahan) compensated-addition
@@ -102,14 +102,8 @@ fn positive20(value: f64, hi: f64) -> bool {
 /// each addition, so thousands of terms below half the
 /// running total's spacing are kept instead of vanishing
 /// (proof 35).
-fn compensated_add20((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
-    let total = sum + x;
-    let error = if sum.abs() >= x.abs() {
-        (sum - total) + x
-    } else {
-        (x - total) + sum
-    };
-    (total, compensation + error)
+fn compensated_add20(state: (f64, f64), x: f64) -> (f64, f64) {
+    foundation::checksum::compensated_add(state, x)
 }
 
 /// Double-double helpers for the isochron normal

@@ -1053,11 +1053,9 @@ pub struct TrustRecord {
 pub const MAX_TRUST_RECORDS: usize = 4_096;
 
 fn escape_record_field(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('\t', "\\t")
-        .replace('\r', "\\r")
-        .replace('\n', "\\n")
+    // Same four escapes as foundation's replace chain; the
+    // tab/CR/LF replacements are independent of each other.
+    foundation::text::escape_field_replace_chain(value)
 }
 
 fn unescape_record_field(value: &str) -> String {
@@ -1188,7 +1186,11 @@ pub fn normalize_fingerprint_input(input: &str) -> Option<String> {
         .chars()
         .filter(|c| !matches!(c, ' ' | '-' | ':' | '\t' | '\r' | '\n'))
         .collect();
-    if cleaned.len() > 2 && cleaned[..2].eq_ignore_ascii_case("0x") {
+    if cleaned.len() > 2
+        && cleaned
+            .get(..2)
+            .is_some_and(|p| p.eq_ignore_ascii_case("0x"))
+    {
         cleaned = cleaned[2..].to_string();
     }
     let cleaned = cleaned.to_ascii_uppercase();
@@ -2107,7 +2109,7 @@ impl KeyFormMode {
 /// persisted. Lookup carries its own explicit confirmation
 /// flag: arming shows the exact URL, and only a second,
 /// confirmed action may fetch.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct KeyFormState {
     pub mode: KeyFormMode,
     pub field: usize,
@@ -2124,6 +2126,29 @@ pub struct KeyFormState {
     /// disarms instead of fetching something unreviewed.
     pub lookup_armed_url: Option<String>,
     pub last_generated_fingerprint: Option<String>,
+}
+
+impl std::fmt::Debug for KeyFormState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Passphrase redacted like every other credential
+        // type in the crate; the derived Debug printed it.
+        f.debug_struct("KeyFormState")
+            .field("mode", &self.mode)
+            .field("field", &self.field)
+            .field("name", &self.name)
+            .field("email", &self.email)
+            .field("passphrase", &"<redacted>")
+            .field("import_path", &self.import_path)
+            .field("lookup_query", &self.lookup_query)
+            .field("lookup_source", &self.lookup_source)
+            .field("lookup_confirmed", &self.lookup_confirmed)
+            .field("lookup_armed_url", &self.lookup_armed_url)
+            .field(
+                "last_generated_fingerprint",
+                &self.last_generated_fingerprint,
+            )
+            .finish()
+    }
 }
 
 impl Default for KeyFormState {
@@ -2825,6 +2850,19 @@ mod tests {
     }
 
     #[test]
+    fn chief1111_fingerprint_multibyte_input_no_panic() {
+        // Byte 2 inside a multibyte char panicked the old
+        // cleaned[..2] prefix check.
+        assert_eq!(normalize_fingerprint_input("\u{e9}abc"), None);
+        assert_eq!(normalize_fingerprint_input("\u{1f600}0123456789"), None);
+        let hex = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            normalize_fingerprint_input(&format!("0x{hex}")).as_deref(),
+            Some("0123456789ABCDEF0123456789ABCDEF01234567")
+        );
+    }
+
+    #[test]
     fn harvest_imports_peer_key_unverified_and_tracks_preference() {
         let peer = generate_key("Peer", "peer@example.com", NOW - 100, 0).unwrap();
         let header = build_autocrypt_header(&peer, "peer@example.com", true).unwrap();
@@ -3333,6 +3371,15 @@ mod tests {
     }
 
     #[test]
+    fn key_form_debug_redacts_passphrase() {
+        let mut form = KeyFormState::default();
+        form.passphrase = "correct horse battery".into();
+        let shown = format!("{form:?}");
+        assert!(!shown.contains("correct horse"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
+    }
+
+    #[test]
     fn form_generate_and_import_rules() {
         let mut ring = Keyring::new();
         let mut form = KeyFormState::default();
@@ -3683,5 +3730,12 @@ mod tests {
         });
         let warnings = recipient_trust_warnings(&ring, &["peer@example.com".into()], &records, NOW);
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn delegated_record_escape_pins_all_four_escapes() {
+        assert_eq!(escape_record_field("a\tb\nc\rd\\e"), "a\\tb\\nc\\rd\\\\e");
+        assert_eq!(escape_record_field("plain"), "plain");
+        assert_ne!(escape_record_field("\\t"), escape_record_field("\t"));
     }
 }

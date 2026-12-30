@@ -121,7 +121,11 @@ fn offset_label(mins: i32) -> String {
         return "UTC".into();
     }
     let sign = if mins < 0 { '-' } else { '+' };
-    format!("UTC{sign}{:02}:{:02}", mins.abs() / 60, mins.abs() % 60)
+    format!(
+        "UTC{sign}{:02}:{:02}",
+        mins.unsigned_abs() / 60,
+        mins.unsigned_abs() % 60
+    )
 }
 
 impl TimeZone {
@@ -166,32 +170,37 @@ impl TimeZone {
     }
 
     pub fn label(&self) -> String {
-        match *self {
-            Self::Fixed { offset_mins } => offset_label(offset_mins),
-            Self::UsDst { standard_mins } => {
-                format!("{} standard, US DST", offset_label(standard_mins))
+        match self {
+            Self::Fixed { .. } => offset_label(self.standard_mins()),
+            Self::UsDst { .. } => {
+                format!("{} standard, US DST", offset_label(self.standard_mins()))
             }
-            Self::EuDst { standard_mins } => {
-                format!("{} standard, EU DST", offset_label(standard_mins))
+            Self::EuDst { .. } => {
+                format!("{} standard, EU DST", offset_label(self.standard_mins()))
             }
         }
     }
 
     fn standard_mins(&self) -> i32 {
+        // Clamp a directly constructed out-of-range offset
+        // (pub enum fields bypass parse/fixed validation):
+        // i32::MIN panicked offset_label's abs() and
+        // i32::MAX overflowed the +60 DST addition.
         match *self {
             Self::Fixed { offset_mins } => offset_mins,
             Self::UsDst { standard_mins } | Self::EuDst { standard_mins } => standard_mins,
         }
+        .clamp(MIN_OFFSET_MINS, MAX_OFFSET_MINS)
     }
 
     /// UTC instant DST starts in `year`, if this zone has DST.
     fn dst_start_unix(&self, year: i64) -> Option<i64> {
         match *self {
             Self::Fixed { .. } => None,
-            Self::UsDst { standard_mins } => {
+            Self::UsDst { .. } => {
                 // Second Sunday of March, 02:00 local standard.
                 let day = nth_weekday_of_month(year, 3, 0, 2);
-                Some(unix_from_civil(year, 3, day, 2, 0) as i64 - standard_mins as i64 * 60)
+                Some(unix_from_civil(year, 3, day, 2, 0) as i64 - self.standard_mins() as i64 * 60)
             }
             Self::EuDst { .. } => {
                 // Last Sunday of March, 01:00 UTC.
@@ -205,10 +214,13 @@ impl TimeZone {
     fn dst_end_unix(&self, year: i64) -> Option<i64> {
         match *self {
             Self::Fixed { .. } => None,
-            Self::UsDst { standard_mins } => {
+            Self::UsDst { .. } => {
                 // First Sunday of November, 02:00 local daylight.
                 let day = nth_weekday_of_month(year, 11, 0, 1);
-                Some(unix_from_civil(year, 11, day, 2, 0) as i64 - (standard_mins as i64 + 60) * 60)
+                Some(
+                    unix_from_civil(year, 11, day, 2, 0) as i64
+                        - (self.standard_mins() as i64 + 60) * 60,
+                )
             }
             Self::EuDst { .. } => {
                 let day = last_weekday_of_month(year, 10, 0);
@@ -1217,5 +1229,21 @@ mod proof100_tests {
             );
         }
         assert!(clean_path("exe", Path::new("/bin/crabby-backup")).is_ok());
+    }
+
+    #[test]
+    fn chief1111_direct_zone_offset_extremes_clamp_not_panic() {
+        let lo = TimeZone::Fixed {
+            offset_mins: i32::MIN,
+        };
+        assert_eq!(lo.label(), "UTC-12:00");
+        assert_eq!(lo.offset_mins_at(0), MIN_OFFSET_MINS);
+        let hi = TimeZone::UsDst {
+            standard_mins: i32::MAX,
+        };
+        assert_eq!(hi.label(), "UTC+14:00 standard, US DST");
+        // DST addition on the clamped offset cannot overflow.
+        assert!(hi.offset_mins_at(1_800_000_000) <= MAX_OFFSET_MINS + 60);
+        assert!(!hi.format_unix(1_800_000_000).is_empty());
     }
 }

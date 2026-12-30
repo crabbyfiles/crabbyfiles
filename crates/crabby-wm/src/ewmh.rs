@@ -94,15 +94,19 @@ pub fn prop_chunk_ok(
 /// sync could then focus a hidden window. (Atom *name*
 /// resolution for display stays capped separately.)
 pub fn state_flag_set(values: &[u64], known: &[u64]) -> std::collections::HashSet<u64> {
+    // wm9: a format-32 property holds at most
+    // MAX_PROP_BYTES/4 values; a longer forged slice is
+    // not scanned whole.
     values
         .iter()
+        .take(MAX_PROP_BYTES / 4)
         .filter(|v| known.contains(v))
         .copied()
         .collect()
 }
 
 /// One real window as published by the X11 window manager.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct EwmhWindow {
     /// X window id (also the model id after [`sync_into`]).
     pub id: u64,
@@ -136,7 +140,7 @@ pub struct EwmhWindow {
 }
 
 /// A point-in-time EWMH readout of one X screen.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct EwmhSnapshot {
     pub display: String,
     /// True when an EWMH WM answered (`_NET_SUPPORTED` or a
@@ -157,6 +161,50 @@ pub struct EwmhSnapshot {
     pub windows: Vec<EwmhWindow>,
 }
 
+impl std::fmt::Debug for EwmhWindow {
+    /// wm9: title/app are user content (the foreground
+    /// seam publishes app only, never title); a stray
+    /// `{:?}` in a log must not leak either, nor forged
+    /// state-atom strings. Ids/flags/geometry stay.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EwmhWindow")
+            .field("id", &self.id)
+            .field("title", &"<redacted>")
+            .field("app", &"<redacted>")
+            .field("desktop", &self.desktop)
+            .field("sticky", &self.sticky)
+            .field("pid", &self.pid)
+            .field("rect", &self.rect)
+            .field("minimized", &self.minimized)
+            .field("maximized", &self.maximized)
+            .field("fullscreen", &self.fullscreen)
+            .field("always_on_top", &self.always_on_top)
+            .field("urgent", &self.urgent)
+            .field("state_atoms", &self.state_atoms.len())
+            .field("wm_state", &self.wm_state)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for EwmhSnapshot {
+    /// wm9: display/WM/desktop names are host- or
+    /// client-controlled text; redact them like titles.
+    /// Windows debug through the redacting impl above.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EwmhSnapshot")
+            .field("display", &"<redacted>")
+            .field("supported", &self.supported)
+            .field("wm_name", &self.wm_name.as_ref().map(|_| "<redacted>"))
+            .field("active_window", &self.active_window)
+            .field("current_desktop", &self.current_desktop)
+            .field("desktop_count", &self.desktop_count)
+            .field("desktop_names", &self.desktop_names.len())
+            .field("workareas", &self.workareas)
+            .field("windows", &self.windows)
+            .finish()
+    }
+}
+
 impl EwmhSnapshot {
     /// One-line honest summary for status bars / CLI headers.
     pub fn summary(&self) -> String {
@@ -171,10 +219,14 @@ impl EwmhSnapshot {
             display,
             self.windows.len(),
             self.desktop_count
+                .filter(|n| (1..=64).contains(n))
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "?".into()),
             self.current_desktop
-                .filter(|d| self.desktop_count.is_some_and(|n| *d < n))
+                .filter(|d| {
+                    self.desktop_count
+                        .is_some_and(|n| (1..=64).contains(&n) && *d < n)
+                })
                 .map(|d| d.saturating_add(1).to_string())
                 .unwrap_or_else(|| "?".into()),
             crate::shell::sanitize_display_text(self.wm_name.as_deref().unwrap_or("unknown"), 64),
@@ -192,7 +244,7 @@ pub fn parse_client_list(values: &[u32]) -> Vec<u64> {
     // id was quadratic on hostile data.
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<u64> = Vec::new();
-    for v in values {
+    for v in values.iter().take(MAX_PROP_BYTES / 4) {
         // Aggregate cap: per-window reads follow this list,
         // so an uncapped list is an amplification vector.
         if out.len() >= MAX_EWMH_WINDOWS {
@@ -222,7 +274,7 @@ pub fn parse_client_list(values: &[u32]) -> Vec<u64> {
 pub fn client_lists_truncated(stacking: Option<&[u32]>, plain: Option<&[u32]>) -> bool {
     let mut seen = std::collections::HashSet::new();
     for list in [stacking, plain].into_iter().flatten() {
-        for v in list {
+        for v in list.iter().take(MAX_PROP_BYTES / 4) {
             let id = u64::from(*v);
             if id != 0 && seen.insert(id) && seen.len() > MAX_EWMH_WINDOWS {
                 return true;
@@ -250,7 +302,7 @@ pub fn merge_client_lists(stacking: Option<&[u32]>, plain: Option<&[u32]>) -> Ve
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<u64> = Vec::new();
     for list in [stacking, plain].into_iter().flatten() {
-        for v in list {
+        for v in list.iter().take(MAX_PROP_BYTES / 4) {
             if out.len() >= MAX_EWMH_WINDOWS {
                 return out;
             }
@@ -362,7 +414,21 @@ pub fn desktop_count_of(value: Option<u32>) -> Option<usize> {
 fn clean_prop_text(part: &[u8], max_chars: usize) -> String {
     // Hostile WM/app strings: strip control + format/bidi/tag
     // characters and cap length before they reach the model.
-    String::from_utf8_lossy(part)
+    // wm9: bound the lossy decode itself (a 1 MiB property
+    // was copied whole to keep at most `max_chars` chars),
+    // with the same scan budget sanitize_display_text uses.
+    // A multi-byte char cut by the budget is dropped whole,
+    // never lossy-replaced into the label.
+    let budget = max_chars.saturating_mul(32).saturating_add(1024);
+    let mut slice = &part[..part.len().min(budget)];
+    if part.len() > slice.len() {
+        if let Err(e) = std::str::from_utf8(slice) {
+            if e.error_len().is_none() {
+                slice = &slice[..e.valid_up_to()];
+            }
+        }
+    }
+    String::from_utf8_lossy(slice)
         .chars()
         // Canonical extended set (proof105): the narrower list
         // missed Hangul/Khmer fillers, Mongolian separators,
@@ -457,10 +523,63 @@ pub fn parse_workareas(values: &[u32]) -> Vec<Geo> {
 /// corrupt as empty made a bad stacking list override a
 /// valid client list and sync-delete every window.
 pub fn cardinals_checked(values: &[u64]) -> Option<Vec<u32>> {
+    // wm9: longer than any format-32 property can be is
+    // corrupt, not an allocation request.
+    if values.len() > MAX_PROP_BYTES / 4 {
+        return None;
+    }
     values.iter().map(|v| u32::try_from(*v).ok()).collect()
 }
 
+/// A single-cardinal property (`_NET_ACTIVE_WINDOW`,
+/// `_NET_CURRENT_DESKTOP`, `_NET_WM_PID`, ...): exactly
+/// one value. wm9: extra values are a corrupt shape, not
+/// a list whose first entry wins — a planted tail must
+/// not let the head masquerade as a well-formed readout.
+pub fn single_cardinal(values: &[u32]) -> Option<u32> {
+    match values {
+        [only] => Some(*only),
+        _ => None,
+    }
+}
+
+/// A display name this reader will hand to `XOpenDisplay`
+/// and store in a snapshot: bounded, no whitespace/control/
+/// format characters. wm9: the raw `$DISPLAY`/override was
+/// echoed unbounded into the open error (log injection /
+/// secret-shaped values) and stored verbatim. Grammar
+/// beyond this (host:display[.screen], unix/:0, [::1]:0)
+/// is Xlib's to judge; this only refuses what no real
+/// display name contains.
+pub fn valid_display_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name
+            .chars()
+            .all(|c| !c.is_whitespace() && !c.is_control() && !crate::rules::is_format_char(c))
+}
+
+/// The honest refusal snapshot: no WM answered (or the
+/// readout was incomplete/over budget), so no windows,
+/// active id, desktops or WM name are served at all.
+pub fn unsupported_snapshot(display: &str) -> EwmhSnapshot {
+    EwmhSnapshot {
+        display: display.to_string(),
+        supported: false,
+        wm_name: None,
+        active_window: None,
+        current_desktop: None,
+        desktop_count: None,
+        desktop_names: Vec::new(),
+        workareas: Vec::new(),
+        windows: Vec::new(),
+    }
+}
+
 pub fn cardinals(values: &[u64]) -> Vec<u32> {
+    if values.len() > MAX_PROP_BYTES / 4 {
+        return Vec::new();
+    }
     // Never truncate, and never compact: a value above u32
     // would alias another id, and dropping it shifts every
     // later positional value into the wrong slot. The whole
@@ -524,6 +643,24 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
     if snap.windows.len() > MAX_EWMH_WINDOWS {
         return;
     }
+    // wm9: a forged model far past every real cap (restore
+    // caps windows at 1024) must not make sync scan/close
+    // quadratically; refuse whole like an over-cap snapshot.
+    if wm.windows.len() > crate::shell::MAX_SHELL_SCAN
+        || wm.workspaces.len() > crate::shell::MAX_SHELL_SCAN
+        || wm.monitors.len() > crate::shell::MAX_SHELL_SCAN
+        // chief1141: forged MRU/z lists were uncapped;
+        // every stale close_window retains over both, so
+        // a million-entry list made sync quadratic in it.
+        || wm.mru.len() > crate::shell::MAX_SHELL_SCAN
+        || wm.z_order.len() > crate::shell::MAX_SHELL_SCAN
+    {
+        return;
+    }
+    // wm9: a desktop count outside the plausible range the
+    // reader itself enforces (1..=64) is corrupt/unknown,
+    // however it was forged into the snapshot.
+    let desktop_count = snap.desktop_count.filter(|n| (1..=64).contains(n));
     let windows = &snap.windows[..];
     // Duplicate or zero window ids are ambiguous identity
     // evidence (proof16): refuse the whole sync rather
@@ -540,7 +677,7 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
     // existing workspaces exactly — do not fabricate a
     // one-desktop session, grow/rename from untrusted
     // names, or remap every window onto workspace 0.
-    if let Some(count) = snap.desktop_count {
+    if let Some(count) = desktop_count {
         let want = count.clamp(1, crate::model::MAX_WORKSPACES);
         while wm.workspaces.len() < want {
             let n = wm.workspaces.len() + 1;
@@ -570,7 +707,7 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
     let monitor = wm.primary_monitor().map(|m| m.id).unwrap_or(0);
     if let Some(area) = snap
         .current_desktop
-        .filter(|d| snap.desktop_count.is_some_and(|n| *d < n))
+        .filter(|d| desktop_count.is_some_and(|n| *d < n))
         .and_then(|d| snap.workareas.get(d))
     {
         if let Some(m) = wm.monitors.iter_mut().find(|m| m.id == monitor) {
@@ -590,7 +727,7 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
     // a valid current desktop; otherwise keep the
     // monitor's existing workspace instead of fabricating
     // desktop 0.
-    let current_id = match (snap.desktop_count, snap.current_desktop) {
+    let current_id = match (desktop_count, snap.current_desktop) {
         (Some(count), Some(d)) if d < count && d < wm.workspaces.len() => {
             let id = wm.workspaces[d].id;
             let _ = wm.switch_workspace(monitor, id);
@@ -619,14 +756,23 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
     for id in stale {
         let _ = wm.close_window(id);
     }
+    // Index once: a workspace/monitor scan per window was
+    // quadratic in a forged model.
+    let ws_ids: std::collections::HashSet<u64> = wm.workspaces.iter().map(|w| w.id).collect();
+    let mon_ids: std::collections::HashSet<u64> = wm.monitors.iter().map(|m| m.id).collect();
+    // Ids whose upsert actually landed (chief1141).
+    let mut landed: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for win in windows {
         // Known desktop within the existing workspaces
         // lands there; sticky/unknown/out-of-range lands
         // on the current workspace, never clamped to the
         // last one (proof18) and never remapped to 0 by
         // an unknown count.
+        // wm9: with a known count, a desktop at/past it is
+        // out of range even when the model happens to hold
+        // extra (grow-only) workspaces it could land on.
         let ws_index = match win.desktop {
-            Some(d) if d < wm.workspaces.len() => d,
+            Some(d) if d < wm.workspaces.len() && desktop_count.is_none_or(|count| d < count) => d,
             _ => current,
         };
         let ws_id = wm.workspaces[ws_index].id;
@@ -637,10 +783,7 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
             .iter()
             .filter(|f| **f)
             .count();
-        if state_flags > 1
-            || wm.workspaces.iter().any(|w| w.id == win.id)
-            || wm.monitors.iter().any(|m| m.id == win.id)
-        {
+        if state_flags > 1 || ws_ids.contains(&win.id) || mon_ids.contains(&win.id) {
             let _ = wm.close_window(win.id);
             continue;
         }
@@ -648,7 +791,7 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
         // snapshot's megabyte strings must not be cloned
         // into the model (upsert sanitises again, bounded).
         let title = crate::shell::sanitize_display_text(&win.title, 256);
-        wm.upsert_external_window(crate::model::ExternalWindow {
+        let upserted = wm.upsert_external_window(crate::model::ExternalWindow {
             id: win.id,
             title: if title.is_empty() {
                 "(untitled)".to_string()
@@ -668,30 +811,32 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
             fullscreen: win.fullscreen,
             always_on_top: win.always_on_top,
         });
+        if upserted {
+            landed.insert(win.id);
+        } else {
+            // chief1141: refusals the pre-check above does
+            // not cover (ambiguous workspace/monitor, no
+            // monitor, duplicate existing records, window
+            // cap) left the stale twin in the model, and
+            // the existence filter below then counted it
+            // as synced/focusable. Quarantine it like an
+            // absent window; `landed` excludes it even
+            // when close refuses an ambiguous duplicate.
+            let _ = wm.close_window(win.id);
+        }
     }
     // Windows refused by upsert (contradictory flags, id
     // collisions) must leave no dangling z/mru/focus
     // entries (proof18): stacking/focus use only windows
     // that actually landed in the model.
-    let live: Vec<u64> = live
-        .into_iter()
-        .filter(|id| wm.window(*id).is_some())
-        .collect();
+    let live: Vec<u64> = live.into_iter().filter(|id| landed.contains(id)).collect();
     let live_set: std::collections::HashSet<u64> = live.iter().copied().collect();
-    // Stacking: snapshot order is bottom-to-top. Rank map
-    // + set membership keep this linear (a contains/
-    // position scan per window was quadratic).
-    let rank: std::collections::HashMap<u64, usize> =
-        live.iter().enumerate().map(|(i, id)| (*id, i)).collect();
-    wm.z_order.retain(|id| live_set.contains(id));
-    let in_z: std::collections::HashSet<u64> = wm.z_order.iter().copied().collect();
-    for id in &live {
-        if !in_z.contains(id) {
-            wm.z_order.push(*id);
-        }
-    }
-    wm.z_order
-        .sort_by_key(|id| rank.get(id).copied().unwrap_or(usize::MAX));
+    // Stacking: snapshot order is bottom-to-top and is the
+    // whole truth, so rebuild rather than retain/sort the
+    // old list: wm9, a forged z_order with millions of
+    // duplicate/dead entries was scanned and kept its
+    // duplicates; the rebuilt order is exactly `live`.
+    wm.z_order = live.clone();
     // MRU: active first, then reverse stacking.
     let mut mru: Vec<u64> = Vec::new();
     let mut mru_set: std::collections::HashSet<u64> = std::collections::HashSet::new();
@@ -1087,9 +1232,13 @@ pub(crate) mod linux {
                 if p.is_null() {
                     return None;
                 }
-                let s = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
+                // wm9: clean from a bounded slice of the
+                // C string; never copy a server-controlled
+                // name whole to keep 128 chars of it.
+                let bytes = std::ffi::CStr::from_ptr(p).to_bytes();
+                let cleaned = clean_prop_text(bytes, 128);
                 XFree(p.cast());
-                Some(clean_prop_text(s.as_bytes(), 128))
+                Some(cleaned)
             }
         }
 
@@ -1128,13 +1277,16 @@ pub(crate) mod linux {
             .or_else(|| std::env::var("DISPLAY").ok())
             .filter(|d| !d.is_empty())
             .ok_or("no X11 display: $DISPLAY is unset (model only)")?;
+        if !valid_display_name(&display_name) {
+            // Never echo the rejected value: it is
+            // environment/caller-controlled text.
+            return Err("invalid X11 display name (model only)".into());
+        }
         let c_name = CString::new(display_name.clone())
             .map_err(|_| "display name contains a NUL byte".to_string())?;
         let dpy = unsafe { XOpenDisplay(c_name.as_ptr()) };
         if dpy.is_null() {
-            return Err(format!(
-                "cannot open X11 display {display_name:?} (model only)"
-            ));
+            return Err("cannot open X11 display (model only)".into());
         }
         let previous_handler = unsafe { XSetErrorHandler(Some(ignore_errors)) };
         let root = unsafe {
@@ -1159,7 +1311,7 @@ pub(crate) mod linux {
         let client_ids = merge_client_lists(stacking.as_deref(), plain.as_deref());
         let active_window = conn
             .cardinals_prop(root, "_NET_ACTIVE_WINDOW")
-            .and_then(|v| v.first().copied())
+            .and_then(|v| single_cardinal(&v))
             .map(u64::from)
             .filter(|id| *id != 0);
         // A client list past the window cap is partial
@@ -1174,14 +1326,26 @@ pub(crate) mod linux {
             stacking.as_deref(),
             active_window,
         ) && client_lists_complete(stacking.as_deref(), plain.as_deref());
+        if !supported {
+            // wm9: refuse whole *before* per-window reads.
+            // A planted client list on a bare X server (or a
+            // corrupt/absent plain list) previously still
+            // returned every named window's title/app/pid
+            // with supported:false, contradicting the module
+            // contract and leaking them to list callers.
+            return unsupported_snapshot(display_name);
+        }
+        // An active id outside the authoritative client
+        // list is stale/planted, not the foreground window.
+        let active_window = active_window.filter(|id| client_ids.contains(id));
 
         let desktop_count = desktop_count_of(
             conn.cardinals_prop(root, "_NET_NUMBER_OF_DESKTOPS")
-                .and_then(|v| v.first().copied()),
+                .and_then(|v| single_cardinal(&v)),
         );
         let current_desktop = conn
             .cardinals_prop(root, "_NET_CURRENT_DESKTOP")
-            .and_then(|v| v.first().copied())
+            .and_then(|v| single_cardinal(&v))
             .map(|n| n as usize)
             .filter(|n| match desktop_count {
                 Some(count) => *n < count,
@@ -1200,12 +1364,12 @@ pub(crate) mod linux {
         // itself; otherwise any client could plant a name.
         let wm_name = conn
             .cardinals_prop(root, "_NET_SUPPORTING_WM_CHECK")
-            .and_then(|v| v.first().copied())
+            .and_then(|v| single_cardinal(&v))
             .map(u64::from)
             .filter(|check| {
                 let self_ref = conn
                     .cardinals_prop(*check as Xid, "_NET_SUPPORTING_WM_CHECK")
-                    .and_then(|v| v.first().copied())
+                    .and_then(|v| single_cardinal(&v))
                     .map(u64::from);
                 supporting_wm_verified(*check, self_ref)
             })
@@ -1246,12 +1410,12 @@ pub(crate) mod linux {
             let app = conn.wm_class(win);
             let (desktop, sticky) = resolve_desktop(
                 conn.cardinals_prop(win, "_NET_WM_DESKTOP")
-                    .and_then(|v| v.first().copied()),
+                    .and_then(|v| single_cardinal(&v)),
                 desktop_count,
             );
             let pid = conn
                 .cardinals_prop(win, "_NET_WM_PID")
-                .and_then(|v| v.first().copied())
+                .and_then(|v| single_cardinal(&v))
                 .filter(|p| *p != 0);
             // _NET_WM_STATE / WM_STATE are format-32 atom/
             // cardinal lists; any other format is corrupt
@@ -1323,17 +1487,7 @@ pub(crate) mod linux {
 
         if budget_exceeded || conn.prop_bytes.get() > MAX_SNAPSHOT_PROP_BYTES {
             // Honest refusal, not a partial window list.
-            return EwmhSnapshot {
-                display: display_name.to_string(),
-                supported: false,
-                wm_name: None,
-                active_window: None,
-                current_desktop: None,
-                desktop_count: None,
-                desktop_names: Vec::new(),
-                workareas: Vec::new(),
-                windows: Vec::new(),
-            };
+            return unsupported_snapshot(display_name);
         }
         EwmhSnapshot {
             display: display_name.to_string(),
@@ -2218,5 +2372,221 @@ mod wm8_tests {
         assert!(client_lists_complete(None, Some(&[])));
         assert!(client_lists_complete(Some(&[2, 1]), Some(&[1, 2])));
         assert!(client_lists_complete(None, Some(&[1, 2])));
+    }
+}
+
+#[cfg(test)]
+mod wm9_tests {
+    use super::*;
+
+    fn win(id: u64, desktop: Option<usize>) -> EwmhWindow {
+        EwmhWindow {
+            id,
+            title: "Secret Title".into(),
+            app: "SecretApp".into(),
+            desktop,
+            sticky: false,
+            pid: Some(42),
+            rect: None,
+            minimized: false,
+            maximized: false,
+            fullscreen: false,
+            always_on_top: false,
+            urgent: false,
+            state_atoms: vec!["ForgedAtom".into()],
+            wm_state: None,
+        }
+    }
+
+    #[test]
+    fn wm9_debug_redacts_titles_apps_and_names() {
+        let mut s = unsupported_snapshot(":0");
+        s.supported = true;
+        s.wm_name = Some("SecretWM".into());
+        s.desktop_names = vec!["SecretDesk".into()];
+        s.windows = vec![win(0x100, Some(0))];
+        let out = format!("{s:?} {:?}", s.windows[0]);
+        for secret in [
+            "Secret Title",
+            "SecretApp",
+            "SecretWM",
+            "SecretDesk",
+            "ForgedAtom",
+        ] {
+            assert!(!out.contains(secret), "Debug leaked {secret}: {out}");
+        }
+        assert!(out.contains("<redacted>"));
+    }
+
+    #[test]
+    fn wm9_unsupported_snapshot_serves_nothing() {
+        let s = unsupported_snapshot(":99");
+        assert!(!s.supported && s.windows.is_empty());
+        assert!(s.active_window.is_none() && s.wm_name.is_none());
+        assert!(s.desktop_count.is_none() && s.desktop_names.is_empty());
+        assert!(s.summary().contains("model only"));
+    }
+
+    #[test]
+    fn wm9_single_cardinal_and_display_name_exact() {
+        assert_eq!(single_cardinal(&[7]), Some(7));
+        assert_eq!(single_cardinal(&[]), None);
+        // A planted tail must not let the head pass as a
+        // well-formed single-cardinal readout.
+        assert_eq!(single_cardinal(&[7, 8]), None);
+        assert!(valid_display_name(":0"));
+        assert!(valid_display_name("unix/:0"));
+        assert!(valid_display_name("host.example:10.0"));
+        assert!(valid_display_name("[::1]:0"));
+        for bad in ["", ":0\nforged", ":0 ", "a\u{202e}b:0", ":0\0x"] {
+            assert!(!valid_display_name(bad), "{bad:?} accepted");
+        }
+        assert!(!valid_display_name(&"x".repeat(256)));
+    }
+
+    #[test]
+    fn wm9_parser_scans_capped_at_property_size() {
+        let cap = MAX_PROP_BYTES / 4;
+        let mut values = vec![0u64; cap + 1];
+        values[cap] = 5;
+        assert_eq!(cardinals_checked(&values), None);
+        assert!(cardinals(&values).is_empty());
+        assert!(state_flag_set(&values, &[5]).is_empty());
+        let mut ids = vec![0u32; cap + 1];
+        ids[cap] = 9;
+        assert!(parse_client_list(&ids).is_empty());
+        assert!(merge_client_lists(None, Some(&ids)).is_empty());
+        assert!(!client_lists_truncated(None, Some(&ids)));
+    }
+
+    #[test]
+    fn wm9_sync_desktop_past_known_count_and_forged_z_order() {
+        // Model holds 4 grow-only workspaces, snapshot says
+        // 2 desktops: desktop 3 is out of range and must
+        // land on the current desktop, not workspace 3.
+        let mut wm = crate::model::demo_wm();
+        assert_eq!(wm.workspaces.len(), 4);
+        wm.z_order = vec![101, 101, 999_999, 101];
+        let s = EwmhSnapshot {
+            display: ":0".into(),
+            supported: true,
+            wm_name: None,
+            active_window: None,
+            current_desktop: Some(1),
+            desktop_count: Some(2),
+            desktop_names: vec!["one".into(), "two".into()],
+            workareas: Vec::new(),
+            windows: vec![win(101, Some(3))],
+        };
+        sync_into(&mut wm, &s);
+        assert_eq!(wm.window(101).unwrap().workspace, wm.workspaces[1].id);
+        assert_eq!(wm.z_order, vec![101], "forged z duplicates/dead kept");
+    }
+
+    #[test]
+    fn wm9_sync_refuses_forged_huge_model_and_count() {
+        let mut wm = crate::model::demo_wm();
+        let base = wm.windows[0].clone();
+        for i in 0..crate::shell::MAX_SHELL_SCAN as u64 {
+            let mut w = base.clone();
+            w.id = 900_000 + i;
+            wm.windows.push(w);
+        }
+        let before = wm.windows.len();
+        let s = EwmhSnapshot {
+            display: ":0".into(),
+            supported: true,
+            wm_name: None,
+            active_window: None,
+            current_desktop: Some(0),
+            desktop_count: Some(1),
+            desktop_names: vec!["one".into()],
+            workareas: Vec::new(),
+            windows: vec![win(101, Some(0))],
+        };
+        sync_into(&mut wm, &s);
+        assert_eq!(wm.windows.len(), before, "huge forged model synced");
+        // Implausible count is unknown: no grow/rename/switch.
+        let mut wm = crate::model::demo_wm();
+        let names_before: Vec<String> = wm.workspaces.iter().map(|w| w.name.clone()).collect();
+        let mut s2 = s.clone();
+        s2.desktop_count = Some(usize::MAX);
+        s2.current_desktop = Some(3);
+        s2.desktop_names = vec!["x".into(); 4];
+        sync_into(&mut wm, &s2);
+        let names_after: Vec<String> = wm.workspaces.iter().map(|w| w.name.clone()).collect();
+        assert_eq!(names_before, names_after);
+        assert!(s2.summary().contains("? desktop(s)"), "{}", s2.summary());
+    }
+
+    #[test]
+    fn chief1141_sync_refuses_overcap_mru_z_and_quarantines_refused_upsert() {
+        let snapshot = |windows: Vec<EwmhWindow>, active: Option<u64>| EwmhSnapshot {
+            display: ":0".into(),
+            supported: true,
+            wm_name: None,
+            active_window: active,
+            current_desktop: Some(0),
+            desktop_count: Some(1),
+            desktop_names: vec!["one".into()],
+            workareas: Vec::new(),
+            windows,
+        };
+        // MRU or z one past the scan cap: refuse whole,
+        // model untouched.
+        for over_mru in [true, false] {
+            let mut wm = crate::model::demo_wm();
+            let before: Vec<u64> = wm.windows.iter().map(|w| w.id).collect();
+            if over_mru {
+                wm.mru = vec![999_999; crate::shell::MAX_SHELL_SCAN + 1];
+            } else {
+                wm.z_order = vec![999_999; crate::shell::MAX_SHELL_SCAN + 1];
+            }
+            let mru_before = wm.mru.clone();
+            let z_before = wm.z_order.clone();
+            sync_into(&mut wm, &snapshot(vec![win(101, Some(0))], Some(101)));
+            assert_eq!(
+                wm.windows.iter().map(|w| w.id).collect::<Vec<_>>(),
+                before,
+                "over_mru={over_mru}"
+            );
+            assert_eq!(wm.mru, mru_before);
+            assert_eq!(wm.z_order, z_before);
+            assert!(wm.window(101).is_none());
+        }
+        // Exactly at the cap sync proceeds and rebuilds.
+        let mut wm = crate::model::demo_wm();
+        wm.mru = vec![999_999; crate::shell::MAX_SHELL_SCAN];
+        sync_into(&mut wm, &snapshot(vec![win(101, Some(0))], Some(101)));
+        assert_eq!(wm.mru, vec![101]);
+        assert_eq!(wm.z_order, vec![101]);
+        assert_eq!(wm.focused, Some(101));
+
+        // Refused upsert (no monitor to place on): the
+        // stale twin must not survive as synced/focused.
+        let mut wm = crate::model::demo_wm();
+        let stale_id = wm.windows[0].id;
+        wm.monitors.clear();
+        wm.focused = Some(stale_id);
+        sync_into(
+            &mut wm,
+            &snapshot(vec![win(stale_id, Some(0))], Some(stale_id)),
+        );
+        assert!(wm.window(stale_id).is_none(), "stale twin kept");
+        assert!(!wm.mru.contains(&stale_id));
+        assert!(!wm.z_order.contains(&stale_id));
+        assert_ne!(wm.focused, Some(stale_id));
+
+        // Duplicate existing records: close refuses the
+        // ambiguous id, but it still must not enter
+        // MRU/z/focus as if it had landed.
+        let mut wm = crate::model::demo_wm();
+        let dup_id = wm.windows[0].id;
+        let twin = wm.windows[0].clone();
+        wm.windows.push(twin);
+        sync_into(&mut wm, &snapshot(vec![win(dup_id, Some(0))], Some(dup_id)));
+        assert!(!wm.mru.contains(&dup_id), "dup in mru {:?}", wm.mru);
+        assert!(!wm.z_order.contains(&dup_id));
+        assert_ne!(wm.focused, Some(dup_id));
     }
 }

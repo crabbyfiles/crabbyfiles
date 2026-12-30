@@ -491,6 +491,15 @@ impl VTimeZone {
         // window fall back to the full probe (sparse zones).
         let window_start = wall.add_days(-3 * 366);
         let transitions = self.transitions_between(window_start, wall.add_days(2));
+        // Sparse/ended definitions: every candidate falls
+        // back, but the in-force offset is constant from
+        // window_start+2d to each fallback candidate (the
+        // transition list shows none in between, or that
+        // candidate would have taken the fast path), so
+        // one full probe serves all of them. Probing per
+        // distinct offset re-expanded all observances per
+        // offset (~0.8 s for a 512-observance definition).
+        let mut fallback_probe: Option<Option<VtzOffset>> = None;
         let mut candidates: Vec<(DateTime, VtzOffset)> = Vec::new();
         for secs in offsets {
             let utc = wall.add_seconds(-(secs as i64));
@@ -501,7 +510,9 @@ impl VTimeZone {
                     name: t.name_after.clone(),
                     is_daylight: t.kind.is_daylight(),
                 }),
-                _ => self.offset_at_utc(utc),
+                _ => fallback_probe
+                    .get_or_insert_with(|| self.offset_at_utc(window_start.add_days(3)))
+                    .clone(),
             };
             if let Some(in_force) = in_force {
                 if in_force.offset_seconds == secs && !candidates.iter().any(|(u, _)| *u == utc) {

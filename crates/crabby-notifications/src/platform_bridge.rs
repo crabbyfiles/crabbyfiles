@@ -130,7 +130,7 @@ pub fn dbus_capabilities(sound: bool) -> Vec<&'static str> {
 /// wire: `(app_name, replaces_id, app_icon, summary, body,
 /// actions, hints, expire_timeout)`. Actions arrive as flat
 /// key/label pairs; hints we consume are urgency and category.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct DBusNotifyParams {
     pub app_name: String,
     pub replaces_id: u32,
@@ -144,6 +144,28 @@ pub struct DBusNotifyParams {
     pub expire_timeout_ms: i32,
 }
 
+/// Redacted: Notify params carry sender message content
+/// (summary/body/app name/icon), which must not ride into
+/// logs via a derived `Debug`. Lengths and counts only.
+impl std::fmt::Debug for DBusNotifyParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DBusNotifyParams")
+            .field("app_name_len", &self.app_name.len())
+            .field("replaces_id", &self.replaces_id)
+            .field("app_icon_len", &self.app_icon.len())
+            .field("summary_len", &self.summary.len())
+            .field("body_len", &self.body.len())
+            .field("action_pairs_len", &self.action_pairs.len())
+            .field("urgency_hint", &self.urgency_hint)
+            .field(
+                "category_hint_len",
+                &self.category_hint.as_ref().map(|c| c.len()),
+            )
+            .field("expire_timeout_ms", &self.expire_timeout_ms)
+            .finish()
+    }
+}
+
 /// Convert freedesktop Notify parameters into the center model.
 /// Pure and tested; `dbus_server` calls this for each Notify.
 pub fn dbus_notify_to_new(params: &DBusNotifyParams) -> NewNotification {
@@ -151,10 +173,19 @@ pub fn dbus_notify_to_new(params: &DBusNotifyParams) -> NewNotification {
     // the model caps stored fields, but conversion must not
     // first materialize megabyte copies of them.
     let app_name = bounded(&params.app_name, 256);
-    let app_id = slugify_app_id(&app_name);
+    // A name of pure whitespace/control/format characters is
+    // no identity at all: slugifying it would mint a distinct
+    // hash app id per invisible spelling, each with its own
+    // permission row, for what displays as "Unknown app".
+    let invisible_name = sanitize_text(&app_name, 256, false).trim().is_empty();
+    let app_id = if invisible_name {
+        "unknown-app".to_string()
+    } else {
+        slugify_app_id(&app_name)
+    };
     let mut new = NewNotification::new(
         app_id,
-        if app_name.trim().is_empty() {
+        if invisible_name {
             "Unknown app".to_string()
         } else {
             app_name
@@ -166,7 +197,11 @@ pub fn dbus_notify_to_new(params: &DBusNotifyParams) -> NewNotification {
         .urgency_hint
         .map(Urgency::from_dbus_byte)
         .unwrap_or(Urgency::Normal);
-    new.category = params.category_hint.as_deref().map(|c| bounded(c, 256));
+    new.category = params
+        .category_hint
+        .as_deref()
+        .map(|c| bounded(c, 256))
+        .filter(|c| !sanitize_text(c, 256, false).trim().is_empty());
     new.source = Source::DBus;
     if params.replaces_id != 0 {
         new.replaces_id = Some(params.replaces_id as u64);
@@ -184,8 +219,21 @@ pub fn dbus_notify_to_new(params: &DBusNotifyParams) -> NewNotification {
     // final key without a label is dropped.
     // At most 5 action pairs survive the model; scan no more
     // than a few candidates, each bounded.
+    let mut seen_action_keys: Vec<String> = Vec::new();
     for pair in params.action_pairs.chunks_exact(2).take(8) {
-        new = new.action(&bounded(&pair[0], 128), &bounded(&pair[1], 128));
+        let key = bounded(&pair[0], 128);
+        let label = bounded(&pair[1], 128);
+        // Duplicate keys are ambiguous (which label/target
+        // wins?) and an empty key/label pair can never be
+        // invoked or shown: first key wins, empties drop.
+        // The D-Bus dispatch rejects duplicates whole; direct
+        // callers get the same first-wins resolution the
+        // model would apply, made explicit here.
+        if key.is_empty() || label.is_empty() || seen_action_keys.contains(&key) {
+            continue;
+        }
+        seen_action_keys.push(key.clone());
+        new = new.action(&key, &label);
     }
     new
 }
@@ -210,10 +258,13 @@ pub fn strip_markup(body: &str) -> String {
     let mut close_at: std::collections::HashMap<String, usize> = Default::default();
     for name in ["b", "i", "u", "a"] {
         let close: Vec<char> = format!("</{name}>").chars().collect();
-        if let Some(pos) = chars
-            .windows(close.len())
-            .rposition(|w| w == close.as_slice())
-        {
+        // Tag names are case-insensitive (`<B>hi</B>` is the
+        // same markup); compare lowercased.
+        if let Some(pos) = chars.windows(close.len()).rposition(|w| {
+            w.iter()
+                .zip(close.iter())
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        }) {
             close_at.insert(name.to_string(), pos);
         }
     }
@@ -227,10 +278,16 @@ pub fn strip_markup(body: &str) -> String {
                     j += 1;
                 }
                 let name_start = j;
-                while chars.get(j).is_some_and(|c| c.is_ascii_alphabetic()) {
+                // Known names are at most 3 chars ("img"); a
+                // longer alphabetic run is an unknown tag, so
+                // scan/collect no more than 4 chars of it.
+                while j - name_start < 4 && chars.get(j).is_some_and(|c| c.is_ascii_alphabetic()) {
                     j += 1;
                 }
-                let name: String = chars[name_start..j].iter().collect();
+                let name: String = chars[name_start..j]
+                    .iter()
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
                 let known = matches!(name.as_str(), "b" | "i" | "u" | "a" | "img");
                 // Tag ends at the next '>' with no '<' inside;
                 // after the name only '>', '/' or ASCII-space
@@ -238,15 +295,24 @@ pub fn strip_markup(body: &str) -> String {
                 let mut k = j;
                 let mut closed = false;
                 if known && chars.get(j).is_some_and(|c| matches!(c, '>' | '/' | ' ')) {
+                    // Quote-aware: a `>` inside an attribute
+                    // value (`<a href="x>y">`) does not end
+                    // the tag and leak the attribute tail as
+                    // body text.
+                    let mut quote: Option<char> = None;
                     while k < chars.len() && k - i <= 1024 {
-                        match chars[k] {
-                            '>' => {
+                        match (quote, chars[k]) {
+                            (Some(q), c) if c == q => quote = None,
+                            (Some(_), _) => {}
+                            (None, c @ ('"' | '\'')) => quote = Some(c),
+                            (None, '>') => {
                                 closed = true;
                                 break;
                             }
-                            '<' => break,
-                            _ => k += 1,
+                            (None, '<') => break,
+                            (None, _) => {}
                         }
+                        k += 1;
                     }
                 }
                 // Non-void tags must be paired: an unclosed
@@ -254,8 +320,12 @@ pub fn strip_markup(body: &str) -> String {
                 // Only a closed tag can be paired; an
                 // unterminated tag (or trailing '<') is text.
                 // Indexing past it panicked on hostile bodies.
+                // A self-closing known tag (`<b/>`) is void
+                // markup, like `<img>`: it needs no pair.
+                let self_closing = closed && k > i && chars[k - 1] == '/';
                 let paired = closed
                     && (name == "img"
+                        || self_closing
                         || chars.get(i + 1) == Some(&'/')
                         || close_at.get(&name).is_some_and(|&pos| pos > k));
                 if closed && paired {
@@ -307,8 +377,12 @@ pub fn strip_markup(body: &str) -> String {
                             // Never decode into a control/format
                             // character the sender could not have
                             // put in the body directly.
-                            num.and_then(char::from_u32)
-                                .filter(|c| sanitize_text(&c.to_string(), 1, true) == c.to_string())
+                            num.and_then(char::from_u32).filter(|c| {
+                                // Plain space is the one character
+                                // sanitize_text trims away; it is
+                                // still a legitimate decode.
+                                *c == ' ' || sanitize_text(&c.to_string(), 1, true) == c.to_string()
+                            })
                         }
                     }
                 };
@@ -356,24 +430,29 @@ pub fn slugify_app_id(app_name: &str) -> String {
     // truncated must not collide with its own 128-char prefix.
     let mut slug_len = 0usize;
     let mut overflow = false;
+    // A separator at the cap is only pending: trailing
+    // punctuation is trimmed from the slug, so `a`*128 + "!"
+    // is still the canonical 128-char slug, not an overflow
+    // identity. It becomes overflow only if another
+    // alphanumeric follows it past the cap.
+    let mut pending_sep = false;
     for ch in app_name.trim().chars() {
-        let push = if ch.is_ascii_alphanumeric() {
-            Some(ch.to_ascii_lowercase())
-        } else if slug_len > 0 && !slug.ends_with('-') {
-            // `slug` stops growing at the cap, so its last char
-            // is only meaningful while `slug_len <= 128`; past
-            // that every further char is overflow anyway.
-            Some('-')
-        } else {
-            None
-        };
-        if let Some(c) = push {
+        if ch.is_ascii_alphanumeric() {
+            if pending_sep {
+                slug_len += 1;
+                if slug_len <= 128 {
+                    slug.push('-');
+                }
+                pending_sep = false;
+            }
             slug_len += 1;
             if slug_len > 128 {
                 overflow = true;
             } else {
-                slug.push(c);
+                slug.push(ch.to_ascii_lowercase());
             }
+        } else if slug_len > 0 && !pending_sep && !slug.ends_with('-') {
+            pending_sep = true;
         }
     }
     let slug = slug.trim_matches('-').to_string();
@@ -493,6 +572,12 @@ pub fn parse_session_bus_address(addr: &str) -> Option<String> {
             })
             && !name.starts_with(['-', '_', '.'])
             && !name.ends_with(['-', '_', '.'])
+            // No consecutive separators (`a..b`, `a.-b`): not a
+            // spelling any transport/key canonically uses.
+            && !name
+                .as_bytes()
+                .windows(2)
+                .any(|w| !w[0].is_ascii_alphanumeric() && !w[1].is_ascii_alphanumeric())
     }
     let mut found: Option<String> = None;
     for part in addr.split(';') {
@@ -511,20 +596,27 @@ pub fn parse_session_bus_address(addr: &str) -> Option<String> {
             return None;
         }
         let mut socket: Option<String> = None;
-        let mut seen_keys: Vec<&str> = Vec::new();
+        // Hash set (chief1111): one address part carries
+        // unbounded key=value pairs; the Vec scan was
+        // quadratic in a hostile DBUS address.
+        let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for kv in rest.split(',') {
             let (key, value) = kv.split_once('=')?;
             if !valid_name(key) || value.is_empty() || seen_keys.contains(&key) {
                 return None;
             }
-            seen_keys.push(key);
+            seen_keys.insert(key);
             match (is_unix, key) {
                 (true, "path" | "abstract") => {
                     if socket.is_some() || value.len() > 1024 {
                         return None;
                     }
                     let decoded = pct_decode(value)?;
-                    if decoded.is_empty() || decoded.len() > 1024 {
+                    // sockaddr_un holds at most 107 bytes of
+                    // path/abstract name; a longer socket can
+                    // never be connected to (and must never be
+                    // truncated into a different one).
+                    if decoded.is_empty() || decoded.len() > 107 {
                         return None;
                     }
                     // Clean shape only: `//`, `.`/`..` components
@@ -550,6 +642,19 @@ pub fn parse_session_bus_address(addr: &str) -> Option<String> {
                 // digits, unescaped.
                 (_, "guid") => {
                     if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                }
+                // A port, on any transport, has one canonical
+                // shape: decimal u16, non-zero, no sign or
+                // leading zeros. `tcp:port=abc` is a malformed
+                // sibling part, not a part to skip past.
+                (_, "port") => {
+                    if value.is_empty()
+                        || !value.bytes().all(|b| b.is_ascii_digit())
+                        || (value.len() > 1 && value.starts_with('0'))
+                        || value.parse::<u16>().ok().filter(|p| *p != 0).is_none()
+                    {
                         return None;
                     }
                 }
@@ -580,6 +685,16 @@ pub struct DBusServer {
     pub bus_address: Option<String>,
 }
 
+/// Redacted: the socket path commonly embeds the username
+/// (`/run/user/<uid>/bus`); presence only, never the path.
+impl std::fmt::Debug for DBusServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DBusServer")
+            .field("bus_address_present", &self.bus_address.is_some())
+            .finish()
+    }
+}
+
 impl DBusServer {
     pub fn from_env() -> Self {
         Self {
@@ -601,11 +716,30 @@ impl DBusServer {
 // ---------------- Windows toast ----------------
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    // Single pass, and XML-1.0-invalid characters
+    // (controls, U+FFFE/U+FFFF) become U+FFFD (invalid
+    // even as character references;
+    // raw, they make the toast XML unparseable). Tab/LF/CR
+    // are valid XML and pass through. Hand-built
+    // notifications reach here without sanitize_text on
+    // action labels, so the escaper itself must hold.
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                || matches!(c, '\u{fffe}' | '\u{ffff}') =>
+            {
+                out.push('\u{fffd}')
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Build the WinRT toast XML payload for a notification.
@@ -627,26 +761,44 @@ pub fn windows_toast_xml(n: &Notification) -> String {
         xml.push_str(&format!("<text>{}</text>", xml_escape(&body)));
     }
     xml.push_str("</binding></visual>");
-    if !n.actions.is_empty() {
+    // Id 0 is the suppressed/no-live-notification sentinel:
+    // action arguments naming it would invoke against a
+    // notification that does not exist (or, worse, whatever
+    // later takes an id the callback parser maps 0 onto).
+    if n.id != 0 && !n.actions.is_empty() {
         xml.push_str("<actions>");
         let mut seen_actions = std::collections::HashSet::new();
         for a in n.actions.iter().take(64) {
-            let clean_id = sanitize_text(&a.id, 64, false);
-            let clean_label = sanitize_text(&a.label, 40, false);
-            if clean_id.is_empty() || clean_label.is_empty() || !seen_actions.insert(clean_id) {
-                continue;
-            }
-            if seen_actions.len() > crate::model::MAX_ACTIONS {
+            if seen_actions.len() >= crate::model::MAX_ACTIONS {
                 break;
             }
-            // Percent-encode ':'/'%' in the action id so the
-            // colon-delimited arguments stay unambiguous.
-            let encoded = sanitize_text(&a.id, 64, false)
-                .replace('%', "%25")
-                .replace(':', "%3A");
+            let clean_id = sanitize_text(&a.id, 64, false);
+            let clean_label = sanitize_text(&a.label, 40, false);
+            // Action ids are identity: a sanitized/truncated
+            // id would call back a different (or no) action,
+            // so drop it rather than emit a wrong target.
+            if clean_id.is_empty()
+                || clean_id != a.id
+                || clean_label.is_empty()
+                || !seen_actions.insert(clean_id)
+            {
+                continue;
+            }
+            // Percent-encode every non-unreserved byte of the
+            // action id so the colon-delimited arguments stay
+            // unambiguous whatever the id contains (spaces,
+            // slashes, query/fragment punctuation, ...).
+            let mut encoded = String::new();
+            for b in a.id.bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    encoded.push(b as char);
+                } else {
+                    encoded.push_str(&format!("%{b:02X}"));
+                }
+            }
             xml.push_str(&format!(
                 "<action content=\"{}\" arguments=\"crabby-notifications:{}:{}\"/>",
-                xml_escape(&sanitize_text(&a.label, 40, false)),
+                xml_escape(&clean_label),
                 n.id,
                 xml_escape(&encoded)
             ));
@@ -668,7 +820,7 @@ pub fn windows_submit_toast(_n: &Notification) -> Result<(), String> {
 // ---------------- macOS ----------------
 
 /// The fields a `UNMutableNotificationContent` would carry.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MacPayload {
     pub identifier: String,
     pub title: String,
@@ -676,6 +828,20 @@ pub struct MacPayload {
     pub category_identifier: String,
     /// Interruption level name: passive / active / timeSensitive.
     pub interruption_level: &'static str,
+}
+
+/// Redacted: title/body/category are message content and
+/// must not ride into logs via a derived `Debug`.
+impl std::fmt::Debug for MacPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacPayload")
+            .field("identifier", &self.identifier)
+            .field("title_len", &self.title.len())
+            .field("body_len", &self.body.len())
+            .field("category_identifier_len", &self.category_identifier.len())
+            .field("interruption_level", &self.interruption_level)
+            .finish()
+    }
 }
 
 pub fn mac_payload(n: &Notification) -> MacPayload {
@@ -694,15 +860,17 @@ pub fn mac_payload(n: &Notification) -> MacPayload {
             }
         },
         body: sanitize_text(&n.body, crate::model::MAX_BODY_CHARS, true),
-        // Sender category is namespaced under crabby. so it
-        // cannot collide with reserved/system categories.
+        // Sender category is namespaced under crabby.cat. so
+        // it cannot collide with reserved/system categories
+        // or with the no-category default: a sender category
+        // literally named "default" is `crabby.cat.default`,
+        // distinct from absent (`crabby.default`).
         category_identifier: n
             .category
             .as_deref()
             .map(|c| sanitize_text(c, 100, false))
             .filter(|c| !c.is_empty())
-            .map(|c| format!("crabby.{}", slugify_app_id(&c)))
-            .filter(|c| c.len() > "crabby.".len())
+            .map(|c| format!("crabby.cat.{}", slugify_app_id(&c)))
             .unwrap_or_else(|| "crabby.default".into()),
         interruption_level: match n.urgency {
             Urgency::Low => "passive",
@@ -1127,5 +1295,216 @@ mod slug_and_bus_hardening_tests {
             parse_session_bus_address("unix:path=/run/a%20b/bus"),
             Some("/run/a b/bus".into())
         );
+    }
+}
+
+#[cfg(test)]
+mod depth2_bridge_hardening_tests {
+    use super::*;
+
+    fn notif(id: u64, actions: Vec<(&str, &str)>, category: Option<&str>) -> Notification {
+        Notification {
+            id,
+            app_id: "mail".into(),
+            app_name: "Mail".into(),
+            title: "Secret title".into(),
+            body: "Secret body".into(),
+            urgency: Urgency::Normal,
+            category: category.map(|c| c.to_string()),
+            group_key: None,
+            actions: actions
+                .into_iter()
+                .map(|(i, l)| crate::model::NotificationAction::new(i, l))
+                .collect(),
+            created_unix: 1000,
+            expires_unix: None,
+            read: false,
+            snoozed_until_unix: None,
+            source: Source::Local,
+            transient: false,
+            sound_name: None,
+            sound: crate::model::SoundDecision::Silent("test".into()),
+        }
+    }
+
+    #[test]
+    fn debug_output_redacts_message_content() {
+        let params = DBusNotifyParams {
+            app_name: "Bank".into(),
+            summary: "Secret summary".into(),
+            body: "Secret body".into(),
+            app_icon: "/home/alice/icon.png".into(),
+            category_hint: Some("secret-category".into()),
+            ..Default::default()
+        };
+        let dbg = format!("{params:?}");
+        for secret in ["Bank", "Secret", "alice", "secret-category"] {
+            assert!(!dbg.contains(secret), "{dbg}");
+        }
+        let payload = mac_payload(&notif(7, vec![], Some("secret-category")));
+        let dbg = format!("{payload:?}");
+        assert!(
+            !dbg.contains("Secret") && !dbg.contains("secret-category"),
+            "{dbg}"
+        );
+        let server = DBusServer {
+            bus_address: Some("/run/user/1000/bus".into()),
+        };
+        assert!(!format!("{server:?}").contains("/run/user"));
+    }
+
+    #[test]
+    fn markup_case_quotes_self_closing_and_space_entity() {
+        assert_eq!(strip_markup("<B>hi</B> <I>x</i>"), "hi x");
+        assert_eq!(strip_markup("<a href=\"x>y\">link</a>"), "link");
+        assert_eq!(strip_markup("<a href='x>y'>link</a>"), "link");
+        assert_eq!(strip_markup("<b/>hi"), "hi");
+        assert_eq!(strip_markup("a&#32;b"), "a b");
+        // Control entities still never decode.
+        assert_eq!(strip_markup("a&#10;b&#0;c"), "a&#10;b&#0;c");
+        // Unknown long tag names stay text, bounded scan.
+        assert_eq!(strip_markup("<bold>hi</bold>"), "<bold>hi</bold>");
+    }
+
+    #[test]
+    fn slug_trailing_separator_is_not_overflow() {
+        let cap = "a".repeat(128);
+        assert_eq!(slugify_app_id(&format!("{cap}!")), cap);
+        assert_eq!(slugify_app_id(&format!("{cap} ")), cap);
+        // A separator followed by more slug past the cap is.
+        assert_ne!(slugify_app_id(&format!("{cap}!b")), cap);
+        assert!(slugify_app_id(&format!("{cap}!b")).len() <= 128);
+        assert_eq!(
+            slugify_app_id(&format!("{}!b", "a".repeat(126))),
+            format!("{}-b", "a".repeat(126))
+        );
+    }
+
+    #[test]
+    fn invisible_app_name_mints_no_identity() {
+        for name in ["\u{200b}", "\u{1}\u{2}", " \u{feff} "] {
+            let params = DBusNotifyParams {
+                app_name: name.into(),
+                summary: "Hi".into(),
+                category_hint: Some("\u{200b}".into()),
+                action_pairs: vec![
+                    "open".into(),
+                    "Open".into(),
+                    "open".into(),
+                    "Open again".into(),
+                    "".into(),
+                    "No key".into(),
+                    "nolabel".into(),
+                    "".into(),
+                ],
+                ..Default::default()
+            };
+            let new = dbus_notify_to_new(&params);
+            assert_eq!(new.app_id, "unknown-app", "{name:?}");
+            assert_eq!(new.app_name, "Unknown app");
+            assert_eq!(new.category, None);
+            assert_eq!(new.actions.len(), 1, "duplicate/empty actions dropped");
+            assert_eq!(new.actions[0].label, "Open", "first duplicate wins");
+        }
+    }
+
+    #[test]
+    fn bus_address_port_name_and_socket_length_grammar() {
+        for bad in [
+            "tcp:host=localhost,port=abc;unix:path=/run/bus",
+            "tcp:host=localhost,port=0;unix:path=/run/bus",
+            "tcp:host=localhost,port=0123;unix:path=/run/bus",
+            "tcp:host=localhost,port=65536;unix:path=/run/bus",
+            "unix:path=/run/bus,foo..bar=x",
+            "unix:path=/run/bus,foo.-bar=x",
+            "nonce--tcp:host=localhost;unix:path=/run/bus",
+        ] {
+            assert_eq!(parse_session_bus_address(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            parse_session_bus_address("tcp:host=localhost,port=1234;unix:path=/run/bus"),
+            Some("/run/bus".into())
+        );
+        // sockaddr_un limit: 107 bytes of path/abstract name.
+        let long_path = format!("unix:path=/{}", "a".repeat(107));
+        assert_eq!(parse_session_bus_address(&long_path), None);
+        let max_path = format!("unix:path=/{}", "a".repeat(106));
+        assert_eq!(
+            parse_session_bus_address(&max_path).map(|p| p.len()),
+            Some(107)
+        );
+        let long_abstract = format!("unix:abstract={}", "a".repeat(108));
+        assert_eq!(parse_session_bus_address(&long_abstract), None);
+    }
+
+    #[test]
+    fn windows_toast_no_live_id_and_exact_action_targets() {
+        // Suppressed sentinel id: no action arguments at all.
+        let xml = windows_toast_xml(&notif(0, vec![("open", "Open")], None));
+        assert!(!xml.contains("<actions>"), "{xml}");
+        // Truncation-colliding action ids drop, never emit a
+        // callback naming a different action.
+        let long_id = "a".repeat(100);
+        let xml = windows_toast_xml(&notif(3, vec![(&long_id, "Long"), ("ok", "OK")], None));
+        assert!(!xml.contains(&long_id[..64]), "{xml}");
+        assert!(xml.contains("crabby-notifications:3:ok"), "{xml}");
+        // Non-unreserved bytes are percent-encoded whole.
+        let xml = windows_toast_xml(&notif(3, vec![("a b/c?d#e", "Go")], None));
+        assert!(
+            xml.contains("crabby-notifications:3:a%20b%2Fc%3Fd%23e"),
+            "{xml}"
+        );
+    }
+
+    #[test]
+    fn mac_category_default_is_not_absent_category() {
+        assert_eq!(
+            mac_payload(&notif(1, vec![], None)).category_identifier,
+            "crabby.default"
+        );
+        assert_eq!(
+            mac_payload(&notif(1, vec![], Some("default"))).category_identifier,
+            "crabby.cat.default"
+        );
+        assert_eq!(
+            mac_payload(&notif(1, vec![], Some("im.received"))).category_identifier,
+            "crabby.cat.im-received"
+        );
+    }
+}
+
+#[cfg(test)]
+mod chief1111_tests {
+    use super::*;
+
+    #[test]
+    fn chief1111_bus_address_many_keys_duplicate_refused() {
+        let mut addr = String::from("unix:path=/run/user/1000/bus");
+        for i in 0..300 {
+            addr.push_str(&format!(",k{i}=v"));
+        }
+        assert_eq!(
+            parse_session_bus_address(&addr).as_deref(),
+            Some("/run/user/1000/bus")
+        );
+        addr.push_str(",k0=v2");
+        assert_eq!(parse_session_bus_address(&addr), None);
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5b_tests {
+    use super::*;
+
+    #[test]
+    fn chief1541_xml_escape_invalid_controls_become_replacement() {
+        assert_eq!(
+            xml_escape("\u{1}\u{b}\u{7f}<&>\"'\t\n"),
+            "\u{fffd}\u{fffd}\u{fffd}&lt;&amp;&gt;&quot;&apos;\t\n"
+        );
+        // U+FFFE/U+FFFF are not control characters but are
+        // invalid XML 1.0 (BMP Char range ends at U+FFFD):
+        // they must become U+FFFD too (Remy #2433).
+        assert_eq!(xml_escape("a\u{fffe}b\u{ffff}c"), "a\u{fffd}b\u{fffd}c");
     }
 }

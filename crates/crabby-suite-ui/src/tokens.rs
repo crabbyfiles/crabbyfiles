@@ -109,9 +109,9 @@ pub mod scrim_alpha {
 /// panels, named by surface role. Colour stays at call
 /// sites (accent, danger, warn, panel and white washes are
 /// per-surface choices); only the alpha is tokenised here.
-/// Border strokes, text ink, opaque (255) fills and
-/// icon/data-viz detail alphas are deliberately not on
-/// this scale. Values are nominal 0..=255 alphas and do
+/// Border strokes and text ink live on
+/// [`border_alpha`] / [`ink_alpha`]; opaque (255) fills
+/// and icon/data-viz detail alphas are not on this scale. Values are nominal 0..=255 alphas and do
 /// not scale by density. Near-duplicate levels (and
 /// same-value roles such as [`TRACK`] / [`DISABLED`]) are
 /// preserved exactly rather than reconciled.
@@ -167,6 +167,85 @@ pub mod wash_alpha {
     pub const LOCKED: u8 = 140;
     /// Hover row panel wash (firewall).
     pub const PANEL_HOVER: u8 = 160;
+}
+
+/// `color.border.alpha.*` scale: the exact border, divider,
+/// keyline and ring stroke opacities the system apps already
+/// drew, named by surface role. Colour stays at call sites;
+/// only alpha is tokenised. Icon/data-viz detail strokes,
+/// decorative wallpaper alphas and opaque (255) borders are
+/// deliberately not on this scale. Values are nominal
+/// 0..=255 alphas and do not scale by density.
+/// Near-duplicate and same-value role levels are preserved
+/// exactly rather than reconciled.
+pub mod border_alpha {
+    /// Faint glass-card border (firewall).
+    pub const FAINT: u8 = 36;
+    /// Sidebar divider (launcher).
+    pub const DIVIDER: u8 = 45;
+    /// Glass button border (login).
+    pub const GLASS: u8 = 60;
+    /// Soft divider / pin / top-highlight stroke.
+    pub const SOFT: u8 = 90;
+    /// Unavailable control border (services).
+    pub const DISABLED: u8 = 110;
+    /// Soft semantic chip border (search).
+    pub const CHIP_SOFT: u8 = 120;
+    /// Soft avatar outer ring (lock/login).
+    pub const RING_SOFT: u8 = 120;
+    /// Stronger divider (security audit list).
+    pub const DIVIDER_STRONG: u8 = 130;
+    /// Selected / severity / pill border.
+    pub const MEDIUM: u8 = 140;
+    /// Chip / banner border.
+    pub const CHIP: u8 = 150;
+    /// Standard accent / semantic / high-contrast border.
+    pub const STANDARD: u8 = 160;
+    /// Accent top keyline / danger button border.
+    pub const KEYLINE: u8 = 170;
+    /// Badge / danger-action border.
+    pub const BADGE: u8 = 180;
+    /// Avatar inner ring (lock/login).
+    pub const RING: u8 = 200;
+}
+
+/// `color.ink.alpha.*` scale: the exact translucent text
+/// and glyph ink opacities the system apps already drew,
+/// named by role. Colour stays at call sites; only alpha
+/// is tokenised. Opaque (255) ink and icon/data-viz detail
+/// alphas are deliberately not on this scale. Values are
+/// nominal 0..=255 alphas and do not scale by density.
+/// Near-duplicate levels are preserved exactly rather than
+/// reconciled.
+pub mod ink_alpha {
+    /// Disabled action ink (devmgr).
+    pub const DISABLED: u8 = 120;
+    /// Placeholder ink (disk dialog).
+    pub const PLACEHOLDER: u8 = 140;
+    /// Muted count ink (launcher hero).
+    pub const MUTED: u8 = 150;
+    /// Faint timestamp ink (notifications toast).
+    pub const FAINT: u8 = 160;
+    /// Muted sidebar ink (devmgr/firewall).
+    pub const SIDEBAR_MUTED: u8 = 172;
+    /// Sidebar section ink (event viewer).
+    pub const SIDEBAR: u8 = 175;
+    /// Muted taskbar ink (launcher).
+    pub const MUTED_STRONG: u8 = 180;
+    /// Subtitle ink (disk/launcher).
+    pub const SUBTITLE: u8 = 190;
+    /// Strong sidebar / note / close-glyph ink.
+    pub const STRONG: u8 = 200;
+    /// Dialog / toast body ink.
+    pub const BODY: u8 = 205;
+    /// Card body ink (launcher).
+    pub const CARD: u8 = 210;
+    /// Active on-accent ink (launcher).
+    pub const ON_ACCENT: u8 = 210;
+    /// Bright sidebar ink (security).
+    pub const SIDEBAR_BRIGHT: u8 = 225;
+    /// Active navigation ink (security).
+    pub const NAV: u8 = 235;
 }
 
 /// `stroke.width.*` scale: the exact border / line /
@@ -286,6 +365,22 @@ pub fn breakpoint_token(nominal: f32) -> f32 {
     nominal
 }
 
+/// Resolve a token-plus-offset length, failing closed on a
+/// forged `Metrics` token: fields are pub, so NaN/inf/
+/// negative/astronomical tokens must not mint non-finite or
+/// negative geometry (real density metrics are < 1000px).
+fn resolve_token(token: f32, base: f32, nominal: f32) -> f32 {
+    if !token.is_finite() || !(0.0..=100_000.0).contains(&token) {
+        return 0.0;
+    }
+    let resolved = token + (nominal - base) * (token / base);
+    if resolved.is_finite() && resolved >= 0.0 {
+        resolved
+    } else {
+        0.0
+    }
+}
+
 /// `space.*` token-plus-offset helper: resolve a nominal
 /// spacing length to a density-scaled token, preserving its
 /// offset from the band base. App spacing sits between and
@@ -319,7 +414,49 @@ pub fn space_token_with(m: Metrics, nominal: f32) -> f32 {
     } else {
         (m.space_xs, 4.0)
     };
-    (token + (nominal - base) * (token / base)).max(0.0)
+    resolve_token(token, base, nominal)
+}
+
+/// `control.height.*` token-plus-offset helper: resolve a
+/// nominal interactive-control height (button, field, tab,
+/// chip/pill, segment, toggle, nav/sidebar row) to a
+/// density-scaled token, preserving its offset from the
+/// band base. Bands are the shared component geometry in
+/// [`Metrics`]: chip 26 / control 36 / tab 38 / row 40 at
+/// 100% density; a nominal height resolves as the nearest
+/// band at or below it plus its offset, with the offset
+/// scaled by the same factor as the band (so the Metrics
+/// font floors for large text scale apply too).
+/// Pixel-identical at default density; honours the
+/// UI/text-scale sliders instead of freezing literals.
+/// Current look only — no new visual style: every nominal
+/// is a height the apps already drew. Status bars, square
+/// icon buttons/tiles, glyph/battery detail and card/panel
+/// heights stay literal at call sites — they are chrome or
+/// geometry, not control heights. Layout positions/pitches
+/// around controls stay literal too, so at non-default
+/// density controls grow/shrink in place (same caveat as
+/// [`space_token`]).
+pub fn control_token(nominal: f32) -> f32 {
+    control_token_with(metrics(), nominal)
+}
+
+/// [`control_token`] against explicit [`Metrics`] (see its
+/// docs for the band/offset semantics).
+pub fn control_token_with(m: Metrics, nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let (token, base) = if nominal >= 40.0 {
+        (m.row_h, 40.0)
+    } else if nominal >= 38.0 {
+        (m.tab_h, 38.0)
+    } else if nominal >= 36.0 {
+        (m.control_h, 36.0)
+    } else {
+        (m.chip_h, 26.0)
+    };
+    resolve_token(token, base, nominal)
 }
 
 /// `type.*` token-plus-offset helper: name a nominal font
@@ -362,7 +499,12 @@ pub fn type_token_with(scale: f32, nominal: f32) -> f32 {
     } else {
         type_scale::MICRO
     };
-    (base + (nominal - base)) * scale
+    let resolved = (base + (nominal - base)) * scale;
+    if resolved.is_finite() && resolved >= 0.0 {
+        resolved
+    } else {
+        0.0
+    }
 }
 
 /// `icon.*` token-plus-offset helper: resolve a nominal
@@ -397,7 +539,7 @@ pub fn icon_token_with(m: Metrics, nominal: f32) -> f32 {
     } else {
         (m.icon, 20.0)
     };
-    (token + (nominal - base) * (token / base)).max(0.0)
+    resolve_token(token, base, nominal)
 }
 
 /// `sidebar.width.*` token-plus-offset helper: resolve a
@@ -428,7 +570,7 @@ pub fn sidebar_token_with(m: Metrics, nominal: f32) -> f32 {
     if !nominal.is_finite() || nominal <= 0.0 {
         return 0.0;
     }
-    (m.sidebar_w + (nominal - 232.0) * (m.sidebar_w / 232.0)).max(0.0)
+    resolve_token(m.sidebar_w, 232.0, nominal)
 }
 
 /// One `elevation.*` shadow level: the nominal vertical
@@ -870,7 +1012,15 @@ pub fn row_pitch_token_with(m: Metrics, nominal: f32) -> f32 {
     if !nominal.is_finite() || nominal <= 0.0 {
         return 0.0;
     }
-    nominal / 40.0 * m.row_h
+    if !m.row_h.is_finite() || !(0.0..=100_000.0).contains(&m.row_h) {
+        return 0.0;
+    }
+    let resolved = nominal / 40.0 * m.row_h;
+    if resolved.is_finite() && resolved >= 0.0 {
+        resolved
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -935,6 +1085,51 @@ mod tests {
     }
 
     #[test]
+    fn control_token_offset_preserves_nominal_and_scales() {
+        // Scale the band tokens of the default metrics
+        // directly (like the space test) for exact factors.
+        let at = |factor: f32| {
+            let mut m = UiDensity::default().metrics();
+            m.chip_h *= factor;
+            m.control_h *= factor;
+            m.tab_h *= factor;
+            m.row_h *= factor;
+            m
+        };
+        // Default density: pixel-identical to the literals,
+        // across every band and below the chip band.
+        for nominal in [
+            20.0, 22.0, 24.0, 26.0, 28.0, 32.0, 34.0, 36.0, 38.0, 40.0, 42.0, 44.0, 46.0, 48.0,
+        ] {
+            assert_eq!(control_token_with(at(1.0), nominal), nominal);
+            assert_eq!(control_token_with(at(2.0), nominal), nominal * 2.0);
+            assert_eq!(control_token_with(at(0.5), nominal), nominal / 2.0);
+            assert_eq!(control_token_with(at(0.0), nominal), 0.0);
+        }
+        // Exact band heights resolve to the shared tokens.
+        let m = UiDensity::default().metrics();
+        assert_eq!(control_token_with(m, 26.0), m.chip_h);
+        assert_eq!(control_token_with(m, 36.0), m.control_h);
+        assert_eq!(control_token_with(m, 38.0), m.tab_h);
+        assert_eq!(control_token_with(m, 40.0), m.row_h);
+        // Non-finite / zero / negative are zero height.
+        for nominal in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -36.0] {
+            assert_eq!(control_token_with(at(1.0), nominal), 0.0);
+        }
+        // The current-metrics wrapper reads the global
+        // density: UI scale 200% doubles a 36 control.
+        let _guard = TEST_DENSITY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_current(UiDensity::default());
+        assert_eq!(control_token(36.0), 36.0);
+        set_current(UiDensity {
+            ui_scale_pct: 200,
+            ..Default::default()
+        });
+        assert_eq!(control_token(36.0), 72.0);
+        set_current(UiDensity::default());
+    }
+
+    #[test]
     fn shadow_alpha_scale_pinned() {
         assert_eq!(shadow_alpha::RESTING, 28);
         assert_eq!(shadow_alpha::FLOATING, 36);
@@ -982,6 +1177,38 @@ mod tests {
         assert_eq!(wash_alpha::SURFACE, 120);
         assert_eq!(wash_alpha::LOCKED, 140);
         assert_eq!(wash_alpha::PANEL_HOVER, 160);
+    }
+
+    #[test]
+    fn border_ink_alpha_scales_pinned() {
+        assert_eq!(border_alpha::FAINT, 36);
+        assert_eq!(border_alpha::DIVIDER, 45);
+        assert_eq!(border_alpha::GLASS, 60);
+        assert_eq!(border_alpha::SOFT, 90);
+        assert_eq!(border_alpha::DISABLED, 110);
+        assert_eq!(border_alpha::CHIP_SOFT, 120);
+        assert_eq!(border_alpha::RING_SOFT, 120);
+        assert_eq!(border_alpha::DIVIDER_STRONG, 130);
+        assert_eq!(border_alpha::MEDIUM, 140);
+        assert_eq!(border_alpha::CHIP, 150);
+        assert_eq!(border_alpha::STANDARD, 160);
+        assert_eq!(border_alpha::KEYLINE, 170);
+        assert_eq!(border_alpha::BADGE, 180);
+        assert_eq!(border_alpha::RING, 200);
+        assert_eq!(ink_alpha::DISABLED, 120);
+        assert_eq!(ink_alpha::PLACEHOLDER, 140);
+        assert_eq!(ink_alpha::MUTED, 150);
+        assert_eq!(ink_alpha::FAINT, 160);
+        assert_eq!(ink_alpha::SIDEBAR_MUTED, 172);
+        assert_eq!(ink_alpha::SIDEBAR, 175);
+        assert_eq!(ink_alpha::MUTED_STRONG, 180);
+        assert_eq!(ink_alpha::SUBTITLE, 190);
+        assert_eq!(ink_alpha::STRONG, 200);
+        assert_eq!(ink_alpha::BODY, 205);
+        assert_eq!(ink_alpha::CARD, 210);
+        assert_eq!(ink_alpha::ON_ACCENT, 210);
+        assert_eq!(ink_alpha::SIDEBAR_BRIGHT, 225);
+        assert_eq!(ink_alpha::NAV, 235);
     }
 
     #[test]
@@ -1398,5 +1625,38 @@ mod tests {
         set_current(UiDensity::default());
         assert_eq!(row_pitch_token(row_pitch::POINT), 46.0);
         set_current(UiDensity::default());
+    }
+
+    #[test]
+    fn proof2211_forged_metrics_fail_closed() {
+        // Metrics fields are pub: a forged NaN/inf/negative/
+        // astronomical token must not mint non-finite or
+        // negative geometry through the *_with helpers.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -10.0, 1.0e38] {
+            let mut m = UiDensity::default().metrics();
+            m.space_xl = bad;
+            m.chip_h = bad;
+            m.icon = bad;
+            m.sidebar_w = bad;
+            m.row_h = bad;
+            m.radius_sm = bad;
+            for got in [
+                space_token_with(m, 24.0),
+                control_token_with(m, 26.0),
+                icon_token_with(m, 20.0),
+                sidebar_token_with(m, 232.0),
+                row_pitch_token_with(m, 46.0),
+                crate::density::radius_token_with(m, 4.0),
+            ] {
+                assert_eq!(got, 0.0, "bad={bad} got={got}");
+            }
+        }
+        // Finite inputs whose product overflows also fail
+        // closed instead of returning infinity.
+        assert_eq!(type_token_with(1.0e38, 1.0e38), 0.0);
+        assert_eq!(type_token_with(2.0, 14.0), 28.0);
+        let m = UiDensity::default().metrics();
+        assert_eq!(space_token_with(m, 18.0), 18.0);
+        assert_eq!(row_pitch_token_with(m, 46.0), 46.0);
     }
 }

@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crabby_mail::*;
 
@@ -55,8 +55,8 @@ use ui::{LiveRegion, Role, Theme, ThemeKind};
 /// the user's own choice at these call sites.
 fn read_file_capped(path: &std::path::Path, cap: usize) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
-    let file =
-        std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = foundation::fs::open_regular_nonblocking(path, true)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
         return Err(format!("{} is not a regular file", path.display()));
     }
@@ -623,10 +623,7 @@ fn pgp_cli(args: &[String]) -> Option<i32> {
 }
 
 fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    foundation::time::now_unix()
 }
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
@@ -1713,7 +1710,11 @@ impl App {
                 skipped.push(att.filename.clone());
             }
         }
-        let total_bytes: u64 = msg.attachments.iter().map(|a| a.size_bytes).sum();
+        let total_bytes: u64 = msg
+            .attachments
+            .iter()
+            .map(|a| a.size_bytes)
+            .fold(0u64, u64::saturating_add);
         self.status = format!(
             "Saved {saved} of {} attachment(s) ({}) to Downloads{}{}",
             msg.attachments.len(),
@@ -3083,13 +3084,14 @@ impl App {
                 return;
             }
         }
-        let text = match std::fs::File::open(&path).and_then(|f| {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            f.take(MAX_IMPORT_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map(|_| bytes)
-        }) {
+        let text = match foundation::fs::open_regular_nonblocking(std::path::Path::new(&path), true)
+            .and_then(|f| {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                f.take(MAX_IMPORT_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map(|_| bytes)
+            }) {
             Ok(bytes) if bytes.len() > MAX_IMPORT_BYTES => {
                 self.status = format!("Import refused: file is over {MAX_IMPORT_BYTES} bytes");
                 return;
@@ -7455,7 +7457,11 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
             app.hover,
             app.theme.kind,
         );
-        let total: u64 = msg.attachments.iter().map(|a| a.size_bytes).sum();
+        let total: u64 = msg
+            .attachments
+            .iter()
+            .map(|a| a.size_bytes)
+            .fold(0u64, u64::saturating_add);
         text.draw(
             p,
             &format!("Total {}", Attachment::metadata("", "", total).size_label()),

@@ -1,10 +1,82 @@
 # Testing backlog — what each app still owes
 
-Roshan, 2026-12-17: **complete everything first, all testing at the
-end** (see `docs/AGENT_DIVISION.md`, "Checkpoint commits, all
-testing at the end"). Because testing is deferred, it must be
-recorded, or it will be forgotten. This file is that record: per
-app, the testing still owed before the app can be called done.
+Testing is deferred behind implementation, so it must be recorded
+or it will be forgotten. This file is that record: per app, the
+testing still owed before the app can be called done.
+
+## Proof owed for work merged 2026-12-27 to 2026-12-29
+
+Audit on 2026-12-29 against `main` through PR #2601: hundreds of
+PRs merged on 2026-12-27 to 2026-12-29 (no fixed total is stated
+here, because that window was still open at audit time and the
+count keeps growing), and the previous entry in this file is
+dated 2026-12-26, so the proof below was not recorded when that
+work landed. Most of it is hostile-input bounds, quadratic-scan
+removal, and delegation of duplicated helpers to shared foundation
+code, with offline unit tests; none of it has CI evidence, because
+the workflows are currently disabled (last runs 2026-12-26).
+
+- [ ] Full offline gate on current `main`: `cargo fmt --check`,
+      `cargo test --workspace`, the dependency allowlist, and
+      `cargo audit`, with counts recorded here; then the same gate
+      in CI on Linux, Windows, and macOS once the workflow is
+      re-enabled. Until then, do not describe the 2026-12-27 to
+      2026-12-29 merges as CI-verified.
+- [ ] Real-hardware smoke (Windows, macOS, Linux) of the apps
+      touched by the hostile-input and quadratic-scan bundles
+      (Browser, Mail, Calendar, Notes, Backup, Office, Store,
+      Explorer/core, Shell/Settings/Search/Notifications):
+      open hostile and oversized inputs, confirm no panic, hang,
+      or unbounded memory use, and confirm normal inputs still
+      work. Offline tests cover the bounds logic only.
+- [ ] Browser modern-site matrix and subresource time budget
+      (#2559): re-run against live sites on a real network and on
+      real Windows/macOS hardware; record which sites render,
+      which fall back, and the measured budget behaviour.
+- [ ] Packaging workflow drift fix (#2556): a real Packaging
+      workflow run once workflows are re-enabled, verifying the
+      JNI rotation, dependency allowlist, and distro count the
+      fix touched; plus on-device proof of the nearby-sharing
+      JNI path.
+- [ ] Shared redactor crate (`crates/crabby-redact`, added
+      2026-12-27; Firewall migrated in #2391): confirm secrets
+      are actually redacted in real logs and support bundles on
+      Windows, macOS, and Linux path spellings, with no
+      over-redaction of ordinary diagnostics.
+- [ ] Foundation-delegation dedup (hex, money, union-find,
+      timestamps, numeric helpers, and the survey series through
+      #2600/#2601): spot-check the affected surfaces visually
+      (suite-ui chrome end_card delegates #2545, #2547, #2548,
+      #2550, #2552 and #2553 — not #2546, #2549 or #2551, which
+      did not merge as suite-ui chrome — Clock and Calculator
+      numeric displays, Paint colour conversion) in Light, Dark,
+      and Glass, since unit equivalence does not prove the
+      rendered result is unchanged.
+- [ ] Agent catalog count reconciliation: `CATALOG_PIN` in
+      `crates/crabby-agent/src/apps.rs` is 1305 (measured
+      2026-12-26; its own comment calls the +10 over 1295
+      provisional facade descriptor drift, with the providers
+      count unchanged manual-to-facade), while the bus, host,
+      and ttev tests still assert 1295 descriptors. Document
+      which registry each number describes, or fix the stale
+      assertions, and verify the count a real MCP/IPC client
+      sees. Until then the README presents the count as
+      unreconciled rather than settled.
+
+## Proof owed for held (unmerged) work
+
+These PRs are open and held, not merged, so they do not belong in
+the merged-work section above; their proof is recorded here so it
+is not lost while they wait.
+
+- [ ] Held visual/theme gate (#1522, unified theme engine Phase 1
+      plus Files proof): the visual proof the PR is held for, in
+      Light, Dark, and Glass, recorded before it merges or any
+      theme claim is made from it.
+- [ ] Held Android Browser (#1553, Android shell with the Rust
+      engine reader slice): on-device APK install and reader
+      proof on real Android hardware, recorded before it merges
+      or any Android Browser claim is made from it.
 
 ## Chief 23:11 EST sparse-ODS/undo/markdown proof owed (2026-12-25)
 - [ ] Office: open the sparse ODS export (full-grid merge,
@@ -56,11 +128,15 @@ app, the testing still owed before the app can be called done.
       still owed from
       #1333: sidebar collapse landed 2026-12-25 23:11 EST
       chief cycle (below 760px; geometry tests only, real
-      resize proof owed with the #1333 retest),
-      list-header/Hidden-pill overlap at
-      very narrow widths, and an overflow menu for the top
-      buttons hidden below 520px (shortcuts/menus reach them
-      meanwhile). Overlay dialog fields have Ctrl+V but not
+      resize proof owed with the #1333 retest).
+      List-header/Hidden-pill overlap at very narrow widths
+      and the overflow menu for the top buttons hidden below
+      520px landed 2026-12-26 20:41 EST chief lane 2
+      (geometry/model tests `chief2041_*` only; real-Windows
+      resize proof at ~400/480/610px still owed with the
+      #1333 retest: overflow button + menu, header hint and
+      column labels clear of the Hidden pill). Overlay
+      dialog fields have Ctrl+V but not
       yet Ctrl+C/Ctrl+X (edit_field_key has no window).
 
 ## Chief 22:41 EST header/ODS/reserved-name proof owed (2026-12-25)
@@ -121,7 +197,7 @@ app, the testing still owed before the app can be called done.
 - Whoever integrates a batch folds that batch's backlog updates
   in (same rule as `CHANGELOG.md` / `docs/CORE_SUITE_GAPS.md` /
   `screenshots/README.md`): PR bodies carry the additions and
-  check-offs, one integrator per batch, claimed on issue #13.
+  check-offs, one integrator per batch.
 - An app is not release-done while its section has unchecked
   boxes that are runnable locally. Hard-wall boxes stay listed
   as honest remaining limits in the PR body.
@@ -6895,3 +6971,7 @@ app, the testing still owed before the app can be called done.
       threaded into series_starts with skip-ahead + COUNT credit;
       unit tests added). Real-hardware/UI proof still owed in
       the normal cycle.
+
+- Chief 1911 (2026-12-26): real FTP/SFTP server streaming download proof; 7z LZMA2 streaming archive cross-check with 7-Zip/py7zr; ZIP64 deflated-entry >4 GiB saturation + reader at >4 GiB; app archive UI adoption of streaming 7z creation (progress/cancel/temp-rename).
+
+- Chief 2011 (2026-12-26): real OpenSSH SFTP pipelined-download proof (WAN latency, short-reply server); app streaming-7z archive cross-check with external 7-Zip; real >4 GiB deflated ZIP64 expansion (metadata/offset proof only); buffered SFTP read_file short-read-as-EOF alignment decision.

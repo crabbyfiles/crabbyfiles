@@ -43,7 +43,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 // ------------------------------------------------------------------ errors
 
@@ -151,6 +151,10 @@ const SYSTEM_BUNDLE_PATHS: &[&str] = &[
 /// the skipped tally, never silently clamped into the store.
 const MAX_ROOT_DER_BYTES: usize = 64 * 1024;
 const MAX_SYSTEM_ROOTS: usize = 1024;
+/// PEM bundle read cap: system bundles run a few hundred KiB;
+/// 16 MiB is generous headroom while refusing a hostile or
+/// pathological file from being slurped whole.
+const MAX_PEM_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Where system trust roots may come from, in the order
 /// [`root_load_plan`] tries them.
@@ -283,7 +287,25 @@ impl RootStore {
                     // Explicit means authoritative: a bad path is
                     // an error, never a silent fall-through to a
                     // different trust set than the operator named.
-                    let pem = std::fs::read(path)?;
+                    // Bounded single-open read: a FIFO/device or
+                    // huge file named by the env var must refuse
+                    // promptly, not hang or slurp without limit
+                    // (a real bundle is a few hundred KiB; the cap
+                    // is generous headroom, and symlinks to a
+                    // regular bundle still load).
+                    let pem = crate::fs::read_bytes_bounded(
+                        std::path::Path::new(path),
+                        MAX_PEM_BUNDLE_BYTES,
+                        true,
+                    )?
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "CA bundle {path} exceeds {MAX_PEM_BUNDLE_BYTES} bytes; refusing"
+                            ),
+                        )
+                    })?;
                     let (store, _) = Self::from_pem_bundle(&pem);
                     if store.is_empty() {
                         return protocol(format!("no certificates parsed from {path}"));
@@ -296,7 +318,11 @@ impl RootStore {
                     Err(e) => failures.push(e.to_string()),
                 },
                 RootSource::UnixBundle(path) => {
-                    if let Ok(pem) = std::fs::read(path) {
+                    if let Ok(Some(pem)) = crate::fs::read_bytes_bounded(
+                        std::path::Path::new(path),
+                        MAX_PEM_BUNDLE_BYTES,
+                        true,
+                    ) {
                         let (store, _) = Self::from_pem_bundle(&pem);
                         if !store.is_empty() {
                             return Ok(store);
@@ -1133,6 +1159,13 @@ pub struct TlsConnectConfig {
     pub alpn: Vec<String>,
     pub roots: RootStore,
     pub timeout: Option<Duration>,
+    /// Absolute deadline bounding every operation: per-read/
+    /// write socket timeouts are refreshed to
+    /// min(timeout, remaining) before each operation, so a
+    /// drip-then-stall peer cannot block past it for the
+    /// timeout captured at connect. DNS resolution itself
+    /// cannot be capped; it is gated before it starts.
+    pub deadline: Option<Instant>,
     /// Cipher suites / groups to offer (default: everything).
     pub options: TlsClientOptions,
 }
@@ -1143,6 +1176,7 @@ impl TlsConnectConfig {
             alpn: vec!["http/1.1".to_string()],
             roots,
             timeout: Some(Duration::from_secs(30)),
+            deadline: None,
             options: TlsClientOptions::default(),
         }
     }
@@ -1150,12 +1184,82 @@ impl TlsConnectConfig {
 
 const MAX_CIPHERTEXT: usize = 16_384 + 256;
 
+/// Refresh socket timeouts to min(timeout, time left to
+/// deadline); error once the deadline has passed. Called
+/// before every read/write so the timeout in force is the
+/// remaining budget, not the connect-time capture.
+fn refresh_timeouts(
+    tcp: &TcpStream,
+    timeout: Option<Duration>,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    let effective = match (timeout, deadline) {
+        (_, Some(d)) => {
+            let remaining = d.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(TlsClientError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "tls deadline exceeded",
+                )));
+            }
+            Some(timeout.map_or(remaining, |t| t.min(remaining)))
+        }
+        (t, None) => t,
+    };
+    tcp.set_read_timeout(effective)?;
+    tcp.set_write_timeout(effective)?;
+    Ok(())
+}
+
+/// Write all of `buf`, refreshing the socket timeout to
+/// the remaining deadline before each single `write`.
+/// `TcpStream::write_all` loops on partial writes with the
+/// timeout value in force at each internal write's start,
+/// so a slow-reading peer accepting part of a record just
+/// before the deadline could stall the next internal write
+/// for the whole refreshed-at-start value past it — the
+/// write-side twin of drip-then-stall reads.
+fn write_all_deadline(
+    tcp: &TcpStream,
+    timeout: Option<Duration>,
+    deadline: Option<Instant>,
+    mut buf: &[u8],
+) -> Result<()> {
+    while !buf.is_empty() {
+        refresh_timeouts(tcp, timeout, deadline)?;
+        match (&*tcp).write(buf) {
+            Ok(0) => {
+                return Err(TlsClientError::Io(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole tls record",
+                )))
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(TlsClientError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
 /// Read one record. `Ok(None)` is a clean TCP EOF at a record boundary.
-fn read_record(tcp: &mut TcpStream) -> Result<Option<(u8, Vec<u8>, [u8; 5])>> {
+fn read_record(
+    tcp: &mut TcpStream,
+    timeout: Option<Duration>,
+    deadline: Option<Instant>,
+) -> Result<Option<(u8, Vec<u8>, [u8; 5])>> {
     let mut header = [0u8; 5];
     let mut read = 0;
     while read < 5 {
-        match tcp.read(&mut header[read..])? {
+        refresh_timeouts(tcp, timeout, deadline)?;
+        let n = match tcp.read(&mut header[read..]) {
+            Ok(n) => n,
+            // read_exact retried Interrupted internally;
+            // the manual loop must too.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(TlsClientError::Io(e)),
+        };
+        match n {
             0 => {
                 if read == 0 {
                     return Ok(None);
@@ -1178,15 +1282,32 @@ fn read_record(tcp: &mut TcpStream) -> Result<Option<(u8, Vec<u8>, [u8; 5])>> {
         return protocol(format!("record length {len} exceeds limit"));
     }
     let mut fragment = vec![0u8; len];
-    tcp.read_exact(&mut fragment)?;
+    // Manual loop (not read_exact) so the timeout refreshes
+    // per read: drip-then-stall inside a fragment is bounded
+    // by the remaining deadline, not the connect-time value.
+    let mut filled = 0;
+    while filled < len {
+        refresh_timeouts(tcp, timeout, deadline)?;
+        let n = match tcp.read(&mut fragment[filled..]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(TlsClientError::Io(e)),
+        };
+        match n {
+            0 => {
+                return Err(TlsClientError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "eof inside tls record fragment",
+                )))
+            }
+            n => filled += n,
+        }
+    }
     Ok(Some((header[0], fragment, header)))
 }
 
 fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    crate::time::now_unix()
 }
 
 fn is_ip_literal(host: &str) -> bool {
@@ -1214,6 +1335,8 @@ pub struct TlsStream {
     received_close_notify: bool,
     sent_close_notify: bool,
     eof: bool,
+    op_timeout: Option<Duration>,
+    deadline: Option<Instant>,
 }
 
 impl fmt::Debug for TlsStream {
@@ -1230,10 +1353,37 @@ impl TlsStream {
     /// Resolve, TCP-connect, and handshake with `host` (used for SNI
     /// and hostname verification; SNI is omitted for IP literals).
     pub fn connect(host: &str, port: u16, config: &TlsConnectConfig) -> Result<Self> {
-        let timeout = config.timeout.unwrap_or(Duration::from_secs(30));
+        // Gate before resolving: the resolver call itself
+        // cannot be capped by a socket timeout, so a slow
+        // resolver can overshoot the deadline (documented
+        // limit); everything after it is refreshed per op.
+        if let Some(d) = config.deadline {
+            if Instant::now() >= d {
+                return Err(TlsClientError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "tls deadline exceeded",
+                )));
+            }
+        }
         let mut last_err: Option<io::Error> = None;
         let mut tcp = None;
         for addr in (host, port).to_socket_addrs()? {
+            let timeout = match config.deadline {
+                Some(d) => {
+                    let remaining = d.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(TlsClientError::Io(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "tls deadline exceeded",
+                        )));
+                    }
+                    config
+                        .timeout
+                        .unwrap_or(Duration::from_secs(30))
+                        .min(remaining)
+                }
+                None => config.timeout.unwrap_or(Duration::from_secs(30)),
+            };
             match TcpStream::connect_timeout(&addr, timeout) {
                 Ok(stream) => {
                     tcp = Some(stream);
@@ -1258,8 +1408,7 @@ impl TlsStream {
         server_name: &str,
         config: &TlsConnectConfig,
     ) -> Result<Self> {
-        tcp.set_read_timeout(config.timeout)?;
-        tcp.set_write_timeout(config.timeout)?;
+        refresh_timeouts(&tcp, config.timeout, config.deadline)?;
         let _ = tcp.set_nodelay(true);
         handshake(tcp, server_name, config)
     }
@@ -1309,11 +1458,11 @@ impl TlsStream {
         if self.tx.sequence().saturating_add(1) >= self.suite.confidentiality_limit() {
             let update = encode_handshake(handshake_type::KEY_UPDATE, &[0]);
             let record = self.tx.encrypt(content_type::HANDSHAKE, &update)?;
-            self.tcp.write_all(&record)?;
+            write_all_deadline(&self.tcp, self.op_timeout, self.deadline, &record)?;
             self.rotate_tx();
         }
         let record = self.tx.encrypt(inner_type, plaintext)?;
-        self.tcp.write_all(&record)?;
+        write_all_deadline(&self.tcp, self.op_timeout, self.deadline, &record)?;
         Ok(())
     }
 
@@ -1398,7 +1547,9 @@ impl TlsStream {
     /// Read and process one record into `plain`; false means EOF.
     fn fill(&mut self) -> Result<bool> {
         loop {
-            let Some((record_type, fragment, header)) = read_record(&mut self.tcp)? else {
+            let Some((record_type, fragment, header)) =
+                read_record(&mut self.tcp, self.op_timeout, self.deadline)?
+            else {
                 self.eof = true;
                 return Ok(false);
             };
@@ -1677,14 +1828,21 @@ fn handshake(
         Some(server_name.to_string())
     };
     let mut client = TlsClient::with_options(sni, config.alpn.clone(), config.options.clone())?;
-    tcp.write_all(&client.client_hello_record()?)?;
+    write_all_deadline(
+        &tcp,
+        config.timeout,
+        config.deadline,
+        &client.client_hello_record()?,
+    )?;
     tcp.flush()?;
 
     // --- ServerHello (plaintext handshake records; CCS may precede it)
     let mut hs_buf: Vec<u8> = Vec::new();
     let schedule: KeySchedule;
     loop {
-        let Some((record_type, fragment, _)) = read_record(&mut tcp)? else {
+        let Some((record_type, fragment, _)) =
+            read_record(&mut tcp, config.timeout, config.deadline)?
+        else {
             return protocol("eof before ServerHello");
         };
         match record_type {
@@ -1721,7 +1879,7 @@ fn handshake(
                         // middlebox-compat CCS may precede the real
                         // ServerHello; the loop skips it) and keep
                         // reading.
-                        tcp.write_all(&record)?;
+                        write_all_deadline(&tcp, config.timeout, config.deadline, &record)?;
                         tcp.flush()?;
                     }
                 }
@@ -1754,7 +1912,11 @@ fn handshake(
         ($alert:expr, $err:expr) => {{
             let record = tx.encrypt(content_type::ALERT, &[2, $alert]);
             if let Ok(record) = record {
-                let _ = tcp.write_all(&record);
+                // Best-effort, but deadline-bounded: past
+                // the deadline the helper errors before
+                // writing instead of blocking on the
+                // last-refreshed timeout.
+                let _ = write_all_deadline(&tcp, config.timeout, config.deadline, &record);
                 let _ = tcp.flush();
             }
             return Err($err);
@@ -1762,7 +1924,9 @@ fn handshake(
     }
 
     while expect != Expect::Done {
-        let Some((record_type, fragment, header)) = read_record(&mut tcp)? else {
+        let Some((record_type, fragment, header)) =
+            read_record(&mut tcp, config.timeout, config.deadline)?
+        else {
             return protocol("eof during handshake flight");
         };
         match record_type {
@@ -1937,7 +2101,7 @@ fn handshake(
 
     // Middlebox-compat CCS, then our Finished under handshake keys.
     let ccs = encode_record(content_type::CHANGE_CIPHER_SPEC, &[1])?;
-    tcp.write_all(&ccs)?;
+    write_all_deadline(&tcp, config.timeout, config.deadline, &ccs)?;
     let verify_data = finished_verify_data(
         suite,
         &schedule.client_handshake_traffic_secret,
@@ -1945,7 +2109,7 @@ fn handshake(
     );
     let finished = encode_handshake(handshake_type::FINISHED, &verify_data);
     let record = tx.encrypt(content_type::HANDSHAKE, &finished)?;
-    tcp.write_all(&record)?;
+    write_all_deadline(&tcp, config.timeout, config.deadline, &record)?;
     tcp.flush()?;
 
     Ok(TlsStream {
@@ -1965,6 +2129,8 @@ fn handshake(
         server_name: server_name.to_string(),
         received_close_notify: false,
         sent_close_notify: false,
+        op_timeout: config.timeout,
+        deadline: config.deadline,
         eof: false,
     })
 }

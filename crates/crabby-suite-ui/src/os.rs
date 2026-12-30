@@ -129,20 +129,57 @@ pub struct OsTokens {
     pub danger: Color,
 }
 
+/// Black or white, whichever contrasts better on `bg`
+/// (composited over `surface` when translucent).
+fn black_or_white_ink(bg: Color, surface: Color) -> Color {
+    let lum = |c: Color| {
+        let f = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+    };
+    let a = bg.a as f32 / 255.0;
+    let mix = |x: u8, y: u8| (x as f32 * a + y as f32 * (1.0 - a)).round() as u8;
+    let eff = Color::rgb(
+        mix(bg.r, surface.r),
+        mix(bg.g, surface.g),
+        mix(bg.b, surface.b),
+    );
+    let l = lum(eff);
+    let vs_black = (l + 0.05) / 0.05;
+    let vs_white = 1.05 / (l + 0.05);
+    if vs_black >= vs_white {
+        Color::BLACK
+    } else {
+        Color::WHITE
+    }
+}
+
+/// Scale a nominal alpha by the accent's own alpha, so a
+/// transparent accent does not mint visible washes.
+fn scaled_alpha(accent: Color, nominal: u8) -> u8 {
+    (nominal as u16 * accent.a as u16 / 255) as u8
+}
+
 pub fn tokens(kind: ThemeKind, accent: Color) -> OsTokens {
-    match kind {
+    let mut tok = match kind {
         ThemeKind::Light => OsTokens {
             kind,
             accent,
-            accent_soft: accent.with_alpha(34),
-            on_accent: Color::WHITE,
+            accent_soft: accent.with_alpha(scaled_alpha(accent, 34)),
+            on_accent: Color::WHITE, // replaced below
             accent_ink: Color::WHITE,
             surface0: hex(0xf3f3f3),
             surface1: hex(0xf9f9f9),
             surface2: Color::WHITE,
             surface3: Color::WHITE,
             hover: Color::BLACK.with_alpha(14),
-            selected: accent.with_alpha(38),
+            selected: accent.with_alpha(scaled_alpha(accent, 38)),
             stroke: Color::BLACK.with_alpha(28),
             stroke_strong: Color::BLACK.with_alpha(52),
             text: hex(0x1b1b1b),
@@ -156,15 +193,15 @@ pub fn tokens(kind: ThemeKind, accent: Color) -> OsTokens {
         ThemeKind::Dark => OsTokens {
             kind,
             accent,
-            accent_soft: accent.with_alpha(46),
-            on_accent: Color::WHITE,
+            accent_soft: accent.with_alpha(scaled_alpha(accent, 46)),
+            on_accent: Color::WHITE, // replaced below
             accent_ink: Color::WHITE,
             surface0: hex(0x202020),
             surface1: hex(0x2b2b2b),
             surface2: hex(0x2d2d2d),
             surface3: hex(0x383838),
             hover: Color::WHITE.with_alpha(20),
-            selected: accent.with_alpha(56),
+            selected: accent.with_alpha(scaled_alpha(accent, 56)),
             stroke: Color::WHITE.with_alpha(30),
             stroke_strong: Color::WHITE.with_alpha(58),
             text: hex(0xffffff),
@@ -178,15 +215,15 @@ pub fn tokens(kind: ThemeKind, accent: Color) -> OsTokens {
         ThemeKind::Glass => OsTokens {
             kind,
             accent,
-            accent_soft: accent.with_alpha(64),
-            on_accent: Color::WHITE,
+            accent_soft: accent.with_alpha(scaled_alpha(accent, 64)),
+            on_accent: Color::WHITE, // replaced below
             accent_ink: Color::WHITE,
             surface0: Color::rgb(0x20, 0x20, 0x20).with_alpha(150),
             surface1: Color::rgb(0x28, 0x28, 0x28).with_alpha(168),
             surface2: Color::WHITE.with_alpha(30),
             surface3: Color::WHITE.with_alpha(46),
             hover: Color::WHITE.with_alpha(34),
-            selected: accent.with_alpha(84),
+            selected: accent.with_alpha(scaled_alpha(accent, 84)),
             stroke: Color::WHITE.with_alpha(64),
             stroke_strong: Color::WHITE.with_alpha(104),
             text: hex(0xffffff),
@@ -197,7 +234,12 @@ pub fn tokens(kind: ThemeKind, accent: Color) -> OsTokens {
             shadow: Color::BLACK.with_alpha(150),
             danger: hex(0xe81123),
         },
-    }
+    };
+    // on_accent is contrast-chosen, not always white: white
+    // on the crab/shell accents is 3.1-4.2:1, under AA.
+    tok.on_accent = black_or_white_ink(accent, tok.surface0);
+    tok.accent_ink = tok.on_accent;
+    tok
 }
 
 impl OsTokens {
@@ -228,6 +270,15 @@ impl OsTokens {
 /// decides how light the scene is, so Light finally gets a light
 /// desktop instead of the same dark navy.
 pub fn draw_wallpaper(p: &mut Painter, rect: Rect, tok: &OsTokens, variant: &str) {
+    if !rect.width().is_finite()
+        || !rect.height().is_finite()
+        || rect.width() <= 0.0
+        || rect.height() <= 0.0
+        || !rect.x().is_finite()
+        || !rect.y().is_finite()
+    {
+        return;
+    }
     let (top, mid, bottom, glow_a, glow_b) = wallpaper_stops(tok, variant);
     // Multi-stop vertical gradient in fine bands (fast span fills).
     let bands = 72;
@@ -391,6 +442,14 @@ fn soft_glow(p: &mut Painter, c: Point, radius: f32, color: Color) {
 /// Acrylic surface: backdrop-blurred tint, 1px stroke and a top
 /// highlight edge — the taskbar/Start/flyout material.
 pub fn draw_acrylic(p: &mut Painter, r: Rect, radius: f32, tok: &OsTokens, strong: bool) {
+    if !r.width().is_finite() || !r.height().is_finite() || r.width() <= 0.0 || r.height() <= 0.0 {
+        return;
+    }
+    let radius = if radius.is_finite() {
+        radius.clamp(0.0, (r.width().min(r.height()) / 2.0).max(0.0))
+    } else {
+        0.0
+    };
     let tint = if strong {
         tok.acrylic_strong
     } else {
@@ -447,9 +506,14 @@ pub fn draw_card(p: &mut Painter, r: Rect, tok: &OsTokens, hover: bool, selected
         if selected { 1.6 } else { 1.0 },
         if selected { tok.accent } else { tok.stroke },
     );
-    if selected {
+    if selected && r.height() > 20.0 && r.width() > 0.0 {
         p.rounded_rect(
-            Rect::new(r.x(), r.y() + 10.0, 3.5, r.height() - 20.0),
+            Rect::new(
+                r.x(),
+                r.y() + 10.0,
+                3.5f32.min(r.width()),
+                r.height() - 20.0,
+            ),
             1.75,
             tok.accent,
         );
@@ -478,7 +542,15 @@ pub fn window_button_rects(win: Rect) -> [(WindowButton, Rect); 3] {
     // three full buttons they shrink to thirds instead of
     // starting left of the window over neighbouring content,
     // and hostile geometry yields finite empty rects.
-    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    // Clamp magnitude too: finite 3e38 components overflowed
+    // right() to inf, minting infinite button x.
+    let finite = |v: f32| {
+        if v.is_finite() {
+            v.clamp(-1_000_000.0, 1_000_000.0)
+        } else {
+            0.0
+        }
+    };
     let win = Rect::new(
         finite(win.x()),
         finite(win.y()),
@@ -637,7 +709,13 @@ pub fn draw_window_chrome(
     // Content starts below the title bar but never below the
     // window itself (short/hostile windows), and the returned
     // rect is always finite with non-negative size.
-    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let finite = |v: f32| {
+        if v.is_finite() {
+            v.clamp(-1_000_000.0, 1_000_000.0)
+        } else {
+            0.0
+        }
+    };
     let win_h = finite(win.height()).max(0.0);
     let title_eff = title_h.min(win_h);
     Rect::new(
@@ -712,6 +790,13 @@ pub fn draw_window_buttons(
 /// window would snap to, with the quadrant picker dots. Drawn
 /// while dragging toward a screen edge (feasible, cheap).
 pub fn draw_snap_hint(p: &mut Painter, area: Rect, tok: &OsTokens) {
+    if !area.width().is_finite()
+        || !area.height().is_finite()
+        || area.width() <= 20.0
+        || area.height() <= 20.0
+    {
+        return;
+    }
     let inset = Rect::new(
         area.x() + 10.0,
         area.y() + 10.0,
@@ -721,7 +806,11 @@ pub fn draw_snap_hint(p: &mut Painter, area: Rect, tok: &OsTokens) {
     let m = crate::density::metrics();
     p.rounded_rect(inset, m.radius_lg, tok.accent.with_alpha(36));
     p.border(inset, m.radius_lg, 1.6, tok.accent.with_alpha(190));
-    // Quadrant picker.
+    // Quadrant picker (only where it fits inside the hint;
+    // the fixed 104x40 picker spilled from small areas).
+    if inset.width() < 124.0 || inset.height() < 72.0 {
+        return;
+    }
     let picker = Rect::new(inset.center().x - 52.0, inset.y() + 16.0, 104.0, 40.0);
     draw_acrylic(p, picker, m.radius_md, tok, true);
     for i in 0..4 {
@@ -755,6 +844,9 @@ pub enum TrayGlyph {
 
 /// Vector tray/status glyph centred at `c`, `s` = half-size.
 pub fn draw_tray_glyph(p: &mut Painter, glyph: TrayGlyph, c: Point, s: f32, color: Color) {
+    if !s.is_finite() || s <= 0.0 || !c.x.is_finite() || !c.y.is_finite() {
+        return;
+    }
     let w = (s * 0.16).max(1.3);
     match glyph {
         TrayGlyph::Wifi => {
@@ -974,8 +1066,21 @@ mod tests {
     fn on_accent_is_canonical_and_accent_ink_aliases_it() {
         for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
             let tok = default_tokens(kind);
-            assert_eq!(tok.on_accent, Color::WHITE, "{kind:?}");
+            // Contrast-chosen (proof2211): white on crab
+            // orange is 3.21:1, under AA; black clears it.
+            assert_eq!(tok.on_accent, Color::BLACK, "{kind:?}");
             assert_eq!(tok.accent_ink, tok.on_accent, "{kind:?}");
+            assert!(tok.on_accent.contrast_ratio(tok.accent) >= 4.5, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn proof2211_tokens_alpha_and_huge_geometry() {
+        let tok = tokens(ThemeKind::Light, Color::rgba(255, 0, 0, 0));
+        assert_eq!(tok.accent_soft.a, 0);
+        assert_eq!(tok.selected.a, 0);
+        for (_, r) in window_button_rects(Rect::new(3e38, 3e38, 3e38, 3e38)) {
+            assert!(r.x().is_finite() && r.width().is_finite(), "{r:?}");
         }
     }
 

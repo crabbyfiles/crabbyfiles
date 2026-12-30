@@ -130,21 +130,7 @@ impl Date {
 
     /// Days since 1970-01-01 (Howard Hinnant's civil algorithm).
     pub fn to_days(self) -> i64 {
-        let y = if self.month <= 2 {
-            self.year as i64 - 1
-        } else {
-            self.year as i64
-        };
-        let era = if y >= 0 { y } else { y - 399 } / 400;
-        let yoe = y - era * 400;
-        let mp = if self.month > 2 {
-            self.month as i64 - 3
-        } else {
-            self.month as i64 + 9
-        };
-        let doy = (153 * mp + 2) / 5 + self.day as i64 - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era * 146_097 + doe - 719_468
+        foundation::time::days_from_civil(i64::from(self.year), self.month, self.day)
     }
 
     /// Signed days from `self` to `other` (positive = other is
@@ -158,23 +144,8 @@ impl Date {
     }
 }
 
-fn is_leap(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-}
-
 fn days_in_month(year: i32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
+    foundation::time::days_in_month(i64::from(year), month)
 }
 
 /// One parsed marker.
@@ -315,14 +286,7 @@ impl AnnotationReport {
 }
 
 fn truncate_bytes(s: &str, cap: usize) -> String {
-    if s.len() <= cap {
-        return s.to_string();
-    }
-    let mut end = cap;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_string()
+    foundation::text::truncate_bytes_string(s, cap)
 }
 
 /// Earliest byte end of any comment opener in `line`, or

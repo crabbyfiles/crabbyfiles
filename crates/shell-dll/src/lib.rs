@@ -159,9 +159,13 @@ const HEAVY_DECODE_BYTES: u64 = MAX_PEAK_BYTES / 2;
 const MAX_GATE_BYPASS: usize = 8;
 /// Waiters per gate. Every waiter already holds its stream
 /// buffer (<=32 MiB, read by the platform before calling
-/// us), and there are two gates, so the queue cap is also
-/// the resident-buffer bound: (2 active + 4 waiting) per
-/// gate pins at most ~12 stream buffers in-system. Callers
+/// us), and there are two gates, so the queue cap bounds
+/// in-system stream buffers at (2 active + 4 waiting) per
+/// gate. Honest limit: those waiter buffers sit *beside*
+/// the active decode peak, and caller threads that have
+/// read a stream but not yet reached a gate are bounded
+/// only by the host's own thread count -- the gate bounds
+/// decoder work, not total resident stream bytes. Callers
 /// past the cap fail immediately and Explorer falls back.
 const MAX_DECODE_WAITERS: usize = 4;
 /// Light decodes allowed to bypass a queued heavy head
@@ -192,7 +196,7 @@ struct DecodeSlots {
     /// Weights of queued tickets (at most MAX_DECODE_WAITERS
     /// entries), so admission can tell whether the head
     /// ticket can run in the free slots at all.
-    queued_weights: Vec<(u64, usize)>,
+    queued_weights: Vec<(u64, usize, Instant)>,
     /// Light bypasses already granted past the current head.
     head_bypasses: usize,
 }
@@ -295,10 +299,11 @@ impl DecodePermit {
         // reserve panic leaves the gate consistent).
         let reserve = slots.waiting + 1;
         slots.finished.reserve(reserve);
+        slots.queued_weights.reserve(reserve);
         let ticket = slots.next_ticket;
         slots.next_ticket = slots.next_ticket.wrapping_add(1);
         slots.waiting += 1;
-        slots.queued_weights.push((ticket, weight));
+        slots.queued_weights.push((ticket, weight, Instant::now()));
         loop {
             // Slot check before the deadline check: a slot freed
             // at the deadline instant is taken, not refused.
@@ -324,15 +329,23 @@ impl DecodePermit {
             // must not idle them: queued lights that do fit
             // may bypass, bounded per head (see
             // MAX_HEAVY_HEAD_BYPASS).
-            let head_weight = slots
+            let (head_weight, head_waited) = slots
                 .queued_weights
                 .iter()
-                .find(|(t, _)| *t == slots.head_ticket)
-                .map_or(1, |(_, w)| *w);
+                .find(|(t, _, _)| *t == slots.head_ticket)
+                .map_or((1, Duration::ZERO), |(_, w, at)| (*w, at.elapsed()));
+            // Time-aware bypass: count alone let four slow
+            // light decodes consume the heavy head's whole
+            // wait deadline, and each new heavy head granted
+            // a fresh set, starving heavies indefinitely
+            // under a steady light stream. Bypass only while
+            // the head is young; after half its deadline the
+            // slots drain toward it.
             let heavy_head_bypass = rank > 0
                 && head_weight > free_slots
                 && weight <= free_slots
-                && slots.head_bypasses < MAX_HEAVY_HEAD_BYPASS;
+                && slots.head_bypasses < MAX_HEAVY_HEAD_BYPASS
+                && head_waited < DECODE_WAIT / 2;
             if (rank < free_slots as u64
                 && weight as u64 <= free_slots as u64 - rank
                 && (rank == 0 || slots.finished.len() < MAX_GATE_BYPASS))
@@ -343,7 +356,7 @@ impl DecodePermit {
                 }
                 slots.active_weight += weight;
                 slots.waiting -= 1;
-                slots.queued_weights.retain(|(t, _)| *t != ticket);
+                slots.queued_weights.retain(|(t, _, _)| *t != ticket);
                 slots.finish(ticket);
                 // Wake the new head if a slot remains; notify_all
                 // because notify_one could wake a non-head waiter
@@ -353,7 +366,7 @@ impl DecodePermit {
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 slots.waiting -= 1;
-                slots.queued_weights.retain(|(t, _)| *t != ticket);
+                slots.queued_weights.retain(|(t, _, _)| *t != ticket);
                 slots.finish(ticket);
                 // A non-head timeout can make a later ticket
                 // eligible (its rank drops); wake everyone,
@@ -687,9 +700,22 @@ fn jpeg_peak(data: &[u8]) -> Option<u64> {
                         if known {
                             charge = sum;
                         }
+                        let ss = data.get(pos + 3 + 2 * usize::from(ns)).copied();
+                        let se = data.get(pos + 3 + 2 * usize::from(ns) + 1).copied();
                         if let Some(&ahal) = data.get(pos + 3 + 2 * usize::from(ns) + 2) {
                             if ahal >> 4 > 0 {
-                                charge = charge.saturating_mul(4);
+                                // Refinement walks every
+                                // coefficient in the band per
+                                // block (EOB-run path included),
+                                // so charge by band width, not a
+                                // flat 4x: a 1-63 band at 13
+                                // refinement steps was ~16x
+                                // undercharged.
+                                let band = match (ss, se) {
+                                    (Some(ss), Some(se)) if se >= ss => u64::from(se - ss) + 1,
+                                    _ => 63,
+                                };
+                                charge = charge.saturating_mul(band.div_ceil(4).max(4));
                             }
                         }
                     }
@@ -737,21 +763,23 @@ fn jpeg_peak(data: &[u8]) -> Option<u64> {
 /// refuses those too, but only after copying the partial
 /// payload, so the payload count is returned either way
 /// and must be charged) and the payload bytes seen.
-fn gif_skip_sub_blocks(data: &[u8], mut pos: usize) -> (Option<usize>, u64) {
+fn gif_skip_sub_blocks(data: &[u8], mut pos: usize) -> (Option<usize>, u64, u64) {
     let mut payload: u64 = 0;
+    let mut sub_blocks: u64 = 0;
     loop {
         let Some(&len_byte) = data.get(pos) else {
-            return (None, payload);
+            return (None, payload, sub_blocks);
         };
         let len = usize::from(len_byte);
         pos += 1;
         if len == 0 {
-            return (Some(pos), payload);
+            return (Some(pos), payload, sub_blocks);
         }
         payload += len as u64;
+        sub_blocks += 1;
         match pos.checked_add(len) {
             Some(next) if next <= data.len() => pos = next,
-            _ => return (None, payload),
+            _ => return (None, payload, sub_blocks),
         }
     }
 }
@@ -903,6 +931,14 @@ fn gif_peak(data: &[u8], canvas_pixels: u64) -> Option<u64> {
     // at min_code_size 8 mint ~20M allocations inside the
     // composited-pixel cap.
     let mut reset_work: u64 = 0;
+    // Aggregate copied-extension sub-blocks and LZW codes:
+    // the decoder heap-allocates one Vec per copied
+    // sub-block (app/plain-text) and clones a Vec per LZW
+    // code, so per-extension/per-frame caps alone let a
+    // 32 MiB stream mint tens of millions of allocations
+    // while classifying light.
+    let mut copied_sub_blocks: u64 = 0;
+    let mut total_codes: u64 = 0;
     // Peak bytes for a moment holding `rasters` canvas-sized
     // buffers plus the LZW index plane and a payload copy.
     // The decoder's compressed-payload copy stays live
@@ -912,7 +948,9 @@ fn gif_peak(data: &[u8], canvas_pixels: u64) -> Option<u64> {
         // LZW dictionary entries (sum of entry lengths plus
         // Vec capacity slack) live beside the index plane;
         // a fixed allowance covers the bounded table.
-        let dict = if rect > 0 { 8 * 1024 * 1024 } else { 0 };
+        // Entry lengths sum to ~8.4 MiB and clone+push
+        // growth leaves capacities near 2x length.
+        let dict = if rect > 0 { 20 * 1024 * 1024 } else { 0 };
         canvas_pixels
             .checked_mul(rasters)
             .and_then(|px| px.checked_mul(4))
@@ -953,13 +991,26 @@ fn gif_peak(data: &[u8], canvas_pixels: u64) -> Option<u64> {
                 // overhead) charges to peak like a frame
                 // payload; a 26 MiB comment/application block
                 // beside an at-cap canvas otherwise passed.
-                let (next, payload) = gif_skip_sub_blocks(data, pos + 2);
-                // Per-sub-block Vec overhead is ~24 bytes per
-                // <=255 payload bytes; charge payload/8. A
-                // truncated chain still copied its partial
-                // payload in the decoder, so charge it before
-                // deferring.
-                let ext_charge = payload + payload / 8;
+                let (next, payload, sub_blocks) = gif_skip_sub_blocks(data, pos + 2);
+                // Label-aware: comments (0xFE) are skipped
+                // without copying and graphic control (0xF9)
+                // is a fixed 4-byte block, so charging their
+                // payload false-refused valid files at the
+                // peak boundary. Application (0xFF) and
+                // plain-text (0x01) payloads are copied into
+                // per-sub-block Vecs: charge payload plus
+                // Vec overhead, and cap the aggregate copied
+                // sub-block count (allocation churn).
+                let label = data.get(pos + 1).copied().unwrap_or(0);
+                let ext_charge = if matches!(label, 0xFF | 0x01) {
+                    copied_sub_blocks = copied_sub_blocks.saturating_add(sub_blocks);
+                    if copied_sub_blocks > 65_536 {
+                        return None;
+                    }
+                    payload + payload / 8 + sub_blocks.saturating_mul(24)
+                } else {
+                    0
+                };
                 let rasters = frames + 1 + u64::from(prev_saved);
                 match peak_bytes(rasters, 0, ext_charge) {
                     Some(n) if n <= MAX_PEAK_BYTES => peak = peak.max(n),
@@ -1035,6 +1086,10 @@ fn gif_peak(data: &[u8], canvas_pixels: u64) -> Option<u64> {
                     p += usize::from(len);
                 }
                 if let Some(b) = &budget {
+                    total_codes = total_codes.saturating_add(b.codes);
+                    if total_codes > 16_000_000 {
+                        return None;
+                    }
                     reset_work = reset_work
                         .saturating_add((b.clears + 1).saturating_mul(1u64 << min_code_size));
                     if reset_work > 8_000_000 {
@@ -1045,7 +1100,7 @@ fn gif_peak(data: &[u8], canvas_pixels: u64) -> Option<u64> {
                 // a growing Vec before discovering truncation,
                 // so partial payloads charge too, with the
                 // growth transient (old + new capacity).
-                max_payload_bytes = max_payload_bytes.max(payload_bytes + payload_bytes / 2);
+                max_payload_bytes = max_payload_bytes.max(payload_bytes.saturating_mul(2));
                 if truncated {
                     return match peak_bytes(rasters, max_rect_pixels, max_payload_bytes) {
                         Some(n) if n <= MAX_PEAK_BYTES => Some(peak.max(n)),
@@ -1101,9 +1156,12 @@ fn webp_inner_dimensions(kind: &[u8], payload: &[u8]) -> Option<(u64, u64)> {
 /// the remaining stream is scanned for a long run of that
 /// pattern's byte cycle: seven pattern bytes cannot occur
 /// in legitimate entropy data, and capping the run caps
-/// hidden repeats at a handful of raster walks. (Repeated
-/// predictor/cross-color transforms, each carrying a real
-/// subimage, remain a decoder-side residual.) When the
+/// hidden repeats at a handful of raster walks. Repeated
+/// predictor/cross-color/color-index transforms are
+/// bit-periodic (zero-bit subimages), so the remaining
+/// stream is also scanned for a long non-constant periodic
+/// run at any period 12..=160 bits; the decoder-side
+/// duplicate-transform cap remains the real fix. When the
 /// prefix parses to completion, the cache/meta header bits
 /// are parsed exactly and only a present meta subimage is
 /// charged. Truncated prefixes defer to the decoder with
@@ -1117,6 +1175,11 @@ struct Vp8lPrefix {
     /// header charges its exact tile instead.
     charge_units: u64,
     meta_tile: Option<u64>,
+    /// Color-cache bits when the prefix parsed far enough
+    /// to read them exactly (meta header reached); `None`
+    /// when a transform subimage hides them, in which
+    /// case the meta-group charge assumes the maximum.
+    cache_bits: Option<u32>,
 }
 
 /// Long run of the subtract-green entry pattern in
@@ -1146,11 +1209,121 @@ fn subtract_green_run(stream: &[u8], from: usize) -> bool {
     false
 }
 
-fn vp8l_prefix(stream: &[u8], headerless: bool) -> Vp8lPrefix {
+/// Long non-constant periodic run in the first 64 KiB of
+/// `stream[from..]`, at any bit period 12..=160. Repeated
+/// predictor/cross-color/color-index transforms (each with
+/// a zero-bit-per-pixel subimage, ~27 bits total) and
+/// interleaved subtract-green floods are exactly periodic
+/// bit patterns the decoder retains/walks per repeat --
+/// 200k predictor repeats retain ~781 MiB on a 4000x4000
+/// canvas while charging as light. Legitimate entropy data
+/// is not bit-periodic over 1024+ bits; constant runs
+/// (flat-image zero-bit entropy) are exempt, since a zero
+/// bit there ends the transform list instead of repeating
+/// it. Word-parallel: ~150 periods x 8K words.
+fn periodic_transform_flood(stream: &[u8], from: usize) -> bool {
+    let data = stream.get(from..).unwrap_or(&[]);
+    let data = &data[..data.len().min(16 * 1024)];
+    if data.len() < 256 {
+        return false;
+    }
+    // Little-endian bit words: bit i is (words[i/64] >> i%64).
+    let mut words = vec![0u64; data.len().div_ceil(8)];
+    for (i, chunk) in data.chunks(8).enumerate() {
+        let mut buf = [0u8; 8];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        words[i] = u64::from_le_bytes(buf);
+    }
+    for period in 12..=160usize {
+        let word_shift = period / 64;
+        let bit_shift = (period % 64) as u32;
+        // Current suffix run of matched bits, and whether
+        // the original bits *inside that run* contain a
+        // one / a zero. Only run bits may be counted: a
+        // boundary word holding e.g. 0xFF before a long
+        // zero run must not make the constant zero run
+        // look non-constant (0xFF + 4095 zero bytes is
+        // flat entropy, not a transform flood).
+        let mut run = 0usize;
+        let mut run_has_one = false;
+        let mut run_has_zero = false;
+        for i in word_shift..words.len() {
+            let shifted = if bit_shift == 0 {
+                words[i - word_shift]
+            } else if i - word_shift == 0 {
+                words[0] << bit_shift
+            } else {
+                (words[i - word_shift] << bit_shift)
+                    | (words[i - word_shift - 1] >> (64 - bit_shift))
+            };
+            // Bit j of `matched` compares original bits
+            // i*64+j and i*64+j-period. The first `period`
+            // bits overall have no predecessor; mask them
+            // in the first compared word.
+            let mut matched = !(words[i] ^ shifted);
+            if i == word_shift && bit_shift != 0 {
+                matched &= u64::MAX << bit_shift;
+            }
+            if matched == u64::MAX {
+                run += 64;
+                run_has_one |= words[i] != 0;
+                run_has_zero |= words[i] != u64::MAX;
+                if run >= 1024 && run_has_one && run_has_zero {
+                    return true;
+                }
+                continue;
+            }
+            // Partial word: the run may span the previous
+            // suffix plus the leading matched bits here.
+            // Only those leading bits of this word join
+            // the run, so mask before judging constancy.
+            let leading = matched.trailing_ones() as usize;
+            if leading > 0 && run + leading >= 1024 {
+                let mask = if leading >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << leading) - 1
+                };
+                let bits = words[i] & mask;
+                if (run_has_one || bits != 0) && (run_has_zero || bits != mask) {
+                    return true;
+                }
+            }
+            // New suffix run: the trailing matched bits,
+            // judged on those bits alone.
+            let trailing = matched.leading_ones() as usize;
+            run = trailing;
+            if trailing > 0 {
+                let mask = u64::MAX << (64 - trailing);
+                let bits = words[i] & mask;
+                run_has_one = bits != 0;
+                run_has_zero = bits != mask;
+            } else {
+                run_has_one = false;
+                run_has_zero = false;
+            }
+        }
+    }
+    false
+}
+
+/// Aggregate bytes `periodic_transform_flood` may scan
+/// across every VP8L/ALPH chunk in one file. The scan is
+/// ~19 word-ops per scanned byte (149 periods), and its
+/// 16 KiB window resets per chunk, so a 32 MiB RIFF of
+/// ~2,000 minimum transform-bearing VP8L chunks forced
+/// ~625M iterations in the sniff phase while every
+/// memory charge stayed under the ceiling. Exhaustion
+/// refuses (subtract_repeat) rather than skipping the
+/// scan, which would reopen the flood bypass.
+const MAX_PERIODIC_SCAN_BYTES: u64 = 2 * 1024 * 1024;
+
+fn vp8l_prefix(stream: &[u8], headerless: bool, scan_budget: &std::cell::Cell<u64>) -> Vp8lPrefix {
     let none = Vp8lPrefix {
         subtract_repeat: false,
         charge_units: 0,
         meta_tile: None,
+        cache_bits: None,
     };
     let mut bit_pos = if headerless { 0 } else { 40 };
     let mut read = |n: u32| -> Option<u32> {
@@ -1181,8 +1354,16 @@ fn vp8l_prefix(stream: &[u8], headerless: bool) -> Vp8lPrefix {
                 Some(kind) => {
                     // Unparseable subimage follows; scan the
                     // rest of the stream for a hidden
-                    // subtract-green flood behind it.
-                    if subtract_green_run(stream, bit_pos / 8) {
+                    // subtract-green flood behind it. Charge
+                    // the periodic scan's window against the
+                    // per-file aggregate budget first.
+                    let scanned = (stream.len() - bit_pos / 8).min(16 * 1024) as u64;
+                    let total = scan_budget.get().saturating_add(scanned);
+                    scan_budget.set(total);
+                    if total > MAX_PERIODIC_SCAN_BYTES
+                        || subtract_green_run(stream, bit_pos / 8)
+                        || periodic_transform_flood(stream, bit_pos / 8)
+                    {
                         return Vp8lPrefix {
                             subtract_repeat: true,
                             ..none
@@ -1197,20 +1378,23 @@ fn vp8l_prefix(stream: &[u8], headerless: bool) -> Vp8lPrefix {
             },
         }
     }
-    // Cache-bits header, then meta-prefix presence.
-    match read(1) {
-        Some(1) => {
-            if read(4).is_none() {
-                return none;
-            }
-        }
-        Some(_) => {}
+    // Cache-bits header, then meta-prefix presence. The
+    // cache size widens the green alphabet of every meta
+    // Huffman group, so keep its exact value for the
+    // group charge below.
+    let cache_bits = match read(1) {
+        Some(1) => match read(4) {
+            Some(bits) => bits,
+            None => return none,
+        },
+        Some(_) => 0,
         None => return none,
-    }
+    };
     match read(1) {
         Some(1) => match read(3) {
             Some(bits) => Vp8lPrefix {
                 meta_tile: Some(1u64 << (bits + 2)),
+                cache_bits: Some(cache_bits),
                 ..none
             },
             None => none,
@@ -1283,17 +1467,19 @@ struct AlphInfo {
     header: u8,
     charge_units: u64,
     meta_tile: Option<u64>,
+    cache_bits: Option<u32>,
     over_budget: bool,
 }
 
-fn alph_info(payload: &[u8]) -> Option<AlphInfo> {
+fn alph_info(payload: &[u8], scan_budget: &std::cell::Cell<u64>) -> Option<AlphInfo> {
     let header = *payload.first()?;
     if header & 0x03 == 1 {
-        let prefix = vp8l_prefix(&payload[1..], true);
+        let prefix = vp8l_prefix(&payload[1..], true, scan_budget);
         Some(AlphInfo {
             header,
             charge_units: prefix.charge_units,
             meta_tile: prefix.meta_tile,
+            cache_bits: prefix.cache_bits,
             over_budget: prefix.subtract_repeat,
         })
     } else {
@@ -1301,9 +1487,40 @@ fn alph_info(payload: &[u8]) -> Option<AlphInfo> {
             header,
             charge_units: 0,
             meta_tile: None,
+            cache_bits: None,
             over_budget: false,
         })
     }
+}
+
+/// Worst-case retained bytes for VP8L meta-prefix Huffman
+/// groups. The meta image's largest code selects the
+/// group count, so one meta pixel can demand all 65,536
+/// groups; the decoder retains every group (5 Huffman
+/// tables each) for the whole entropy decode. Per group
+/// the symbol vectors hold the full alphabets -- green
+/// 280 + color-cache (up to 2^11), red/blue/alpha 256
+/// each, distance 40, at 2 bytes per symbol: 392 MiB of
+/// symbols alone at cache_bits 11 (136 MiB with no
+/// cache), beside ~20 MiB of group structs (5 x 64 B),
+/// the Vec growth transient (half the final struct
+/// array), and per-allocation overhead for 5 allocations
+/// per group. A flat 32 MiB allowance classified that
+/// peak as light; charge the true worst case instead,
+/// so such streams decode exclusively (heavy) or refuse
+/// against the peak ceiling. `cache_bits` is exact when
+/// the prefix parse reached the meta header; behind a
+/// transform it is unknown and the maximum is assumed.
+fn meta_huffman_group_charge(cache_bits: Option<u32>) -> u64 {
+    const GROUPS: u64 = 65_536;
+    let cache_size = match cache_bits {
+        Some(0) => 0,
+        Some(bits) => 1u64 << bits.min(11),
+        None => 1u64 << 11,
+    };
+    let symbols_per_group = (280 + cache_size + 256 * 3 + 40) * 2;
+    let structs = GROUPS * 5 * 64;
+    GROUPS * symbols_per_group + structs + structs / 2 + GROUPS * 5 * 32
 }
 
 /// Peak bytes for one decoded WebP image chunk plus its
@@ -1328,6 +1545,7 @@ fn webp_image_peak_bytes(
     kind: &[u8],
     payload: &[u8],
     alph: Option<AlphInfo>,
+    scan_budget: &std::cell::Cell<u64>,
 ) -> Option<(u64, u64)> {
     let (w, h) = webp_inner_dimensions(kind, payload)?;
     let pixels = w.checked_mul(h)?;
@@ -1349,7 +1567,7 @@ fn webp_image_peak_bytes(
             .and_then(|px| px.checked_mul(4))
     };
     if kind == b"VP8L" {
-        let prefix = vp8l_prefix(payload, false);
+        let prefix = vp8l_prefix(payload, false, scan_budget);
         if prefix.subtract_repeat {
             return Some((u64::MAX, raster));
         }
@@ -1358,6 +1576,14 @@ fn webp_image_peak_bytes(
             None => subimage(4)?.checked_mul(prefix.charge_units)?,
         };
         peak = peak.checked_add(extra)?;
+        // Meta-prefix Huffman groups whenever a meta
+        // subimage is present or may hide behind a
+        // transform: charge the true retained worst case
+        // (see meta_huffman_group_charge), not a flat
+        // allowance the real peak dwarfs.
+        if prefix.meta_tile.is_some() || prefix.charge_units > 0 {
+            peak = peak.checked_add(meta_huffman_group_charge(prefix.cache_bits))?;
+        }
     }
     if let Some(alph) = alph {
         if alph.over_budget {
@@ -1371,7 +1597,15 @@ fn webp_image_peak_bytes(
                     Some(tile) => subimage(tile)?,
                     None => subimage(4)?.checked_mul(alph.charge_units)?,
                 };
-                pixels.checked_mul(8)?.checked_add(extra)?
+                let groups = if alph.meta_tile.is_some() || alph.charge_units > 0 {
+                    meta_huffman_group_charge(alph.cache_bits)
+                } else {
+                    0
+                };
+                pixels
+                    .checked_mul(8)?
+                    .checked_add(extra)?
+                    .checked_add(groups)?
             }
             // Raw plane.
             0 => pixels,
@@ -1400,6 +1634,7 @@ fn webp_peak(data: &[u8], canvas: Option<(u64, u64)>) -> Option<u64> {
     let mut composite_peak: u64 = 0;
     let mut animated = false;
     let chunk_count = std::cell::Cell::new(0u64);
+    let scan_budget = std::cell::Cell::new(0u64);
     let over = webp_walk_chunks(data, 12, data.len(), &chunk_count, &mut |kind, payload| {
         match kind {
             b"VP8X" => {
@@ -1417,7 +1652,7 @@ fn webp_peak(data: &[u8], canvas: Option<(u64, u64)>) -> Option<u64> {
                 // later benign chunk must not erase an
                 // earlier over-budget one from the charge.
                 if still_alph.is_none() {
-                    still_alph = alph_info(payload);
+                    still_alph = alph_info(payload, &scan_budget);
                 }
                 false
             }
@@ -1425,7 +1660,9 @@ fn webp_peak(data: &[u8], canvas: Option<(u64, u64)>) -> Option<u64> {
                 if webp_inner_dimensions(kind, payload).is_some_and(|(w, h)| dims_over_cap(w, h)) {
                     return true;
                 }
-                if let Some((peak, _)) = webp_image_peak_bytes(kind, payload, still_alph) {
+                if let Some((peak, _)) =
+                    webp_image_peak_bytes(kind, payload, still_alph, &scan_budget)
+                {
                     still_peak = still_peak.max(peak);
                     if still_peak > MAX_PEAK_BYTES {
                         return true;
@@ -1457,7 +1694,7 @@ fn webp_peak(data: &[u8], canvas: Option<(u64, u64)>) -> Option<u64> {
                         match k {
                             b"ALPH" => {
                                 if frame_alph.is_none() {
-                                    frame_alph = alph_info(p);
+                                    frame_alph = alph_info(p, &scan_budget);
                                 }
                                 false
                             }
@@ -1468,7 +1705,7 @@ fn webp_peak(data: &[u8], canvas: Option<(u64, u64)>) -> Option<u64> {
                                     return true;
                                 }
                                 if let Some((peak, raster)) =
-                                    webp_image_peak_bytes(k, p, frame_alph)
+                                    webp_image_peak_bytes(k, p, frame_alph, &scan_budget)
                                 {
                                     frame_peak = frame_peak.max(peak);
                                     frame_raster = frame_raster.max(raster);
@@ -1655,7 +1892,16 @@ impl WalkHuffman {
             counts[usize::from(len)] += 1;
         }
         if counts[0] as usize == lengths.len() {
-            return None;
+            // All-zero table: the decoder explicitly allows
+            // it (all-literal data, unused distance table).
+            // Deferring here let a stored-block flood hide
+            // behind such a block, uncharged. Mirror the
+            // decoder: an empty table that decodes nothing
+            // (any use defers via `decode` returning None).
+            return Some(Self {
+                counts,
+                symbols: Vec::new(),
+            });
         }
         // Oversubscribed tables defer to the decoder.
         let mut left: i32 = 1;
@@ -1861,7 +2107,13 @@ fn deflate_stored_copy_over_budget(segments: &[&[u8]], expected_out: u64) -> boo
                         // literal-heavy streams have consumed
                         // nearly all input by this symbol count,
                         // since their codes are ~8 bits each).
-                        return walk.remaining() > 2 * 1024 * 1024;
+                        // 1-bit literal codes exhaust the symbol
+                        // budget in ~4 MiB, leaving a remainder
+                        // whose stored-block copy work is
+                        // quadratic in its size: even 2 MiB
+                        // hides ~360 GiB of copying. 64 KiB
+                        // bounds the hidden copy to ~400 MiB.
+                        return walk.remaining() > 64 * 1024;
                     }
                     let Some(symbol) = lit.decode(&mut walk) else {
                         return false;
@@ -2038,6 +2290,9 @@ fn png_peak(data: &[u8], w: u64, h: u64) -> Option<u64> {
         )
         .and_then(|n| n.checked_add(max_row_bytes.saturating_mul(2)))
         .and_then(|n| n.checked_add(capacity(idat_total)))
+        // Stored-block path copies the remaining IDAT
+        // beside the retained copy and inflate output.
+        .and_then(|n| n.checked_add(idat_total))
         .and_then(|n| n.checked_add(max_chunk));
     match peak {
         Some(n) if n <= MAX_PEAK_BYTES => Some(n),
@@ -2175,6 +2430,14 @@ fn decode_thumbnail(data: &[u8], cx: u32) -> Option<ThumbnailPixels> {
         // beside the source raster inside the gate; charge
         // it to the weight so a large-cx preview of an
         // at-ceiling source runs exclusively.
+        // The scaled output lives beside the source, so it
+        // counts against the peak ceiling, not only the
+        // gate weight: an at-ceiling source at cx=4096
+        // otherwise peaked 64 MiB past the ceiling. Clamp
+        // cx to what the remaining budget holds.
+        let budget = MAX_PEAK_BYTES.saturating_sub(peak);
+        let max_cx = ((budget / 4) as f64).sqrt() as u32;
+        let cx = cx.min(max_cx.max(1));
         let output_bytes = u64::from(cx) * u64::from(cx) * 4;
         let weight = if peak.saturating_add(output_bytes) > HEAVY_DECODE_BYTES {
             MAX_CONCURRENT_DECODES
@@ -2221,6 +2484,26 @@ fn thumbnail_pixels(thumb: render::image::Image, cx: u32) -> Option<ThumbnailPix
 
 fn ensure_decoder_registered() {
     windows_com::set_thumbnail_decoder(decode_thumbnail);
+}
+
+/// `DllGetClassObject` out-parameter postcondition, as a
+/// decision: `Some(hr)` is the final answer, `None` means
+/// a factory was produced with `S_OK` and the call may
+/// proceed. A null factory is failure whatever the
+/// platform claimed -- `S_OK` (or any other SUCCEEDED
+/// code such as `S_FALSE`) with a null `*out` is a
+/// false-ready factory Explorer would dereference, so it
+/// normalizes to `E_FAIL`; a genuine failure code passes
+/// through. A produced object under a non-`S_OK` code is
+/// likewise failure (the caller Releases it first).
+fn class_object_result(hr: HResult, produced_null: bool) -> Option<HResult> {
+    if produced_null {
+        Some(if hr < 0 { hr } else { windows_com::E_FAIL })
+    } else if hr != windows_com::S_OK {
+        Some(if hr < 0 { hr } else { windows_com::E_FAIL })
+    } else {
+        None
+    }
 }
 
 /// Standard COM entry point: Explorer asks for the class
@@ -2287,27 +2570,36 @@ pub unsafe extern "system" fn DllGetClassObject(
     // a non-null `*out` is a COM object per the platform
     // contract, released through its IUnknown vtable.
     let produced = unsafe { *out };
-    if hr == windows_com::S_OK && produced.is_null() {
-        return windows_com::E_FAIL;
+    if produced.is_null() {
+        // Null factory: failure whatever was claimed.
+        // S_OK/S_FALSE here is the false-ready outcome
+        // this postcondition exists to prevent.
+        return class_object_result(hr, true).unwrap_or(windows_com::E_FAIL);
     }
     // Only S_OK is success here: a positive non-S_OK code
     // (S_FALSE) with a produced object is a false-ready
     // factory, released and reported as failure below.
-    if hr != windows_com::S_OK && !produced.is_null() {
+    if hr != windows_com::S_OK {
         // Release under the panic guard with the vtable
         // pointer validated: this cleanup runs precisely
         // when the platform may have panicked mid-construction,
         // and a panic in Release must not unwind into Explorer.
         guarded((), || unsafe {
+            if !(produced as usize)
+                .is_multiple_of(std::mem::align_of::<*const windows_com::IUnknownVtbl>())
+            {
+                return;
+            }
             let vtbl = *(produced as *const *const windows_com::IUnknownVtbl);
             if !vtbl.is_null()
                 && (vtbl as usize).is_multiple_of(std::mem::align_of::<windows_com::IUnknownVtbl>())
+                && ((*vtbl).release as usize) != 0
             {
                 ((*vtbl).release)(produced);
             }
         });
         unsafe { *out = std::ptr::null_mut() };
-        return if hr < 0 { hr } else { windows_com::E_FAIL };
+        return class_object_result(hr, false).unwrap_or(windows_com::E_FAIL);
     }
     if cfg!(windows) && hr == windows_com::S_OK && requested == windows_com::CLSID_PREVIEW {
         // The preview window class points into this DLL for
@@ -3481,16 +3773,22 @@ mod shelldll6_tests {
             header: 1,
             charge_units: 0,
             meta_tile: Some(4),
+            cache_bits: Some(0),
             over_budget: false,
         };
-        let (peak, raster) = webp_image_peak_bytes(b"VP8 ", &payload, Some(alph)).unwrap();
+        let (peak, raster) =
+            webp_image_peak_bytes(b"VP8 ", &payload, Some(alph), &std::cell::Cell::new(0)).unwrap();
         let pixels = 16383u64;
         assert_eq!(raster, pixels * 4);
         // raster + VP8 planes/macroblocks + ALPH 8 B/px +
-        // exact subimage allowance.
+        // exact subimage allowance + meta-group worst case
+        // at cache_bits 0 (176 MiB).
         let mb_rows = 16383u64.div_ceil(16);
         let planes = 16 * (mb_rows * 16) + 2 * 8 * (mb_rows * 8) + mb_rows * 32;
-        assert_eq!(peak, raster + planes + pixels * 8 + 16384);
+        assert_eq!(
+            peak,
+            raster + planes + pixels * 8 + 16384 + 176 * 1024 * 1024
+        );
     }
 
     fn png_header(w: u32, h: u32, bit_depth: u8, color_type: u8, interlace: u8) -> Vec<u8> {
@@ -3923,5 +4221,220 @@ mod shelldll7_tests {
         // P6 at the source cap nominally charges 1 GiB.
         assert!(sniffed_source_over_cap(b"P6\n8000 8000\n255\n"));
         assert!(!sniffed_source_over_cap(b"P6\n2000 2000\n255\n"));
+    }
+}
+
+#[cfg(test)]
+mod shelldll8_tests {
+    use super::*;
+
+    fn gif_header(canvas: u16) -> Vec<u8> {
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&canvas.to_le_bytes());
+        gif.extend_from_slice(&canvas.to_le_bytes());
+        gif.extend_from_slice(&[0, 0, 0]);
+        gif
+    }
+
+    #[test]
+    fn gif_copied_extension_sub_blocks_capped_comment_free() {
+        // Application extensions of 1-byte sub-blocks: the
+        // decoder allocates a Vec per sub-block, so the
+        // aggregate count is capped even though payload
+        // bytes are tiny.
+        let mut gif = gif_header(16);
+        for _ in 0..16 {
+            gif.extend_from_slice(&[0x21, 0xFF]);
+            for _ in 0..8191 {
+                gif.extend_from_slice(&[1, b'x']);
+            }
+            gif.push(0);
+        }
+        gif.push(0x3B);
+        assert!(sniffed_source_over_cap(&gif));
+        // A large comment is skipped without copying: beside
+        // a moderate canvas it no longer false-refuses.
+        let mut gif = gif_header(4_000);
+        gif.extend_from_slice(&[0x21, 0xFE]);
+        let mut left = 20 * 1024 * 1024usize;
+        while left > 0 {
+            let n = left.min(255);
+            gif.push(n as u8);
+            gif.resize(gif.len() + n, b'x');
+            left -= n;
+        }
+        gif.extend_from_slice(&[0, 0x3B]);
+        assert!(!sniffed_source_over_cap(&gif));
+    }
+
+    #[test]
+    fn vp8l_periodic_transform_flood_refused_constant_exempt() {
+        // 27-bit repeating entry pattern (predictor-repeat
+        // shape) after a transform header.
+        let mut stream = Vec::new();
+        let mut cur = 0u64;
+        let mut len = 0u32;
+        for _ in 0..400 {
+            cur |= 0x5A5A5A5u64 << len;
+            len += 27;
+            while len >= 8 {
+                stream.push(cur as u8);
+                cur >>= 8;
+                len -= 8;
+            }
+        }
+        assert!(periodic_transform_flood(&stream, 0));
+        // Constant runs (flat-image entropy) are exempt.
+        assert!(!periodic_transform_flood(&vec![0u8; 4096], 0));
+        assert!(!periodic_transform_flood(&vec![0xFFu8; 4096], 0));
+        // Run boundaries: a non-constant boundary word
+        // must not poison the constant run beside it
+        // (period 12 over 0xFF + 4095 zero bytes matched
+        // as a long zero run whose first word held ones).
+        let mut boundary = vec![0xFFu8];
+        boundary.resize(4096, 0);
+        assert!(!periodic_transform_flood(&boundary, 0));
+        let mut boundary = vec![0u8; 4095];
+        boundary.push(0xFF);
+        assert!(!periodic_transform_flood(&boundary, 0));
+        let mut boundary = vec![0xFFu8; 2048];
+        boundary.push(0);
+        boundary.resize(4097, 0xFF);
+        assert!(!periodic_transform_flood(&boundary, 0));
+        // A real flood after a constant prefix still
+        // refuses: the boundary fix must not exempt it.
+        let mut prefixed = vec![0u8; 512];
+        prefixed.extend_from_slice(&stream);
+        assert!(periodic_transform_flood(&prefixed, 0));
+        // Short streams defer.
+        assert!(!periodic_transform_flood(&stream[..64], 0));
+    }
+
+    #[test]
+    fn chief1141_vp8l_periodic_scan_aggregate_budget() {
+        // Each chunk: 1x1 VP8L, predictor transform present,
+        // zero entropy. The periodic scan runs its full
+        // 16 KiB window per chunk and never early-exits on
+        // constant data, so without an aggregate budget
+        // ~2,000 such chunks in one RIFF forced ~625M
+        // scan iterations while memory charges stayed
+        // under the ceiling.
+        let build = |chunks: usize| {
+            let mut payload = vec![0u8; 16_390];
+            payload[0] = 0x2f;
+            payload[5] = 0x01;
+            let mut riff = Vec::new();
+            riff.extend_from_slice(b"RIFF");
+            riff.extend_from_slice(&0u32.to_le_bytes());
+            riff.extend_from_slice(b"WEBP");
+            for _ in 0..chunks {
+                riff.extend_from_slice(b"VP8L");
+                riff.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                riff.extend_from_slice(&payload);
+            }
+            riff
+        };
+        // One chunk and exactly-at-budget (128 x 16 KiB =
+        // 2 MiB) still sniff; one more chunk refuses.
+        assert!(sniff_peak(&build(1)).is_some());
+        assert!(sniff_peak(&build(128)).is_some());
+        assert!(sniff_peak(&build(129)).is_none());
+    }
+
+    #[test]
+    fn class_object_s_ok_null_factory_is_failure() {
+        // S_OK with a null factory is false-ready: it must
+        // normalize to E_FAIL, like S_FALSE/null. Genuine
+        // failures pass through; only S_OK + produced
+        // proceeds.
+        assert_eq!(
+            class_object_result(windows_com::S_OK, true),
+            Some(windows_com::E_FAIL)
+        );
+        assert_eq!(
+            class_object_result(windows_com::S_FALSE, true),
+            Some(windows_com::E_FAIL)
+        );
+        assert_eq!(
+            class_object_result(windows_com::E_FAIL, true),
+            Some(windows_com::E_FAIL)
+        );
+        assert_eq!(
+            class_object_result(windows_com::S_FALSE, false),
+            Some(windows_com::E_FAIL)
+        );
+        assert_eq!(class_object_result(windows_com::S_OK, false), None);
+    }
+
+    #[test]
+    fn vp8l_meta_huffman_groups_charged_true_worst_case() {
+        // 16x16 VP8L, no transform, cache_bits 11, meta
+        // tile 4: 65,536 groups x full alphabets retain
+        // 432 MiB, so the peak is heavy, never light.
+        let payload = |prefix: u8| {
+            let mut payload = vec![0x2f];
+            let bits = 15u32 | (15 << 14);
+            payload.extend_from_slice(&bits.to_le_bytes());
+            payload.extend_from_slice(&[prefix, 0]);
+            payload
+        };
+        let (peak, _) =
+            webp_image_peak_bytes(b"VP8L", &payload(0x76), None, &std::cell::Cell::new(0)).unwrap();
+        assert_eq!(peak, 256 * 8 + 64 + 432 * 1024 * 1024);
+        assert!(peak > HEAVY_DECODE_BYTES);
+        // No color cache: exact cache_bits 0 charge is
+        // 176 MiB (136 MiB of symbols alone).
+        let (peak, _) =
+            webp_image_peak_bytes(b"VP8L", &payload(0x04), None, &std::cell::Cell::new(0)).unwrap();
+        assert_eq!(peak, 256 * 8 + 64 + 176 * 1024 * 1024);
+        // Meta hidden behind a predictor transform: cache
+        // size unknown, so the maximum charge applies.
+        let (peak, _) =
+            webp_image_peak_bytes(b"VP8L", &payload(0x01), None, &std::cell::Cell::new(0)).unwrap();
+        assert_eq!(peak, 256 * 8 + 128 + 432 * 1024 * 1024);
+        assert!(peak > HEAVY_DECODE_BYTES);
+        assert_eq!(meta_huffman_group_charge(None), 432 * 1024 * 1024);
+        assert_eq!(meta_huffman_group_charge(Some(0)), 176 * 1024 * 1024);
+    }
+
+    #[test]
+    fn jpeg_refinement_charged_by_band_width() {
+        let build = |ss: u8, se: u8, scans: usize| {
+            let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xC0];
+            jpg.extend_from_slice(&11u16.to_be_bytes());
+            jpg.push(8);
+            jpg.extend_from_slice(&4000u16.to_be_bytes());
+            jpg.extend_from_slice(&4000u16.to_be_bytes());
+            jpg.extend_from_slice(&[1, 1, 0x11, 0]);
+            for _ in 0..scans {
+                jpg.extend_from_slice(&[0xFF, 0xDA]);
+                jpg.extend_from_slice(&8u16.to_be_bytes());
+                jpg.extend_from_slice(&[1, 1, 0, ss, se, 0x10, 0x00]);
+            }
+            jpg.extend_from_slice(&[0xFF, 0xD9]);
+            jpg
+        };
+        // Full-band refinement: 250k blocks x 16 per scan.
+        assert!(sniffed_source_over_cap(&build(1, 63, 9)));
+        // Single-coefficient refinement stays admitted.
+        assert!(!sniffed_source_over_cap(&build(1, 1, 9)));
+    }
+
+    #[test]
+    fn walk_huffman_all_zero_table_mirrors_decoder() {
+        // Decoder allows an all-zero distance table; the
+        // walk must too, or a stored flood hides behind it.
+        let table = WalkHuffman::new(&[0u8; 30]).expect("all-zero allowed");
+        let seg: &[u8] = &[0xFF];
+        let mut walk = DeflateWalk {
+            segments: &[seg],
+            seg: 0,
+            pos: 0,
+            bit_buf: 0,
+            bit_len: 0,
+            consumed: 0,
+            total: 1,
+        };
+        assert_eq!(table.decode(&mut walk), None);
     }
 }

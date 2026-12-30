@@ -1855,15 +1855,7 @@ fn split_arg(arg: std::ffi::OsString) -> Result<(String, Option<std::ffi::OsStri
 /// Canonical integer flag value: no `+`, no leading
 /// zeros, no `-0` (proof 19).
 fn parse_canonical_i64(v: &str) -> Option<i64> {
-    let digits = v.strip_prefix('-').unwrap_or(v);
-    if digits.is_empty()
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-        || (digits.len() > 1 && digits.starts_with('0'))
-        || v == "-0"
-    {
-        return None;
-    }
-    v.parse().ok()
+    foundation::text::canonical_i64_option(v)
 }
 
 fn parse_args() -> Result<Args, String> {

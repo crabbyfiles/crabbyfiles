@@ -290,7 +290,7 @@ pub struct Candidate {
 
 /// Host-dispatched activation intent (mirrors
 /// `search_overlay_model::Intent`, plus host files).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FederatedIntent {
     LaunchApp { id: String },
     OpenFile { id: String },
@@ -828,24 +828,64 @@ pub fn plan_federation(
     // survives and records the merge). Same bare id and/or
     // same title+subtitle across sources with different
     // intents are distinct targets and both survive.
+    // Hash-indexed dedup (the linear scan was quadratic at
+    // the candidate caps). Each map holds the first kept
+    // index for its predicate and the survivor is the
+    // minimum index across predicates, which is exactly
+    // the first match the linear scan chose.
     let mut kept: Vec<Scored> = Vec::new();
     let mut duplicates_removed = 0usize;
+    let mut by_key: std::collections::HashMap<String, usize> = Default::default();
+    let mut by_source_id: std::collections::HashMap<(Source, String), usize> = Default::default();
+    let mut by_intent_id: std::collections::HashMap<(FederatedIntent, String), usize> =
+        Default::default();
+    let mut by_intent_title_sub: std::collections::HashMap<
+        (FederatedIntent, String, String),
+        usize,
+    > = Default::default();
+    let mut by_title_recent: std::collections::HashMap<String, usize> = Default::default();
+    let mut by_title_nonrecent: std::collections::HashMap<String, usize> = Default::default();
     for item in scored {
-        let dup = kept.iter_mut().find(|k| {
-            (item.dedup_key.is_some() && item.dedup_key == k.dedup_key)
-                || (item.result.source == k.result.source && item.result.id == k.result.id)
-                || (item.result.intent == k.result.intent
-                    && (item.result.id == k.result.id
-                        || (item.title_fold == k.title_fold
-                            && item.subtitle_fold == k.subtitle_fold
-                            && !item.subtitle_fold.is_empty())))
-                || (item.title_fold == k.title_fold
-                    && (item.result.source == Source::Recent || k.result.source == Source::Recent)
-                    && item.result.source != k.result.source)
-        });
-        match dup {
-            Some(existing) => {
+        let mut dup_idx: Option<usize> = None;
+        let mut consider = |i: usize| {
+            if dup_idx.is_none_or(|d| i < d) {
+                dup_idx = Some(i);
+            }
+        };
+        if let Some(key) = &item.dedup_key {
+            if let Some(&i) = by_key.get(key) {
+                consider(i);
+            }
+        }
+        if let Some(&i) = by_source_id.get(&(item.result.source, item.result.id.clone())) {
+            consider(i);
+        }
+        if let Some(&i) = by_intent_id.get(&(item.result.intent.clone(), item.result.id.clone())) {
+            consider(i);
+        }
+        if !item.subtitle_fold.is_empty() {
+            if let Some(&i) = by_intent_title_sub.get(&(
+                item.result.intent.clone(),
+                item.title_fold.clone(),
+                item.subtitle_fold.clone(),
+            )) {
+                consider(i);
+            }
+        }
+        // Recent row naming a non-Recent row, or a non-Recent
+        // row naming a kept Recent row (sources must differ).
+        let title_hit = if item.result.source == Source::Recent {
+            by_title_nonrecent.get(&item.title_fold)
+        } else {
+            by_title_recent.get(&item.title_fold)
+        };
+        if let Some(&i) = title_hit {
+            consider(i);
+        }
+        match dup_idx {
+            Some(i) => {
                 duplicates_removed += 1;
+                let existing = &mut kept[i];
                 let src = item.result.source;
                 if src != existing.result.source && !existing.result.merged_sources.contains(&src) {
                     existing.result.merged_sources.push(src);
@@ -853,7 +893,35 @@ pub fn plan_federation(
                 }
                 existing.result.pinned |= item.result.pinned;
             }
-            None => kept.push(item),
+            None => {
+                let i = kept.len();
+                if let Some(key) = &item.dedup_key {
+                    by_key.entry(key.clone()).or_insert(i);
+                }
+                by_source_id
+                    .entry((item.result.source, item.result.id.clone()))
+                    .or_insert(i);
+                by_intent_id
+                    .entry((item.result.intent.clone(), item.result.id.clone()))
+                    .or_insert(i);
+                if !item.subtitle_fold.is_empty() {
+                    by_intent_title_sub
+                        .entry((
+                            item.result.intent.clone(),
+                            item.title_fold.clone(),
+                            item.subtitle_fold.clone(),
+                        ))
+                        .or_insert(i);
+                }
+                if item.result.source == Source::Recent {
+                    by_title_recent.entry(item.title_fold.clone()).or_insert(i);
+                } else {
+                    by_title_nonrecent
+                        .entry(item.title_fold.clone())
+                        .or_insert(i);
+                }
+                kept.push(item);
+            }
         }
     }
 
@@ -1885,5 +1953,152 @@ mod federation_bounds_tests {
                 .is_some_and(|k| k.chars().count() <= MAX_FED_LABEL_CHARS * 4 + 4),
             "dedup key folded an unbounded name"
         );
+    }
+}
+
+#[cfg(test)]
+mod chief2141_lane3_tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_372_330;
+
+    fn cand(source: Source, id: &str, subtitle: &str, intent: FederatedIntent) -> Candidate {
+        let mut c = Candidate::new(source, id, "Terminal");
+        c.subtitle = subtitle.into();
+        c.intent = intent;
+        c
+    }
+    fn app_intent(id: &str) -> FederatedIntent {
+        FederatedIntent::LaunchApp { id: id.into() }
+    }
+    fn file_intent(id: &str) -> FederatedIntent {
+        FederatedIntent::OpenFile { id: id.into() }
+    }
+    fn plan(cands: &[Candidate]) -> FederationPlan {
+        plan_federation(
+            "terminal",
+            cands,
+            &PrivacyPolicy::default(),
+            Caps::default(),
+            NOW,
+        )
+    }
+    fn ids(p: &FederationPlan) -> Vec<&str> {
+        p.flat.iter().map(|r| r.id.as_str()).collect()
+    }
+
+    #[test]
+    fn dedup_survivor_is_first_kept_across_all_predicates() {
+        // Key points at kept[0]; intent+id and
+        // intent+title+subtitle point at kept[1].
+        let mut a = cand(Source::Apps, "a", "one", app_intent("a"));
+        a.pinned = true;
+        a.dedup_key = Some("k1".into());
+        let mut b = cand(Source::Files, "b", "two", file_intent("b"));
+        b.pinned = true;
+        let mut x = cand(Source::Settings, "b", "two", file_intent("b"));
+        x.dedup_key = Some("k1".into());
+        let p = plan(&[x, b, a]);
+        assert_eq!(ids(&p), ["a", "b"]);
+        assert_eq!(p.duplicates_removed, 1);
+        assert_eq!(p.flat[0].merged_sources, [Source::Settings]);
+        assert!(p.flat[1].merged_sources.is_empty());
+
+        // Reverse: key points at kept[1]; source+id and
+        // intent predicates point at kept[0]. Still kept[0].
+        let mut a = cand(Source::Apps, "a", "one", app_intent("a"));
+        a.pinned = true;
+        a.dedup_key = Some("other".into());
+        let mut b = cand(Source::Files, "b", "two", file_intent("b"));
+        b.pinned = true;
+        b.dedup_key = Some("k1".into());
+        let mut x = cand(Source::Apps, "a", "one", app_intent("a"));
+        x.dedup_key = Some("k1".into());
+        let p = plan(&[x, b, a]);
+        assert_eq!(ids(&p), ["a", "b"]);
+        assert_eq!(p.duplicates_removed, 1);
+        assert!(p.flat[0].merged_sources.is_empty());
+        assert!(p.flat[1].merged_sources.is_empty());
+    }
+
+    #[test]
+    fn dedup_identity_needs_corroboration_and_empty_subtitle() {
+        // Same bare id and same title+subtitle across
+        // sources with different intents: distinct targets.
+        let p = plan(&[
+            cand(Source::Files, "x", "same", file_intent("f")),
+            cand(Source::Apps, "x", "same", app_intent("a")),
+        ]);
+        assert_eq!(ids(&p), ["x", "x"]);
+        assert_eq!(p.duplicates_removed, 0);
+
+        // Same intent and title but empty subtitle and
+        // different ids/sources: no corroboration, both stay.
+        let p = plan(&[
+            cand(Source::Files, "f", "", app_intent("same")),
+            cand(Source::Apps, "a", "", app_intent("same")),
+        ]);
+        assert_eq!(ids(&p), ["a", "f"]);
+        assert_eq!(p.duplicates_removed, 0);
+
+        // Same intent, title and non-empty subtitle merge
+        // even with different ids and sources.
+        let mut a = cand(Source::Apps, "a", "same", app_intent("same"));
+        a.pinned = true;
+        let p = plan(&[cand(Source::Files, "f", "same", app_intent("same")), a]);
+        assert_eq!(ids(&p), ["a"]);
+        assert_eq!(p.flat[0].merged_sources, [Source::Files]);
+        assert_eq!(p.duplicates_removed, 1);
+    }
+
+    #[test]
+    fn dedup_recent_title_both_directions_not_recent_recent() {
+        // Recent kept first, canonical row merges into it.
+        let mut recent = cand(
+            Source::Recent,
+            "r",
+            "",
+            FederatedIntent::OpenRecent { id: "r".into() },
+        );
+        recent.pinned = true;
+        let p = plan(&[cand(Source::Apps, "a", "", app_intent("a")), recent]);
+        assert_eq!(ids(&p), ["r"]);
+        assert_eq!(p.flat[0].merged_sources, [Source::Apps]);
+
+        // Canonical kept first, Recent merges into it.
+        let mut app = cand(Source::Apps, "a", "", app_intent("a"));
+        app.pinned = true;
+        let p = plan(&[
+            cand(
+                Source::Recent,
+                "r",
+                "",
+                FederatedIntent::OpenRecent { id: "r".into() },
+            ),
+            app,
+        ]);
+        assert_eq!(ids(&p), ["a"]);
+        assert_eq!(p.flat[0].merged_sources, [Source::Recent]);
+
+        // Two Recent rows with the same title are distinct
+        // (the Recent rule needs different sources).
+        let mut recent = cand(
+            Source::Recent,
+            "r1",
+            "",
+            FederatedIntent::OpenRecent { id: "r1".into() },
+        );
+        recent.pinned = true;
+        let p = plan(&[
+            cand(
+                Source::Recent,
+                "r2",
+                "",
+                FederatedIntent::OpenRecent { id: "r2".into() },
+            ),
+            recent,
+        ]);
+        assert_eq!(ids(&p), ["r1", "r2"]);
+        assert_eq!(p.duplicates_removed, 0);
     }
 }

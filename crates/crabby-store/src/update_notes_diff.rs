@@ -183,17 +183,18 @@ impl UpdateNotesDiffBook {
             return Err(format!("already {MAX_NOTES} notes on one side; refusing"));
         }
         for notes in [&self.old_notes, &self.new_notes] {
-            let mut seen: Vec<String> = Vec::new();
+            // Seen-set instead of a linear `contains` rescan
+            // per note; error order/message unchanged.
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             for note in notes {
                 note.validate()?;
                 let key = format!("{}|{}", note.category.key(), note.text.to_ascii_lowercase());
-                if seen.contains(&key) {
+                if !seen.insert(key) {
                     return Err(format!(
                         "release note {:?} repeats on one side; refusing a duplicate",
                         note.text
                     ));
                 }
-                seen.push(key);
             }
         }
         Ok(())
@@ -265,36 +266,63 @@ impl UpdateNotesDiffBook {
         ])
     }
 
-    pub fn added(&self) -> Vec<&DiffNote> {
-        self.new_notes
+    /// Folded identity of a note, matching `DiffNote::same`
+    /// (category plus ASCII-case-insensitive text).
+    fn note_key(note: &DiffNote) -> (&'static str, String) {
+        (note.category.key(), note.text.to_ascii_lowercase())
+    }
+
+    /// One classification pass: (added, removed, unchanged)
+    /// with both key sets built once. `diff_lines` and
+    /// `summary` previously called added/removed/unchanged
+    /// up to seven times, rebuilding a folded key set (and
+    /// re-folding every note) on each call. Duplicate notes
+    /// keep their old treatment: every copy is classified
+    /// independently against the other side's key set.
+    fn classified(&self) -> (Vec<&DiffNote>, Vec<&DiffNote>, Vec<&DiffNote>) {
+        let old: std::collections::HashSet<(&str, String)> =
+            self.old_notes.iter().map(Self::note_key).collect();
+        let new: std::collections::HashSet<(&str, String)> =
+            self.new_notes.iter().map(Self::note_key).collect();
+        let mut added = Vec::new();
+        let mut unchanged = Vec::new();
+        for note in &self.new_notes {
+            if old.contains(&Self::note_key(note)) {
+                unchanged.push(note);
+            } else {
+                added.push(note);
+            }
+        }
+        let removed = self
+            .old_notes
             .iter()
-            .filter(|n| !self.old_notes.iter().any(|o| o.same(n)))
-            .collect()
+            .filter(|note| !new.contains(&Self::note_key(note)))
+            .collect();
+        (added, removed, unchanged)
+    }
+
+    pub fn added(&self) -> Vec<&DiffNote> {
+        self.classified().0
     }
     pub fn removed(&self) -> Vec<&DiffNote> {
-        self.old_notes
-            .iter()
-            .filter(|o| !self.new_notes.iter().any(|n| n.same(o)))
-            .collect()
+        self.classified().1
     }
     pub fn unchanged(&self) -> Vec<&DiffNote> {
-        self.new_notes
-            .iter()
-            .filter(|n| self.old_notes.iter().any(|o| o.same(n)))
-            .collect()
+        self.classified().2
     }
 
     pub fn diff_lines(&self) -> Vec<String> {
+        let (added, removed, unchanged) = self.classified();
         let mut lines = vec![format!(
             "{} {} -> {}: {} added, {} removed, {} unchanged",
             self.app_id,
             self.from_version,
             self.to_version,
-            self.added().len(),
-            self.removed().len(),
-            self.unchanged().len()
+            added.len(),
+            removed.len(),
+            unchanged.len()
         )];
-        for note in self.added() {
+        for note in &added {
             lines.push(format!(
                 "+ {}{}",
                 note.line(),
@@ -305,27 +333,28 @@ impl UpdateNotesDiffBook {
                 }
             ));
         }
-        for note in self.removed() {
+        for note in &removed {
             lines.push(format!("- {}", note.line()));
         }
-        for note in self.unchanged() {
+        for note in &unchanged {
             lines.push(format!("= {}", note.line()));
         }
-        if self.added().is_empty() && self.removed().is_empty() {
+        if added.is_empty() && removed.is_empty() {
             lines.push("No note changes between the recorded versions.".into());
         }
         lines
     }
 
     pub fn summary(&self) -> String {
+        let (added, removed, unchanged) = self.classified();
         format!(
             "update notes diff: {} {} -> {}, +{} -{} ={}",
             self.app_id,
             self.from_version,
             self.to_version,
-            self.added().len(),
-            self.removed().len(),
-            self.unchanged().len()
+            added.len(),
+            removed.len(),
+            unchanged.len()
         )
     }
 
@@ -361,6 +390,14 @@ impl UpdateNotesDiffBook {
     }
 
     pub fn decode(text: &str) -> Result<UpdateNotesDiffBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_UPDATE_NOTES_DIFF_BYTES {
+            return Err("update notes diff file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-update-notes-diff v1") {
             return Err("update notes diff file has an unknown header".into());
@@ -415,11 +452,7 @@ impl UpdateNotesDiffBook {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace(',', "%2C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_comma_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -462,6 +495,26 @@ pub fn load_update_notes_diff(dir: &Path) -> Result<Option<UpdateNotesDiffBook>,
 
 pub fn save_update_notes_diff(dir: &Path, book: &UpdateNotesDiffBook) -> Result<PathBuf, String> {
     book.validate()?;
+    // Round-trip guard: validate() caps counts/fields, not
+    // encoded length, and spec-encoded fields containing
+    // '|' pass validate but fail decode. Never replace a
+    // good file with one the loader would refuse.
+    // Equality alone can be semantic (a version spelled
+    // 1.2 vs 1.2.0), so also require the byte fixed
+    // point, and write this checked `encoded` binding
+    // exactly rather than re-encoding at write time.
+    let encoded = book.encode();
+    if encoded.len() > MAX_UPDATE_NOTES_DIFF_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_UPDATE_NOTES_DIFF_BYTES}-byte load cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
+    match UpdateNotesDiffBook::decode(&encoded) {
+        Ok(round_trip) if round_trip == *book && round_trip.encode() == encoded => {}
+        Ok(_) => return Err("book does not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("book is invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = update_notes_diff_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -488,8 +541,7 @@ pub fn save_update_notes_diff(dir: &Path, book: &UpdateNotesDiffBook) -> Result<
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -573,5 +625,70 @@ mod tests {
             assert!(save_update_notes_diff(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        let over = "x".repeat(MAX_UPDATE_NOTES_DIFF_BYTES + 1);
+        assert_eq!(
+            UpdateNotesDiffBook::decode(&over).unwrap_err(),
+            "update notes diff file is too large"
+        );
+        let at = "x".repeat(MAX_UPDATE_NOTES_DIFF_BYTES);
+        assert_ne!(
+            UpdateNotesDiffBook::decode(&at).unwrap_err(),
+            "update notes diff file is too large"
+        );
+    }
+    #[test]
+    fn chief1441_diff_case_fold_identity() {
+        // same() identity is category + ASCII-folded text:
+        // a case-variant note is unchanged, not added+removed.
+        let book = UpdateNotesDiffBook::parse_spec(
+            "a.b",
+            "1.0",
+            "2.0",
+            "feature|Offline Sync;fix|Crash on empty",
+            "feature|offline sync;feature|Shared folders",
+        )
+        .unwrap();
+        assert_eq!(book.unchanged().len(), 1);
+        assert_eq!(book.added().len(), 1);
+        assert_eq!(book.removed().len(), 1);
+        assert_eq!(book.added()[0].text, "Shared folders");
+        assert_eq!(book.removed()[0].text, "Crash on empty");
+    }
+
+    #[test]
+    fn chief0641_diff_duplicate_notes_classified_per_copy() {
+        // Direct construction: recorded books refuse
+        // duplicates, but the pub fields allow them and the
+        // classification must stay per-copy.
+        let note = |category: NoteCategory, text: &str| DiffNote {
+            category,
+            text: text.into(),
+        };
+        let book = UpdateNotesDiffBook {
+            app_id: "com.example.app".into(),
+            from_version: "1.0.0".into(),
+            to_version: "2.0.0".into(),
+            old_notes: vec![
+                note(NoteCategory::Feature, "Sync"),
+                note(NoteCategory::Feature, "SYNC"),
+                note(NoteCategory::Fix, "Crash"),
+            ],
+            new_notes: vec![
+                note(NoteCategory::Feature, "sync"),
+                note(NoteCategory::Feature, "Sync"),
+                note(NoteCategory::Other, "New"),
+            ],
+        };
+        // Both new copies of the duplicated note are
+        // unchanged, neither old copy is removed.
+        assert_eq!(book.unchanged().len(), 2);
+        assert_eq!(book.added().len(), 1);
+        assert_eq!(book.removed().len(), 1);
+        assert!(book.summary().ends_with("+1 -1 =2"), "{}", book.summary());
+        let lines = book.diff_lines();
+        assert_eq!(lines.iter().filter(|l| l.starts_with("= ")).count(), 2);
     }
 }

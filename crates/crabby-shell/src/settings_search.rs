@@ -81,13 +81,20 @@ pub fn normalize_path(raw: &str) -> String {
 /// True when `path` equals `parent` or lives underneath it
 /// (segment-aware: `/home/u/docs2` is not within `/home/u/docs`).
 pub fn path_is_within(path: &str, parent: &str) -> bool {
-    let (path, parent) = (normalize_path(path), normalize_path(parent));
+    path_is_within_normalized(&normalize_path(path), &normalize_path(parent))
+}
+
+/// `path_is_within` for inputs already through
+/// `normalize_path` (which is idempotent), so per-exclusion /
+/// per-root classification does not re-normalize (and
+/// re-allocate) the same path hundreds of times.
+fn path_is_within_normalized(path: &str, parent: &str) -> bool {
     if parent == "/" {
         return path.starts_with('/');
     }
     path == parent
         || path
-            .strip_prefix(&parent)
+            .strip_prefix(parent)
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
@@ -108,10 +115,8 @@ fn extension_of(path: &str) -> Option<String> {
     }
 }
 
-fn is_hidden_path(path: &str) -> bool {
-    normalize_path(path)
-        .split('/')
-        .any(|c| c.len() > 1 && c.starts_with('.'))
+fn is_hidden_normalized(path: &str) -> bool {
+    path.split('/').any(|c| c.len() > 1 && c.starts_with('.'))
 }
 
 /// Glob match supporting `*` (any run except `/`), `?` (one char
@@ -126,13 +131,27 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     // exclusion that cannot be evaluated must not silently widen,
     // and callers that need a privacy exclusion use a bounded
     // pattern (sanitized settings enforce the same caps).
-    if pattern.chars().count() > MAX_GLOB_PATTERN_CHARS
-        || text.chars().count() > MAX_GLOB_TEXT_CHARS
+    // Cap scans stop at cap+1 chars: counting a hostile
+    // multi-megabyte text in full, once per exclusion, was
+    // itself the amplification.
+    if pattern.chars().take(MAX_GLOB_PATTERN_CHARS + 1).count() > MAX_GLOB_PATTERN_CHARS
+        || text.chars().take(MAX_GLOB_TEXT_CHARS + 1).count() > MAX_GLOB_TEXT_CHARS
     {
         return false;
     }
-    let p: Vec<char> = pattern.to_lowercase().chars().collect();
     let t: Vec<char> = text.to_lowercase().chars().collect();
+    glob_match_folded(pattern, &t)
+}
+
+/// Glob match against text already folded with `to_lowercase`
+/// and already known to be within `MAX_GLOB_TEXT_CHARS`, so
+/// classification folds the path/basename once instead of
+/// once per glob exclusion.
+fn glob_match_folded(pattern: &str, t: &[char]) -> bool {
+    if pattern.chars().take(MAX_GLOB_PATTERN_CHARS + 1).count() > MAX_GLOB_PATTERN_CHARS {
+        return false;
+    }
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
     // Tokenize the pattern so `**` / `**/` are single units.
     #[derive(Clone, Copy, PartialEq)]
     enum Tok {
@@ -355,6 +374,41 @@ impl ExclusionKind {
     }
 }
 
+/// A normalized path with the per-exclusion derivations
+/// (folded path, folded basename, extension) computed once.
+/// Classification consults up to `MAX_INDEX_EXCLUSIONS`
+/// exclusions per indexed path; deriving these inside each
+/// `matches` call re-normalized, re-folded, and re-counted a
+/// potentially hostile path hundreds of times. `None` folded
+/// forms mean "over the glob text cap", exactly the old
+/// `glob_match` refusal for that text (path and basename are
+/// capped independently, as before).
+struct PreparedPath {
+    path: String,
+    folded_path: Option<Vec<char>>,
+    folded_basename: Option<Vec<char>>,
+    extension: Option<String>,
+}
+
+impl PreparedPath {
+    fn new(path: String, need_glob: bool) -> Self {
+        fn folded(text: &str) -> Option<Vec<char>> {
+            (text.chars().take(MAX_GLOB_TEXT_CHARS + 1).count() <= MAX_GLOB_TEXT_CHARS)
+                .then(|| text.to_lowercase().chars().collect())
+        }
+        // Fold only when a glob exclusion will consult it.
+        let folded_path = need_glob.then(|| folded(&path)).flatten();
+        let folded_basename = need_glob.then(|| folded(basename(&path))).flatten();
+        let extension = extension_of(&path);
+        Self {
+            path,
+            folded_path,
+            folded_basename,
+            extension,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Exclusion {
     pub kind: ExclusionKind,
@@ -372,17 +426,34 @@ impl Exclusion {
     }
 
     pub fn matches(&self, path: &str) -> bool {
+        self.matches_prepared(&PreparedPath::new(
+            normalize_path(path),
+            self.kind == ExclusionKind::Glob,
+        ))
+    }
+
+    fn matches_prepared(&self, prep: &PreparedPath) -> bool {
         if self.pattern.is_empty() {
             return false;
         }
-        let path = normalize_path(path);
         match self.kind {
-            ExclusionKind::Path => path_is_within(&path, &self.pattern),
-            ExclusionKind::Glob => {
-                glob_match(&self.pattern, &path) || glob_match(&self.pattern, basename(&path))
+            // Pattern may be forged un-normalized (pub fields);
+            // normalize it exactly as `path_is_within` did.
+            ExclusionKind::Path => {
+                path_is_within_normalized(&prep.path, &normalize_path(&self.pattern))
             }
-            ExclusionKind::Extension => extension_of(&path).as_deref() == Some(&self.pattern),
-            ExclusionKind::Name => path
+            ExclusionKind::Glob => {
+                prep.folded_path
+                    .as_deref()
+                    .is_some_and(|t| glob_match_folded(&self.pattern, t))
+                    || prep
+                        .folded_basename
+                        .as_deref()
+                        .is_some_and(|t| glob_match_folded(&self.pattern, t))
+            }
+            ExclusionKind::Extension => prep.extension.as_deref() == Some(&self.pattern),
+            ExclusionKind::Name => prep
+                .path
                 .split('/')
                 .any(|c| c.eq_ignore_ascii_case(&self.pattern)),
         }
@@ -495,12 +566,18 @@ impl IndexSettings {
         if !self.enabled {
             return IndexDecision::IndexDisabled;
         }
-        let path = normalize_path(path);
+        let need_glob = self
+            .exclusions
+            .iter()
+            .take(MAX_INDEX_EXCLUSIONS)
+            .any(|e| e.kind == ExclusionKind::Glob && !e.pattern.is_empty());
+        let prep = PreparedPath::new(normalize_path(path), need_glob);
+        let path = &prep.path;
         if let Some(ex) = self
             .exclusions
             .iter()
             .take(MAX_INDEX_EXCLUSIONS)
-            .find(|e| e.matches(&path))
+            .find(|e| e.matches_prepared(&prep))
         {
             return IndexDecision::Excluded(ex.pattern.clone());
         }
@@ -508,7 +585,7 @@ impl IndexSettings {
             .roots
             .iter()
             .take(MAX_INDEX_ROOTS)
-            .filter(|r| path_is_within(&path, &r.path))
+            .filter(|r| path_is_within_normalized(path, &normalize_path(&r.path)))
             .max_by_key(|r| r.path.len());
         let Some(root) = root else {
             return IndexDecision::NoMatchingRoot;
@@ -516,14 +593,14 @@ impl IndexSettings {
         if !root.enabled {
             return IndexDecision::RootDisabled(root.path.clone());
         }
-        if !root.recursive && path != root.path {
+        if !root.recursive && *path != root.path {
             // Non-recursive root indexes only its direct children.
             let parent = path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
             if normalize_path(parent) != root.path {
                 return IndexDecision::NoMatchingRoot;
             }
         }
-        if !self.include_hidden && is_hidden_path(&path) {
+        if !self.include_hidden && is_hidden_normalized(path) {
             return IndexDecision::Hidden;
         }
         IndexDecision::Indexed
@@ -847,7 +924,10 @@ impl SearchHistory {
     /// Drop entries older than the retention window. Returns count.
     pub fn prune(&mut self, settings: &HistorySettings, now_unix: i64) -> usize {
         let before = self.entries.len();
-        let cutoff = now_unix - i64::from(settings.retention_days) * 86_400;
+        // Saturating: a forged/backdated `now_unix` near
+        // i64::MIN must not overflow (debug panic; release
+        // wrap would prune everything).
+        let cutoff = now_unix.saturating_sub(i64::from(settings.retention_days) * 86_400);
         self.entries.retain(|e| e.unix_secs >= cutoff);
         self.entries.truncate(settings.max_entries.max(1) as usize);
         before - self.entries.len()
@@ -1220,7 +1300,10 @@ impl PermissionHistory {
     }
     pub fn prune(&mut self, settings: &PermissionHistorySettings, now_unix: i64) -> usize {
         let before = self.entries.len();
-        let cutoff = now_unix - i64::from(settings.retention_days) * 86_400;
+        // Saturating: a forged/backdated `now_unix` near
+        // i64::MIN must not overflow (debug panic; release
+        // wrap would prune everything).
+        let cutoff = now_unix.saturating_sub(i64::from(settings.retention_days) * 86_400);
         self.entries.retain(|e| e.unix_secs >= cutoff);
         self.entries.truncate(settings.max_entries.max(1) as usize);
         before - self.entries.len()
@@ -2343,7 +2426,9 @@ impl SearchSettings {
         let mut saw_roots = false;
         let mut saw_exclusions = false;
         // Scalar keys already seen; first value wins (proof29).
-        let mut seen_keys: Vec<&str> = Vec::new();
+        // Seen-set: unknown keys inserted too (quadratic Vec
+        // within the line cap).
+        let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
         // Restrictive keys already set explicitly in this text;
         // repeats may only tighten them (see parse docs).
         let mut seen_permissions: Vec<AgentAction> = Vec::new();
@@ -2361,10 +2446,9 @@ impl SearchSettings {
             };
             let (k, v) = (k.trim(), v.trim());
             if !matches!(k, "index.root" | "index.exclusion" | "agent.permission") {
-                if seen_keys.contains(&k) {
+                if !seen_keys.insert(k) {
                     continue;
                 }
-                seen_keys.push(k);
             }
             let b = |slot: &mut bool| {
                 if let Some(x) = parse_bool(v) {
@@ -3735,5 +3819,98 @@ mod proof29_tests {
                 .decision,
             Decision::Allow
         );
+    }
+
+    #[test]
+    fn chief2341_classify_prepared_path_equivalence() {
+        let mut s = IndexSettings::default();
+        s.roots = vec![IndexRoot::new("/")];
+        s.exclusions = vec![
+            Exclusion::new(ExclusionKind::Glob, "*.tmp"),
+            Exclusion::new(ExclusionKind::Name, "node_modules"),
+            Exclusion::new(ExclusionKind::Extension, "log"),
+            // Forged un-normalized pattern (pub fields) must
+            // still normalize before matching.
+            Exclusion {
+                kind: ExclusionKind::Path,
+                pattern: "/home//u/../u/private/".into(),
+            },
+        ];
+        assert_eq!(
+            s.classify("/home/u/file.TMP"),
+            IndexDecision::Excluded("*.tmp".into())
+        );
+        assert_eq!(
+            s.classify("/home/u/node_modules/pkg/index.js"),
+            IndexDecision::Excluded("node_modules".into())
+        );
+        assert_eq!(
+            s.classify("/home/u/debug.LOG"),
+            IndexDecision::Excluded("log".into())
+        );
+        assert!(matches!(
+            s.classify("/home/u/private/secret.txt"),
+            IndexDecision::Excluded(_)
+        ));
+        assert_eq!(s.classify("/home/u/notes.txt"), IndexDecision::Indexed);
+        // Path over the glob text cap: full-path glob cannot
+        // match, but the basename glob still can.
+        let deep = format!("/{}/file.tmp", "a".repeat(5000));
+        assert_eq!(s.classify(&deep), IndexDecision::Excluded("*.tmp".into()));
+        s.exclusions = vec![Exclusion::new(ExclusionKind::Glob, "*/file.tmp")];
+        assert_eq!(s.classify(&deep), IndexDecision::Indexed);
+        // Over-cap pattern never matches; Unicode fold
+        // expansion still matches.
+        assert!(!glob_match(&"a".repeat(513), &"a".repeat(513)));
+        assert!(glob_match("\u{130}", "i\u{307}"));
+        assert!(!glob_match("*a*a*a*b", &"a".repeat(4097)));
+    }
+}
+
+#[cfg(test)]
+mod chief0741_tests {
+    use super::*;
+
+    #[test]
+    fn chief0741_history_prune_cutoff_saturates() {
+        let settings = HistorySettings {
+            retention_days: 3650,
+            max_entries: 10,
+            ..Default::default()
+        };
+        let mut h = SearchHistory::default();
+        assert!(h.record(
+            &settings,
+            false,
+            SearchHistoryEntry {
+                query: "report".into(),
+                unix_secs: 0,
+                source: SearchSource::Files,
+                result_count: 1,
+                opened_path: None,
+            },
+        ));
+        // Backdated clock at the i64 floor: cutoff saturates
+        // instead of wrapping past the entry and pruning it.
+        assert_eq!(h.prune(&settings, i64::MIN), 0);
+        assert_eq!(h.entries().len(), 1);
+        let perm_settings = PermissionHistorySettings {
+            retention_days: 3650,
+            max_entries: 10,
+            ..Default::default()
+        };
+        let mut ph = PermissionHistory::default();
+        assert!(ph.record(
+            &perm_settings,
+            PermissionHistoryEntry {
+                unix_secs: 0,
+                action: AgentAction::SearchFiles,
+                path: None,
+                decision: Decision::Allow,
+                reason: String::new(),
+            },
+        ));
+        assert_eq!(ph.prune(&perm_settings, i64::MIN), 0);
+        assert_eq!(ph.entries().len(), 1);
     }
 }

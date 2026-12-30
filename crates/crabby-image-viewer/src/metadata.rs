@@ -4925,16 +4925,7 @@ impl JpegCodingState {
 
 /// Adler-32 for zlib stream accounting.
 fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for chunk in data.chunks(5552) {
-        for &byte in chunk {
-            a += byte as u32;
-            b += a;
-        }
-        a %= 65521;
-        b %= 65521;
-    }
-    (b << 16) | a
+    foundation::checksum::adler32(data)
 }
 
 /// A PNG IDAT/fdAT zlib stream must inflate to exactly the

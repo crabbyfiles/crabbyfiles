@@ -356,12 +356,27 @@ pub fn messages_to_mbox(messages: &[&Message]) -> String {
 /// Split mbox text into raw messages (mboxo/mboxrd `>From `
 /// unescaping, `X-Status`/`Status` flag letters honoured).
 pub fn parse_mbox(text: &str) -> Vec<(String, Flags)> {
+    parse_mbox_capped(text, usize::MAX)
+}
+
+/// [`parse_mbox`] stopping after `max_messages` messages:
+/// the import path caps at [`MAX_IMPORT_MESSAGES`], and
+/// materialising every message (with a header parse each)
+/// before that cap let a separator-stuffed import file
+/// build millions of messages that were then discarded.
+pub fn parse_mbox_capped(text: &str, max_messages: usize) -> Vec<(String, Flags)> {
     let mut messages: Vec<(String, Flags)> = Vec::new();
     let mut current: Option<String> = None;
     for line in text.lines() {
+        if messages.len() >= max_messages {
+            break;
+        }
         if line.starts_with("From ") && is_mbox_separator(line) {
             if let Some(raw) = current.take() {
                 messages.push(finish_mbox_message(raw));
+                if messages.len() >= max_messages {
+                    return messages;
+                }
             }
             current = Some(String::new());
             continue;
@@ -460,23 +475,30 @@ impl MailStore {
             }
             Some(_) => {}
         }
-        let raws = parse_mbox(text);
+        let raws = parse_mbox_capped(text, MAX_IMPORT_MESSAGES);
         if raws.is_empty() {
             return Err("no messages found in the import text".into());
         }
         let mut report = ImportReport::default();
-        for (raw, mbox_flags) in raws.into_iter().take(MAX_IMPORT_MESSAGES) {
+        // Duplicate index built once: rescanning every stored
+        // message per imported message was O(import x store).
+        // Keyed exactly as the old scan matched (same account,
+        // exact Message-ID header); imported messages are
+        // inserted as they land, as the old scan saw them.
+        let mut known_mids: std::collections::HashSet<String> = self
+            .messages
+            .iter()
+            .filter(|m| m.account_id == account_id)
+            .filter_map(|m| m.message_id_header.clone())
+            .collect();
+        for (raw, mbox_flags) in raws {
             let parsed = parse_mime_message(&raw);
             if parsed.from.is_none() && parsed.subject.is_empty() && parsed.body_text.is_empty() {
                 report.skipped_unparseable += 1;
                 continue;
             }
             if let Some(mid) = &parsed.message_id {
-                let duplicate = self.messages.iter().any(|m| {
-                    m.account_id == account_id
-                        && m.message_id_header.as_deref() == Some(mid.as_str())
-                });
-                if duplicate {
+                if known_mids.contains(mid.as_str()) {
                     report.skipped_duplicates += 1;
                     continue;
                 }
@@ -484,6 +506,9 @@ impl MailStore {
             let mut msg = parsed.into_message(account_id, folder_id, now_unix);
             msg.flags = mbox_flags;
             msg.labels.push("imported".into());
+            if let Some(mid) = &msg.message_id_header {
+                known_mids.insert(mid.clone());
+            }
             self.add_message(msg);
             report.imported += 1;
         }
@@ -888,6 +913,21 @@ mod tests {
     use crate::{demo_mailbox, FolderKind};
 
     #[test]
+    fn chief1111_parse_mbox_capped_boundaries() {
+        let mbox = "From a@b Mon Jan  1 00:00:00 2024\nSubject: one\n\nfirst\n\
+                    From a@b Mon Jan  1 00:00:00 2024\nSubject: two\n\nsecond\n\
+                    From a@b Mon Jan  1 00:00:00 2024\nSubject: three\n\nthird\n";
+        assert_eq!(parse_mbox(mbox).len(), 3);
+        assert_eq!(parse_mbox_capped(mbox, 0).len(), 0);
+        assert_eq!(parse_mbox_capped(mbox, 1).len(), 1);
+        assert_eq!(parse_mbox_capped(mbox, 3).len(), 3);
+        assert_eq!(parse_mbox_capped(mbox, 99).len(), 3);
+        // Capped prefix is identical to parse-all-then-take.
+        assert_eq!(parse_mbox_capped(mbox, 2), parse_mbox(mbox)[..2].to_vec());
+        assert!(parse_mbox_capped(mbox, 2)[1].0.contains("second"));
+    }
+
+    #[test]
     fn eml_round_trips_through_the_mime_parser() {
         let store = demo_mailbox(1_800_000_000);
         let msg = store
@@ -944,6 +984,44 @@ mod tests {
             .import_mail_text(&acc, &inbox, tricky, 1_800_000_300)
             .unwrap();
         assert_eq!(again.skipped_duplicates, 1);
+    }
+
+    #[test]
+    fn mbox_import_dedupes_within_batch_and_per_account() {
+        let mut store = demo_mailbox(1_800_000_000);
+        let acc = store.accounts[0].id.clone();
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        // Same Message-ID twice in one import: second is a
+        // duplicate of the just-imported first.
+        let mbox = "From a@b.example Thu, 17 Dec 2026 10:00:00 +0000\n\
+                      From: a@b.example\nSubject: one\nMessage-ID: <dup@b.example>\n\nfirst\n\
+                      From a@b.example Thu, 17 Dec 2026 11:00:00 +0000\n\
+                      From: a@b.example\nSubject: two\nMessage-ID: <dup@b.example>\n\nsecond\n";
+        let report = store
+            .import_mail_text(&acc, &inbox, mbox, 1_800_000_100)
+            .unwrap();
+        assert_eq!(report.imported, 1, "{report:?}");
+        assert_eq!(report.skipped_duplicates, 1, "{report:?}");
+        // A different account holding the same Message-ID does
+        // not make a fresh import into this account a duplicate
+        // of *that* copy: clear this account's copy first.
+        store
+            .messages
+            .retain(|m| m.message_id_header.as_deref() != Some("dup@b.example"));
+        let mut foreign = store.messages[0].clone();
+        foreign.id = "foreign-copy".into();
+        foreign.account_id = "other-account".into();
+        foreign.message_id_header = Some("dup@b.example".into());
+        store.messages.push(foreign);
+        let report = store
+            .import_mail_text(&acc, &inbox, mbox, 1_800_000_200)
+            .unwrap();
+        assert_eq!(report.imported, 1, "{report:?}");
+        assert_eq!(report.skipped_duplicates, 1, "{report:?}");
     }
 
     #[test]

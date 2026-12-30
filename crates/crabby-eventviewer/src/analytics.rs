@@ -12,8 +12,17 @@ use std::path::{Path, PathBuf};
 pub fn crabby_log_dirs(home: Option<&Path>, xdg_state: Option<&Path>) -> Vec<PathBuf> {
     // Absolute only: empty/relative HOME or XDG_STATE_HOME would
     // resolve against the CWD and discover planted logs there.
-    let home = home.filter(|h| h.is_absolute());
-    let xdg_state = xdg_state.filter(|x| x.is_absolute());
+    // A `..` component is refused too: lexical roots containing
+    // it name a different directory than they appear to, and
+    // canonical confinement checks compare against them.
+    let plain_absolute = |p: &&Path| {
+        p.is_absolute()
+            && !p
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+    };
+    let home = home.filter(plain_absolute);
+    let xdg_state = xdg_state.filter(plain_absolute);
     let mut out = Vec::new();
     if let Some(x) = xdg_state {
         out.push(x.join("crabby"));
@@ -37,7 +46,10 @@ pub fn crabby_log_dirs(home: Option<&Path>, xdg_state: Option<&Path>) -> Vec<Pat
 /// a hostile filename (ESC/newline/bidi) cannot forge UI lines
 /// or drive a terminal. The exact path stays in `Source::id`.
 fn clean_display(text: &str, max_chars: usize) -> String {
-    crate::sanitize_log_text(text, max_chars)
+    // Redact before cap: summary/top-provider text is a
+    // display sink, and capping first leaked the prefix of a
+    // quoted credential straddling the cap.
+    crate::correlation::redact_capped(text, max_chars)
         .chars()
         .map(|c| {
             if matches!(c, '\n' | '\t' | '\r') {
@@ -108,7 +120,9 @@ fn readable_regular_file(path: &Path) -> bool {
 pub fn discover_crabby_logs_in(dirs: &[PathBuf]) -> Vec<Source> {
     const MAX_ENTRIES_PER_DIR: usize = 8192;
     const MAX_FILES: usize = 20;
-    let mut files: Vec<PathBuf> = Vec::new();
+    // (file, directory it was discovered in) — the directory
+    // is needed to confine symlinked files to their root.
+    let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut scan_capped = false;
     let mut dirs_capped = dirs.len() > 64;
     let mut entry_errors = 0usize;
@@ -118,6 +132,17 @@ pub fn discover_crabby_logs_in(dirs: &[PathBuf]) -> Vec<Source> {
         if files.len() >= 4096 {
             dirs_capped = true;
             break;
+        }
+        // Relative or `..`-bearing roots resolve against the
+        // CWD / a different directory than named: never scan
+        // them, and disclose the skip as unreadable.
+        if !dir.is_absolute()
+            || dir
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            unreadable_dirs += 1;
+            continue;
         }
         match std::fs::read_dir(dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -135,14 +160,17 @@ pub fn discover_crabby_logs_in(dirs: &[PathBuf]) -> Vec<Source> {
                         continue;
                     };
                     let path = e.path();
+                    // Extension first (lossy is enough for the
+                    // ASCII suffix): a non-UTF-8 non-log file is
+                    // not a "skipped log name" in the disclosure.
+                    let lossy_name = e.file_name().to_string_lossy().to_lowercase();
+                    if !(lossy_name.ends_with(".log") || lossy_name.ends_with(".txt")) {
+                        continue;
+                    }
                     // Non-UTF-8 names lossy-collide into one
                     // source id; skip and disclose instead.
-                    let Some(raw_name) = e.file_name().to_str().map(str::to_string) else {
+                    if e.file_name().to_str().is_none() {
                         non_utf8 += 1;
-                        continue;
-                    };
-                    let name = raw_name.to_lowercase();
-                    if !(name.ends_with(".log") || name.ends_with(".txt")) {
                         continue;
                     }
                     // Regular files only (symlinks to regular files
@@ -150,16 +178,16 @@ pub fn discover_crabby_logs_in(dirs: &[PathBuf]) -> Vec<Source> {
                     // A path whose metadata fails (broken symlink,
                     // race) is listed unavailable rather than hidden.
                     match std::fs::metadata(&path) {
-                        Ok(md) if md.is_file() => files.push(path),
+                        Ok(md) if md.is_file() => files.push((path, dir.clone())),
                         Ok(_) => {}
-                        Err(_) => files.push(path),
+                        Err(_) => files.push((path, dir.clone())),
                     }
                 }
             }
         }
     }
     files.sort();
-    files.dedup();
+    files.dedup_by(|a, b| a.0 == b.0);
     if files.is_empty()
         && (scan_capped || dirs_capped || unreadable_dirs > 0 || entry_errors > 0 || non_utf8 > 0)
     {
@@ -212,24 +240,59 @@ pub fn discover_crabby_logs_in(dirs: &[PathBuf]) -> Vec<Source> {
     files
         .into_iter()
         .take(MAX_FILES)
-        .map(|path| {
+        .map(|(path, dir)| {
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let available = readable_regular_file(&path);
+            let id = format!("crabby:{}", path.display());
+            // A symlinked log is available only when its
+            // canonical target stays directly in the same
+            // directory with a log extension — the same
+            // confinement the loader applies. Marking an
+            // escaping link (e.g. to a credential file)
+            // available was a wrong-target promise the load
+            // then refused. An over-long id likewise cannot
+            // pass source validation, so it is not available.
+            let confined = match std::fs::symlink_metadata(&path) {
+                Ok(md) if md.file_type().is_symlink() => {
+                    match (std::fs::canonicalize(&path), std::fs::canonicalize(&dir)) {
+                        (Ok(target), Ok(root)) => {
+                            target.parent() == Some(root.as_path())
+                                && target
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_lowercase())
+                                    .is_some_and(|n| n.ends_with(".log") || n.ends_with(".txt"))
+                        }
+                        _ => false,
+                    }
+                }
+                _ => true,
+            };
+            let available = confined && id.len() <= 4096 && readable_regular_file(&path);
             let mut note = cap_note.clone();
             if !available {
                 if !note.is_empty() {
                     note.push_str("; ");
                 }
-                note.push_str("not a readable regular file");
+                note.push_str(if !confined {
+                    "symlink target leaves the log directory; refusing"
+                } else if id.len() > 4096 {
+                    "path too long to use as a source id"
+                } else {
+                    "not a readable regular file"
+                });
             }
             Source {
-                id: format!("crabby:{}", path.display()),
-                label: format!("Crabby · {}", clean_display(&name, 256)),
+                id,
+                // Exactly the form validate_source recomputes
+                // (clean_source_name): discovery capped at 128
+                // chars while the validator expected the
+                // 256-char form, so one 129+-char filename
+                // made the whole source list fail validation.
+                label: format!("Crabby · {}", crate::clean_source_name(&name)),
                 kind: SourceKind::CrabbyLog,
-                detail: clean_display(&path.display().to_string(), 1024),
+                detail: crate::clean_display_path(&path.display().to_string()),
                 available,
                 note,
             }
@@ -254,27 +317,84 @@ pub fn crabby_sources() -> Vec<Source> {
         kind: SourceKind::CrabbyLog,
         detail: "none found".into(),
         available: false,
-        // Every directory looked in, not a truncated sample.
-        note: format!(
-            "looked in {}",
-            dirs.iter()
-                .map(|d| clean_display(&d.display().to_string(), 1024))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        // Every directory looked in when they fit the note
+        // bound source validation enforces (1024 bytes);
+        // otherwise an honest count, never an over-long note
+        // that makes the placeholder itself invalid.
+        note: {
+            let full = format!(
+                "looked in {}",
+                dirs.iter()
+                    .map(|d| clean_display(&d.display().to_string(), 1024))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            if full.len() <= 1024 {
+                full
+            } else {
+                format!(
+                    "looked in {} directories (paths too long to list here)",
+                    dirs.len()
+                )
+            }
+        },
     }]
 }
 
 // ---------- rollups ----------
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ProviderStat {
     pub provider: String,
     pub total: usize,
     pub errors: usize, // Error + Critical
     pub warnings: usize,
 }
+
+/// Provider text is untrusted log content: Debug shows its
+/// length and the counts, never the provider itself.
+impl std::fmt::Debug for ProviderStat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderStat")
+            .field("provider_chars", &self.provider.chars().take(4097).count())
+            .field("total", &self.total)
+            .field("errors", &self.errors)
+            .field("warnings", &self.warnings)
+            .finish()
+    }
+}
+
+/// Display identity for a cleaned provider/count key that is
+/// not the empty-provider sentinel. A literal name that could
+/// be mistaken for a generated display — any quote-layered
+/// `(no provider)`, or a trailing `#<16 hex>` like the
+/// long-key hash suffix — is quoted one more layer, so two
+/// distinct keys never render as the same row.
+pub(crate) fn disambiguated_display(cleaned: String) -> String {
+    let mut core = cleaned.as_str();
+    while core.len() >= 2 && core.starts_with('"') && core.ends_with('"') {
+        core = &core[1..core.len() - 1];
+    }
+    let hash_suffix = |s: &str| {
+        let bytes = s.as_bytes();
+        bytes.len() > 17
+            && bytes[bytes.len() - 17] == b'#'
+            && bytes[bytes.len() - 16..]
+                .iter()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    };
+    // Quote-layered forms of a generated display are quoted
+    // again, so they cannot collide with the quoted literal.
+    if core == "(no provider)" || hash_suffix(&cleaned) || hash_suffix(core) {
+        format!("{cleaned:?}")
+    } else {
+        cleaned
+    }
+}
+
 /// Per-provider counts, busiest first (errors break ties).
+/// Only the last 200,000 events in input order are considered
+/// (analysis cap); `summary_line` discloses this when it bites.
 pub fn provider_rollup(events: &[Event]) -> Vec<ProviderStat> {
     let mut map: HashMap<String, ProviderStat> = HashMap::new();
     // Analysis cap + bounded sanitized identity: distinct
@@ -318,13 +438,36 @@ pub fn provider_rollup(events: &[Event]) -> Vec<ProviderStat> {
                     hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
                 }
                 let k = format!("{cleaned}#{hash:016x}");
-                (k.clone(), k)
-            } else if cleaned == "(no provider)" {
-                // Literal name, quoted so it cannot be confused
-                // with the empty-provider row.
-                (cleaned, "\"(no provider)\"".to_string())
+                // Display is redacted before its cap (the
+                // identity key above is never displayed):
+                // capping the raw provider at 256 first left
+                // a quoted credential straddling the cap as a
+                // leaked prefix in summary_line.
+                let shown = crate::correlation::redact_capped(e.provider.trim(), 239);
+                let shown: String = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+                (k, format!("{shown}#{hash:016x}"))
             } else {
-                (cleaned.clone(), cleaned)
+                // Literal name, quoted when it could be
+                // confused with the empty-provider row or a
+                // generated long-key display. Redacted first:
+                // a provider carrying `password="…"` must not
+                // reach summary_line verbatim.
+                let shown = crate::correlation::redact_capped(e.provider.trim(), 256);
+                let shown: String = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+                // Redaction can make distinct providers
+                // display identically (`password=<redacted>`);
+                // a key hash keeps the rows distinguishable.
+                let display = if shown != cleaned {
+                    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+                    for b in cleaned.bytes() {
+                        hash ^= b as u64;
+                        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                    disambiguated_display(format!("{shown}#{hash:016x}"))
+                } else {
+                    disambiguated_display(shown)
+                };
+                (cleaned, display)
             }
         };
         let s = map.entry(key).or_insert_with(|| ProviderStat {
@@ -744,5 +887,179 @@ mod audit_fix_tests {
         let mut refs: Vec<&Event> = evs.iter().collect();
         sort_events(&mut refs, EventSort::Provider);
         assert_eq!(refs.iter().map(|e| e.id).collect::<Vec<_>>(), [2, 3, 1]);
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    fn ev(id: u64, provider: &str) -> Event {
+        Event {
+            id,
+            time: String::new(),
+            sort_key: id as i64,
+            level: Level::Info,
+            source: "t".into(),
+            provider: provider.into(),
+            pid: None,
+            message: "m".into(),
+            raw: "m".into(),
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-ev-depth2-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn log_dirs_refuse_parent_components() {
+        let dirs = crabby_log_dirs(
+            Some(Path::new("/home/u/../victim")),
+            Some(Path::new("/state/../victim")),
+        );
+        assert_eq!(dirs, [PathBuf::from("/var/log/crabby")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_symlink_escape_unavailable_and_relative_dir_disclosed() {
+        let dir = temp_dir("escape");
+        let outside = temp_dir("outside");
+        std::fs::write(outside.join("secret.log"), "host app[1]: secret\n").unwrap();
+        std::fs::write(dir.join("ok.log"), "host app[1]: ok\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.log"), dir.join("escape.log")).unwrap();
+        // Same-directory symlink target without a log
+        // extension is likewise not loadable, hence unavailable.
+        std::fs::write(dir.join("data.bin"), "x\n").unwrap();
+        std::os::unix::fs::symlink(dir.join("data.bin"), dir.join("alias.log")).unwrap();
+        let found = discover_crabby_logs_in(&[dir.clone()]);
+        let by_label = |needle: &str| {
+            found
+                .iter()
+                .find(|s| s.label.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} in {found:?}"))
+        };
+        assert!(by_label("ok.log").available);
+        assert!(!by_label("escape.log").available);
+        assert!(by_label("escape.log")
+            .note
+            .contains("leaves the log directory"));
+        assert!(!by_label("alias.log").available);
+        // Relative root: never scanned against the CWD, and
+        // the skip is disclosed instead of "none found".
+        let found = discover_crabby_logs_in(&[PathBuf::from("relative/logs")]);
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].available);
+        assert!(
+            found[0].note.contains("discovery incomplete"),
+            "{}",
+            found[0].note
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn provider_display_identities_do_not_collide() {
+        let evs = vec![
+            ev(1, ""),
+            ev(2, "(no provider)"),
+            ev(3, "\"(no provider)\""),
+            ev(4, "svc#0123456789abcdef"),
+        ];
+        let rollup = provider_rollup(&evs);
+        let mut displays: Vec<&str> = rollup.iter().map(|p| p.provider.as_str()).collect();
+        displays.sort_unstable();
+        displays.dedup();
+        assert_eq!(displays.len(), 4, "{rollup:?}");
+        assert!(rollup.iter().any(|p| p.provider == "(no provider)"));
+    }
+
+    #[test]
+    fn provider_stat_debug_redacts_provider() {
+        let stat = ProviderStat {
+            provider: "SECRETVALUE".into(),
+            total: 1,
+            errors: 0,
+            warnings: 0,
+        };
+        let dbg = format!("{stat:?}");
+        assert!(!dbg.contains("SECRETVALUE"), "{dbg}");
+        assert!(dbg.contains("provider_chars"), "{dbg}");
+    }
+}
+
+#[cfg(test)]
+mod mustfix_tests {
+    use super::*;
+
+    fn ev(provider: &str) -> Event {
+        Event {
+            id: 1,
+            time: String::new(),
+            sort_key: 1,
+            level: Level::Error,
+            source: "t".into(),
+            provider: provider.into(),
+            pid: None,
+            message: "m".into(),
+            raw: "m".into(),
+        }
+    }
+
+    #[test]
+    fn summary_redacts_provider_quoted_secret_straddling_cap() {
+        // Secret starts before the 256-char provider cap and
+        // its closing quote is far past it.
+        let provider = format!(
+            "{} password=\"SECRETSTRADDLE{}\"",
+            "p".repeat(220),
+            "x".repeat(400)
+        );
+        let rollup = provider_rollup(&[ev(&provider)]);
+        assert!(
+            !rollup[0].provider.contains("SECRETSTRADDLE"),
+            "{}",
+            rollup[0].provider
+        );
+        let summary = summary_line(&[ev(&provider)]);
+        assert!(!summary.contains("SECRETSTRADDLE"), "{summary}");
+        assert!(summary.contains("<redacted>"), "{summary}");
+        // Plain credential provider, no straddle.
+        let summary = summary_line(&[ev("svc password=hunter2secret")]);
+        assert!(!summary.contains("hunter2secret"), "{summary}");
+    }
+
+    #[test]
+    fn discovery_long_filename_label_matches_validator() {
+        // 129..=256-char names: discovery capped the label at
+        // 128 while validate_source expected the 256-char
+        // clean_source_name form, failing the whole list.
+        let dir = std::env::temp_dir().join(format!("crabby-ev-mustfix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = format!("{}.log", "a".repeat(180));
+        std::fs::write(dir.join(&name), "x\n").unwrap();
+        let found = discover_crabby_logs_in(&[dir.clone()]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].label,
+            format!("Crabby · {}", crate::clean_source_name(&name))
+        );
+        assert!(found[0].label.len() <= 512);
+        let _ = std::fs::remove_dir_all(&dir);
+        // Byte bound: multi-byte names stay within 512 bytes
+        // including the Crabby prefix.
+        let cleaned = crate::clean_source_name(&"é".repeat(300));
+        assert!(
+            cleaned.len() + "Crabby · ".len() <= 512,
+            "{}",
+            cleaned.len()
+        );
     }
 }

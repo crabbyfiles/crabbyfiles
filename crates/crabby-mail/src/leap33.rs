@@ -43,20 +43,7 @@ fn clean(s: &str, max: usize) -> String {
 }
 
 fn q(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    foundation::text::json_quote(s)
 }
 
 pub fn html_escape(s: &str) -> String {
@@ -455,7 +442,7 @@ impl FolderPolicyBook {
             ) {
                 continue;
             }
-            let age_days = (now_unix - msg.date_unix).div_euclid(86_400);
+            let age_days = now_unix.saturating_sub(msg.date_unix).div_euclid(86_400);
             if age_days < 0 {
                 continue; // future-dated: never affected
             }

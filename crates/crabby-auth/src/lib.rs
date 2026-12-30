@@ -83,26 +83,34 @@ pub fn initials_for(display_name: &str, fallback: &str) -> String {
     // bound applies before split_whitespace, which would
     // otherwise walk a megabyte of leading whitespace whole.
     let bounded: String = display_name.chars().take(4096).collect();
-    for word in bounded.split_whitespace().take(64) {
+    // Some format-spoof characters are alphanumeric (Hangul
+    // and Egyptian blank fillers are Lo), so the alphanumeric
+    // test alone would paint an invisible initial and hide
+    // the real one behind it.
+    let initial_of = |chars: &mut dyn Iterator<Item = char>| {
+        chars
+            .filter(|c| c.is_alphanumeric() && !is_format_spoof(*c))
+            .find_map(|c| {
+                c.to_uppercase()
+                    .next()
+                    .filter(|up| !up.is_control() && !is_format_spoof(*up))
+            })
+    };
+    // No word-count cap on top of the 4096-char bound: a
+    // budget exhausted by leading punctuation words painted
+    // the fallback identity's initial for a name that had
+    // its own later.
+    for word in bounded.split_whitespace() {
         if out.chars().count() >= 2 {
             break;
         }
-        // The 4096-char bound above is the scan cap; a
-        // separate small budget exhausted by leading
-        // punctuation painted the fallback identity's
-        // initial for a name that had its own later.
-        let found = word.chars().find(|c| c.is_alphanumeric());
-        if let Some(c) = found {
-            if let Some(up) = c.to_uppercase().next() {
-                out.push(up);
-            }
+        if let Some(up) = initial_of(&mut word.chars()) {
+            out.push(up);
         }
     }
     if out.is_empty() {
-        if let Some(c) = fallback.chars().take(512).find(|c| c.is_alphanumeric()) {
-            if let Some(up) = c.to_uppercase().next() {
-                out.push(up);
-            }
+        if let Some(up) = initial_of(&mut fallback.chars().take(512)) {
+            out.push(up);
         }
     }
     if out.is_empty() {
@@ -192,13 +200,32 @@ impl CredentialKind {
 /// OS authentication stack over a zeroizing, locked-memory path
 /// that this preview does not implement; see
 /// `docs/LOCK_SCREEN.md`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Deliberately not `Clone`: a cloned entry would survive
+/// `clear()` on the original, leaving stale credential state
+/// (kind + exact length) alive past the point the field was
+/// wiped. `Debug` is manual and redacted for the same reason —
+/// the exact length is credential metadata and must not reach
+/// logs or panic messages.
+#[derive(PartialEq, Eq)]
 pub struct CredentialEntry {
     // Private: direct assignment would bypass set_kind's
     // clearing and reinterpret a PIN entry as a password (or
     // leave a 128-char password length in a PIN entry).
     kind: CredentialKind,
     len: usize,
+}
+
+impl std::fmt::Debug for CredentialEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Kind is not secret; length is. Never render `len`,
+        // not even bucketed — empty and full entries must be
+        // indistinguishable in debug output.
+        f.debug_struct("CredentialEntry")
+            .field("kind", &self.kind)
+            .field("len", &"[redacted]")
+            .finish()
+    }
 }
 
 impl CredentialEntry {
@@ -330,18 +357,33 @@ impl LockoutState {
     /// Restore persisted state, fail-closed: absurd failure
     /// counts and lockout ends more than a day past `now`
     /// (or before the epoch) are not writer output and yield
-    /// a locked state instead of a reset one.
+    /// a locked state instead of a reset one. The fail-closed
+    /// state never *shortens* a lock: a sane future end is
+    /// preserved and an absurd one is capped at a day, so a
+    /// clock stepped backwards across a restart (making a
+    /// legit end look absurdly far away) or a corrupted
+    /// failure count cannot cut a long lockout to minutes.
     pub fn restored(
         consecutive_failures: u32,
         locked_until_unix: Option<i64>,
         now_unix: i64,
     ) -> Self {
-        let sane_until =
-            locked_until_unix.is_none_or(|u| (0..=now_unix.saturating_add(86_400)).contains(&u));
-        if consecutive_failures > 1_000 || !sane_until {
+        let cap_until = now_unix.saturating_add(86_400);
+        let sane_until = locked_until_unix.is_none_or(|u| (0..=cap_until).contains(&u));
+        // Past the clamped free allowance (20) every failure
+        // earns a delay, so a writer never persists that many
+        // failures with no lockout end; a missing end there
+        // is corruption, not an expired lock (expiry keeps
+        // the past end), and must not hand out a free guess.
+        let missing_until = consecutive_failures > 20 && locked_until_unix.is_none();
+        if consecutive_failures > 1_000 || !sane_until || missing_until {
+            let floor_until = now_unix.saturating_add(300);
+            let preserved = locked_until_unix
+                .map(|u| u.min(cap_until))
+                .unwrap_or(floor_until);
             return Self {
                 consecutive_failures: 1_000,
-                locked_until_unix: Some(now_unix.saturating_add(300)),
+                locked_until_unix: Some(preserved.max(floor_until)),
             };
         }
         Self {
@@ -357,9 +399,13 @@ impl LockoutState {
     pub fn is_locked_out(&self, now_unix: i64) -> bool {
         self.remaining_secs(now_unix) > 0
     }
-    /// Record a rejected attempt. Attempts made while already
-    /// locked out are refused by the controller before reaching
-    /// here, so they never extend the lockout.
+    /// Record a rejected attempt, returning the new delay in
+    /// seconds — or, if already locked out, the remaining
+    /// seconds (the attempt neither counts nor extends the
+    /// lock). Timing is wall-clock Unix seconds: a forward
+    /// clock jump expires a lock early and a backward jump
+    /// extends it, which is why production counters belong
+    /// to the OS stack (see [`LockoutPolicy`]), not here.
     pub fn record_failure(&mut self, policy: &LockoutPolicy, now_unix: i64) -> i64 {
         // Attempts during an active lockout neither count nor
         // extend it (enforced here, not left to the controller):
@@ -378,6 +424,10 @@ impl LockoutState {
         };
         delay
     }
+    /// Clear throttling after a *verified* success. This is
+    /// a caller contract, not a check: calling it on an
+    /// unverified attempt (or during a lockout, when no
+    /// verification should be running) resets the lockout.
     pub fn record_success(&mut self) {
         self.consecutive_failures = 0;
         self.locked_until_unix = None;
@@ -402,7 +452,7 @@ pub enum AuthOutcome {
 /// production backend replaces this trait with one that owns the
 /// secure buffer and the PAM/greetd (Linux), Winlogon (Windows) or
 /// loginwindow (macOS) conversation; it does not widen this one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AuthContext<'a> {
     pub user_id: &'a str,
     /// Desktop session being started (login) or `None` (lock:
@@ -412,10 +462,50 @@ pub struct AuthContext<'a> {
     pub entry_len: usize,
 }
 
+// Manual, redacted Debug: a derived impl printed the exact
+// entry length (the credential metadata `CredentialEntry`'s
+// Debug exists to keep out of logs) plus the user and
+// session identities, so formatting one context for a log
+// or panic undid that redaction.
+impl std::fmt::Debug for AuthContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthContext")
+            .field("user_id", &"[redacted]")
+            .field("session_id", &"[redacted]")
+            .field("kind", &self.kind)
+            .field("entry_len", &"[redacted]")
+            .finish()
+    }
+}
+
 /// The seam where a real OS authentication stack plugs in.
 pub trait Authenticator {
     fn verify(&mut self, ctx: &AuthContext<'_>) -> AuthOutcome;
     fn backend_label(&self) -> &'static str;
+}
+
+/// A caller-supplied backend label is shown on the
+/// login/lock surface, so it passes through only if it
+/// *leads* with an honesty qualifier as a whole word and
+/// carries nothing that could repaint the surface around
+/// it: control/escape sequences, bidi or other format-spoof
+/// characters, or unbounded length. Anything else gets the
+/// canonical fallback, never a trimmed repair.
+fn honest_label<'a>(label: &'a str, qualifiers: &[&str], fallback: &'static str) -> &'a str {
+    if label.len() > 128 || label.chars().any(|c| c.is_control() || is_format_spoof(c)) {
+        return fallback;
+    }
+    let lower = label.to_ascii_lowercase();
+    let leads = qualifiers.iter().any(|word| {
+        lower
+            .strip_prefix(word)
+            .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
+    });
+    if leads {
+        label
+    } else {
+        fallback
+    }
 }
 
 /// Default authenticator: no backend, always unavailable, fail
@@ -439,19 +529,14 @@ impl Authenticator for UnavailableAuthenticator {
     }
     fn backend_label(&self) -> &'static str {
         // Not caller-trusted either: an unavailable stub
-        // wired in with a real backend's name ("PAM (real)")
-        // must still read as unavailable. Only labels that
-        // lead with their honesty qualifier pass through.
-        let lower = self.label.to_ascii_lowercase();
-        if lower.starts_with("preview")
-            || lower.starts_with("no ")
-            || lower.starts_with("test stub")
-            || lower.starts_with("unavailable")
-        {
-            self.label
-        } else {
-            "No authentication backend wired (stub)"
-        }
+        // wired in with a real backend's name ("PAM (real)",
+        // "PreviewXYZ real PAM") must still read as
+        // unavailable.
+        honest_label(
+            self.label,
+            &["preview", "no", "test stub", "unavailable"],
+            "No authentication backend wired (stub)",
+        )
     }
 }
 
@@ -501,17 +586,11 @@ impl Authenticator for DemoAuthenticator {
         // substring is not enough ("Not a demo — real PAM",
         // "Democratic PAM"): the honesty qualifier must
         // lead the label.
-        let lower = self.label.to_ascii_lowercase();
-        let leads = ["demo", "preview"].iter().any(|word| {
-            lower
-                .strip_prefix(word)
-                .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
-        });
-        if leads {
-            self.label
-        } else {
-            "DEMO authenticator (not a real backend)"
-        }
+        honest_label(
+            self.label,
+            &["demo", "preview"],
+            "DEMO authenticator (not a real backend)",
+        )
     }
 }
 
@@ -534,6 +613,39 @@ mod tests {
         }
         assert!(e.is_submittable());
         assert!(!e.push('\n'), "control chars rejected");
+    }
+
+    #[test]
+    fn credential_entry_debug_redacts_secret_and_length() {
+        // Regression: derived Debug printed the exact entry
+        // length (`len: 18`), leaking credential metadata to
+        // any log/panic that formatted the entry.
+        let secret = "correcthorsebatter";
+        assert_eq!(secret.chars().count(), 18);
+        let mut e = CredentialEntry::new(CredentialKind::Password);
+        for c in secret.chars() {
+            assert!(e.push(c));
+        }
+        let dbg = format!("{e:?}");
+        assert!(dbg.contains("[redacted]"), "{dbg}");
+        assert!(!dbg.contains(secret), "{dbg}");
+        assert!(!dbg.contains("18"), "exact length leaked: {dbg}");
+        // Empty and non-empty entries of a kind are
+        // indistinguishable in debug output.
+        let empty = CredentialEntry::new(CredentialKind::Password);
+        assert_eq!(dbg, format!("{empty:?}"));
+        // Same for PINs, where length is even more sensitive.
+        let mut pin = CredentialEntry::new(CredentialKind::Pin);
+        for c in "90210".chars() {
+            assert!(pin.push(c));
+        }
+        let pin_dbg = format!("{pin:?}");
+        assert!(!pin_dbg.contains("90210"), "{pin_dbg}");
+        assert!(!pin_dbg.contains('5'), "PIN length leaked: {pin_dbg}");
+        assert_eq!(
+            pin_dbg,
+            format!("{:?}", CredentialEntry::new(CredentialKind::Pin))
+        );
     }
 
     #[test]
@@ -940,6 +1052,132 @@ mod auth7_tests {
         assert_eq!(
             lock_policy::PreviewMode::ShowSenderOnly.notification_privacy(),
             NotificationPrivacy::HideAll
+        );
+    }
+}
+
+#[cfg(test)]
+mod auth_depth_tests {
+    use super::*;
+
+    #[test]
+    fn auth_depth_context_debug_redacts_identity_and_length() {
+        // Regression: derived Debug on AuthContext printed
+        // user_id, session_id and the exact entry_len,
+        // undoing CredentialEntry's redacted Debug in any
+        // log/panic that formatted the context.
+        let ctx = AuthContext {
+            user_id: "alice-secret-id",
+            session_id: Some("crabby-shell"),
+            kind: CredentialKind::Password,
+            entry_len: 18,
+        };
+        let dbg = format!("{ctx:?}");
+        assert!(dbg.contains("[redacted]"), "{dbg}");
+        assert!(!dbg.contains("alice-secret-id"), "{dbg}");
+        assert!(!dbg.contains("crabby-shell"), "{dbg}");
+        assert!(!dbg.contains("18"), "entry length leaked: {dbg}");
+        // Indistinguishable from any other password context.
+        let other = AuthContext {
+            user_id: "bob",
+            session_id: None,
+            kind: CredentialKind::Password,
+            entry_len: 1,
+        };
+        assert_eq!(dbg, format!("{other:?}"));
+    }
+
+    #[test]
+    fn auth_depth_initials_skip_invisible_fillers() {
+        // Hangul/Egyptian blank fillers are alphanumeric
+        // (Lo) and format-spoof: they must not become an
+        // invisible initial hiding the real name.
+        assert_eq!(initials_for("\u{3164}\u{115f}Roshan Kumar", ""), "RK");
+        assert_eq!(initials_for("\u{13441}alice bob", ""), "AB");
+        assert_eq!(initials_for("\u{ffa0}\u{1160}", "roshan"), "R");
+        assert_eq!(initials_for("", "\u{3164}roshan"), "R");
+        // Leading punctuation words within the scan bound
+        // must not exhaust a word budget and paint the
+        // fallback identity instead.
+        let punct = "! ".repeat(100);
+        assert_eq!(initials_for(&format!("{punct}Roshan Kumar"), "zed"), "RK");
+    }
+
+    #[test]
+    fn auth_depth_restored_never_shortens_a_lock() {
+        // Regression: the absurd-shape branch replaced any
+        // lockout end with now+300, cutting a legit long
+        // lock to five minutes when the failure count was
+        // corrupted or the clock stepped back across a
+        // restart.
+        let r = LockoutState::restored(1_001, Some(1_000 + 80_000), 1_000);
+        assert_eq!(r.remaining_secs(1_000), 80_000);
+        // Absurd far-future end is capped at a day, not
+        // shortened to minutes.
+        let r = LockoutState::restored(5, Some(i64::MAX), 1_000);
+        assert_eq!(r.remaining_secs(1_000), 86_400);
+        // Clock stepped back two days: the legit end is
+        // preserved (remaining is the full day, capped).
+        let r = LockoutState::restored(30, Some(86_400), -86_400);
+        assert_eq!(r.remaining_secs(-86_400), 86_400);
+        // Past the free-allowance clamp a missing end is
+        // corruption and fails closed; at the clamp it is
+        // a legit unthrottled state, and an expired end
+        // stays expired with its count intact.
+        assert_eq!(
+            LockoutState::restored(21, None, 1_000).remaining_secs(1_000),
+            300
+        );
+        assert!(!LockoutState::restored(20, None, 1_000).is_locked_out(1_000));
+        let expired = LockoutState::restored(21, Some(900), 1_000);
+        assert!(!expired.is_locked_out(1_000));
+        assert_eq!(expired.consecutive_failures(), 21);
+    }
+
+    #[test]
+    fn auth_depth_labels_cannot_repaint_the_surface() {
+        // A leading honesty word does not sanitise the rest
+        // of the label: bidi overrides, escape sequences
+        // and newlines must not reach the surface or a log.
+        for label in [
+            "Demo\u{202e} real PAM",
+            "Demo \u{1b}[2Jreal PAM",
+            "Preview\nreal PAM",
+            "Demo\u{200b}stub",
+        ] {
+            assert_eq!(
+                DemoAuthenticator::new(false, label).backend_label(),
+                "DEMO authenticator (not a real backend)",
+                "{label:?}"
+            );
+        }
+        for label in [
+            "PreviewXYZ real PAM",
+            "UnavailableXYZ real PAM",
+            "Nope: real PAM",
+            "Preview\u{202e} only",
+        ] {
+            assert_eq!(
+                UnavailableAuthenticator::new(label).backend_label(),
+                "No authentication backend wired (stub)",
+                "{label:?}"
+            );
+        }
+        // Honest labels still pass through verbatim.
+        assert_eq!(
+            UnavailableAuthenticator::new("No authentication backend wired (stub)").backend_label(),
+            "No authentication backend wired (stub)"
+        );
+        assert_eq!(
+            UnavailableAuthenticator::new("test stub").backend_label(),
+            "test stub"
+        );
+        // Unbounded label length falls back instead of
+        // painting (or allocating a lowercase copy of) it.
+        let long: &'static str = Box::leak(format!("Demo {}", "x".repeat(200)).into_boxed_str());
+        assert_eq!(
+            DemoAuthenticator::new(false, long).backend_label(),
+            "DEMO authenticator (not a real backend)"
         );
     }
 }

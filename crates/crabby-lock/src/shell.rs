@@ -30,119 +30,90 @@ pub const MAX_LABEL_CHARS: usize = 80;
 /// scans over a hostile account list.
 const MAX_TREE_USERS: usize = 512;
 
-/// Hard bound on how much input the sanitiser will scan.
-/// Labels are capped at `max_chars`, but without a scan bound
-/// a hostile string of stripped/whitespace characters would
-/// be walked in full looking for real text.
-const MAX_SANITIZE_SCAN_CHARS: usize = 8192;
-
 /// Bound on nodes considered by focus navigation, so a
 /// forged/restored node list cannot make stepping quadratic
 /// or unbounded.
 const MAX_FOCUS_NODES: usize = 4096;
 
+// ---------- secret-shape redaction (redact before cap) ----------
+//
+// The canonical engine is the shared `crabby-redact`
+// foundation (harvested from this crate's unified shell
+// redactor and extended with the login/services/firewall/
+// recovery/diskmgr semantics: entity/escape decoding,
+// separator-joined and buried separators, `passcode`/`psk`
+// keys, Digest context, bounded linear scans). The local
+// engine is deleted; these wrappers keep the lock crate's
+// public surface and single-line display semantics so the
+// shell tree, physical display, retained error/reason text
+// and agent facade all apply exactly the same rules.
+
+/// Foundation redaction marker (`[redacted]`).
+#[cfg(test)]
+pub(crate) const REDACTED: &str = crabby_redact::REDACTED;
+
+/// Character folding for label-skeleton comparison,
+/// delegated to the foundation.
+pub(crate) use crabby_redact::fold_char;
+
+/// Redact secret shapes in already-sanitised text,
+/// delegated to the foundation.
+pub(crate) fn redact_secrets(text: &str) -> String {
+    crabby_redact::redact_display_secrets(text)
+}
+
 /// Strip control characters, bidi overrides/isolates and
 /// zero-width characters, collapse whitespace runs to one
 /// space, and cap the result at `max_chars` characters
 /// (with an ellipsis when truncated). Pure and total.
+/// Delegated to the foundation sanitiser (identical
+/// hostile-character set).
 pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    let mut chars = 0usize;
-    let mut pending_space = false;
-    for c in text.chars().take(MAX_SANITIZE_SCAN_CHARS) {
-        let hostile = c.is_control()
-            || matches!(
-                c,
-                '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{200E}' | '\u{200F}' | '\u{061C}'
-                    | '\u{200B}'..='\u{200D}'
-                    | '\u{FEFF}'
-                    // Word joiner, soft hyphen, combining grapheme
-                    // joiner, Mongolian vowel separator, variation
-                    // selectors, tag characters, object replacement
-                    // and Hangul fillers: all invisible spoofing kit.
-                    | '\u{2060}' | '\u{00AD}' | '\u{034F}' | '\u{180B}'..='\u{180F}'
-                    | '\u{1D17B}'..='\u{1D182}' | '\u{13430}'..='\u{13442}'
-                    | '\u{17B4}' | '\u{17B5}'
-                    | '\u{FE00}'..='\u{FE0F}'
-                    | '\u{E0100}'..='\u{E01EF}'
-                    | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
-                    | '\u{FFF0}'..='\u{FFF8}'
-                    | '\u{E0000}'..='\u{E00FF}'
-                    | '\u{FFFC}' | '\u{115F}' | '\u{1160}'
-                    | '\u{3164}' | '\u{FFA0}'
-                    // Invisible operators, deprecated format
-                    // controls, braille blank, interlinear
-                    // annotation anchors.
-                    | '\u{2061}'..='\u{2065}' | '\u{206A}'..='\u{206F}'
-                    | '\u{2800}' | '\u{FFF9}'..='\u{FFFB}'
-                    // Arabic/Syriac format marks, noncharacters:
-                    // invisible or unassigned code points with
-                    // no legitimate place in a lock-screen label.
-                    | '\u{0600}'..='\u{0605}' | '\u{06DD}' | '\u{070F}'
-                    | '\u{0890}'..='\u{0891}' | '\u{08E2}'
-                    | '\u{110BD}' | '\u{110CD}'
-                    | '\u{FDD0}'..='\u{FDEF}' | '\u{FFFE}' | '\u{FFFF}'
-                    // Private-use planes (lock6): render as
-                    // blank/tofu, so they only spoof labels.
-                    | '\u{E000}'..='\u{F8FF}'
-                    | '\u{F0000}'..='\u{FFFFD}'
-                    | '\u{100000}'..='\u{10FFFD}'
-            )
-            // Supplementary-plane noncharacters xFFFE/xFFFF
-            // in every plane (lock4).
-            || (c as u32) & 0xFFFE == 0xFFFE && (c as u32) > 0xFFFF;
-        if c.is_whitespace() {
-            pending_space = !out.is_empty();
-            continue;
-        }
-        if hostile {
-            continue;
-        }
-        if pending_space {
-            if chars >= max_chars {
-                // Truncation through a space is still
-                // truncation (proof23): mark it.
-                if max_chars > 0 {
-                    out.pop();
-                    out.push('\u{2026}');
-                }
-                break;
-            }
-            out.push(' ');
-            chars += 1;
-            pending_space = false;
-        }
-        if chars >= max_chars {
-            if max_chars > 0 {
-                out.pop();
-                out.push('…');
-            }
-            return out;
-        }
-        out.push(c);
-        chars += 1;
+    crabby_redact::sanitize_display_text(text, max_chars)
+}
+
+/// Redact secret-shaped values from already-sanitised text:
+/// `password=…`, `db_password=…`, `x-api-key: …`, `Cookie: …`,
+/// `passphrase = …`, `Bearer …`, URL/bare userinfo, emails,
+/// home paths and opaque tokens become `[redacted]`. Bare
+/// status words (`Password entry only`, `Secret Track`) are
+/// not values and pass through.
+pub fn redact_display_secrets(text: &str) -> String {
+    crabby_redact::redact_display_secrets(text)
+}
+
+/// Hostile display text pipeline: sanitise wide, redact
+/// secrets, then cap. Capping first could show the first
+/// half of a secret that straddled the cap; redacting first
+/// on a wide sanitised form means the cap only ever cuts
+/// already-redacted text.
+pub fn sanitize_redacted(text: &str, max_chars: usize) -> String {
+    // Exact internal status copy (no interpolation, no
+    // secret) that the foundation's buried-`auth` grammar
+    // would otherwise eat whole. Exact-match only after
+    // sanitisation: any appended/altered text goes through
+    // full redaction, so this cannot shield a secret.
+    const INTERNAL_STATUS: &[&str] = &[
+        "unix_chkpwd auth requested but the current user is unknown",
+        "unix_chkpwd auth requested but the current user is unknown; unlock fails closed.",
+        "Demo auth stub: any entry is accepted. This does not lock your session.",
+        "Live feeds - unix_chkpwd auth, not a secure session lock",
+    ];
+    let sanitised = crabby_redact::sanitize_display_text(text, usize::MAX / 4);
+    if INTERNAL_STATUS.contains(&sanitised.as_str()) {
+        return crabby_redact::sanitize_display_text(&sanitised, max_chars);
     }
-    // Scan-cap truncation is truncation (lock4): input past
-    // the scan bound was never examined, so mark it rather
-    // than presenting a prefix as the whole label.
-    if text.chars().nth(MAX_SANITIZE_SCAN_CHARS).is_some() && max_chars > 0 {
-        if chars >= max_chars {
-            out.pop();
-        }
-        out.push('\u{2026}');
-    }
-    out
+    crabby_redact::sanitize_redacted(text, max_chars)
 }
 
 /// True when `text` is already a safe single-line label.
 /// The length check counts at most `max_chars + 1`
 /// characters, so a hostile megabyte label is rejected
-/// without being walked in full.
+/// without being walked in full. A planted marker in
+/// credential position shielding a following secret is
+/// not clean (foundation `contains_secret`).
 pub fn is_clean_label(text: &str, max_chars: usize) -> bool {
-    text.chars().take(max_chars.saturating_add(1)).count() <= max_chars
-        && sanitize_display_text(text, max_chars) == text
+    crabby_redact::Redactor::new().is_clean_label_capped(text, max_chars)
 }
 
 /// Disambiguated label for `users[idx]` (lock6): sanitised
@@ -153,6 +124,68 @@ pub fn is_clean_label(text: &str, max_chars: usize) -> bool {
 /// ("User 2", "Alice (User 1)"). Suffix repeats until
 /// unique; length stays within `max_chars` by truncating
 /// the base, never the suffix.
+fn base_user_label(users: &[crate::model::UserAccount], idx: usize, max_chars: usize) -> String {
+    let label = sanitize_redacted(&users[idx].display_name, max_chars);
+    if label.trim().is_empty() {
+        // The positional fallback obeys the same cap as a
+        // real name (lock8): a tiny cap or a huge index must
+        // not produce an overlong label.
+        sanitize_display_text(&format!("User {}", idx.saturating_add(1)), max_chars)
+    } else {
+        label
+    }
+}
+
+/// Disambiguate `base` against the skeletons of the other
+/// shown labels. Collision is by confusable skeleton, not
+/// exact string (lock8): "Alice", "alice" and a Cyrillic
+/// homoglyph twin are the same label to the person reading
+/// the lock screen, so they must not announce identically.
+fn disambiguated_label(
+    base: &str,
+    idx: usize,
+    // Collision test as a predicate, not an owned set
+    // (chief1141): the batch caller used to clone the whole
+    // shown-skeleton set per row, quadratic allocation over
+    // up to MAX_TREE_USERS rows. `other_count` is the exact
+    // number of colliding skeletons, bounding suffix tries.
+    collides: &dyn Fn(&str) -> bool,
+    other_count: usize,
+    max_chars: usize,
+) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if !collides(&label_skeleton(base)) {
+        return base.to_string();
+    }
+    for n in 1..=other_count + 1 {
+        let suffix = if n == 1 {
+            format!(" (User {})", idx.saturating_add(1))
+        } else {
+            format!(" (User {}-{n})", idx.saturating_add(1))
+        };
+        let candidate = if suffix.chars().count() <= max_chars {
+            let keep = max_chars - suffix.chars().count();
+            format!("{}{suffix}", base.chars().take(keep).collect::<String>())
+        } else {
+            // Cap smaller than the suffix itself (lock8):
+            // keep the distinguishing index, drop the words,
+            // and never exceed the cap.
+            let compact = if n == 1 {
+                format!("U{}", idx.saturating_add(1))
+            } else {
+                format!("U{}-{n}", idx.saturating_add(1))
+            };
+            compact.chars().take(max_chars).collect()
+        };
+        if !collides(&label_skeleton(&candidate)) {
+            return candidate;
+        }
+    }
+    base.chars().take(max_chars).collect()
+}
+
 pub(crate) fn unique_user_label(
     users: &[crate::model::UserAccount],
     idx: usize,
@@ -161,43 +194,65 @@ pub(crate) fn unique_user_label(
     // Bounded work (lock7): only the shown set (first
     // MAX_TREE_USERS+1) plus the selected row can collide
     // visibly; scanning/re-sanitising a forged 100k-row
-    // list per label froze tree construction. Base labels
-    // are computed once into a set.
-    let Some(_) = users.get(idx) else {
-        return format!("User {}", idx.saturating_add(1));
-    };
-    let base_of = |i: usize| {
-        let label = sanitize_display_text(&users[i].display_name, max_chars);
-        if label.trim().is_empty() {
-            format!("User {}", i + 1)
-        } else {
-            label
-        }
-    };
-    let base = base_of(idx);
+    // list per label froze tree construction.
+    if users.get(idx).is_none() {
+        return sanitize_display_text(&format!("User {}", idx.saturating_add(1)), max_chars);
+    }
     let shown = users.len().min(MAX_TREE_USERS + 1);
-    let mut other_bases = std::collections::HashSet::new();
+    let mut other_skeletons = std::collections::HashSet::new();
     for i in (0..shown).chain(std::iter::once(idx)) {
         if i != idx {
-            other_bases.insert(base_of(i));
+            other_skeletons.insert(label_skeleton(&base_user_label(users, i, max_chars)));
         }
     }
-    if !other_bases.contains(&base) {
-        return base;
+    disambiguated_label(
+        &base_user_label(users, idx, max_chars),
+        idx,
+        &|skel| other_skeletons.contains(skel),
+        other_skeletons.len(),
+        max_chars,
+    )
+}
+
+/// Batch form for tree construction (lock8): base labels
+/// and skeletons are computed once for the shown set
+/// instead of re-sanitising up to MAX_TREE_USERS names per
+/// row (quadratic over hostile-length display names).
+fn unique_user_labels(
+    users: &[crate::model::UserAccount],
+    indices: &[usize],
+    max_chars: usize,
+) -> Vec<String> {
+    let bases: Vec<String> = indices
+        .iter()
+        .map(|&i| base_user_label(users, i, max_chars))
+        .collect();
+    let skeletons: Vec<String> = bases.iter().map(|b| label_skeleton(b)).collect();
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for skel in &skeletons {
+        *counts.entry(skel.as_str()).or_default() += 1;
     }
-    for n in 1..=other_bases.len() + 1 {
-        let suffix = if n == 1 {
-            format!(" (User {})", idx + 1)
-        } else {
-            format!(" (User {}-{n})", idx + 1)
-        };
-        let keep = max_chars.saturating_sub(suffix.chars().count());
-        let candidate = format!("{}{suffix}", base.chars().take(keep).collect::<String>());
-        if !other_bases.contains(&candidate) {
-            return candidate;
-        }
-    }
-    base
+    let all: std::collections::HashSet<String> = skeletons.iter().cloned().collect();
+    indices
+        .iter()
+        .enumerate()
+        .map(|(pos, &idx)| {
+            // Others = every shown skeleton except this
+            // row's own occurrence: a skeleton shared with
+            // another row still counts as a collision.
+            // Predicate over the shared set (chief1141):
+            // cloning `all` per row was quadratic.
+            let own = &skeletons[pos];
+            let own_unique = counts[own.as_str()] <= 1;
+            disambiguated_label(
+                &bases[pos],
+                idx,
+                &|skel| all.contains(skel) && !(own_unique && skel == own.as_str()),
+                all.len() - usize::from(own_unique),
+                max_chars,
+            )
+        })
+        .collect()
 }
 
 /// Confusable skeleton for duplicate-label diagnosis
@@ -223,6 +278,19 @@ fn label_skeleton(label: &str) -> String {
                 } else {
                     char::from_u32('a' as u32 + i - 26).unwrap_or(c)
                 }
+            }
+            // Fullwidth/math digits and circled letters
+            // (lock8): "User ２" and "Ⓐlice" read as their
+            // ASCII twins on the lock screen.
+            '\u{ff10}'..='\u{ff19}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            '\u{1d7ce}'..='\u{1d7ff}' => {
+                char::from_u32('0' as u32 + (c as u32 - 0x1d7ce) % 10).unwrap_or(c)
+            }
+            '\u{24b6}'..='\u{24cf}' => {
+                char::from_u32('A' as u32 + (c as u32 - 0x24b6)).unwrap_or(c)
+            }
+            '\u{24d0}'..='\u{24e9}' => {
+                char::from_u32('a' as u32 + (c as u32 - 0x24d0)).unwrap_or(c)
             }
             'а' | 'А' | 'α' | 'Α' => 'a',
             'е' | 'Е' | 'ε' | 'Ε' => 'e',
@@ -252,8 +320,73 @@ fn label_skeleton(label: &str) -> String {
 /// bidi or invisible characters). Forged/restored node
 /// lists may carry ids that must never be handed back as
 /// a focus target.
+/// Internal node-id grammar: an exact allowlist of the ids
+/// this crate actually generates, exempt from the
+/// secret-shape check, which would otherwise reject e.g.
+/// `pin:back` as an explicit code value. Exactness is the
+/// point: a prefix-plus-charset rule let a forged
+/// `unlock:<segment>` or `credential:<segment>` id pass
+/// agent-tree/focus validation verbatim, smuggling an
+/// arbitrary lowercase/digit segment past redaction. Only
+/// these forms are grammar, with exactly one segment after
+/// the prefix: the eight generated `status:` ids, the five
+/// generated `a11y:` ids, `pin:back`/`pin:clear` (never
+/// `pin:<digits>` — a code, not a navigation id),
+/// `user:<digits>`, and the agent tree's replacement
+/// `node:<digits>` / `node:<digits>-<digits>`. The bare
+/// `credential`/`unlock` ids are generated but are not
+/// grammar; they stay valid via the clean-label path, and
+/// their colon forms are never generated. Anything else
+/// (a forged `password:hunter2`, `status:lock:extra`, ...)
+/// is not grammar and must pass redaction unchanged.
+/// Shared with the agent tree validation so both layers
+/// agree.
+pub(crate) fn is_grammar_node_id(id: &str) -> bool {
+    let Some((first, seg)) = id.split_once(':') else {
+        return false;
+    };
+    // Exactly one segment after the prefix.
+    if seg.is_empty() || seg.contains(':') {
+        return false;
+    }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match first {
+        "status" => matches!(
+            seg,
+            "lock"
+                | "network"
+                | "battery"
+                | "notifications"
+                | "media"
+                | "auto-lock"
+                | "users-truncated"
+                | "agent-truncated"
+        ),
+        "a11y" => matches!(
+            seg,
+            "announcements"
+                | "focus-credential-first"
+                | "high-contrast"
+                | "large-text"
+                | "reduce-motion"
+        ),
+        "pin" => matches!(seg, "back" | "clear"),
+        "user" => digits(seg),
+        "node" => match seg.split_once('-') {
+            Some((pos, n)) => digits(pos) && digits(n),
+            None => digits(seg),
+        },
+        _ => false,
+    }
+}
+
 fn is_valid_node_id(id: &str) -> bool {
-    !id.is_empty() && is_clean_label(id, MAX_LABEL_CHARS)
+    // Bounded count (chief1141): a forged megabyte id must
+    // not be walked whole just to fail the cap.
+    !id.is_empty()
+        && id.chars().take(MAX_LABEL_CHARS + 1).count() <= MAX_LABEL_CHARS
+        && sanitize_display_text(id, MAX_LABEL_CHARS) == id
+        && (is_grammar_node_id(id) || is_clean_label(id, MAX_LABEL_CHARS))
 }
 
 // ---------- accessibility / focus-order tree ----------
@@ -297,10 +430,20 @@ impl AccessNode {
         // Fields are public, so a forged/restored node may
         // carry unsanitised text: sanitise at announcement
         // time too, not only at tree construction.
-        let label = sanitize_display_text(&self.label, MAX_LABEL_CHARS);
-        let value = sanitize_display_text(&self.value, MAX_LABEL_CHARS);
-        let detail = sanitize_display_text(&self.detail, MAX_LABEL_CHARS * 2);
-        let mut out = format!("{label}, {}, {value}", self.role.label());
+        let label = sanitize_redacted(&self.label, MAX_LABEL_CHARS);
+        let value = sanitize_redacted(&self.value, MAX_LABEL_CHARS);
+        let detail = sanitize_redacted(&self.detail, MAX_LABEL_CHARS * 2);
+        // Forged nodes may sanitise to empty fields: never
+        // announce dangling separators (", button, ").
+        let mut parts: Vec<String> = Vec::new();
+        if !label.is_empty() {
+            parts.push(label);
+        }
+        parts.push(self.role.label().to_string());
+        if !value.is_empty() {
+            parts.push(value);
+        }
+        let mut out = parts.join(", ");
         if !detail.is_empty() {
             out.push_str(". ");
             out.push_str(&detail);
@@ -324,9 +467,9 @@ fn node(
     AccessNode {
         id,
         role,
-        label: sanitize_display_text(&label, MAX_LABEL_CHARS),
-        value: sanitize_display_text(&value, MAX_LABEL_CHARS),
-        detail: sanitize_display_text(&detail, MAX_LABEL_CHARS * 2),
+        label: sanitize_redacted(&label, MAX_LABEL_CHARS),
+        value: sanitize_redacted(&value, MAX_LABEL_CHARS),
+        detail: sanitize_redacted(&detail, MAX_LABEL_CHARS * 2),
         enabled,
         focusable,
     }
@@ -393,7 +536,7 @@ pub fn accessibility_tree(
         },
         // Sanitise by reference: the announcement may be
         // hostile-length, so never clone it in full first.
-        sanitize_display_text(&controller.announcement, MAX_LABEL_CHARS * 2),
+        sanitize_redacted(&controller.announcement, MAX_LABEL_CHARS * 2),
         true,
         false,
     )];
@@ -405,13 +548,14 @@ pub fn accessibility_tree(
         user_indices.push(controller.selected);
     }
     let shown_users = user_indices.len();
-    for i in user_indices {
+    let user_labels = unique_user_labels(&controller.users, &user_indices, MAX_LABEL_CHARS);
+    for (pos, i) in user_indices.into_iter().enumerate() {
         let user = &controller.users[i];
         let selected = i == controller.selected;
         nodes.push(node(
             format!("user:{i}"),
             AccessRole::Radio,
-            unique_user_label(&controller.users, i, MAX_LABEL_CHARS),
+            user_labels[pos].clone(),
             if selected {
                 "selected".into()
             } else {
@@ -749,7 +893,7 @@ pub fn diagnose(
     // each label is bounded by the sanitize cap.
     let mut seen_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (i, user) in controller.users.iter().take(MAX_DIAGNOSE_USERS).enumerate() {
-        let label = sanitize_display_text(&user.display_name, MAX_LABEL_CHARS);
+        let label = sanitize_redacted(&user.display_name, MAX_LABEL_CHARS);
         let label = if label.trim().is_empty() {
             format!("User {}", i + 1)
         } else {
@@ -866,6 +1010,44 @@ pub fn diagnose(
                 "Media position/duration/volume is out of range".into(),
             ));
         }
+    }
+    // Honest refusal state (lock8): a tree/diagnostic that
+    // only reports lockout hides why entry is refused.
+    // Messages stay generic: no gate reason text, no names.
+    if controller.method_refusal().is_some() {
+        out.push(diag(
+            DiagnosticSeverity::Warning,
+            "method-not-configured",
+            "The current credential kind is not configured for sign-in".into(),
+        ));
+    }
+    if controller.family_blocked_reason(now_unix).is_some() {
+        out.push(diag(
+            DiagnosticSeverity::Warning,
+            "family-blocked",
+            "Family limits currently block sign-in".into(),
+        ));
+    }
+    // Parked secret residue (lock8): an entry that survives
+    // unlock, identity loss, a refusal gate or lockout is
+    // exactly what clear-on-transition exists to prevent;
+    // name it instead of reporting the state healthy. The
+    // message carries no entry length or content.
+    let parked = !controller.entry.is_empty()
+        && (controller.phase != LockPhase::Locked
+            || controller.current_user().is_none()
+            || controller.method_refusal().is_some()
+            || controller.family_blocked_reason(now_unix).is_some()
+            || matches!(
+                controller.feedback(now_unix),
+                EntryFeedback::LockedOut { .. }
+            ));
+    if parked {
+        out.push(diag(
+            DiagnosticSeverity::Error,
+            "entry-parked",
+            "A credential entry is present in a state that must not retain one".into(),
+        ));
     }
     match controller.feedback(now_unix) {
         EntryFeedback::LockedOut { remaining_secs } => out.push(diag(
@@ -1492,5 +1674,469 @@ mod lock6_tests {
             diags.iter().any(|d| d.code == "duplicate-display-label"),
             "{diags:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod lock8_tests {
+    use super::*;
+    use crate::model::{CredentialKind, LockController, LockPhase, UserAccount};
+
+    fn user(id: &str, name: &str) -> UserAccount {
+        UserAccount::new(id, name, "Signed in", true)
+    }
+
+    fn diags(c: &LockController) -> Vec<Diagnostic> {
+        diagnose(
+            c,
+            None,
+            &BatteryStatus::new(50, BatteryState::Discharging, None),
+            &NetworkStatus {
+                kind: NetworkKind::Offline,
+                ssid: None,
+                signal_bars: 0,
+                vpn_active: false,
+            },
+            &AutoLockPolicy::default(),
+            1_000,
+        )
+    }
+
+    #[test]
+    fn unique_label_cap_holds_for_tiny_caps_and_fallbacks() {
+        let users = vec![user("a", "Alice"), user("b", "Alice")];
+        for max in [0, 1, 4, 8, 12] {
+            for i in 0..2 {
+                let label = unique_user_label(&users, i, max);
+                assert!(
+                    label.chars().count() <= max,
+                    "max {max} label {label:?} over cap"
+                );
+            }
+        }
+        let users = vec![user("a", "\u{202e}")];
+        assert!(unique_user_label(&users, 0, 4).chars().count() <= 4);
+        assert!(unique_user_label(&users, 999, 4).chars().count() <= 4);
+    }
+
+    #[test]
+    fn unique_labels_disambiguate_confusable_twins() {
+        // Case and homoglyph twins read identically; the
+        // tree must not announce them identically.
+        let users = vec![user("a", "Alice"), user("b", "alice"), user("c", "Аlice")];
+        let labels: Vec<_> = (0..3).map(|i| unique_user_label(&users, i, 80)).collect();
+        assert_ne!(labels[0], labels[1]);
+        assert_ne!(labels[0], labels[2]);
+        assert_ne!(labels[1], labels[2]);
+        // Batch labels (tree path) agree and stay distinct.
+        let batch = unique_user_labels(&users, &[0, 1, 2], 80);
+        assert_eq!(batch, labels);
+    }
+
+    #[test]
+    fn chief1141_batch_labels_at_shown_cap_match_single() {
+        // Full shown set (MAX_TREE_USERS + 1 rows): duplicate
+        // names, a literal name equal to row 0's generated
+        // suffix, and one unique name. Batch labels must
+        // match the single-row path exactly (the predicate
+        // refactor must not change collision semantics).
+        let mut users: Vec<_> = (0..MAX_TREE_USERS - 1)
+            .map(|i| user(&format!("u{i}"), "Alice"))
+            .collect();
+        users.push(user("lit", "Alice (User 1)"));
+        users.push(user("zed", "Zed"));
+        assert_eq!(users.len(), MAX_TREE_USERS + 1);
+        let indices: Vec<usize> = (0..users.len()).collect();
+        let batch = unique_user_labels(&users, &indices, MAX_LABEL_CHARS);
+        assert_eq!(batch.len(), users.len());
+        // Row 0's first suffix is taken by the literal row.
+        assert_eq!(batch[0], "Alice (User 1-2)");
+        assert_eq!(batch[MAX_TREE_USERS - 1], "Alice (User 1)");
+        assert_eq!(batch[MAX_TREE_USERS], "Zed");
+        let unique: std::collections::HashSet<_> = batch.iter().collect();
+        assert_eq!(unique.len(), batch.len(), "labels not unique");
+        for &i in &[0usize, 1, MAX_TREE_USERS - 1, MAX_TREE_USERS] {
+            assert_eq!(
+                batch[i],
+                unique_user_label(&users, i, MAX_LABEL_CHARS),
+                "row {i}"
+            );
+        }
+        assert!(batch.iter().all(|l| l.chars().count() <= MAX_LABEL_CHARS));
+        // Over-cap node id fails the bounded count.
+        assert!(!is_valid_node_id(&"x".repeat(MAX_LABEL_CHARS + 1)));
+        assert!(is_valid_node_id("user:3"));
+    }
+
+    #[test]
+    fn skeleton_folds_fullwidth_digits_and_circled_letters() {
+        let c = LockController::new(
+            vec![user("a", "User 2"), user("b", "User \u{ff12}")],
+            CredentialKind::Pin,
+        );
+        assert!(diags(&c)
+            .iter()
+            .any(|d| d.code == "duplicate-display-label"));
+        let c = LockController::new(
+            vec![user("a", "Alice"), user("b", "\u{24d0}lice")],
+            CredentialKind::Pin,
+        );
+        assert!(diags(&c)
+            .iter()
+            .any(|d| d.code == "duplicate-display-label"));
+    }
+
+    #[test]
+    fn announcement_never_has_dangling_separators() {
+        let node = AccessNode {
+            id: "x".into(),
+            role: AccessRole::Button,
+            label: "\u{202e}".into(),
+            value: String::new(),
+            detail: String::new(),
+            enabled: true,
+            focusable: true,
+        };
+        assert_eq!(node.announcement(), "button");
+    }
+
+    #[test]
+    fn diagnose_flags_parked_entry_after_unlock() {
+        let mut c = LockController::new(vec![user("a", "Alice")], CredentialKind::Pin);
+        for d in "1234".chars() {
+            c.entry.push(d);
+        }
+        // Entry while locked and ready is normal.
+        assert!(!diags(&c).iter().any(|d| d.code == "entry-parked"));
+        c.phase = LockPhase::UnlockedDemo;
+        let found = diags(&c);
+        assert!(found.iter().any(|d| d.code == "entry-parked"));
+        assert!(!is_healthy(&found));
+        assert!(!format!("{found:?}").contains("1234"));
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    #[test]
+    fn redact_before_cap_never_shows_partial_secret() {
+        // Secret straddling the cap: capped-first would show
+        // "note password=hunt"; redact-first shows none of it.
+        let out = sanitize_redacted("note password=hunter2hunter2 end", 24);
+        assert!(!out.contains("hunter"), "{out}");
+        assert!(out.chars().count() <= 24, "{out}");
+        // Invisible split joins during wide sanitise, then
+        // the joined key is matched and redacted.
+        let out = sanitize_redacted("pass\u{200b}word=hunter2", 80);
+        assert_eq!(out, "password=[redacted]");
+        // Value as the next word, Bearer, and URL userinfo.
+        assert_eq!(
+            sanitize_redacted("token: abc123 Bearer xyz789", 80),
+            "token: [redacted] Bearer [redacted]"
+        );
+        assert_eq!(
+            sanitize_redacted("see https://user:pw@host.example/x", 80),
+            "see https://[redacted]@host.example/x"
+        );
+        // Bare words are not values: normal labels unchanged.
+        for clean in ["Password entry only", "Secret Track", "Alice Token"] {
+            assert_eq!(sanitize_redacted(clean, 80), clean);
+            assert!(is_clean_label(clean, 80), "{clean}");
+        }
+        assert!(!is_clean_label("password=hunter2", 80));
+    }
+
+    #[test]
+    fn shell_redactor_matches_agent_strength() {
+        // Remy residuals: the shell copy used to match only
+        // exact keys, leaking every shape below to the tree,
+        // announcement and physical display while the agent
+        // facade caught them. One canonical engine now.
+        let cases: &[(&str, &str)] = &[
+            ("Bearer abcdef123456", "abcdef123456"),
+            ("Bearer=abcdef123456", "abcdef123456"),
+            ("bearer: abcdef123456", "abcdef123456"),
+            ("password hunter2", "hunter2"),
+            ("password is hunter2", "hunter2"),
+            ("db_password=hunter2", "hunter2"),
+            ("myPassword: hunter2", "hunter2"),
+            ("x-api-key: abcdef123456", "abcdef123456"),
+            ("X-Api-Key=abcdef123456", "abcdef123456"),
+            ("Cookie: session=abcdef123456; theme=dark", "abcdef123456"),
+            ("Set-Cookie: session=abcdef123456", "abcdef123456"),
+            ("passphrase = correct horse battery staple", "correct horse"),
+            ("token abcdef123456", "abcdef123456"),
+            ("session_token=abcdef123456", "abcdef123456"),
+            ("//alice:hunter2@example.com/x", "hunter2"),
+            ("alice:hunter2@example.com", "hunter2"),
+            ("https://alice;hunter2@example.com/x", "hunter2"),
+            ("https://example.com/cb?token=abcdef123456", "abcdef123456"),
+            ("Authorization: Basic dXNlcjpodW50ZXIy", "dXNlcjpodW50ZXIy"),
+            (
+                "Digest username=\"alice\", response=\"0123456789abcdef\"",
+                "0123456789abcdef",
+            ),
+            ("{\"password\": \"hunter2\"}", "hunter2"),
+            ("password%3Dhunter2", "hunter2"),
+            ("alice@example.com", "alice@example.com"),
+            ("alice;hunter2@example.com", "hunter2"),
+            ("alice|hunter2@example.com", "hunter2"),
+            ("alice=hunter2@example.com", "hunter2"),
+            ("/mnt/alice:hunter2@example.com", "hunter2"),
+            ("//alice@example.com/x", "alice"),
+            ("//alice:hunter2", "hunter2"),
+            ("password=<redacted> hunter2", "hunter2"),
+            ("Bearer [hidden] abcdef123456", "abcdef123456"),
+            ("token=[redacted]abcdef123456", "abcdef123456"),
+            ("Cookie: <redacted> session=abcdef123456", "abcdef123456"),
+            ("/home/alice/.ssh/id_rsa", "/home/alice"),
+        ];
+        for (text, secret) in cases {
+            let out = sanitize_redacted(text, 80);
+            assert!(
+                !out.contains(secret),
+                "{text:?} -> {out:?} leaked {secret:?}"
+            );
+            assert!(out.contains(REDACTED), "{text:?} -> {out:?} unmarked");
+            assert!(!is_clean_label(text, 80), "{text:?} judged clean");
+        }
+        // Cap-straddling compound/header secrets: no fragment.
+        for text in [
+            format!("{} db_password=hunter2hunter2", "A".repeat(56)),
+            format!("{} Cookie: session=abcdef123456", "A".repeat(56)),
+            format!("{} Bearer abcdef123456", "A".repeat(60)),
+        ] {
+            let out = sanitize_redacted(&text, 80);
+            assert!(!out.contains("hunter"), "{out}");
+            assert!(!out.contains("abcdef"), "{out}");
+            assert!(out.chars().count() <= 80, "{out}");
+        }
+        // Tiny cap still judges the whole shape (wide window
+        // floor): the value never reaches a 4-char label.
+        let out = sanitize_redacted("password=hunter2", 4);
+        assert!(!out.contains("hunt"), "{out}");
+        assert!(out.chars().count() <= 4, "{out}");
+    }
+
+    #[test]
+    fn shrinkage_cannot_pull_wide_boundary_fragment() {
+        // Email straddling the wide cap (640 at cap 80):
+        // host cut, shape unmatched, shrinkage from the
+        // password redaction would expose `alice@…`.
+        let text = format!("password={}, alice@example.com", "x".repeat(622));
+        let out = sanitize_redacted(&text, 80);
+        assert!(!out.contains("alice@"), "{out}");
+        assert!(out.chars().count() <= 80, "{out}");
+        // Intact secret beyond the cap but inside wide:
+        // pulled in by shrinkage only in redacted form.
+        let text = format!("password={} alice@example.com", "x".repeat(100));
+        let out = sanitize_redacted(&text, 80);
+        assert!(!out.contains("alice@example.com"), "{out}");
+        // Long single-token label still shows its prefix:
+        // the guard must not blank it.
+        let out = sanitize_redacted(&"a".repeat(2000), 80);
+        assert_eq!(out.chars().count(), 80, "{out}");
+        assert!(out.starts_with("aaaa"), "{out}");
+        // Idempotent re-redaction over representative shapes.
+        for text in [
+            "db_password=hunter2pw",
+            "Cookie: session=abcdef123456",
+            "Bearer abcdef123456",
+            "password=<redacted>",
+        ] {
+            let once = sanitize_redacted(text, 80);
+            assert_eq!(sanitize_redacted(&once, 80), once, "{text}");
+        }
+        assert!(is_clean_label("password=[redacted]", 80));
+        assert!(!is_clean_label("password=[hidden]", 80));
+    }
+
+    #[test]
+    fn grammar_node_ids_valid_secret_ids_not() {
+        for id in [
+            "status:lock",
+            "user:3",
+            "a11y:large-text",
+            "pin:back",
+            "credential",
+            "unlock",
+        ] {
+            assert!(is_valid_node_id(id), "{id}");
+        }
+        for id in [
+            "password:hunter2",
+            "pin:1234",
+            "alice@example.com",
+            "token:abcdef123456",
+        ] {
+            assert!(!is_valid_node_id(id), "{id}");
+        }
+        // Internal status prose survives implicit pairing.
+        for text in [
+            "No auth backend; unlock fails closed",
+            "unix_chkpwd auth requested but the current user is unknown",
+            "MPRIS: checking session bus",
+            "session locked",
+        ] {
+            assert_eq!(sanitize_redacted(text, 160), text, "{text}");
+        }
+        // Explicit forms still redact.
+        assert!(!sanitize_redacted("auth=backend123", 80).contains("backend123"));
+        // Exact internal-status exemption cannot shield an
+        // appended secret.
+        assert!(!sanitize_redacted(
+            "unix_chkpwd auth requested but the current user is unknown hunter2secret",
+            160
+        )
+        .contains("hunter2secret"));
+    }
+
+    #[test]
+    fn grammar_node_id_exact_allowlist_rejects_forged_segments() {
+        // Every id form the code actually generates is
+        // grammar (and therefore a valid node id).
+        for id in [
+            "status:lock",
+            "status:network",
+            "status:battery",
+            "status:notifications",
+            "status:media",
+            "status:auto-lock",
+            "status:users-truncated",
+            "status:agent-truncated",
+            "a11y:announcements",
+            "a11y:focus-credential-first",
+            "a11y:high-contrast",
+            "a11y:large-text",
+            "a11y:reduce-motion",
+            "pin:back",
+            "pin:clear",
+            "user:0",
+            "user:3",
+            "user:599",
+            "node:0",
+            "node:5",
+            "node:5-2",
+        ] {
+            assert!(is_grammar_node_id(id), "{id}");
+            assert!(is_valid_node_id(id), "{id}");
+        }
+        // Bare credential/unlock are generated ids, valid via
+        // the clean-label path, but their colon forms are
+        // never generated and are not grammar.
+        for id in ["credential", "unlock"] {
+            assert!(!is_grammar_node_id(id), "{id}");
+            assert!(is_valid_node_id(id), "{id}");
+        }
+        // Forged arbitrary segments are not grammar, whatever
+        // the prefix: the old prefix-plus-charset rule let any
+        // lowercase/digit/-/_ segment through verbatim.
+        for id in [
+            "unlock:hunter2",
+            "credential:hunter2",
+            "status:whatever",
+            "status:lock:extra",
+            "a11y:whatever",
+            "pin:whatever",
+            "pin:1",
+            "pin:1234",
+            "user:alice",
+            "user:3:extra",
+            "user:",
+            "node:abc",
+            "node:5-abc",
+            "node:abc-2",
+            "node:-5",
+            "node:5-",
+            "node:5-2-3",
+            "node:5:2",
+        ] {
+            assert!(!is_grammar_node_id(id), "{id}");
+        }
+        // Secret-shaped forged segments must not survive as
+        // valid node ids through either layer.
+        for id in [
+            "unlock:abcdef1234567890abcdef1234567890",
+            "credential:abcdef1234567890abcdef1234567890",
+            "status:abcdef1234567890abcdef1234567890",
+            "a11y:abcdef1234567890abcdef1234567890",
+            "pin:abcdef1234567890abcdef1234567890",
+            "user:abcdef1234567890abcdef1234567890",
+            "node:abcdef1234567890abcdef1234567890",
+            "status:lock:abcdef1234567890abcdef1234567890",
+        ] {
+            assert!(!is_grammar_node_id(id), "{id}");
+            assert!(!is_valid_node_id(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn residuals2_passcode_psk_entity_separator_quadratic() {
+        // Remy lock #1798 residuals, folded into the
+        // crabby-redact migration: shapes the deleted local
+        // engine leaked or handled quadratically.
+        let cases: &[(&str, &str)] = &[
+            ("passcode=hunter2", "hunter2"),
+            ("psk=hunter2", "hunter2"),
+            ("wifi psk: hunter2", "hunter2"),
+            ("password&#61;hunter2", "hunter2"),
+            ("pass&#119;ord=hunter2", "hunter2"),
+            ("password&equals;hunter2", "hunter2"),
+            ("password\\u003dhunter2", "hunter2"),
+            ("pass\\u0077ord=hunter2", "hunter2"),
+            ("password/hunter2", "hunter2"),
+            ("password(hunter2)", "hunter2"),
+            ("password|hunter2", "hunter2"),
+            ("token[0]=abcdef123456", "abcdef123456"),
+            ("Digest:response=0123456789abcdef", "0123456789abcdef"),
+            (
+                "\u{ff50}\u{ff41}\u{ff53}\u{ff53}\u{ff57}\u{ff4f}\u{ff52}\u{ff44}\u{ff1d}hunter2",
+                "hunter2",
+            ),
+        ];
+        for (text, secret) in cases {
+            let out = sanitize_redacted(text, 80);
+            assert!(!out.contains(secret), "{text:?} -> {out:?} leaked");
+            assert!(out.contains(REDACTED), "{text:?} -> {out:?} unmarked");
+            assert!(!is_clean_label(text, 80), "{text:?} judged clean");
+        }
+        // Separator grammar: secret-key node ids are not
+        // navigation grammar.
+        for id in ["passcode:1234", "psk:hunter2", "password/hunter2"] {
+            assert!(!is_valid_node_id(id), "{id}");
+        }
+        // Innocent prose joins survive.
+        for clean in ["password-rotation", "secret.txt", "Passcode entry"] {
+            assert_eq!(sanitize_redacted(clean, 80), clean, "{clean}");
+        }
+        // Quadratic floods stay bounded and capped.
+        for text in [
+            "a=".repeat(10_000),
+            "/segment".repeat(5_000),
+            format!("password={}", "x".repeat(100_000)),
+            format!("{}password=hunter2", "x".repeat(5_000)),
+        ] {
+            let out = sanitize_redacted(&text, 80);
+            assert!(out.chars().count() <= 80, "{}", out.chars().count());
+            assert!(!out.contains("hunter2"), "{out}");
+        }
+    }
+
+    #[test]
+    fn forged_node_announcement_redacts_secrets() {
+        let node = AccessNode {
+            id: "x".into(),
+            role: AccessRole::Status,
+            label: "token=abc123".into(),
+            value: String::new(),
+            detail: "pin: 1234".into(),
+            enabled: true,
+            focusable: false,
+        };
+        let ann = node.announcement();
+        assert!(!ann.contains("abc123"), "{ann}");
+        assert!(!ann.contains("1234"), "{ann}");
     }
 }

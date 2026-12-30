@@ -184,6 +184,7 @@ pub use sharing::{
 };
 pub mod sync_session;
 pub mod tasks;
+pub(crate) mod textfold;
 pub use tasks::{
     busy_minutes_in_working_hours, find_free_slots, overdue_tasks, parse_tasks, plan_task_sync,
     ready_tasks, sorted_tasks, task_blocked_by, task_content_hash, task_dependency_cycles,
@@ -302,7 +303,7 @@ pub use sync_session::{ConflictChoice, SyncOutcome, SyncSession};
 pub use tz::{known_zone_ids, WallResolution, ZoneOffset};
 pub use views::{
     agenda_view, day_view, month_view, plan_drag, snap_drag_minutes, week_view, year_view,
-    DragMode, DragPlan, ViewKind, YearView, DRAG_SNAP_MINUTES,
+    DragMode, DragPlan, ViewKind, YearView, DRAG_SNAP_MINUTES, MAX_AGENDA_DAYS,
 };
 pub use vtimezone::{
     format_utc_offset, parse_utc_offset, Observance, ObservanceKind, VTimeZone, VtzOffset,

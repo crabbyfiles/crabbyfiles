@@ -155,8 +155,17 @@ impl AgentApi {
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
         // Detail can embed a widget title: strip spoof/control
         // kit like every other display surface (proof23).
+        // Bounded scan: filter-then-take walked an unbounded
+        // spoof-char prefix in an embedded title.
         let detail: String = detail
             .chars()
+            .take(MAX_AUDIT_DETAIL_CHARS * 4 + 64)
+            .filter(|c| !crate::media::is_format_spoof(*c))
+            .take(MAX_AUDIT_DETAIL_CHARS)
+            .collect();
+        let undo: String = undo
+            .chars()
+            .take(MAX_AUDIT_DETAIL_CHARS * 4 + 64)
             .filter(|c| !crate::media::is_format_spoof(*c))
             .take(MAX_AUDIT_DETAIL_CHARS)
             .collect();
@@ -165,7 +174,7 @@ impl AgentApi {
             action: action.to_string(),
             detail,
             ok,
-            undo_note: undo.to_string(),
+            undo_note: undo,
         });
         if self.audit.len() > MAX_AUDIT_ENTRIES {
             let excess = self.audit.len() - MAX_AUDIT_ENTRIES;
@@ -1010,5 +1019,27 @@ mod proof23_tests {
         let _ = api.list_widgets(1_797_372_330);
         assert!(api.audit().is_empty(), "audit readable without can_read");
         assert_eq!(api.dropped_audit_entries(), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof1711_tests {
+    use super::*;
+    use crate::model::Board;
+
+    #[test]
+    fn proof1711_audit_detail_bounded_scan() {
+        let mut api = AgentApi::new(
+            Board::starter(),
+            AgentPermissions {
+                can_read: true,
+                ..AgentPermissions::default()
+            },
+        );
+        let junk = format!("{}Real", "\u{202e}".repeat(100_000));
+        api.log(1, "act", junk, true, "undo");
+        let entry = api.audit().last().expect("audit entry");
+        assert_eq!(entry.detail, "");
+        assert_eq!(entry.undo_note, "undo");
     }
 }

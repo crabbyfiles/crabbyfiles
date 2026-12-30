@@ -375,6 +375,25 @@ pub fn parse_txt_response(packet: &[u8], name: &str, txid: u16) -> Result<Vec<St
     Ok(records)
 }
 
+/// Bounded `/etc/resolv.conf` read (64 KiB, symlinks
+/// followed as the file is commonly a symlink): a swapped
+/// FIFO/device or grown file refuses promptly instead of
+/// hanging the lookup or loading whole.
+fn read_resolv_conf() -> Result<String, std::io::Error> {
+    match foundation::fs::read_bytes_bounded(
+        std::path::Path::new("/etc/resolv.conf"),
+        64 * 1024,
+        true,
+    )? {
+        Some(bytes) => String::from_utf8(bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "resolv.conf exceeds 64 KiB cap",
+        )),
+    }
+}
+
 /// TXT resolver seam (DKIM keys for ARC verification).
 pub trait TxtResolver {
     fn lookup_txt(&self, name: &str) -> Result<Vec<String>, String>;
@@ -382,7 +401,7 @@ pub trait TxtResolver {
 
 impl TxtResolver for SystemSrvResolver {
     fn lookup_txt(&self, name: &str) -> Result<Vec<String>, String> {
-        let resolv = std::fs::read_to_string("/etc/resolv.conf").map_err(|_| {
+        let resolv = read_resolv_conf().map_err(|_| {
             "no system DNS resolver configuration found (/etc/resolv.conf); \
              TXT lookup unavailable on this platform"
                 .to_string()
@@ -485,7 +504,7 @@ impl Default for SystemSrvResolver {
 
 impl SrvResolver for SystemSrvResolver {
     fn lookup_srv(&self, name: &str) -> Result<Vec<SrvRecord>, String> {
-        let resolv = std::fs::read_to_string("/etc/resolv.conf").map_err(|_| {
+        let resolv = read_resolv_conf().map_err(|_| {
             "no system DNS resolver configuration found (/etc/resolv.conf); \
              SRV lookup unavailable on this platform"
                 .to_string()

@@ -8,7 +8,13 @@
 //! terminal escapes, bidi overrides or unbounded length into
 //! the window, a screen reader, or the agent snapshot, so every
 //! externally-sourced label passes through
-//! [`sanitize_display_text`] before it is announced.
+//! [`sanitize_redacted`] (sanitise wide, redact secrets,
+//! then cap) before it is announced. Secret-shape redaction
+//! itself is the shared `crabby_redact` foundation engine;
+//! this module keeps only the stronger shell display
+//! sanitiser, the deliberate-identity display rule, and
+//! announcement identity stripping as consumer wrappers
+//! around it — no local redactor fork.
 //!
 //! SECURITY: the tree is a read-only description only. The
 //! credential node reports "empty" / "entered", never the exact
@@ -55,9 +61,13 @@ const MAX_SANITIZE_SCAN_CHARS: usize = 8192;
 /// (with an ellipsis when truncated). Pure and total: any
 /// input, however hostile, yields a safe single-line label.
 pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     let mut out = String::new();
     let mut chars = 0usize;
     let mut pending_space = false;
+    let mut combining_run = 0usize;
     let mut iter = text.chars();
     for _ in 0..MAX_SANITIZE_SCAN_CHARS {
         let Some(c) = iter.next() else { break };
@@ -100,12 +110,44 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
                     | '\u{0890}' | '\u{0891}' | '\u{08E2}'
                     | '\u{110BD}' | '\u{110CD}'
             );
-        if c.is_whitespace() {
+        if c.is_whitespace() || matches!(c, '\u{2028}' | '\u{2029}') {
+            // Line/paragraph separators separate words; they
+            // must not glue two words into a different label.
             pending_space = !out.is_empty();
+            combining_run = 0;
             continue;
         }
         if hostile {
             continue;
+        }
+        // Private-use codepoints render as missing/invisible
+        // glyphs here: a label made of them is a spoof, not
+        // a name.
+        if matches!(
+            c,
+            '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}'
+        ) {
+            continue;
+        }
+        // Combining marks need a base and a sane stack: a
+        // leading mark attaches to whatever precedes the
+        // label in the UI, and a long stack (zalgo) paints
+        // outside its row. Two stacked marks (e.g. Vietnamese
+        // tone + vowel) stay.
+        if matches!(
+            c,
+            '\u{0300}'..='\u{036F}'
+                | '\u{1AB0}'..='\u{1AFF}'
+                | '\u{1DC0}'..='\u{1DFF}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{FE20}'..='\u{FE2F}'
+        ) {
+            combining_run += 1;
+            if out.is_empty() || pending_space || combining_run > 2 {
+                continue;
+            }
+        } else {
+            combining_run = 0;
         }
         if pending_space {
             if chars >= max_chars {
@@ -145,6 +187,289 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
     out
 }
 
+// ---------- secret redaction before cap (foundation) ----------
+//
+// The secret-shape engine itself lives in the shared
+// `crabby_redact` foundation crate; this module is only a
+// consumer wrapper. What stays local is what the foundation
+// deliberately does not own: the stronger shell display
+// sanitiser above (auth format-spoof set, combining-stack
+// cap, private-use stripping), the deliberate-identity
+// display rule below, and announcement identity stripping
+// further down. The one consumer key is `code`: the
+// foundation treats bare `code` as an explicit-only status
+// word (`code=200` survives there), but on a greeter a bare
+// `code 123456` is a one-time code naming itself, so login
+// promotes it to a full secret key. That also means
+// `code=200` redacts here, unlike in the foundation corpus:
+// on this surface a numeric code value is never shown.
+
+/// Wide-scan cap for a display cap: 8x, bounded, so a secret
+/// straddling the cap is recognised whole and text after a
+/// long secret is judged before redaction shrinks it into
+/// view. Capping first leaked the prefix of a straddling
+/// secret (its key separator or userinfo `@` sat past the
+/// cap).
+fn wide_cap(max_chars: usize) -> usize {
+    max_chars
+        .saturating_mul(8)
+        .clamp(512, 2048)
+        .max(max_chars.min(2048))
+}
+
+/// Sanitise wide, redact secrets, *then* cap: the single
+/// pipeline for tree labels, announcements, status/render
+/// text and retained free text. The cap only ever cuts
+/// already-redacted text, and renderer fit/wrap after this
+/// can only narrow it further.
+///
+/// Pipeline: shell-sanitise wide (the stronger local
+/// sanitiser, so combining stacks / private-use / format
+/// spoofs are gone before matching), redact with the
+/// foundation engine plus consumer `code`/`username`/`userid` keys, then run
+/// the foundation's own `sanitize_redacted` over the result
+/// for its wide-boundary/shrinkage guard and the cap, and
+/// finally shell-sanitise again at the cap. The last pass
+/// is defence in depth: the foundation output inherits the
+/// shell-clean wide text plus the ASCII `[redacted]` marker,
+/// so it cannot reintroduce what the shell stripped, and
+/// re-sanitising at the same cap preserves a trailing
+/// ellipsis and idempotence — but the invariant "output
+/// passes the shell sanitiser" then holds by construction,
+/// not by inheritance.
+pub fn sanitize_redacted(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut wide = sanitize_display_text(text, wide_cap(max_chars));
+    let truncated = wide.ends_with('\u{2026}');
+    let mut first =
+        crabby_redact::Redactor::with_extra_keys(&["code", "username", "userid"]).redact(&wide);
+    crate::model::wipe_string(&mut wide);
+    let mut capped = crabby_redact::sanitize_redacted(&first, max_chars);
+    crate::model::wipe_string(&mut first);
+    // Keep truncation honest if redaction consumed the wide
+    // scan's ellipsis as part of a secret value: mark it
+    // within the cap rather than presenting a prefix as the
+    // whole label.
+    if truncated && !capped.ends_with('\u{2026}') {
+        if capped.chars().count() < max_chars {
+            capped.push('\u{2026}');
+        } else {
+            capped.pop();
+            capped.push('\u{2026}');
+        }
+    }
+    let mut guarded = consume_marker_tails(&capped);
+    crate::model::wipe_string(&mut capped);
+    let out = sanitize_display_text(&guarded, max_chars);
+    crate::model::wipe_string(&mut guarded);
+    out
+}
+
+/// Consumer guard for a foundation gap: a planted marker
+/// in credential position can shield its tail
+/// (`Authorization: Bearer [redacted] hunter2x` came back
+/// as `Authorization: [redacted]] hunter2x`). A marker is
+/// never trusted here either: a glued suffix or a
+/// following bare token after `[redacted]` is consumed
+/// (fail closed; a benign tail word is over-redacted).
+/// Structural tails (`[redacted] (2)`, `[redacted], retry`
+/// after punctuation) are left standing. Idempotent.
+fn consume_marker_tails(text: &str) -> String {
+    const MARKER: &str = "[redacted]";
+    if !text.contains(MARKER) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(MARKER) {
+        out.push_str(&rest[..pos + MARKER.len()]);
+        rest = &rest[pos + MARKER.len()..];
+        // Glued suffix / stray closing bracket from the
+        // foundation's marker handling.
+        if rest.starts_with(']') {
+            rest = &rest[1..];
+        }
+        let trimmed = rest.trim_start_matches(' ');
+        let spaces = rest.len() - trimmed.len();
+        if trimmed.starts_with(|c: char| c.is_alphanumeric()) {
+            let end = trimmed
+                .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}'))
+                .unwrap_or(trimmed.len());
+            out.push_str(&rest[..spaces]);
+            out.push_str(MARKER);
+            rest = &trimmed[end..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether a shell-sanitised single token is exactly an
+/// identity the greeter deliberately shows the person at
+/// the keyboard: a bare email address or a home-directory
+/// path, with no secret shape riding along. Anything with
+/// a separator that could carry a credential
+/// (`alice:hunter2x@example.com`, `alice;hunter2x@…`,
+/// `/home/alice/password=…`) is not deliberate identity and
+/// falls through to full redaction. The foundation has no
+/// identity toggle — it always redacts these shapes — so
+/// this exact-shape check is the consumer's preservation
+/// rule, and it is deliberately narrower than "contains an
+/// `@` or starts with `/home/`".
+fn is_deliberate_identity(wide: &str) -> bool {
+    if wide.is_empty() || wide.contains(' ') || wide.ends_with('\u{2026}') {
+        return false;
+    }
+    is_email_identity(wide) || is_home_path_identity(wide)
+}
+
+fn is_email_identity(wide: &str) -> bool {
+    // Exactly one `@`, no colon/slash/separators anywhere:
+    // the charset checks below are what enforce that.
+    let mut parts = wide.split('@');
+    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if local.is_empty()
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || !local
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-'))
+    {
+        return false;
+    }
+    // Dotted domain: at least two labels, the last an
+    // alphabetic TLD of two or more characters.
+    let labels: Vec<&str> = domain.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+        })
+        && labels
+            .last()
+            .is_some_and(|tld| tld.chars().count() >= 2 && tld.chars().all(|c| c.is_alphabetic()))
+}
+
+fn is_home_path_identity(wide: &str) -> bool {
+    // No query/assignment/fragment separators and no secret
+    // markers anywhere in the path: `/home/alice/Documents`
+    // is an identity, `/home/alice/.ssh/id_rsa` and
+    // `/home/alice/token.txt` are not shown.
+    if wide.contains(['=', '?', ';', '&', '#', '@']) {
+        return false;
+    }
+    let lower = wide.to_ascii_lowercase();
+    if [
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "credential",
+        "apikey",
+        "api-key",
+        "private",
+        ".ssh",
+        "id_rsa",
+        "id_ed25519",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return false;
+    }
+    // Unix home prefixes; the account segment must be a
+    // plain name and every following segment plain too (no
+    // `.`/`..` traversal, no separator tricks).
+    for prefix in ["/home/", "/var/home/", "/users/"] {
+        if let Some(rest) = strip_prefix_ignore_ascii_case(wide, prefix) {
+            return is_plain_path(rest, '/');
+        }
+    }
+    // Windows home: `C:\Users\<name>\...` (either slash).
+    let bytes = wide.as_bytes();
+    if bytes.len() > 9
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+        && bytes[3..8].eq_ignore_ascii_case(b"users")
+        && matches!(bytes[8], b'\\' | b'/')
+    {
+        // Normalise separators so one plain-path check
+        // covers both spellings.
+        let rest: String = wide[9..]
+            .chars()
+            .map(|c| if c == '\\' { '/' } else { c })
+            .collect();
+        return is_plain_path(&rest, '/');
+    }
+    false
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    text.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &text[prefix.len()..])
+}
+
+/// `name[/segment...]` where every segment is a plain
+/// identity/path component: non-empty, not `.`/`..`, and
+/// only alphanumerics plus `.`, `_`, `-`, `+`, `~`. The
+/// first segment is the account name, so it must also not
+/// start with `.` (a hidden directory is not an account).
+fn is_plain_path(rest: &str, sep: char) -> bool {
+    let mut segments = rest.split(sep);
+    let Some(account) = segments.next() else {
+        return false;
+    };
+    if account.is_empty()
+        || account.starts_with('.')
+        || !account
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+    {
+        return false;
+    }
+    segments.all(|segment| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '~'))
+    })
+}
+
+/// Like [`sanitize_redacted`], but a deliberate identity
+/// (bare `user@domain` or home path, exactly shaped — see
+/// [`is_deliberate_identity`]) the greeter shows the person
+/// at the keyboard is preserved; secret shapes (userinfo
+/// passwords, key values, schemes) still redact. For the
+/// username/session-id half of a locally rendered row only
+/// — never for tree/agent/log text. An identity too long
+/// for the wide scan is not proven exact, so it redacts
+/// rather than showing an unproven prefix.
+pub fn sanitize_identity_display(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut wide = sanitize_display_text(text, wide_cap(max_chars));
+    if is_deliberate_identity(&wide) {
+        let out = sanitize_display_text(&wide, max_chars);
+        crate::model::wipe_string(&mut wide);
+        return out;
+    }
+    crate::model::wipe_string(&mut wide);
+    sanitize_redacted(text, max_chars)
+}
+
 /// True when `text` is already a safe single-line label of at
 /// most `max_chars` characters (diagnostics use this to flag
 /// readout data that had to be sanitised).
@@ -152,7 +477,7 @@ pub fn is_clean_label(text: &str, max_chars: usize) -> bool {
     // Bounded scan: counting an unbounded hostile label in
     // full would defeat the sanitiser's scan cap.
     text.chars().take(max_chars.saturating_add(1)).count() <= max_chars
-        && sanitize_display_text(text, max_chars) == text
+        && sanitize_redacted(text, max_chars) == text
 }
 
 // ---------- accessibility / focus-order tree ----------
@@ -183,7 +508,7 @@ impl AccessRole {
 }
 
 /// One node of the greeter accessibility tree, in focus order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AccessNode {
     /// Stable id ("user:0", "session:1", "credential", ...).
     /// Indexes, never usernames, so ids leak nothing.
@@ -197,16 +522,46 @@ pub struct AccessNode {
     pub focusable: bool,
 }
 
+/// Debug re-redacts every text field: fields are public,
+/// so a hand-built node must not leak a secret or identity
+/// into a log line through a derived Debug.
+impl std::fmt::Debug for AccessNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccessNode")
+            .field("id", &sanitize_redacted(&self.id, MAX_LABEL_CHARS))
+            .field("role", &self.role)
+            .field("label", &sanitize_redacted(&self.label, MAX_LABEL_CHARS))
+            .field("value", &sanitize_redacted(&self.value, MAX_LABEL_CHARS))
+            .field(
+                "detail",
+                &sanitize_redacted(&self.detail, MAX_LABEL_CHARS * 2),
+            )
+            .field("enabled", &self.enabled)
+            .field("focusable", &self.focusable)
+            .finish()
+    }
+}
+
 impl AccessNode {
     /// Full announcement a screen reader would speak.
     /// Fields are public, so each component is sanitised
-    /// here too: a hand-built node must not smuggle control
-    /// or bidi characters into a screen reader.
+    /// and secret-redacted (before its cap) here too: a
+    /// hand-built node must not smuggle control/bidi
+    /// characters or a credential into a screen reader.
     pub fn announcement(&self) -> String {
-        let label = sanitize_display_text(&self.label, MAX_LABEL_CHARS);
-        let value = sanitize_display_text(&self.value, MAX_LABEL_CHARS);
-        let detail = sanitize_display_text(&self.detail, MAX_LABEL_CHARS * 2);
-        let mut out = format!("{label}, {}, {value}", self.role.label());
+        let label = sanitize_redacted(&self.label, MAX_LABEL_CHARS);
+        let value = sanitize_redacted(&self.value, MAX_LABEL_CHARS);
+        let detail = sanitize_redacted(&self.detail, MAX_LABEL_CHARS * 2);
+        let label = if label.is_empty() {
+            "Unlabelled".to_string()
+        } else {
+            label
+        };
+        let mut out = if value.is_empty() {
+            format!("{label}, {}", self.role.label())
+        } else {
+            format!("{label}, {}, {value}", self.role.label())
+        };
         if !detail.is_empty() {
             out.push_str(". ");
             out.push_str(&detail);
@@ -219,8 +574,11 @@ impl AccessNode {
 }
 
 /// Build a node from borrowed text: labels are sanitised
-/// (and thereby capped) directly from `&str`, never cloned
-/// unbounded first.
+/// wide, secret-redacted, and only then capped, directly
+/// from `&str`, never cloned unbounded first. Redacting
+/// here (not only in the agent facade, which receives the
+/// already-capped node) is what keeps a secret straddling
+/// the label/detail cap from leaking its prefix.
 fn node(
     id: String,
     role: AccessRole,
@@ -233,9 +591,9 @@ fn node(
     AccessNode {
         id,
         role,
-        label: sanitize_display_text(label, MAX_LABEL_CHARS),
-        value: sanitize_display_text(value, MAX_LABEL_CHARS),
-        detail: sanitize_display_text(detail, MAX_LABEL_CHARS * 2),
+        label: sanitize_redacted(label, MAX_LABEL_CHARS),
+        value: sanitize_redacted(value, MAX_LABEL_CHARS),
+        detail: sanitize_redacted(detail, MAX_LABEL_CHARS * 2),
         enabled,
         focusable,
     }
@@ -246,9 +604,42 @@ fn node(
 /// `MAX_LABEL_CHARS - suffix_len` so node()'s re-sanitise
 /// cannot truncate the distinguishing suffix away.
 fn disambiguated_label(clean: &str, index: usize) -> String {
-    let suffix = format!(" ({})", index + 1);
+    disambiguated_label_number(clean, index.saturating_add(1))
+}
+
+fn disambiguated_label_number(clean: &str, number: usize) -> String {
+    let suffix = format!(" ({number})");
+    // `clean` is already redacted; narrowing it to make
+    // room for the suffix only cuts redacted text.
     let base = sanitize_display_text(clean, MAX_LABEL_CHARS.saturating_sub(suffix.len()));
     format!("{base}{suffix}")
+}
+
+/// Disambiguated label that also avoids colliding with a
+/// literal label already in the tree ("Alice", "Alice",
+/// "Alice (1)" must not announce two "Alice (1)" radios).
+fn unique_disambiguated_label(
+    clean: &str,
+    index: usize,
+    taken: &std::collections::HashSet<String>,
+) -> String {
+    let mut candidate = disambiguated_label(clean, index);
+    // The append-chain reaches a fixed point at the label cap,
+    // so a taken set containing every chain label (literal
+    // display names) exhausted the old bounded retry and
+    // returned a duplicate. After the chain, vary the number:
+    // taken is finite, so a fresh suffix always exists.
+    for attempt in 0..taken.len() + 32 {
+        if !taken.contains(&candidate) {
+            break;
+        }
+        candidate = if attempt < 16 {
+            disambiguated_label(&candidate, index)
+        } else {
+            disambiguated_label_number(clean, index.saturating_add(attempt + 1))
+        };
+    }
+    candidate
 }
 
 /// Accessibility tree for the greeter in visual (and therefore
@@ -266,7 +657,102 @@ fn disambiguated_label(clean: &str, index: usize) -> String {
 /// Preview vs greetd labelling follows
 /// `controller.secure_entry_enabled()`: secure entry means
 /// the real greetd/PAM path, not the preview.
-fn redacted_announcement(text: &str) -> String {
+/// Replace exact identity tokens (username / session id)
+/// in announcement text, bounded by non-identity
+/// characters, before the node cap is applied: capping
+/// first could leave a partial identity standing or cut
+/// the redaction in half.
+fn replace_identity_token(text: &str, identity: &str, replacement: &str) -> String {
+    if identity.is_empty() {
+        return text.to_string();
+    }
+    let identity_char =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '@' | '$');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(identity) {
+        let before_ok = rest[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !identity_char(c));
+        let after = &rest[pos + identity.len()..];
+        // A sentence period ("Signing in as alice2. Enter")
+        // is a boundary; a dot continuing an identity
+        // ("alice2.example") is not.
+        let mut after_chars = after.chars();
+        let after_ok = match after_chars.next() {
+            None => true,
+            Some('.') => after_chars.next().is_none_or(|c| c.is_whitespace()),
+            Some(c) => !identity_char(c),
+        };
+        if before_ok && after_ok {
+            out.push_str(&rest[..pos]);
+            out.push_str(replacement);
+            rest = after;
+        } else {
+            let step = pos + identity.len();
+            out.push_str(&rest[..step]);
+            rest = &rest[step..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Replace an identity that was itself truncated by the
+/// wide scan: the announcement can only contain a prefix
+/// of it, followed by more identity characters (or the
+/// scan ellipsis). Exact-token replacement would refuse
+/// that fragment (the following character continues the
+/// identity) and leak the prefix inside the node cap, so
+/// the prefix plus its whole identity-character run goes.
+fn replace_identity_fragment(text: &str, identity_prefix: &str, replacement: &str) -> String {
+    if identity_prefix.is_empty() {
+        return text.to_string();
+    }
+    let identity_char =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '@' | '$');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(identity_prefix) {
+        let before_ok = rest[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !identity_char(c));
+        if before_ok {
+            out.push_str(&rest[..pos]);
+            out.push_str(replacement);
+            let after = &rest[pos + identity_prefix.len()..];
+            let run = after
+                .char_indices()
+                .find(|(_, c)| !identity_char(*c))
+                .map(|(i, _)| i)
+                .unwrap_or(after.len());
+            rest = &after[run..];
+        } else {
+            let step = pos + identity_prefix.len();
+            out.push_str(&rest[..step]);
+            rest = &rest[step..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Announcement text for the agent tree, with every known
+/// username/session id redacted before any cap — not just
+/// the selected ones: an announcement naming a *different*
+/// account ("previous attempt for bob7 failed", a PAM
+/// prompt for the wrong user) leaked that username while
+/// only the current identity was stripped. The scan is
+/// wide (2048) for both the text and the identities:
+/// capping either at 64 first (the old order) left a
+/// longer identity unmatched and standing in the tree,
+/// whole or as a cap-straddling prefix. Work is bounded:
+/// at most the tree's user/session caps plus the selected
+/// entry when it sits beyond them, matching what the tree
+/// itself will show.
+fn redacted_announcement(text: &str, controller: &GreeterController) -> String {
     // "Signing in as Alice (alice2). ..." -> drop "(alice2)";
     // "Session: GNOME (Wayland, gnome)." -> drop the final
     // parenthetical (kind + session id). The identity
@@ -274,16 +760,101 @@ fn redacted_announcement(text: &str) -> String {
     // display name like "Alice (x). y" must not make the
     // redaction strip its own parenthetical and leave the
     // real username/session id standing.
+    // Wide-sanitised first: a forged unbounded announcement
+    // is never cloned whole, and identity matching below
+    // sees well past the node detail cap.
+    let mut wide = sanitize_display_text(text, 2048);
+    let mut redacted = wide.clone();
+    let mut stripped = None;
     for prefix in ["Signing in as ", "Session: "] {
-        if let Some(rest) = text.strip_prefix(prefix) {
+        if let Some(rest) = wide.strip_prefix(prefix) {
             if let Some(open) = rest.rfind(" (") {
                 if let Some(close) = rest[open..].find(").") {
-                    return format!("{prefix}{}{}", &rest[..open], &rest[open + close + 1..]);
+                    stripped = Some(format!(
+                        "{prefix}{}{}",
+                        &rest[..open],
+                        &rest[open + close + 1..]
+                    ));
+                    break;
                 }
             }
         }
     }
-    text.to_string()
+    if let Some(stripped) = stripped {
+        crate::model::wipe_string(&mut redacted);
+        redacted = stripped;
+    }
+    crate::model::wipe_string(&mut wide);
+    // Empty/oversized display-name fallback shapes name the
+    // identity directly ("Signing in as alice2. ...",
+    // "Session: gnome-secret (Wayland)."): the parenthetical
+    // strip above leaves the identity standing, so replace
+    // every known username/session id wherever it appears
+    // as a token (including a PAM prompt naming a
+    // non-selected, wrong account), all before node()'s
+    // cap. The selected identity keeps its "selected …"
+    // wording; any other known identity becomes plain
+    // "user"/"session" — the tree must not confirm which
+    // other account was named.
+    let mut identities: Vec<(&str, &'static str)> = Vec::new();
+    let user_bound = controller.users.len().min(MAX_TREE_USERS);
+    for (index, user) in controller.users[..user_bound].iter().enumerate() {
+        identities.push((
+            user.username.as_str(),
+            if index == controller.selected_user {
+                "selected user"
+            } else {
+                "user"
+            },
+        ));
+    }
+    if controller.selected_user >= MAX_TREE_USERS {
+        if let Some(user) = controller.users.get(controller.selected_user) {
+            identities.push((user.username.as_str(), "selected user"));
+        }
+    }
+    let session_bound = controller.sessions.len().min(MAX_TREE_SESSIONS);
+    for (index, session) in controller.sessions[..session_bound].iter().enumerate() {
+        identities.push((
+            session.id.as_str(),
+            if index == controller.selected_session {
+                "selected session"
+            } else {
+                "session"
+            },
+        ));
+    }
+    if controller.selected_session >= MAX_TREE_SESSIONS {
+        if let Some(session) = controller.sessions.get(controller.selected_session) {
+            identities.push((session.id.as_str(), "selected session"));
+        }
+    }
+    // Longest first, so a longer identity is stripped whole
+    // before a shorter one that prefixes it can fragment
+    // the match; duplicates collapse to one pass.
+    identities.sort_by(|a, b| {
+        b.0.len()
+            .cmp(&a.0.len())
+            .then_with(|| a.0.cmp(b.0))
+            .then_with(|| b.1.len().cmp(&a.1.len()))
+    });
+    identities.dedup();
+    for (identity, replacement) in identities {
+        let mut clean = sanitize_display_text(identity, 2048);
+        if clean.is_empty() {
+            continue;
+        }
+        let next = match clean.strip_suffix('\u{2026}') {
+            // Identity longer than the wide scan: only a
+            // fragment can appear in the wide text.
+            Some(prefix) => replace_identity_fragment(&redacted, prefix, replacement),
+            None => replace_identity_token(&redacted, &clean, replacement),
+        };
+        crate::model::wipe_string(&mut clean);
+        crate::model::wipe_string(&mut redacted);
+        redacted = next;
+    }
+    redacted
 }
 
 pub fn accessibility_tree(
@@ -303,7 +874,12 @@ pub fn accessibility_tree(
     // tree shows the idle power buttons, matching
     // snapshot/diagnostics (proof17).
     let modal = power.confirmation_pending(now_unix);
-    let bg = !modal;
+    // The planned-power and signed-in dialogs are modal in
+    // the binary too: background nodes must not stay
+    // enabled/focusable behind them, and their own button
+    // (OK / Back to greeter) must exist in the tree.
+    let planned = matches!(power.phase, PowerPhase::PlannedNotExecuted(_));
+    let bg = !modal && !planned && !signed_in;
     let mut nodes = vec![node(
         "status:greeter".into(),
         AccessRole::Status,
@@ -319,7 +895,7 @@ pub fn accessibility_tree(
         },
         // Agent tree must not leak username via announcement
         // duplicate-label parenthetical (login6).
-        &redacted_announcement(&controller.announcement),
+        &redacted_announcement(&controller.announcement, controller),
         bg,
         false,
     )];
@@ -330,7 +906,7 @@ pub fn accessibility_tree(
         std::collections::HashMap::new();
     for user in controller.users.iter().take(MAX_TREE_USERS) {
         *user_label_counts
-            .entry(sanitize_display_text(&user.display_name, MAX_LABEL_CHARS))
+            .entry(sanitize_redacted(&user.display_name, MAX_LABEL_CHARS))
             .or_default() += 1;
     }
     // Selected beyond-cap entry is shown too (login5): it
@@ -339,16 +915,23 @@ pub fn accessibility_tree(
     if controller.selected_user >= MAX_TREE_USERS {
         if let Some(user) = controller.users.get(controller.selected_user) {
             *user_label_counts
-                .entry(sanitize_display_text(&user.display_name, MAX_LABEL_CHARS))
+                .entry(sanitize_redacted(&user.display_name, MAX_LABEL_CHARS))
                 .or_default() += 1;
         }
     }
+    let user_labels_taken: std::collections::HashSet<String> =
+        user_label_counts.keys().cloned().collect();
     let user_node = |i: usize, user: &crate::model::LoginUser| {
-        let clean = sanitize_display_text(&user.display_name, MAX_LABEL_CHARS);
+        let clean = sanitize_redacted(&user.display_name, MAX_LABEL_CHARS);
         let label = if clean.is_empty() {
-            format!("User {}", i + 1)
+            let fallback = format!("User {}", i + 1);
+            if user_labels_taken.contains(&fallback) {
+                unique_disambiguated_label(&fallback, i, &user_labels_taken)
+            } else {
+                fallback
+            }
         } else if user_label_counts.get(&clean).copied().unwrap_or(0) > 1 {
-            disambiguated_label(&clean, i)
+            unique_disambiguated_label(&clean, i, &user_labels_taken)
         } else {
             clean
         };
@@ -405,22 +988,29 @@ pub fn accessibility_tree(
         std::collections::HashMap::new();
     for session in controller.sessions.iter().take(MAX_TREE_SESSIONS) {
         *session_label_counts
-            .entry(sanitize_display_text(&session.name, MAX_LABEL_CHARS))
+            .entry(sanitize_redacted(&session.name, MAX_LABEL_CHARS))
             .or_default() += 1;
     }
     if controller.selected_session >= MAX_TREE_SESSIONS {
         if let Some(session) = controller.sessions.get(controller.selected_session) {
             *session_label_counts
-                .entry(sanitize_display_text(&session.name, MAX_LABEL_CHARS))
+                .entry(sanitize_redacted(&session.name, MAX_LABEL_CHARS))
                 .or_default() += 1;
         }
     }
+    let session_labels_taken: std::collections::HashSet<String> =
+        session_label_counts.keys().cloned().collect();
     let session_node = |i: usize, session: &crate::model::DesktopSession| {
-        let clean = sanitize_display_text(&session.name, MAX_LABEL_CHARS);
+        let clean = sanitize_redacted(&session.name, MAX_LABEL_CHARS);
         let label = if clean.is_empty() {
-            format!("Session {}", i + 1)
+            let fallback = format!("Session {}", i + 1);
+            if session_labels_taken.contains(&fallback) {
+                unique_disambiguated_label(&fallback, i, &session_labels_taken)
+            } else {
+                fallback
+            }
         } else if session_label_counts.get(&clean).copied().unwrap_or(0) > 1 {
-            disambiguated_label(&clean, i)
+            unique_disambiguated_label(&clean, i, &session_labels_taken)
         } else {
             clean
         };
@@ -519,7 +1109,10 @@ pub fn accessibility_tree(
             "sign-in unavailable in this state"
         } else if let Some(reason) = blocked {
             reason
-        } else if controller.entry.is_submittable() {
+        } else if secure || controller.entry.is_submittable() {
+            // In greetd mode Sign in with an empty entry is
+            // how the PAM prompt is requested; announcing it
+            // disabled/"enter a credential first" is false.
             "ready"
         } else {
             "enter a credential first"
@@ -529,7 +1122,7 @@ pub fn accessibility_tree(
         } else {
             "Preview only: does not log you in"
         },
-        bg && blocked.is_none() && controller.entry.is_submittable(),
+        bg && blocked.is_none() && (secure || controller.entry.is_submittable()),
         bg,
     ));
     nodes.push(node(
@@ -585,6 +1178,9 @@ pub fn accessibility_tree(
         PowerPhase::Confirming(action) => {
             // Modal confirmation replaces the power buttons;
             // background nodes above are disabled/non-focusable.
+            // Cancel precedes confirm in focus order (as it
+            // does visually), so stepping from nowhere lands
+            // on the safe choice, never on confirm.
             let detail = power.warning_at(now_unix).unwrap_or_else(|| {
                 if secure {
                     format!(
@@ -596,20 +1192,20 @@ pub fn accessibility_tree(
                 }
             });
             nodes.push(node(
-                "power:confirm".into(),
-                AccessRole::Button,
-                action.confirm_label(),
-                "confirmation required",
-                &detail,
-                true,
-                true,
-            ));
-            nodes.push(node(
                 "power:cancel".into(),
                 AccessRole::Button,
                 "Cancel",
                 "",
                 "",
+                true,
+                true,
+            ));
+            nodes.push(node(
+                "power:confirm".into(),
+                AccessRole::Button,
+                action.confirm_label(),
+                "confirmation required",
+                &detail,
                 true,
                 true,
             ));
@@ -628,6 +1224,26 @@ pub fn accessibility_tree(
                 true,
                 false,
             ));
+            nodes.push(node(
+                "power:ok".into(),
+                AccessRole::Button,
+                "OK",
+                "",
+                "Dismiss the planned-power dialog",
+                true,
+                true,
+            ));
+        }
+        PowerPhase::Idle if signed_in => {
+            nodes.push(node(
+                "signout".into(),
+                AccessRole::Button,
+                "Back to greeter",
+                "",
+                "Preview only: does not log you in",
+                true,
+                true,
+            ));
         }
         PowerPhase::Idle => {
             for (id, label) in [
@@ -641,8 +1257,8 @@ pub fn accessibility_tree(
                     label,
                     "opens confirmation",
                     "",
-                    true,
-                    true,
+                    bg,
+                    bg,
                 ));
             }
         }
@@ -671,6 +1287,17 @@ pub fn initial_focus(nodes: &[AccessNode]) -> Option<String> {
             }
             _ => None,
         };
+    }
+    // A planned-power / signed-in modal marker means the
+    // background is not a valid initial target either.
+    for wanted in ["power:ok", "signout"] {
+        if let Some(first) = nodes.iter().find(|n| n.id == wanted) {
+            return if first.focusable && first.enabled && first.role == AccessRole::Button {
+                Some(wanted.to_string())
+            } else {
+                None
+            };
+        }
     }
     for wanted in ["power:cancel", "credential"] {
         // Bind to first occurrence, expected role and
@@ -710,22 +1337,45 @@ pub fn next_focus(nodes: &[AccessNode], current: Option<&str>, forward: bool) ->
     // keyboard focus.
     let mut seen: std::collections::HashSet<&str> =
         std::collections::HashSet::with_capacity(nodes.len().min(MAX_FOCUS_NODES));
-    let focusable: Vec<&AccessNode> = nodes
+    let mut focusable: Vec<&AccessNode> = nodes
         .iter()
         .take(MAX_FOCUS_NODES)
         .filter(|n| n.focusable && !n.id.is_empty())
         .filter(|n| seen.insert(n.id.as_str()))
         .collect();
+    // Modal containment: while a dialog marker is focusable,
+    // focus cycles only within that dialog, even if a
+    // forged/stale list also marks background nodes
+    // focusable behind it.
+    if focusable.iter().any(|n| n.id == "power:confirm") {
+        focusable.retain(|n| matches!(n.id.as_str(), "power:cancel" | "power:confirm"));
+    } else if focusable.iter().any(|n| n.id == "power:ok") {
+        focusable.retain(|n| n.id == "power:ok");
+    } else if focusable.iter().any(|n| n.id == "signout") {
+        focusable.retain(|n| n.id == "signout");
+    }
     if focusable.is_empty() {
         return None;
     }
     let pos = current.and_then(|id| focusable.iter().position(|n| n.id == id));
+    // Stepping from nowhere must never land on power:confirm
+    // (Enter = shutdown): prefer the modal's safe button.
+    let safe_start = ["power:cancel", "power:ok", "signout"]
+        .iter()
+        .find_map(|wanted| focusable.iter().position(|n| n.id == *wanted))
+        .or_else(|| focusable.iter().position(|n| n.id != "power:confirm"));
     let idx = match (pos, forward) {
         (Some(i), true) => (i + 1) % focusable.len(),
         (Some(0), false) => focusable.len() - 1,
         (Some(i), false) => i - 1,
-        (None, true) => 0,
-        (None, false) => focusable.len() - 1,
+        (None, true) => safe_start.unwrap_or(0),
+        (None, false) => {
+            if focusable.iter().any(|n| n.id == "power:confirm") {
+                safe_start.unwrap_or(focusable.len() - 1)
+            } else {
+                focusable.len() - 1
+            }
+        }
     };
     Some(focusable[idx].id.clone())
 }
@@ -752,11 +1402,23 @@ impl DiagnosticSeverity {
 /// One validation finding. `code` is stable for tests/agents;
 /// `message` is human text and contains no usernames, uids,
 /// shells or session exec lines.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     pub severity: DiagnosticSeverity,
     pub code: &'static str,
     pub message: String,
+}
+
+/// Debug re-redacts the message (public field, hand-built
+/// diagnostics included); severity/code are static shapes.
+impl std::fmt::Debug for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Diagnostic")
+            .field("severity", &self.severity)
+            .field("code", &self.code)
+            .field("message", &sanitize_redacted(&self.message, 256))
+            .finish()
+    }
 }
 
 fn diag(severity: DiagnosticSeverity, code: &'static str, message: String) -> Diagnostic {
@@ -918,7 +1580,7 @@ pub fn diagnose(
     let mut empty_label = false;
     let mut duplicate_label = false;
     for user in users {
-        let label = sanitize_display_text(&user.display_name, MAX_LABEL_CHARS);
+        let label = sanitize_redacted(&user.display_name, MAX_LABEL_CHARS);
         if label.is_empty() {
             empty_label = true;
         } else if !seen_labels.insert(label) {
@@ -946,7 +1608,7 @@ pub fn diagnose(
     let mut empty_label = false;
     let mut duplicate_label = false;
     for session in sessions {
-        let label = sanitize_display_text(&session.name, MAX_LABEL_CHARS);
+        let label = sanitize_redacted(&session.name, MAX_LABEL_CHARS);
         if label.is_empty() {
             empty_label = true;
         } else if !seen_labels.insert(label) {
@@ -1016,6 +1678,22 @@ pub fn diagnose(
             format!("Selected user has {failures} consecutive failed attempt(s)"),
         )),
         EntryFeedback::Ready => {}
+    }
+    // A credential sitting in the field behind a modal
+    // dialog (or after demo sign-in) is residue the binary
+    // wipes on those transitions; flag a state that has it.
+    if controller.entry_present()
+        && (controller.phase == GreeterPhase::SignedInDemo
+            || matches!(
+                power.phase,
+                PowerPhase::Confirming(_) | PowerPhase::PlannedNotExecuted(_)
+            ))
+    {
+        out.push(diag(
+            DiagnosticSeverity::Warning,
+            "entry-present-while-modal",
+            "A credential entry is present behind a modal dialog".into(),
+        ));
     }
     if power.confirmation_pending(now_unix) {
         out.push(diag(
@@ -1858,6 +2536,644 @@ mod login7_tests {
         assert!(
             !d.iter().any(|x| x.code == "selected-target-blocked"),
             "{d:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod login8_tests {
+    use super::*;
+    use crate::model::{sample_sessions, sample_users, PowerAction};
+
+    fn controller() -> GreeterController {
+        GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into())
+    }
+    fn tree(c: &GreeterController, power: &PowerMenu) -> Vec<AccessNode> {
+        accessibility_tree(
+            c,
+            &LocalePicker::default(),
+            &AccessibilitySettings::default(),
+            power,
+            1_000,
+        )
+    }
+
+    #[test]
+    fn login8_sanitiser_caps_and_spoof_kit() {
+        assert_eq!(sanitize_display_text("abc", 0), "");
+        assert_eq!(sanitize_display_text("\u{E000}\u{F8FF}ab", 80), "ab");
+        assert!(!is_clean_label("\u{E000}ab", 80));
+        // Leading combining mark has no base; stacked marks cap at two.
+        assert_eq!(sanitize_display_text("\u{0301}ab", 80), "ab");
+        assert_eq!(
+            sanitize_display_text("a\u{0301}\u{0302}\u{0303}\u{0304}b", 80),
+            "a\u{0301}\u{0302}b"
+        );
+        // Line separator separates, never glues.
+        assert_eq!(sanitize_display_text("a\u{2028}b", 80), "a b");
+    }
+
+    #[test]
+    fn login8_announcement_empty_parts() {
+        let n = AccessNode {
+            id: "x".into(),
+            role: AccessRole::Button,
+            label: String::new(),
+            value: String::new(),
+            detail: String::new(),
+            enabled: true,
+            focusable: true,
+        };
+        assert_eq!(n.announcement(), "Unlabelled, button");
+    }
+
+    #[test]
+    fn login8_planned_and_signed_in_are_modal_in_tree() {
+        let c = controller();
+        let mut power = PowerMenu::default();
+        power.request_at(PowerAction::ShutDown, 1_000);
+        assert!(power.confirm_at(1_000).is_some());
+        let nodes = tree(&c, &power);
+        assert!(nodes.iter().any(|n| n.id == "power:ok" && n.focusable));
+        assert!(nodes
+            .iter()
+            .filter(|n| n.id.starts_with("user:"))
+            .all(|n| !n.enabled && !n.focusable));
+        assert_eq!(initial_focus(&nodes).as_deref(), Some("power:ok"));
+
+        let mut c = controller();
+        c.phase = GreeterPhase::SignedInDemo;
+        let nodes = tree(&c, &PowerMenu::default());
+        assert!(nodes.iter().any(|n| n.id == "signout" && n.focusable));
+        assert!(!nodes.iter().any(|n| n.id == "power:sleep"));
+        assert!(nodes
+            .iter()
+            .filter(|n| n.id.starts_with("session:"))
+            .all(|n| !n.enabled && !n.focusable));
+        assert_eq!(initial_focus(&nodes).as_deref(), Some("signout"));
+    }
+
+    #[test]
+    fn login8_focus_from_nowhere_never_confirms_power() {
+        let c = controller();
+        let mut power = PowerMenu::default();
+        power.request_at(PowerAction::ShutDown, 1_000);
+        let nodes = tree(&c, &power);
+        let cancel = nodes.iter().position(|n| n.id == "power:cancel").unwrap();
+        let confirm = nodes.iter().position(|n| n.id == "power:confirm").unwrap();
+        assert!(cancel < confirm, "cancel must precede confirm");
+        assert_eq!(
+            next_focus(&nodes, None, true).as_deref(),
+            Some("power:cancel")
+        );
+        assert_eq!(
+            next_focus(&nodes, None, false).as_deref(),
+            Some("power:cancel")
+        );
+        // Even a forged confirm-first list starts safe.
+        let mk = |id: &str| AccessNode {
+            id: id.into(),
+            role: AccessRole::Button,
+            label: id.into(),
+            value: String::new(),
+            detail: String::new(),
+            enabled: true,
+            focusable: true,
+        };
+        let forged = [mk("power:confirm"), mk("power:cancel")];
+        assert_eq!(
+            next_focus(&forged, None, true).as_deref(),
+            Some("power:cancel")
+        );
+        assert_eq!(
+            next_focus(&forged, None, false).as_deref(),
+            Some("power:cancel")
+        );
+    }
+
+    #[test]
+    fn login8_greetd_sign_in_ready_with_empty_entry() {
+        // Real (non-sample) readout: Sign in with an empty
+        // entry requests the PAM prompt, so the node is
+        // ready/enabled, not "enter a credential first".
+        let users = vec![crate::model::LoginUser::new(
+            "alice",
+            "Alice",
+            1000,
+            "/bin/bash",
+            "",
+            false,
+        )];
+        let sessions = vec![crate::model::DesktopSession {
+            id: "gnome".into(),
+            name: "GNOME".into(),
+            kind: crate::model::SessionKind::Wayland,
+            exec: "gnome-session".into(),
+            source: "/usr/share/wayland-sessions/gnome.desktop".into(),
+        }];
+        let mut c = GreeterController::new(users, sessions, "s".into(), "s".into());
+        c.enable_secure_entry();
+        let nodes = tree(&c, &PowerMenu::default());
+        let sign_in = nodes.iter().find(|n| n.id == "sign-in").unwrap();
+        assert_eq!(sign_in.value, "ready");
+        assert!(sign_in.enabled);
+    }
+
+    #[test]
+    fn login8_diagnose_entry_behind_modal() {
+        let mut c = controller();
+        for ch in "secret".chars() {
+            c.entry.push(ch);
+        }
+        c.phase = GreeterPhase::SignedInDemo;
+        let d = diagnose(&c, &LocalePicker::default(), &PowerMenu::default(), 1_000);
+        assert!(
+            d.iter().any(|x| x.code == "entry-present-while-modal"),
+            "{d:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod login9_tests {
+    use super::*;
+    use crate::model::{DesktopSession, LoginUser, SessionKind};
+
+    #[test]
+    fn login9_tree_announcement_fallback_identity_redacted() {
+        // Empty display name: the local announcement falls
+        // back to the username; the agent tree must not.
+        let users = vec![LoginUser::new("alice2", "", 1000, "/bin/bash", "", false)];
+        let sessions = vec![DesktopSession::sample(
+            "gnome-secret-id",
+            "",
+            SessionKind::Wayland,
+        )];
+        let mut c = GreeterController::new(users, sessions, "s".into(), "s".into());
+        c.select_user(0);
+        assert!(c.announcement.contains("alice2"), "{}", c.announcement);
+        let tree = accessibility_tree(
+            &c,
+            &LocalePicker::default(),
+            &AccessibilitySettings::default(),
+            &PowerMenu::default(),
+            100,
+        );
+        assert!(
+            !format!("{tree:?}").contains("alice2"),
+            "fallback username leaked: {tree:?}"
+        );
+        // Empty session name: fallback is the session id.
+        c.select_session(0);
+        assert!(
+            c.announcement.contains("gnome-secret-id"),
+            "{}",
+            c.announcement
+        );
+        let tree = accessibility_tree(
+            &c,
+            &LocalePicker::default(),
+            &AccessibilitySettings::default(),
+            &PowerMenu::default(),
+            100,
+        );
+        assert!(
+            !format!("{tree:?}").contains("gnome-secret-id"),
+            "fallback session id leaked: {tree:?}"
+        );
+        // A PAM-style prompt naming the user is redacted
+        // before the node cap, token-exact.
+        c.announcement = "Password for alice2:".into();
+        let tree = accessibility_tree(
+            &c,
+            &LocalePicker::default(),
+            &AccessibilitySettings::default(),
+            &PowerMenu::default(),
+            100,
+        );
+        assert!(!format!("{tree:?}").contains("alice2"), "{tree:?}");
+        assert_eq!(
+            replace_identity_token("alice2x alice2", "alice2", "selected user"),
+            "alice2x selected user"
+        );
+    }
+
+    #[test]
+    fn login9_disambiguated_labels_do_not_collide_with_literals() {
+        let users = vec![
+            LoginUser::new("a", "Alice", 1000, "/bin/bash", "", false),
+            LoginUser::new("b", "Alice", 1001, "/bin/bash", "", false),
+            LoginUser::new("c", "Alice (1)", 1002, "/bin/bash", "", false),
+            LoginUser::new("d", "", 1003, "/bin/bash", "", false),
+            LoginUser::new("e", "User 4", 1004, "/bin/bash", "", false),
+        ];
+        let c = GreeterController::new(users, vec![], "s".into(), "s".into());
+        let tree = accessibility_tree(
+            &c,
+            &LocalePicker::default(),
+            &AccessibilitySettings::default(),
+            &PowerMenu::default(),
+            100,
+        );
+        let labels: Vec<&str> = tree
+            .iter()
+            .filter(|n| n.id.starts_with("user:"))
+            .map(|n| n.label.as_str())
+            .collect();
+        let unique: std::collections::HashSet<&str> = labels.iter().copied().collect();
+        assert_eq!(labels.len(), unique.len(), "duplicate labels: {labels:?}");
+    }
+
+    #[test]
+    fn login9_next_focus_modal_containment() {
+        let mk = |id: &str| AccessNode {
+            id: id.into(),
+            role: AccessRole::Button,
+            label: id.into(),
+            value: String::new(),
+            detail: String::new(),
+            enabled: true,
+            focusable: true,
+        };
+        // Forged/stale list: background focusable behind a
+        // live power confirmation. Focus cycles only within
+        // the dialog.
+        let nodes = [
+            mk("user:0"),
+            mk("power:cancel"),
+            mk("power:confirm"),
+            mk("sign-in"),
+        ];
+        assert_eq!(
+            next_focus(&nodes, Some("power:confirm"), true).as_deref(),
+            Some("power:cancel")
+        );
+        assert_eq!(
+            next_focus(&nodes, Some("power:cancel"), false).as_deref(),
+            Some("power:confirm")
+        );
+        assert_eq!(
+            next_focus(&nodes, Some("user:0"), true).as_deref(),
+            Some("power:cancel")
+        );
+        // Planned-power / signed-in modals contain focus too.
+        let nodes = [mk("user:0"), mk("power:ok"), mk("sign-in")];
+        assert_eq!(
+            next_focus(&nodes, Some("power:ok"), true).as_deref(),
+            Some("power:ok")
+        );
+        let nodes = [mk("user:0"), mk("signout"), mk("sign-in")];
+        assert_eq!(
+            next_focus(&nodes, Some("signout"), false).as_deref(),
+            Some("signout")
+        );
+    }
+}
+
+#[cfg(test)]
+mod login_residual_shell_tests {
+    use super::*;
+    use crate::model::{DesktopSession, LoginUser, PowerMenu, SessionKind};
+
+    #[test]
+    fn residual_grammar_userinfo_and_keys() {
+        for (input, secret) in [
+            ("myPassword=hunter2x", "hunter2x"),
+            ("passwordHash=hunter2x", "hunter2x"),
+            ("authToken=hunter2x", "hunter2x"),
+            ("apiKey=hunter2x", "hunter2x"),
+            ("clientSecret=hunter2x", "hunter2x"),
+            ("sessionKey=hunter2x", "hunter2x"),
+            ("accessKey=hunter2x", "hunter2x"),
+            ("csrf=hunter2x", "hunter2x"),
+            ("signature=hunter2x", "hunter2x"),
+            ("session=abc123def456; theme=dark", "abc123def456"),
+            ("PHPSESSID=abc123def456", "abc123def456"),
+            ("connect.sid=abc123def456", "abc123def456"),
+            ("password%253Dhunter2x", "hunter2x"),
+            ("pass%2577ord=hunter2x", "hunter2x"),
+            ("password&#61;hunter2x", "hunter2x"),
+            ("pass&#119;ord=hunter2x", "hunter2x"),
+            ("password&equals;hunter2x", "hunter2x"),
+            ("pass\\u0077ord=hunter2x", "hunter2x"),
+            ("password\\u003dhunter2x", "hunter2x"),
+            ("p\u{430}ssword=hunter2x", "hunter2x"),
+            ("p\u{e4}ssword=hunter2x", "hunter2x"),
+            (
+                "https\u{ff1a}\u{ff0f}\u{ff0f}alice\u{ff1a}hunter2x\u{ff20}example.com",
+                "hunter2x",
+            ),
+            ("alice%3Ahunter2x%40example.com", "alice"),
+            ("alice%40example.com", "alice"),
+            ("alice\u{ff20}example.com", "alice"),
+            ("alice+tag@example.com", "alice"),
+            ("alice;hunter2x@example.com", "alice"),
+            ("alice|hunter2x@example.com", "alice"),
+            ("alice=hunter2x@example.com", "alice"),
+            ("https://alice:hunter2x@x@example.com/path", "hunter2x"),
+            ("//alice:hunter2x@example.com", "hunter2x"),
+            ("Token abc123def456", "abc123def456"),
+            ("Negotiate abc123def456", "abc123def456"),
+            ("NTLM abc123def456", "abc123def456"),
+            ("Bearer=hunter2x", "hunter2x"),
+            (
+                "Digest: username=\"alicex\", response=\"deadbeefx\"",
+                "alicex",
+            ),
+            (
+                "WWW-Authenticate: Basic realm=\"hunterrealmx\"",
+                "hunterrealmx",
+            ),
+            ("ssh-rsa AAAAB3hunterblobx", "AAAAB3hunterblobx"),
+            ("passphrase: correct horsebattery staple", "horsebattery"),
+            ("password: hunter2x secondwordx", "secondwordx"),
+            ("Bearer [redacted] hunter2x", "hunter2x"),
+            ("Password hunter2x", "hunter2x"),
+            ("password is hunter2x", "hunter2x"),
+            ("pass phrase: correct horsebattery", "horsebattery"),
+            ("user name = alicex", "alicex"),
+            ("~alicex/Documents", "alicex"),
+            ("/var/home/alicex/Documents", "alicex"),
+            ("C:/Users/alicex/Documents", "alicex"),
+            ("<password value=hunter2x/>", "hunter2x"),
+            ("--password hunter2x", "hunter2x"),
+            ("\"password\" : \"hunter2x\"", "hunter2x"),
+            ("api key = hunter2x", "hunter2x"),
+        ] {
+            let out = sanitize_redacted(input, 80);
+            assert!(!out.contains(secret), "{input:?} -> {out:?}");
+        }
+        for label in [
+            "Token Ring",
+            "Secret Garden",
+            "Password entry",
+            "Session: GNOME (Wayland)",
+        ] {
+            assert_eq!(sanitize_redacted(label, 80), label, "{label:?}");
+        }
+        // Identity display keeps user@domain, still redacts secrets.
+        assert_eq!(
+            sanitize_identity_display("alice@example.com", 80),
+            "alice@example.com"
+        );
+        assert!(!sanitize_identity_display("alice:hunter2x@example.com", 80).contains("hunter2x"));
+    }
+
+    #[test]
+    fn residual_redact_before_cap_straddle_and_shrinkage() {
+        // Secret straddling the cap: no prefix survives.
+        for pad in [60usize, 66, 70, 74] {
+            let label = format!("{} alice:hunter2x@example.com", "A".repeat(pad));
+            let out = sanitize_redacted(&label, 80);
+            assert!(
+                !out.contains("alice") && !out.contains("hunter"),
+                "pad {pad}: {out:?}"
+            );
+        }
+        // Long secret shrinks, pulling a userinfo whose @
+        // sits past the wide scan window into the cap.
+        for secret_len in [450usize, 480, 600, 1900] {
+            let label = format!(
+                "password={} alice:hunter2x@example.com",
+                "x".repeat(secret_len)
+            );
+            let out = sanitize_redacted(&label, 80);
+            assert!(
+                !out.contains("alice") && !out.contains("hunter"),
+                "len {secret_len}: {out:?}"
+            );
+        }
+        // Re-cleaning is idempotent (tree -> facade,
+        // status -> render, fit/wrap only narrow). The
+        // foundation consumes a password value to its
+        // delimiter, so the trailing "(2)" suffix the local
+        // engine preserved is over-redacted away; that is
+        // the fail-closed direction and is accepted.
+        let once = sanitize_redacted("password=hunter2x (2)", 80);
+        assert!(!once.contains("hunter2x"), "{once}");
+        assert_eq!(sanitize_redacted(&once, 80), once);
+        let once = sanitize_redacted("Alice\u{2026}", 80);
+        assert_eq!(once, "Alice\u{2026}");
+    }
+
+    #[test]
+    fn residual_tree_redacts_before_cap_and_debug() {
+        let display = format!("{} alice:hunter2x@example.com", "A".repeat(66));
+        let users = vec![LoginUser::new(
+            "alicex",
+            &display,
+            1000,
+            "/bin/bash",
+            "",
+            false,
+        )];
+        let sessions = vec![DesktopSession {
+            id: "gnome".into(),
+            name: format!("{} bobx@example.com", "B".repeat(72)),
+            kind: SessionKind::Wayland,
+            exec: "/usr/bin/gnome".into(),
+            source: "/x".into(),
+        }];
+        let mut controller = GreeterController::new(users, sessions, "s".into(), "s".into());
+        controller.announcement = format!("{} alice:hunter2x@example.com", "C".repeat(150));
+        let nodes = accessibility_tree(
+            &controller,
+            &LocalePicker::default(),
+            &AccessibilitySettings::default(),
+            &PowerMenu::default(),
+            1_000,
+        );
+        for node in &nodes {
+            for field in [&node.id, &node.label, &node.value, &node.detail] {
+                assert!(
+                    !field.contains("alice")
+                        && !field.contains("hunter")
+                        && !field.contains("bobx"),
+                    "tree leaked via {:?} field {field:?}",
+                    node.id
+                );
+            }
+            let dbg = format!("{node:?}");
+            assert!(!dbg.contains("hunter") && !dbg.contains("alice"), "{dbg}");
+            assert!(!node.announcement().contains("hunter"));
+        }
+        // Forged node Debug/announcement re-redact.
+        let forged = AccessNode {
+            id: "password=hunter2x".into(),
+            role: AccessRole::Button,
+            label: "alice:hunter2x@example.com".into(),
+            value: "Bearer hunter2x".into(),
+            detail: "token=hunter2x".into(),
+            enabled: true,
+            focusable: true,
+        };
+        assert!(!format!("{forged:?}").contains("hunter"));
+        assert!(!forged.announcement().contains("hunter"));
+        let diag = Diagnostic {
+            severity: DiagnosticSeverity::Warning,
+            code: "x",
+            message: "password=hunter2x".into(),
+        };
+        assert!(!format!("{diag:?}").contains("hunter"));
+        assert!(!is_clean_label("password=hunter2x", 80));
+    }
+
+    #[test]
+    fn residual_tree_long_identity_announcement_redacted() {
+        // Identity longer than the old 64 cap: exact-token
+        // replacement used to miss it entirely.
+        let username = "a".repeat(100);
+        let users = vec![LoginUser::new(&username, "", 1000, "/bin/bash", "", false)];
+        let mut controller = GreeterController::new(
+            users,
+            crate::model::sample_sessions(),
+            "s".into(),
+            "s".into(),
+        );
+        controller.announcement = format!("Password for {username}:");
+        let nodes = accessibility_tree(
+            &controller,
+            &LocalePicker::default(),
+            &AccessibilitySettings::default(),
+            &PowerMenu::default(),
+            1_000,
+        );
+        let detail = &nodes[0].detail;
+        assert!(!detail.contains(&"a".repeat(40)), "{detail}");
+    }
+}
+
+#[cfg(test)]
+mod foundation_wrapper_tests {
+    use super::*;
+    use crate::model::{DesktopSession, LoginUser, SessionKind};
+
+    #[test]
+    fn wrapper_bare_code_redacts_but_code_prose_survives() {
+        // Consumer `code` key: a bare one-time code naming
+        // itself redacts even without a separator (the
+        // foundation alone leaves `code 123456` standing).
+        for input in ["code 123456", "Code: 123456", "code=123456"] {
+            let out = sanitize_redacted(input, 80);
+            assert!(!out.contains("123456"), "{input:?} -> {out:?}");
+            assert!(out.contains("[redacted]"), "{input:?} -> {out:?}");
+        }
+        // Innocent code prose is not a value.
+        assert_eq!(sanitize_redacted("Code entry", 80), "Code entry");
+        assert_eq!(sanitize_redacted("code", 80), "code");
+        // Re-cleaning the redacted form is idempotent.
+        let once = sanitize_redacted("code 123456", 80);
+        assert_eq!(sanitize_redacted(&once, 80), once);
+        // Note: `code=200` also redacts through this wrapper
+        // (extra key), unlike the foundation corpus where it
+        // is an innocent status — deliberately not asserted
+        // as preserved here.
+    }
+
+    #[test]
+    fn wrapper_output_passes_shell_sanitiser() {
+        // Private-use and combining-stack spoofs are stripped
+        // by the shell sanitiser around the foundation pass.
+        assert_eq!(
+            sanitize_redacted("ab\u{E000}\u{0301}\u{0302}\u{0303}c", 80),
+            "ab\u{0301}\u{0302}c"
+        );
+        assert_eq!(sanitize_redacted("anything", 0), "");
+    }
+
+    #[test]
+    fn identity_display_preserves_only_exact_identity() {
+        // Deliberate identities survive whole.
+        for identity in [
+            "alice@example.com",
+            "alice+tag@mail.example.co.uk",
+            "/home/alice/Documents",
+            "/Users/alice/Documents",
+            "C:\\Users\\alice\\Documents",
+        ] {
+            assert_eq!(
+                sanitize_identity_display(identity, 80),
+                identity,
+                "{identity:?}"
+            );
+        }
+        // Userinfo passwords and secret-bearing paths redact.
+        for (input, secret) in [
+            ("alice:hunter2x@example.com", "hunter2x"),
+            ("alice;hunter2x@example.com", "hunter2x"),
+            ("/home/alice/password=hunter2x", "hunter2x"),
+            ("/home/alice/.ssh/id_rsa", "alice"),
+            ("mail alice@example.com", "alice"),
+            ("alice@example", "alice"),
+        ] {
+            let out = sanitize_identity_display(input, 80);
+            assert!(!out.contains(secret), "{input:?} -> {out:?}");
+        }
+    }
+
+    #[test]
+    fn announcement_strips_non_current_account_and_session() {
+        // Wrong-account residual: the announcement names a
+        // user/session that is not selected; both must be
+        // stripped, not just the current identity.
+        let users = vec![
+            LoginUser::new("alice2", "Alice", 1000, "/bin/bash", "", false),
+            LoginUser::new("bob7", "Bob", 1001, "/bin/bash", "", false),
+        ];
+        let sessions = vec![
+            DesktopSession::sample("gnome-id", "GNOME", SessionKind::Wayland),
+            DesktopSession::sample("plasma-id", "Plasma", SessionKind::Wayland),
+        ];
+        let mut c = GreeterController::new(users, sessions, "s".into(), "s".into());
+        c.select_user(0);
+        c.select_session(0);
+        c.announcement =
+            "Previous attempt for bob7 on plasma-id failed. Password for alice2:".into();
+        let tree = accessibility_tree(
+            &c,
+            &LocalePicker::default(),
+            &AccessibilitySettings::default(),
+            &PowerMenu::default(),
+            100,
+        );
+        let shown = format!("{tree:?}");
+        assert!(!shown.contains("bob7"), "wrong account leaked: {shown}");
+        assert!(
+            !shown.contains("plasma-id"),
+            "wrong session leaked: {shown}"
+        );
+        assert!(!shown.contains("alice2"), "selected user leaked: {shown}");
+        assert!(tree[0].detail.contains("user"), "{}", tree[0].detail);
+        assert!(
+            tree[0].detail.contains("selected user"),
+            "{}",
+            tree[0].detail
+        );
+    }
+}
+
+#[cfg(test)]
+mod chief1141_tests {
+    use super::*;
+
+    #[test]
+    fn chief1141_unique_label_survives_collision_chain() {
+        // Every label the old bounded retry chain can produce
+        // is already taken (literal display names): the result
+        // must still be unique, not a duplicate announcement.
+        let mut taken = std::collections::HashSet::new();
+        let mut candidate = disambiguated_label("Alice", 0);
+        for _ in 0..40 {
+            taken.insert(candidate.clone());
+            candidate = disambiguated_label(&candidate, 0);
+        }
+        let label = unique_disambiguated_label("Alice", 0, &taken);
+        assert!(!taken.contains(&label), "duplicate label {label:?}");
+        assert!(label.chars().count() <= MAX_LABEL_CHARS);
+        // Ordinary disambiguation unchanged.
+        assert_eq!(
+            unique_disambiguated_label("Alice", 0, &std::collections::HashSet::new()),
+            "Alice (1)"
         );
     }
 }

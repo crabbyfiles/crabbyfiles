@@ -1129,7 +1129,8 @@ impl NetworkSettings {
         let mut cfg = NetworkSettings::default();
         let mut issues: Vec<ValidationError> = Vec::new();
         let mut section = String::new();
-        let mut seen: Vec<String> = Vec::new();
+        // Seen-set: unknown keys inserted too (quadratic Vec).
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         // Indexed collections under construction.
         let mut saved: BTreeMap<usize, SavedWifi> = BTreeMap::new();
         let mut vpns: BTreeMap<usize, VpnProfile> = BTreeMap::new();
@@ -1183,11 +1184,11 @@ impl NetworkSettings {
                 ));
                 continue;
             }
-            if seen.contains(&full) {
+            if seen.contains(full.as_str()) {
                 issues.push(ValidationError::new(&full, "duplicate key"));
                 continue;
             }
-            seen.push(full.clone());
+            seen.insert(full.clone());
 
             // Typed value extraction helpers (record issue, keep default).
             let as_bool = |issues: &mut Vec<ValidationError>| -> Option<bool> {
@@ -2140,8 +2141,13 @@ pub fn snapshot() -> NetworkSnapshot {
         }
     }
     // Interfaces known only to /proc/net/dev (rare) still get a row.
+    // Name index (chief1111): the any-scan per counter row
+    // was interfaces x counters. Rows pushed below join
+    // the set, exactly as they joined the Vec scan.
+    let mut iface_names: std::collections::HashSet<String> =
+        interfaces.iter().map(|i| i.name.clone()).collect();
     for (name, counters) in &dev_counters {
-        if !interfaces.iter().any(|i| &i.name == name) {
+        if iface_names.insert(name.clone()) {
             interfaces.push(InterfaceSnapshot {
                 kind: classify_interface(name, wireless.contains_key(name), None, None),
                 state: LinkState::Unknown,
@@ -3495,12 +3501,9 @@ impl AuditLog {
     }
     /// Tab-separated, escaped, one entry per line (log-file friendly).
     pub fn to_text(&self) -> String {
-        let esc = |s: &str| {
-            s.replace('\\', "\\\\")
-                .replace('\t', "\\t")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-        };
+        // Shared foundation field escape (byte-identical
+        // replace chain, delegated so copies cannot drift).
+        let esc = foundation::text::escape_field_replace_chain;
         self.entries
             .iter()
             .map(|e| {
@@ -4070,8 +4073,12 @@ pub fn scan_wifi_networks_with(runner: Runner<'_>) -> Result<Vec<WifiNetwork>, B
                             (f.len() >= 2 && f[1].contains("wireless")).then(|| f[0].clone())
                         })
                         .collect();
+                    // Set membership (chief1111): nets x saved
+                    // profiles rescanned nmcli output whole.
+                    let saved: std::collections::HashSet<&str> =
+                        saved.iter().map(|s| s.as_str()).collect();
                     for n in &mut nets {
-                        n.saved = saved.iter().any(|s| s == &n.ssid);
+                        n.saved = saved.contains(n.ssid.as_str());
                     }
                 }
             }
@@ -5487,6 +5494,26 @@ mod tests {
         assert_eq!(audit.entries().len(), 5);
         assert!(audit.entries().windows(2).all(|w| w[1].seq == w[0].seq + 1));
         assert!(audit.to_text().contains("network.firewall.set"));
+    }
+
+    #[test]
+    fn chief0041_audit_to_text_escape_delegation() {
+        let audit = AuditLog {
+            entries: vec![AuditEntry {
+                seq: 7,
+                timestamp_unix: 42,
+                actor: "a\tb".into(),
+                action_id: "network.test",
+                summary: "line1\nline2\\end\r".into(),
+                outcome: "ok".into(),
+            }],
+            next_seq: 8,
+            max_entries: 500,
+        };
+        assert_eq!(
+            audit.to_text(),
+            "7\t42\ta\\tb\tnetwork.test\tline1\\nline2\\\\end\\r\tok"
+        );
     }
 
     #[test]

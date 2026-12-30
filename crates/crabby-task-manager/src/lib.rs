@@ -146,6 +146,7 @@ use std::collections::HashMap;
 
 #[cfg(test)]
 use crabby_suite_ui::crc32;
+use crabby_suite_ui::png::BitWriter;
 use crabby_suite_ui::{adler32, png_chunk};
 
 /// Canonical kernel decimal: digits only, no sign, no leading
@@ -153,11 +154,7 @@ use crabby_suite_ui::{adler32, png_chunk};
 /// accepts `+1`/`001`, which `/proc` never prints — accepting
 /// them lets a fake/hostile file pass as kernel output.
 fn canon_u64(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_u64_option(s)
 }
 
 fn canon_u32(s: &str) -> Option<u32> {
@@ -504,7 +501,7 @@ pub fn parse_cmdline(raw: &[u8], name: &str) -> String {
             break;
         }
         let text = String::from_utf8_lossy(part);
-        if text.chars().count() > bounded::MAX_ARG_CHARS {
+        if text.chars().take(bounded::MAX_ARG_CHARS + 1).count() > bounded::MAX_ARG_CHARS {
             truncated = true;
         }
         parts.push(bounded::truncate_chars(&text, bounded::MAX_ARG_CHARS));
@@ -530,6 +527,10 @@ pub fn parse_passwd(text: &str) -> HashMap<u32, String> {
     // uid/gid. A duplicate uid or name poisons both entries:
     // either could be the spoof, so neither is attributable.
     let mut map: HashMap<u32, String> = HashMap::new();
+    // Name index: scanning map.values() per line (and retain
+    // per duplicate) is quadratic on a hostile passwd body
+    // (65k lines against up to 8192 kept entries).
+    let mut names: HashMap<String, u32> = HashMap::new();
     let mut poison_uids = std::collections::HashSet::new();
     let mut poison_names = std::collections::HashSet::new();
     let clean = |v: &str| {
@@ -563,12 +564,19 @@ pub fn parse_passwd(text: &str) -> HashMap<u32, String> {
         if poison_uids.contains(&uid) || poison_names.contains(name) {
             continue;
         }
-        if map.contains_key(&uid) || map.values().any(|n| n == name) {
-            map.retain(|u, n| *u != uid && n != name);
+        if map.contains_key(&uid) || names.contains_key(name) {
+            if let Some(old) = map.remove(&uid) {
+                names.remove(&old);
+            }
+            // A different uid holding this name is poisoned too.
+            if let Some(other_uid) = names.remove(name) {
+                map.remove(&other_uid);
+            }
             poison_uids.insert(uid);
             poison_names.insert(name.to_string());
             continue;
         }
+        names.insert(name.to_string(), uid);
         map.insert(uid, name.to_string());
     }
     map
@@ -1334,9 +1342,13 @@ impl Tracker {
         }
 
         let dt = dt_secs.max(0.05) as f64;
+        // Bound an injected snapshot like the sampler/agent
+        // bounds: cloning and keying an unbounded procs vec
+        // (and retaining it in prev_ticks) is unbounded work.
         let rows: Vec<ProcRow> = snap
             .procs
             .iter()
+            .take(bounded::MAX_PROCESSES)
             .map(|p| {
                 let cpu_pct = self
                     .prev_ticks
@@ -1361,6 +1373,7 @@ impl Tracker {
         self.prev_ticks = snap
             .procs
             .iter()
+            .take(bounded::MAX_PROCESSES)
             .map(|p| ((p.pid, p.start_ticks), p.ticks))
             .collect();
         rows
@@ -1373,8 +1386,12 @@ fn push_history(h: &mut Vec<f32>, v: f32) {
     } else {
         0.0
     });
+    // Drain all excess, not one element: the history vecs are
+    // public, and a pre-filled oversized vec would otherwise
+    // stay oversized (and remove(0)-shift) forever.
     if h.len() > HISTORY_LEN {
-        h.remove(0);
+        let excess = h.len() - HISTORY_LEN;
+        h.drain(..excess);
     }
 }
 
@@ -2583,7 +2600,10 @@ pub fn set_affinity(pid: u32, cpus: &[u32]) -> Result<String, String> {
 /// Affinity presets for the GUI: all online CPUs, first half,
 /// or a single CPU. `online` is the machine's CPU count.
 pub fn affinity_presets(online: u32) -> Vec<(&'static str, Vec<u32>)> {
-    let online = online.max(1);
+    // Clamp to validate_affinity's ceiling: an absurd online
+    // count (u32::MAX) must not allocate a multi-GB preset
+    // that validation would refuse anyway.
+    let online = online.clamp(1, 4096);
     let all: Vec<u32> = (0..online).collect();
     let half: Vec<u32> = (0..(online / 2).max(1)).collect();
     vec![
@@ -2861,11 +2881,10 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
-    match s.to_ascii_lowercase().as_str() {
-        "light" => Some(ThemeChoice::Light),
-        "dark" => Some(ThemeChoice::Dark),
-        "glass" => Some(ThemeChoice::Glass),
-        _ => None,
+    match crabby_suite_ui::theme_from_str(s)? {
+        ui::ThemeKind::Light => Some(ThemeChoice::Light),
+        ui::ThemeKind::Dark => Some(ThemeChoice::Dark),
+        ui::ThemeKind::Glass => Some(ThemeChoice::Glass),
     }
 }
 
@@ -2948,7 +2967,12 @@ pub fn parse_tree_prefs(text: &str) -> TreePrefs {
     // Bounded work: a prefs file is dozens of lines; a
     // hostile one cannot make parse iterate without limit.
     fn preserve(prefs: &mut TreePrefs, line: &str) {
-        if prefs.unknown_lines.len() < 256 && line.chars().count() <= 512 {
+        // Bounded char count: a hostile megabyte line must not
+        // be scanned whole just to be refused.
+        if !line.is_empty()
+            && prefs.unknown_lines.len() < 256
+            && line.chars().take(513).count() <= 512
+        {
             prefs.unknown_lines.push(line.to_string());
         }
     }
@@ -2976,7 +3000,14 @@ pub fn parse_tree_prefs(text: &str) -> TreePrefs {
         // A line this build cannot honour is preserved, not
         // silently reset: `tree_mode=banana` must not become
         // a saved `tree_mode=false` with the original gone.
-        let unhonoured = format!("{key}={value}");
+        // Only materialise the preserved form when it could
+        // pass preserve's cap; a huge value is refused by
+        // length without copying it first.
+        let unhonoured = if key.chars().take(513).count() + value.chars().take(513).count() <= 511 {
+            format!("{key}={value}")
+        } else {
+            String::new()
+        };
         match (key, value) {
             ("tree_mode", v) => match bool_value(v) {
                 Some(b) => prefs.tree_mode = b,
@@ -3068,7 +3099,7 @@ pub fn parse_tree_prefs(text: &str) -> TreePrefs {
             },
             ("collapsed", name)
                 if !name.is_empty()
-                    && name.chars().count() <= 128
+                    && name.chars().take(129).count() <= 128
                     && prefs.collapsed_names.len() < MAX_COLLAPSED_NAMES =>
             {
                 prefs.collapsed_names.insert(name.to_string());
@@ -3081,7 +3112,7 @@ pub fn parse_tree_prefs(text: &str) -> TreePrefs {
                     let count = count.trim().parse::<u32>().ok()?;
                     (count > 0
                         && !name.is_empty()
-                        && name.chars().count() <= 128
+                        && name.chars().take(129).count() <= 128
                         && prefs.collapsed_unseen.len() < MAX_COLLAPSED_NAMES)
                         .then(|| {
                             (
@@ -3190,21 +3221,27 @@ pub fn serialize_tree_prefs(prefs: &TreePrefs) -> String {
             "history_enabled=false\n"
         });
     }
-    for name in &prefs.collapsed_names {
+    // Caps mirror parse, so an injected oversized prefs
+    // struct cannot serialise unboundedly.
+    for name in prefs.collapsed_names.iter().take(MAX_COLLAPSED_NAMES) {
         // Names come from the process table; a newline in one
         // would corrupt the line format, so skip such names
         // rather than writing an unparseable file.
-        if !name.contains(['\n', '\r']) {
+        if !name.contains(['\n', '\r']) && name.chars().take(513).count() <= 512 {
             out.push_str(&format!("collapsed={name}\n"));
         }
     }
-    for (name, count) in &prefs.collapsed_unseen {
-        if *count > 0 && prefs.collapsed_names.contains(name) && !name.contains(['\n', '\r']) {
+    for (name, count) in prefs.collapsed_unseen.iter().take(MAX_COLLAPSED_NAMES) {
+        if *count > 0
+            && prefs.collapsed_names.contains(name)
+            && !name.contains(['\n', '\r'])
+            && name.chars().take(513).count() <= 512
+        {
             out.push_str(&format!("collapsed_unseen={count}\t{name}\n"));
         }
     }
-    for line in &prefs.unknown_lines {
-        if !line.contains(['\n', '\r']) {
+    for line in prefs.unknown_lines.iter().take(256) {
+        if !line.contains(['\n', '\r']) && line.chars().take(513).count() <= 512 {
             out.push_str(line);
             out.push('\n');
         }
@@ -3432,7 +3469,7 @@ fn json_opt_number(v: Option<f32>) -> String {
 pub fn export_csv(rows: &[ProcRow]) -> String {
     let mut out = EXPORT_FIELDS.join(",");
     out.push('\n');
-    for row in rows {
+    for row in rows.iter().take(bounded::MAX_PROCESSES) {
         let p = &row.proc;
         let cpu_pct = if row.cpu_pct.is_finite() {
             format!("{:.2}", row.cpu_pct)
@@ -3524,14 +3561,18 @@ pub fn export_json(rows: &[ProcRow], snap: &SystemSnapshot) -> String {
         json_opt_number(snap.pressure.memory_some_avg10),
         json_opt_number(snap.pressure.io_some_avg10)
     ));
-    out.push_str(&format!("    \"process_count\": {}\n", rows.len()));
+    out.push_str(&format!(
+        "    \"process_count\": {}\n",
+        rows.len().min(bounded::MAX_PROCESSES)
+    ));
     out.push_str("  },\n");
-    if rows.is_empty() {
+    let exported = rows.len().min(bounded::MAX_PROCESSES);
+    if exported == 0 {
         out.push_str("  \"processes\": []\n}\n");
         return out;
     }
     out.push_str("  \"processes\": [\n");
-    for (i, row) in rows.iter().enumerate() {
+    for (i, row) in rows.iter().take(exported).enumerate() {
         let p = &row.proc;
         out.push_str(&format!(
             "    {{\"pid\": {}, \"ppid\": {}, \"name\": {}, \"user\": {}, \
@@ -3553,7 +3594,7 @@ pub fn export_json(rows: &[ProcRow], snap: &SystemSnapshot) -> String {
             )),
             json_opt_u64(p.io_read_bytes),
             json_opt_u64(p.io_write_bytes),
-            if i + 1 == rows.len() { "" } else { "," }
+            if i + 1 == exported { "" } else { "," }
         ));
     }
     out.push_str("  ]\n}\n");
@@ -4146,40 +4187,8 @@ pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
 
 // Fixed-Huffman DEFLATE (RFC 1951 §3.2.6) with greedy LZ77 over a
 // hash-chain of 3-byte sequences. One block; window 32 KiB.
-struct BitWriter {
-    out: Vec<u8>,
-    acc: u32,
-    nbits: u32,
-}
-impl BitWriter {
-    fn bits(&mut self, value: u32, n: u32) {
-        self.acc |= value << self.nbits;
-        self.nbits += n;
-        while self.nbits >= 8 {
-            self.out.push((self.acc & 0xff) as u8);
-            self.acc >>= 8;
-            self.nbits -= 8;
-        }
-    }
-    /// Huffman codes are written most-significant-bit first.
-    fn code(&mut self, code: u32, n: u32) {
-        self.bits(code.reverse_bits() >> (32 - n), n);
-    }
-    fn finish(mut self) -> Vec<u8> {
-        if self.nbits > 0 {
-            self.out.push((self.acc & 0xff) as u8);
-        }
-        self.out
-    }
-}
-
 fn lit_code(sym: u16) -> (u32, u32) {
-    match sym {
-        0..=143 => (0x30 + sym as u32, 8),
-        144..=255 => (0x190 + (sym as u32 - 144), 9),
-        256..=279 => (sym as u32 - 256, 7),
-        _ => (0xc0 + (sym as u32 - 280), 8),
-    }
+    foundation::checksum::lit_code(sym)
 }
 
 const LEN_BASE: [u16; 29] = [
@@ -5965,5 +5974,86 @@ mod tests {
         assert!(!csv.contains("hunter2"), "{csv}");
         let json = export_json(&[r], &SystemSnapshot::default());
         assert!(!json.contains("hunter2"), "{json}");
+    }
+
+    #[test]
+    fn chief1141_passwd_duplicates_poison_both_sides() {
+        // Same name, two uids: neither entry is attributable.
+        let map = parse_passwd(
+            "ada:x:1000:1000::/home/ada:/bin/sh\n\
+             ada:x:1001:1000::/home/ada2:/bin/sh\n\
+             bob:x:1002:1000::/home/bob:/bin/sh\n",
+        );
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(&1002).map(String::as_str), Some("bob"));
+        // Same uid, two names: the uid and the second name are
+        // poisoned; the first name under a fresh uid still loads.
+        let map = parse_passwd(
+            "ada:x:1000:1000::/home/ada:/bin/sh\n\
+             eve:x:1000:1000::/home/eve:/bin/sh\n\
+             ada:x:1003:1000::/home/ada:/bin/sh\n\
+             eve:x:1004:1000::/home/eve:/bin/sh\n",
+        );
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(&1003).map(String::as_str), Some("ada"));
+    }
+
+    #[test]
+    fn chief1141_tracker_caps_and_history_drains() {
+        let snap = SystemSnapshot {
+            procs: (0..(bounded::MAX_PROCESSES as u32 + 5))
+                .map(|pid| ProcInfo {
+                    pid: pid + 1,
+                    name: "p".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut tracker = Tracker::new();
+        tracker.cpu_history = vec![1.0; 500];
+        let rows = tracker.update(&snap, 1.0);
+        assert_eq!(rows.len(), bounded::MAX_PROCESSES);
+        assert_eq!(tracker.cpu_history.len(), HISTORY_LEN);
+        assert_eq!(tracker.prev_ticks.len(), bounded::MAX_PROCESSES);
+    }
+
+    #[test]
+    fn chief1141_affinity_presets_and_exports_cap() {
+        let presets = affinity_presets(u32::MAX);
+        assert_eq!(presets[0].1.len(), 4096);
+        assert_eq!(presets[1].1.len(), 2048);
+        assert_eq!(affinity_presets(0)[0].1, vec![0]);
+        assert_eq!(affinity_presets(4)[0].1, vec![0, 1, 2, 3]);
+        let rows: Vec<ProcRow> = (0..(bounded::MAX_PROCESSES as u32 + 3))
+            .map(|pid| row(pid + 1, "p", 0.0, 0))
+            .collect();
+        assert_eq!(
+            export_csv(&rows).lines().count(),
+            bounded::MAX_PROCESSES + 1
+        );
+        let json = export_json(&rows, &SystemSnapshot::default());
+        assert!(json.contains(&format!("\"process_count\": {}", bounded::MAX_PROCESSES)));
+    }
+
+    #[test]
+    fn chief1141_tree_prefs_huge_lines_and_serialize_cap() {
+        let huge = format!(
+            "unknown={}\ncollapsed={}\ntree_mode=true\n",
+            "x".repeat(100_000),
+            "y".repeat(100_000)
+        );
+        let prefs = parse_tree_prefs(&huge);
+        assert!(prefs.tree_mode);
+        assert!(prefs.unknown_lines.is_empty());
+        assert!(prefs.collapsed_names.is_empty());
+        let mut big = TreePrefs::default();
+        for i in 0..1_000 {
+            big.collapsed_names.insert(format!("app{i}"));
+            big.unknown_lines.push(format!("k{i}=v"));
+        }
+        let text = serialize_tree_prefs(&big);
+        assert_eq!(text.matches("collapsed=").count(), MAX_COLLAPSED_NAMES);
+        assert!(text.lines().count() <= MAX_COLLAPSED_NAMES + 256 + 2);
     }
 }

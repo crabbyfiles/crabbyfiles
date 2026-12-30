@@ -4354,7 +4354,7 @@ const MAX_AGENT_LIST_BYTES: usize = 64 * 1024;
 /// library guard regresses (kmeans' inertia check was the
 /// precedent; this applies it uniformly).
 fn all_finite(values: &[f64]) -> bool {
-    values.iter().all(|v| v.is_finite())
+    foundation::text::all_finite(values)
 }
 
 fn parse_f64_list(text: &str) -> Result<Vec<f64>, String> {

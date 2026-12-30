@@ -113,7 +113,7 @@ impl DigestPolicy {
 /// One silenced notification, title only. `notification_id`
 /// ties it to the live item so handling the item (dismiss,
 /// action, read, clear, expiry) removes it from the digest.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DigestEntry {
     pub notification_id: u64,
     pub app_id: String,
@@ -121,6 +121,54 @@ pub struct DigestEntry {
     pub title: String,
     pub urgency: Urgency,
     pub queued_unix: i64,
+}
+
+// Manual Debug: titles/app names are notification content and
+// must never reach logs (matching model.rs redaction). Counts,
+// ids, urgency, and timestamps stay for diagnosability.
+impl std::fmt::Debug for DigestEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DigestEntry")
+            .field("notification_id", &self.notification_id)
+            .field("app_id", &"<redacted>")
+            .field("app_name", &"<redacted>")
+            .field("title", &"<redacted>")
+            .field("urgency", &self.urgency)
+            .field("queued_unix", &self.queued_unix)
+            .finish()
+    }
+}
+impl std::fmt::Debug for DigestGroup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DigestGroup")
+            .field("app_id", &"<redacted>")
+            .field("app_name", &"<redacted>")
+            .field("count", &self.count)
+            .field("critical", &self.critical)
+            .field("latest_unix", &self.latest_unix)
+            .field("titles", &self.titles.len())
+            .finish()
+    }
+}
+impl std::fmt::Debug for DigestSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DigestSummary")
+            .field("generated_unix", &self.generated_unix)
+            .field("total", &self.total)
+            .field("critical", &self.critical)
+            .field("oldest_unix", &self.oldest_unix)
+            .field("newest_unix", &self.newest_unix)
+            .field("groups", &self.groups)
+            .finish()
+    }
+}
+impl std::fmt::Debug for DigestQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DigestQueue")
+            .field("policy", &self.policy)
+            .field("entries", &self.entries.len())
+            .finish()
+    }
 }
 
 impl DigestEntry {
@@ -145,7 +193,7 @@ impl DigestEntry {
 }
 
 /// One app's slice of a [`DigestSummary`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DigestGroup {
     pub app_id: String,
     pub app_name: String,
@@ -159,7 +207,7 @@ pub struct DigestGroup {
 
 /// The grouped "what you missed" summary. `title()`/`body()`
 /// are bounded and ready to post/banner as one notification.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DigestSummary {
     pub generated_unix: i64,
     pub total: usize,
@@ -215,10 +263,11 @@ impl DigestSummary {
                 line.push_str(&format!("\n  +{} more", group.count - shown));
             }
             // Reserve room for the omitted line.
-            let fits = idx < MAX_DIGEST_GROUPS_SHOWN
-                && used + line.chars().count() + 64 <= MAX_DIGEST_BODY_CHARS;
+            let line_chars = line.chars().count();
+            let fits =
+                idx < MAX_DIGEST_GROUPS_SHOWN && used + line_chars + 64 <= MAX_DIGEST_BODY_CHARS;
             if fits {
-                used += line.chars().count() + 1;
+                used += line_chars + 1;
                 lines.push(line);
             } else {
                 omitted_groups += 1;
@@ -283,7 +332,7 @@ impl DigestStatus {
 
 /// Bounded queue of silenced notifications awaiting summary.
 /// Entries are kept oldest-first.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct DigestQueue {
     pub policy: DigestPolicy,
     entries: Vec<DigestEntry>,
@@ -445,38 +494,61 @@ impl DigestQueue {
             }
         }
         // Per-app first: a flooding app evicts its own oldest
-        // non-critical entries, never another app's.
-        let mut apps: Vec<String> = Vec::new();
-        for e in &self.entries {
-            if !apps.contains(&e.app_id) {
-                apps.push(e.app_id.clone());
+        // non-critical entries, never another app's. Computed
+        // as an evict set in two linear passes instead of
+        // recount/rescan/remove per eviction (quadratic at
+        // the caps, and restore/merge can hand in far more
+        // than the cap). Selection is identical: per app the
+        // first `excess` non-critical entries in order, then
+        // its earliest critical ones; then globally the
+        // first non-critical survivors, then the earliest
+        // survivors overall.
+        let mut excess: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        {
+            let mut counts: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            for e in &self.entries {
+                *counts.entry(e.app_id.as_str()).or_insert(0) += 1;
             }
-        }
-        for app in apps {
-            while self.count_for_app(&app) > MAX_DIGEST_PER_APP {
-                let idx = self
-                    .entries
-                    .iter()
-                    .position(|e| e.app_id == app && e.urgency != Urgency::Critical)
-                    .or_else(|| self.entries.iter().position(|e| e.app_id == app));
-                match idx {
-                    Some(idx) => {
-                        self.entries.remove(idx);
-                    }
-                    None => break,
+            for (app, count) in counts {
+                if count > MAX_DIGEST_PER_APP {
+                    excess.insert(app, count - MAX_DIGEST_PER_APP);
                 }
             }
         }
-        while self.entries.len() > MAX_DIGEST_ENTRIES {
-            let idx = self
-                .entries
-                .iter()
-                .position(|e| e.urgency != Urgency::Critical)
-                .unwrap_or(0);
-            self.entries.remove(idx);
+        let mut evict = vec![false; self.entries.len()];
+        for critical_pass in [false, true] {
+            for (i, e) in self.entries.iter().enumerate() {
+                if (e.urgency == Urgency::Critical) != critical_pass {
+                    continue;
+                }
+                if let Some(left) = excess.get_mut(e.app_id.as_str()) {
+                    if *left > 0 {
+                        *left -= 1;
+                        evict[i] = true;
+                    }
+                }
+            }
         }
+        let survivors = evict.iter().filter(|&&e| !e).count();
+        if survivors > MAX_DIGEST_ENTRIES {
+            let mut global_excess = survivors - MAX_DIGEST_ENTRIES;
+            for critical_pass in [false, true] {
+                for (i, e) in self.entries.iter().enumerate() {
+                    if global_excess == 0 {
+                        break;
+                    }
+                    if evict[i] || (e.urgency == Urgency::Critical) != critical_pass {
+                        continue;
+                    }
+                    evict[i] = true;
+                    global_excess -= 1;
+                }
+            }
+        }
+        let mut evict = evict.into_iter();
+        self.entries.retain(|_| !evict.next().unwrap_or(false));
     }
-
     /// The user handled the live item; it is no longer missed.
     pub fn remove(&mut self, notification_id: u64) -> bool {
         let before = self.entries.len();
@@ -489,6 +561,14 @@ impl DigestQueue {
     /// revalidation on a copy).
     pub fn retain_ids(&mut self, ids: &std::collections::HashSet<u64>) {
         self.entries.retain(|e| ids.contains(&e.notification_id));
+    }
+
+    /// Drop every entry whose id is in `ids`, in one pass
+    /// (batch expiry must not rescan the queue per id).
+    pub fn remove_ids(&mut self, ids: &std::collections::HashSet<u64>) {
+        if !ids.is_empty() {
+            self.entries.retain(|e| !ids.contains(&e.notification_id));
+        }
     }
 
     pub fn remove_app(&mut self, app_id: &str) -> usize {
@@ -540,40 +620,47 @@ impl DigestQueue {
     pub fn status(&self, now_unix: i64, focus_active: bool) -> DigestStatus {
         let now_unix = clamp_timestamp(now_unix);
         let cutoff = now_unix.saturating_sub(self.policy.effective_max_age_secs());
-        let live: Vec<&DigestEntry> = self
-            .entries
-            .iter()
-            .filter(|e| e.queued_unix >= cutoff)
-            .collect();
-        let mut apps: Vec<&str> = Vec::new();
-        for e in &live {
-            if !apps.contains(&e.app_id.as_str()) {
-                apps.push(&e.app_id);
+        // One pass, no live Vec: the old body collected live
+        // refs, deduped apps with a Vec contains scan
+        // (entries x apps), then rescanned for critical /
+        // oldest / newest / next-due. Values are identical.
+        let mut queued = 0usize;
+        let mut critical = 0usize;
+        let mut apps: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut oldest_unix: Option<i64> = None;
+        let mut newest_unix: Option<i64> = None;
+        for e in &self.entries {
+            if e.queued_unix < cutoff {
+                continue;
             }
+            queued += 1;
+            if e.urgency == Urgency::Critical {
+                critical += 1;
+            }
+            apps.insert(e.app_id.as_str());
+            oldest_unix = Some(oldest_unix.map_or(e.queued_unix, |o| o.min(e.queued_unix)));
+            newest_unix = Some(newest_unix.map_or(e.queued_unix, |n| n.max(e.queued_unix)));
         }
         // Due/next-due over live entries only: aged-out
         // entries must not report due while take_due prunes
         // them and returns None.
-        let live_next_due = if !self.policy.enabled || live.is_empty() {
+        let live_next_due = if !self.policy.enabled || queued == 0 {
             None
-        } else if live.len() >= self.policy.effective_threshold() {
-            live.iter().map(|e| e.queued_unix).min()
+        } else if queued >= self.policy.effective_threshold() {
+            oldest_unix
         } else {
-            live.iter().map(|e| e.queued_unix).min().map(|oldest| {
+            oldest_unix.map(|oldest| {
                 clamp_timestamp(oldest.saturating_add(self.policy.effective_interval_secs()))
             })
         };
         let due = live_next_due.is_some_and(|d| now_unix >= d);
         DigestStatus {
             enabled: self.policy.enabled,
-            queued: live.len(),
-            critical: live
-                .iter()
-                .filter(|e| e.urgency == Urgency::Critical)
-                .count(),
+            queued,
+            critical,
             apps: apps.len(),
-            oldest_unix: live.iter().map(|e| e.queued_unix).min(),
-            newest_unix: live.iter().map(|e| e.queued_unix).max(),
+            oldest_unix,
+            newest_unix,
             interval_secs: self.policy.effective_interval_secs(),
             flush_threshold: self.policy.effective_threshold(),
             max_age_secs: self.policy.effective_max_age_secs(),
@@ -620,10 +707,15 @@ fn summarize(entries: Vec<DigestEntry>, generated_unix: i64) -> DigestSummary {
             .cmp(&a.queued_unix)
             .then_with(|| b.notification_id.cmp(&a.notification_id))
     });
+    // Group index by app id: a linear group scan per entry
+    // was entries x groups. Insertion order is unchanged.
+    let mut group_index: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     for entry in sorted {
-        let group = match groups.iter_mut().find(|g| g.app_id == entry.app_id) {
-            Some(g) => g,
+        let idx = match group_index.get(entry.app_id.as_str()) {
+            Some(&idx) => idx,
             None => {
+                group_index.insert(entry.app_id.clone(), groups.len());
                 groups.push(DigestGroup {
                     app_id: entry.app_id.clone(),
                     app_name: entry.app_name.clone(),
@@ -632,9 +724,10 @@ fn summarize(entries: Vec<DigestEntry>, generated_unix: i64) -> DigestSummary {
                     latest_unix: entry.queued_unix,
                     titles: Vec::new(),
                 });
-                groups.last_mut().expect("just pushed")
+                groups.len() - 1
             }
         };
+        let group = &mut groups[idx];
         group.count += 1;
         if entry.urgency == Urgency::Critical {
             group.critical += 1;
@@ -678,22 +771,34 @@ pub fn merge_digest(base: &DigestQueue, local: &DigestQueue, disk: &DigestQueue)
     } else {
         local.policy.restrictive(disk.policy)
     };
+    // Indexed by id (first entry per id wins, exactly like
+    // the old per-id linear finds): ids x entries x 3 sides
+    // was quadratic in the queue size.
+    fn by_id<'a>(queue: &'a DigestQueue) -> std::collections::HashMap<u64, &'a DigestEntry> {
+        let mut map = std::collections::HashMap::with_capacity(queue.entries().len());
+        for e in queue.entries() {
+            map.entry(e.notification_id).or_insert(e);
+        }
+        map
+    }
+    let (base_by_id, local_by_id, disk_by_id) = (by_id(base), by_id(local), by_id(disk));
     let mut ids: Vec<u64> = Vec::new();
+    let mut seen_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for e in disk
         .entries()
         .iter()
         .chain(local.entries())
         .chain(base.entries())
     {
-        if !ids.contains(&e.notification_id) {
+        if seen_ids.insert(e.notification_id) {
             ids.push(e.notification_id);
         }
     }
     let mut entries: Vec<DigestEntry> = Vec::new();
     for id in ids {
-        let b = base.entries().iter().find(|e| e.notification_id == id);
-        let l = local.entries().iter().find(|e| e.notification_id == id);
-        let d = disk.entries().iter().find(|e| e.notification_id == id);
+        let b = base_by_id.get(&id).copied();
+        let l = local_by_id.get(&id).copied();
+        let d = disk_by_id.get(&id).copied();
         let chosen = match (b, l, d) {
             _ if l == d => l,
             _ if b == l => d,
@@ -737,6 +842,28 @@ mod tests {
             urgency: Urgency::Normal,
             queued_unix: queued,
         }
+    }
+
+    #[test]
+    fn chief0041_status_single_pass_counts() {
+        let mut q = DigestQueue::default();
+        assert!(q.enqueue(entry(1, "mail", "Hi", 1_000), 1_000));
+        let mut crit = entry(2, "chat", "Urgent", 2_000);
+        crit.urgency = Urgency::Critical;
+        assert!(q.enqueue(crit, 2_000));
+        assert!(q.enqueue(entry(3, "mail", "Again", 3_000), 3_000));
+        let st = q.status(3_000, true);
+        assert_eq!(st.queued, 3);
+        assert_eq!(st.critical, 1);
+        assert_eq!(st.apps, 2);
+        assert_eq!(st.oldest_unix, Some(1_000));
+        assert_eq!(st.newest_unix, Some(3_000));
+        // Aged-out view: everything past max age is excluded.
+        let aged = q.status(3_000 + 8 * 24 * 3600, false);
+        assert_eq!(aged.queued, 0);
+        assert_eq!(aged.apps, 0);
+        assert_eq!(aged.oldest_unix, None);
+        assert!(!aged.due);
     }
 
     #[test]
@@ -1261,5 +1388,142 @@ mod third_pass_tests {
             other => panic!("unexpected {other:?}"),
         }
         assert_eq!(c.digest.len(), 1, "queue kept queued");
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn digest_debug_never_leaks_titles_or_app_names() {
+        let secret_title = "OTP 483920 for bank transfer";
+        let secret_app = "Secret Bank App";
+        let entry = DigestEntry {
+            notification_id: 7,
+            app_id: "secret-bank".into(),
+            app_name: secret_app.into(),
+            title: secret_title.into(),
+            urgency: Urgency::Critical,
+            queued_unix: 1_000,
+        };
+        let mut queue = DigestQueue::default();
+        assert!(queue.enqueue(entry.clone(), 1_000));
+        let summary = queue.take_due(1_000, true).expect("summary");
+        for rendered in [
+            format!("{entry:?}"),
+            format!("{summary:?}"),
+            format!("{:?}", summary.groups),
+        ] {
+            assert!(!rendered.contains(secret_title), "{rendered}");
+            assert!(!rendered.contains(secret_app), "{rendered}");
+            assert!(!rendered.contains("secret-bank"), "{rendered}");
+            assert!(rendered.contains("<redacted>"), "{rendered}");
+        }
+        // Queue Debug is counts/policy only, even pre-flush.
+        let mut queue = DigestQueue::default();
+        assert!(queue.enqueue(entry, 1_000));
+        let rendered = format!("{queue:?}");
+        assert!(!rendered.contains(secret_title), "{rendered}");
+        assert!(rendered.contains("entries: 1"), "{rendered}");
+    }
+}
+
+#[cfg(test)]
+mod lane4_tests {
+    use super::*;
+
+    fn entry(id: u64, app: &str, critical: bool) -> DigestEntry {
+        DigestEntry {
+            notification_id: id,
+            app_id: app.into(),
+            app_name: format!("App {app}"),
+            title: format!("t{id}"),
+            urgency: if critical {
+                Urgency::Critical
+            } else {
+                Urgency::Normal
+            },
+            queued_unix: 1_000 + id as i64,
+        }
+    }
+
+    /// The pre-lane4 eviction algorithm, verbatim in spirit:
+    /// per app remove first non-critical (else first), then
+    /// globally first non-critical (else index 0).
+    fn reference_caps(entries: &mut Vec<DigestEntry>) {
+        let mut apps: Vec<String> = Vec::new();
+        for e in entries.iter() {
+            if !apps.contains(&e.app_id) {
+                apps.push(e.app_id.clone());
+            }
+        }
+        for app in apps {
+            while entries.iter().filter(|e| e.app_id == app).count() > MAX_DIGEST_PER_APP {
+                let idx = entries
+                    .iter()
+                    .position(|e| e.app_id == app && e.urgency != Urgency::Critical)
+                    .or_else(|| entries.iter().position(|e| e.app_id == app))
+                    .unwrap();
+                entries.remove(idx);
+            }
+        }
+        while entries.len() > MAX_DIGEST_ENTRIES {
+            let idx = entries
+                .iter()
+                .position(|e| e.urgency != Urgency::Critical)
+                .unwrap_or(0);
+            entries.remove(idx);
+        }
+    }
+
+    #[test]
+    fn lane4_enforce_caps_matches_reference_selection() {
+        // Deterministic mixed shapes: flooding app with
+        // criticals interleaved, several apps over the global
+        // cap, all-critical overflow.
+        for shape in 0..4 {
+            let mut entries: Vec<DigestEntry> = Vec::new();
+            let mut id = 0u64;
+            let mut push = |entries: &mut Vec<DigestEntry>, app: &str, critical: bool| {
+                id += 1;
+                entries.push(entry(id, app, critical));
+            };
+            match shape {
+                0 => {
+                    for i in 0..260 {
+                        push(&mut entries, "flood", i % 3 == 0);
+                        if i % 5 == 0 {
+                            push(&mut entries, "quiet", false);
+                        }
+                    }
+                }
+                1 => {
+                    for app in 0..8 {
+                        for i in 0..90 {
+                            push(&mut entries, &format!("app{app}"), i % 7 == 0);
+                        }
+                    }
+                }
+                2 => {
+                    for _ in 0..620 {
+                        push(&mut entries, "crit", true);
+                    }
+                }
+                _ => {
+                    for i in 0..540 {
+                        push(&mut entries, "mix", i % 2 == 0);
+                    }
+                }
+            }
+            let mut expected = entries.clone();
+            reference_caps(&mut expected);
+            let mut q = DigestQueue::default();
+            q.entries = entries;
+            q.enforce_caps();
+            let got: Vec<u64> = q.entries.iter().map(|e| e.notification_id).collect();
+            let want: Vec<u64> = expected.iter().map(|e| e.notification_id).collect();
+            assert_eq!(got, want, "shape {shape}");
+        }
     }
 }

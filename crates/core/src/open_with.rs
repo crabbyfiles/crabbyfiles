@@ -61,7 +61,7 @@
 //! database. Nothing here launches anything: callers execute
 //! the returned argv plan themselves.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -1633,7 +1633,12 @@ pub fn identify_path(path: &Path) -> FileIdentification {
 
 /// Read at most `cap` bytes from the head of a file.
 pub fn read_head(path: &Path, cap: usize) -> io::Result<Vec<u8>> {
-    let mut file = fs::File::open(path)?;
+    // Non-blocking regular-only open: the head read was
+    // already capped, but a FIFO/device at the path would
+    // hang the blocking open before the cap applied; it now
+    // refuses promptly (callers fall back to name-only), and
+    // a symlink to a regular file still sniffs.
+    let mut file = foundation::fs::open_regular_nonblocking(path, true)?;
     let mut buf = vec![0u8; cap];
     let mut filled = 0;
     while filled < cap {
@@ -1818,7 +1823,14 @@ pub fn parse_desktop_handler_localized(
     let mut seen_entry_group = false;
     let mut seen_keys: Vec<&str> = Vec::new();
     let (mut name, mut exec, mut icon, mut try_exec) = (String::new(), String::new(), None, None);
-    let mut localized_names: Vec<(String, String)> = Vec::new();
+    // A hostile .desktop file inside the 1 MiB read cap can
+    // carry tens of thousands of Name[locale]= lines: duplicate
+    // detection is a hash set (not a rescan per line), and only
+    // the exact-locale / language values are unescaped+kept.
+    let mut localized_seen: HashSet<String> = HashSet::new();
+    let mut localized_exact: Option<String> = None;
+    let mut localized_language: Option<String> = None;
+    let language = locale.map(|l| l.split(['_', '-', '.']).next().unwrap_or(l));
     let (mut mime_types, mut terminal, mut nodisplay, mut hidden) =
         (Vec::new(), false, false, false);
     let mut typ = String::new();
@@ -1847,13 +1859,14 @@ pub fn parse_desktop_handler_localized(
             .strip_prefix("Name[")
             .and_then(|rest| rest.strip_suffix(']'))
         {
-            if localized_names.iter().any(|(seen, _)| seen == locale_key) {
+            if !localized_seen.insert(locale_key.to_string()) {
                 return None;
             }
-            localized_names.push((
-                locale_key.to_string(),
-                desktop_string_unescape(value, false),
-            ));
+            if Some(locale_key) == locale {
+                localized_exact = Some(desktop_string_unescape(value, false));
+            } else if Some(locale_key) == language {
+                localized_language = Some(desktop_string_unescape(value, false));
+            }
             continue;
         }
         if key.contains('[') {
@@ -1896,15 +1909,8 @@ pub fn parse_desktop_handler_localized(
             _ => {}
         }
     }
-    if let Some(locale) = locale {
-        let language = locale.split(['_', '-', '.']).next().unwrap_or(locale);
-        if let Some((_, localized)) = localized_names
-            .iter()
-            .find(|(key, _)| key == locale)
-            .or_else(|| localized_names.iter().find(|(key, _)| key == language))
-        {
-            name = localized.clone();
-        }
+    if let Some(localized) = localized_exact.or(localized_language) {
+        name = localized;
     }
     if name.trim().is_empty() || exec.is_empty() || nodisplay || hidden {
         return None;
@@ -2021,7 +2027,17 @@ pub fn scan_desktop_handlers(dirs: &[PathBuf]) -> Vec<HandlerApp> {
             if stem.is_empty() || !seen.insert(normalize_handler_id(&stem)) {
                 continue;
             }
-            if let Ok(text) = fs::read_to_string(&path) {
+            // Bounded single-open read (1 MiB; a .desktop file
+            // with every locale is tens of kilobytes): a
+            // FIFO/device in an applications dir refuses
+            // promptly instead of hanging discovery, over-cap
+            // skips the handler like unreadable, and a
+            // symlinked .desktop file still loads.
+            let text = foundation::fs::read_bytes_bounded(&path, 1024 * 1024, true)
+                .ok()
+                .flatten()
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+            if let Some(text) = text {
                 if let Some(mut handler) = parse_desktop_handler(&text, &stem) {
                     handler.desktop_path = Some(path);
                     out.push(handler);
@@ -2043,12 +2059,9 @@ pub fn scan_desktop_handlers(dirs: &[PathBuf]) -> Vec<HandlerApp> {
             }
         }
     }
-    out.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    // Cached key: lowercasing both names per comparison
+    // allocated O(n log n) strings for the handler list.
+    out.sort_by_cached_key(|h| (h.name.to_ascii_lowercase(), h.id.clone()));
     out
 }
 
@@ -2127,8 +2140,14 @@ impl MimeApps {
         ] {
             for (mime, ids) in source {
                 let entry = target.entry(mime).or_default();
+                // Membership set seeded from existing ids: a
+                // hostile mimeapps.list can repeat one mime
+                // line with tens of thousands of ids, and the
+                // per-id rescan was quadratic in that list.
+                // First occurrence / append order unchanged.
+                let mut present: HashSet<String> = entry.iter().cloned().collect();
                 for id in ids {
-                    if !entry.contains(&id) {
+                    if present.insert(id.clone()) {
                         entry.push(id);
                     }
                 }
@@ -2181,7 +2200,16 @@ fn mimeapps_dirs_with(
 pub fn load_mimeapps(dirs: &[PathBuf]) -> MimeApps {
     let mut merged = MimeApps::default();
     for dir in dirs {
-        if let Ok(text) = fs::read_to_string(dir.join("mimeapps.list")) {
+        // Bounded single-open read (1 MiB; mimeapps.list is a
+        // short association list): a FIFO/device at the path
+        // refuses promptly instead of hanging, over-cap is
+        // the same absent file, and a symlinked list loads.
+        let text =
+            foundation::fs::read_bytes_bounded(&dir.join("mimeapps.list"), 1024 * 1024, true)
+                .ok()
+                .flatten()
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+        if let Some(text) = text {
             merged.merge_under(parse_mimeapps(&text));
         }
     }
@@ -2470,9 +2498,17 @@ impl AssociationStore {
 
     /// Load from `path` (missing/unreadable = empty store).
     pub fn load_from(path: &Path) -> AssociationStore {
-        match fs::read_to_string(path) {
-            Ok(text) => AssociationStore::parse(&text),
-            Err(_) => AssociationStore::new(),
+        // Bounded single-open read (4 MiB; at most
+        // MAX_ASSOCIATIONS overrides are kept): a FIFO/device
+        // at the store path refuses promptly instead of
+        // hanging, over-cap is the same empty store as
+        // unreadable, and a symlinked store still loads.
+        match foundation::fs::read_bytes_bounded(path, 4 * 1024 * 1024, true) {
+            Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                Ok(text) => AssociationStore::parse(&text),
+                Err(_) => AssociationStore::new(),
+            },
+            Ok(None) | Err(_) => AssociationStore::new(),
         }
     }
 
@@ -3099,6 +3135,34 @@ mod tests {
     }
 
     #[test]
+    fn chief1341_config_loads_bounded() {
+        let dir = std::env::temp_dir().join(format!("crabby-openwith-big-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let oversize = |path: &Path, cap: u64| {
+            let file = fs::File::create(path).unwrap();
+            file.set_len(cap + 1).unwrap();
+        };
+        oversize(&dir.join("mimeapps.list"), 1024 * 1024);
+        assert_eq!(load_mimeapps(&[dir.clone()]), MimeApps::default());
+        oversize(&dir.join("associations"), 4 * 1024 * 1024);
+        assert!(AssociationStore::load_from(&dir.join("associations"))
+            .overrides
+            .is_empty());
+        oversize(&dir.join("big.desktop"), 1024 * 1024);
+        assert!(scan_desktop_handlers(&[dir.clone()]).is_empty());
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("fifo");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if matches!(made, Ok(status) if status.success()) {
+                assert!(read_head(&fifo, MAX_SNIFF_BYTES).is_err());
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn registry_resolves_extensions_case_and_dot() {
         assert_eq!(mime_for_extension("PDF"), Some("application/pdf"));
         assert_eq!(mime_for_extension(".png"), Some("image/png"));
@@ -3420,6 +3484,39 @@ mod tests {
             IdentificationVerdict::NameOnly
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief0641_localized_names_many_locales_and_duplicate_refused() {
+        let mut text = String::from("[Desktop Entry]\nType=Application\nName=Base\n");
+        for i in 0..20_000 {
+            text.push_str(&format!("Name[loc{i}]=Name {i}\n"));
+        }
+        text.push_str("Name[de]=Deutsch\nName[de_DE]=Deutschland\nExec=x %f\n");
+        // Exact locale beats language-only regardless of order.
+        let parsed = parse_desktop_handler_localized(&text, "x", Some("de_DE")).unwrap();
+        assert_eq!(parsed.name, "Deutschland");
+        let parsed = parse_desktop_handler_localized(&text, "x", Some("fr_FR")).unwrap();
+        assert_eq!(parsed.name, "Base");
+        // A duplicate anywhere in the long list still poisons.
+        text.push_str("Name[loc19999]=Again\n");
+        // (appended after Exec, still inside the group)
+        assert!(parse_desktop_handler_localized(&text, "x", Some("de_DE")).is_none());
+    }
+
+    #[test]
+    fn chief0641_mimeapps_merge_under_dedup_order_preserved() {
+        let mut top = parse_mimeapps("[Default Applications]\ntext/plain=a;b;\n");
+        let mut ids = String::from("[Default Applications]\ntext/plain=");
+        for i in 0..5_000 {
+            ids.push_str(&format!("h{i};b;h{i};"));
+        }
+        ids.push_str("a;c;\n");
+        top.merge_under(parse_mimeapps(&ids));
+        let got = &top.defaults["text/plain"];
+        assert_eq!(&got[..4], ["a", "b", "h0", "h1"]);
+        assert_eq!(got.len(), 2 + 5_000 + 1);
+        assert_eq!(got.last().map(String::as_str), Some("c"));
     }
 
     #[test]

@@ -3457,22 +3457,11 @@ pub struct CivilDateTime {
 }
 
 pub fn is_leap_year(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    foundation::time::days_in_month(i64::from(year), 2) == 29
 }
 
 pub fn days_in_month(year: i32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
+    foundation::time::days_in_month(i64::from(year), month)
 }
 impl CivilDate {
     pub fn new(year: i32, month: u32, day: u32) -> Option<Self> {
@@ -3487,31 +3476,25 @@ impl CivilDate {
     }
     /// Days since 1970-01-01 (Howard Hinnant's algorithm).
     pub fn days_from_epoch(&self) -> i64 {
-        let y = if self.month <= 2 {
-            self.year as i64 - 1
-        } else {
-            self.year as i64
-        };
-        let era = if y >= 0 { y } else { y - 399 } / 400;
-        let yoe = y - era * 400;
-        // i64 month arithmetic (proof18: forged
-        // month = u32::MAX overflowed `month + 9`).
-        let mp = (self.month as i64 + 9) % 12;
-        let doy = (153 * mp + 2) / 5 + self.day as i64 - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era * 146_097 + doe - 719_468
+        // Preserve the legacy out-of-range month mapping
+        // (`mp = (month + 9) % 12` in i64 — proof18: forged
+        // month = u32::MAX overflowed `month + 9` — with the
+        // year shifted only for `month <= 2`) while delegating
+        // the arithmetic: pick the canonical month with the
+        // same `mp`, and offset the year so foundation's own
+        // Jan/Feb shift lands on the same base year.
+        let mp = ((self.month as i64 + 9) % 12) as u32;
+        let canonical_month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let canonical_year =
+            self.year as i64 + i64::from(canonical_month <= 2) - i64::from(self.month <= 2);
+        foundation::time::days_from_civil(canonical_year, canonical_month, self.day)
     }
     pub fn from_days_from_epoch(days: i64) -> Option<Self> {
-        let z = days.checked_add(719_468)?;
-        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-        let doe = z - era * 146_097;
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let y = yoe + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-        let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-        let year = if month <= 2 { y + 1 } else { y };
+        // Keep the checked guard so foundation's unchecked
+        // epoch shift cannot overflow, and keep `CivilDate::new`
+        // validation (-9999..=9999) on the delegated result.
+        days.checked_add(719_468)?;
+        let (year, month, day) = foundation::time::civil_from_days(days);
         CivilDate::new(i32::try_from(year).ok()?, month, day)
     }
     /// 0 = Monday … 6 = Sunday.

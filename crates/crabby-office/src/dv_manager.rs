@@ -12,6 +12,7 @@
 //! oversized files are refused and bounds refuse rather
 //! than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -20,110 +21,13 @@ pub const MAX_BYTES: usize = 256 * 1024;
 pub const MAX_ENTRIES: usize = 500;
 
 fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
-    if text.trim().is_empty() || text.trim() != text {
-        return Err(format!("{what} is empty or padded"));
-    }
-    if text.chars().count() > max {
-        return Err(format!("{what} over {max} chars; refusing"));
-    }
-    // Canonical invisible/format set (incl. noncharacters):
-    // a recorded identity must not visually impersonate
-    // another or hide credential material from review.
-    let format = |c: char| {
-        (c as u32 & 0xffff) >= 0xfffe
-            || matches!(c,
-                '\u{00ad}' | '\u{034f}' | '\u{061c}'
-                | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
-                | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
-                | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
-                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
-                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-                | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
-    };
-    if text.chars().any(|c| {
-        c.is_control() || c == '|' || c == ';' || format(c) || (c.is_whitespace() && c != ' ')
-    }) {
-        return Err(format!("{what} holds control or format characters"));
-    }
-    // Credential scan on a normalized copy: fullwidth ASCII
-    // folded, lowercased, whitespace removed, so
-    // "password = x" and fullwidth spellings cannot slip a
-    // secret into a recorded model past the plain patterns.
-    let lower: String = text
-        .chars()
-        .map(|c| {
-            let u = c as u32;
-            if (0xff01..=0xff5e).contains(&u) {
-                char::from_u32(u - 0xfee0).unwrap_or(c)
-            } else {
-                c
-            }
-        })
-        .collect::<String>()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    for marker in [
-        "password=",
-        "password:",
-        "passwd=",
-        "passwd:",
-        "pwd=",
-        "pwd:",
-        "token=",
-        "token:",
-        "secret=",
-        "secret:",
-        "api_key=",
-        "api_key:",
-        "apikey=",
-        "apikey:",
-        "api-key=",
-        "api-key:",
-        "access_token",
-        "refresh_token",
-        "client_secret",
-        "authorization:",
-        "cookie:",
-        "privatekey",
-        "private_key",
-        "-----begin",
-        "bearer",
-    ] {
-        if lower.contains(marker) {
-            return Err(format!(
-                "{what} carries credential-shaped material; refusing to store secrets"
-            ));
-        }
-    }
-    // URL credentials, with or without a scheme: an authority
-    // carrying '@' (or an encoded separator) before the path.
-    for marker in ["://", "//"] {
-        if let Some(pos) = lower.find(marker) {
-            let authority = lower[pos + marker.len()..].split('/').next().unwrap_or("");
-            if authority.contains('@') || authority.contains("%40") {
-                return Err(format!(
-                    "{what} carries URL credentials; refusing to store secrets"
-                ));
-            }
-        }
-    }
-    Ok(())
+    foundation::text::valid_record_text(text, what, max)
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    foundation::text::parse_u64_field(text, what)
 }
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 fn unesc(text: &str) -> Result<String, String> {
     let bytes = text.as_bytes();
@@ -148,22 +52,11 @@ fn unesc(text: &str) -> Result<String, String> {
     String::from_utf8(out).map_err(|_| "file is not UTF-8".to_string())
 }
 fn one_of(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
-    if allowed.contains(&value) {
-        Ok(())
-    } else {
-        Err(format!(
-            "{what} {value:?} wants one of {}; refusing",
-            allowed.join("|")
-        ))
-    }
+    foundation::text::one_of_field(value, allowed, what)
 }
 #[allow(dead_code)]
 fn bounded(value: u64, max: u64, what: &str) -> Result<(), String> {
-    if value > max {
-        Err(format!("{what} {value} over {max}; refusing"))
-    } else {
-        Ok(())
-    }
+    foundation::text::bounded_field(value, max, what)
 }
 
 pub const KINDS: [&str; 7] = [
@@ -206,6 +99,21 @@ fn parse_range(text: &str) -> Result<((u64, u64), (u64, u64)), String> {
     }
     Ok((lo, hi))
 }
+fn operand_number(text: &str, operand: &str) -> Result<f64, String> {
+    // Finite only: f64 parsing accepts "inf"/"NaN", which
+    // would validate as a bound no value can meaningfully
+    // pass (NaN comparisons are all false).
+    let value: f64 = text.trim().parse().map_err(|_| {
+        format!("dv operand {operand:?} wants a number, comparison or a..b; refusing")
+    })?;
+    if !value.is_finite() {
+        return Err(format!(
+            "dv operand {operand:?} wants a finite number; refusing"
+        ));
+    }
+    Ok(value)
+}
+
 fn operand_ok(kind: &str, operand: &str) -> Result<(), String> {
     valid_text(operand, "dv operand", 200)?;
     match kind {
@@ -216,25 +124,37 @@ fn operand_ok(kind: &str, operand: &str) -> Result<(), String> {
             }
         }
         "whole" | "decimal" | "textlen" => {
-            let body = operand
-                .strip_prefix(">=")
-                .or_else(|| operand.strip_prefix("<="))
-                .or_else(|| operand.strip_prefix('>'))
-                .or_else(|| operand.strip_prefix('<'))
-                .or_else(|| operand.strip_prefix('='))
-                .unwrap_or(operand);
-            for part in body.split("..") {
-                part.trim().parse::<f64>().map_err(|_| {
-                    format!("dv operand {operand:?} wants a number, comparison or a..b; refusing")
-                })?;
-            }
-            if body.contains("..") {
-                let mut it = body.split("..");
-                let a: f64 = it.next().unwrap().trim().parse().unwrap();
-                let b: f64 = it.next().unwrap().trim().parse().unwrap();
+            // Exactly one form: a comparison against one
+            // number, an a..b range, or one number. The old
+            // check stripped a comparison prefix and then
+            // parsed every ".." part, so ">=1..2" and
+            // "1..2..3" validated while evaluation silently
+            // used only part of the operand.
+            let comparison = [">=", "<=", ">", "<", "="]
+                .iter()
+                .find(|op| operand.starts_with(**op));
+            let bounds: Vec<f64> = if let Some(op) = comparison {
+                vec![operand_number(&operand[op.len()..], operand)?]
+            } else if operand.contains("..") {
+                let parts: Vec<&str> = operand.split("..").collect();
+                if parts.len() != 2 {
+                    return Err(format!(
+                        "dv operand {operand:?} wants a number, comparison or a..b; refusing"
+                    ));
+                }
+                let a = operand_number(parts[0], operand)?;
+                let b = operand_number(parts[1], operand)?;
                 if a > b {
                     return Err(format!("dv operand {operand:?} is reversed; refusing"));
                 }
+                vec![a, b]
+            } else {
+                vec![operand_number(operand, operand)?]
+            };
+            if kind == "textlen" && bounds.iter().any(|b| *b < 0.0) {
+                return Err(format!(
+                    "dv operand {operand:?} wants a non-negative text length; refusing"
+                ));
             }
         }
         _ => {}
@@ -267,6 +187,9 @@ fn value_passes(kind: &str, operand: &str, value: &str) -> Option<bool> {
                 let mut it = operand.split("..");
                 let a: f64 = it.next()?.trim().parse().ok()?;
                 let b: f64 = it.next()?.trim().parse().ok()?;
+                if it.next().is_some() || !a.is_finite() || !b.is_finite() {
+                    return None;
+                }
                 Some(v >= a && v <= b)
             } else {
                 operand.trim().parse::<f64>().ok().map(|n| v == n)
@@ -375,9 +298,10 @@ impl DvManagerBook {
         if self.entries.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} dv rules; refusing"));
         }
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut seen_ids: HashSet<&str> = HashSet::new();
+        for e in &self.entries {
             e.validate()?;
-            if self.entries[..i].iter().any(|x| x.id == e.id) {
+            if !seen_ids.insert(e.id.as_str()) {
                 return Err(format!(
                     "dv rule {:?} is recorded twice; refusing duplicate",
                     e.id
@@ -532,19 +456,35 @@ impl DvManagerBook {
         if self.entries.is_empty() {
             lines.push("empty: no data-validation rules recorded".into());
         }
-        for (i, e) in self.ordered().iter().enumerate() {
-            if self
-                .entries
-                .iter()
-                .filter(|x| x.priority == e.priority)
-                .count()
-                > 1
-                && i == self
-                    .ordered()
-                    .iter()
-                    .position(|x| x.priority == e.priority)
-                    .unwrap()
-            {
+        // Order and parse each range once. This used to
+        // re-sort via `ordered()` per rule, per pair, and
+        // per supplied cell, re-parse both ranges per pair
+        // and per cell, and rescan for the duplicate count
+        // and first position per rule -- cubic-ish in the
+        // rule count. Output order is unchanged: per rule
+        // in priority order, duplicate/prompt/alert lines
+        // then its overlap lines, then supplied cells.
+        // Ranges are kept as `Option`s and unwrapped only
+        // at the original pair/cell sites below, so panic
+        // reachability for a hand-built invalid range is
+        // exactly as before: a lone invalid entry with no
+        // supplied values never unwraps, while any pair
+        // or supplied cell still does. The pairwise
+        // overlap scan itself remains O(rules^2) cheap
+        // comparisons; parse-once is the saving.
+        let ordered = self.ordered();
+        let ranges: Vec<Option<((u64, u64), (u64, u64))>> =
+            ordered.iter().map(|e| parse_range(&e.range).ok()).collect();
+        let mut priority_counts: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::new();
+        let mut priority_first: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::new();
+        for (i, e) in ordered.iter().enumerate() {
+            *priority_counts.entry(e.priority).or_insert(0) += 1;
+            priority_first.entry(e.priority).or_insert(i);
+        }
+        for (i, e) in ordered.iter().enumerate() {
+            if priority_counts[&e.priority] > 1 && priority_first[&e.priority] == i {
                 lines.push(format!(
                     "duplicate-priority: priority {} is shared, manager order is ambiguous",
                     e.priority
@@ -568,9 +508,9 @@ impl DvManagerBook {
                     e.id, e.alert
                 ));
             }
-            for other in self.ordered().iter().skip(i + 1) {
-                let (alo, ahi) = parse_range(&e.range).unwrap();
-                let (blo, bhi) = parse_range(&other.range).unwrap();
+            for (j, other) in ordered.iter().enumerate().skip(i + 1) {
+                let (alo, ahi) = ranges[i].unwrap();
+                let (blo, bhi) = ranges[j].unwrap();
                 if alo.0 <= bhi.0 && blo.0 <= ahi.0 && alo.1 <= bhi.1 && blo.1 <= ahi.1 {
                     lines.push(format!(
                         "overlapping-ranges: rules {} ({}) and {} ({}) overlap",
@@ -583,8 +523,8 @@ impl DvManagerBook {
             for (addr, value) in &values {
                 let cell = parse_addr(addr).unwrap();
                 let mut covered = false;
-                for e in self.ordered() {
-                    let (lo, hi) = parse_range(&e.range).unwrap();
+                for (e, range) in ordered.iter().zip(&ranges) {
+                    let (lo, hi) = range.unwrap();
                     if cell.0 >= lo.0 && cell.0 <= hi.0 && cell.1 >= lo.1 && cell.1 <= hi.1 {
                         covered = true;
                         match value_passes(&e.kind, &e.operand, value) {
@@ -668,6 +608,14 @@ impl DvManagerBook {
         out
     }
     pub fn decode(text: &str) -> Result<DvManagerBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("dv-manager file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-dv-manager v1") {
             return Err("dv_manager file has an unknown header".into());
@@ -774,6 +722,12 @@ pub fn save_dv_manager(dir: &Path, book: &DvManagerBook) -> Result<PathBuf, Stri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = DvManagerBook::decode(&"x".repeat(MAX_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]
@@ -924,6 +878,102 @@ mod tests {
             let mut book = DvManagerBook::demo();
             book.sheet = bad.into();
             assert!(book.validate().is_err(), "{bad:?} must refuse");
+        }
+    }
+
+    #[test]
+    fn findings_duplicate_priority_once_and_overlap_order_pin() {
+        let book = DvManagerBook::parse_spec(
+            "S",
+            "",
+            "a|A1:B9|whole|>=1|1|yes|stop|no;b|A5:C9|whole|>=1|1|yes|stop|no;c|A1:A9|whole|>=1|1|yes|stop|no",
+        )
+        .unwrap();
+        let f = book.findings();
+        assert_eq!(
+            f.iter()
+                .filter(|l| l.starts_with("duplicate-priority"))
+                .count(),
+            1,
+            "{f:?}"
+        );
+        let overlaps: Vec<&String> = f
+            .iter()
+            .filter(|l| l.starts_with("overlapping-ranges"))
+            .collect();
+        assert_eq!(overlaps.len(), 3, "{f:?}");
+        assert!(
+            overlaps[0].contains("rules a") && overlaps[0].contains("and b ("),
+            "{overlaps:?}"
+        );
+        assert!(
+            overlaps[1].contains("rules a") && overlaps[1].contains("and c ("),
+            "{overlaps:?}"
+        );
+        assert!(
+            overlaps[2].contains("rules b") && overlaps[2].contains("and c ("),
+            "{overlaps:?}"
+        );
+    }
+
+    #[test]
+    fn findings_single_hand_built_invalid_range_no_values_pin() {
+        // Remy residual on #2249: a lone hand-built entry
+        // whose range `parse_range` rejects, with no
+        // supplied values, has no overlap pair and no
+        // supplied cell, so findings must return its
+        // prompt/alert lines instead of panicking on an
+        // up-front unwrap (the pre-indexing behavior).
+        let book = DvManagerBook {
+            sheet: "S".into(),
+            values: String::new(),
+            entries: vec![DvManagerRule {
+                id: "bad".into(),
+                range: "Z9:A1".into(),
+                kind: "whole".into(),
+                operand: ">=1".into(),
+                priority: 1,
+                prompt: "no".into(),
+                alert: "none".into(),
+                blank: "no".into(),
+            }],
+        };
+        assert_eq!(
+            book.findings(),
+            vec![
+                "no-input-message: rule bad (Z9:A1) shows no prompt".to_string(),
+                "no-error-alert: rule bad (Z9:A1) accepts invalid entries silently".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn chief2211_operand_forms_are_exact_and_finite() {
+        for bad in [">=1..2", "1..2..3", "NaN", ">=inf", "1..inf"] {
+            let rule = DvManagerRule {
+                id: "r".into(),
+                range: "A1:A9".into(),
+                kind: "whole".into(),
+                operand: bad.into(),
+                priority: 1,
+                prompt: "no".into(),
+                alert: "none".into(),
+                blank: "no".into(),
+            };
+            assert!(rule.validate().is_err(), "{bad} must refuse");
+        }
+        for good in [">=1", "1..5", "3"] {
+            let rule = DvManagerRule {
+                id: "r".into(),
+                range: "A1:A9".into(),
+                kind: "whole".into(),
+                operand: good.into(),
+                priority: 1,
+                prompt: "no".into(),
+                alert: "none".into(),
+                blank: "no".into(),
+            };
+            assert!(rule.validate().is_ok(), "{good} must pass");
         }
     }
 }

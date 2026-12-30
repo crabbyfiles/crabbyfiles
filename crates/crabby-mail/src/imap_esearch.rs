@@ -198,7 +198,12 @@ pub struct PartialResult {
 impl PartialResult {
     /// Messages in this page, from the ranges unexpanded.
     pub fn count(&self) -> u64 {
-        self.results.iter().map(|(lo, hi)| hi - lo + 1).sum()
+        // Pub ranges may be reversed/huge (wire parsing
+        // normalises and caps): reversed counts as empty,
+        // the total saturates instead of panicking/wrapping.
+        self.results.iter().fold(0u64, |acc, (lo, hi)| {
+            acc.saturating_add(hi.checked_sub(*lo).map_or(0, |span| span.saturating_add(1)))
+        })
     }
     /// Expand the page in wire order, refusing (`None`)
     /// rather than truncating past `cap`.
@@ -206,7 +211,8 @@ impl PartialResult {
         if self.count() > cap as u64 {
             return None;
         }
-        let mut out = Vec::with_capacity(self.count() as usize);
+        let mut out = Vec::new();
+        out.try_reserve(self.count() as usize).ok()?;
         for (lo, hi) in &self.results {
             out.extend(*lo..=*hi);
         }
@@ -349,7 +355,9 @@ impl EsearchResult {
         }
         let mut total: u64 = 0;
         for (lo, hi) in &self.all {
-            total = total.checked_add(hi - lo + 1)?;
+            // Reversed pub range: refuse (None), never underflow.
+            let span = hi.checked_sub(*lo)?.checked_add(1)?;
+            total = total.checked_add(span)?;
         }
         Some(total)
     }
@@ -361,7 +369,8 @@ impl EsearchResult {
         if total > cap as u64 {
             return None;
         }
-        let mut out = Vec::with_capacity(total as usize);
+        let mut out = Vec::new();
+        out.try_reserve(total as usize).ok()?;
         for (lo, hi) in &self.all {
             out.extend(*lo..=*hi);
         }
@@ -883,10 +892,35 @@ impl ThreadAlgorithm {
 /// One node of a parsed THREAD tree. A `None` id is the
 /// dummy root RFC 5256 uses when a thread's parent message
 /// is missing from the mailbox.
+///
+/// Depth guard, honestly: the parser caps depth at
+/// [`MAX_IMAP_THREAD_DEPTH`] and nodes at
+/// [`MAX_THREAD_NODES`], and that cap is the real guard
+/// for the derived `Clone`/`Debug`/`PartialEq`, which
+/// still recurse. For a hand-built tree deeper than the
+/// parser would produce, `node_count`, `flatten`, and
+/// `Drop` are iterative and safe; cloning, formatting, or
+/// comparing such a tree can still overflow the stack.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadTreeNode {
     pub id: Option<u64>,
     pub children: Vec<ThreadTreeNode>,
+}
+
+impl Drop for ThreadTreeNode {
+    /// Iterative teardown: the derived recursive drop
+    /// overflowed the stack on a hand-built deep chain
+    /// (the parser's depth cap never let one exist, but
+    /// the fields are public). Children are drained into
+    /// a work list so every node drops with no children.
+    /// Note this makes `ThreadTreeNode` a `Drop` type:
+    /// fields can no longer be moved out by value.
+    fn drop(&mut self) {
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.append(&mut node.children);
+        }
+    }
 }
 
 impl ThreadTreeNode {
@@ -905,7 +939,19 @@ impl ThreadTreeNode {
         out
     }
     pub fn node_count(&self) -> usize {
-        1 + self.children.iter().map(|c| c.node_count()).sum::<usize>()
+        // Iterative: the parser caps depth, but a hand-built
+        // tree must not overflow the stack by recursion.
+        // The work list holds the traversal frontier, so
+        // its size is proportional to the tree's breadth
+        // (bounded for parser trees by MAX_THREAD_NODES);
+        // it is heap, not call stack, either way.
+        let mut count = 0usize;
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            count = count.saturating_add(1);
+            stack.extend(node.children.iter());
+        }
+        count
     }
 }
 
@@ -982,7 +1028,21 @@ impl ThreadParser<'_> {
                     break;
                 }
                 Some(b'(') => {
-                    branches.push(self.member(depth + 1)?);
+                    // Branches hang off the last chain number,
+                    // so their depth includes the whole chain:
+                    // a flat (1 1 1 ...) chain is deep even
+                    // though its parenthesis nesting is 1.
+                    // `depth` is the parent node's depth, so
+                    // the last chain number sits at
+                    // `depth + chain.len()` and that is the
+                    // branch's parent depth — adding another
+                    // 1 double-counted it and refused a
+                    // 63-chain with a 1-number branch (tree
+                    // depth exactly the 64 cap). An empty
+                    // chain is a dummy root node of its own
+                    // at `depth + 1`, which parents branches.
+                    let parent_depth = depth + chain.len().max(1);
+                    branches.push(self.member(parent_depth)?);
                 }
                 Some(b) if b.is_ascii_digit() => {
                     if !branches.is_empty() {
@@ -995,6 +1055,9 @@ impl ThreadParser<'_> {
                     let token = std::str::from_utf8(&self.bytes[start..self.pos])
                         .map_err(|_| MailError::Protocol("bad THREAD number".into()))?;
                     chain.push(parse_number(token, "THREAD id", false)?);
+                    if depth + chain.len() > MAX_IMAP_THREAD_DEPTH {
+                        return proto("THREAD reply nested too deeply");
+                    }
                     self.nodes += 1;
                     if self.nodes > MAX_THREAD_NODES {
                         return proto("too many nodes in THREAD reply");
@@ -1068,6 +1131,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(save.wire().unwrap(), "RETURN (SAVE)");
+    }
+
+    #[test]
+    fn unvalidated_pub_ranges_do_not_overflow() {
+        // Wire parsing normalises/caps ranges, but the pub
+        // fields can hold reversed/huge pairs; counting and
+        // expanding must refuse/saturate, never panic.
+        let page = PartialResult {
+            range: PartialRange::first_page(10).unwrap(),
+            results: vec![(5, 2), (0, u64::MAX)],
+            nil: false,
+        };
+        assert_eq!(page.count(), u64::MAX);
+        assert!(page.expand(10).is_none());
+        let reversed = EsearchResult {
+            all: vec![(5, 2)],
+            ..Default::default()
+        };
+        assert_eq!(reversed.all_count(), None);
+        assert!(reversed.expand_all(10).is_none());
     }
 
     #[test]
@@ -1416,5 +1499,112 @@ mod tests {
                 bytes[i] = original;
             }
         }
+    }
+
+    #[test]
+    fn thread_number_chain_depth_capped() {
+        // A flat chain folds into a deep tree: parenthesis
+        // depth is 1, tree depth is the chain length. The
+        // derived Clone/Debug/PartialEq recurse, so the
+        // parser cap must count the chain.
+        let chain = |n: usize| {
+            let nums: Vec<String> = (1..=n).map(|i| i.to_string()).collect();
+            format!("* THREAD ({})", nums.join(" "))
+        };
+        assert!(parse_thread_line(&chain(10)).unwrap().is_some());
+        assert!(parse_thread_line(&chain(30_000)).is_err());
+        // Branches under a long chain count it too.
+        let nums: Vec<String> = (1..=60).map(|i| i.to_string()).collect();
+        let deep_branch = format!("* THREAD ({} (61 (62 (63 (64 (65))))))", nums.join(" "));
+        assert!(parse_thread_line(&deep_branch).is_err());
+    }
+
+    #[test]
+    fn remy_2543_thread_depth_exact_flat_branch_and_deep() {
+        // Cap is 64 nodes on the deepest root-to-leaf path.
+        // Every shape is pinned at exactly 64 (accepted) and
+        // 65 (refused): flat chain, chain plus branch (the
+        // branch's parent is the last chain number, counted
+        // once), nested branches, dummy roots, and pure
+        // parenthesis nesting.
+        let nums = |from: usize, to: usize| {
+            (from..=to)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let count = |line: &str| {
+            parse_thread_line(line)
+                .unwrap()
+                .unwrap()
+                .iter()
+                .map(|root| root.node_count())
+                .sum::<usize>()
+        };
+        // Flat: 64 accepted, 65 refused.
+        assert_eq!(count(&format!("* THREAD ({})", nums(1, 64))), 64);
+        assert!(parse_thread_line(&format!("* THREAD ({})", nums(1, 65))).is_err());
+        // Branch off a chain: 63 + 1 = 64 accepted (this
+        // was refused by double-counting the branch parent),
+        // 63 + 2 and 64 + 1 refused.
+        assert_eq!(count(&format!("* THREAD ({} (64))", nums(1, 63))), 64);
+        assert!(parse_thread_line(&format!("* THREAD ({} (64 65))", nums(1, 63))).is_err());
+        assert!(parse_thread_line(&format!("* THREAD ({} (65))", nums(1, 64))).is_err());
+        // Nested single-number branches: 60 + 4 = 64
+        // accepted, one more level refused.
+        assert_eq!(
+            count(&format!("* THREAD ({} (61 (62 (63 (64)))))", nums(1, 60))),
+            64
+        );
+        assert!(parse_thread_line(&format!(
+            "* THREAD ({} (61 (62 (63 (64 (65))))))",
+            nums(1, 60)
+        ))
+        .is_err());
+        // Dummy root under a chain counts as a node:
+        // 62 + dummy + leaf = 64 accepted, 63 + dummy +
+        // leaf refused.
+        assert_eq!(count(&format!("* THREAD ({} ((64)))", nums(1, 62))), 64);
+        assert!(parse_thread_line(&format!("* THREAD ({} ((65)))", nums(1, 63))).is_err());
+        // Pure nesting: n parentheses around one number is
+        // n - 1 dummies plus the leaf, depth n.
+        for (n, accepted) in [(64usize, true), (65, false)] {
+            let line = format!("* THREAD {}1{}", "(".repeat(n), ")".repeat(n));
+            assert_eq!(parse_thread_line(&line).is_ok(), accepted, "nesting {n}");
+        }
+    }
+
+    #[test]
+    fn thread_node_count_iterative_on_deep_tree() {
+        let mut node = ThreadTreeNode {
+            id: Some(1),
+            children: Vec::new(),
+        };
+        for id in 2..=10_000u64 {
+            node = ThreadTreeNode {
+                id: Some(id),
+                children: vec![node],
+            };
+        }
+        assert_eq!(node.node_count(), 10_000);
+        assert_eq!(node.flatten().len(), 10_000);
+        // Drop is iterative now: the deep chain tears
+        // down without recursion (this used to need
+        // `mem::forget` to avoid overflowing the stack).
+        drop(node);
+        // Deeper than any test-thread stack would survive
+        // recursively, for count + drop together.
+        let mut node = ThreadTreeNode {
+            id: Some(1),
+            children: Vec::new(),
+        };
+        for id in 2..=100_000u64 {
+            node = ThreadTreeNode {
+                id: Some(id),
+                children: vec![node],
+            };
+        }
+        assert_eq!(node.node_count(), 100_000);
+        drop(node);
     }
 }

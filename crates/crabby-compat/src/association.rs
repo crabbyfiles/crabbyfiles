@@ -431,6 +431,11 @@ pub fn parse_mimeapps(text: &str) -> Vec<(String, Vec<String>)> {
     // handler segment poisons its entry whole instead of
     // silently promoting the next handler to default.
     fn valid_mime(mime: &str) -> bool {
+        // Bounded key: a real MIME type is short; an
+        // unbounded key is retained whole per entry.
+        if mime.len() > 255 {
+            return false;
+        }
         let Some((kind, subtype)) = mime.split_once('/') else {
             return false;
         };
@@ -446,6 +451,11 @@ pub fn parse_mimeapps(text: &str) -> Vec<(String, Vec<String>)> {
             })
     }
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    // Index by mime: a linear duplicate scan per line is
+    // quadratic on a crafted mimeapps.list (tens of
+    // thousands of distinct types fit the caller's 1 MiB
+    // read cap).
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut in_section = false;
     let mut seen_default = false;
     for line in text.split('\n') {
@@ -465,19 +475,25 @@ pub fn parse_mimeapps(text: &str) -> Vec<(String, Vec<String>)> {
         if !valid_mime(mime) {
             continue;
         }
-        if let Some((_, existing)) = out.iter_mut().find(|(m, _)| m == mime) {
-            existing.clear(); // duplicate key: ambiguous, no default
+        if let Some(&pos) = index.get(mime) {
+            out[pos].1.clear(); // duplicate key: ambiguous, no default
             continue;
         }
-        let mut segments: Vec<&str> = ids.split(';').collect();
+        // Bounded handler list: past the cap the entry is
+        // poisoned whole, like an invalid segment, instead
+        // of cloning an unbounded crafted list.
+        const MAX_HANDLERS: usize = 64;
+        let mut segments: Vec<&str> = ids.split(';').take(MAX_HANDLERS + 2).collect();
         if segments.last() == Some(&"") {
             segments.pop(); // writer trailing ';'
         }
-        let parsed: Vec<String> = if segments.iter().all(|s| is_desktop_id(s)) {
-            segments.iter().map(|s| s.to_string()).collect()
-        } else {
-            Vec::new() // empty/invalid segment poisons whole
-        };
+        let parsed: Vec<String> =
+            if segments.len() <= MAX_HANDLERS && segments.iter().all(|s| is_desktop_id(s)) {
+                segments.iter().map(|s| s.to_string()).collect()
+            } else {
+                Vec::new() // empty/invalid segment poisons whole
+            };
+        index.insert(mime.to_string(), out.len());
         out.push((mime.to_string(), parsed));
     }
     out
@@ -1550,5 +1566,40 @@ mod proof89_tests {
                 "must not be ours: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn chief1241_mimeapps_many_entries_handlers_and_key_bounds() {
+        // Thousands of distinct types: duplicate handling
+        // stays correct (indexed, not quadratic) and a
+        // duplicate still poisons its entry.
+        let mut text = String::from("[Default Applications]\n");
+        for i in 0..5000 {
+            text.push_str(&format!("application/x-type{i}=app{i}.desktop;\n"));
+        }
+        text.push_str("application/x-type42=other.desktop;\n");
+        let parsed = parse_mimeapps(&text);
+        assert_eq!(parsed.len(), 5000);
+        assert_eq!(parsed[42].1, Vec::<String>::new());
+        assert_eq!(parsed[43].1, vec!["app43.desktop".to_string()]);
+        // Handler cap: 64 kept, 65 poisons the entry whole.
+        let ids = |n: usize| {
+            (0..n)
+                .map(|i| format!("h{i}.desktop"))
+                .collect::<Vec<_>>()
+                .join(";")
+        };
+        let text = format!(
+            "[Default Applications]\ntext/plain={};\nimage/png={};\n",
+            ids(64),
+            ids(65)
+        );
+        let parsed = parse_mimeapps(&text);
+        assert_eq!(parsed[0].1.len(), 64);
+        assert_eq!(parsed[1].1, Vec::<String>::new());
+        // Over-long mime key is not an entry.
+        let long = format!("application/{}", "x".repeat(300));
+        let text = format!("[Default Applications]\n{long}=a.desktop;\n");
+        assert!(parse_mimeapps(&text).is_empty());
     }
 }

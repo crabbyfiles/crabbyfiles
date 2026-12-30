@@ -389,63 +389,181 @@ impl VariableStore {
 /// comparator flavour (casemap folds both sides; captures
 /// come from the folded value, as servers do).
 pub fn glob_captures(pattern: &str, value: &str, casemap: bool) -> Option<Vec<String>> {
-    let pat = if casemap {
-        pattern.to_ascii_lowercase()
-    } else {
-        pattern.to_string()
-    };
+    // Caps are checked on the borrowed inputs before any
+    // copy: the value can be a whole message body, and
+    // copying/lowercasing it (or tokenising an unbounded
+    // pattern) before the cap check made the "bound"
+    // allocate hostile-sized memory first. ASCII casemap
+    // folding preserves byte length, so lengths and token
+    // counts computed here hold after folding. Only
+    // unescaped stars count toward the star cap (an escaped
+    // `\*` is a literal). Past a cap this returns `None`;
+    // the caller falls back to match-only `sieve_matches`,
+    // so a capped pattern can still match, just without
+    // captures (match variables keep their prior values).
+    if value.len() > 4096 {
+        return None;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Tok {
+        Star,
+        Any,
+        Lit(u8),
+    }
+    let pat_b = pattern.as_bytes();
+    let mut toks: Vec<Tok> = Vec::new();
+    let (mut stars, mut non_stars) = (0usize, 0usize);
+    let mut i = 0;
+    while i < pat_b.len() {
+        let tok = match pat_b[i] {
+            b'*' => {
+                stars += 1;
+                if stars > 8 {
+                    return None;
+                }
+                i += 1;
+                Tok::Star
+            }
+            b'?' => {
+                i += 1;
+                Tok::Any
+            }
+            b'\\' if i + 1 < pat_b.len() => {
+                let c = pat_b[i + 1];
+                i += 2;
+                Tok::Lit(if casemap { c.to_ascii_lowercase() } else { c })
+            }
+            c => {
+                i += 1;
+                Tok::Lit(if casemap { c.to_ascii_lowercase() } else { c })
+            }
+        };
+        if tok != Tok::Star {
+            non_stars += 1;
+            // Every non-star token consumes exactly one
+            // byte; more of them than the value holds can
+            // never match, and bounding them here bounds
+            // the token vector by the value cap.
+            if non_stars > value.len() {
+                return None;
+            }
+        }
+        toks.push(tok);
+    }
     let val = if casemap {
         value.to_ascii_lowercase()
     } else {
         value.to_string()
     };
-    fn go(pat: &[u8], val: &[u8], caps: &mut Vec<String>) -> bool {
-        if pat.is_empty() {
-            return val.is_empty();
-        }
-        match pat[0] {
-            b'*' => {
-                // Greedy with backtracking; capture the run.
-                for take in (0..=val.len()).rev() {
-                    caps.push(String::from_utf8_lossy(&val[..take]).into_owned());
-                    if go(&pat[1..], &val[take..], caps) {
-                        return true;
-                    }
-                    caps.pop();
-                }
-                false
+    let val_b = val.as_bytes();
+    let (t, n) = (toks.len(), val_b.len());
+    // Bitset DP over (token, value position): reach row
+    // `ti` has bit `vi` set when toks[ti..] matches
+    // val[vi..]. The old recursive backtracker was
+    // exponential in stars (8 stars over 100 repeated
+    // bytes is astronomical); a bool-per-cell DP was
+    // 16.8 MB for a 4096-token pattern over a 4096-byte
+    // value. Rows of u64 words make it O(t * n / 64) time
+    // and ~2 MB worst case, with the same greedy capture
+    // choice as the backtracker (each `*` takes the
+    // longest run that still lets the rest match).
+    let words = n / 64 + 1;
+    // Literal masks: bit `vi` set when val[vi] == c, built
+    // in one pass over the value for the distinct literal
+    // bytes the pattern actually uses.
+    let mut masks: Vec<Option<Vec<u64>>> = (0..256).map(|_| None).collect();
+    for tok in &toks {
+        if let Tok::Lit(c) = tok {
+            if masks[*c as usize].is_none() {
+                masks[*c as usize] = Some(vec![0u64; words]);
             }
-            b'?' => {
-                if val.is_empty() {
-                    return false;
-                }
-                caps.push(String::from_utf8_lossy(&val[..1]).into_owned());
-                if go(&pat[1..], &val[1..], caps) {
-                    true
-                } else {
-                    caps.pop();
-                    false
-                }
-            }
-            b'\\' if pat.len() > 1 => {
-                !val.is_empty() && val[0] == pat[1] && go(&pat[2..], &val[1..], caps)
-            }
-            c => !val.is_empty() && val[0] == c && go(&pat[1..], &val[1..], caps),
         }
     }
-    // Bound the exponential worst case: many stars over a
-    // long value is refused as a non-match, never a hang.
-    if pat.bytes().filter(|b| *b == b'*').count() > 8 || val.len() > 4096 {
+    for (vi, &b) in val_b.iter().enumerate() {
+        if let Some(mask) = &mut masks[b as usize] {
+            mask[vi / 64] |= 1u64 << (vi % 64);
+        }
+    }
+    let mut reach = vec![0u64; (t + 1) * words];
+    reach[t * words + n / 64] = 1u64 << (n % 64);
+    let top_mask = if n % 64 == 63 {
+        u64::MAX
+    } else {
+        (1u64 << (n % 64 + 1)) - 1
+    };
+    for ti in (0..t).rev() {
+        let (row, next) = reach.split_at_mut((ti + 1) * words);
+        let row = &mut row[ti * words..];
+        let next = &next[..words];
+        match toks[ti] {
+            Tok::Star => {
+                // Bit vi = any next-row bit at >= vi
+                // (suffix OR), word by word from the top.
+                let mut higher_any = false;
+                for w in (0..words).rev() {
+                    if higher_any {
+                        row[w] = u64::MAX;
+                    } else {
+                        let mut x = next[w];
+                        x |= x >> 1;
+                        x |= x >> 2;
+                        x |= x >> 4;
+                        x |= x >> 8;
+                        x |= x >> 16;
+                        x |= x >> 32;
+                        row[w] = x;
+                        higher_any = next[w] != 0;
+                    }
+                }
+            }
+            Tok::Any => {
+                for w in 0..words {
+                    row[w] = next[w] >> 1 | if w + 1 < words { next[w + 1] << 63 } else { 0 };
+                }
+            }
+            Tok::Lit(c) => {
+                let mask = masks[c as usize].as_deref().unwrap_or(&[]);
+                for w in 0..words {
+                    row[w] = (next[w] >> 1 | if w + 1 < words { next[w + 1] << 63 } else { 0 })
+                        & mask.get(w).copied().unwrap_or(0);
+                }
+            }
+        }
+        row[words - 1] &= top_mask;
+    }
+    let bit = |ti: usize, vi: usize| reach[ti * words + vi / 64] >> (vi % 64) & 1 == 1;
+    if !bit(0, 0) {
         return None;
     }
-    let mut caps = Vec::new();
-    if go(pat.as_bytes(), val.as_bytes(), &mut caps) {
-        let mut out = vec![val];
-        out.extend(caps);
-        Some(out)
-    } else {
-        None
+    let mut caps: Vec<String> = Vec::new();
+    let (mut ti, mut vi) = (0usize, 0usize);
+    while ti < t {
+        match toks[ti] {
+            Tok::Star => {
+                // Greedy: longest take that keeps the rest
+                // matchable, exactly as backtracking chose.
+                let mut take = n - vi;
+                while !bit(ti + 1, vi + take) {
+                    take -= 1;
+                }
+                caps.push(String::from_utf8_lossy(&val_b[vi..vi + take]).into_owned());
+                vi += take;
+                ti += 1;
+            }
+            Tok::Any => {
+                caps.push(String::from_utf8_lossy(&val_b[vi..vi + 1]).into_owned());
+                vi += 1;
+                ti += 1;
+            }
+            Tok::Lit(_) => {
+                vi += 1;
+                ti += 1;
+            }
+        }
     }
+    let mut out = vec![val];
+    out.extend(caps);
+    Some(out)
 }
 
 // ---------------- duplicate (RFC 7352) ----------------
@@ -986,6 +1104,60 @@ mod tests {
         let caps = glob_captures("*@example.*", "user@example.com", true).unwrap();
         assert_eq!(caps, s(&["user@example.com", "user", "com"]));
         assert!(glob_captures("*@x", "a@y", true).is_none());
+    }
+
+    #[test]
+    fn chief1011_glob_captures_star_bomb_is_dp_not_backtracking() {
+        // 8 stars (at the cap) over repeated bytes hung the
+        // recursive backtracker; the DP answers directly.
+        assert!(glob_captures("*a*a*a*a*a*a*a*b", &"a".repeat(4096), false).is_none());
+        assert!(glob_captures("*a*a*a*a*a*a*a*b", &"a".repeat(100), false).is_none());
+        assert_eq!(
+            glob_captures("*a*a*a*a*a*a*a*b", &format!("{}b", "a".repeat(100)), false)
+                .unwrap()
+                .len(),
+            9
+        );
+        // Greedy capture choice is preserved exactly.
+        // First star greedy: takes 1, leaving "a" + star("") + "a".
+        assert_eq!(
+            glob_captures("*a*a", "aaa", false).unwrap(),
+            s(&["aaa", "a", ""])
+        );
+        assert_eq!(
+            glob_captures("*a*", "aaa", false).unwrap(),
+            s(&["aaa", "aa", ""])
+        );
+        assert_eq!(
+            glob_captures("?*?", "abcd", false).unwrap(),
+            s(&["abcd", "a", "bc", "d"])
+        );
+        assert_eq!(glob_captures(r"a\*b", "a*b", false).unwrap(), s(&["a*b"]));
+        assert!(glob_captures(r"a\*b", "axb", false).is_none());
+    }
+
+    #[test]
+    fn chief1111_glob_caps_before_copy_and_escaped_stars() {
+        // Escaped stars are literals, not cap stars: nine
+        // of them match nine literal asterisks.
+        assert_eq!(
+            glob_captures(r"\*\*\*\*\*\*\*\*\*", "*********", false).unwrap(),
+            s(&["*********"])
+        );
+        // Value past the cap and non-star tokens past the
+        // value length are refused before copying.
+        assert!(glob_captures("*", &"a".repeat(4097), false).is_none());
+        assert!(glob_captures(&"?".repeat(5000), &"a".repeat(4096), false).is_none());
+        assert!(glob_captures(&"*".repeat(100), "a", false).is_none());
+        // Casemap folds pattern and value; captures come
+        // from the folded value.
+        assert_eq!(
+            glob_captures("*@EXAMPLE.*", "User@Example.COM", true).unwrap(),
+            s(&["user@example.com", "user", "com"])
+        );
+        // Star-free long literal still matches exactly.
+        let lit = "a".repeat(4096);
+        assert_eq!(glob_captures(&lit, &lit, false).unwrap(), s(&[&lit]));
     }
 
     #[test]

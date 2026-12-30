@@ -96,10 +96,22 @@ fn absolute_env_path(v: Option<std::ffi::OsString>) -> Option<PathBuf> {
 }
 
 fn xdg_data_app_dirs(value: &str) -> Vec<PathBuf> {
+    // Bounded (chief1541): XDG_DATA_DIRS is environment, and
+    // a hostile value naming millions of roots otherwise
+    // materialises a PathBuf per root before the scan caps
+    // (512 dirs visited) ever apply. Real values name a
+    // handful of roots; 64 is generous, and an over-long
+    // segment is not a usable root.
     value
         .split(':')
+        // Absolute check on the segment before allocating a
+        // PathBuf per relative/over-long root (Remy #2433
+        // note); the is_absolute filter stays as the exact
+        // platform check.
+        .filter(|seg| seg.len() <= 4096 && seg.starts_with('/'))
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
+        .take(64)
         .map(|b| b.join("applications"))
         .collect()
 }
@@ -359,6 +371,15 @@ pub fn parse_desktop_entry(
     source_path: &Path,
     desktop_env: Option<&str>,
 ) -> Option<InstalledApp> {
+    // The file-read cap is enforced here too (chief1541),
+    // not only by callers: the line scan, the seen-key set
+    // (unbounded distinct Name[locale] keys), the Exec clone
+    // and the show-in lists all scale with the text, so an
+    // over-cap text is refused whole rather than parsed
+    // truncated into an identity the file did not state.
+    if text.len() as u64 > MAX_ENTRY_FILE_BYTES {
+        return None;
+    }
     let mut in_entry = false;
     let mut name: Option<String> = None;
     let mut localized_name: Option<String> = None;
@@ -465,13 +486,31 @@ pub fn parse_desktop_entry(
         return None;
     }
     if let Some(env) = desktop_env {
-        let envs: Vec<&str> = env.split(':').filter(|e| !e.is_empty()).collect();
-        if let Some(only) = &only_show_in {
-            if !only.iter().any(|w| envs.iter().any(|e| e == w)) {
+        // OnlyShowIn/NotShowIn are uncapped (a match past
+        // any count must still apply, in either list or in
+        // the environment list), so neither side is capped
+        // or truncated. The show-in lists are bounded by
+        // the entry-text cap above, so they are the side
+        // that gets hashed; the caller-supplied environment
+        // is streamed segment by segment with no collection
+        // (chief1541: collecting it let a hostile env value
+        // grow a HashSet without bound, and the nested scan
+        // before that was list x envs).
+        let only_set: HashSet<&str> = only_show_in
+            .as_ref()
+            .map(|l| l.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let not_set: HashSet<&str> = not_show_in.iter().map(String::as_str).collect();
+        let mut only_hit = false;
+        for segment in env.split(':').filter(|e| !e.is_empty()) {
+            if not_set.contains(segment) {
                 return None;
             }
+            if only_set.contains(segment) {
+                only_hit = true;
+            }
         }
-        if not_show_in.iter().any(|w| envs.iter().any(|e| e == w)) {
+        if only_show_in.is_some() && !only_hit {
             return None;
         }
     }
@@ -527,7 +566,12 @@ fn decode_xml_entities(raw: &str) -> String {
     while let Some(pos) = rest.find('&') {
         out.push_str(&rest[..pos]);
         let tail = &rest[pos..];
-        let Some(semi) = tail.find(';').filter(|n| *n <= 12) else {
+        // Only a ';' within 12 bytes can close an entity, so
+        // search just that window: scanning the whole tail
+        // for every '&' made a semicolon-free run of '&' in
+        // one in-cap plist string quadratic in its length.
+        let window = &tail.as_bytes()[..tail.len().min(13)];
+        let Some(semi) = window.iter().position(|b| *b == b';') else {
             out.push('&');
             rest = &tail[1..];
             continue;
@@ -624,6 +668,12 @@ fn plist_hidden(text: &str, key: &str) -> bool {
 /// Parse a macOS bundle's `Info.plist` text into an app row.
 /// `bundle_path` supplies the fallback name/id.
 pub fn parse_info_plist(text: &str, bundle_path: &Path) -> Option<InstalledApp> {
+    // Same in-parser cap as parse_desktop_entry (chief1541):
+    // plist_string/plist_hidden scan and decode per key, so
+    // over-cap text is refused before any of that work.
+    if text.len() as u64 > MAX_ENTRY_FILE_BYTES {
+        return None;
+    }
     if plist_hidden(text, "LSUIElement") || plist_hidden(text, "LSBackgroundOnly") {
         return None;
     }
@@ -990,10 +1040,12 @@ pub fn scan_installed_apps_with_env(
             }
         }
     }
+    // Cached key (chief0941): fold each of up to
+    // MAX_INSTALLED_APPS names once, not per comparison.
     scanner
         .report
         .apps
-        .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        .sort_by_cached_key(|a| a.name.to_lowercase());
     scanner.report
 }
 
@@ -1601,5 +1653,117 @@ mod search6_tests {
             "[Desktop Entry]\nType=Application\nName=X\nExec=x\nNotShowIn={fillers};GNOME;\n"
         );
         assert!(parse_desktop_entry(&text, Path::new("/tmp/x.desktop"), Some("GNOME")).is_none());
+    }
+
+    #[test]
+    fn chief0641_plist_entity_decode_stays_linear() {
+        // Regression: decode_xml_entities searched the whole
+        // remaining string for ';' on every '&' and only then
+        // discarded matches past 12 bytes, so a semicolon-free
+        // run of '&' inside one in-cap (256 KiB) Info.plist
+        // string was quadratic (200k '&' took ~11s optimized).
+        // It must decode in one linear pass, with entity
+        // semantics unchanged: known/numeric entities decode,
+        // unknown or over-long ones stay literal, and
+        // `&amp;lt;` stays the literal text `&lt;`.
+        assert_eq!(
+            decode_xml_entities("A&amp;B&#66;&#x43;&unknown;&amp;lt;&aaaaaaaaaaaa;"),
+            "A&BBC&unknown;&lt;&aaaaaaaaaaaa;"
+        );
+        let plist = format!(
+            "<plist><dict><key>CFBundleName</key><string>{}</string></dict></plist>",
+            "&".repeat(200_000)
+        );
+        let app = parse_info_plist(&plist, Path::new("/Applications/X.app")).unwrap();
+        assert_eq!(app.name, "&".repeat(256));
+    }
+}
+
+#[cfg(test)]
+mod chief0741_tests {
+    use super::*;
+
+    #[test]
+    fn chief0741_show_in_env_set_semantics() {
+        // Match at the very end of both a long show-in list
+        // and a long environment list still applies, for
+        // OnlyShowIn (shows) and NotShowIn (hides); empty env
+        // segments are ignored exactly as before.
+        let fillers = (0..5_000)
+            .map(|i| format!("Env{i}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        let env = format!(
+            "::{}:GNOME:",
+            (0..5_000)
+                .map(|i| format!("Other{i}"))
+                .collect::<Vec<_>>()
+                .join(":")
+        );
+        let only = format!(
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x\nOnlyShowIn={fillers};GNOME;\n"
+        );
+        assert!(parse_desktop_entry(&only, Path::new("/tmp/x.desktop"), Some(&env)).is_some());
+        let not = format!(
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x\nNotShowIn={fillers};GNOME;\n"
+        );
+        assert!(parse_desktop_entry(&not, Path::new("/tmp/x.desktop"), Some(&env)).is_none());
+        let only_miss =
+            format!("[Desktop Entry]\nType=Application\nName=X\nExec=x\nOnlyShowIn={fillers};\n");
+        assert!(parse_desktop_entry(&only_miss, Path::new("/tmp/x.desktop"), Some(&env)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5b_tests {
+    use super::*;
+
+    const DESKTOP: &str = "[Desktop Entry]\nType=Application\nName=Ros App\nExec=ros-app %U\n";
+
+    #[test]
+    fn chief1541_desktop_and_plist_text_caps() {
+        let path = Path::new("/usr/share/applications/ros.desktop");
+        assert!(parse_desktop_entry(DESKTOP, path, Some("GNOME")).is_some());
+        // Over-cap text is refused whole, even with a valid
+        // entry at the front (no truncated identity).
+        let big = format!("{DESKTOP}#{}", "x".repeat(MAX_ENTRY_FILE_BYTES as usize));
+        assert!(parse_desktop_entry(&big, path, None).is_none());
+        // Long environment list is streamed, not collected:
+        // a match at the very end still applies.
+        let env = format!("{}:GNOME", vec!["Other"; 5000].join(":"));
+        let only = format!("{DESKTOP}OnlyShowIn=GNOME;\n");
+        assert!(parse_desktop_entry(&only, path, Some(&env)).is_some());
+        let not = format!("{DESKTOP}NotShowIn=GNOME;\n");
+        assert!(parse_desktop_entry(&not, path, Some(&env)).is_none());
+        let plist = "<plist><dict><key>CFBundleName</key><string>Ros</string></dict></plist>";
+        let bundle = Path::new("/Applications/Ros.app");
+        assert!(parse_info_plist(plist, bundle).is_some());
+        let big = format!(
+            "{plist}<!--{}-->",
+            "x".repeat(MAX_ENTRY_FILE_BYTES as usize)
+        );
+        assert!(parse_info_plist(&big, bundle).is_none());
+    }
+
+    #[test]
+    fn chief1541_xdg_data_dirs_bounded() {
+        assert_eq!(
+            xdg_data_app_dirs("relative:/usr/share:also/rel:/opt/share"),
+            vec![
+                PathBuf::from("/usr/share/applications"),
+                PathBuf::from("/opt/share/applications")
+            ]
+        );
+        let flood = (0..10_000)
+            .map(|i| format!("/opt/share{i}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        assert_eq!(xdg_data_app_dirs(&flood).len(), 64);
+        // Over-long segment is not a usable root.
+        let long = format!("/{}:/usr/share", "a".repeat(5000));
+        assert_eq!(
+            xdg_data_app_dirs(&long),
+            vec![PathBuf::from("/usr/share/applications")]
+        );
     }
 }

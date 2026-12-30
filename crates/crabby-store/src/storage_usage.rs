@@ -96,14 +96,17 @@ pub struct AppUsage {
 
 impl AppUsage {
     pub fn total(&self) -> u64 {
-        self.sizes.iter().map(|(_, n)| *n).sum()
+        // Pub sizes may bypass record()'s bound; saturate
+        // rather than panic/wrap in display math.
+        self.sizes
+            .iter()
+            .fold(0u64, |acc, (_, n)| acc.saturating_add(*n))
     }
     pub fn clearable(&self) -> u64 {
         self.sizes
             .iter()
             .filter(|(c, _)| c.safe_to_clear())
-            .map(|(_, n)| *n)
-            .sum()
+            .fold(0u64, |acc, (_, n)| acc.saturating_add(*n))
     }
     pub fn label(&self) -> String {
         format!(
@@ -150,6 +153,19 @@ impl StorageUsage {
         if sizes.is_empty() {
             return Err("storage usage needs at least one category".into());
         }
+        // Count categories once: `sizes` is caller-sized with
+        // no cap, so recounting it per entry was quadratic.
+        // Error precedence is preserved exactly: scanning in
+        // order, the earliest entry that is over-bound or
+        // whose category occurs anywhere else decides, with
+        // the bound winning a tie at the same entry.
+        let mut counts = [0usize; UsageCategory::ALL.len()];
+        for (category, _) in &sizes {
+            counts[UsageCategory::ALL
+                .iter()
+                .position(|c| c == category)
+                .expect("ALL holds every category")] += 1;
+        }
         for (category, bytes) in &sizes {
             if *bytes > MAX_CATEGORY_BYTES {
                 return Err(format!(
@@ -158,7 +174,12 @@ impl StorageUsage {
                     bytes
                 ));
             }
-            if sizes.iter().filter(|(c, _)| c == category).count() > 1 {
+            if counts[UsageCategory::ALL
+                .iter()
+                .position(|c| c == category)
+                .expect("ALL holds every category")]
+                > 1
+            {
                 return Err(format!("category {} recorded twice", category.token()));
             }
         }
@@ -181,8 +202,14 @@ impl StorageUsage {
     }
 
     pub fn summary(&self) -> String {
-        let total: u64 = self.entries.iter().map(|e| e.total()).sum();
-        let clearable: u64 = self.entries.iter().map(|e| e.clearable()).sum();
+        let total: u64 = self
+            .entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.total()));
+        let clearable: u64 = self
+            .entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.clearable()));
         format!(
             "{} app(s), {} total, {} clearable (cache+logs only)",
             self.entries.len(),
@@ -281,6 +308,14 @@ impl StorageUsage {
     }
 
     pub fn decode(text: &str) -> Result<StorageUsage, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_USAGE_BYTES {
+            return Err("storage-usage file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-storage-usage v1") {
             return Err("storage-usage file has an unknown header".into());
@@ -383,10 +418,7 @@ pub fn parse_sizes(spec: &str) -> Result<Vec<(UsageCategory, u64)>, String> {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -730,8 +762,14 @@ impl ClearReport {
             "cleared cache/logs: {} target(s), {} removed ({} file(s), {} dir(s)); app data, documents, downloads and app binaries untouched",
             self.cleared.len(),
             human_bytes(self.total_bytes),
-            self.cleared.iter().map(|c| c.files_removed).sum::<u64>(),
-            self.cleared.iter().map(|c| c.dirs_removed).sum::<u64>(),
+            // Pub counts are unvalidated; saturate so
+            // extreme entries cannot panic/wrap.
+            self.cleared
+                .iter()
+                .fold(0u64, |acc, c| acc.saturating_add(c.files_removed)),
+            self.cleared
+                .iter()
+                .fold(0u64, |acc, c| acc.saturating_add(c.dirs_removed)),
         )
     }
     pub fn lines(&self) -> Vec<String> {
@@ -866,7 +904,7 @@ pub fn execute_clear_cache(
                     return Err(format!(
                         "refusing to continue: {} became a symlink during clearing ({} removed so far)",
                         entry.path.display(),
-                        human_bytes(report.total_bytes + cleared.bytes_removed)
+                        human_bytes(report.total_bytes.saturating_add(cleared.bytes_removed))
                     ));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -874,7 +912,7 @@ pub fn execute_clear_cache(
                     return Err(format!(
                         "cannot inspect {} during clearing: {e} ({} removed so far)",
                         entry.path.display(),
-                        human_bytes(report.total_bytes + cleared.bytes_removed)
+                        human_bytes(report.total_bytes.saturating_add(cleared.bytes_removed))
                     ));
                 }
             }
@@ -889,19 +927,19 @@ pub fn execute_clear_cache(
                         cleared.dirs_removed += 1;
                     } else {
                         cleared.files_removed += 1;
-                        cleared.bytes_removed += entry.bytes;
+                        cleared.bytes_removed = cleared.bytes_removed.saturating_add(entry.bytes);
                     }
                 }
                 Err(e) => {
                     return Err(format!(
                         "failed removing {}: {e} ({} removed so far; cache/logs only)",
                         entry.path.display(),
-                        human_bytes(report.total_bytes + cleared.bytes_removed)
+                        human_bytes(report.total_bytes.saturating_add(cleared.bytes_removed))
                     ));
                 }
             }
         }
-        report.total_bytes += cleared.bytes_removed;
+        report.total_bytes = report.total_bytes.saturating_add(cleared.bytes_removed);
         report.cleared.push(cleared);
     }
     Ok(report)
@@ -938,6 +976,74 @@ mod tests {
             .clear_cache_plan(Some("com.crabbyfiles.mail"), false)
             .is_err());
         assert_eq!(human_bytes(1536), "1.5 KiB");
+    }
+
+    #[test]
+    fn record_error_precedence_bound_vs_duplicate() {
+        // Pinning for the counted duplicate check: the
+        // earliest over-bound or duplicated entry decides,
+        // the bound wins a tie at the same entry, and a
+        // duplicate whose first occurrence precedes a later
+        // over-bound entry is reported first.
+        let mut usage = StorageUsage::default();
+        let over = MAX_CATEGORY_BYTES + 1;
+        // Duplicate at index 0 beats over-bound at index 2.
+        let err = usage
+            .record(
+                "com.crabbyfiles.notes",
+                vec![
+                    (UsageCategory::Cache, 1),
+                    (UsageCategory::Cache, 2),
+                    (UsageCategory::Logs, over),
+                ],
+                1,
+            )
+            .unwrap_err();
+        assert!(err.contains("category cache recorded twice"), "{err}");
+        // Over-bound at index 0 beats a later duplicate.
+        let err = usage
+            .record(
+                "com.crabbyfiles.notes",
+                vec![
+                    (UsageCategory::Logs, over),
+                    (UsageCategory::Cache, 1),
+                    (UsageCategory::Cache, 2),
+                ],
+                1,
+            )
+            .unwrap_err();
+        assert!(err.contains("exceeds the per-category bound"), "{err}");
+        // Tie at the same entry: bound wins.
+        let err = usage
+            .record(
+                "com.crabbyfiles.notes",
+                vec![(UsageCategory::Cache, over), (UsageCategory::Cache, 2)],
+                1,
+            )
+            .unwrap_err();
+        assert!(err.contains("exceeds the per-category bound"), "{err}");
+        assert!(usage.entries.is_empty(), "refusals record nothing");
+    }
+
+    #[test]
+    fn unvalidated_pub_sizes_do_not_overflow() {
+        // Pub fields can bypass record()'s bounds; totals
+        // must saturate, never panic/wrap.
+        let app = AppUsage {
+            app_id: "com.crabbyfiles.notes".into(),
+            sizes: vec![
+                (UsageCategory::Cache, u64::MAX),
+                (UsageCategory::Logs, u64::MAX),
+                (UsageCategory::AppBinary, u64::MAX),
+            ],
+            measured_unix: 1,
+        };
+        assert_eq!(app.total(), u64::MAX);
+        assert_eq!(app.clearable(), u64::MAX);
+        let book = StorageUsage {
+            entries: vec![app.clone(), app],
+        };
+        assert!(book.summary().contains("2 app(s)"));
     }
 
     #[test]
@@ -1131,6 +1237,27 @@ mod tests {
     }
 
     #[test]
+    fn clear_summary_saturates_extreme_counts() {
+        let entry = |files: u64, dirs: u64| ClearedCategory {
+            app_id: "com.crabbyfiles.notes".into(),
+            category: UsageCategory::Cache,
+            bytes_removed: 0,
+            files_removed: files,
+            dirs_removed: dirs,
+        };
+        let report = ClearReport {
+            cleared: vec![entry(u64::MAX, u64::MAX), entry(u64::MAX, 1)],
+            total_bytes: 0,
+        };
+        let s = report.summary();
+        assert!(
+            s.contains(&format!("({} file(s), {} dir(s))", u64::MAX, u64::MAX)),
+            "{s}"
+        );
+        assert_eq!(report.lines().len(), 3);
+    }
+
+    #[test]
     fn live_walk_depth_bound_refuses() {
         let home = live_home("depth");
         let mut deep = home.join("app-storage/com.crabbyfiles.notes/cache");
@@ -1143,5 +1270,18 @@ mod tests {
         assert!(execute_clear_cache(&home, Some("com.crabbyfiles.notes"), true).is_err());
         assert!(deep.join("f.bin").exists(), "refusal deletes nothing");
         let _ = fs::remove_dir_all(&home);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        let over = "x".repeat(MAX_USAGE_BYTES + 1);
+        assert_eq!(
+            StorageUsage::decode(&over).unwrap_err(),
+            "storage-usage file is too large"
+        );
+        let at = "x".repeat(MAX_USAGE_BYTES);
+        assert_ne!(
+            StorageUsage::decode(&at).unwrap_err(),
+            "storage-usage file is too large"
+        );
     }
 }

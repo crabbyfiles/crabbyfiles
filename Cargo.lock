@@ -559,6 +559,7 @@ dependencies = [
 name = "crabby-diskmgr"
 version = "0.2.0"
 dependencies = [
+ "crabby-redact",
  "crabby-suite-ui",
  "crabby-text",
  "foundation",
@@ -583,6 +584,7 @@ dependencies = [
 name = "crabby-firewall"
 version = "0.2.0"
 dependencies = [
+ "crabby-redact",
  "crabby-suite-ui",
  "crabby-text",
  "foundation",
@@ -632,6 +634,7 @@ name = "crabby-lock"
 version = "0.2.0"
 dependencies = [
  "crabby-auth",
+ "crabby-redact",
  "crabby-suite-ui",
  "crabby-text",
  "foundation",
@@ -645,6 +648,7 @@ name = "crabby-login"
 version = "0.2.0"
 dependencies = [
  "crabby-auth",
+ "crabby-redact",
  "crabby-suite-ui",
  "crabby-text",
  "foundation",
@@ -764,6 +768,7 @@ dependencies = [
 name = "crabby-recovery"
 version = "0.2.0"
 dependencies = [
+ "crabby-redact",
  "crabby-suite-ui",
  "crabby-text",
  "foundation",
@@ -771,6 +776,10 @@ dependencies = [
  "render",
  "ui",
 ]
+
+[[package]]
+name = "crabby-redact"
+version = "0.2.0"
 
 [[package]]
 name = "crabby-search"
@@ -804,6 +813,7 @@ dependencies = [
 name = "crabby-services"
 version = "0.2.0"
 dependencies = [
+ "crabby-redact",
  "crabby-suite-ui",
  "crabby-text",
  "foundation",

@@ -208,7 +208,12 @@ impl Huffman {
 // ---------- block decoding ----------
 
 /// Decode one block, appending to `out`. Returns the block CRC.
-fn decode_block(br: &mut BitReader, block_size: usize, out: &mut Vec<u8>) -> Result<u32> {
+fn decode_block(
+    br: &mut BitReader,
+    block_size: usize,
+    out: &mut Vec<u8>,
+    max_output: usize,
+) -> Result<u32> {
     let stored_crc = br.bits(32)?;
     if br.bit()? != 0 {
         return Err(ArchiveError::Unsupported("bzip2 randomised block"));
@@ -407,12 +412,12 @@ fn decode_block(br: &mut BitReader, block_size: usize, out: &mut Vec<u8>) -> Res
                 return Err(ArchiveError::Invalid("bzip2 truncated rle count"));
             }
             let extra = take(&mut pos, &mut remaining) as usize;
-            if out.len() + extra > MAX_OUTPUT {
+            if out.len() + extra > max_output {
                 return Err(ArchiveError::Invalid("bzip2 output too large"));
             }
             out.resize(out.len() + extra, byte);
         }
-        if out.len() > MAX_OUTPUT {
+        if out.len() > max_output {
             return Err(ArchiveError::Invalid("bzip2 output too large"));
         }
     }
@@ -430,7 +435,7 @@ fn decode_block(br: &mut BitReader, block_size: usize, out: &mut Vec<u8>) -> Res
 /// Decode one bzip2 stream starting at `data` (which must start with the
 /// `BZh` header), appending to `out`. Returns bytes consumed, including
 /// the end-of-stream magic and combined CRC, rounded up to a byte.
-fn decode_stream(data: &[u8], out: &mut Vec<u8>) -> Result<usize> {
+fn decode_stream(data: &[u8], out: &mut Vec<u8>, max_output: usize) -> Result<usize> {
     if !is_bzip2(data) {
         return Err(ArchiveError::Invalid("bzip2 header"));
     }
@@ -452,7 +457,7 @@ fn decode_stream(data: &[u8], out: &mut Vec<u8>) -> Result<usize> {
         if magic != BLOCK_MAGIC {
             return Err(ArchiveError::Invalid("bzip2 block magic"));
         }
-        let block_crc = decode_block(&mut br, block_size, out)?;
+        let block_crc = decode_block(&mut br, block_size, out, max_output)?;
         combined_crc = ((combined_crc << 1) | (combined_crc >> 31)) ^ block_crc;
     }
 }
@@ -460,16 +465,24 @@ fn decode_stream(data: &[u8], out: &mut Vec<u8>) -> Result<usize> {
 /// Decode a complete bzip2 file, including concatenated streams.
 /// Trailing zero padding is tolerated; other trailing bytes are an error.
 pub fn decode_bzip2(data: &[u8]) -> Result<Vec<u8>> {
+    decode_bzip2_capped(data, MAX_OUTPUT as u64)
+}
+
+/// [`decode_bzip2`] with the output cap enforced during
+/// decoding, so callers with a smaller member/entry budget
+/// never materialize the full multi-GiB default first.
+pub fn decode_bzip2_capped(data: &[u8], max_output: u64) -> Result<Vec<u8>> {
     if !is_bzip2(data) {
         return Err(ArchiveError::Invalid("bzip2 header"));
     }
+    let max_output = usize::try_from(max_output.min(MAX_OUTPUT as u64)).unwrap_or(MAX_OUTPUT);
     let mut out = Vec::new();
     let mut pos = 0;
     while pos < data.len() {
         if data[pos..].iter().all(|&b| b == 0) {
             break; // zero padding
         }
-        pos += decode_stream(&data[pos..], &mut out)?;
+        pos += decode_stream(&data[pos..], &mut out, max_output)?;
     }
     Ok(out)
 }
@@ -614,5 +627,12 @@ mod tests {
             m[i] ^= (state >> 24) as u8 | 1;
             let _ = decode_bzip2(&m);
         }
+    }
+
+    #[test]
+    fn chief1011_bzip2_capped() {
+        let data = fixture(include_str!("bzip2_fixture_text.hex"));
+        assert!(decode_bzip2_capped(&data, 16).is_err());
+        assert_eq!(decode_bzip2_capped(&data, 1 << 20).unwrap(), text());
     }
 }

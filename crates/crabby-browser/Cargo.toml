@@ -19,11 +19,11 @@ crabby-suite-ui = { path = "../crabby-suite-ui" }
 
 [features]
 # Pure-Rust Boa ECMAScript engine, exact-pinned, justified in
-# DEPS_AUDIT.md. Off by default: ~160-package tree, DOM arena
+# docs/DEPS_AUDIT.md. Off by default: ~160-package tree, DOM arena
 # bindings land before it replaces the own JS subset.
 boa-js = ["dep:boa_engine"]
 # WHATWG HTML parser (MIT/Apache, Servo), exact-pinned, audited
-# in DEPS_AUDIT.md. Off by default until corpus diffing.
+# in docs/DEPS_AUDIT.md. Off by default until corpus diffing.
 html5ever-parser = ["dep:html5ever"]
 
 [dependencies.boa_engine]

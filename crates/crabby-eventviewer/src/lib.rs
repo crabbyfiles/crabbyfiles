@@ -117,13 +117,25 @@ impl Level {
     }
 
     pub fn parse(s: &str) -> Option<Level> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "debug" | "dbg" | "trace" => Some(Level::Debug),
-            "info" | "information" | "notice" => Some(Level::Info),
-            "warn" | "warning" => Some(Level::Warn),
-            "error" | "err" => Some(Level::Error),
-            "critical" | "crit" | "fatal" | "alert" | "emerg" => Some(Level::Critical),
-            _ => None,
+        // No allocation / unbounded lowercase copy of hostile
+        // input: the longest accepted spelling is 11 bytes.
+        let s = s.trim();
+        if s.len() > 11 {
+            return None;
+        }
+        let is = |names: &[&str]| names.iter().any(|n| s.eq_ignore_ascii_case(n));
+        if is(&["debug", "dbg", "trace"]) {
+            Some(Level::Debug)
+        } else if is(&["info", "information", "notice"]) {
+            Some(Level::Info)
+        } else if is(&["warn", "warning"]) {
+            Some(Level::Warn)
+        } else if is(&["error", "err"]) {
+            Some(Level::Error)
+        } else if is(&["critical", "crit", "fatal", "alert", "emerg"]) {
+            Some(Level::Critical)
+        } else {
+            None
         }
     }
 
@@ -183,6 +195,59 @@ pub fn infer_level(message: &str) -> Level {
     // recovery: fatal failure" is still Critical). Plural,
     // hyphenated and "without/zero/non-" forms are the same
     // negation, not a severity mint.
+    // Phrase occurrences must sit on word boundaries on both
+    // sides (a trailing ':' only needs the leading boundary, so
+    // "warn:disk" still counts): substring matching minted
+    // severity from "could nothing" / "timed output" /
+    // "forewarn:" and let "casino errors" negate itself via
+    // the embedded "no errors".
+    fn bounded_phrase_at(text: &str, start: usize, phrase: &str) -> bool {
+        let before_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after_ok = phrase.ends_with(':')
+            || text[start + phrase.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+        before_ok && after_ok
+    }
+    fn contains_bounded_phrase(text: &str, phrase: &str) -> bool {
+        let mut from = 0;
+        while let Some(rel) = text[from..].find(phrase) {
+            let start = from + rel;
+            if bounded_phrase_at(text, start, phrase) {
+                return true;
+            }
+            from = start + 1;
+        }
+        false
+    }
+    fn strip_bounded_phrase(text: &str, phrase: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(start) = rest.find(phrase) {
+            if bounded_phrase_at(rest, start, phrase) {
+                out.push_str(&rest[..start]);
+                out.push(' ');
+                rest = &rest[start + phrase.len()..];
+            } else {
+                // Keep the first byte and rescan: the next
+                // occurrence may be properly bounded. Phrase is
+                // ASCII, so start+1 is a char boundary only when
+                // the byte there is ASCII; advance by one char.
+                let next = rest[start..]
+                    .chars()
+                    .next()
+                    .map_or(rest.len(), |c| start + c.len_utf8());
+                out.push_str(&rest[..next]);
+                rest = &rest[next..];
+            }
+        }
+        out.push_str(rest);
+        out
+    }
     let mut m = m;
     for p in [
         "no errors",
@@ -203,7 +268,7 @@ pub fn infer_level(message: &str) -> Level {
         "no warning",
         "warning-free",
     ] {
-        m = m.replace(p, " ");
+        m = strip_bounded_phrase(&m, p);
     }
     let m = m;
     // Tokenize once: re-splitting per severity word made a
@@ -215,7 +280,7 @@ pub fn infer_level(message: &str) -> Level {
     let has_in = |text: &str, words: &[&str]| {
         words.iter().any(|w| {
             if w.contains(' ') || w.contains('-') || w.ends_with(':') {
-                text.contains(w)
+                contains_bounded_phrase(text, w)
             } else {
                 tokens.contains(w)
             }
@@ -238,9 +303,12 @@ pub fn infer_level(message: &str) -> Level {
         &m,
         &[
             "error",
+            "errors",
             "failed",
             "failure",
+            "failures",
             "exception",
+            "exceptions",
             "traceback",
             "cannot",
             "could not",
@@ -253,9 +321,11 @@ pub fn infer_level(message: &str) -> Level {
         &m,
         &[
             "warning",
+            "warnings",
             "warn:",
             "deprecated",
             "timeout",
+            "timeouts",
             "timed out",
             "retrying",
             "not found",
@@ -272,7 +342,7 @@ pub fn infer_level(message: &str) -> Level {
 
 // ---------- events & sources ----------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Event {
     /// Stable within one load (load order); newest has the largest id.
     pub id: u64,
@@ -291,6 +361,25 @@ pub struct Event {
     pub message: String,
     /// Original line, kept for the detail pane and honest export.
     pub raw: String,
+}
+
+/// Redacted `Debug`: log text, provider and source paths are
+/// exactly the secrets a stray `{:?}` in a log/panic would leak,
+/// so only shapes (lengths) and non-text fields are shown.
+impl std::fmt::Debug for Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Event")
+            .field("id", &self.id)
+            .field("time_len", &self.time.len())
+            .field("sort_key", &self.sort_key)
+            .field("level", &self.level)
+            .field("source_len", &self.source.len())
+            .field("provider_len", &self.provider.len())
+            .field("pid", &self.pid)
+            .field("message_len", &self.message.len())
+            .field("raw_len", &self.raw.len())
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,7 +408,7 @@ impl SourceKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Source {
     /// Stable id: "journal", "dmesg", "file:/var/log/syslog",
     /// "win:System", "mac:unified", "sample".
@@ -331,6 +420,20 @@ pub struct Source {
     /// False for honest stubs and unreadable files; `note` says why.
     pub available: bool,
     pub note: String,
+}
+
+/// Redacted `Debug` (see `Event`): ids/details are paths.
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Source")
+            .field("id_len", &self.id.len())
+            .field("label_len", &self.label.len())
+            .field("kind", &self.kind)
+            .field("detail_len", &self.detail.len())
+            .field("available", &self.available)
+            .field("note_len", &self.note.len())
+            .finish()
+    }
 }
 
 impl Source {
@@ -457,6 +560,22 @@ pub fn discover_log_files(dir: &Path) -> Vec<Source> {
             let Some(name) = e.file_name().to_str().map(str::to_string) else {
                 continue;
             };
+            // A control/format-bearing or oversized path would
+            // mint a source `validate_source` then rejects,
+            // taking the whole source list down with it (and a
+            // non-UTF8 directory would lossy-collide ids).
+            // Skip such files at discovery instead.
+            let Some(path_str) = path.to_str() else {
+                continue;
+            };
+            if path_str.len() > 4096 - "file:".len()
+                || name.trim().is_empty()
+                || path_str
+                    .chars()
+                    .any(|c| c.is_control() || is_format_spoof_char(c))
+            {
+                continue;
+            }
             let lower = name.to_ascii_lowercase();
             if SKIP_NAME.contains(&lower.as_str())
                 || SKIP_SUFFIX.iter().any(|s| lower.ends_with(s))
@@ -545,26 +664,43 @@ pub fn discover_log_files(dir: &Path) -> Vec<Source> {
 /// retargeting must not smuggle /proc|/dev|/sys past first-component
 /// checks. Nonexistent paths are lexically normalized.
 pub fn is_pseudo_fs_path(path: &Path) -> bool {
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| {
-        let mut out = PathBuf::new();
-        for c in path.components() {
-            match c {
-                std::path::Component::ParentDir => {
-                    out.pop();
+    // Pseudo-filesystems are a Unix concept; a Windows
+    // `C:\proc\app.log` is an ordinary directory.
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| {
+            let mut out = PathBuf::new();
+            for c in path.components() {
+                match c {
+                    std::path::Component::ParentDir => {
+                        out.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other => out.push(other.as_os_str()),
                 }
-                std::path::Component::CurDir => {}
-                other => out.push(other.as_os_str()),
             }
-        }
-        out
-    });
-    matches!(
+            out
+        });
+        // First *normal* component, not component #1: a
+        // relative `proc/self/environ` (cwd=/), `./dev/stdin`
+        // or `a/../../sys/...` previously slipped past the
+        // nth(1) check that assumed a leading root. Existing
+        // paths canonicalize first, so a real `~/proc` reached
+        // relatively still resolves under home and passes.
         canon
             .components()
-            .nth(1)
-            .and_then(|c| c.as_os_str().to_str()),
-        Some("proc" | "dev" | "sys")
-    )
+            .find_map(|c| match c {
+                std::path::Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| matches!(name, "proc" | "dev" | "sys"))
+    }
 }
 
 /// Display form discovery puts in a source label: sanitized,
@@ -572,16 +708,61 @@ pub fn is_pseudo_fs_path(path: &Path) -> bool {
 /// this form, so a hostile filename neither spoofs a label nor
 /// makes the whole source list unloadable.
 pub(crate) fn clean_source_name(name: &str) -> String {
-    sanitize_log_text(name, 256)
+    // Char cap AND byte cap: 256 four-byte chars are 1024
+    // bytes, past the 512-byte label bound validate_source
+    // enforces (the Crabby label adds a 10-byte prefix), so
+    // one such filename failed the whole source list. The
+    // single shared form keeps discovery and the validator
+    // in exact agreement.
+    let mut out = String::new();
+    for c in sanitize_log_text(name, 256).chars() {
+        let c = if matches!(c, '\n' | '\t' | '\r') {
+            ' '
+        } else {
+            c
+        };
+        if out.len() + c.len_utf8() > 502 {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Single-line form for identity/display fields (provider,
+/// time, source id, source label/detail/note): log text may be
+/// multi-line, but these fields must never forge extra UI/audit
+/// lines. Control/format chars are replacement-marked by
+/// `sanitize_log_text`; tab/newline become spaces.
+pub(crate) fn clean_single_line(text: &str, max_chars: usize) -> String {
+    sanitize_log_text(text, max_chars)
         .chars()
-        .map(|c| {
-            if matches!(c, '\n' | '\t' | '\r') {
-                ' '
-            } else {
-                c
-            }
-        })
+        .map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c })
         .collect()
+}
+
+/// `clean_single_line` with an honest truncation marker.
+pub(crate) fn cap_single_line(text: &str, max_chars: usize) -> String {
+    if text.chars().take(max_chars + 1).count() > max_chars {
+        format!(
+            "{} \u{2026}[truncated]",
+            clean_single_line(text, max_chars.saturating_sub(16))
+        )
+    } else {
+        clean_single_line(text, max_chars)
+    }
+}
+
+/// A source id safe to stamp onto events: non-empty, bounded,
+/// no control/format characters. Parsers fail closed (no
+/// events) on an invalid id rather than cloning an unbounded
+/// or spoofing id into every event.
+pub(crate) fn valid_source_id(source_id: &str) -> bool {
+    !source_id.is_empty()
+        && source_id.len() <= 4096
+        && !source_id
+            .chars()
+            .any(|c| c.is_control() || is_format_spoof_char(c))
 }
 
 pub(crate) fn clean_display_path(path: &str) -> String {
@@ -764,14 +945,18 @@ pub fn validate_source(source: &Source) -> Result<(), String> {
                 // Log extension and exact cleaned full-name
                 // label (a one-letter prefix labelled a
                 // credential file as a Crabby log before).
-                // Root confinement is enforced at load time on
-                // the canonical target.
+                // Root confinement applies at validation too,
+                // not only at load: otherwise list_sources
+                // displays an arbitrary `/etc/x.log` as a
+                // Crabby app log. Load re-checks the canonical
+                // target against symlink retargeting.
                 if (lower.ends_with(".log") || lower.ends_with(".txt"))
+                    && is_crabby_log_path(p)
                     && source.label == format!("Crabby \u{b7} {}", clean_source_name(&name))
                 {
                     Ok(())
                 } else {
-                    Err(bad("crabby label/extension mismatch"))
+                    Err(bad("crabby label/extension/root mismatch"))
                 }
             }
         }
@@ -807,10 +992,10 @@ pub fn load_source(source: &Source, limit: usize) -> Result<Vec<Event>, String> 
         return Err(if source.note.is_empty() {
             format!(
                 "{} is not available on this system",
-                sanitize_terminal_text(&source.label, 128)
+                sanitize_terminal_text(&correlation::redact_capped(&source.label, 128), 128)
             )
         } else {
-            sanitize_terminal_text(&source.note, 512)
+            sanitize_terminal_text(&correlation::redact_capped(&source.note, 512), 512)
         });
     }
     if limit == 0 || limit > 20_000 {
@@ -958,17 +1143,23 @@ fn load_log_file_inner(
     if limit == 0 || limit > 20_000 {
         return Err(format!("invalid load limit {limit} (1..=20000)"));
     }
+    if !valid_source_id(source_id) {
+        return Err(format!(
+            "invalid log source id (id_len={})",
+            source_id.len()
+        ));
+    }
     if is_pseudo_fs_path(path) {
         return Err("refusing log file under a kernel pseudo-filesystem".into());
     }
     use std::io::{Read, Seek, SeekFrom};
-    let meta = std::fs::metadata(path).map_err(|e| {
+    let meta_before = std::fs::metadata(path).map_err(|e| {
         format!(
             "cannot open {}: {e}",
             sanitize_terminal_text(&path.display().to_string(), 512)
         )
     })?;
-    if !meta.is_file() {
+    if !meta_before.is_file() {
         return Err(format!(
             "{} is not a regular file",
             sanitize_terminal_text(&path.display().to_string(), 512)
@@ -1018,6 +1209,20 @@ fn load_log_file_inner(
             sanitize_terminal_text(&path.display().to_string(), 512)
         ));
     }
+    // Identity check: the file opened must be the file statted.
+    // O_NOFOLLOW stops a final-component symlink swap, but a
+    // rename-replacement with another regular file between the
+    // stat and the open would otherwise load the wrong target
+    // under the requested source's name.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta_before.dev() != meta.dev() || meta_before.ino() != meta.ino() {
+            return Err(
+                "log file changed identity while opening; refusing wrong-target load".into(),
+            );
+        }
+    }
     let len = meta.len();
     const TAIL: u64 = 2 * 1024 * 1024;
     if len > TAIL {
@@ -1054,20 +1259,16 @@ fn load_log_file_inner(
 /// Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
 pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     // Clamp to year 0000..=9999 so hostile epochs cannot overflow.
-    let z = z.clamp(-719_528, 2_932_896) + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
-    (if m <= 2 { y + 1 } else { y }, m, d)
+    foundation::time::civil_from_days(z.clamp(-719_528, 2_932_896))
 }
 
 /// "2026-12-15 21:33:33 UTC" from epoch seconds.
 pub fn format_epoch_utc(secs: i64) -> String {
+    // Clamp the instant itself (0000-01-01..=9999-12-31
+    // 23:59:59 UTC), not just the date: clamping only the day
+    // count paired a boundary date with the hostile input's
+    // time-of-day, a timestamp that never existed.
+    let secs = secs.clamp(-62_167_219_200, 253_402_300_799);
     let days = secs.div_euclid(86_400);
     let tod = secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
@@ -1132,6 +1333,7 @@ pub(crate) fn canonical_pid(s: &str) -> Option<u32> {
 /// Handles string escapes (including \uXXXX surrogate pairs),
 /// numbers, and byte-array values (journald encodes non-UTF-8
 /// MESSAGE fields as arrays of byte values).
+#[allow(dead_code)]
 fn json_field<'a>(line: &'a str, key: &str) -> Option<JsonValue<'a>> {
     json_fields(line, &[key])?.into_iter().next().flatten()
 }
@@ -1487,6 +1689,7 @@ fn sanitize_json_field(s: &str) -> String {
 /// Textual field: a real JSON string only. A numeric/boolean/
 /// byte-array MESSAGE or provider is malformed journal output,
 /// never coerced into log identity.
+#[allow(dead_code)]
 pub(crate) fn json_text_field(line: &str, key: &str) -> Option<String> {
     match json_field(line, key) {
         Some(JsonValue::Str(s)) if !s.is_empty() => Some(sanitize_json_field(&s)),
@@ -1494,18 +1697,9 @@ pub(crate) fn json_text_field(line: &str, key: &str) -> Option<String> {
     }
 }
 
-/// MESSAGE field: string or journald byte-array form only.
-fn json_message_field(line: &str) -> Option<String> {
-    match json_field(line, "MESSAGE") {
-        Some(JsonValue::Str(s) | JsonValue::Bytes(s)) if !s.is_empty() => {
-            Some(sanitize_json_field(&s))
-        }
-        _ => None,
-    }
-}
-
 /// Numeric field as text: canonical string or raw number only
 /// (byte arrays / booleans mint no numeric identity).
+#[allow(dead_code)]
 pub(crate) fn json_numeric_field(line: &str, key: &str) -> Option<String> {
     match json_field(line, key) {
         Some(JsonValue::Str(s)) if !s.is_empty() => Some(s),
@@ -1553,7 +1747,13 @@ pub(crate) fn is_format_spoof_char(c: char) -> bool {
 /// Cap + strip control (C0/C1/DEL) and bidi/format chars for a
 /// terminal/GUI/status sink, yielding a single safe line.
 pub fn sanitize_terminal_text(text: &str, max_chars: usize) -> String {
+    // Bounded scan as well as bounded output: a multi-MiB run
+    // of control chars must not be walked in full hunting for
+    // `max_chars` survivors. Past the scan bound the result is
+    // simply shorter (a truncation, never a spoof).
+    let scan = max_chars.saturating_mul(8).saturating_add(64);
     text.chars()
+        .take(scan)
         .filter(|c| !c.is_control() && !is_format_spoof_char(*c))
         .take(max_chars)
         .collect()
@@ -1566,12 +1766,24 @@ pub fn sanitize_terminal_text(text: &str, max_chars: usize) -> String {
 /// driven by log content. Journal fields already got this via
 /// `json_text_field`; plain syslog/dmesg did not.
 pub(crate) fn cap_message(text: &str) -> String {
-    if text.chars().count() > MAX_EVENT_MESSAGE_CHARS {
-        let mut out = sanitize_log_text(text, MAX_EVENT_MESSAGE_CHARS - 16);
+    cap_log_field(text, MAX_EVENT_MESSAGE_CHARS)
+}
+
+/// Raw-line counterpart of `cap_message`: the detail pane must
+/// not present a silently clipped line as the original.
+pub(crate) fn cap_raw(text: &str) -> String {
+    cap_log_field(text, MAX_EVENT_RAW_CHARS)
+}
+
+fn cap_log_field(text: &str, max_chars: usize) -> String {
+    // Bounded count: `chars().count()` walked a hostile
+    // multi-MiB line in full before the cap even applied.
+    if text.chars().take(max_chars + 1).count() > max_chars {
+        let mut out = sanitize_log_text(text, max_chars - 16);
         out.push_str(" \u{2026}[truncated]");
         out
     } else {
-        sanitize_log_text(text, MAX_EVENT_MESSAGE_CHARS)
+        sanitize_log_text(text, max_chars)
     }
 }
 pub(crate) fn sanitize_log_text(text: &str, max_chars: usize) -> String {
@@ -1597,6 +1809,9 @@ pub fn parse_journal_json(text: &str, source_id: &str) -> Vec<Event> {
 /// Capped form retaining only the last `limit` events: tiny-line
 /// amplification minted ~1M Events before a post-parse drain.
 fn parse_journal_json_capped(text: &str, source_id: &str, limit: usize) -> Vec<Event> {
+    if !valid_source_id(source_id) {
+        return Vec::new();
+    }
     // Epoch clamp shared by display time and sort_key so the two
     // can never disagree (9999-12-31 23:59:59 UTC).
     const MAX_EPOCH_SECS: i64 = 253_402_300_799;
@@ -1615,25 +1830,62 @@ fn parse_journal_json_capped(text: &str, source_id: &str, limit: usize) -> Vec<E
         if line.is_empty() || !line.starts_with('{') || !line.ends_with('}') {
             continue;
         }
+        // One structural scan for every field: the previous
+        // per-field rescans re-walked (and re-cloned the key
+        // set of) each record up to nine times.
+        let Some(fields) = json_fields(
+            line,
+            &[
+                "MESSAGE",
+                "PRIORITY",
+                "__REALTIME_TIMESTAMP",
+                "_SYSTEMD_UNIT",
+                "SYSLOG_IDENTIFIER",
+                "_COMM",
+                "_PID",
+                "SYSLOG_PID",
+            ],
+        ) else {
+            continue;
+        };
+        let mut fields = fields.into_iter();
+        let message_v = fields.next().flatten();
+        let priority_v = fields.next().flatten();
+        let timestamp_v = fields.next().flatten();
+        let unit_v = fields.next().flatten();
+        let ident_v = fields.next().flatten();
+        let comm_v = fields.next().flatten();
+        let pid_v = fields.next().flatten();
+        let syslog_pid_v = fields.next().flatten();
         // An object with no textual MESSAGE mints no event: `{}`
         // or a priority-only / numeric-MESSAGE record is not a
         // log line and must not inflate counts (even as Critical).
-        let Some(message) = json_message_field(line) else {
-            continue;
+        let message = match message_v {
+            Some(JsonValue::Str(s) | JsonValue::Bytes(s)) if !s.trim().is_empty() => s,
+            _ => continue,
+        };
+        // Numeric identity: canonical string or raw number only.
+        // `Some(None)` = present but not numeric-shaped.
+        let numeric = |v: Option<JsonValue<'_>>| -> Option<Option<String>> {
+            match v {
+                None => None,
+                Some(JsonValue::Str(s)) if !s.is_empty() => Some(Some(s)),
+                Some(JsonValue::Raw(r)) if valid_json_raw(r) => Some(Some(r.to_string())),
+                Some(_) => Some(None),
+            }
         };
         let mut markers = String::new();
         // Priority present but non-canonical or out of 0..=7 is
         // marked in the message and read as Info, never silently
         // folded into a real severity (99 must not become Debug,
         // "+3" must not become Error).
-        let priority: u8 = match json_numeric_field(line, "PRIORITY") {
-            None => {
-                if json_field(line, "PRIORITY").is_some() {
-                    markers.push_str("[invalid PRIORITY] ");
-                }
+        let priority: u8 = match numeric(priority_v) {
+            None => 6,
+            Some(None) => {
+                markers.push_str("[invalid PRIORITY] ");
                 6
             }
-            Some(v) => match v
+            Some(Some(v)) => match v
                 .parse::<u8>()
                 .ok()
                 .filter(|_| canonical_num(&v, false) && v.len() == 1)
@@ -1645,32 +1897,80 @@ fn parse_journal_json_capped(text: &str, source_id: &str, limit: usize) -> Vec<E
                 }
             },
         };
-        let micros: i64 = match json_numeric_field(line, "__REALTIME_TIMESTAMP") {
-            None => {
-                if json_field(line, "__REALTIME_TIMESTAMP").is_some() {
-                    markers.push_str("[invalid timestamp] ");
-                }
+        let micros: i64 = match numeric(timestamp_v) {
+            None => 0,
+            Some(None) => {
+                markers.push_str("[invalid timestamp] ");
                 0
             }
-            Some(v) => match v.parse::<i64>().ok().filter(|_| canonical_num(&v, true)) {
-                Some(m) if m >= 0 => m,
+            Some(Some(v)) => match v.parse::<i64>().ok().filter(|_| canonical_num(&v, true)) {
+                // 0 is not a journal realtime stamp; it must not
+                // silently pose as "unknown" without a marker.
+                Some(m) if m > 0 => m,
                 _ => {
                     markers.push_str("[invalid timestamp] ");
                     0
                 }
             },
         };
-        let provider = json_text_field(line, "_SYSTEMD_UNIT")
-            .or_else(|| json_text_field(line, "SYSLOG_IDENTIFIER"))
-            .or_else(|| json_text_field(line, "_COMM"))
-            .unwrap_or_else(|| "system".into());
-        let pid = json_numeric_field(line, "_PID")
-            .or_else(|| json_numeric_field(line, "SYSLOG_PID"))
-            .filter(|v| canonical_num(v, false))
-            .and_then(|v| v.parse().ok());
+        if micros / 1_000_000 > MAX_EPOCH_SECS {
+            markers.push_str("[timestamp clamped] ");
+        }
+        // Provider: first usable text field wins, but a present
+        // yet unusable field (wrong type, blank, multi-line
+        // spoof cleaned to nothing) is marked rather than
+        // silently falling through to a different identity.
+        let mut provider: Option<String> = None;
+        let mut provider_invalid = false;
+        for v in [unit_v, ident_v, comm_v] {
+            match v {
+                None => {}
+                Some(JsonValue::Str(s)) => {
+                    let cleaned = clean_single_line(&s, 256);
+                    let cleaned = cleaned.trim();
+                    if cleaned.is_empty() {
+                        provider_invalid = true;
+                    } else if provider.is_none() {
+                        provider = Some(cleaned.to_string());
+                    }
+                }
+                Some(_) => provider_invalid = true,
+            }
+        }
+        if provider_invalid {
+            markers.push_str("[invalid provider] ");
+        }
+        let provider = provider.unwrap_or_else(|| "system".into());
+        // Pid: same present-but-invalid marking; a valid
+        // SYSLOG_PID may still supply the pid when _PID is
+        // malformed, but never silently.
+        let mut pid: Option<u32> = None;
+        let mut pid_invalid = false;
+        for v in [pid_v, syslog_pid_v] {
+            match numeric(v) {
+                None => {}
+                Some(None) => pid_invalid = true,
+                Some(Some(s)) => match canonical_pid(&s) {
+                    Some(p) => {
+                        if pid.is_none() {
+                            pid = Some(p);
+                        }
+                    }
+                    None => pid_invalid = true,
+                },
+            }
+        }
+        if pid_invalid {
+            markers.push_str("[invalid pid] ");
+        }
         let id = seq;
         seq += 1;
         let epoch_secs = (micros / 1_000_000).clamp(0, MAX_EPOCH_SECS);
+        // Sanitize only the retained prefix of a huge MESSAGE:
+        // decoding already happened in the JSON scan, but the
+        // sanitize/format copies must not re-amplify it.
+        let message_prefix: String = message.chars().take(MAX_EVENT_MESSAGE_CHARS + 1).collect();
+        let message = sanitize_json_field(&message_prefix);
         out.push(Event {
             id,
             time: if micros > 0 {
@@ -1681,10 +1981,10 @@ fn parse_journal_json_capped(text: &str, source_id: &str, limit: usize) -> Vec<E
             sort_key: if micros > 0 { epoch_secs } else { id as i64 },
             level: Level::from_syslog_priority(priority),
             source: source_id.into(),
-            provider: sanitize_log_text(&provider, 256),
+            provider,
             pid,
-            message: sanitize_log_text(&format!("{markers}{message}"), MAX_EVENT_MESSAGE_CHARS),
-            raw: sanitize_log_text(line, MAX_EVENT_RAW_CHARS),
+            message: cap_message(&format!("{markers}{message}")),
+            raw: cap_raw(line),
         });
     }
     out.reverse();
@@ -1703,7 +2003,14 @@ fn parse_journal_json_capped(text: &str, source_id: &str, limit: usize) -> Vec<E
 /// - ISO:     `2026-12-15T21:33:33.123+00:00 host unit: message`
 /// - anything else: kept whole as an Info/inferred event, never dropped.
 pub fn parse_syslog_line(line: &str, source_id: &str, id: u64) -> Event {
-    let raw = sanitize_log_text(line, MAX_EVENT_RAW_CHARS);
+    // An invalid id stamps as empty (visible mismatch), never
+    // as an unbounded/control-bearing clone.
+    let source_id = if valid_source_id(source_id) {
+        source_id
+    } else {
+        ""
+    };
+    let raw = cap_raw(line);
     let fallback = |message: &str| Event {
         id,
         time: String::new(),
@@ -1751,10 +2058,13 @@ pub fn parse_syslog_line(line: &str, source_id: &str, id: u64) -> Event {
                 }
             }
             let mut offset = "Z";
+            let mut offset_present = false;
             let mut tail_ok = true;
             if let Some(rest) = tail.strip_prefix('Z') {
+                offset_present = true;
                 tail = rest;
             } else if tail.starts_with(['+', '-']) {
+                offset_present = true;
                 // +HH:MM (6) or +HHMM (5); validity (range) is
                 // checked by parse_iso8601_epoch below.
                 let take = if tail.as_bytes().get(3) == Some(&b':') {
@@ -1789,16 +2099,23 @@ pub fn parse_syslog_line(line: &str, source_id: &str, id: u64) -> Event {
                         (p, pid, m) if !p.is_empty() => (p, pid, m),
                         _ => match split_provider(rest) {
                             (p, pid, m) if !p.is_empty() => (p, pid, m),
-                            _ => (String::new(), None, rest.to_string()),
+                            _ => (String::new(), None, std::borrow::Cow::Borrowed(rest)),
                         },
                     };
                     return Event {
                         id,
                         time: format!("{date} {time}"),
-                        sort_key: epoch,
+                        // A naive timestamp (no Z/offset) is a
+                        // wall clock in an unknown zone: keep
+                        // the display/provider parse (the date
+                        // was still validated above) but mint
+                        // no epoch sort_key. Treating it as UTC
+                        // silently shifted the instant by the
+                        // local offset in sorting/time filters.
+                        sort_key: if offset_present { epoch } else { id as i64 },
                         level: infer_level(&message),
                         source: source_id.into(),
-                        provider: sanitize_log_text(&provider, 256),
+                        provider: clean_single_line(&provider, 256),
                         pid,
                         message: cap_message(&message),
                         raw,
@@ -1852,7 +2169,7 @@ pub fn parse_syslog_line(line: &str, source_id: &str, id: u64) -> Event {
                     sort_key: ((month * 31 + day_n) * 86_400) + secs,
                     level: infer_level(&message),
                     source: source_id.into(),
-                    provider: sanitize_log_text(&provider, 256),
+                    provider: clean_single_line(&provider, 256),
                     pid,
                     message: cap_message(&message),
                     raw,
@@ -1871,16 +2188,19 @@ pub fn parse_syslog_line(line: &str, source_id: &str, id: u64) -> Event {
 /// end at its colon, and the name must be provider-shaped
 /// (letters/digits and `-_./@`). A colon later in the message,
 /// or a head like `a=b:` / `[1934]:`, mints no provider.
-fn split_provider(rest: &str) -> (String, Option<u32>, String) {
+fn split_provider<'a>(rest: &'a str) -> (String, Option<u32>, std::borrow::Cow<'a, str>) {
+    // Borrowed/capped message: cloning a hostile multi-MiB
+    // line whole, only for `cap_message` to keep 64Ki chars,
+    // was an allocation proportional to the untrusted line.
     let rest = rest.trim_start_matches([' ', '\t']);
     let token_end = rest.find([' ', '\t']).unwrap_or(rest.len());
     let token = &rest[..token_end];
     let Some(colon) = token.find(':') else {
-        return (String::new(), None, rest.trim().to_string());
+        return (String::new(), None, std::borrow::Cow::Borrowed(rest.trim()));
     };
     let head = &token[..colon];
     if head.is_empty() || head.len() > 64 {
-        return (String::new(), None, rest.trim().to_string());
+        return (String::new(), None, std::borrow::Cow::Borrowed(rest.trim()));
     }
     let (name, pid) = match head.split_once('[') {
         // Exactly "name[pid]": canonical pid spelling and a
@@ -1891,30 +2211,89 @@ fn split_provider(rest: &str) -> (String, Option<u32>, String) {
                 .filter(|p| !p.contains(']'))
                 .and_then(canonical_pid);
             if pid.is_none() {
-                return (String::new(), None, rest.trim().to_string());
+                return (String::new(), None, std::borrow::Cow::Borrowed(rest.trim()));
             }
             (name, pid)
         }
         None => (head, None),
     };
-    if name.is_empty()
-        || !name
+    // Provider-shaped: starts/ends alphanumeric or '_', no
+    // path-like ".." / "//" runs. `../etc:`, `.hidden:` and
+    // `a//b:` are message text, not a unit identity.
+    let name_ok = !name.is_empty()
+        && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '@'))
-    {
-        return (String::new(), None, rest.trim().to_string());
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.contains("..")
+        && !name.contains("//");
+    if !name_ok {
+        return (String::new(), None, std::borrow::Cow::Borrowed(rest.trim()));
     }
     // Message: remainder of the token after the colon, plus the
-    // rest of the line.
-    let mut message = token[colon + 1..].to_string();
-    let after = rest[token_end..].trim_start_matches([' ', '\t']);
-    if !after.is_empty() {
-        if !message.is_empty() {
-            message.push(' ');
+    // rest of the line, constructed only up to one char past
+    // the message cap (enough for `cap_message` to mark the
+    // truncation honestly).
+    let first = token[colon + 1..].trim_start();
+    // Trim trailing Unicode whitespace on the borrowed slices
+    // before the capped construction: padding past the cap must
+    // not exhaust the budget and falsely mark a fitting message
+    // truncated. `first` is only end-trimmed when no real
+    // `after` content follows, so internal trailing whitespace
+    // before that content is preserved.
+    let after = rest[token_end..].trim_start_matches([' ', '\t']).trim_end();
+    let first = if after.is_empty() {
+        first.trim_end()
+    } else {
+        first
+    };
+    let mut message = String::new();
+    let mut budget = MAX_EVENT_MESSAGE_CHARS + 1;
+    let mut exhausted = true;
+    for part in [first, after] {
+        // Leading whitespace of the whole message is trimmed
+        // (the old construction trimmed the joined string).
+        let part = if message.is_empty() {
+            part.trim_start()
+        } else {
+            part
+        };
+        if part.is_empty() {
+            continue;
         }
-        message.push_str(after);
+        if !message.is_empty() {
+            if budget == 0 {
+                exhausted = false;
+                break;
+            }
+            message.push(' ');
+            budget -= 1;
+        }
+        for c in part.chars() {
+            if budget == 0 {
+                exhausted = false;
+                break;
+            }
+            message.push(c);
+            budget -= 1;
+        }
+        if !exhausted {
+            break;
+        }
     }
-    (name.to_string(), pid, message.trim().to_string())
+    let message = if exhausted {
+        message.trim_end().to_string()
+    } else {
+        message
+    };
+    (name.to_string(), pid, std::borrow::Cow::Owned(message))
 }
 
 /// Parse a whole plain-text log (syslog lines and anything else).
@@ -1923,6 +2302,9 @@ pub fn parse_log_text(text: &str, source_id: &str) -> Vec<Event> {
 }
 
 fn parse_log_text_capped(text: &str, source_id: &str, limit: usize) -> Vec<Event> {
+    if !valid_source_id(source_id) {
+        return Vec::new();
+    }
     // Count first, parse only the retained tail.
     let total = text.lines().filter(|l| !l.trim().is_empty()).count();
     let skip = total.saturating_sub(limit);
@@ -1941,6 +2323,94 @@ pub fn parse_dmesg(text: &str, source_id: &str) -> Vec<Event> {
 }
 
 fn parse_dmesg_capped(text: &str, source_id: &str, limit: usize) -> Vec<Event> {
+    if !valid_source_id(source_id) {
+        return Vec::new();
+    }
+    // A bracketed prefix is a timestamp only in the two real
+    // dmesg grammars. Any other `[...]` (a plain log line that
+    // happens to start with a bracketed word) keeps the whole
+    // line as its message and mints no time/provider split.
+    fn numeric_stamp(stamp: &str) -> Option<f64> {
+        // Canonical kernel form: `123.456789` (no leading zeros
+        // except `0` itself, fraction 1..=9 digits when present;
+        // `123.` / `.5` / `000123.4` are not dmesg output).
+        let (int, frac) = match stamp.split_once('.') {
+            Some((i, f)) => (i, Some(f)),
+            None => (stamp, None),
+        };
+        if int.is_empty()
+            || !int.bytes().all(|c| c.is_ascii_digit())
+            || (int.len() > 1 && int.starts_with('0'))
+            || int.len() > 15
+        {
+            return None;
+        }
+        if let Some(f) = frac {
+            if f.is_empty() || f.len() > 9 || !f.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+        }
+        stamp
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v < 9.0e15)
+    }
+    fn date_stamp(stamp: &str) -> bool {
+        // `dmesg -T`: `Tue Dec 15 21:33:33 2026`, with a real
+        // calendar date and a weekday that agrees with it.
+        let f: Vec<&str> = stamp.split_whitespace().collect();
+        if f.len() != 5 {
+            return false;
+        }
+        let weekday = match f[0] {
+            "Mon" => 1,
+            "Tue" => 2,
+            "Wed" => 3,
+            "Thu" => 4,
+            "Fri" => 5,
+            "Sat" => 6,
+            "Sun" => 0,
+            _ => return false,
+        };
+        let Some(month) = month_number(f[1]) else {
+            return false;
+        };
+        let day: i64 = match f[2].parse() {
+            Ok(d)
+                if (1..=31).contains(&d)
+                    && f[2].bytes().all(|c| c.is_ascii_digit())
+                    && f[2].len() <= 2 =>
+            {
+                d
+            }
+            _ => return false,
+        };
+        if hms_to_secs(f[3]).is_none() {
+            return false;
+        }
+        let year: i64 = match f[4].parse() {
+            Ok(y) if (1970..=9999).contains(&y) && f[4].len() == 4 => y,
+            _ => return false,
+        };
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        let dim = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            _ => {
+                if leap {
+                    29
+                } else {
+                    28
+                }
+            }
+        };
+        if day > dim {
+            return false;
+        }
+        // 1970-01-01 was a Thursday (4).
+        let days = crate::winmac::days_from_civil(year, month as u32, day as u32);
+        (days + 4).rem_euclid(7) == weekday
+    }
     let total = text.lines().filter(|l| !l.trim().is_empty()).count();
     let skip = total.saturating_sub(limit);
     let mut out: Vec<Event> = Vec::new();
@@ -1959,42 +2429,29 @@ fn parse_dmesg_capped(text: &str, source_id: &str, limit: usize) -> Vec<Event> {
             match rest.split_once(']') {
                 Some((stamp, msg)) => {
                     let stamp = stamp.trim();
-                    let secs_ok = stamp.parse::<f64>().ok().filter(|v| {
-                        v.is_finite()
-                            && *v >= 0.0
-                            && *v < 9.0e15
-                            && stamp.bytes().all(|c| c.is_ascii_digit() || c == b'.')
-                            && stamp.matches('.').count() <= 1
-                    });
-                    if let Some(secs) = secs_ok {
-                        (
-                            format!("+{secs:.1}s since boot"),
-                            secs as i64,
-                            msg.trim().to_string(),
-                        )
+                    if let Some(secs) = numeric_stamp(stamp) {
+                        (format!("+{secs:.1}s since boot"), secs as i64, msg.trim())
+                    } else if date_stamp(stamp) {
+                        (clean_single_line(stamp, 128), id as i64, msg.trim())
                     } else {
-                        (
-                            sanitize_log_text(stamp, 128),
-                            id as i64,
-                            msg.trim().to_string(),
-                        )
+                        (String::new(), id as i64, line.trim())
                     }
                 }
-                None => (String::new(), id as i64, line.trim().to_string()),
+                None => (String::new(), id as i64, line.trim()),
             }
         } else {
-            (String::new(), id as i64, line.trim().to_string())
+            (String::new(), id as i64, line.trim())
         };
         out.push(Event {
             id,
             time,
             sort_key,
-            level: infer_level(&message),
+            level: infer_level(message),
             source: source_id.into(),
             provider: "kernel".into(),
             pid: None,
-            message: cap_message(&message),
-            raw: sanitize_log_text(line, MAX_EVENT_RAW_CHARS),
+            message: cap_message(message),
+            raw: cap_raw(line),
         });
     }
     out
@@ -2002,7 +2459,7 @@ fn parse_dmesg_capped(text: &str, source_id: &str, limit: usize) -> Vec<Event> {
 
 // ---------- filter / query ----------
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Filter {
     /// Case-insensitive search: every whitespace-separated term must
     /// appear somewhere in message, provider, source or level label.
@@ -2020,30 +2477,95 @@ pub struct Filter {
     pub to_key: Option<i64>,
 }
 
+/// Redacted `Debug`: the query is often the secret being
+/// searched for; source/provider are paths/identities.
+impl std::fmt::Debug for Filter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Filter")
+            .field("query_len", &self.query.len())
+            .field("levels", &self.levels)
+            .field("source_len", &self.source.as_ref().map(|s| s.len()))
+            .field("provider_len", &self.provider.as_ref().map(|s| s.len()))
+            .field("from_key", &self.from_key)
+            .field("to_key", &self.to_key)
+            .finish()
+    }
+}
+
 impl Filter {
+    /// Shape validation shared by `matches`/`query_events`
+    /// (fail closed) and the agent API (honest error): the two
+    /// previously disagreed, so a filter the agent rejected
+    /// could still silently match nothing — or, with stray
+    /// level bits, match as if `all` — through the direct API.
+    fn shape_ok(&self) -> bool {
+        // Query: whitespace controls are term separators, any
+        // other control/format char can never match sanitized
+        // event text. Source/provider: no controls at all.
+        let clean_query = |s: &str| {
+            !s.chars()
+                .any(|c| (c.is_control() && !c.is_whitespace()) || is_format_spoof_char(c))
+        };
+        let clean_field = |s: &str| !s.chars().any(|c| c.is_control() || is_format_spoof_char(c));
+        self.levels.0 & !0b1_1111 == 0
+            && self.query.len() <= MAX_QUERY_LEN
+            && clean_query(&self.query)
+            && self
+                .source
+                .as_deref()
+                .is_none_or(|s| s.len() <= 4096 && clean_field(s))
+            && self
+                .provider
+                .as_deref()
+                .is_none_or(|p| p.len() <= 1024 && !p.trim().is_empty() && clean_field(p))
+            && self
+                .from_key
+                .zip(self.to_key)
+                .is_none_or(|(from, to)| from <= to)
+    }
     pub fn matches(&self, e: &Event) -> bool {
-        self.matches_terms(e, &self.compiled_terms())
+        match self.compiled_terms() {
+            Some(terms) => self.matches_terms(e, &terms),
+            // Over-limit query matches nothing (fail closed).
+            None => false,
+        }
     }
 
     /// Deduped lowercase query terms, compiled once per query
-    /// instead of rebuilt for every event.
-    fn compiled_terms(&self) -> Vec<(String, Vec<usize>)> {
+    /// instead of rebuilt for every event. `None` when the query
+    /// exceeds the same bounds the agent/CLI paths enforce
+    /// ([`MAX_QUERY_LEN`] bytes, 64 distinct terms): silently
+    /// dropping terms past the cap widened the filter, matching
+    /// events the dropped terms would have excluded.
+    fn compiled_terms(&self) -> Option<Vec<(String, Vec<usize>)>> {
+        if !self.shape_ok() {
+            return None;
+        }
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut terms: Vec<(String, Vec<usize>)> = Vec::new();
         for t in self.query.split_whitespace() {
-            if terms.len() >= 64 {
-                break;
-            }
             let t = t.to_ascii_lowercase();
             if seen.insert(t.clone()) {
+                if terms.len() >= 64 {
+                    return None;
+                }
                 let lps = crate::correlate::kmp_table(&t);
                 terms.push((t, lps));
             }
         }
-        terms
+        Some(terms)
     }
 
     fn matches_terms(&self, e: &Event, terms: &[(String, Vec<usize>)]) -> bool {
+        self.matches_terms_provider(e, terms, self.provider.as_deref().map(str::trim))
+    }
+
+    fn matches_terms_provider(
+        &self,
+        e: &Event,
+        terms: &[(String, Vec<usize>)],
+        provider: Option<&str>,
+    ) -> bool {
         if !self.levels.contains(e.level) {
             return false;
         }
@@ -2052,8 +2574,8 @@ impl Filter {
                 return false;
             }
         }
-        if let Some(provider) = &self.provider {
-            if !e.provider.eq_ignore_ascii_case(provider.trim()) {
+        if let Some(provider) = provider {
+            if !e.provider.eq_ignore_ascii_case(provider) {
                 return false;
             }
         }
@@ -2072,8 +2594,7 @@ impl Filter {
             return true;
         }
         // Allocation-free ASCII-CI search per field (no lowered
-        // haystack copy per event). Agent paths refuse >64 terms
-        // in check_filter; direct callers pay per-term KMP.
+        // haystack copy per event).
         terms.iter().all(|(term, lps)| {
             crate::correlate::ascii_ci_contains_lps(&e.message, term, lps)
                 || crate::correlate::ascii_ci_contains_lps(&e.provider, term, lps)
@@ -2085,10 +2606,15 @@ impl Filter {
 
 /// Filtered events, newest first (sort_key, then load id).
 pub fn query_events<'a>(events: &'a [Event], filter: &Filter) -> Vec<&'a Event> {
-    let terms = filter.compiled_terms();
+    let Some(terms) = filter.compiled_terms() else {
+        // Over-limit query: no events, never a widened filter.
+        return Vec::new();
+    };
+    // Trim the provider once, not once per event.
+    let provider = filter.provider.as_deref().map(str::trim);
     let mut out: Vec<&Event> = events
         .iter()
-        .filter(|e| filter.matches_terms(e, &terms))
+        .filter(|e| filter.matches_terms_provider(e, &terms, provider))
         .collect();
     out.sort_by(|a, b| b.sort_key.cmp(&a.sort_key).then(b.id.cmp(&a.id)));
     out
@@ -2117,11 +2643,19 @@ pub enum ExportFormat {
 
 impl ExportFormat {
     pub fn parse(s: &str) -> Option<ExportFormat> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "text" | "txt" | "log" => Some(ExportFormat::Text),
-            "csv" => Some(ExportFormat::Csv),
-            "json" => Some(ExportFormat::Json),
-            _ => None,
+        // Allocation-free, like Level::parse.
+        let s = s.trim();
+        if ["text", "txt", "log"]
+            .iter()
+            .any(|n| s.eq_ignore_ascii_case(n))
+        {
+            Some(ExportFormat::Text)
+        } else if s.eq_ignore_ascii_case("csv") {
+            Some(ExportFormat::Csv)
+        } else if s.eq_ignore_ascii_case("json") {
+            Some(ExportFormat::Json)
+        } else {
+            None
         }
     }
     pub fn extension(self) -> &'static str {
@@ -2141,6 +2675,19 @@ impl ExportFormat {
 }
 
 fn csv_escape(s_in: &str) -> String {
+    csv_escape_cap(s_in, MAX_EVENT_MESSAGE_CHARS)
+}
+
+/// CSV field with an explicit per-field cap. Over-cap fields
+/// carry a truncation marker: a clipped source/provider/message
+/// must not pose as the complete value in an exported record.
+fn csv_escape_cap(s_in: &str, max_chars: usize) -> String {
+    let truncated = s_in.chars().take(max_chars + 1).count() > max_chars;
+    let keep = if truncated {
+        max_chars.saturating_sub(16)
+    } else {
+        max_chars
+    };
     // No placeholder character: a literal U+E000 in the input
     // must survive as itself, never be laundered into CR.
     // CR/TAB/LF are preserved (quoted below, RFC-safe); every
@@ -2156,8 +2703,13 @@ fn csv_escape(s_in: &str) -> String {
                 c
             }
         })
-        .take(MAX_EVENT_MESSAGE_CHARS)
+        .take(keep)
         .collect();
+    let owned = if truncated {
+        format!("{owned} \u{2026}[truncated]")
+    } else {
+        owned
+    };
     let s = &owned;
     // Formula-injection guard on the FINAL value (after
     // sanitization): spreadsheet importers may trim leading
@@ -2187,10 +2739,20 @@ fn csv_escape(s_in: &str) -> String {
 }
 
 fn json_escape(s: &str) -> String {
+    json_escape_cap(s, MAX_EVENT_MESSAGE_CHARS)
+}
+
+fn json_escape_cap(s: &str, max_chars: usize) -> String {
+    let truncated = s.chars().take(max_chars + 1).count() > max_chars;
+    let keep = if truncated {
+        max_chars.saturating_sub(16)
+    } else {
+        max_chars
+    };
     // Field cap like CSV/text: a hand-built 100MB message must
     // not export to a 100MB+ JSON string.
-    let mut out = String::with_capacity(s.len().min(MAX_EVENT_MESSAGE_CHARS) + 2);
-    for c in s.chars().take(MAX_EVENT_MESSAGE_CHARS) {
+    let mut out = String::with_capacity(s.len().min(keep) + 2);
+    for c in s.chars().take(keep) {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -2220,6 +2782,9 @@ fn json_escape(s: &str) -> String {
             }
             c => out.push(c),
         }
+    }
+    if truncated {
+        out.push_str(" \u{2026}[truncated]");
     }
     out
 }
@@ -2304,10 +2869,10 @@ fn export_events_inner(events: &[&Event], format: ExportFormat) -> String {
                             if e.time.is_empty() {
                                 "-".to_string()
                             } else {
-                                sanitize_log_text(&e.time, 256)
+                                cap_single_line(&e.time, 256)
                             },
                             e.level.label(),
-                            sanitize_log_text(
+                            cap_single_line(
                                 if e.provider.is_empty() {
                                     &e.source
                                 } else {
@@ -2316,7 +2881,7 @@ fn export_events_inner(events: &[&Event], format: ExportFormat) -> String {
                                 256,
                             ),
                             e.pid.map(|p| format!("[{p}]")).unwrap_or_default(),
-                            sanitize_log_text(&e.message, MAX_EVENT_MESSAGE_CHARS)
+                            cap_message(&e.message)
                         ),
                         MAX_EVENT_MESSAGE_CHARS + 512,
                     )
@@ -2331,10 +2896,10 @@ fn export_events_inner(events: &[&Event], format: ExportFormat) -> String {
             for e in events {
                 out.push_str(&format!(
                     "{},{},{},{},{},{}\n",
-                    csv_escape(&e.time),
+                    csv_escape_cap(&e.time, 256),
                     e.level.label(),
-                    csv_escape(&e.source),
-                    csv_escape(&e.provider),
+                    csv_escape_cap(&e.source, 4096),
+                    csv_escape_cap(&e.provider, 1024),
                     e.pid.map(|p| p.to_string()).unwrap_or_default(),
                     csv_escape(&e.message)
                 ));
@@ -2346,10 +2911,10 @@ fn export_events_inner(events: &[&Event], format: ExportFormat) -> String {
             for (i, e) in events.iter().enumerate() {
                 out.push_str(&format!(
                     "  {{\"time\": \"{}\", \"level\": \"{}\", \"source\": \"{}\", \"provider\": \"{}\", \"pid\": {}, \"message\": \"{}\"}}{}\n",
-                    json_escape(&e.time),
+                    json_escape_cap(&e.time, 256),
                     e.level.label(),
-                    json_escape(&e.source),
-                    json_escape(&e.provider),
+                    json_escape_cap(&e.source, 4096),
+                    json_escape_cap(&e.provider, 1024),
                     e.pid.map(|p| p.to_string()).unwrap_or_else(|| "null".into()),
                     json_escape(&e.message),
                     if i + 1 == events.len() { "" } else { "," }
@@ -2387,7 +2952,7 @@ pub fn request_clear_system_logs(source: &Source, confirmed: bool) -> Result<(),
          Use the platform retention tool instead (journalctl --vacuum-time, \
          Event Viewer channel policy, or log retention settings). \
          Clearing the in-memory view is available and safe.",
-        sanitize_terminal_text(&source.label, 128),
+        sanitize_terminal_text(&correlation::redact_capped(&source.label, 128), 128),
         source.kind.label()
     ))
 }
@@ -2450,12 +3015,26 @@ impl Permission {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuditEntry {
     pub seq: u64,
     pub action: String,
     pub detail: String,
     pub allowed: bool,
+}
+
+/// Redacted `Debug`: audit details are shape-only by
+/// construction, but a hand-built entry must not leak through
+/// a stray `{:?}` either.
+impl std::fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("seq", &self.seq)
+            .field("action_len", &self.action.len())
+            .field("detail_len", &self.detail.len())
+            .field("allowed", &self.allowed)
+            .finish()
+    }
 }
 
 /// Semantic API an agent (or the GUI) drives instead of scraping
@@ -2488,7 +3067,20 @@ pub struct AgentApi {
 }
 
 impl AgentApi {
+    fn dedupe_granted(granted: Vec<Permission>) -> Vec<Permission> {
+        // Bounded, duplicate-free grant list: `require` scans
+        // it on every call, and there are only five permissions.
+        let mut out: Vec<Permission> = Vec::new();
+        for perm in granted {
+            if !out.contains(&perm) {
+                out.push(perm);
+            }
+        }
+        out
+    }
+
     pub fn new(granted: Vec<Permission>) -> Self {
+        let granted = Self::dedupe_granted(granted);
         let (views, views_binding) = match default_views_path_checked() {
             Ok(Some(path)) => match load_views_strict(&path) {
                 Ok(views) => (views, ViewsBinding::Bound(path)),
@@ -2544,23 +3136,39 @@ impl AgentApi {
         mut sources: Vec<Source>,
         mut events: Vec<Event>,
     ) -> Self {
+        let granted = Self::dedupe_granted(granted);
         // Injected data is untrusted: cap counts and field sizes
         // so exports/redraws cannot be amplified by it.
         sources.truncate(512);
         for src in &mut sources {
-            src.id = sanitize_log_text(&src.id, 4096);
-            src.label = sanitize_log_text(&src.label, 512);
-            src.detail = sanitize_log_text(&src.detail, 4096);
-            src.note = sanitize_log_text(&src.note, 1024);
+            // Single-line: a newline-bearing label/detail/note
+            // previously survived sanitization and then made
+            // `list_sources` fail validation for the whole list.
+            src.id = clean_single_line(&src.id, 4096);
+            src.label = clean_single_line(&src.label, 512);
+            src.detail = clean_single_line(&src.detail, 4096);
+            src.note = clean_single_line(&src.note, 1024);
         }
         events.truncate(200_000);
         for e in &mut events {
-            e.time = sanitize_log_text(&e.time, 128);
-            e.source = sanitize_log_text(&e.source, 4096);
-            e.provider = sanitize_log_text(&e.provider, 1024);
+            e.time = clean_single_line(&e.time, 128);
+            e.source = clean_single_line(&e.source, 4096);
+            e.provider = clean_single_line(&e.provider, 1024);
             e.message = cap_message(&e.message);
-            e.raw = sanitize_log_text(&e.raw, MAX_EVENT_RAW_CHARS);
+            e.raw = cap_raw(&e.raw);
         }
+        // Bind injected events to their source when they agree
+        // on one, so `describe` cannot relabel them as another
+        // source. Mixed/empty stays unbound (describe refuses
+        // to name a source for unbound non-empty events).
+        let loaded_source = match events.first() {
+            Some(first)
+                if !first.source.is_empty() && events.iter().all(|e| e.source == first.source) =>
+            {
+                Some(first.source.clone())
+            }
+            _ => None,
+        };
         AgentApi {
             granted,
             audit: Vec::new(),
@@ -2570,7 +3178,7 @@ impl AgentApi {
             events,
             views: Vec::new(),
             views_binding: ViewsBinding::UnboundInjected,
-            loaded_source: None,
+            loaded_source,
         }
     }
 
@@ -2598,22 +3206,31 @@ impl AgentApi {
     }
 
     fn check_filter(&mut self, action: &str, filter: &Filter) -> Result<(), String> {
+        // Distinct terms, matching `compiled_terms`: counting
+        // raw occurrences rejected a 64-term query repeated
+        // twice that the direct filter API accepts.
+        let distinct_terms = if filter.query.len() > MAX_QUERY_LEN {
+            0
+        } else {
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for t in filter.query.split_whitespace() {
+                seen.insert(t.to_ascii_lowercase());
+                if seen.len() > 64 {
+                    break;
+                }
+            }
+            seen.len()
+        };
         let bad = if filter.query.len() > MAX_QUERY_LEN {
             Some(format!("query exceeds {MAX_QUERY_LEN} bytes"))
-        } else if filter.query.split_whitespace().count() > 64 {
+        } else if distinct_terms > 64 {
             Some("query exceeds 64 search terms".into())
-        } else if filter
-            .from_key
-            .zip(filter.to_key)
-            .is_some_and(|(from, to)| from > to)
-        {
-            Some("filter time window is inverted (from after to)".into())
-        } else if filter
-            .provider
-            .as_deref()
-            .is_some_and(|p| p.trim().is_empty())
-        {
-            Some("filter provider must not be empty".into())
+        } else if !filter.shape_ok() {
+            // Stray level bits, control/format characters in
+            // query/source/provider, oversized source/provider,
+            // empty provider, inverted window: one honest
+            // shape error (values are never echoed).
+            Some("invalid filter shape (levels, characters, field size, or time window)".into())
         } else if filter.source.as_deref().is_some_and(|src| {
             !self.sources.iter().any(|s| s.id == src) && self.loaded_source.as_deref() != Some(src)
         }) {
@@ -2721,9 +3338,11 @@ impl AgentApi {
             .iter()
             .map(|src| {
                 let mut src = src.clone();
-                src.label = sanitize_terminal_text(&src.label, 256);
-                src.detail = sanitize_terminal_text(&src.detail, 512);
-                src.note = sanitize_terminal_text(&src.note, 512);
+                src.label =
+                    sanitize_terminal_text(&correlation::redact_capped(&src.label, 256), 256);
+                src.detail =
+                    sanitize_terminal_text(&correlation::redact_capped(&src.detail, 512), 512);
+                src.note = sanitize_terminal_text(&correlation::redact_capped(&src.note, 512), 512);
                 src
             })
             .collect())
@@ -2834,6 +3453,10 @@ impl AgentApi {
     /// Always refused by the gate, even with the permission and
     /// confirmation; the attempt is audited either way.
     pub fn clear_system_logs(&mut self, source_id: &str, confirmed: bool) -> Result<(), String> {
+        // ReadLogs too, like export/clear_view: ClearSystemLogs
+        // alone was a source-existence oracle (unknown id vs
+        // gated refusal naming the source).
+        self.require(Permission::ReadLogs, "clear_system_logs")?;
         self.require(Permission::ClearSystemLogs, "clear_system_logs")?;
         let source = self.find_source_unique("clear_system_logs", source_id)?;
         let result = request_clear_system_logs(&source, confirmed);
@@ -3092,6 +3715,13 @@ impl AgentApi {
         }
         // Binding: loaded events must not be described as a
         // different source than the one they came from.
+        if self.loaded_source.is_none() && !self.events.is_empty() && !current_source.is_empty() {
+            // Unbound (mixed-source injected) events have no
+            // single source to name.
+            let msg = "loaded events are not bound to one source; refusing to relabel".to_string();
+            self.record("describe", msg.clone(), false);
+            return Err(msg);
+        }
         if let Some(loaded) = &self.loaded_source {
             if current_source != loaded {
                 let msg =
@@ -3363,11 +3993,25 @@ pub enum ThemeChoice {
 /// Collect argv as UTF-8 strings. `std::env::args()` panics on a
 /// non-UTF8 argument; a usage error is the honest refusal.
 pub fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
-    args.map(|a| {
-        a.into_string()
-            .map_err(|_| "argument is not valid UTF-8".to_string())
-    })
-    .collect()
+    // Bounded collection: argv is OS-bounded in practice, but
+    // this runs before `parse_args`' per-token caps, so an
+    // unbounded iterator must not be collected whole first.
+    let mut out: Vec<String> = Vec::new();
+    let mut total: usize = 0;
+    for a in args {
+        if out.len() >= 1024 {
+            return Err("too many arguments".into());
+        }
+        total = total.saturating_add(a.len());
+        if total > 256 * 1024 {
+            return Err("arguments are oversized in total".into());
+        }
+        out.push(
+            a.into_string()
+                .map_err(|_| "argument is not valid UTF-8".to_string())?,
+        );
+    }
+    Ok(out)
 }
 
 /// Refuse a render destination written through a symlink: the file
@@ -3376,6 +4020,16 @@ pub fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<
 pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err("render destination is empty".into());
+    }
+    // A control/format-bearing destination forges log lines
+    // wherever the path is later printed.
+    if path
+        .as_os_str()
+        .to_string_lossy()
+        .chars()
+        .any(|c| c.is_control() || is_format_spoof_char(c))
+    {
+        return Err("render destination contains control/format characters".into());
     }
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -3476,6 +4130,21 @@ fn validate_png_bytes(png: &[u8]) -> Result<(), String> {
     if png.len() < 33 || png[..8] != [137, 80, 78, 71, 13, 10, 26, 10] || &png[12..16] != b"IHDR" {
         return Err("refusing to write non-PNG render output".into());
     }
+    // IHDR is exactly 13 bytes with a valid bit-depth/colour
+    // combination and zero compression/filter methods.
+    if u32::from_be_bytes([png[8], png[9], png[10], png[11]]) != 13 {
+        return Err("refusing render PNG with malformed IHDR".into());
+    }
+    let (bit_depth, colour) = (png[24], png[25]);
+    let combo_ok = match colour {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        2 | 4 | 6 => matches!(bit_depth, 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        _ => false,
+    };
+    if !combo_ok || png[26] != 0 || png[27] != 0 || png[28] > 1 {
+        return Err("refusing render PNG with malformed IHDR".into());
+    }
     let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
     let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
     if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
@@ -3488,6 +4157,7 @@ fn validate_png_bytes(png: &[u8]) -> Result<(), String> {
     // exact IEND terminator (no trailing decoder-bomb data).
     let mut at = 8usize;
     let mut seen_idat = false;
+    let mut seen_ihdr = false;
     loop {
         if at + 12 > png.len() {
             return Err("refusing truncated render PNG".into());
@@ -3503,8 +4173,23 @@ fn validate_png_bytes(png: &[u8]) -> Result<(), String> {
         if crc32(&png[at + 4..end - 4]) != stored {
             return Err("refusing render PNG with bad chunk CRC".into());
         }
-        if kind == b"IDAT" {
+        // Chunk types are ASCII letters; IHDR appears exactly
+        // once (first, checked above), IDAT carries data, and
+        // IEND is empty.
+        if !kind.iter().all(|b| b.is_ascii_alphabetic()) {
+            return Err("refusing render PNG with malformed chunk type".into());
+        }
+        if kind == b"IHDR" {
+            if seen_ihdr || len != 13 {
+                return Err("refusing render PNG with duplicate/malformed IHDR".into());
+            }
+            seen_ihdr = true;
+        }
+        if kind == b"IDAT" && len > 0 {
             seen_idat = true;
+        }
+        if kind == b"IEND" && len != 0 {
+            return Err("refusing render PNG with non-empty IEND".into());
         }
         at = end;
         if kind == b"IEND" {
@@ -3601,54 +4286,33 @@ pub(crate) fn cap_audit_field(text: &str) -> String {
 
 /// Current Unix time in seconds (0 before epoch / on clock failure).
 pub fn now_unix_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    foundation::time::now_unix()
 }
 
 /// Age of a snapshot in seconds; `None` when unstamped (0) or future.
 pub fn snapshot_age_secs(captured_at: i64, now: i64) -> Option<i64> {
-    if captured_at <= 0 || now < captured_at {
-        None
-    } else {
-        Some(now - captured_at)
-    }
+    foundation::time::snapshot_age_secs(captured_at, now)
 }
 
 pub fn snapshot_is_stale(captured_at: i64, now: i64, max_age_secs: i64) -> bool {
-    match snapshot_age_secs(captured_at, now) {
-        Some(age) => age > max_age_secs.max(0),
-        None => true,
-    }
+    foundation::time::snapshot_is_stale(captured_at, now, max_age_secs)
 }
 
 /// Human freshness label, e.g. `captured 5s ago` / `stale (2m old)` /
 /// `capture time unknown`.
 pub fn freshness_label(captured_at: i64, now: i64, max_age_secs: i64) -> String {
-    match snapshot_age_secs(captured_at, now) {
-        None => "capture time unknown".to_string(),
-        Some(age) => {
-            let human = if age < 60 {
-                format!("{age}s")
-            } else if age < 3600 {
-                format!("{}m", age / 60)
-            } else {
-                format!("{}h", age / 3600)
-            };
-            if age > max_age_secs.max(0) {
-                format!("stale ({human} old)")
-            } else {
-                format!("captured {human} ago")
-            }
-        }
-    }
+    foundation::time::freshness_label(captured_at, now, max_age_secs)
 }
 
 /// Bounded read of a regular file (sysfs/proc/config): opens
 /// nonblocking on unix so a FIFO swap cannot hang us, refuses
 /// non-regular files, retains at most `cap` bytes.
 pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>> {
+    // A zero cap would pose as an empty file; an unbounded cap
+    // defeats the point. Both refuse.
+    if cap == 0 || cap > 64 * 1024 * 1024 {
+        return None;
+    }
     use std::io::Read as _;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -3679,13 +4343,25 @@ pub fn read_bounded_text(path: &std::path::Path, cap: usize) -> Option<String> {
 
 /// Output of a bounded subprocess run.
 #[allow(dead_code)]
-#[derive(Debug)]
 pub(crate) struct BoundedOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub status: std::process::ExitStatus,
     pub timed_out: bool,
     pub truncated: bool,
+}
+
+/// Redacted `Debug`: captured stdout/stderr is log content.
+impl std::fmt::Debug for BoundedOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundedOutput")
+            .field("stdout_len", &self.stdout.len())
+            .field("stderr_len", &self.stderr.len())
+            .field("status", &self.status)
+            .field("timed_out", &self.timed_out)
+            .field("truncated", &self.truncated)
+            .finish()
+    }
 }
 
 #[allow(dead_code)]
@@ -3750,6 +4426,20 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
     timeout: std::time::Duration,
     cap: usize,
 ) -> std::io::Result<BoundedOutput> {
+    // Refuse nonsense bounds up front: `Instant::now() +
+    // Duration::MAX` panics, and a huge cap is no cap. The cap
+    // applies per stream (stdout and stderr each).
+    if cap == 0 || cap > 64 * 1024 * 1024 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "capture cap out of range",
+        ));
+    }
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "timeout out of range")
+        })?;
     let mut cmd = std::process::Command::new(prog);
     cmd.args(args)
         .env_clear()
@@ -3787,7 +4477,6 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
         .stderr
         .take()
         .map(|p| drain_capped(p, cap, cap_exceeded.clone()));
-    let deadline = std::time::Instant::now() + timeout;
     let mut timed_out = false;
     let status = loop {
         match child.try_wait() {
@@ -3951,7 +4640,7 @@ mod chunk3_args_tests {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Args {
     pub theme: Option<ThemeChoice>,
     pub render: Option<String>,
@@ -3970,12 +4659,39 @@ pub struct Args {
     pub list_views: bool,
 }
 
+/// Redacted `Debug`: query/source/view/render/out values are
+/// user text and paths.
+impl std::fmt::Debug for Args {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Args")
+            .field("theme", &self.theme)
+            .field("render_len", &self.render.as_ref().map(|s| s.len()))
+            .field("once", &self.once)
+            .field("help", &self.help)
+            .field("sample", &self.sample)
+            .field("list_sources", &self.list_sources)
+            .field("source_len", &self.source.as_ref().map(|s| s.len()))
+            .field("query_len", &self.query.len())
+            .field("min_level", &self.min_level)
+            .field("export", &self.export)
+            .field("out_len", &self.out.as_ref().map(|s| s.len()))
+            .field("limit", &self.limit)
+            .field("locale", &self.locale)
+            .field("view_len", &self.view.as_ref().map(|s| s.len()))
+            .field("list_views", &self.list_views)
+            .finish()
+    }
+}
+
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
-    match s.to_ascii_lowercase().as_str() {
-        "light" => Some(ThemeChoice::Light),
-        "dark" => Some(ThemeChoice::Dark),
-        "glass" => Some(ThemeChoice::Glass),
-        _ => None,
+    if s.eq_ignore_ascii_case("light") {
+        Some(ThemeChoice::Light)
+    } else if s.eq_ignore_ascii_case("dark") {
+        Some(ThemeChoice::Dark)
+    } else if s.eq_ignore_ascii_case("glass") {
+        Some(ThemeChoice::Glass)
+    } else {
+        None
     }
 }
 
@@ -4142,6 +4858,10 @@ pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
     if a.out.is_some() && !a.once {
         return Err("--out requires --once".into());
     }
+    if a.export.is_some() && !a.once {
+        // Plain GUI mode silently ignored --export before.
+        return Err("--export requires --once".into());
+    }
     if a.help || a.list_sources || a.list_views {
         // List/help modes apply no filter/source/view/theme flags.
         for flag in [
@@ -4238,31 +4958,11 @@ never truncated.
 // ---------- PNG writer (stored zlib blocks, no dependencies) ----------
 
 fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
+    foundation::checksum::crc32(data)
 }
 
 fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for chunk in data.chunks(5552) {
-        for &x in chunk {
-            a += x as u32;
-            b += a;
-        }
-        a %= 65_521;
-        b %= 65_521;
-    }
-    (b << 16) | a
+    foundation::checksum::adler32(data)
 }
 
 fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -4291,7 +4991,9 @@ fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
     // Hostile dimensions must not overflow capacity arithmetic or
     // OOM: refuse oversized frames with an empty encoding.
-    if width == 0 || height == 0 {
+    // Same dimension caps the render validator enforces: the
+    // encoder must not mint a PNG its own writer then refuses.
+    if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
         return Vec::new();
     }
     let (w, h) = (width as usize, height as usize);
@@ -4307,7 +5009,9 @@ pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
     if pixels.len() != w.checked_mul(h).unwrap_or(usize::MAX) {
         return Vec::new();
     }
-    if raw_len > 64 * 1024 * 1024 {
+    // Reserve room for zlib stored-block + chunk overhead so
+    // the finished PNG stays within the validator's 64 MiB cap.
+    if raw_len > 64 * 1024 * 1024 - 1024 * 1024 {
         return Vec::new();
     }
     let mut raw = Vec::with_capacity(raw_len);
@@ -5926,5 +6630,466 @@ mod event7_tests {
         let report = crate::correlation::timeline_report(&[], 0);
         assert!(!report.truncated);
         assert_eq!(report.dropped_events, 0);
+    }
+}
+
+#[cfg(test)]
+mod filter_depth_tests {
+    use super::*;
+
+    fn ev(message: &str) -> Event {
+        Event {
+            id: 1,
+            time: String::new(),
+            sort_key: 1_700_000_000,
+            level: Level::Info,
+            source: "journal".into(),
+            provider: "svc".into(),
+            pid: None,
+            message: message.into(),
+            raw: String::new(),
+        }
+    }
+
+    #[test]
+    fn over_limit_query_fails_closed_not_widened() {
+        // 64 distinct terms all present: matches. A 65th term the
+        // event lacks must exclude it — dropping the term past
+        // the cap used to widen the filter into a match.
+        let terms: Vec<String> = (0..64).map(|i| format!("term{i}")).collect();
+        let event = ev(&terms.join(" "));
+        let at_cap = Filter {
+            query: terms.join(" "),
+            ..Default::default()
+        };
+        assert!(at_cap.matches(&event));
+        let over_cap = Filter {
+            query: format!("{} absentterm", terms.join(" ")),
+            ..Default::default()
+        };
+        assert!(!over_cap.matches(&event));
+        assert!(query_events(std::slice::from_ref(&event), &over_cap).is_empty());
+        // Duplicate occurrences past 64 are still 64 distinct.
+        let dupes = Filter {
+            query: format!("{} {}", terms.join(" "), terms.join(" ")),
+            ..Default::default()
+        };
+        assert!(dupes.matches(&event));
+        // Over the byte cap: no match, even for a present term.
+        let long = Filter {
+            query: format!("term0 {}", "x".repeat(MAX_QUERY_LEN)),
+            ..Default::default()
+        };
+        assert!(!long.matches(&event));
+        assert!(query_events(std::slice::from_ref(&event), &long).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod depth2_section_a_tests {
+    use super::*;
+
+    fn ev(message: &str) -> Event {
+        Event {
+            id: 1,
+            time: "2026-12-15 21:33:33".into(),
+            sort_key: 1_797_370_413,
+            level: Level::Error,
+            source: "file:/var/log/auth.log".into(),
+            provider: "sshd".into(),
+            pid: Some(9),
+            message: message.into(),
+            raw: message.into(),
+        }
+    }
+
+    #[test]
+    fn debug_output_redacts_log_text_and_paths() {
+        let secret = "hunter2-secret-value";
+        let mut e = ev(secret);
+        e.provider = secret.into();
+        e.source = format!("file:/home/{secret}/auth.log");
+        let dbg = format!("{e:?}");
+        assert!(!dbg.contains(secret), "{dbg}");
+        assert!(dbg.contains("message_len"), "{dbg}");
+        let src = Source {
+            id: format!("file:/home/{secret}/auth.log"),
+            label: secret.into(),
+            kind: SourceKind::LogFile,
+            detail: format!("/home/{secret}/auth.log"),
+            available: true,
+            note: secret.into(),
+        };
+        assert!(!format!("{src:?}").contains(secret));
+        let filter = Filter {
+            query: secret.into(),
+            provider: Some(secret.into()),
+            ..Default::default()
+        };
+        assert!(!format!("{filter:?}").contains(secret));
+        let args = Args {
+            query: secret.into(),
+            source: Some(secret.into()),
+            ..Default::default()
+        };
+        assert!(!format!("{args:?}").contains(secret));
+        let entry = AuditEntry {
+            seq: 1,
+            action: secret.into(),
+            detail: secret.into(),
+            allowed: false,
+        };
+        assert!(!format!("{entry:?}").contains(secret));
+    }
+
+    #[test]
+    fn infer_level_phrase_boundaries_and_plurals() {
+        // Embedded phrases mint nothing.
+        assert_eq!(infer_level("could nothing be done"), Level::Info);
+        assert_eq!(infer_level("timed output flushed"), Level::Info);
+        assert_eq!(infer_level("forewarn: all good"), Level::Info);
+        assert_eq!(infer_level("kernel panicky feeling"), Level::Info);
+        // Embedded negation does not suppress a real severity.
+        assert_eq!(infer_level("casino errors mounting"), Level::Error);
+        // Real phrases/plurals still count.
+        assert_eq!(infer_level("could not open file"), Level::Error);
+        assert_eq!(infer_level("errors and failures"), Level::Error);
+        assert_eq!(infer_level("warnings issued"), Level::Warn);
+        assert_eq!(infer_level("warn:disk slow"), Level::Warn);
+        assert_eq!(infer_level("no errors found"), Level::Info);
+    }
+
+    #[test]
+    fn pseudo_fs_relative_paths_refused() {
+        assert!(is_pseudo_fs_path(Path::new("/proc/self/environ")));
+        assert!(is_pseudo_fs_path(Path::new("proc/self/environ")));
+        assert!(is_pseudo_fs_path(Path::new("./dev/stdin")));
+        assert!(is_pseudo_fs_path(Path::new("a/../../sys/kernel")));
+        assert!(!is_pseudo_fs_path(Path::new("/var/log/syslog")));
+        assert!(!is_pseudo_fs_path(Path::new("/home/user/proc/app.log")));
+    }
+
+    #[test]
+    fn discovery_skips_control_bearing_names() {
+        let dir = std::env::temp_dir().join(format!("crabby-ev-depth2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("good.log"), "x\n").unwrap();
+        std::fs::write(dir.join("bad\nname.log"), "x\n").unwrap();
+        std::fs::write(dir.join("evil\u{202e}name.log"), "x\n").unwrap();
+        let sources = discover_log_files(&dir);
+        assert_eq!(sources.len(), 1, "{sources:?}");
+        assert!(validate_source(&sources[0]).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crabby_source_outside_roots_fails_validation() {
+        let s = Source {
+            id: "crabby:/etc/cron.log".into(),
+            label: "Crabby \u{b7} cron.log".into(),
+            kind: SourceKind::CrabbyLog,
+            detail: "/etc/cron.log".into(),
+            available: true,
+            note: String::new(),
+        };
+        assert!(validate_source(&s).is_err());
+    }
+
+    #[test]
+    fn journal_invalid_provider_pid_and_clamp_marked() {
+        let line = r#"{"MESSAGE":"hi","_SYSTEMD_UNIT":42,"SYSLOG_IDENTIFIER":"sshd","_PID":"bogus","SYSLOG_PID":"77","__REALTIME_TIMESTAMP":"999999999999999999"}"#;
+        let events = parse_journal_json(line, "journal");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].provider, "sshd");
+        assert_eq!(events[0].pid, Some(77));
+        assert!(
+            events[0].message.contains("[invalid provider]"),
+            "{}",
+            events[0].message
+        );
+        assert!(
+            events[0].message.contains("[invalid pid]"),
+            "{}",
+            events[0].message
+        );
+        assert!(
+            events[0].message.contains("[timestamp clamped]"),
+            "{}",
+            events[0].message
+        );
+        // Multi-line provider cannot forge UI lines.
+        let line = "{\"MESSAGE\":\"hi\",\"_SYSTEMD_UNIT\":\"sshd\\n[SELECTED]\"}";
+        let events = parse_journal_json(line, "journal");
+        assert!(
+            !events[0].provider.contains('\n'),
+            "{:?}",
+            events[0].provider
+        );
+        // Whitespace-only MESSAGE and invalid source ids mint nothing.
+        assert!(parse_journal_json(r#"{"MESSAGE":"   "}"#, "journal").is_empty());
+        assert!(parse_journal_json(r#"{"MESSAGE":"hi"}"#, "bad\u{1b}id").is_empty());
+        assert!(parse_log_text("hello\n", &"x".repeat(5000)).is_empty());
+        assert!(parse_dmesg("[1.0] hi\n", "").is_empty());
+    }
+
+    #[test]
+    fn journal_long_message_and_raw_truncation_marked() {
+        let msg = "x".repeat(100_000);
+        let line = format!("{{\"MESSAGE\":\"{msg}\"}}");
+        let events = parse_journal_json(&line, "journal");
+        assert_eq!(events.len(), 1);
+        assert!(events[0].message.contains("[truncated]"));
+        assert!(events[0].message.chars().count() <= MAX_EVENT_MESSAGE_CHARS);
+        assert!(events[0].raw.contains("[truncated]"));
+        assert!(events[0].raw.chars().count() <= MAX_EVENT_RAW_CHARS);
+    }
+
+    #[test]
+    fn naive_iso_mints_no_epoch_and_provider_shape() {
+        let naive = parse_syslog_line("2026-12-15T21:33:33 myhost sshd[9]: Accepted", "file:/x", 7);
+        assert_eq!(naive.provider, "sshd");
+        assert_eq!(naive.time, "2026-12-15 21:33:33");
+        assert_eq!(naive.sort_key, 7, "naive wall clock is not UTC epoch");
+        let zoned = parse_syslog_line(
+            "2026-12-15T21:33:33Z myhost sshd[9]: Accepted",
+            "file:/x",
+            7,
+        );
+        assert_eq!(zoned.sort_key, 1_797_370_413);
+        for bad in ["../etc: hi", ".hidden: hi", "a//b: hi", "unit.: hi"] {
+            let e = parse_syslog_line(&format!("Dec 15 21:33:33 myhost {bad}"), "file:/x", 0);
+            assert!(e.provider.is_empty(), "{bad} -> {:?}", e.provider);
+        }
+    }
+
+    #[test]
+    fn dmesg_stamp_grammar_strict() {
+        let events = parse_dmesg(
+            "[123.456789] usb ready\n[foo] not a stamp\n[000123.4] leading zeros\n[123.] trailing dot\n[Tue Dec 15 21:33:33 2026] thermal\n[Mon Dec 15 21:33:33 2026] wrong weekday\n[Sat Feb 30 21:33:33 2026] impossible date\n",
+            "dmesg",
+        );
+        assert_eq!(events.len(), 7);
+        assert_eq!(events[0].time, "+123.5s since boot");
+        assert_eq!(events[0].message, "usb ready");
+        for e in &events[1..4] {
+            assert!(e.time.is_empty(), "{e:?}");
+            assert!(e.message.starts_with('['), "{}", e.message);
+        }
+        assert_eq!(events[4].message, "thermal");
+        assert!(!events[4].time.is_empty());
+        for e in &events[5..] {
+            assert!(e.time.is_empty(), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn filter_shape_fail_closed_and_agent_distinct_terms() {
+        let event = ev("alpha beta");
+        let stray_bits = Filter {
+            levels: LevelSet(0xff),
+            ..Default::default()
+        };
+        assert!(!stray_bits.matches(&event));
+        let control_query = Filter {
+            query: "alpha\u{1b}[2J".into(),
+            ..Default::default()
+        };
+        assert!(!control_query.matches(&event));
+        let empty_provider = Filter {
+            provider: Some("  ".into()),
+            ..Default::default()
+        };
+        assert!(!empty_provider.matches(&event));
+        // Agent check_filter counts distinct terms like matches().
+        let mut api = AgentApi::with_data(
+            vec![Permission::ReadLogs],
+            vec![sample_source()],
+            sample_events(),
+        );
+        let terms: Vec<String> = (0..64).map(|i| format!("term{i}")).collect();
+        let dupes = Filter {
+            query: format!("{} {}", terms.join(" "), terms.join(" ")),
+            ..Default::default()
+        };
+        assert!(api.query(&dupes, 5).is_ok());
+        assert!(api.query(&stray_bits, 5).is_err());
+    }
+
+    #[test]
+    fn export_field_truncation_marked_and_capped() {
+        let mut e = ev(&"x".repeat(100_000));
+        e.provider = "p".repeat(5_000);
+        e.source = "s".repeat(9_000);
+        e.time = "t".repeat(1_000);
+        for fmt in [ExportFormat::Text, ExportFormat::Csv, ExportFormat::Json] {
+            let out = export_events(&[&e], fmt);
+            assert!(out.contains("[truncated]"), "{fmt:?}");
+            assert!(out.len() <= MAX_EXPORT_BYTES, "{fmt:?} {}", out.len());
+        }
+        let csv = export_events(&[&e], ExportFormat::Csv);
+        // Provider/source/time caps keep the row bounded well
+        // under the old 4x64KiB field expansion.
+        assert!(csv.len() < 80_000, "{}", csv.len());
+    }
+
+    #[test]
+    fn agent_clear_system_needs_read_and_describe_binding() {
+        // ClearSystemLogs alone: no source-existence oracle.
+        let mut api = AgentApi::with_data(
+            vec![Permission::ClearSystemLogs],
+            vec![sample_source()],
+            sample_events(),
+        );
+        let err = api.clear_system_logs("sample", true).unwrap_err();
+        assert!(err.contains("read_logs"), "{err}");
+        // Injected uniform-source events are bound to that source.
+        let mut api = AgentApi::with_data(
+            vec![Permission::ReadLogs],
+            vec![sample_source()],
+            sample_events(),
+        );
+        assert!(api.describe(&Filter::default(), "sample").is_ok());
+        // Mixed-source injected events refuse a source label.
+        let mut mixed = sample_events();
+        mixed[0].source = "journal".into();
+        let mut api = AgentApi::with_data(vec![Permission::ReadLogs], vec![sample_source()], mixed);
+        assert!(api.describe(&Filter::default(), "sample").is_err());
+    }
+
+    #[test]
+    fn cli_export_requires_once_and_arg_caps() {
+        let parse = |v: &[&str]| {
+            parse_args(
+                v.iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            )
+        };
+        assert!(parse(&["--export", "csv"]).is_err());
+        assert!(parse(&["--once", "--export", "csv"]).is_ok());
+        let many: Vec<std::ffi::OsString> = (0..2000)
+            .map(|_| std::ffi::OsString::from("--once"))
+            .collect();
+        assert!(utf8_args(many.into_iter()).is_err());
+        assert_eq!(Level::parse(&"x".repeat(100_000)), None);
+        assert_eq!(ExportFormat::parse(" JSON "), Some(ExportFormat::Json));
+        assert_eq!(parse_theme("GLASS"), Some(ThemeChoice::Glass));
+    }
+
+    #[test]
+    fn png_grammar_and_encoder_caps() {
+        assert!(encode_png_argb(&vec![0xff00_0000; 20_000], 20_000, 1).is_empty());
+        let png = encode_png_argb(&[0xff00_0000], 1, 1);
+        assert!(validate_png_bytes(&png).is_ok());
+        // Corrupt IHDR colour type (CRC fixed up by re-encoding
+        // is not possible here, so CRC failure also refuses;
+        // either way the bytes must not validate).
+        let mut bad = png.clone();
+        bad[25] = 99;
+        assert!(validate_png_bytes(&bad).is_err());
+        // Empty IDAT / non-empty IEND shapes refuse.
+        let mut bad = png.clone();
+        let idat_len_at = 33;
+        bad[idat_len_at..idat_len_at + 4].copy_from_slice(&0u32.to_be_bytes());
+        assert!(validate_png_bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn bounded_read_and_cmd_caps_and_epoch_clamp() {
+        assert!(read_bounded_bytes(Path::new("/etc/hostname"), 0).is_none());
+        assert!(read_bounded_bytes(Path::new("/etc/hostname"), usize::MAX).is_none());
+        assert!(run_bounded_cmd("true", &[] as &[&str], std::time::Duration::MAX, 1024).is_err());
+        assert!(
+            run_bounded_cmd("true", &[] as &[&str], std::time::Duration::from_secs(1), 0).is_err()
+        );
+        assert_eq!(format_epoch_utc(i64::MAX), "9999-12-31 23:59:59 UTC");
+        assert_eq!(format_epoch_utc(i64::MIN), "0000-01-01 00:00:00 UTC");
+        // Bounded scan: control flood returns promptly, shorter.
+        let flood = "\u{1b}".repeat(1_000_000) + "x";
+        assert_eq!(sanitize_terminal_text(&flood, 8), "");
+    }
+
+    #[test]
+    fn load_log_file_rejects_bad_source_id() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-ev-depth2-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.log");
+        std::fs::write(&path, "hello\n").unwrap();
+        assert!(load_log_file(&path, "bad\u{202e}id", 10).is_err());
+        assert_eq!(load_log_file(&path, "file:app.log", 10).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn huge_syslog_and_dmesg_messages_cap_without_full_clone() {
+        let huge = "x".repeat(500_000);
+        let e = parse_syslog_line(
+            &format!("Dec 15 21:33:33 myhost sshd[1934]: {huge}"),
+            "file:/x",
+            0,
+        );
+        assert_eq!(e.provider, "sshd");
+        assert!(e.message.chars().count() <= MAX_EVENT_MESSAGE_CHARS);
+        assert!(
+            e.message.ends_with("[truncated]"),
+            "{}",
+            &e.message[e.message.len() - 32..]
+        );
+        // Non-provider fallback line: same cap.
+        let e = parse_syslog_line(&huge, "file:/x", 1);
+        assert!(e.message.chars().count() <= MAX_EVENT_MESSAGE_CHARS);
+        assert!(e.message.ends_with("[truncated]"));
+        // dmesg message: same cap.
+        let events = parse_dmesg(&format!("[  123.456789] {huge}"), "dmesg");
+        assert_eq!(events.len(), 1);
+        assert!(events[0].message.chars().count() <= MAX_EVENT_MESSAGE_CHARS);
+        assert!(events[0].message.ends_with("[truncated]"));
+        // Unicode-space padding after the provider colon is
+        // still trimmed, not retained as the message.
+        let e = parse_syslog_line(
+            "Dec 15 21:33:33 myhost unit:\u{a0}hello",
+            "file:/x",
+            2,
+        );
+        assert_eq!(e.message, "hello");
+    }
+
+    #[test]
+    fn provider_message_trailing_whitespace_padding_not_truncated() {
+        // Content exactly at the cap, padded past it with NBSP
+        // inside the provider token (no space/tab): the padding
+        // is trimmed, so the full content fits with no marker.
+        let content = "x".repeat(MAX_EVENT_MESSAGE_CHARS);
+        let padding = "\u{a0}".repeat(100);
+        let e = parse_syslog_line(
+            &format!("Dec 15 21:33:33 myhost unit:{content}{padding}"),
+            "file:/x",
+            0,
+        );
+        assert_eq!(e.provider, "unit");
+        assert_eq!(e.message, content);
+        // Near-cap content followed by a space and NBSP padding:
+        // same, the padding after the token is trimmed too.
+        let content = "y".repeat(MAX_EVENT_MESSAGE_CHARS - 6);
+        let e = parse_syslog_line(
+            &format!("Dec 15 21:33:33 myhost unit:{content} {padding}"),
+            "file:/x",
+            1,
+        );
+        assert_eq!(e.provider, "unit");
+        assert_eq!(e.message, content);
+        // Internal trailing whitespace before real following
+        // content is preserved; only the final padding is cut.
+        let e = parse_syslog_line(
+            "Dec 15 21:33:33 myhost unit:abc\u{a0}\u{a0} tail\u{a0}\u{a0}",
+            "file:/x",
+            2,
+        );
+        assert_eq!(e.provider, "unit");
+        assert_eq!(e.message, "abc\u{a0}\u{a0} tail");
     }
 }

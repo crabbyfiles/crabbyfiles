@@ -33,6 +33,33 @@ use platform::{Event, MouseButton, Window};
 /// Env var that opts in. Default (unset/`0`) is off.
 pub const ENV_ENABLE: &str = "CRABBY_SHELL_LAYER_TASKBAR";
 
+/// Widest logical taskbar accepted from a compositor
+/// configure. Matches the platform presentation planner's
+/// plausibility cap, so a size accepted here is never
+/// rejected there after the shell has rendered it.
+pub const MAX_LOGICAL_WIDTH: u32 = 16_384;
+/// Tallest logical taskbar accepted. The requested bar
+/// height is clamped to 24..=240 at create/reconfigure, so
+/// a configure more than twice that is not a taskbar strip:
+/// accepting it made the shell allocate a strip framebuffer
+/// of `device_width * min(height * scale, 32768)` pixels
+/// (hundreds of MiB for a buggy/hostile configure) before
+/// the platform planner ever got to refuse the size.
+pub const MAX_LOGICAL_HEIGHT: u32 = 480;
+/// Largest device-pixel strip the shell will render. Each
+/// axis is already capped at 32768 by the platform planner,
+/// but the product was not: 32768x32768 is a 4 GiB buffer.
+pub const MAX_DEVICE_PIXELS: u64 = 32 * 1024 * 1024;
+
+/// A configure size the shell may store and render. Zero is
+/// refused rather than collapsed to 1x1: in layer-shell a
+/// zero dimension means "client chooses", and the honest
+/// client choice here is to keep the previous size (or stay
+/// unconfigured) instead of shrinking the bar to a pixel.
+fn plausible_logical(width: u32, height: u32) -> bool {
+    (1..=MAX_LOGICAL_WIDTH).contains(&width) && (1..=MAX_LOGICAL_HEIGHT).contains(&height)
+}
+
 /// Decide whether layer-taskbar driving was requested.
 /// `Ok(true)` only for an explicit opt-in on the Wayland
 /// backend; `Err(reason)` for an opt-in that cannot be
@@ -123,14 +150,33 @@ impl TaskbarLayer {
             return None;
         }
         let logical = self.logical?;
+        // Forged logical state gets the same gate on_event
+        // enforces, plus a total-pixel budget: the caller
+        // allocates width*height pixels from this answer.
+        if !plausible_logical(logical.0, logical.1) {
+            return None;
+        }
         let scale_120 = ((self.scale * 120.0).round() as u32).max(1);
-        Some(expected_device_size(logical, scale_120))
+        let device = expected_device_size(logical, scale_120);
+        if u64::from(device.0) * u64::from(device.1) > MAX_DEVICE_PIXELS {
+            return None;
+        }
+        Some(device)
     }
 
     /// Logical width to render the shell frame at (the layer
     /// spans the output, which may differ from the toplevel).
+    /// A closed surface or implausible stored width falls
+    /// back instead of driving click/render geometry.
     pub fn render_width(&self, fallback: u32) -> u32 {
-        self.logical.map(|(w, _)| w).unwrap_or(fallback).max(1)
+        let stored = if self.closed {
+            None
+        } else {
+            self.logical
+                .filter(|&(w, h)| plausible_logical(w, h))
+                .map(|(w, _)| w)
+        };
+        stored.unwrap_or(fallback).clamp(1, MAX_LOGICAL_WIDTH)
     }
 
     /// Fold one layer event into state and say what the shell
@@ -145,7 +191,13 @@ impl TaskbarLayer {
         let y_off = (shell_h - bar_h).max(0.0);
         match event {
             Event::Resize { width, height } => {
-                self.logical = Some((width.max(1), height.max(1)));
+                // Refuse implausible configures and keep the
+                // previous size; never clamp a hostile size
+                // into a renderable-looking one.
+                if !plausible_logical(width, height) {
+                    return TaskbarAction::Ignored;
+                }
+                self.logical = Some((width, height));
                 TaskbarAction::Redraw
             }
             Event::ScaleChanged { scale } => {
@@ -377,5 +429,118 @@ mod proof22_tests {
             };
             assert_eq!(layer.device_size(), None, "scale {scale} closed {closed}");
         }
+    }
+}
+
+#[cfg(test)]
+mod chief2241_tests {
+    use super::*;
+
+    fn layer(logical: Option<(u32, u32)>, scale: f32) -> TaskbarLayer {
+        TaskbarLayer {
+            id: 7,
+            requested_h: 56,
+            logical,
+            scale,
+            closed: false,
+        }
+    }
+
+    #[test]
+    fn implausible_configure_refused_previous_size_kept() {
+        let mut l = layer(Some((1920, 56)), 1.0);
+        // A configure far taller than any requested bar
+        // (24..=240) previously drove a strip allocation of
+        // 1920 * 32768 pixels in the shell loop.
+        for (w, h) in [
+            (1920, 100_000),
+            (1920, MAX_LOGICAL_HEIGHT + 1),
+            (MAX_LOGICAL_WIDTH + 1, 56),
+            (u32::MAX, u32::MAX),
+            (0, 56),
+            (1920, 0),
+            (0, 0),
+        ] {
+            assert_eq!(
+                l.on_event(
+                    Event::Resize {
+                        width: w,
+                        height: h
+                    },
+                    800.0,
+                    56.0
+                ),
+                TaskbarAction::Ignored,
+                "{w}x{h}"
+            );
+            assert_eq!(l.logical, Some((1920, 56)), "{w}x{h} replaced size");
+        }
+        // Boundary sizes still configure normally.
+        assert_eq!(
+            l.on_event(
+                Event::Resize {
+                    width: MAX_LOGICAL_WIDTH,
+                    height: MAX_LOGICAL_HEIGHT
+                },
+                800.0,
+                56.0
+            ),
+            TaskbarAction::Redraw
+        );
+        assert_eq!(l.logical, Some((MAX_LOGICAL_WIDTH, MAX_LOGICAL_HEIGHT)));
+        // A hostile first configure leaves the layer honestly
+        // unconfigured instead of 1x1 or gigantic.
+        let mut fresh = layer(None, 1.0);
+        assert_eq!(
+            fresh.on_event(
+                Event::Resize {
+                    width: 1920,
+                    height: 100_000
+                },
+                800.0,
+                56.0
+            ),
+            TaskbarAction::Ignored
+        );
+        assert_eq!(fresh.logical, None);
+        assert_eq!(fresh.device_size(), None);
+        assert_eq!(fresh.render_width(1280), 1280);
+    }
+
+    #[test]
+    fn forged_logical_and_pixel_budget_gate_device_size() {
+        for logical in [(1920, 100_000), (16_384, 16_384), (0, 56), (1920, 0)] {
+            assert_eq!(layer(Some(logical), 1.0).device_size(), None, "{logical:?}");
+        }
+        // Widest/tallest plausible bar at 200% fits the budget.
+        assert_eq!(
+            layer(Some((MAX_LOGICAL_WIDTH, MAX_LOGICAL_HEIGHT)), 2.0).device_size(),
+            Some((32_768, 960))
+        );
+        // Same bar at a higher scale would exceed the total
+        // pixel budget even though each axis is capped.
+        assert_eq!(
+            layer(Some((MAX_LOGICAL_WIDTH, MAX_LOGICAL_HEIGHT)), 2.25).device_size(),
+            None
+        );
+        // Ordinary bars are unaffected.
+        assert_eq!(
+            layer(Some((1920, 56)), 1.25).device_size(),
+            Some((2400, 70))
+        );
+    }
+
+    #[test]
+    fn render_width_falls_back_when_closed_or_implausible() {
+        let mut closed = layer(Some((1920, 56)), 1.0);
+        closed.closed = true;
+        assert_eq!(closed.render_width(1280), 1280);
+        assert_eq!(layer(Some((u32::MAX, 56)), 1.0).render_width(1280), 1280);
+        assert_eq!(layer(Some((1920, 100_000)), 1.0).render_width(1280), 1280);
+        assert_eq!(layer(Some((1920, 56)), 1.0).render_width(1280), 1920);
+        // Even a forged fallback cannot widen render geometry
+        // past the planner's cap.
+        assert_eq!(layer(None, 1.0).render_width(u32::MAX), MAX_LOGICAL_WIDTH);
+        assert_eq!(layer(None, 1.0).render_width(0), 1);
     }
 }

@@ -64,7 +64,7 @@ impl Run {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ParaStyle {
     Normal,
     Title,
@@ -121,7 +121,7 @@ impl ParaStyle {
     ];
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Align {
     Left,
     Center,
@@ -140,7 +140,7 @@ impl Align {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ListKind {
     None,
     Bullet,
@@ -1613,7 +1613,22 @@ impl Document {
     }
     pub fn to_markdown(&self) -> String {
         let mut out = String::new();
-        for (i, block) in self.blocks.iter().enumerate() {
+        // Numbered-list counters per level in one pass
+        // instead of `list_number(i)` rescanning every
+        // preceding block per numbered paragraph (quadratic
+        // on a long list). A numbered block at level l
+        // resets shallower counters, increments its own and
+        // leaves deeper ones; any other block resets all --
+        // exactly `list_number`'s restart rule.
+        let mut counters = [0usize; 256];
+        for block in &self.blocks {
+            match block {
+                Block::Para(p) if p.list == ListKind::Numbered => {
+                    counters[..usize::from(p.level)].fill(0);
+                    counters[usize::from(p.level)] += 1;
+                }
+                _ => counters.fill(0),
+            }
             match block {
                 Block::Para(p) => {
                     let prefix = match (p.style, p.list) {
@@ -1623,7 +1638,7 @@ impl Document {
                         (ParaStyle::Quote, _) => "> ",
                         (_, ListKind::Bullet) => "- ",
                         (_, ListKind::Numbered) => {
-                            out.push_str(&format!("{}. ", self.list_number(i).unwrap_or(1)));
+                            out.push_str(&format!("{}. ", counters[usize::from(p.level)].max(1)));
                             ""
                         }
                         _ => "",
@@ -1728,6 +1743,12 @@ impl Document {
         fn bad(what: &str) -> String {
             format!("malformed CRABDOC document: {what}")
         }
+        // Input/count caps mirroring import: a minimal para
+        // record is ~30 bytes, so an uncapped reader turned a
+        // small file into millions of blocks/runs.
+        if s.len() > 64 * 1024 * 1024 {
+            return Err(bad("document over the 64 MiB own-format cap"));
+        }
         // Raw CR is never canonical (the writer escapes it and
         // terminates records with LF only).
         if s.contains('\r') {
@@ -1744,6 +1765,8 @@ impl Document {
         // its `row` records; any other record (or EOF) before
         // they all arrive is a shape mismatch.
         let mut pending_table: Option<(usize, usize)> = None;
+        let mut total_runs = 0usize;
+        let mut total_table_cells = 0usize;
         for line in lines {
             if !own_line_ok(line) {
                 return Err(bad("bad escape or raw control character"));
@@ -1809,9 +1832,16 @@ impl Document {
                     p.level = level;
                     p.space_after_pt = space_after_pt;
                     p.field = field;
+                    if doc.blocks.len() >= 200_000 {
+                        return Err(bad("more than 200000 blocks"));
+                    }
                     doc.blocks.push(Block::Para(p));
                 }
                 "run" => {
+                    total_runs += 1;
+                    if total_runs > 1_000_000 {
+                        return Err(bad("more than 1000000 runs"));
+                    }
                     if f.len() != 9 {
                         return Err(bad("run record"));
                     }
@@ -1849,6 +1879,13 @@ impl Document {
                         .ok_or_else(|| bad("table column count"))?;
                     if rows.checked_mul(cols).is_none_or(|n| n > 1_000_000) {
                         return Err(bad("table shape too large"));
+                    }
+                    total_table_cells += rows * cols;
+                    if total_table_cells > 1_000_000 {
+                        return Err(bad("more than 1000000 table cells in one document"));
+                    }
+                    if doc.blocks.len() >= 200_000 {
+                        return Err(bad("more than 200000 blocks"));
                     }
                     let header_row = own_flag(&f[3]).ok_or_else(|| bad("table header flag"))?;
                     let repeat_header = match f.get(4) {
@@ -2190,6 +2227,16 @@ mod tests {
         assert_eq!(back.blocks.len(), doc.blocks.len());
         assert_eq!(back.plain_text(), doc.plain_text());
         assert!(Document::from_own_format("nope").is_err());
+        // Count caps: 200,001 minimal para records refuse
+        // instead of materialising millions of blocks.
+        let para = "para|Normal|Left|none|0|6.0|\n";
+        let many = format!("CRABDOC 1\ntitle|D\n{}", para.repeat(200_001));
+        assert!(Document::from_own_format(&many).is_err());
+        let at_cap = format!("CRABDOC 1\ntitle|D\n{}", para.repeat(200_000));
+        assert_eq!(
+            Document::from_own_format(&at_cap).unwrap().blocks.len(),
+            200_000
+        );
     }
 
     #[test]
@@ -2494,5 +2541,47 @@ mod tests {
         let pages: usize = doc.para(0).unwrap().text().parse().unwrap();
         assert!(pages >= 2, "{pages}");
         assert!(!doc.insert_page_field(0, FieldKind::TocTitle));
+    }
+
+    #[test]
+    fn chief0641_markdown_numbering_levels_match_list_number() {
+        // Deeper items restart shallower counters (b is 1
+        // again) and a shallower item does not restart
+        // deeper ones (b1 continues a1/a2); a plain
+        // paragraph resets everything. Markdown numbers
+        // must equal `list_number` at every block.
+        let mut doc = Document::new("t");
+        let num = |s: &str, level: u8| {
+            let mut p = Paragraph::new(s);
+            p.list = ListKind::Numbered;
+            p.level = level;
+            Block::Para(p)
+        };
+        doc.blocks = vec![
+            num("a", 0),
+            num("a1", 1),
+            num("a2", 1),
+            num("b", 0),
+            num("b1", 1),
+            Block::Para(Paragraph::new("break")),
+            num("c", 1),
+            num("d", 0),
+        ];
+        let md = doc.to_markdown();
+        for (i, expected) in [
+            (0, "1. a"),
+            (1, "1. a1"),
+            (2, "2. a2"),
+            (3, "1. b"),
+            (4, "3. b1"),
+            (6, "1. c"),
+            (7, "1. d"),
+        ] {
+            assert!(md.contains(expected), "{md}");
+            assert_eq!(
+                doc.list_number(i).map(|n| n.to_string()),
+                expected.split('.').next().map(str::to_string)
+            );
+        }
     }
 }

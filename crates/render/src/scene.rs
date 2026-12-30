@@ -115,14 +115,29 @@ impl Atlas {
         Some((x, y))
     }
 
-    fn set_pixel(&mut self, x: u32, y: u32, bytes: &[u8]) {
-        let i = ((y * self.width + x) as usize) * self.bpp;
-        self.pixels[i..i + self.bpp].copy_from_slice(&bytes[..self.bpp]);
+    /// Byte range of `w` pixels starting at (`x`, `y`).
+    fn row_range(&self, x: u32, y: u32, w: u32) -> std::ops::Range<usize> {
+        let start = ((y * self.width + x) as usize) * self.bpp;
+        start..start + (w as usize) * self.bpp
     }
 
-    fn pixel(&self, x: u32, y: u32) -> &[u8] {
-        let i = ((y * self.width + x) as usize) * self.bpp;
-        &self.pixels[i..i + self.bpp]
+    /// Copy packed-ARGB pixels into the atlas as RGBA bytes,
+    /// one destination row slice at a time. The per-pixel form
+    /// paid a bounds-checked `get_pixel`/`set_pixel` pair (with
+    /// index recomputation) for every pixel of every tile.
+    fn blit_argb_rows(&mut self, x: u32, y: u32, w: u32, h: u32, src: &[u32], src_stride: u32) {
+        for row in 0..h {
+            let range = self.row_range(x, y + row, w);
+            let dst = &mut self.pixels[range];
+            let src_row = (row * src_stride) as usize;
+            for (col, chunk) in dst.chunks_exact_mut(4).enumerate() {
+                let px = src.get(src_row + col).copied().unwrap_or(0);
+                chunk[0] = (px >> 16) as u8;
+                chunk[1] = (px >> 8) as u8;
+                chunk[2] = px as u8;
+                chunk[3] = (px >> 24) as u8;
+            }
+        }
     }
 
     /// Trim to the used height (at least 1 row) for upload.
@@ -722,13 +737,8 @@ impl Scene {
                     let mut painter = Painter::new(&mut tile);
                     painter.polygon(&relative, color);
                 }
-                for row in 0..tile_h {
-                    for col in 0..tile_w {
-                        let px = tile.get_pixel(col as i32, row as i32);
-                        self.image_atlas
-                            .set_pixel(x + col, y + row, &[px.r, px.g, px.b, px.a]);
-                    }
-                }
+                self.image_atlas
+                    .blit_argb_rows(x, y, tile_w, tile_h, tile.pixels(), tile_w);
                 self.polygon_cache
                     .entry(hash)
                     .or_default()
@@ -787,10 +797,9 @@ impl Scene {
                     gw == bmp.width
                         && gh == bmp.height
                         && (0..gh).all(|row| {
-                            (0..gw).all(|col| {
-                                self.glyph_atlas.pixel(gx + col, gy + row)[0]
-                                    == bmp.data[(row * gw + col) as usize]
-                            })
+                            let range = self.glyph_atlas.row_range(gx, gy + row, gw);
+                            let src = (row * gw) as usize;
+                            self.glyph_atlas.pixels[range] == bmp.data[src..src + gw as usize]
                         })
                 })
                 .map(|&(gx, gy, _, _)| (gx, gy))
@@ -803,10 +812,10 @@ impl Scene {
                     return;
                 };
                 for row in 0..bmp.height {
-                    for col in 0..bmp.width {
-                        let cov = bmp.data[(row * bmp.width + col) as usize];
-                        self.glyph_atlas.set_pixel(x + col, y + row, &[cov]);
-                    }
+                    let range = self.glyph_atlas.row_range(x, y + row, bmp.width);
+                    let src = (row * bmp.width) as usize;
+                    self.glyph_atlas.pixels[range]
+                        .copy_from_slice(&bmp.data[src..src + bmp.width as usize]);
                 }
                 self.glyph_cache
                     .entry(hash)
@@ -863,34 +872,27 @@ impl Scene {
             self.stats.overflow = true;
             return dh as f32;
         };
-        for row in 0..img.height {
-            for col in 0..img.width {
-                let px = Color::from_argb_u32(img.pixel(col, row));
-                self.image_atlas
-                    .set_pixel(tx + col, ty + row, &[px.r, px.g, px.b, px.a]);
-            }
-        }
+        self.image_atlas
+            .blit_argb_rows(tx, ty, img.width, img.height, &img.pixels, img.width);
         // Edge-replicate the 1px pad so linear sampling at the tile
         // border clamps like the CPU bilinear sampler instead of
-        // bleeding into neighbouring tiles.
-        for col in 0..img.width {
-            let top = self.image_atlas.pixel(tx + col, ty).to_vec();
-            let bottom = self
-                .image_atlas
-                .pixel(tx + col, ty + img.height - 1)
-                .to_vec();
-            self.image_atlas.set_pixel(tx + col, ty - 1, &top);
-            self.image_atlas
-                .set_pixel(tx + col, ty + img.height, &bottom);
-        }
+        // bleeding into neighbouring tiles. `copy_within` on the
+        // atlas buffer replaces two heap allocations per column
+        // and per row (`pixel(...).to_vec()` per edge pixel).
+        let atlas = &mut self.image_atlas;
+        let top = atlas.row_range(tx, ty, img.width);
+        let top_pad = atlas.row_range(tx, ty - 1, img.width);
+        atlas.pixels.copy_within(top, top_pad.start);
+        let bottom = atlas.row_range(tx, ty + img.height - 1, img.width);
+        let bottom_pad = atlas.row_range(tx, ty + img.height, img.width);
+        atlas.pixels.copy_within(bottom, bottom_pad.start);
         for row in 0..img.height {
-            let left = self.image_atlas.pixel(tx, ty + row).to_vec();
-            let right = self
-                .image_atlas
-                .pixel(tx + img.width - 1, ty + row)
-                .to_vec();
-            self.image_atlas.set_pixel(tx - 1, ty + row, &left);
-            self.image_atlas.set_pixel(tx + img.width, ty + row, &right);
+            let left = atlas.row_range(tx, ty + row, 1);
+            let left_pad = atlas.row_range(tx - 1, ty + row, 1);
+            atlas.pixels.copy_within(left, left_pad.start);
+            let right = atlas.row_range(tx + img.width - 1, ty + row, 1);
+            let right_pad = atlas.row_range(tx + img.width, ty + row, 1);
+            atlas.pixels.copy_within(right, right_pad.start);
         }
         let clip = self.full_clip();
         self.push_quad(
@@ -1659,5 +1661,55 @@ mod tests {
             glyph_scene(255).content_hash(),
             "unfinished atlas not hashed"
         );
+    }
+    #[test]
+    fn atlas_row_copies_and_edge_pad_are_exact() {
+        // Glyph dedup: identical bitmap reuses the tile, a
+        // bitmap differing only in its last byte does not.
+        let mut scene = Scene::new(64, 64);
+        let bmp = AlphaBitmap {
+            width: 3,
+            height: 2,
+            left: 0,
+            top: 0,
+            data: vec![1, 2, 3, 4, 5, 6],
+        };
+        scene.glyph(&bmp, 0, 0, Color::BLACK);
+        scene.glyph(&bmp, 10, 0, Color::BLACK);
+        assert_eq!(scene.stats().unique_glyphs, 1);
+        let mut other = bmp.clone();
+        other.data[5] = 7;
+        scene.glyph(&other, 20, 0, Color::BLACK);
+        assert_eq!(scene.stats().unique_glyphs, 2);
+
+        // Image tile: RGBA bytes in order, 1px edge pad
+        // replicated on all four sides.
+        let img = Image::new(
+            2,
+            2,
+            vec![
+                Color::rgba(10, 20, 30, 40).to_argb_u32(),
+                Color::rgba(50, 60, 70, 80).to_argb_u32(),
+                Color::rgba(90, 100, 110, 120).to_argb_u32(),
+                Color::rgba(130, 140, 150, 160).to_argb_u32(),
+            ],
+        );
+        scene.image_scaled(&img, 0.0, 0.0, 2.0, 2.0);
+        scene.finish();
+        let atlas = scene.image_atlas().unwrap();
+        let px = |x: u32, y: u32| {
+            let i = ((y * atlas.width + x) * 4) as usize;
+            &atlas.rgba[i..i + 4]
+        };
+        // Tile origin is (1, 1) after the pad.
+        assert_eq!(px(1, 1), &[10, 20, 30, 40]);
+        assert_eq!(px(2, 1), &[50, 60, 70, 80]);
+        assert_eq!(px(1, 2), &[90, 100, 110, 120]);
+        assert_eq!(px(2, 2), &[130, 140, 150, 160]);
+        // Pads: top/bottom rows and left/right columns.
+        assert_eq!(px(1, 0), &[10, 20, 30, 40]);
+        assert_eq!(px(2, 3), &[130, 140, 150, 160]);
+        assert_eq!(px(0, 1), &[10, 20, 30, 40]);
+        assert_eq!(px(3, 2), &[130, 140, 150, 160]);
     }
 }

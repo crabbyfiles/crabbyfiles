@@ -767,6 +767,19 @@ impl<S: Read + Write> CardDavSession<S> {
             .filter(|c| !c.deleted && c.vcard.is_none())
             .map(|c| c.href.clone())
             .collect();
+        if missing.is_empty() {
+            return;
+        }
+        // First card per href, indexed once: a linear find per
+        // fetched card made a large listing x multiget reply
+        // quadratic. Hrefs never change here, and duplicate
+        // fetched cards still update that same first card in
+        // reply order, exactly as the find did.
+        let mut first_by_href: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(cards.len());
+        for (i, card) in cards.iter().enumerate() {
+            first_by_href.entry(card.href.clone()).or_insert(i);
+        }
         for batch in missing.chunks(MULTIGET_BATCH) {
             let request = match multiget_request(collection, batch) {
                 Ok(r) => r,
@@ -779,7 +792,10 @@ impl<S: Read + Write> CardDavSession<S> {
                 Ok(reply) => match parse_card_listing(&reply.body) {
                     Ok(listing) => {
                         for fetched in listing.cards {
-                            if let Some(card) = cards.iter_mut().find(|c| c.href == fetched.href) {
+                            if let Some(card) = first_by_href
+                                .get(fetched.href.as_str())
+                                .map(|&i| &mut cards[i])
+                            {
                                 if fetched.vcard.is_some() {
                                     card.vcard = fetched.vcard;
                                 }
@@ -1561,6 +1577,43 @@ mod tests {
         assert_eq!(found.collections.len(), 1);
         assert!(found.collections[0].is_addressbook);
         assert_eq!(found.collections[0].display_name, "Personal");
+    }
+
+    #[test]
+    fn multiget_duplicate_href_updates_first_card_only() {
+        // Duplicate listing hrefs and duplicate fetched
+        // cards: every fetched card updates the first listing
+        // card (last fetched wins there), the second listing
+        // card is untouched -- as the old linear find did.
+        let body = format!(
+            "{}{}",
+            card_response(
+                "/books/personal/a.vcf",
+                "\"e1\"",
+                Some("BEGIN:VCARD\r\nUID:a\r\nEND:VCARD")
+            ),
+            card_response(
+                "/books/personal/a.vcf",
+                "\"e2\"",
+                Some("BEGIN:VCARD\r\nUID:a2\r\nEND:VCARD")
+            )
+        );
+        let mut sess = session(vec![multistatus(&body, "")]);
+        let card = |etag: &str| RemoteCard {
+            href: "/books/personal/a.vcf".into(),
+            etag: etag.into(),
+            status: None,
+            vcard: None,
+            deleted: false,
+        };
+        let mut cards = vec![card(""), card("keep")];
+        let mut warnings = Vec::new();
+        sess.multiget_bodies("/books/personal/", &mut cards, &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cards[0].etag, "\"e2\"");
+        assert!(cards[0].vcard.as_deref().unwrap().contains("UID:a2"));
+        assert_eq!(cards[1].etag, "keep");
+        assert!(cards[1].vcard.is_none());
     }
 
     #[test]

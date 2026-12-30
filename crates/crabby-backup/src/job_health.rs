@@ -10,6 +10,7 @@
 //! symlink / corrupt / oversized files are refused and
 //! bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -225,11 +226,14 @@ impl JobHealthEntry {
     /// staleness term then uses the recorded ages only.
     pub fn score(&self, today_day: u64) -> u64 {
         let mut score: i64 = 100;
-        let total = self.successes_30d + self.failures_30d;
+        // u128: pub fields can hold unvalidated hostile counts
+        // (validate() caps at 10_000, but score()/line() do not
+        // require it); u64 add/mul overflowed and panicked.
+        let total = self.successes_30d as u128 + self.failures_30d as u128;
         if total == 0 {
             score -= 25;
         } else {
-            score -= (self.failures_30d * 40 / total) as i64;
+            score -= (self.failures_30d as u128 * 40 / total) as i64;
         }
         if self.last_failure_day > self.last_success_day && self.last_failure_day > 0 {
             score -= 20;
@@ -290,12 +294,10 @@ impl JobHealthBook {
                 "already {MAX_ENTRIES} job health entries; refusing"
             ));
         }
-        for (i, entry) in self.entries.iter().enumerate() {
+        let mut seen_entries_job: HashSet<String> = HashSet::new();
+        for entry in &self.entries {
             entry.validate()?;
-            if self.entries[..i]
-                .iter()
-                .any(|e| e.job.eq_ignore_ascii_case(&entry.job))
-            {
+            if !seen_entries_job.insert(entry.job.to_ascii_lowercase()) {
                 return Err(format!(
                     "health job {:?} is recorded twice; refusing duplicate",
                     entry.job
@@ -572,6 +574,14 @@ impl JobHealthBook {
         out
     }
     pub fn decode(text: &str) -> Result<JobHealthBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("job-health file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-backup-job-health v1") {
             return Err("job health file has an unknown header".into());
@@ -711,6 +721,12 @@ pub fn save_job_health(dir: &Path, book: &JobHealthBook) -> Result<PathBuf, Stri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = JobHealthBook::decode(&"x".repeat(MAX_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]
@@ -862,5 +878,30 @@ mod proof23_tests {
         assert!(book.apply_record("outcome:a: success:11").is_err());
         assert!(book.apply_record("outcome:a:success: 11").is_err());
         assert!(JobHealthEntry::parse_spec("a|10|0|1|0|1|1|50").is_ok());
+    }
+
+    #[test]
+    fn score_survives_hostile_unvalidated_counts() {
+        // Pub fields can be constructed directly without
+        // validate(); score()/line() must not overflow-panic
+        // (debug) or wrap (release) on implausible counts.
+        let entry = JobHealthEntry {
+            job: "hostile".into(),
+            last_success_day: 10,
+            last_failure_day: 10,
+            successes_30d: u64::MAX,
+            failures_30d: u64::MAX,
+            verify_age_days: 0,
+            drill_age_days: 0,
+            target_free_pct: 100,
+        };
+        // Equal ok/fail: failure penalty is exactly 20.
+        assert_eq!(entry.score(0), 80);
+        assert!(entry.line().contains("score 80"));
+        let all_fail = JobHealthEntry {
+            successes_30d: 0,
+            ..entry.clone()
+        };
+        assert_eq!(all_fail.score(0), 60);
     }
 }

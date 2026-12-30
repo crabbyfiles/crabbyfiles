@@ -22,6 +22,11 @@ use crate::{Category, Device, Status};
 /// Windows device setup class name -> Device Manager category.
 /// Class names are registry data: match case-insensitively.
 pub fn windows_class_to_category(class: &str) -> Category {
+    // Class names are short registry strings; a mega-value is
+    // Other, not a whole-string lowercase copy.
+    if class.len() > 64 {
+        return Category::Other;
+    }
     match class.trim().to_ascii_lowercase().as_str() {
         "processor" => Category::Processors,
         "display" => Category::Display,
@@ -104,6 +109,7 @@ fn profiler_section(header: &str) -> Option<(Category, bool)> {
 
 fn slug(s: &str) -> String {
     s.chars()
+        .take(512)
         .map(|c| {
             if c.is_ascii_alphanumeric() {
                 c.to_ascii_lowercase()
@@ -141,24 +147,61 @@ fn sensitive_key(key: &str) -> bool {
     if crate::is_sensitive_property(key) {
         return true;
     }
-    let flat: String = key
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    flat.contains("serial")
-        || flat.contains("macaddress")
-        || flat.contains("bluetoothmac")
-        || flat.contains("devicemac")
-        || flat.contains("uuid")
-        || flat.contains("guid")
-        || flat.contains("udid")
-        || flat.contains("imei")
-        || flat.contains("meid")
-        || flat.contains("esn")
-        || flat.contains("uniqueid")
+    // Fold homoglyph/fullwidth spellings (same fold as lib
+    // redaction) into a flat form plus whole tokens, so
+    // "*MAC" compounds ("Wi-Fi MAC", "WLAN MAC", "WiFiMAC"),
+    // "Unique Device Identifier", "PIN Code"/"Passcode" and
+    // Recovery/License/Encryption Key rows redact, while
+    // "Vendor ID"/"Product ID" stay visible.
+    let mut flat = String::new();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut token = String::new();
+    for c in key.chars().take(1024) {
+        match crate::inventory::fold_alnum(c) {
+            Some(f) => {
+                flat.push(f);
+                token.push(f);
+            }
+            None => {
+                if !token.is_empty() {
+                    tokens.push(std::mem::take(&mut token));
+                }
+            }
+        }
+    }
+    if !token.is_empty() {
+        tokens.push(token);
+    }
+    [
+        "serial",
+        "macaddress",
+        "bluetoothmac",
+        "devicemac",
+        "uuid",
+        "guid",
+        "udid",
+        "imei",
+        "meid",
+        "uniqueid",
+        "uniquedeviceidentifier",
+        "uniqueidentifier",
+        "deviceidentifier",
+        "pincode",
+        "passcode",
+        "recoverykey",
+        "licensekey",
+        "licencekey",
+        "encryptionkey",
+        "productkey",
+        "activationkey",
+        "macid",
+    ]
+    .iter()
+    .any(|p| flat.contains(p))
         || flat.ends_with("address")
-        || matches!(flat.as_str(), "mac" | "sn" | "bssid" | "wwn")
+        || flat.ends_with("mac")
+        || matches!(flat.as_str(), "sn" | "bssid" | "wwn")
+        || tokens.iter().any(|t| t == "mac" || t == "pin")
 }
 
 /// Sanitize + cap a Windows registry field; empty becomes `None`.
@@ -175,7 +218,8 @@ fn win_field(s: &str, cap: usize) -> Option<String> {
 #[allow(dead_code)]
 fn valid_instance_id(s: &str) -> bool {
     !s.is_empty()
-        && s.chars().count() <= 1024
+        && s.len() <= 1024 * 4
+        && s.chars().take(1025).count() <= 1024
         && s.trim() == s
         && crate::sanitize_untrusted(s, 1025) == s
 }
@@ -213,6 +257,110 @@ fn push_blocked(stack: &mut Vec<OpenFrame>, indent: usize) {
     });
 }
 
+/// Every key that carries status/presence evidence. All poison
+/// lists in the parser share this one list (State/Power were
+/// missing from several, so a malformed State/Power row dropped
+/// into a confident Working).
+const STATUS_KEYS: &[&str] = &[
+    "Connected",
+    "Status",
+    "Mounted",
+    "Enabled",
+    "Present",
+    "State",
+    "Power",
+];
+
+fn is_status_key(key: &str) -> bool {
+    STATUS_KEYS.iter().any(|w| key.eq_ignore_ascii_case(w))
+}
+
+/// Folded status-key lookalike ("C\u{43e}nnected", "Connected\u{200b}"):
+/// not a canonical status row, but close enough that dropping it
+/// silently would mint Working on missing evidence.
+fn status_like_key(key: &str) -> bool {
+    if is_status_key(key) {
+        return true;
+    }
+    let flat: String = key
+        .chars()
+        .take(64)
+        .filter_map(crate::inventory::fold_alnum)
+        .collect();
+    STATUS_KEYS.iter().any(|w| flat.eq_ignore_ascii_case(w))
+}
+
+/// Known property keys: an entry-shaped line with one of these
+/// names is an empty-value property ("Manufacturer:"), not a
+/// device. It opens a blocked frame so its subtree cannot attach
+/// to the previous device either.
+fn known_property_key(name: &str) -> bool {
+    const KNOWN: &[&str] = &[
+        "Manufacturer",
+        "Vendor",
+        "Driver",
+        "Host Controller Driver",
+        "Model Name",
+        "Model Identifier",
+        "Model",
+        "Chip",
+        "Chipset Model",
+        "Processor Name",
+        "Processor Speed",
+        "Total Number of Cores",
+        "Memory",
+        "Capacity",
+        "Type",
+        "Product ID",
+        "Vendor ID",
+        "PCI Device ID",
+        "Location ID",
+        "Serial Number",
+        "MAC Address",
+        "Version",
+        "Firmware Version",
+        "Hardware Version",
+        "Revision",
+        "UUID",
+        "Hardware UUID",
+    ];
+    if KNOWN.iter().any(|w| name.eq_ignore_ascii_case(w)) {
+        return true;
+    }
+    let flat: String = name
+        .chars()
+        .take(64)
+        .filter_map(crate::inventory::fold_alnum)
+        .collect();
+    KNOWN.iter().any(|w| {
+        flat == w
+            .chars()
+            .filter_map(crate::inventory::fold_alnum)
+            .collect::<String>()
+    })
+}
+
+/// Poison the nearest open entry at or above `effective_indent`
+/// (a status row at the entry's own indent, tab-indented, or
+/// entry-shaped must not leave it Working). A blocked frame at
+/// or above the row shadows it: status rows inside a rejected
+/// subtree do not poison the previous valid device.
+fn poison_nearest_entry(
+    stack: &[OpenFrame],
+    entries: &mut [ProfilerEntry],
+    effective_indent: usize,
+) {
+    for frame in stack.iter().rev() {
+        if frame.indent > effective_indent {
+            continue;
+        }
+        if let Some(idx) = frame.entry {
+            entries[idx].truncated = true;
+        }
+        return;
+    }
+}
+
 /// Status from Connected/Status rows. Duplicate rows poison the
 /// key, contradictory or unrecognized values (Offline, "No.")
 /// are `Unknown`, never repaired into `Working`.
@@ -241,21 +389,69 @@ fn profiler_status(props: &[(String, String)], truncated: bool) -> Status {
             return Status::Unknown;
         }
     }
-    // Negative presence rows are not Working evidence.
-    for key in ["Mounted", "Enabled", "Present", "State", "Power"] {
+    // Auxiliary presence rows (Mounted/Enabled/Present/State/
+    // Power): duplicates, negative values, and unrecognized
+    // values ("State: Degraded", "Mounted: Maybe") are all
+    // Unknown, never repaired into Working.
+    for key in STATUS_KEYS.iter().skip(2) {
         let vals: Vec<&str> = props
             .iter()
             .filter(|(k, _)| k.eq_ignore_ascii_case(key))
             .map(|(_, v)| v.trim())
             .collect();
-        if vals.len() > 1
-            || vals.first().is_some_and(|v| {
-                ["no", "false", "off", "disabled", "offline", "not mounted"]
-                    .iter()
-                    .any(|w| v.eq_ignore_ascii_case(w))
-            })
-        {
+        if vals.len() > 1 {
             return Status::Unknown;
+        }
+        if let Some(v) = vals.first() {
+            let negative = [
+                "no",
+                "false",
+                "off",
+                "disabled",
+                "offline",
+                "not mounted",
+                "not present",
+                "not connected",
+                "not enabled",
+                "absent",
+                "disconnected",
+                "inactive",
+                "unavailable",
+                "down",
+                "sleeping",
+                "asleep",
+                "suspended",
+            ]
+            .iter()
+            .any(|w| v.eq_ignore_ascii_case(w));
+            let positive = [
+                "yes",
+                "true",
+                "on",
+                "enabled",
+                "mounted",
+                "present",
+                "connected",
+                "active",
+                "available",
+                "ok",
+                "normal",
+                "working",
+                "up",
+                "online",
+                "ready",
+                "awake",
+                "running",
+                "charging",
+                "discharging",
+                "charged",
+                "full",
+            ]
+            .iter()
+            .any(|w| v.eq_ignore_ascii_case(w));
+            if negative || !positive {
+                return Status::Unknown;
+            }
         }
     }
     if let Some(v) = statuses.first() {
@@ -324,6 +520,11 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
             && s.chars().all(|c| !c.is_whitespace() || c == ' ')
             && crate::sanitize_untrusted(s, 513) == s
     }
+    // One leading BOM is a transport encoding signature, not
+    // evidence: strip it so BOM-prefixed profiler output parses
+    // instead of silently yielding an empty inventory. A BOM
+    // anywhere else flags the parse truncated (below).
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut entries: Vec<ProfilerEntry> = Vec::new();
     let mut category: Option<(Category, bool)> = None;
     let mut stack: Vec<OpenFrame> = Vec::new();
@@ -332,6 +533,11 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
         if lineno >= 65_536 {
             truncated = true;
             break;
+        }
+        if raw.contains('\u{feff}') {
+            // Non-leading BOM: malformed transport; the whole
+            // inventory is truncated/Unknown, never Working.
+            truncated = true;
         }
         // Whitespace-only lines (any indent) are spacing, not a
         // section terminator.
@@ -347,26 +553,17 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
         // blocked frame so following properties are dropped, not
         // attached to the previous device.
         if raw.len() > 4096 || raw.contains('\r') || line.starts_with('\t') {
-            // A malformed status row poisons its parent entry.
+            // A malformed status row poisons its nearest entry
+            // (tab-indented rows have no trustworthy indent, so
+            // they poison the nearest open entry outright).
             let status_key = trimmed
                 .split(':')
                 .next()
                 .map(|k| k.trim())
-                .is_some_and(|k| {
-                    ["Connected", "Status", "Mounted", "Enabled", "Present"]
-                        .iter()
-                        .any(|w| k.eq_ignore_ascii_case(w))
-                });
+                .is_some_and(status_like_key);
             if status_key {
-                if let Some(frame) = stack
-                    .iter()
-                    .rev()
-                    .find(|f| f.entry.is_some() && f.indent < indent.max(4))
-                {
-                    if let Some(idx) = frame.entry {
-                        entries[idx].truncated = true;
-                    }
-                }
+                let effective = if indent < 4 { usize::MAX } else { indent };
+                poison_nearest_entry(&stack, &mut entries, effective);
             }
             // Any shallow malformed header (known section or
             // not) invalidates the section: a tabbed unknown
@@ -386,6 +583,16 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
             continue;
         }
         if indent < 4 {
+            // A shallow status row still poisons its nearest
+            // entry instead of vanishing with the section.
+            if trimmed
+                .split(':')
+                .next()
+                .map(|k| k.trim())
+                .is_some_and(status_like_key)
+            {
+                poison_nearest_entry(&stack, &mut entries, usize::MAX);
+            }
             // Data-type header at column 0, exact allowlist only.
             // Anything else at shallow indent invalidates the
             // section until the next canonical header.
@@ -404,6 +611,15 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
             // Entry-shaped after trimming but not canonical
             // (trailing space/tab): block its subtree instead of
             // letting its properties poison the previous device.
+            // An entry-shaped status row ("Connected: ") also
+            // poisons its nearest entry.
+            if trimmed
+                .strip_suffix(':')
+                .map(|k| k.trim())
+                .is_some_and(status_like_key)
+            {
+                poison_nearest_entry(&stack, &mut entries, indent);
+            }
             push_blocked(&mut stack, indent.max(4));
             continue;
         }
@@ -412,21 +628,9 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
                 .split(':')
                 .next()
                 .map(|k| k.trim())
-                .is_some_and(|k| {
-                    ["Connected", "Status", "Mounted", "Enabled", "Present"]
-                        .iter()
-                        .any(|w| k.eq_ignore_ascii_case(w))
-                });
+                .is_some_and(status_like_key);
             if status_key {
-                if let Some(frame) = stack
-                    .iter()
-                    .rev()
-                    .find(|f| f.entry.is_some() && f.indent < indent)
-                {
-                    if let Some(idx) = frame.entry {
-                        entries[idx].truncated = true;
-                    }
-                }
+                poison_nearest_entry(&stack, &mut entries, indent);
             }
             if entry_shaped {
                 push_blocked(&mut stack, indent);
@@ -434,19 +638,17 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
             continue;
         }
         if let Some(name) = line.strip_suffix(':') {
-            if ["Connected", "Status", "Mounted", "Enabled", "Present"]
-                .iter()
-                .any(|w| name.trim().eq_ignore_ascii_case(w))
-            {
-                if let Some(frame) = stack
-                    .iter()
-                    .rev()
-                    .find(|f| f.entry.is_some() && f.indent < indent)
-                {
-                    if let Some(idx) = frame.entry {
-                        entries[idx].truncated = true;
-                    }
-                }
+            if status_like_key(name.trim()) {
+                // Entry-shaped status row (empty value, any
+                // indent incl. the entry's own): poison the
+                // nearest entry, block the subtree.
+                poison_nearest_entry(&stack, &mut entries, indent);
+                push_blocked(&mut stack, indent);
+                continue;
+            }
+            if known_property_key(name.trim()) {
+                // Empty-value known property ("Manufacturer:"):
+                // not a device; block its subtree.
                 push_blocked(&mut stack, indent);
                 continue;
             }
@@ -495,52 +697,31 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
             let canonical = line
                 .split_once(": ")
                 .is_some_and(|(k, v)| clean(k) && clean(v));
-            if !canonical
-                && ["Connected", "Status", "Mounted", "Enabled", "Present"]
-                    .iter()
-                    .any(|w| raw_key.eq_ignore_ascii_case(w))
-            {
-                if let Some(frame) = stack
-                    .iter()
-                    .rev()
-                    .find(|f| f.entry.is_some() && f.indent < indent)
-                {
-                    if let Some(idx) = frame.entry {
-                        entries[idx].truncated = true;
-                    }
-                }
+            if !canonical && status_like_key(raw_key) {
+                poison_nearest_entry(&stack, &mut entries, indent);
                 continue;
             }
         }
         if let Some((key, value)) = line.split_once(": ") {
-            if [
-                "Connected",
-                "Status",
-                "Mounted",
-                "Enabled",
-                "Present",
-                "State",
-                "Power",
-            ]
-            .iter()
-            .any(|w| key.trim().eq_ignore_ascii_case(w))
-                && !stack
-                    .last()
-                    .is_some_and(|f| f.entry.is_some() && f.indent + 2 == indent)
-            {
-                // Status row at the wrong indent does not bind;
-                // poison the nearest open entry rather than
-                // leaving it Working on missing evidence.
-                if let Some(frame) = stack
-                    .iter()
-                    .rev()
-                    .find(|f| f.entry.is_some() && f.indent < indent)
-                {
-                    if let Some(idx) = frame.entry {
-                        entries[idx].truncated = true;
-                    }
+            if status_like_key(key.trim()) {
+                // Binds only as an exact status key at the
+                // property indent of the nearest entry at or
+                // above this row (closing deeper frames, like
+                // any property: a parent status row after a
+                // nested entry still binds to the parent).
+                // Same-indent, wrong-indent, or lookalike-key
+                // status rows poison the nearest entry instead
+                // of leaving it Working on missing evidence.
+                let binds = is_status_key(key)
+                    && stack
+                        .iter()
+                        .rev()
+                        .find(|f| f.indent < indent)
+                        .is_some_and(|f| f.entry.is_some() && f.indent + 2 == indent);
+                if !binds {
+                    poison_nearest_entry(&stack, &mut entries, indent);
+                    continue;
                 }
-                continue;
             }
             if clean(key) && !key.contains(':') && clean(value) {
                 // A property closes entries at or below its own
@@ -579,11 +760,23 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
     // allocation per pair (28k x 28k inside the parse caps).
     let sensitive_redactor =
         crate::inventory::FieldRedactor::from_values(global_sensitive.iter().map(|v| v.as_str()));
+    let global_sensitive_folded: Vec<String> = global_sensitive
+        .iter()
+        .map(|v| {
+            v.chars()
+                .filter_map(crate::inventory::fold_alnum)
+                .collect::<String>()
+        })
+        .filter(|v| v.len() >= 4)
+        .collect();
     let sensitive_cache: std::cell::RefCell<std::collections::HashMap<String, bool>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
     let is_sensitive = |k: &str| {
-        *sensitive_cache
-            .borrow_mut()
+        let mut cache = sensitive_cache.borrow_mut();
+        if cache.len() >= 4096 && !cache.contains_key(k) {
+            cache.clear();
+        }
+        *cache
             .entry(k.to_string())
             .or_insert_with(|| sensitive_key(k))
     };
@@ -726,7 +919,27 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
                 .props
                 .into_iter()
                 .map(|(k, v)| {
-                    if is_sensitive(&k) || leaks(&v) {
+                    // A property *key* quoting a sensitive value
+                    // leaks just as surely as a value does. Full
+                    // containment (or a secret shape) only: the
+                    // redactor's boundary partials would otherwise
+                    // mangle canonical labels ("Hardware UUID"
+                    // sharing a prefix with its own value).
+                    let sensitive = is_sensitive(&k);
+                    let key_leaks = leaks(&k)
+                        && (crate::inventory::redact_secret_shapes(&k) != k || {
+                            let folded: String =
+                                k.chars().filter_map(crate::inventory::fold_alnum).collect();
+                            global_sensitive_folded
+                                .iter()
+                                .any(|v| folded.contains(v.as_str()))
+                        });
+                    let k = if key_leaks {
+                        sensitive_redactor.redact(&k)
+                    } else {
+                        k
+                    };
+                    if sensitive || leaks(&v) {
                         (k, "[redacted]".into())
                     } else {
                         (k, v)
@@ -1264,9 +1477,15 @@ pub(crate) fn execute_windows(
         let location = device_property(&set, &mut data, ffi::SPDRP_LOCATION_INFORMATION)
             .and_then(|v| win_field(&v, 256))
             .unwrap_or_default();
+        let manufacturer =
+            device_property(&set, &mut data, ffi::SPDRP_MFG).and_then(|v| win_field(&v, 256));
+        let service =
+            device_property(&set, &mut data, ffi::SPDRP_SERVICE).and_then(|v| win_field(&v, 256));
         if name != device.name
             || windows_class_to_category(&class) != device.category
             || location != device.location
+            || manufacturer != device.manufacturer
+            || service != device.driver
         {
             return Err(ActionError::NotApplicable(
                 "device identity changed since enumeration; refresh and confirm again".into(),
@@ -1452,15 +1671,7 @@ mod proof131_tests {
         assert!(
             parse_system_profiler("    USB Keyboard:\n\n      Product ID: 0x024f\n").is_empty()
         );
-        for bad_section in [
-            "USB",
-            "USB::",
-            "USB :",
-            "USB: ",
-            "\u{feff}USB:",
-            "US\u{200b}B:",
-            " USB:",
-        ] {
+        for bad_section in ["USB", "USB::", "USB :", "USB: ", "US\u{200b}B:", " USB:"] {
             let text = format!("{bad_section}\n\n    USB Keyboard:\n\n      Product ID: 0x024f\n");
             assert!(parse_system_profiler(&text).is_empty(), "{bad_section:?}");
         }
@@ -1770,5 +1981,183 @@ mod devmgr6_tests {
         for d in &devs {
             assert!(!format!("{d:?}").contains("SECRET123"), "{d:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod depth_audit_tests {
+    use super::*;
+
+    #[test]
+    fn class_and_instance_id_inputs_are_bounded() {
+        assert_eq!(windows_class_to_category(" Net "), Category::Network);
+        assert_eq!(
+            windows_class_to_category(&format!("net{}", "x".repeat(1_000))),
+            Category::Other
+        );
+        assert!(valid_instance_id("USB\\VID_05AC\\SECRET123"));
+        assert!(!valid_instance_id(&"x".repeat(5_000)));
+        assert!(!valid_instance_id(" USB\\VID_1"));
+    }
+
+    #[test]
+    fn profiler_many_distinct_keys_still_redacts_serials() {
+        let mut text = String::from("USB:\n");
+        for e in 0..100 {
+            text.push_str(&format!(
+                "    Device {e}:\n      Serial Number: SECRET{e}\n"
+            ));
+            for i in 0..50 {
+                text.push_str(&format!("      Key{}: value{i}\n", e * 50 + i));
+            }
+        }
+        let devices = parse_system_profiler(&text);
+        assert_eq!(devices.len(), 100);
+        assert!(!format!("{:?}", devices).contains("SECRET"));
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    #[test]
+    fn status_keys_poison_in_every_shape() {
+        // Shared STATUS_KEYS incl. State/Power: same-indent, tab,
+        // entry-shaped (empty value), and trailing-space status
+        // rows all poison the nearest entry, never Working.
+        for key in STATUS_KEYS {
+            for row in [
+                format!("    {key}: No"),
+                format!("\t{key}: No"),
+                format!("      \t{key}: No"),
+                format!("      {key}:"),
+                format!("    {key}:"),
+                format!("      {key}: "),
+                format!("      {key}:No"),
+                format!("        {key}: No"),
+            ] {
+                let text = format!("USB:\n\n    Keyboard:\n\n{row}\n");
+                let devs = parse_system_profiler(&text);
+                assert_eq!(devs.len(), 1, "{row:?}");
+                assert_eq!(devs[0].status, Status::Unknown, "{row:?}");
+            }
+        }
+        // Lookalike (homoglyph) status key poisons too.
+        let text = "USB:\n\n    Keyboard:\n\n      C\u{43e}nnected: No\n";
+        assert_eq!(parse_system_profiler(text)[0].status, Status::Unknown);
+        // Status row inside a rejected subtree does not poison
+        // the previous valid device.
+        let text = "USB:\n\n    Keyboard:\n\n      Manufacturer: Good\n\n    Bad  Name:\n\n      Connected: No\n";
+        let devs = parse_system_profiler(text);
+        assert_eq!(devs.len(), 1, "{devs:?}");
+        assert_eq!(devs[0].status, Status::Working);
+    }
+
+    #[test]
+    fn auxiliary_status_values_unrecognized_unknown() {
+        for props in [
+            "      Mounted: Maybe\n",
+            "      State: Degraded\n",
+            "      Power: Low\n",
+            "      Enabled: Partially\n",
+            "      Present: Unknown\n",
+            "      State: Off\n",
+            "      Power: Off\n",
+        ] {
+            let text = format!("USB:\n\n    Keyboard:\n\n{props}");
+            assert_eq!(
+                parse_system_profiler(&text)[0].status,
+                Status::Unknown,
+                "{props:?}"
+            );
+        }
+        let ok = parse_system_profiler(
+            "USB:\n\n    Keyboard:\n\n      Mounted: Yes\n      Enabled: Yes\n      Present: Yes\n      State: On\n      Power: On\n",
+        );
+        assert_eq!(ok[0].status, Status::Working);
+        // Parent status row after a nested entry binds to parent.
+        let text = "USB:\n\n    Bus:\n\n        Keyboard:\n\n          Manufacturer: Inner\n\n      Connected: No\n";
+        let devs = parse_system_profiler(text);
+        let bus = devs.iter().find(|d| d.name == "Bus").unwrap();
+        assert_eq!(bus.status, Status::Unknown, "{devs:?}");
+        let text = "USB:\n\n    Bus:\n\n        Keyboard:\n\n          Manufacturer: Inner\n\n      Connected: Yes\n";
+        let devs = parse_system_profiler(text);
+        let bus = devs.iter().find(|d| d.name == "Bus").unwrap();
+        assert_eq!(bus.status, Status::Working, "{devs:?}");
+    }
+
+    #[test]
+    fn sensitive_key_compounds_and_leaking_keys() {
+        for key in [
+            "Wi-Fi MAC",
+            "WiFi MAC",
+            "WLAN MAC",
+            "Wireless MAC",
+            "Interface MAC",
+            "WiFiMAC",
+            "MAC ID",
+            "Unique Device Identifier",
+            "Unique Identifier",
+            "PIN Code",
+            "Bluetooth PIN",
+            "Passcode",
+            "Device Passcode",
+            "Recovery Key",
+            "License Key",
+            "Encryption Key",
+        ] {
+            assert!(sensitive_key(key), "{key}");
+        }
+        for key in ["Vendor ID", "Product ID", "Manufacturer", "Model Name"] {
+            assert!(!sensitive_key(key), "{key}");
+        }
+        let text = "USB:\n\n    Keyboard:\n\n      Wi-Fi MAC: aa:bb:cc:dd:ee:ff\n      Unique Device Identifier: UDIDSECRET\n      PIN Code: 123456\n      Recovery Key: RECOVERYSECRET\n      Serial Number: SECRET123\n      Note SECRET123: hello\n      SECRET123: hello\n      Manufacturer: Good\n";
+        let devs = parse_system_profiler(text);
+        let kb = &devs[0];
+        for key in [
+            "Wi-Fi MAC",
+            "Unique Device Identifier",
+            "PIN Code",
+            "Recovery Key",
+            "Serial Number",
+        ] {
+            assert_eq!(kb.property(key), Some("[redacted]"), "{key}");
+        }
+        assert!(
+            !format!("{devs:?}").contains("SECRET123")
+                && !format!("{devs:?}").contains("UDIDSECRET")
+                && !format!("{devs:?}").contains("RECOVERYSECRET")
+                && !format!("{devs:?}").contains("aa:bb"),
+            "{devs:?}"
+        );
+        assert_eq!(kb.manufacturer.as_deref(), Some("Good"));
+    }
+
+    #[test]
+    fn empty_known_property_mints_no_device_and_bom() {
+        // Nested empty-value known property: no "Manufacturer"
+        // device, its subtree does not poison the parent.
+        let text = "USB:\n\n    Keyboard:\n\n      Manufacturer: Good\n      Manufacturer:\n\n        Manufacturer: Evil\n";
+        let devs = parse_system_profiler(text);
+        assert_eq!(devs.len(), 1, "{devs:?}");
+        assert_eq!(devs[0].manufacturer.as_deref(), Some("Good"));
+        // Sibling-shaped empty property, then a valid sibling.
+        let text = "USB:\n\n    Manufacturer:\n\n      Manufacturer: Evil\n\n    Mouse:\n\n      Manufacturer: Also Good\n";
+        let devs = parse_system_profiler(text);
+        assert_eq!(devs.len(), 1, "{devs:?}");
+        assert_eq!(devs[0].name, "Mouse");
+        assert_eq!(devs[0].manufacturer.as_deref(), Some("Also Good"));
+        // Leading BOM stripped: parses normally.
+        let text = "\u{feff}USB:\n\n    Keyboard:\n\n      Manufacturer: Good\n";
+        let devs = parse_system_profiler(text);
+        assert_eq!(devs.len(), 1, "{devs:?}");
+        assert_eq!(devs[0].status, Status::Working);
+        // Non-leading BOM flags truncated/Unknown.
+        let text = "USB:\n\n    Keyboard:\n\n      \u{feff}Connected: No\n";
+        assert_eq!(parse_system_profiler(text)[0].status, Status::Unknown);
+        let text = "USB:\n\n    Keyboard:\n\n\u{feff}Network:\n\n    NIC:\n";
+        let devs = parse_system_profiler(text);
+        assert!(devs.iter().all(|d| d.status == Status::Unknown), "{devs:?}");
     }
 }

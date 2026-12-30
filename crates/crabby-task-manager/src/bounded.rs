@@ -110,7 +110,9 @@ pub fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
         ));
     }
     let mut bytes = Vec::new();
-    file.take(cap + 1)
+    // saturating: cap == u64::MAX must not overflow-panic
+    // (debug) or wrap to take(0) and misreport growth.
+    file.take(cap.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if bytes.len() as u64 > cap {
@@ -129,10 +131,14 @@ pub fn read_capped_text(path: &Path, cap: u64) -> Result<String, String> {
 /// Bound `s` to `max_chars` characters, appending `…` when
 /// anything was cut so truncation is visible, never silent.
 pub fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
+    // Bounded scan: only max_chars + 1 chars are ever examined,
+    // so truncating a hostile megabyte string to a display cap
+    // is O(cap), not O(input) (callers run this per row/field).
+    let mut out: String = s.chars().take(max_chars.saturating_add(1)).collect();
+    if out.chars().count() <= max_chars {
+        return out;
     }
-    let mut out: String = s.chars().take(max_chars).collect();
+    out = out.chars().take(max_chars).collect();
     out.push('…');
     out
 }
@@ -892,5 +898,25 @@ mod tests {
         assert!(read_capped(&big, 1024).is_err());
         assert_eq!(read_capped(&big, 4096).unwrap().len(), 2048);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1141_read_capped_max_cap_and_truncate_boundaries() {
+        let dir = std::env::temp_dir().join(format!("chief1141-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("small.txt");
+        std::fs::write(&file, b"abc").unwrap();
+        // u64::MAX cap: no overflow panic, no wrap to take(0).
+        assert_eq!(read_capped(&file, u64::MAX).unwrap(), b"abc");
+        assert_eq!(read_capped(&file, 3).unwrap(), b"abc");
+        assert!(read_capped(&file, 2).is_err());
+        assert!(read_capped(&file, 0).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        // Exact-fit, one-over, zero cap, and usize::MAX cap.
+        assert_eq!(truncate_chars("abcd", 4), "abcd");
+        assert_eq!(truncate_chars("abcde", 4), "abcd…");
+        assert_eq!(truncate_chars("a", 0), "…");
+        assert_eq!(truncate_chars("", usize::MAX), "");
+        assert_eq!(truncate_chars("héllo", usize::MAX), "héllo");
     }
 }

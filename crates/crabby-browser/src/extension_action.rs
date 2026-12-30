@@ -303,7 +303,7 @@ fn validate_page_path(raw: &str, what: &str) -> Result<String, String> {
 }
 
 fn validate_title(raw: &str) -> Result<String, String> {
-    if raw.chars().count() > MAX_ACTION_TITLE_CHARS {
+    if raw.chars().take(MAX_ACTION_TITLE_CHARS + 1).count() > MAX_ACTION_TITLE_CHARS {
         return Err(format!(
             "action title past the {MAX_ACTION_TITLE_CHARS}-char cap"
         ));
@@ -315,7 +315,7 @@ fn validate_title(raw: &str) -> Result<String, String> {
 }
 
 fn validate_badge_text(raw: &str) -> Result<String, String> {
-    if raw.chars().count() > MAX_BADGE_TEXT_CHARS {
+    if raw.chars().take(MAX_BADGE_TEXT_CHARS + 1).count() > MAX_BADGE_TEXT_CHARS {
         return Err(format!(
             "badge text past the {MAX_BADGE_TEXT_CHARS}-char cap"
         ));

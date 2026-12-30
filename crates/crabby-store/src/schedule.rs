@@ -416,6 +416,11 @@ impl AutoUpdatePolicy {
         };
         let mut session_bytes: u64 = 0;
         let mut security_taken = false;
+        // Identical for every pending update: compute the
+        // minute-by-minute next-open scan once, not per
+        // deferred update (1,000 pending x 11,520 minutes x
+        // windows was the old worst case).
+        let next_open = self.next_window_open(now_unix, utc_offset_minutes);
         for u in queue {
             let (action, retry) = self.decide(
                 u,
@@ -424,6 +429,7 @@ impl AutoUpdatePolicy {
                 utc_offset_minutes,
                 session_bytes,
                 security_taken,
+                next_open,
             );
             match action {
                 UpdateAction::InstallNow => {
@@ -463,6 +469,7 @@ impl AutoUpdatePolicy {
         utc_offset_minutes: i32,
         session_bytes: u64,
         security_taken: bool,
+        next_open: Option<i64>,
     ) -> (UpdateAction, Option<i64>) {
         // Disk space gates everything, deadline or not: an
         // install that cannot fit must not start.
@@ -503,10 +510,7 @@ impl AutoUpdatePolicy {
                 }
             }
             if !self.in_window(now, utc_offset_minutes) {
-                return (
-                    UpdateAction::Defer(DeferReason::OutsideWindow),
-                    self.next_window_open(now, utc_offset_minutes),
-                );
+                return (UpdateAction::Defer(DeferReason::OutsideWindow), next_open);
             }
             if c.metered_connection && !self.allow_metered {
                 return (UpdateAction::Defer(DeferReason::MeteredConnection), None);

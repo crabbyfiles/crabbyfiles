@@ -369,6 +369,28 @@ pub fn parse_gaming_compat(text: &str) -> Result<GamingCompatImport, Vec<String>
     }
     let mut out = GamingCompatImport::default();
     let mut errors = Vec::new();
+    // Bounded error collection: a crafted 256 KiB file of
+    // minimal malformed lines otherwise mints tens of
+    // thousands of formatted error strings.
+    const MAX_GAMING_ERRORS: usize = 128;
+    let mut errors_dropped = 0usize;
+    macro_rules! push_err {
+        ($msg:expr) => {
+            if errors.len() < MAX_GAMING_ERRORS {
+                errors.push($msg);
+            } else {
+                errors_dropped += 1;
+            }
+        };
+    }
+    // Id sets + totals: duplicate checks are O(1) (a linear
+    // scan per line is quadratic on thousands of crafted
+    // profiles/games), and the profile/game caps bind at
+    // insertion instead of after storing every entry.
+    let mut profile_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut game_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut total_profiles = 0usize;
+    let mut total_games = 0usize;
     for (lineno, raw) in text.split('\n').enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -383,33 +405,39 @@ pub fn parse_gaming_compat(text: &str) -> Result<GamingCompatImport, Vec<String>
         if matches!(key.trim(), "compat" | "game" | "default_compat_profile_id")
             && (key != key.trim() || raw.contains('\r'))
         {
-            errors.push(format!("line {}: malformed key line", lineno + 1));
+            push_err!(format!("line {}: malformed key line", lineno + 1));
             continue;
         }
         match key {
             "compat" => match parse_compat_line(value) {
                 Ok(p) => {
-                    if out.profiles.iter().any(|existing| existing.id == p.id) {
-                        errors.push(format!(
+                    if !profile_ids.insert(p.id.clone()) {
+                        push_err!(format!(
                             "line {}: duplicate compat profile id {:?}",
                             lineno + 1,
                             p.id
                         ));
                     } else {
-                        out.profiles.push(p);
+                        total_profiles += 1;
+                        if out.profiles.len() < MAX_GAMING_COMPAT_PROFILES {
+                            out.profiles.push(p);
+                        }
                     }
                 }
-                Err(e) => errors.push(format!("line {}: {e}", lineno + 1)),
+                Err(e) => push_err!(format!("line {}: {e}", lineno + 1)),
             },
             "game" => match parse_game_line(value) {
                 Ok(g) => {
-                    if out.games.iter().any(|existing| existing.id == g.id) {
-                        errors.push(format!("line {}: duplicate game id {:?}", lineno + 1, g.id));
+                    if !game_ids.insert(g.id.clone()) {
+                        push_err!(format!("line {}: duplicate game id {:?}", lineno + 1, g.id));
                     } else {
-                        out.games.push(g);
+                        total_games += 1;
+                        if out.games.len() < MAX_GAMING_GAME_PROFILES {
+                            out.games.push(g);
+                        }
                     }
                 }
-                Err(e) => errors.push(format!("line {}: {e}", lineno + 1)),
+                Err(e) => push_err!(format!("line {}: {e}", lineno + 1)),
             },
             "default_compat_profile_id" => {
                 let id = value;
@@ -417,14 +445,14 @@ pub fn parse_gaming_compat(text: &str) -> Result<GamingCompatImport, Vec<String>
                     // Conflicting defaults must not resolve by
                     // file position (last-wins silently switched
                     // every inheriting game's runtime/prefix).
-                    errors.push(format!(
+                    push_err!(format!(
                         "line {}: duplicate default_compat_profile_id",
                         lineno + 1
                     ));
                 } else if is_slug(id) {
                     out.default_profile_id = Some(id.to_string());
                 } else {
-                    errors.push(format!(
+                    push_err!(format!(
                         "line {}: default_compat_profile_id must be a lowercase slug",
                         lineno + 1
                     ));
@@ -433,34 +461,37 @@ pub fn parse_gaming_compat(text: &str) -> Result<GamingCompatImport, Vec<String>
             _ => {}
         }
     }
-    if out.profiles.len() > MAX_GAMING_COMPAT_PROFILES {
-        errors.push(format!(
-            "{} compat profiles, cap is {MAX_GAMING_COMPAT_PROFILES}",
-            out.profiles.len()
+    if total_profiles > MAX_GAMING_COMPAT_PROFILES {
+        push_err!(format!(
+            "{total_profiles} compat profiles, cap is {MAX_GAMING_COMPAT_PROFILES}"
         ));
     }
-    if out.games.len() > MAX_GAMING_GAME_PROFILES {
-        errors.push(format!(
-            "{} game profiles, cap is {MAX_GAMING_GAME_PROFILES}",
-            out.games.len()
+    if total_games > MAX_GAMING_GAME_PROFILES {
+        push_err!(format!(
+            "{total_games} game profiles, cap is {MAX_GAMING_GAME_PROFILES}"
         ));
     }
     if let Some(id) = &out.default_profile_id {
-        if !out.profiles.is_empty() && out.profile(id).is_none() {
-            errors.push(format!(
+        if total_profiles > 0 && !profile_ids.contains(id) {
+            push_err!(format!(
                 "default_compat_profile_id {id:?} references an unknown compat profile"
             ));
         }
     }
     for g in &out.games {
         if let Some(id) = &g.compat_profile_id {
-            if out.profile(id).is_none() {
-                errors.push(format!(
+            if !profile_ids.contains(id) {
+                push_err!(format!(
                     "game {:?} references unknown compat profile {id:?}",
                     g.id
                 ));
             }
         }
+    }
+    if errors_dropped > 0 {
+        errors.push(format!(
+            "and {errors_dropped} further errors (collection capped at {MAX_GAMING_ERRORS})"
+        ));
     }
     if errors.is_empty() {
         Ok(out)
@@ -1259,5 +1290,48 @@ mod proof145_tests {
             assert!(parse_gaming_compat(bad).is_err(), "{bad:?} accepted");
         }
         assert!(parse_gaming_compat("compat=p1|Name|proton|9.0|true|false|esync|pfx|MANGOHUD=1|-novid -windowed\ngame=g1|Title|game.exe|discrete||p1|\ndefault_compat_profile_id=p1\n").is_ok());
+    }
+
+    #[test]
+    fn chief1241_gaming_caps_bind_at_insertion_and_errors_bounded() {
+        // 200 distinct profiles: cap error names the total,
+        // stored profiles stop at the cap.
+        let mut text = String::new();
+        for i in 0..200 {
+            text.push_str(&format!(
+                "compat=p{i}|Name|proton|9.0|true|false|esync|pfx||\n"
+            ));
+        }
+        let errors = parse_gaming_compat(&text).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("200 compat profiles, cap is 32")),
+            "{errors:?}"
+        );
+        // Thousands of malformed lines: error collection is
+        // capped with a summary, not one string per line.
+        let text = "compat=x\n".repeat(5000);
+        let errors = parse_gaming_compat(&text).unwrap_err();
+        assert_eq!(errors.len(), 129);
+        assert!(
+            errors.last().unwrap().contains("further errors"),
+            "{errors:?}"
+        );
+        // Duplicate detection still exact past the cap.
+        let mut text = String::new();
+        for i in 0..40 {
+            text.push_str(&format!(
+                "compat=p{i}|Name|proton|9.0|true|false|esync|pfx||\n"
+            ));
+        }
+        text.push_str("compat=p39|Name|proton|9.0|true|false|esync|pfx||\n");
+        let errors = parse_gaming_compat(&text).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("duplicate compat profile")),
+            "{errors:?}"
+        );
     }
 }

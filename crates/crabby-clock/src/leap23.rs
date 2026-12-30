@@ -118,15 +118,15 @@ pub const MAX_ITEMS23: usize = 10_000;
 pub const MAX_SIM_STEPS23: i64 = 200_000;
 
 fn finite_in23(value: f64, lo: f64, hi: f64) -> bool {
-    value.is_finite() && value >= lo && value <= hi
+    foundation::text::finite_in(value, lo, hi)
 }
 
 fn positive23(value: f64, hi: f64) -> bool {
-    finite_in23(value, f64::MIN_POSITIVE, hi)
+    foundation::text::positive(value, hi)
 }
 
 fn nonnegative23(value: f64, hi: f64) -> bool {
-    finite_in23(value, 0.0, hi)
+    foundation::text::nonnegative(value, hi)
 }
 
 fn fraction23(value: f64) -> bool {
@@ -134,11 +134,7 @@ fn fraction23(value: f64) -> bool {
 }
 
 fn ok23(value: f64) -> Option<f64> {
-    if value.is_finite() {
-        Some(value)
-    } else {
-        None
-    }
+    foundation::text::finite_or_none(value)
 }
 
 /// Product of `numerators` over product of `denominators`,
@@ -156,16 +152,7 @@ fn scaled_prod_div23(numerators: &[f64], denominators: &[f64]) -> f64 {
 #[allow(dead_code)]
 /// (mantissa in [1, 2), exponent) for finite nonzero.
 fn decompose23(value: f64) -> (f64, i32) {
-    let mut value = value;
-    let mut adjust = 0i32;
-    if value.abs() < f64::MIN_POSITIVE {
-        value *= 1.844_674_407_370_955_2e19; // 2^64, exact
-        adjust = -64;
-    }
-    let bits = value.abs().to_bits();
-    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023 + adjust;
-    let mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
-    (mantissa, exponent)
+    foundation::checksum::decompose_f64(value)
 }
 
 fn scaled_prod_div_exp23(numerators: &[f64], denominators: &[f64], exp_offset: i32) -> f64 {

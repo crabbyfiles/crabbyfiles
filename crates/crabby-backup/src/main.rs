@@ -11705,18 +11705,20 @@ fn main() {
                 Some(path) => {
                     // Bounded read: size refusal must not come
                     // after reading a huge file whole.
-                    let read_policy = std::fs::File::open(path).and_then(|f| {
-                        use std::io::Read as _;
-                        let mut bytes = Vec::new();
-                        f.take(MAX_DRILL_POLICY_TEXT_BYTES as u64 + 1)
-                            .read_to_end(&mut bytes)?;
-                        String::from_utf8(bytes).map_err(|_| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "drill policy is not valid UTF-8",
-                            )
-                        })
-                    });
+                    let read_policy =
+                        foundation::fs::open_regular_nonblocking(std::path::Path::new(path), true)
+                            .and_then(|f| {
+                                use std::io::Read as _;
+                                let mut bytes = Vec::new();
+                                f.take(MAX_DRILL_POLICY_TEXT_BYTES as u64 + 1)
+                                    .read_to_end(&mut bytes)?;
+                                String::from_utf8(bytes).map_err(|_| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        "drill policy is not valid UTF-8",
+                                    )
+                                })
+                            });
                     let text = match read_policy {
                         Ok(t) if t.len() <= MAX_DRILL_POLICY_TEXT_BYTES => t,
                         Ok(_) => {
@@ -13033,18 +13035,25 @@ fn main() {
             }
         };
         if args.partials.is_some() {
-            let partials = list_partial_snapshots(&job);
-            for line in partial_report_lines(&job) {
+            // One scan feeds both the report lines and
+            // the exit code, so the two cannot disagree
+            // under a racing writer (and the
+            // examined-entries cap is paid once).
+            // Truncated counts as not-clean even when no
+            // partial was found within the scan cap:
+            // partials past it, if any, were not listed.
+            let scan = scan_partial_snapshots(&job);
+            for line in partial_report_lines_for(&job, &scan) {
                 println!("{line}");
             }
-            if !partials.is_empty() {
+            if !scan.partials.is_empty() || scan.truncated() {
                 std::process::exit(1);
             }
             return;
         }
         if args.catalog_check.is_some() {
             let report = catalog_consistency(&job);
-            for line in catalog_report_lines(&job) {
+            for line in catalog_report_lines_for(&job, &report) {
                 println!("{line}");
             }
             if !report.is_sound() || report.has_partials() {

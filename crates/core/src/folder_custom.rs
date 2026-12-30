@@ -775,11 +775,24 @@ fn read_custom_file(
         ));
         return None;
     }
-    match fs::read(&path) {
-        Ok(bytes) => Some(match source {
+    // Bounded single-open read at the same cap, no-follow to
+    // match the symlink refusal above: a file swapped for a
+    // FIFO/device/symlink or grown past the cap between the
+    // metadata check and the read refuses promptly instead
+    // of hanging the listing or loading whole; over-cap is
+    // the same ignored-with-note outcome.
+    match foundation::fs::read_bytes_bounded(&path, MAX_CUSTOM_FILE_BYTES, false) {
+        Ok(Some(bytes)) => Some(match source {
             CustomSource::DesktopIni => parse_desktop_ini(&bytes),
             CustomSource::DotDirectory => parse_dot_directory(&bytes),
         }),
+        Ok(None) => {
+            out.note(format!(
+                "{} is over the {MAX_CUSTOM_FILE_BYTES}-byte cap; ignored",
+                source.file_name()
+            ));
+            None
+        }
         Err(error) => {
             out.note(format!("{} could not be read: {error}", source.file_name()));
             None
@@ -1097,7 +1110,18 @@ pub fn write_desktop_ini(dir: &Path, edit: &CustomizationEdit) -> io::Result<Fol
                     "existing desktop.ini is over the size cap; refusing to rewrite it",
                 ));
             }
-            let bytes = fs::read(&path)?;
+            // Bounded single-open read at the same cap,
+            // no-follow to match the symlink refusal above:
+            // a swap/growth race refuses instead of hanging
+            // or rewriting from a partial read; over-cap is
+            // the same refuse-to-rewrite error.
+            let bytes = foundation::fs::read_bytes_bounded(&path, MAX_CUSTOM_FILE_BYTES, false)?
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "existing desktop.ini is over the size cap; refusing to rewrite it",
+                    )
+                })?;
             Some(decode_custom_bytes(&bytes).0)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -1308,6 +1332,24 @@ mod tests {
         );
         assert_eq!(parsed.icon.unwrap().kind, IconKind::ThemeName);
         assert_eq!(parsed.sort_role.as_deref(), Some("modificationtime"));
+    }
+
+    #[test]
+    fn chief1341_oversized_desktop_ini_ignored_with_note() {
+        let dir = std::env::temp_dir().join(format!("crabby-custom-big-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = fs::File::create(dir.join("desktop.ini")).unwrap();
+        file.set_len(MAX_CUSTOM_FILE_BYTES + 1).unwrap();
+        drop(file);
+        let custom = read_folder_customization(&dir).unwrap();
+        assert_eq!(custom.display_name, None);
+        assert!(
+            custom.diagnostics.iter().any(|d| d.contains("cap")),
+            "{:?}",
+            custom.diagnostics
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

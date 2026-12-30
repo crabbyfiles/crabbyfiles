@@ -13,6 +13,7 @@
 //! oversized files are refused and bounds refuse rather
 //! than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -21,104 +22,10 @@ pub const MAX_BYTES: usize = 256 * 1024;
 pub const MAX_ENTRIES: usize = 500;
 
 fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
-    if text.trim().is_empty() || text.trim() != text {
-        return Err(format!("{what} is empty or padded"));
-    }
-    if text.chars().count() > max {
-        return Err(format!("{what} over {max} chars; refusing"));
-    }
-    // Canonical invisible/format set (incl. noncharacters):
-    // a recorded identity must not visually impersonate
-    // another or hide credential material from review.
-    let format = |c: char| {
-        (c as u32 & 0xffff) >= 0xfffe
-            || matches!(c,
-                '\u{00ad}' | '\u{034f}' | '\u{061c}'
-                | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
-                | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
-                | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
-                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
-                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-                | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
-    };
-    if text.chars().any(|c| {
-        c.is_control() || c == '|' || c == ';' || format(c) || (c.is_whitespace() && c != ' ')
-    }) {
-        return Err(format!("{what} holds control or format characters"));
-    }
-    // Credential scan on a normalized copy: fullwidth ASCII
-    // folded, lowercased, whitespace removed, so
-    // "password = x" and fullwidth spellings cannot slip a
-    // secret into a recorded model past the plain patterns.
-    let lower: String = text
-        .chars()
-        .map(|c| {
-            let u = c as u32;
-            if (0xff01..=0xff5e).contains(&u) {
-                char::from_u32(u - 0xfee0).unwrap_or(c)
-            } else {
-                c
-            }
-        })
-        .collect::<String>()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    for marker in [
-        "password=",
-        "password:",
-        "passwd=",
-        "passwd:",
-        "pwd=",
-        "pwd:",
-        "token=",
-        "token:",
-        "secret=",
-        "secret:",
-        "api_key=",
-        "api_key:",
-        "apikey=",
-        "apikey:",
-        "api-key=",
-        "api-key:",
-        "access_token",
-        "refresh_token",
-        "client_secret",
-        "authorization:",
-        "cookie:",
-        "privatekey",
-        "private_key",
-        "-----begin",
-        "bearer",
-    ] {
-        if lower.contains(marker) {
-            return Err(format!(
-                "{what} carries credential-shaped material; refusing to store secrets"
-            ));
-        }
-    }
-    // URL credentials, with or without a scheme: an authority
-    // carrying '@' (or an encoded separator) before the path.
-    for marker in ["://", "//"] {
-        if let Some(pos) = lower.find(marker) {
-            let authority = lower[pos + marker.len()..].split('/').next().unwrap_or("");
-            if authority.contains('@') || authority.contains("%40") {
-                return Err(format!(
-                    "{what} carries URL credentials; refusing to store secrets"
-                ));
-            }
-        }
-    }
-    Ok(())
+    foundation::text::valid_record_text(text, what, max)
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    foundation::text::parse_u64_field(text, what)
 }
 fn inum(text: &str, what: &str) -> Result<i64, String> {
     text.trim()
@@ -126,10 +33,7 @@ fn inum(text: &str, what: &str) -> Result<i64, String> {
         .map_err(|_| format!("{what} wants a signed number, got {text:?}"))
 }
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 fn unesc(text: &str) -> Result<String, String> {
     let bytes = text.as_bytes();
@@ -221,7 +125,9 @@ impl CfRule {
                 RULE_KINDS.join("|")
             ));
         }
-        if self.threshold.abs() > MAX_THRESHOLD || self.threshold2.abs() > MAX_THRESHOLD {
+        if self.threshold.unsigned_abs() > MAX_THRESHOLD as u64
+            || self.threshold2.unsigned_abs() > MAX_THRESHOLD as u64
+        {
             return Err("cf rule threshold out of range; refusing".into());
         }
         if self.kind == "between" && self.threshold > self.threshold2 {
@@ -344,12 +250,10 @@ impl CfManagerBook {
         if self.rules.len() > MAX_ENTRIES {
             return Err(format!("already {MAX_ENTRIES} rules; refusing"));
         }
-        for (i, rule) in self.rules.iter().enumerate() {
+        let mut seen_rules_name: HashSet<String> = HashSet::new();
+        for rule in &self.rules {
             rule.validate()?;
-            if self.rules[..i]
-                .iter()
-                .any(|r| r.name.eq_ignore_ascii_case(&rule.name))
-            {
+            if !seen_rules_name.insert(rule.name.to_ascii_lowercase()) {
                 return Err(format!(
                     "cf rule {:?} is recorded twice; refusing",
                     rule.name
@@ -523,17 +427,33 @@ impl CfManagerBook {
         if self.rules.is_empty() {
             lines.push("empty: no conditional-format rules recorded".into());
         }
-        for rule in &self.rules {
-            if parse_range(&rule.range).is_none() {
+        // Parse each range once and order rule indices
+        // (stable priority sort, exactly `ordered()`'s
+        // order): the pairwise audit used to re-parse
+        // both ranges per pair. The pairwise scan remains
+        // O(rules^2) cheap comparisons; parse-once is the
+        // saving, and the pair lines themselves are
+        // output-sized and unchanged.
+        let parsed: Vec<Option<(u64, u64, u64, u64)>> = self
+            .rules
+            .iter()
+            .map(|rule| parse_range(&rule.range))
+            .collect();
+        for (rule, range) in self.rules.iter().zip(&parsed) {
+            if range.is_none() {
                 lines.push(format!(
                     "invalid-ref: rule {:?} range {:?} is not a valid A1 range",
                     rule.name, rule.range
                 ));
             }
         }
-        let ordered = self.ordered();
+        let mut order: Vec<usize> = (0..self.rules.len()).collect();
+        order.sort_by_key(|&i| self.rules[i].priority);
+        let ordered: Vec<&CfRule> = order.iter().map(|&i| &self.rules[i]).collect();
+        let ordered_ranges: Vec<Option<(u64, u64, u64, u64)>> =
+            order.iter().map(|&i| parsed[i]).collect();
         for (i, a) in ordered.iter().enumerate() {
-            for b in &ordered[i + 1..] {
+            for (j, b) in ordered.iter().enumerate().skip(i + 1) {
                 if a.priority == b.priority {
                     lines.push(format!(
                         "duplicate-priority: rules {:?} and {:?} share priority {}",
@@ -541,7 +461,7 @@ impl CfManagerBook {
                     ));
                 }
                 if let (Some((ac1, ar1, ac2, ar2)), Some((bc1, br1, bc2, br2))) =
-                    (parse_range(&a.range), parse_range(&b.range))
+                    (ordered_ranges[i], ordered_ranges[j])
                 {
                     if ac1 <= bc2 && bc1 <= ac2 && ar1 <= br2 && br1 <= ar2 {
                         lines.push(format!(
@@ -565,14 +485,26 @@ impl CfManagerBook {
     pub fn preview(&self) -> Vec<String> {
         let mut sorted = self.preview_values.clone();
         sorted.sort_unstable_by(|a, b| b.cmp(a));
+        // First rank per distinct value (ties share the
+        // first position, as the linear `position` found),
+        // rules ordered and ranges parsed once instead of
+        // per preview value: O(values * (values + rules
+        // log rules)) before.
+        let mut rank_of: std::collections::HashMap<i64, u64> =
+            std::collections::HashMap::with_capacity(sorted.len());
+        for (i, value) in sorted.iter().enumerate() {
+            rank_of.entry(*value).or_insert(i as u64 + 1);
+        }
+        let ordered: Vec<_> = self
+            .ordered()
+            .into_iter()
+            .filter(|rule| parse_range(&rule.range).is_some())
+            .collect();
         let mut lines = Vec::new();
         for value in &self.preview_values {
-            let rank = sorted.iter().position(|v| v == value).map(|i| i as u64 + 1);
+            let rank = rank_of.get(value).copied();
             let mut hits = Vec::new();
-            for rule in self.ordered() {
-                if parse_range(&rule.range).is_none() {
-                    continue;
-                }
+            for rule in &ordered {
                 if rule.matches(*value, rank) {
                     hits.push(format!("{:?} ({})", rule.name, rule.style));
                     if rule.stop_if_true {
@@ -661,6 +593,14 @@ impl CfManagerBook {
         out
     }
     pub fn decode(text: &str) -> Result<CfManagerBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("cf-manager file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-cf-manager v1") {
             return Err("cf-manager file has an unknown header".into());
@@ -767,6 +707,12 @@ pub fn save_cf_manager(dir: &Path, book: &CfManagerBook) -> Result<PathBuf, Stri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = CfManagerBook::decode(&"x".repeat(MAX_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
     #[test]
     fn demo_audit_and_plan() {
@@ -781,6 +727,14 @@ mod tests {
         assert!(CfManagerBook::parse_spec("W", "", "A|B2|greater|1|0|1|no|s").is_err());
         assert!(CfManagerBook::parse_spec("W", "", "A|A1:B2|between|9|1|1|no|s").is_err());
         assert!(CfManagerBook::parse_spec("W", "", "A|A1:B2|greater|1|0|0|no|s").is_err());
+        // i64::MIN: abs() panicked in debug and wrapped
+        // negative in release, passing the bound fail-open.
+        assert!(CfManagerBook::parse_spec(
+            "W",
+            "",
+            "A|A1:B2|greater|-9223372036854775808|0|1|no|s"
+        )
+        .is_err());
         let mut book = CfManagerBook::demo();
         assert!(
             book.apply_record("High|A1:B2|greater|1|0|9|no|s").is_err(),
@@ -901,5 +855,59 @@ mod tests {
             book.workbook = bad.into();
             assert!(book.validate().is_err(), "{bad:?} must refuse");
         }
+    }
+
+    #[test]
+    fn preview_tied_values_share_first_rank_pin() {
+        let book = CfManagerBook::parse_spec(
+            "W",
+            "Sheet1|100,100,90",
+            "Top|A1:B9|top|1|0|1|no|gold;Broken|Z9:A1|greater|5|0|2|no|grey",
+        )
+        .unwrap();
+        let preview = book.preview();
+        assert_eq!(preview.len(), 3, "{preview:?}");
+        assert!(preview[0].contains("\"Top\""), "{preview:?}");
+        assert!(
+            preview[1].contains("\"Top\""),
+            "tie shares rank 1: {preview:?}"
+        );
+        assert!(preview[2].contains("no rule matches"), "{preview:?}");
+        let f = book.findings().join("\n");
+        assert!(f.contains("invalid-ref: rule \"Broken\""), "{f}");
+    }
+
+    #[test]
+    fn findings_tied_priority_pair_order_pin() {
+        // Remy note on #2249: findings replicates
+        // `ordered()` as a stable priority sort over
+        // indices, so tied priorities must keep insertion
+        // order in every duplicate/overlap pair line.
+        // Insertion Zed(2), Alpha(1), Mid(1), Beta(2)
+        // orders as Alpha, Mid, Zed, Beta.
+        let book = CfManagerBook::parse_spec(
+            "W",
+            "Sheet1|",
+            "Zed|A1:B9|greater|5|0|2|no|grey;Alpha|A1:B9|greater|5|0|1|no|gold;Mid|A1:B9|greater|5|0|1|no|blue;Beta|A1:B9|greater|5|0|2|no|red",
+        )
+        .unwrap();
+        let overlap = |a: &str, b: &str| {
+            format!(
+                "overlap: rules {a:?} (A1:B9) and {b:?} (A1:B9) cover shared cells; priority order decides"
+            )
+        };
+        assert_eq!(
+            book.findings(),
+            vec![
+                "duplicate-priority: rules \"Alpha\" and \"Mid\" share priority 1".to_string(),
+                overlap("Alpha", "Mid"),
+                overlap("Alpha", "Zed"),
+                overlap("Alpha", "Beta"),
+                overlap("Mid", "Zed"),
+                overlap("Mid", "Beta"),
+                "duplicate-priority: rules \"Zed\" and \"Beta\" share priority 2".to_string(),
+                overlap("Zed", "Beta"),
+            ]
+        );
     }
 }

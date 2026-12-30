@@ -67,17 +67,7 @@ fn read(path: &Path) -> Option<String> {
     Some(text.to_string())
 }
 fn is_format_spoof(c: char) -> bool {
-    c.is_control()
-        || (c as u32 & 0xffff) >= 0xfffe
-        || matches!(c,
-        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
-        | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
-        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
-        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
-        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+    c.is_control() || foundation::text::is_format_char(c)
 }
 fn clean_name(name: &str) -> String {
     name.chars()
@@ -119,7 +109,12 @@ fn list(dir: &Path) -> Vec<String> {
 fn canon_u64(s: &str) -> Option<u64> {
     // One trailing newline is the sysfs file shape; padding is not.
     let s = s.strip_suffix('\n').unwrap_or(s);
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    // Length first (chief1541): a u64 has at most 20 digits,
+    // so a longer digit run is refused without scanning it.
+    if s.is_empty()
+        || s.len() > 20
+        || !s.bytes().all(|b| b.is_ascii_digit())
+        || (s.len() > 1 && s.starts_with('0'))
     {
         return None;
     }
@@ -234,7 +229,11 @@ pub fn parse_loadavg(s: &str) -> Option<(f32, f32, f32)> {
     // Exact /proc shape: three loads, running/total, last pid.
     // Missing/extra/garbage tail fields are not a readout.
     let s = s.strip_suffix('\n').unwrap_or(s);
-    if s.trim() != s || s.contains('\t') || s.contains("  ") {
+    // Length first (chief1541): a real loadavg line is well
+    // under 128 bytes; without this the field collect below
+    // materialised one entry per space in a hostile string
+    // before the exact field count was checked.
+    if s.len() > 128 || s.trim() != s || s.contains('\t') || s.contains("  ") {
         return None;
     }
     let fields: Vec<&str> = s.split(' ').collect();
@@ -996,5 +995,27 @@ mod proof24_tests {
             "0% not-charging claimed plugged"
         );
         assert!(parse_battery("99", "Full", "BAT0").is_some());
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5b_tests {
+    use super::*;
+
+    #[test]
+    fn chief1541_loadavg_and_canon_u64_length_bounds() {
+        assert_eq!(
+            parse_loadavg("0.52 0.58 0.59 2/123 4567\n"),
+            Some((0.52, 0.58, 0.59))
+        );
+        // Space flood: refused by length, not collected.
+        assert_eq!(parse_loadavg(&" ".repeat(100_000)), None);
+        assert_eq!(
+            parse_loadavg(&format!("0.52 0.58 0.59 2/123 {}", "9".repeat(200))),
+            None
+        );
+        assert_eq!(canon_u64("18446744073709551615"), Some(u64::MAX));
+        assert_eq!(canon_u64(&"9".repeat(100_000)), None);
+        assert_eq!(canon_u64("007"), None);
     }
 }

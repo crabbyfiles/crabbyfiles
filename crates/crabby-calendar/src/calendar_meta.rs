@@ -831,31 +831,10 @@ pub fn parse_calendar_meta(input: &str) -> MetaResult<CalendarMeta> {
 
 fn fold_line(line: &str, out: &mut String) {
     // RFC 5545 folding: 75-octet lines, continuation starts
-    // with one space. Never split a UTF-8 character.
-    let mut rest = line;
-    let mut first = true;
-    loop {
-        let budget = if first { 75 } else { 74 };
-        if rest.len() <= budget {
-            if !first {
-                out.push(' ');
-            }
-            out.push_str(rest);
-            out.push_str("\r\n");
-            return;
-        }
-        let mut cut = budget;
-        while cut > 0 && !rest.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        if !first {
-            out.push(' ');
-        }
-        out.push_str(&rest[..cut]);
-        out.push_str("\r\n");
-        rest = &rest[cut..];
-        first = false;
-    }
+    // with one space. Never split a UTF-8 character. (The
+    // local `cut > 0` guard could never fire: a char is at
+    // most 4 bytes against a 74/75-octet budget.)
+    foundation::text::fold_line(line, out)
 }
 
 fn format_duration(secs: i64) -> String {
@@ -1217,5 +1196,22 @@ END:VEVENT\r\nEND:VCALENDAR\r\n";
         let conf = &parsed.events[0].conferences[0];
         assert_eq!(conf.label, "Room; A");
         assert_eq!(conf.uri, "https://meet.example.com/very-long-code");
+    }
+
+    #[test]
+    fn delegated_fold_line_pins_75_octet_utf8_boundary() {
+        let line = format!("{}\u{e9}{}", "a".repeat(74), "b".repeat(80));
+        let mut out = String::new();
+        fold_line(&line, &mut out);
+        let physical: Vec<&str> = out.split("\r\n").collect();
+        assert_eq!(physical[0], "a".repeat(74));
+        assert!(physical[1].starts_with(" \u{e9}"));
+        assert!(physical.iter().all(|l| l.len() <= 75));
+        let mut empty = String::new();
+        fold_line("", &mut empty);
+        assert_eq!(empty, "\r\n");
+        let mut exact = String::new();
+        fold_line(&"x".repeat(75), &mut exact);
+        assert_eq!(exact, format!("{}\r\n", "x".repeat(75)));
     }
 }

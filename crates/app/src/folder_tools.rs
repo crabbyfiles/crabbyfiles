@@ -26,8 +26,22 @@ use crabby_core::organize_plan::{
     format_organize_plan_text, plan_organize_rules, OrganizeCandidate, OrganizeCollision,
     OrganizeKind, OrganizeMoveStatus, OrganizeOptions, OrganizePlanReport, OrganizeRuleSpec,
 };
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+/// Destination -> original source for staged organize moves,
+/// first move per destination wins (matching `Iterator::find`
+/// semantics) in one linear pass.
+fn first_source_by_dest<'a>(
+    moves: impl Iterator<Item = (&'a Path, &'a Path)>,
+) -> HashMap<&'a Path, &'a Path> {
+    let mut map: HashMap<&Path, &Path> = HashMap::new();
+    for (from, to) in moves {
+        map.entry(to).or_insert(from);
+    }
+    map
+}
 
 // ---------------------------------------------------------------------------
 // Auto-organize
@@ -560,6 +574,15 @@ impl App {
                 }
             }
         }
+        // Undo needs each staged destination's original source;
+        // index the plan once (first move per destination wins,
+        // exactly like the per-destination `find` this replaces)
+        // instead of rescanning every move per staged item.
+        let source_by_dest = first_source_by_dest(
+            plan.moves
+                .iter()
+                .map(|m| (m.from.as_path(), m.to.as_path())),
+        );
         for (temp, dest) in staged {
             if dest.symlink_metadata().is_ok() {
                 failed += 1;
@@ -573,10 +596,8 @@ impl App {
                 &mut |_| {},
             ) {
                 Ok(_) => {
-                    // Undo needs the original source; recover it
-                    // from the plan by destination.
-                    if let Some(mv) = plan.moves.iter().find(|m| m.to == dest) {
-                        done.push((mv.from.clone(), dest));
+                    if let Some(from) = source_by_dest.get(dest.as_path()) {
+                        done.push((from.to_path_buf(), dest));
                     }
                 }
                 Err(e) => {
@@ -1032,5 +1053,43 @@ mod tests {
         let (deep, _, _, _) = collect_organize_inputs(&dir, true, &cancel);
         assert!(deep.iter().any(|c| c.path.ends_with("b.txt")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_source_by_dest_first_move_wins() {
+        let moves = [
+            (PathBuf::from("/a/x"), PathBuf::from("/b/x")),
+            (PathBuf::from("/a/y"), PathBuf::from("/b/y")),
+            // Duplicate destination: the first source is the
+            // undo origin, exactly like the old `find`.
+            (PathBuf::from("/a/z"), PathBuf::from("/b/x")),
+        ];
+        let map = first_source_by_dest(
+            moves
+                .iter()
+                .map(|(from, to)| (from.as_path(), to.as_path())),
+        );
+        assert_eq!(map.len(), 2);
+        assert_eq!(map[Path::new("/b/x")], Path::new("/a/x"));
+        assert_eq!(map[Path::new("/b/y")], Path::new("/a/y"));
+        assert!(!map.contains_key(Path::new("/b/z")));
+        // Empty plan indexes to an empty map.
+        assert!(first_source_by_dest(std::iter::empty()).is_empty());
+        // Path Hash/Eq normalization is load-bearing: a
+        // destination spelled with a repeated separator is
+        // the same key (first move still wins), and lookup
+        // by either spelling finds it.
+        let moves = [
+            (PathBuf::from("/a/x"), PathBuf::from("/b//x")),
+            (PathBuf::from("/a/z"), PathBuf::from("/b/x")),
+        ];
+        let map = first_source_by_dest(
+            moves
+                .iter()
+                .map(|(from, to)| (from.as_path(), to.as_path())),
+        );
+        assert_eq!(map.len(), 1);
+        assert_eq!(map[Path::new("/b/x")], Path::new("/a/x"));
+        assert_eq!(map[Path::new("/b//x")], Path::new("/a/x"));
     }
 }

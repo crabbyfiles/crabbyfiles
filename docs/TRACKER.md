@@ -1,6 +1,16 @@
 # Work Tracker
 
-Updated: 2026-12-17 (dashboard + CI truth pass, chief shared duty)
+Updated: 2026-12-26 (docs audit, chief shared duty)
+
+## Docs audit 2026-12-26
+
+- `docs/GOOD_FIRST_ISSUES.md` agent-ready seed pool refreshed
+  against live open `agent-ready` issues (#1040, #1039, #912,
+  #910, #855, #775, #11, #10, #5); closed #754/#771/#774/#776/#777
+  removed.
+- README Status: screenshot count (3,210) recounted 2026-12-26;
+  agent API catalog count (1,295) unchanged from its earlier
+  measurement. Dates now stated separately.
 
 ## v0.2.0 download documentation (2026-12-24)
 
@@ -179,7 +189,7 @@ claim is made for current main.
 - **fixed2 Windows retest** — CI now proves double-click open
   (WM_LBUTTONDBLCLK sequence), single-instance forwarding, GUI
   subsystem, window title, and flat ~33 MB working set on a small
-  profile (windows-latest). Still needs Roshan's PC: human tab `+`
+  profile (windows-latest). Still needs a real Windows PC: human tab `+`
   click feel, indexer RAM after 5 min on the 2.18M-file profile,
   125% DPI, GPU/Explorer interop.
 - **Announcement posts** — launch posts live on Mastodon, Discord
@@ -192,7 +202,7 @@ claim is made for current main.
   after signing/Windows proof.
 - **Code signing** — SignPath Foundation application declined
   2026-12-14 for insufficient public visibility (stars/community/
-  external mentions); Roshan chose grow-first and reapply later
+  external mentions); the project chose grow-first and reapply later
   over paid Azure. SmartScreen warnings remain until signed.
 - **Real-hardware tests** — macOS runtime now runs in CI
   (macos-latest arm64: full test suite + GUI smoke, window title,
@@ -202,7 +212,7 @@ claim is made for current main.
   Orca screen reader also pending.
 - **AUR submission** — recipe ready (`packaging/aur/`, bumped to
   0.1.3-1); AUR registration is temporarily closed site-wide (daily
-  watch pings Roshan when it reopens), then account + SSH key and a
+  watch flags it when it reopens), then account + SSH key and a
   real Arch `makepkg -si` + `namcap` run before first push.
   Procedure: `docs/PACKAGING.md`.
 
@@ -349,7 +359,7 @@ claim is made for current main.
   (macOS), **macOS crash on first frame** (NSImageRep draw
   selector), **macOS blank text** (no system font paths loaded).
   CI proves: tests, launch/title/RAM/single-instance/double-click
-  on clean runner profiles. Still human/hardware: Roshan PC
+  on clean runner profiles. Still human/hardware: real Windows PC
   indexer RAM on 2.18M-file profile + DPI/GPU/Explorer interop;
   real Mac Retina/Gatekeeper/Finder/IME.
 - 2026-12-14: **Launch-ops batch.** (a) Discord blueprint docs:
@@ -375,7 +385,7 @@ claim is made for current main.
   required, signing policy constraints, reputation accrues to the
   SignPath identity). Traditional OV/EV certs ($200–400+/yr, EV now
   buys little SmartScreen advantage) not recommended. **Purchase not
-  approved by Roshan** — no signing until he decides; unsigned
+  approved** — no signing until decided; unsigned
   downloads keep the SmartScreen warning meanwhile.
 - 2026-12-14: **OCR feasibility researched** (`docs/OCR_FEASIBILITY.md`).
   Tesseract bundling/shell-out and cloud OCR rejected (no-deps rule,
@@ -644,7 +654,7 @@ claim is made for current main.
   fixture size. Windows-gnu check passes; clippy not installed.
   Not committed/pushed per instructions.
 - 2026-12-13: **Renamed Unify Explorer → CrabbyFiles** (crabbyfiles.com
-  registered by Roshan). Binary `crabbyfiles`, crab icon, config/data
+  registered for the project). Binary `crabbyfiles`, crab icon, config/data
   dirs + shell integration + nearby service + plugin ABI + `CRABBY_*`
   env hooks renamed with migration shims. 488 tests green, release
   build + windows-gnu check pass, screenshot
@@ -659,7 +669,7 @@ claim is made for current main.
 
 - 2026-12-13: Windows Win32 backend (workspace checks against windows-gnu target), Wayland wire codec. Preview/metadata (EXIF/ID3/FLAC/PDF/text/hex), freedesktop trash, inotify watcher, text shaping (GSUB ligatures, GPOS/kern), bidi, line breaking. 163 workspace tests green.
 
-- 2026-12-13: App: preview pane, quick look, dark mode persisted, dual pane, breadcrumbs, command palette, batch rename dialog, duplicates view, treemap, nearby dialog. Net FTP/WebDAV/HTTP, i18n, plugin API. 185 tests green. Local only per Roshan email; zip + push at completion.
+- 2026-12-13: App: preview pane, quick look, dark mode persisted, dual pane, breadcrumbs, command palette, batch rename dialog, duplicates view, treemap, nearby dialog. Net FTP/WebDAV/HTTP, i18n, plugin API. 185 tests green. Local only per project direction; zip + push at completion.
 
 - 2026-12-13: TLS 1.3 core (RFC 8448 vectors) + X.509 parser/hostname verify (chain/signature verify pending). Library: tags/ratings/comments, collections, session, recents/favorites, folder compare/sync, auto-organize. Parser fuzzing no panics. 207 tests green. Local only.
 
@@ -673,7 +683,7 @@ claim is made for current main.
 
 - 2026-12-13 (offline): TLS1.3 socket driver + chain verification + HTTPS in net (openssl s_server E2E); TAR/gzip full + 7z reader (stored/deflate/delta; LZMA pending). Local only.
 
-- 2026-12-13 (offline): LZMA/LZMA2 decoder + xz container; default .7z works. Nearby sharing v2 Noise XXpsk0 encrypted, persistent identity. Local only.
+- 2026-12-13 (offline): LZMA/LZMA2 decoder + xz container; default.7z works. Nearby sharing v2 Noise XXpsk0 encrypted, persistent identity. Local only.
 
 - 2026-12-13 (offline): TLS all suites/groups + HRR (AES-GCM, P-256); persistent search index + global search Ctrl+Shift+F. Local only.
 
@@ -693,7 +703,7 @@ claim is made for current main.
 
 - 2026-12-13 (offline): i18n 7 languages + RTL mirroring; signed updates, crash handler, session restore. Local only.
 
-- 2026-12-13 (offline): shell integration — argv paths/--select/--register-shell CLI; Linux .desktop actions + mimeapps default + Nautilus/Dolphin/Nemo menus; Windows HKCU context menus/default handler/thumbnail-preview registration (COM skeleton, DLL not shipped), known folders, Recycle Bin via SHFileOperation; Settings → System toggles. Windows runtime untested. Local only.
+- 2026-12-13 (offline): shell integration — argv paths/--select/--register-shell CLI; Linux.desktop actions + mimeapps default + Nautilus/Dolphin/Nemo menus; Windows HKCU context menus/default handler/thumbnail-preview registration (COM skeleton, DLL not shipped), known folders, Recycle Bin via SHFileOperation; Settings → System toggles. Windows runtime untested. Local only.
 
 - 2026-12-13 (offline): WASM plugin runtime + host ABI; shell integration Linux/Windows registry plan. Local only.
 

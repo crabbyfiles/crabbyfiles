@@ -135,7 +135,7 @@ fn validate_category(category: Option<&str>) -> Result<(), String> {
 }
 
 fn is_leap_year(year: i64) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    foundation::time::days_in_month(year, 2) == 29
 }
 
 /// Strict `YYYY-MM-DD` real calendar date (leap years
@@ -408,10 +408,7 @@ pub fn render_family_gate_launch_stamped(
 }
 
 fn now_epoch_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    foundation::time::now_unix_u64()
 }
 
 /// Render stamped with this process and the current epoch.
@@ -1111,5 +1108,21 @@ mod proof36_tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(!family_gate_file(&r).exists());
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5b_tests {
+    use super::*;
+
+    #[test]
+    fn chief1541_now_epoch_secs_delegates_to_foundation() {
+        // Sane wall clock (after 2023-11) and identical to
+        // the foundation helper it now delegates to, modulo
+        // a one-second tick between the two calls.
+        let a = now_epoch_secs();
+        let b = foundation::time::now_unix_u64();
+        assert!(a > 1_700_000_000, "{a}");
+        assert!(a.abs_diff(b) <= 1, "{a} vs {b}");
     }
 }

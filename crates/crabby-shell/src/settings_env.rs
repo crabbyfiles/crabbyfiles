@@ -363,6 +363,9 @@ impl EnvSet {
     pub fn path_issues(&self, name: &str) -> Vec<PathIssue> {
         let entries = self.path_entries(name);
         let mut issues = Vec::new();
+        // Seen-set: `entries[..i].contains(e)` rescanned the
+        // prefix per entry (quadratic in entry count).
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for (i, e) in entries.iter().enumerate() {
             if e.is_empty() {
                 issues.push(PathIssue::EmptyEntry { index: i });
@@ -372,7 +375,7 @@ impl EnvSet {
                     entry: e.clone(),
                 });
             }
-            if entries[..i].contains(e) && !e.is_empty() {
+            if !e.is_empty() && !seen.insert(e.as_str()) {
                 issues.push(PathIssue::DuplicateEntry {
                     index: i,
                     entry: e.clone(),
@@ -393,8 +396,9 @@ impl EnvSet {
             })?
             .to_string();
         let mut kept: Vec<&str> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for e in current.split(':') {
-            if !e.is_empty() && !kept.contains(&e) {
+            if !e.is_empty() && seen.insert(e) {
                 kept.push(e);
             }
         }
@@ -413,15 +417,15 @@ impl EnvSet {
         // never inject another scope's line.
         let mut lines = Vec::new();
         for (scope, vars) in [(Scope::User, &self.user), (Scope::System, &self.system)] {
-            let mut seen: Vec<&str> = Vec::new();
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
             for v in vars {
                 if seen.len() >= MAX_VARS_PER_SCOPE
-                    || seen.contains(&v.name.as_str())
+                    || seen.contains(v.name.as_str())
                     || validate(&v.name, &v.value).is_err()
                 {
                     continue;
                 }
-                seen.push(&v.name);
+                seen.insert(&v.name);
                 lines.push(format!("{}.{}={}", scope.slug(), v.name, esc(&v.value)));
             }
         }
@@ -440,7 +444,11 @@ impl EnvSet {
         }
         let mut set = EnvSet::default();
         let mut skipped = 0usize;
-        let mut seen: Vec<(Scope, String)> = Vec::new();
+        // Borrowed-name sets per scope: the old Vec scan was
+        // quadratic over lines and cloned the name on every
+        // membership check. Names borrow from `text`.
+        let mut seen_user: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut seen_system: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -450,17 +458,25 @@ impl EnvSet {
                 let (key, value) = line.split_once('=')?;
                 let (scope, name) = key.split_once('.')?;
                 let scope = Scope::from_slug(scope)?;
-                Some((scope, name.to_string(), unesc(value)))
+                Some((scope, name, unesc(value)))
             })();
             match parsed {
                 // First valid occurrence wins (proof16):
                 // a duplicate line must not silently
-                // replace the earlier value.
+                // replace the earlier value. A name is only
+                // claimed once its set succeeds, exactly as
+                // before, so a failed first line does not
+                // block a later valid twin.
                 Some((scope, name, value))
-                    if !seen.contains(&(scope, name.clone()))
-                        && set.set(scope, &name, &value).is_ok() =>
+                    if !match scope {
+                        Scope::User => seen_user.contains(name),
+                        Scope::System => seen_system.contains(name),
+                    } && set.set(scope, name, &value).is_ok() =>
                 {
-                    seen.push((scope, name));
+                    match scope {
+                        Scope::User => seen_user.insert(name),
+                        Scope::System => seen_system.insert(name),
+                    };
                 }
                 _ => skipped += 1,
             }
@@ -517,15 +533,7 @@ pub struct ParsedEnv {
 }
 
 fn utf8_len(first: u8) -> usize {
-    if first < 0x80 {
-        1
-    } else if first >> 5 == 0b110 {
-        2
-    } else if first >> 4 == 0b1110 {
-        3
-    } else {
-        4
-    }
+    foundation::text::utf8_len(first)
 }
 
 fn esc(s: &str) -> String {
@@ -553,11 +561,7 @@ pub struct EnvSettings {
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
-    match s {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
+    foundation::text::parse_bool(s)
 }
 
 impl Default for EnvSettings {
@@ -1228,5 +1232,76 @@ mod proof24_tests {
         });
         set.remove(Scope::User, "PATH").unwrap();
         assert_eq!(set.get("PATH"), None, "stale twin survived remove");
+    }
+}
+
+#[cfg(test)]
+mod chief0311_tests {
+    use super::*;
+
+    #[test]
+    fn chief0311_path_and_text_dedup_first_wins() {
+        let mut s = EnvSet::default();
+        s.set(Scope::User, "PATH", "/a::rel:/a:/b:/a").unwrap();
+        let issues = s.path_issues("PATH");
+        // Empty entries are flagged once each, never as
+        // duplicates; duplicate /a flagged at each repeat.
+        assert_eq!(issues.len(), 4, "{issues:?}");
+        assert!(matches!(issues[0], PathIssue::EmptyEntry { index: 1 }));
+        assert!(matches!(
+            issues[1],
+            PathIssue::RelativeEntry { index: 2, .. }
+        ));
+        assert!(matches!(
+            issues[2],
+            PathIssue::DuplicateEntry { index: 3, .. }
+        ));
+        assert!(matches!(
+            issues[3],
+            PathIssue::DuplicateEntry { index: 5, .. }
+        ));
+        assert_eq!(s.dedupe_path(Scope::User, "PATH").unwrap(), 3);
+        assert_eq!(s.get("PATH"), Some("/a:rel:/b"));
+        // Forged duplicate twins: first wins in to_text.
+        s.user.push(EnvVar {
+            name: "PATH".into(),
+            value: "/evil".into(),
+        });
+        let text = s.to_text();
+        assert_eq!(text.matches("user.PATH=").count(), 1, "{text}");
+        assert!(!text.contains("/evil"), "{text}");
+        // Parse: first valid wins; a failed first line does
+        // not claim the name for a later valid twin.
+        let parsed = EnvSet::from_text(
+            "user.A=one\nuser.A=two\nsystem.A=sys\nuser.B=bad%0Avalue\nuser.B=good\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.set.get_in(Scope::User, "A"), Some("one"));
+        assert_eq!(parsed.set.get_in(Scope::System, "A"), Some("sys"));
+        assert_eq!(parsed.set.get_in(Scope::User, "B"), Some("good"));
+        assert_eq!(parsed.skipped, 2);
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5b_tests {
+    use super::*;
+
+    #[test]
+    fn chief1541_utf8_len_delegates_to_foundation() {
+        for (first, want) in [
+            (0x00u8, 1usize),
+            (0x7f, 1),
+            (0x80, 4),
+            (0xc2, 2),
+            (0xdf, 2),
+            (0xe0, 3),
+            (0xef, 3),
+            (0xf0, 4),
+            (0xff, 4),
+        ] {
+            assert_eq!(utf8_len(first), want, "{first:#x}");
+            assert_eq!(utf8_len(first), foundation::text::utf8_len(first));
+        }
     }
 }

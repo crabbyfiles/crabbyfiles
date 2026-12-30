@@ -282,7 +282,7 @@ pub fn decode_image(data: &[u8]) -> Result<Image> {
 }
 
 fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
-    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
+    foundation::color::argb_u8(a, r, g, b)
 }
 
 // ------------------------------------------------------------------ inflate
@@ -671,18 +671,7 @@ fn bytes_len_hint(all: &[u8], rest: &[u8]) -> usize {
 // ---------------------------------------------------------------------- PNG
 
 fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
+    foundation::checksum::crc32(data)
 }
 
 fn paeth(a: i32, b: i32, c: i32) -> u8 {
@@ -1354,12 +1343,7 @@ mod tests {
     use super::*;
 
     fn adler32(data: &[u8]) -> u32 {
-        let (mut a, mut b) = (1u32, 0u32);
-        for &byte in data {
-            a = (a + byte as u32) % 65521;
-            b = (b + a) % 65521;
-        }
-        (b << 16) | a
+        foundation::checksum::adler32(data)
     }
 
     /// Build a PNG with a stored-block zlib stream (no compression).

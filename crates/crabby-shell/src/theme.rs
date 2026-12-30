@@ -47,6 +47,7 @@
 //! kept deliberately and flagged in the overhaul report.
 
 use crabby_suite_ui::chrome::{self as suite, Pal};
+use crabby_suite_ui::ink_on;
 use crabby_suite_ui::AccentChoice;
 use foundation::Color;
 use ui::ThemeKind;
@@ -72,36 +73,10 @@ pub(crate) fn load_accent() -> AccentChoice {
     crabby_suite_ui::load_shared_accent()
 }
 
-/// Move `accent` until it reads as text (AA) on `surface`:
-/// darken on light surfaces, lighten on dark ones. Same
-/// derivation the sibling overhauls use.
-fn ink_on(accent: Color, surface: Color) -> Color {
-    let mut c = Color::rgb(accent.r, accent.g, accent.b);
-    let toward = if surface.contrast_ratio(Color::BLACK) > surface.contrast_ratio(Color::WHITE) {
-        Color::BLACK
-    } else {
-        Color::WHITE
-    };
-    for _ in 0..48 {
-        if c.contrast_ratio(surface) >= 4.5 {
-            break;
-        }
-        c = c.lerp(toward, 0.08);
-    }
-    c
-}
-
 /// Accent fill deepened until white text on it meets AA,
 /// for any exact accent colour.
 pub(crate) fn active_pill(accent: Color) -> Color {
-    let mut c = Color::rgb(accent.r, accent.g, accent.b);
-    for _ in 0..40 {
-        if Color::WHITE.contrast_ratio(c) >= 4.5 {
-            break;
-        }
-        c = c.lerp(Color::BLACK, 0.08);
-    }
-    c
+    crabby_suite_ui::chrome::active_pill(accent)
 }
 
 /// Derived shell tokens for one (kind, accent, density)

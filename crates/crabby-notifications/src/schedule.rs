@@ -41,7 +41,7 @@ pub const DAYS_WEEKEND: u8 = 0x60; // Sat, Sun
 const DAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 /// One named, weekday-aware focus window.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FocusSchedule {
     pub name: String,
     /// `DoNotDisturb` or `Focus`; `Off` is rejected (a window
@@ -52,6 +52,30 @@ pub struct FocusSchedule {
     pub start_min: u16,
     pub end_min: u16,
     pub enabled: bool,
+}
+
+// Manual Debug: derived Debug printed the schedule name
+// (user config text, e.g. a health-related routine) into
+// any log/panic that formatted a schedule or set.
+impl std::fmt::Debug for FocusSchedule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FocusSchedule")
+            .field("name", &"<redacted>")
+            .field("mode", &self.mode)
+            .field("days", &self.days)
+            .field("start_min", &self.start_min)
+            .field("end_min", &self.end_min)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ScheduleSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScheduleSet")
+            .field("schedules", &self.schedules.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Identity key for schedule names: Unicode case-folded with
@@ -79,6 +103,61 @@ pub fn schedule_name_key(name: &str) -> String {
         }
     }
     out.trim_end().to_string()
+}
+
+/// True when `schedule_name_key(name) == key`, compared as a
+/// lazy char stream so checking every existing schedule
+/// does not allocate a folded key per schedule. The stream
+/// is exactly the key construction: first 256 chars,
+/// whitespace runs collapsed to one ASCII space, leading
+/// and trailing whitespace dropped, Unicode lowercase.
+pub(crate) fn schedule_name_key_eq(name: &str, key: &str) -> bool {
+    struct KeyChars<'a> {
+        chars: std::iter::Take<std::str::Chars<'a>>,
+        lower: Option<std::char::ToLowercase>,
+        started: bool,
+        pending_space: bool,
+    }
+    impl Iterator for KeyChars<'_> {
+        type Item = char;
+        fn next(&mut self) -> Option<char> {
+            loop {
+                if let Some(lower) = &mut self.lower {
+                    if let Some(c) = lower.next() {
+                        return Some(c);
+                    }
+                    self.lower = None;
+                }
+                let c = self.chars.next()?;
+                if c.is_whitespace() {
+                    if self.started {
+                        self.pending_space = true;
+                    }
+                    continue;
+                }
+                self.started = true;
+                self.lower = Some(c.to_lowercase());
+                if self.pending_space {
+                    self.pending_space = false;
+                    return Some(' ');
+                }
+            }
+        }
+    }
+    let mut stream = KeyChars {
+        chars: name.chars().take(256),
+        lower: None,
+        started: false,
+        pending_space: false,
+    };
+    let mut key_chars = key.chars();
+    loop {
+        match (stream.next(), key_chars.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a == b => {}
+            _ => return false,
+        }
+    }
 }
 
 impl FocusSchedule {
@@ -240,14 +319,19 @@ impl FocusSchedule {
         // oversized/control names or out-of-range minutes;
         // labels head for UI/audit, so bound them here.
         let name = crate::model::sanitize_text(&self.name, MAX_SCHEDULE_NAME_CHARS, false);
-        if self.start_min >= MINUTES_PER_DAY
-            || self.end_min >= MINUTES_PER_DAY
-            || self.start_min == self.end_min
-        {
+        // Any validation failure (bad day bits, Off mode,
+        // oversized/control name, bad times) labels invalid:
+        // a hand-built days=0xFF window must not read as a
+        // valid "Every day" schedule it can never be.
+        if self.validate().is_err() {
             return format!(
                 "{name} - {}, {} invalid{}",
                 self.mode.label(),
-                days_label(self.days),
+                if self.days == 0 || self.days & !DAYS_EVERY_DAY != 0 {
+                    "invalid days".to_string()
+                } else {
+                    days_label(self.days)
+                },
                 if self.enabled { "" } else { " (off)" }
             );
         }
@@ -402,6 +486,11 @@ pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
 /// minutes, real range -12:00..=+14:00. Truncating 3599s to
 /// 59 minutes would invent an offset nobody configured.
 pub fn parse_env_offset_secs(v: &str) -> Option<i32> {
+    // Longest valid spelling is "-43200"; reject longer
+    // before scanning/parsing a hostile env value whole.
+    if v.len() > 6 {
+        return None;
+    }
     let mag = v.strip_prefix('-').unwrap_or(v);
     if mag.is_empty()
         || !mag.bytes().all(|b| b.is_ascii_digit())
@@ -435,9 +524,13 @@ pub fn discover_offset_min() -> i32 {
     #[cfg(unix)]
     {
         if let Ok(out) = std::process::Command::new("/bin/date").arg("+%z").output() {
-            if let Ok(text) = String::from_utf8(out.stdout) {
-                if let Some(min) = parse_offset_hhmm(&text) {
-                    return min;
+            // Failed or oversized output is not an offset:
+            // `+%z` plus LF is 6 bytes.
+            if out.status.success() && out.stdout.len() <= 16 {
+                if let Ok(text) = String::from_utf8(out.stdout) {
+                    if let Some(min) = parse_offset_hhmm(&text) {
+                        return min;
+                    }
                 }
             }
         }
@@ -446,7 +539,7 @@ pub fn discover_offset_min() -> i32 {
 }
 
 /// A validated collection of focus schedules.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ScheduleSet {
     schedules: Vec<FocusSchedule>,
 }
@@ -473,15 +566,15 @@ impl ScheduleSet {
     /// [`ScheduleSet::upsert`] to replace deliberately.
     pub fn add(&mut self, schedule: FocusSchedule) -> Result<(), String> {
         schedule.validate()?;
+        let key = schedule_name_key(&schedule.name);
         if self
             .schedules
             .iter()
-            .any(|s| schedule_name_key(&s.name) == schedule_name_key(&schedule.name))
+            .any(|s| schedule_name_key_eq(&s.name, &key))
         {
-            return Err(format!(
-                "a schedule named {:?} already exists",
-                schedule.name
-            ));
+            // No name echo: schedule names are user config
+            // text and errors head for logs/audit.
+            return Err("a schedule with that name already exists".into());
         }
         if self.schedules.len() >= MAX_SCHEDULES {
             return Err(format!("at most {MAX_SCHEDULES} focus schedules"));
@@ -493,10 +586,11 @@ impl ScheduleSet {
     /// Add, replacing any schedule with the same name.
     pub fn upsert(&mut self, schedule: FocusSchedule) -> Result<(), String> {
         schedule.validate()?;
+        let key = schedule_name_key(&schedule.name);
         if let Some(existing) = self
             .schedules
             .iter_mut()
-            .find(|s| schedule_name_key(&s.name) == schedule_name_key(&schedule.name))
+            .find(|s| schedule_name_key_eq(&s.name, &key))
         {
             *existing = schedule;
             return Ok(());
@@ -508,9 +602,10 @@ impl ScheduleSet {
         if name.len() > 256 {
             return false;
         }
+        let key = schedule_name_key(name);
         let before = self.schedules.len();
         self.schedules
-            .retain(|s| schedule_name_key(&s.name) != schedule_name_key(name));
+            .retain(|s| !schedule_name_key_eq(&s.name, &key));
         self.schedules.len() != before
     }
 
@@ -518,10 +613,11 @@ impl ScheduleSet {
         if name.len() > 256 {
             return false;
         }
+        let key = schedule_name_key(name);
         match self
             .schedules
             .iter_mut()
-            .find(|s| schedule_name_key(&s.name) == schedule_name_key(name))
+            .find(|s| schedule_name_key_eq(&s.name, &key))
         {
             Some(s) => {
                 s.enabled = enabled;
@@ -556,8 +652,12 @@ impl ScheduleSet {
             .collect()
     }
 
-    /// Minutes until `active_mode` next changes, and the mode
-    /// it changes to (`Off` = no window). Scans at most one
+    /// Wall-clock minutes until `active_mode` next changes,
+    /// and the mode it changes to (`Off` = no window). This
+    /// is not elapsed time across a DST transition; for a
+    /// wake-up instant use
+    /// `crate::model::Center::next_focus_transition_at`.
+    /// Scans at most one
     /// week minute-by-minute (10,080 steps of cheap checks),
     /// which stays correct for overnight spill and overlaps
     /// without boundary algebra. `None` when the mode never
@@ -987,5 +1087,103 @@ mod resume_extreme_tests {
             let (weekday, minute) = weekday_minute_from_unix(unix, offset);
             assert!(weekday < 7 && minute < MINUTES_PER_DAY, "{unix} {offset}");
         }
+    }
+}
+
+#[cfg(test)]
+mod depth_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn debug_and_duplicate_error_never_carry_name() {
+        let mut set = ScheduleSet::new();
+        let sched = FocusSchedule::new("Therapy", FocusMode::DoNotDisturb, DAYS_WEEKDAYS, 540, 600)
+            .unwrap();
+        assert!(!format!("{sched:?}").contains("Therapy"));
+        set.add(sched.clone()).unwrap();
+        assert!(!format!("{set:?}").contains("Therapy"));
+        let err = set.add(sched).unwrap_err();
+        assert!(!err.contains("Therapy"), "{err}");
+    }
+
+    #[test]
+    fn invalid_hand_built_schedule_never_labels_valid() {
+        let mut sched = FocusSchedule::work_focus();
+        sched.days = 0xFF;
+        assert!(sched.label().contains("invalid"), "{}", sched.label());
+        assert!(!sched.is_active(0, 600));
+        let mut sched = FocusSchedule::work_focus();
+        sched.mode = FocusMode::Off;
+        assert!(sched.label().contains("invalid"), "{}", sched.label());
+        let mut sched = FocusSchedule::work_focus();
+        sched.name = "x".repeat(500);
+        assert!(sched.label().contains("invalid"), "{}", sched.label());
+        assert!(sched.label().chars().count() < 120);
+        // A valid disabled schedule still labels as off.
+        let mut sched = FocusSchedule::work_focus();
+        sched.enabled = false;
+        assert!(sched.label().ends_with("(off)"), "{}", sched.label());
+        assert!(!sched.label().contains("invalid"));
+    }
+
+    #[test]
+    fn env_offset_oversized_rejected() {
+        assert_eq!(parse_env_offset_secs(&"9".repeat(100_000)), None);
+        assert_eq!(parse_env_offset_secs("-43200"), Some(-720));
+        assert_eq!(parse_env_offset_secs("50400"), Some(840));
+    }
+}
+
+#[cfg(test)]
+mod chief0311_tests {
+    use super::*;
+
+    #[test]
+    fn chief0311_name_key_eq_matches_key_construction() {
+        let cases = [
+            "Work Hours",
+            "  work   hours  ",
+            "Work\u{a0}Hours",
+            "Wor\u{212a}",
+            "Équipe",
+            "équipe",
+            "İSTANBUL",
+            "",
+            "   ",
+            "a\t b\n c",
+            "trailing   ",
+        ];
+        for name in cases {
+            let key = schedule_name_key(name);
+            assert!(schedule_name_key_eq(name, &key), "{name:?} vs {key:?}");
+            assert!(!schedule_name_key_eq(name, &format!("{key}x")), "{name:?}");
+        }
+        // Cross-name equivalence the set relies on.
+        assert!(schedule_name_key_eq(
+            "  WORK   hours ",
+            &schedule_name_key("Work Hours")
+        ));
+        assert!(schedule_name_key_eq(
+            "Wor\u{212a}",
+            &schedule_name_key("work")
+        ));
+        // 256-char bound: chars past it cannot distinguish.
+        let long = format!("{}b", "a".repeat(300));
+        assert!(schedule_name_key_eq(&long, &schedule_name_key(&long)));
+        // Set behaviour unchanged through the streamed compare.
+        let mut set = ScheduleSet::new();
+        set.add(
+            FocusSchedule::new("Work Hours", FocusMode::Focus, DAYS_WEEKDAYS, 540, 1020).unwrap(),
+        )
+        .unwrap();
+        assert!(set
+            .add(
+                FocusSchedule::new("work  hours", FocusMode::Focus, DAYS_WEEKDAYS, 540, 1020)
+                    .unwrap()
+            )
+            .is_err());
+        assert!(set.set_enabled("WORK HOURS", false));
+        assert!(set.remove(" work\u{a0}hours "));
+        assert!(set.is_empty());
     }
 }

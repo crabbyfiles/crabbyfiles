@@ -40,7 +40,7 @@ pub mod problem;
 pub use inventory::{
     compare_driver_versions, diff_inventories, export_inventory_csv, export_inventory_json,
     parse_driver_date, problem_code, problem_code_devices, stale_drivers, status_counts,
-    DeviceChange, DriverAge, InventoryDiff, ProblemCode,
+    DeviceChange, DriverAge, InventoryDiff, ProblemCode, EXPORT_MAX_ROWS,
 };
 pub use problem::{
     assess_device, assess_devices, find_duplicates, known_problem_codes, lookup_problem_code,
@@ -162,7 +162,7 @@ impl Status {
 
 // ---------- device ----------
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Device {
     /// Stable id, e.g. `pci:0000:00:03.0`, `net:eth0`, `cpu:0`.
     pub id: String,
@@ -245,7 +245,7 @@ impl Device {
         // manufacturer/location/property quoting the serial must
         // not confirm it either.
         let redactor = device_redactor(self);
-        let redact = |f: &str| redactor.redact(&sanitize_untrusted(f, 512));
+        let redact = |f: &str| redact_capped(&redactor, f, 512);
         let fields = [
             redact(&self.id),
             redact(&self.name),
@@ -273,20 +273,17 @@ impl Device {
     /// Name/id/driver with serials, sensitive values and
     /// secret-shaped tokens masked, for labels/status/stdout.
     pub fn display_name(&self) -> String {
-        redact_device_field(self, &sanitize_untrusted(&self.name, 256))
+        redact_device_field_capped(self, &self.name, 256)
     }
     pub fn display_id(&self) -> String {
         redact_device_field(self, &self.id)
     }
     pub fn display_driver(&self) -> String {
-        redact_device_field(
-            self,
-            &sanitize_untrusted(self.driver.as_deref().unwrap_or("none"), 256),
-        )
+        redact_device_field_capped(self, self.driver.as_deref().unwrap_or("none"), 256)
     }
     pub fn summary(&self) -> String {
         let redactor = device_redactor(self);
-        let clean = |f: &str| redactor.redact(&sanitize_untrusted(f, 512));
+        let clean = |f: &str| redact_capped(&redactor, f, 512);
         format!(
             "{} [{}] {} — driver: {}",
             clean(&self.name),
@@ -297,6 +294,47 @@ impl Device {
     }
 }
 
+/// Manual `Debug`: derived would print the raw id (win instance
+/// serial), sensitive property values, and every field quoting
+/// them. Every string is sanitized, capped and run through the
+/// device redactor; sensitive property values are masked whole
+/// and the property list is bounded.
+impl std::fmt::Debug for Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redactor = device_redactor(self);
+        let clean = |v: &str| redact_capped(&redactor, v, 256);
+        let opt = |v: &Option<String>| v.as_deref().map(&clean);
+        let properties: Vec<(String, String)> = self
+            .properties
+            .iter()
+            .take(64)
+            .map(|(k, v)| {
+                (
+                    clean(k),
+                    if is_sensitive_property(k) {
+                        "[redacted]".to_string()
+                    } else {
+                        clean(v)
+                    },
+                )
+            })
+            .collect();
+        f.debug_struct("Device")
+            .field("id", &redact_id_capped(&redactor, &self.id, 256))
+            .field("name", &clean(&self.name))
+            .field("category", &self.category)
+            .field("status", &self.status)
+            .field("manufacturer", &opt(&self.manufacturer))
+            .field("driver", &opt(&self.driver))
+            .field("bus", &clean(&self.bus))
+            .field("location", &clean(&self.location))
+            .field("sysfs_path", &opt(&self.sysfs_path))
+            .field("properties", &properties)
+            .field("properties_len", &self.properties.len())
+            .finish()
+    }
+}
+
 /// Redact a display/export/search field for one device: the
 /// `win:` instance serial AND every sensitive-property value
 /// (serial/MAC/UUID/...) the record carries, wherever the field
@@ -304,6 +342,12 @@ impl Device {
 /// through name/location/manufacturer/search/audit/export
 /// because only the win segment was ever masked.
 pub(crate) fn device_redactor(d: &Device) -> crate::inventory::FieldRedactor {
+    // Past the evidence scan bound a sensitive row could hide
+    // anywhere in the list; fail closed instead of rescanning an
+    // unbounded property list on every display/diagnose call.
+    if d.properties.len() > 8192 {
+        return crate::inventory::FieldRedactor::overflow();
+    }
     crate::inventory::FieldRedactor::from_values(
         crate::inventory::win_serial_segment(&d.id)
             .into_iter()
@@ -322,8 +366,10 @@ pub(crate) fn device_redactor(d: &Device) -> crate::inventory::FieldRedactor {
 pub(crate) fn devices_redactor<'a>(
     devices: impl Iterator<Item = &'a Device>,
 ) -> crate::inventory::FieldRedactor {
-    let devices: Vec<&Device> = devices.collect();
-    crate::inventory::FieldRedactor::from_values(devices.iter().flat_map(|d| {
+    // Streamed, not collected: collecting every device (and a
+    // Vec per device) made the redactor allocate proportionally
+    // to the whole batch before its own needle caps could trip.
+    crate::inventory::FieldRedactor::from_values(devices.flat_map(|d| {
         crate::inventory::win_serial_segment(&d.id)
             .into_iter()
             .chain(
@@ -332,7 +378,6 @@ pub(crate) fn devices_redactor<'a>(
                     .filter(|(k, _)| is_sensitive_property(k))
                     .map(|(_, v)| v.as_str()),
             )
-            .collect::<Vec<_>>()
     }))
 }
 
@@ -358,11 +403,76 @@ pub(crate) fn redact_bare_text(text: &str) -> String {
     crate::inventory::redact_secret_shapes(text)
 }
 
-#[derive(Clone, Debug, Default)]
+/// Scan bound for redact-before-cap: capping to the display
+/// length first left a secret straddling the cap as a short
+/// prefix that neither shape nor assignment matching could
+/// recognize (Remy #1721). Redact a wider sanitized window,
+/// then cap the redacted result to the display length. A
+/// secret starting inside the display cap extends far enough
+/// into the scan window for assignment/shape/needle-boundary
+/// matching to mask it whole.
+pub(crate) const REDACT_SCAN_CAP: usize = 2048;
+
+pub(crate) fn redact_capped(
+    redactor: &crate::inventory::FieldRedactor,
+    field: &str,
+    cap: usize,
+) -> String {
+    sanitize_untrusted(
+        &redactor.redact(&sanitize_untrusted(field, REDACT_SCAN_CAP)),
+        cap,
+    )
+}
+
+pub(crate) fn redact_id_capped(
+    redactor: &crate::inventory::FieldRedactor,
+    id: &str,
+    cap: usize,
+) -> String {
+    sanitize_untrusted(
+        &redactor.redact_id(&sanitize_untrusted(id, REDACT_SCAN_CAP)),
+        cap,
+    )
+}
+
+pub(crate) fn redact_device_field_capped(d: &Device, field: &str, cap: usize) -> String {
+    if field == d.id {
+        return redact_id_capped(&device_redactor(d), field, cap);
+    }
+    redact_capped(&device_redactor(d), field, cap)
+}
+
+pub(crate) fn redact_bare_text_capped(text: &str, cap: usize) -> String {
+    sanitize_untrusted(
+        &redact_bare_text(&sanitize_untrusted(text, REDACT_SCAN_CAP)),
+        cap,
+    )
+}
+
+#[derive(Clone, Default)]
 pub struct DeviceFilter {
     pub category: Option<Category>,
     pub status: Option<Status>,
     pub query: String,
+}
+
+/// Manual `Debug`: the query is user text that may itself be a
+/// serial/secret being searched for; never echo it.
+impl std::fmt::Debug for DeviceFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceFilter")
+            .field("category", &self.category)
+            .field("status", &self.status)
+            .field(
+                "query",
+                &if self.query.is_empty() {
+                    String::new()
+                } else {
+                    "[redacted]".to_string()
+                },
+            )
+            .finish()
+    }
 }
 
 impl DeviceFilter {
@@ -548,7 +658,7 @@ pub fn pci_location(address: &str) -> String {
             return format!("PCI bus {bus}, device {device}, function {function}");
         }
     }
-    format!("PCI {address}")
+    format!("PCI {}", sanitize_untrusted(address, 256))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -564,11 +674,7 @@ pub struct CpuInfo {
 }
 
 fn canonical_u32(s: &str) -> Option<u32> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_u32_option(s)
 }
 
 pub fn parse_cpuinfo(text: &str) -> Vec<CpuInfo> {
@@ -763,17 +869,29 @@ fn list_sorted(dir: &Path) -> Vec<String> {
     names
 }
 
-fn driver_of(device_dir: &Path) -> Option<String> {
-    let target = std::fs::read_link(device_dir.join("driver")).ok()?;
+fn driver_of(sys: &Path, device_dir: &Path) -> Option<String> {
+    // Canonical containment, like read_trim: the `driver` symlink
+    // must resolve inside the enumeration root's drivers tree. A
+    // link escaping the root (fixture/hostile tree, swapped node)
+    // is not evidence a driver is bound, and its basename must
+    // not be reused as a module path by driver_version.
+    let root = std::fs::canonicalize(sys).ok()?;
+    let target = std::fs::canonicalize(device_dir.join("driver")).ok()?;
+    if !target.starts_with(&root) || !target.is_dir() {
+        return None;
+    }
     // A driver symlink must point into a drivers tree; any other
-    // target basename is not evidence a driver is bound.
+    // target basename is not evidence a driver is bound. Judged
+    // on the canonical path, so `drivers/../../elsewhere`
+    // spellings cannot fake the component.
     if !target.components().any(|c| c.as_os_str() == "drivers") {
         return None;
     }
     // Refuse non-UTF8 / sanitize-changing names: a lossy name
     // reused as a module path attributes another module's version.
     let name = target.file_name()?.to_str()?;
-    (!name.is_empty() && sanitize_untrusted(name, 257) == name).then(|| name.to_string())
+    (!name.is_empty() && name != "." && name != ".." && sanitize_untrusted(name, 257) == name)
+        .then(|| name.to_string())
 }
 
 fn driver_version(sys: &Path, driver: &Option<String>) -> Option<String> {
@@ -861,7 +979,7 @@ fn enumerate_bluetooth(sys: &Path, out: &mut Vec<Device>) {
         }
         let dir = base.join(&name);
         let address = read_trim(sys, &dir.join("address"));
-        let driver = driver_of(&dir);
+        let driver = driver_of(sys, &dir);
         out.push(Device {
             id: format!("bluetooth:{name}"),
             name: format!("Bluetooth adapter {name}"),
@@ -948,7 +1066,7 @@ fn enumerate_pci(sys: &Path, out: &mut Vec<Device>) {
             (Some(vn), _, _) => format!("{vn} {desc}"),
             (None, _, _) => desc.to_string(),
         };
-        let driver = driver_of(&dir);
+        let driver = driver_of(sys, &dir);
         let enabled = read_trim(sys, &dir.join("enable"));
         // Host bridges etc. report enable=0 with no driver bound; that
         // is "no driver", not a user-disabled device. An incomplete
@@ -1043,7 +1161,7 @@ fn enumerate_usb(sys: &Path, out: &mut Vec<Device>) {
             category: Category::Usb,
             status,
             manufacturer,
-            driver: driver_of(&dir),
+            driver: driver_of(sys, &dir),
             bus: "usb".into(),
             location: format!("USB {name}"),
             sysfs_path: Some(dir.to_string_lossy().into_owned()),
@@ -1067,7 +1185,7 @@ fn enumerate_net(sys: &Path, out: &mut Vec<Device>) {
         let dir = base.join(&name);
         let operstate = read_trim(sys, &dir.join("operstate"));
         let speed = read_trim(sys, &dir.join("speed")).filter(|s| s != "-1");
-        let driver = driver_of(&dir.join("device"));
+        let driver = driver_of(sys, &dir.join("device"));
         out.push(Device {
             id: format!("net:{name}"),
             name: format!("Network interface {name}"),
@@ -1125,7 +1243,7 @@ fn enumerate_block(sys: &Path, out: &mut Vec<Device>) {
             Some("1") => "Rotational disk",
             _ => "Disk drive",
         };
-        let driver = driver_of(&dir.join("device"));
+        let driver = driver_of(sys, &dir.join("device"));
         let display = match (&vendor, &model) {
             (Some(v), Some(m)) => format!("{v} {m}"),
             (None, Some(m)) => m.clone(),
@@ -1178,7 +1296,7 @@ fn enumerate_input(sys: &Path, out: &mut Vec<Device>) {
             category: Category::Input,
             status: Status::Working,
             manufacturer: None,
-            driver: driver_of(&dev),
+            driver: driver_of(sys, &dev),
             bus: "input".into(),
             location: format!("/dev/input/{name}"),
             sysfs_path: Some(dir.to_string_lossy().into_owned()),
@@ -1229,7 +1347,7 @@ fn enumerate_drm(sys: &Path, out: &mut Vec<Device>) {
     }
     for name in cards {
         let dir = base.join(name);
-        let driver = driver_of(&dir.join("device"));
+        let driver = driver_of(sys, &dir.join("device"));
         let connectors = connectors_by_card.get(name.as_str());
         out.push(Device {
             id: format!("drm:{name}"),
@@ -1294,7 +1412,7 @@ fn enumerate_sound(sys: &Path, proc_: &Path, out: &mut Vec<Device>) {
             category: Category::Audio,
             status: Status::Working,
             manufacturer: None,
-            driver: driver_of(&dir.join("device")),
+            driver: driver_of(sys, &dir.join("device")),
             bus: "sound".into(),
             location: format!("ALSA {name}"),
             sysfs_path: Some(dir.to_string_lossy().into_owned()),
@@ -1493,11 +1611,11 @@ pub fn can_perform(device: &Device, action: Action) -> Result<(), String> {
     match action {
         Action::Enable if device.status != Status::Disabled => Err(format!(
             "{} is not disabled",
-            redact_device_field(device, &sanitize_untrusted(&device.name, 256))
+            redact_device_field_capped(device, &device.name, 256)
         )),
         Action::Disable if device.status == Status::Disabled => Err(format!(
             "{} is already disabled",
-            redact_device_field(device, &sanitize_untrusted(&device.name, 256))
+            redact_device_field_capped(device, &device.name, 256)
         )),
         Action::Disable
             if matches!(
@@ -1523,7 +1641,7 @@ pub fn can_perform(device: &Device, action: Action) -> Result<(), String> {
         }
         Action::Uninstall if !matches!(device.bus.as_str(), "pci" | "usb") => Err(format!(
             "uninstall is only supported for PCI/USB devices, not {} devices",
-            redact_device_field(device, &sanitize_untrusted(&device.bus, 64))
+            redact_device_field_capped(device, &device.bus, 64)
         )),
         Action::Enable
             if matches!(
@@ -1608,15 +1726,29 @@ pub struct AuditEntry {
 impl AuditEntry {
     /// Project onto the shared audit shape for suite-wide trails.
     pub fn to_shared(&self, at_unix: i64) -> crabby_agent_types::AuditEntry {
+        // Defense in depth: entries recorded through
+        // DeviceManager are already redacted, but AuditEntry's
+        // fields are public, so a hand-built entry must not carry
+        // a raw win serial / secret shape into the shared trail.
+        let raw_id = self.device_id.as_deref().unwrap_or("");
+        let redact = |v: &str| {
+            cap_audit_field(&redact_bare_text(&crate::inventory::redact_win_field(
+                raw_id, v,
+            )))
+        };
         let (ok, detail) = match &self.result {
-            Ok(m) => (true, m.clone()),
-            Err(m) => (false, m.clone()),
+            Ok(m) => (true, redact(m)),
+            Err(m) => (false, redact(m)),
         };
         let mut entry =
             crabby_agent_types::AuditEntry::new(at_unix, self.action.label(), detail, ok, "");
         entry.seq = self.seq;
-        entry.actor = self.actor.clone();
-        entry.target = self.device_id.clone().unwrap_or_default();
+        entry.actor = redact(&self.actor);
+        entry.target = self
+            .device_id
+            .as_deref()
+            .map(|id| cap_audit_field(&redact_bare_id(id)))
+            .unwrap_or_default();
         entry
     }
 }
@@ -1872,11 +2004,7 @@ fn linux_execute(device: Option<&Device>, action: Action) -> Result<String, Acti
     sysfs_write(
         &base.join(file),
         value,
-        &format!(
-            "{} {}",
-            action.label(),
-            sanitize_untrusted(&device.name, 256)
-        ),
+        &format!("{} {}", action.label(), device.display_name()),
     )
 }
 
@@ -1893,49 +2021,60 @@ struct UndoRecord {
     device_name: Option<String>,
 }
 fn device_identity(d: &Device) -> String {
-    // Length-prefixed stable identity fields (delimiter-joined
-    // fields collided across boundaries). Volatile fields
+    // Hashed identity: the undo stack retains this for the life
+    // of the manager, so it must not retain raw serial/MAC/unique
+    // values, nor clone/sort/join an unbounded duplicate-row set
+    // into a retained string. Two independent 64-bit FNV streams
+    // over length-prefixed fields; duplicate identity rows are
+    // combined order-independently (count + xor + sum of per-value
+    // hashes), so a differing duplicate changes the identity
+    // instead of hiding behind the first copy. Volatile fields
     // (name/driver/manufacturer) are excluded: a refresh after
-    // disable unbinds the driver and must not void undo. Serial /
-    // MAC / unique-id properties are included so an identical-
-    // model swap does not match.
-    // Every value of each identity key counts: a duplicate row
-    // with a differing serial/MAC changes identity instead of
-    // hiding behind the first copy.
-    let all = |key: &str| {
-        let mut vals: Vec<&str> = d
-            .properties
-            .iter()
-            .filter(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
-            .collect();
-        vals.sort();
-        vals.join("\u{1}")
-    };
-    let vendor_dev = all("Vendor / device ID");
-    let vendor_prod = all("Vendor / product ID");
-    let serial = all("Serial");
-    let mac = all("MAC address");
-    let addr = all("Address");
-    let unique = all("Unique ID");
-    let fields = [
+    // disable unbinds the driver and must not void undo.
+    fn hash_field(h: &mut (u64, u64), bytes: &[u8]) {
+        for b in (bytes.len() as u64).to_le_bytes().iter().chain(bytes) {
+            h.0 = (h.0 ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+            h.1 = (h.1 ^ u64::from(*b).rotate_left(23)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    let mut h = (0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64);
+    for f in [
         d.bus.as_str(),
         d.location.as_str(),
-        vendor_dev.as_str(),
-        vendor_prod.as_str(),
         d.sysfs_path.as_deref().unwrap_or(""),
-        serial.as_str(),
-        mac.as_str(),
-        addr.as_str(),
-        unique.as_str(),
-    ];
-    let mut out = String::new();
-    for f in fields {
-        out.push_str(&format!("{}:{f};", f.len()));
+    ] {
+        hash_field(&mut h, f.as_bytes());
     }
-    out
+    const IDENTITY_KEYS: [&str; 6] = [
+        "Vendor / device ID",
+        "Vendor / product ID",
+        "Serial",
+        "MAC address",
+        "Address",
+        "Unique ID",
+    ];
+    // One pass over the property list, not one per key.
+    let mut agg = [(0u64, (0u64, 0u64), (0u64, 0u64)); 6];
+    for (k, v) in &d.properties {
+        if let Some(i) = IDENTITY_KEYS.iter().position(|key| k == key) {
+            let mut vh = (0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64);
+            hash_field(&mut vh, v.as_bytes());
+            let (count, xor, sum) = &mut agg[i];
+            *count += 1;
+            xor.0 ^= vh.0;
+            xor.1 ^= vh.1;
+            sum.0 = sum.0.wrapping_add(vh.0);
+            sum.1 = sum.1.wrapping_add(vh.1);
+        }
+    }
+    for (key, (count, xor, sum)) in IDENTITY_KEYS.iter().zip(agg) {
+        hash_field(&mut h, key.as_bytes());
+        for n in [count, xor.0, xor.1, sum.0, sum.1] {
+            hash_field(&mut h, &n.to_le_bytes());
+        }
+    }
+    format!("{:016x}{:016x}", h.0, h.1)
 }
-
 pub struct DeviceManager {
     devices: Vec<Device>,
     audit: Vec<AuditEntry>,
@@ -2044,19 +2183,23 @@ impl DeviceManager {
                 // free-text variants redacted, keep typed ones as-is.
                 match (device, e) {
                     (Some(d), ActionError::NotApplicable(m)) => {
-                        ActionError::NotApplicable(redact_device_field(d, &m))
+                        ActionError::NotApplicable(cap_audit_field(&redact_device_field(d, &m)))
                     }
                     (Some(d), ActionError::Failed(m)) => {
-                        ActionError::Failed(redact_device_field(d, &m))
+                        ActionError::Failed(cap_audit_field(&redact_device_field(d, &m)))
                     }
                     (Some(d), ActionError::NotImplemented(m)) => {
-                        ActionError::NotImplemented(redact_device_field(d, &m))
+                        ActionError::NotImplemented(cap_audit_field(&redact_device_field(d, &m)))
                     }
                     (_, e) => e,
                 }
             });
+        // Actor pre-redacted against the full record too: an
+        // actor string quoting the device serial/MAC must not
+        // land in the trail beside the redacted name/result.
+        let actor_owned = device.map(|d| redact_device_field(d, actor));
         self.record_attempt(
-            actor,
+            actor_owned.as_deref().unwrap_or(actor),
             permission,
             action,
             device.map(|d| d.id.as_str()),
@@ -2081,14 +2224,17 @@ impl DeviceManager {
         self.seq += 1;
         self.audit.push(AuditEntry {
             seq: self.seq,
-            actor: cap_audit_field(actor),
+            actor: cap_audit_field(&redact_bare_text(&crate::inventory::redact_win_field(
+                device_id.unwrap_or(""),
+                actor,
+            ))),
             permission,
             action,
             device_id: device_id.map(|id| cap_audit_field(&redact_bare_id(id))),
             device_name: device_name.map(|n| {
                 cap_audit_field(&redact_bare_text(&crate::inventory::redact_win_field(
                     device_id.unwrap_or(""),
-                    &cap_audit_field(n),
+                    n,
                 )))
             }),
             // The result text embeds attempted ids/names; redact
@@ -2181,7 +2327,7 @@ impl DeviceManager {
             if self.devices.iter().filter(|d| d.id == id).count() > 1 {
                 let err = ActionError::NotApplicable(format!(
                     "ambiguous device id {}: multiple records; refusing to act on an arbitrary one",
-                    redact_bare_id(id)
+                    cap_audit_field(&redact_bare_id(id))
                 ));
                 self.record_attempt(actor, permission, action, Some(id), None, &Err(err.clone()));
                 return Err(err);
@@ -2191,7 +2337,7 @@ impl DeviceManager {
             Some(id) => match self.get_device(id).cloned() {
                 Some(d) => Some(d),
                 None => {
-                    let err = ActionError::NotFound(redact_bare_id(id));
+                    let err = ActionError::NotFound(cap_audit_field(&redact_bare_id(id)));
                     self.record_attempt(
                         actor,
                         permission,
@@ -2266,14 +2412,14 @@ impl DeviceManager {
                         identity: device.as_ref().map(device_identity),
                         device_name: device
                             .as_ref()
-                            .map(|d| redact_device_field(d, &sanitize_untrusted(&d.name, 256))),
+                            .map(|d| redact_device_field_capped(d, &d.name, 256)),
                         description: {
                             let raw = format!(
                                 "undo {} {}",
                                 action.label(),
                                 device
                                     .as_ref()
-                                    .map(|d| sanitize_untrusted(&d.name, 256))
+                                    .map(|d| redact_device_field_capped(d, &d.name, 256))
                                     .unwrap_or_else(|| "(global)".into())
                             );
                             cap_audit_field(&device.as_ref().map_or_else(
@@ -2332,25 +2478,29 @@ impl DeviceManager {
             // executor; redact like the Ok message and audit copy.
             match (device, e) {
                 (Some(d), ActionError::NotApplicable(m)) => {
-                    ActionError::NotApplicable(redact_device_field(d, &m))
+                    ActionError::NotApplicable(cap_audit_field(&redact_device_field(d, &m)))
                 }
                 (Some(d), ActionError::Failed(m)) => {
-                    ActionError::Failed(redact_device_field(d, &m))
+                    ActionError::Failed(cap_audit_field(&redact_device_field(d, &m)))
                 }
                 (Some(d), ActionError::NotImplemented(m)) => {
-                    ActionError::NotImplemented(redact_device_field(d, &m))
+                    ActionError::NotImplemented(cap_audit_field(&redact_device_field(d, &m)))
                 }
                 (Some(d), ActionError::NotFound(m)) => {
-                    ActionError::NotFound(redact_device_field(d, &m))
+                    ActionError::NotFound(cap_audit_field(&redact_device_field(d, &m)))
                 }
-                (None, ActionError::Failed(m)) => ActionError::Failed(redact_bare_text(&m)),
+                (None, ActionError::Failed(m)) => {
+                    ActionError::Failed(cap_audit_field(&redact_bare_text(&m)))
+                }
                 (None, ActionError::NotApplicable(m)) => {
-                    ActionError::NotApplicable(redact_bare_text(&m))
+                    ActionError::NotApplicable(cap_audit_field(&redact_bare_text(&m)))
                 }
                 (None, ActionError::NotImplemented(m)) => {
-                    ActionError::NotImplemented(redact_bare_text(&m))
+                    ActionError::NotImplemented(cap_audit_field(&redact_bare_text(&m)))
                 }
-                (None, ActionError::NotFound(m)) => ActionError::NotFound(redact_bare_id(&m)),
+                (None, ActionError::NotFound(m)) => {
+                    ActionError::NotFound(cap_audit_field(&redact_bare_id(&m)))
+                }
                 (_, e) => e,
             }
         })?;
@@ -2360,7 +2510,7 @@ impl DeviceManager {
         ));
         Ok(ActionOutcome {
             action,
-            device_id: device.map(|d| redact_device_field(d, &d.id)),
+            device_id: device.map(|d| cap_audit_field(&redact_device_field(d, &d.id))),
             message,
             undoable: action.inverse().is_some(),
         })
@@ -2430,7 +2580,7 @@ impl DeviceManager {
                         // (pushing it back would poison the stack).
                         let err = ActionError::NotApplicable(format!(
                             "undo target {} no longer matches the device that was acted on; refusing to act on a replacement",
-                            redact_bare_id(id)
+                            cap_audit_field(&redact_bare_id(id))
                         ));
                         self.record_attempt(
                             actor,
@@ -2580,6 +2730,22 @@ pub fn is_sensitive_property(key: &str) -> bool {
         "disksignature",
         "fingerprint",
         "thumbprint",
+        "hardwareaddress",
+        "adapteraddress",
+        "networkaddress",
+        "linkaddress",
+        "bdaddr",
+        "productkey",
+        "licensekey",
+        "activationkey",
+        "accesskey",
+        "encryptionkey",
+        "masterkey",
+        // pin/psk/otp anywhere in the key (`device_pin`,
+        // `PIN code`, `otpCode`), not only as the exact key.
+        "pin",
+        "psk",
+        "otp",
     ];
     let mut norm = String::new(); // capped; exact-match forms only
     let mut flat_tail = String::new();
@@ -2657,14 +2823,14 @@ fn device_to_json_redacted(d: &Device, redactor: &crate::inventory::FieldRedacto
         .filter_map(|(k, v)| {
             // Sensitivity is judged on the full key, before capping.
             let sensitive = is_sensitive_property(k);
-            let k = redactor.redact(&sanitize_untrusted(k, 256));
+            let k = redact_capped(redactor, k, 256);
             if !seen.insert(k.clone()) {
                 return None;
             }
             let v = if sensitive {
                 "[redacted]".to_string()
             } else {
-                redactor.redact(&sanitize_untrusted(v, 512))
+                redact_capped(redactor, v, 512)
             };
             Some(format!("\"{}\":\"{}\"", json_escape(&k), json_escape(&v)))
         })
@@ -2681,22 +2847,18 @@ fn device_to_json_redacted(d: &Device, redactor: &crate::inventory::FieldRedacto
         "{{\"id\":\"{}\",\"name\":\"{}\",\"category\":\"{}\",\"status\":\"{}\",\
          \"manufacturer\":{},\"driver\":{},\"bus\":\"{}\",\"location\":\"{}\",\
          \"properties\":{{{}}}}}",
-        json_escape(&redactor.redact_id(&sanitize_untrusted(&d.id, 512))),
-        json_escape(&redactor.redact(&sanitize_untrusted(&d.name, 512))),
+        json_escape(&redact_id_capped(redactor, &d.id, 512)),
+        json_escape(&redact_capped(redactor, &d.name, 512)),
         d.category.label(),
         d.status.label(),
         json_opt(
             &d.manufacturer
                 .as_deref()
-                .map(|m| redactor.redact(&sanitize_untrusted(m, 512))),
+                .map(|m| redact_capped(redactor, m, 512)),
         ),
-        json_opt(
-            &d.driver
-                .as_deref()
-                .map(|m| redactor.redact(&sanitize_untrusted(m, 512))),
-        ),
-        json_escape(&redactor.redact(&sanitize_untrusted(&d.bus, 64))),
-        json_escape(&redactor.redact(&sanitize_untrusted(&d.location, 512))),
+        json_opt(&d.driver.as_deref().map(|m| redact_capped(redactor, m, 512)),),
+        json_escape(&redact_capped(redactor, &d.bus, 64)),
+        json_escape(&redact_capped(redactor, &d.location, 512)),
         props.join(",")
     )
 }
@@ -2732,11 +2894,23 @@ pub enum ThemeChoice {
 /// Collect argv as UTF-8 strings. `std::env::args()` panics on a
 /// non-UTF8 argument; a usage error is the honest refusal.
 pub fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
-    args.map(|a| {
-        a.into_string()
-            .map_err(|_| "argument is not valid UTF-8".to_string())
-    })
-    .collect()
+    // Bounded collect (mirrors parse_args' per-argument cap): an
+    // unbounded argv iterator must not be materialized whole
+    // before the parser can refuse it.
+    let mut out = Vec::new();
+    for a in args {
+        if out.len() >= 64 {
+            return Err("too many arguments".to_string());
+        }
+        if a.len() > 8192 {
+            return Err("argument is oversized".to_string());
+        }
+        out.push(
+            a.into_string()
+                .map_err(|_| "argument is not valid UTF-8".to_string())?,
+        );
+    }
+    Ok(out)
 }
 
 /// Refuse a render destination written through a symlink: the file
@@ -2931,48 +3105,22 @@ pub(crate) fn cap_audit_field(text: &str) -> String {
 
 /// Current Unix time in seconds (0 before epoch / on clock failure).
 pub fn now_unix_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    foundation::time::now_unix()
 }
 
 /// Age of a snapshot in seconds; `None` when unstamped (0) or future.
 pub fn snapshot_age_secs(captured_at: i64, now: i64) -> Option<i64> {
-    if captured_at <= 0 || now < captured_at {
-        None
-    } else {
-        Some(now - captured_at)
-    }
+    foundation::time::snapshot_age_secs(captured_at, now)
 }
 
 pub fn snapshot_is_stale(captured_at: i64, now: i64, max_age_secs: i64) -> bool {
-    match snapshot_age_secs(captured_at, now) {
-        Some(age) => age > max_age_secs.max(0),
-        None => true,
-    }
+    foundation::time::snapshot_is_stale(captured_at, now, max_age_secs)
 }
 
 /// Human freshness label, e.g. `captured 5s ago` / `stale (2m old)` /
 /// `capture time unknown`.
 pub fn freshness_label(captured_at: i64, now: i64, max_age_secs: i64) -> String {
-    match snapshot_age_secs(captured_at, now) {
-        None => "capture time unknown".to_string(),
-        Some(age) => {
-            let human = if age < 60 {
-                format!("{age}s")
-            } else if age < 3600 {
-                format!("{}m", age / 60)
-            } else {
-                format!("{}h", age / 3600)
-            };
-            if age > max_age_secs.max(0) {
-                format!("stale ({human} old)")
-            } else {
-                format!("captured {human} ago")
-            }
-        }
-    }
+    foundation::time::freshness_label(captured_at, now, max_age_secs)
 }
 
 /// Bounded read of a regular file (sysfs/proc/config): opens
@@ -3016,6 +3164,13 @@ pub fn read_contained_text(
     if !canon.starts_with(&root) {
         return None;
     }
+    // Capture the canonical inode *before* opening: comparing
+    // the handle against a fresh stat of the path afterwards
+    // would bless an intermediate-component swap that redirected
+    // the open outside the root (both would name the swapped-in
+    // file). A hardlink must not smuggle an outside inode in.
+    #[cfg(unix)]
+    let canon_md = std::fs::metadata(&canon).ok()?;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -3028,13 +3183,9 @@ pub fn read_contained_text(
     if !md.is_file() {
         return None;
     }
-    // The opened file must be the canonicalized one (an
-    // intermediate swap after canonicalize must not redirect),
-    // and a hardlink must not smuggle an outside inode in.
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        let canon_md = std::fs::metadata(&canon).ok()?;
         if md.dev() != canon_md.dev() || md.ino() != canon_md.ino() || md.nlink() > 1 {
             return None;
         }
@@ -3046,7 +3197,6 @@ pub fn read_contained_text(
 
 /// Output of a bounded subprocess run.
 #[allow(dead_code)]
-#[derive(Debug)]
 pub(crate) struct BoundedOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -3056,6 +3206,21 @@ pub(crate) struct BoundedOutput {
     /// Capture was lost entirely (pipe held past grace), as
     /// opposed to capped truncation of a complete drain.
     pub capture_lost: bool,
+}
+
+/// Manual `Debug`: subprocess output can carry serials/secrets
+/// (e.g. a profiler dump); show lengths and outcome only.
+impl std::fmt::Debug for BoundedOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundedOutput")
+            .field("stdout_len", &self.stdout.len())
+            .field("stderr_len", &self.stderr.len())
+            .field("status", &self.status)
+            .field("timed_out", &self.timed_out)
+            .field("truncated", &self.truncated)
+            .field("capture_lost", &self.capture_lost)
+            .finish()
+    }
 }
 
 #[allow(dead_code)]
@@ -3075,35 +3240,10 @@ impl BoundedOutput {
 
 #[allow(dead_code)]
 fn drain_capped<R: std::io::Read + Send + 'static>(
-    mut pipe: R,
+    pipe: R,
     cap: usize,
 ) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut truncated = false;
-        let mut chunk = [0u8; 8192];
-        loop {
-            match pipe.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let room = cap.saturating_sub(kept.len());
-                    if room > 0 {
-                        kept.extend_from_slice(&chunk[..n.min(room)]);
-                    }
-                    if n > room {
-                        truncated = true;
-                    }
-                    // Keep draining past the cap: a spewing child
-                    // must never block on a full pipe (deadlock /
-                    // false timeout).
-                }
-                Err(_) => break,
-            }
-        }
-        let _ = tx.send((kept, truncated));
-    });
-    rx
+    foundation::fs::drain_capped(pipe, cap)
 }
 
 /// Run a tool with pinned PATH, cleared environment (small allowlist
@@ -3299,7 +3439,7 @@ mod chunk3_args_tests {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Args {
     pub theme: Option<ThemeChoice>,
     pub render: Option<String>,
@@ -3311,6 +3451,42 @@ pub struct Args {
     pub locale: Option<Locale>,
     pub problems_only: bool,
     pub export: Option<String>,
+}
+
+/// Manual `Debug`: `render` is a filesystem path and `search`
+/// is user query text (possibly a serial being searched for);
+/// neither is echoed. Presence is still visible.
+impl std::fmt::Debug for Args {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Args")
+            .field("theme", &self.theme)
+            .field(
+                "render",
+                &self.render.as_ref().map(|_| "[redacted]".to_string()),
+            )
+            .field("once", &self.once)
+            .field("json", &self.json)
+            .field(
+                "search",
+                &if self.search.is_empty() {
+                    String::new()
+                } else {
+                    "[redacted]".to_string()
+                },
+            )
+            .field("category", &self.category)
+            .field("help", &self.help)
+            .field("locale", &self.locale)
+            .field("problems_only", &self.problems_only)
+            .field(
+                "export",
+                &self
+                    .export
+                    .as_deref()
+                    .map(|v| redact_bare_text_capped(v, 64)),
+            )
+            .finish()
+    }
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -3472,31 +3648,11 @@ Windows uses SetupAPI and macOS system_profiler (both unverified\non real hardwa
 // ---------- PNG writer (stored zlib blocks, no dependencies) ----------
 
 fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
+    foundation::checksum::crc32(data)
 }
 
 fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for chunk in data.chunks(5552) {
-        for &x in chunk {
-            a += x as u32;
-            b += a;
-        }
-        a %= 65_521;
-        b %= 65_521;
-    }
-    (b << 16) | a
+    foundation::checksum::adler32(data)
 }
 
 fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -5102,5 +5258,377 @@ mod devmgr7_tests {
             devices.iter().map(|d| &d.properties).collect::<Vec<_>>()
         )
         .contains("SERIAL00000"),);
+    }
+}
+
+#[cfg(test)]
+mod depth_audit_tests {
+    use super::*;
+
+    fn dev(props: Vec<(String, String)>) -> Device {
+        Device {
+            id: "usb:1-1".into(),
+            name: "Hub".into(),
+            category: Category::Usb,
+            status: Status::Working,
+            manufacturer: Some("Acme".into()),
+            driver: Some("hub".into()),
+            bus: "usb".into(),
+            location: "Port 1".into(),
+            sysfs_path: Some("/sys/bus/usb/devices/1-1".into()),
+            properties: props,
+        }
+    }
+
+    #[test]
+    fn undo_identity_is_hashed_bounded_and_duplicate_sensitive() {
+        let a = dev(vec![
+            ("Serial".into(), "SECRET123".into()),
+            ("MAC address".into(), "aa:bb:cc:dd:ee:ff".into()),
+        ]);
+        let id = device_identity(&a);
+        assert_eq!(id.len(), 32);
+        assert!(!id.contains("SECRET123") && !id.contains("aa:bb"));
+        // Duplicate-row order does not matter; a differing
+        // duplicate copy does.
+        let reordered = dev(vec![
+            ("MAC address".into(), "aa:bb:cc:dd:ee:ff".into()),
+            ("Serial".into(), "SECRET123".into()),
+        ]);
+        assert_eq!(device_identity(&reordered), id);
+        let mut swapped = a.clone();
+        swapped
+            .properties
+            .push(("Serial".into(), "OTHER999".into()));
+        assert_ne!(device_identity(&swapped), id);
+        // Mega-values hash to the same bounded identity shape.
+        let mega = dev(vec![("Serial".into(), "S".repeat(100_000))]);
+        assert_eq!(device_identity(&mega).len(), 32);
+    }
+
+    #[test]
+    fn over_bound_property_list_fails_closed() {
+        let mut props: Vec<(String, String)> =
+            (0..8193).map(|i| (format!("k{i}"), "v".into())).collect();
+        props.push(("Serial".into(), "SECRET123".into()));
+        let mut d = dev(props);
+        d.name = "Hub SECRET123".into();
+        assert_eq!(d.display_name(), "[redacted]");
+        assert!(!d.matches("SECRET123"));
+    }
+
+    #[test]
+    fn secret_straddling_display_cap_redacts_before_cap() {
+        // A long mixed token starting just before each display
+        // cap: capping first left a short prefix no shape rule
+        // recognized (Remy #1721).
+        let tok = "AbC123dEf456GhI789jKl012MnO345";
+        let prefix = &tok[..12];
+        let mut d = dev(vec![("Note".into(), format!("{} {tok}", "y".repeat(240)))]);
+        d.name = format!("{} {tok}", "x".repeat(240));
+        d.driver = Some(format!("{} {tok}", "z".repeat(240)));
+        for shown in [
+            d.display_name(),
+            d.display_driver(),
+            d.summary(),
+            format!("{d:?}"),
+            device_to_json(&d),
+        ] {
+            assert!(!shown.contains(prefix), "{shown}");
+        }
+        // Args export cap is 64.
+        let args = Args {
+            export: Some(format!("{} {tok}", "e".repeat(50))),
+            ..Args::default()
+        };
+        let shown = format!("{args:?}");
+        assert!(!shown.contains(prefix), "{shown}");
+        // Search haystack must not confirm the token prefix.
+        assert!(!d.matches(prefix));
+    }
+
+    #[test]
+    fn utf8_args_and_pci_location_are_bounded() {
+        let many = (0..100).map(|i| std::ffi::OsString::from(format!("--x{i}")));
+        assert!(utf8_args(many).is_err());
+        let huge = [std::ffi::OsString::from("x".repeat(9_000))];
+        assert!(utf8_args(huge.into_iter()).is_err());
+        let loc = pci_location(&format!("\u{1b}[31m{}", "x".repeat(5_000)));
+        assert!(!loc.contains('\u{1b}'));
+        assert!(loc.chars().count() <= 260, "{}", loc.chars().count());
+        assert_eq!(
+            pci_location("0000:00:03.0"),
+            "PCI bus 0, device 3, function 0"
+        );
+    }
+
+    struct HugeExecutor;
+    impl ActionExecutor for HugeExecutor {
+        fn execute(
+            &mut self,
+            _device: Option<&Device>,
+            action: Action,
+        ) -> Result<String, ActionError> {
+            if action == Action::Disable {
+                Err(ActionError::Failed(format!(
+                    "\u{1b}[31m{}",
+                    "e".repeat(5_000)
+                )))
+            } else {
+                Ok(format!("\u{1b}[31m{}", "m".repeat(5_000)))
+            }
+        }
+    }
+
+    #[test]
+    fn outcome_and_error_text_are_capped() {
+        let mut d = dev(vec![]);
+        d.status = Status::Disabled;
+        d.id = format!("usb:{}", "x".repeat(5_000));
+        let id = d.id.clone();
+        let mut mgr = DeviceManager::with_devices(vec![d], Box::new(HugeExecutor));
+        let out = mgr
+            .perform_action(
+                "actor",
+                Permission::Operator,
+                Some(&id),
+                Action::Enable,
+                true,
+            )
+            .expect("enable outcome");
+        assert!(out.message.chars().count() <= AUDIT_FIELD_CAP);
+        assert!(!out.message.contains('\u{1b}'));
+        assert!(out.device_id.unwrap().chars().count() <= AUDIT_FIELD_CAP);
+        let err = mgr
+            .perform_action(
+                "actor",
+                Permission::Operator,
+                Some(&id),
+                Action::Disable,
+                true,
+            )
+            .expect_err("disable error");
+        let text = err.to_string();
+        assert!(text.chars().count() <= AUDIT_FIELD_CAP, "{}", text.len());
+        assert!(!text.contains('\u{1b}'));
+        // Attempted mega-id in a not-found error is capped too.
+        let err = mgr
+            .perform_action(
+                "actor",
+                Permission::Operator,
+                Some(&"y".repeat(5_000)),
+                Action::Enable,
+                true,
+            )
+            .expect_err("not found");
+        assert!(err.to_string().chars().count() <= AUDIT_FIELD_CAP + 32);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn contained_read_refuses_escape_and_hardlink() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-devmgr-contained-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("root")).unwrap();
+        std::fs::write(base.join("root/inside"), "inside-value").unwrap();
+        std::fs::write(base.join("outside"), "outside-value").unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), base.join("root/escape")).unwrap();
+        std::fs::write(base.join("root/linked"), "linked-value").unwrap();
+        std::fs::hard_link(base.join("root/linked"), base.join("root/alias")).unwrap();
+        assert_eq!(
+            read_contained_text(&base.join("root"), &base.join("root/inside"), 1024).as_deref(),
+            Some("inside-value")
+        );
+        assert!(read_contained_text(&base.join("root"), &base.join("root/escape"), 1024).is_none());
+        assert!(read_contained_text(&base.join("root"), &base.join("root/alias"), 1024).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod reapply_tests {
+    use super::*;
+
+    fn dev() -> Device {
+        Device {
+            id: "win:USB\\VID_1\\SECRET123".into(),
+            name: "Hub SECRET123".into(),
+            category: Category::Usb,
+            status: Status::Working,
+            manufacturer: Some("SECRET123 corp".into()),
+            driver: Some("drv".into()),
+            bus: "usb".into(),
+            location: "port SECRET123".into(),
+            sysfs_path: Some("/sys/SECRET123".into()),
+            properties: vec![
+                ("Serial".into(), "SECRET123".into()),
+                ("MAC address".into(), "AA:BB:CC:DD:EE:FF".into()),
+                ("Notes".into(), "password=hunter2secret".into()),
+            ],
+        }
+    }
+
+    #[test]
+    fn debug_impls_are_redacted() {
+        let dbg = format!("{:?}", dev());
+        assert!(!dbg.contains("SECRET123"), "{dbg}");
+        assert!(!dbg.contains("AA:BB"), "{dbg}");
+        assert!(!dbg.contains("hunter2secret"), "{dbg}");
+        assert!(dbg.contains("Hub"), "{dbg}");
+
+        let args = Args {
+            render: Some("/home/someone/SECRET123.png".into()),
+            search: "SECRET123".into(),
+            ..Args::default()
+        };
+        let dbg = format!("{args:?}");
+        assert!(!dbg.contains("SECRET123"), "{dbg}");
+        assert!(!dbg.contains("someone"), "{dbg}");
+
+        let filter = DeviceFilter {
+            category: Some(Category::Usb),
+            status: None,
+            query: "SECRET123".into(),
+        };
+        let dbg = format!("{filter:?}");
+        assert!(!dbg.contains("SECRET123"), "{dbg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_output_debug_shows_lengths_only() {
+        let out = BoundedOutput {
+            stdout: b"SECRET123 stdout".to_vec(),
+            stderr: b"hunter2secret stderr".to_vec(),
+            status: std::process::Command::new("true").status().unwrap(),
+            timed_out: false,
+            truncated: false,
+            capture_lost: false,
+        };
+        let dbg = format!("{out:?}");
+        assert!(!dbg.contains("SECRET123"), "{dbg}");
+        assert!(!dbg.contains("hunter2secret"), "{dbg}");
+        assert!(dbg.contains("stdout_len"), "{dbg}");
+    }
+
+    struct Fake;
+    impl ActionExecutor for Fake {
+        fn execute(&mut self, _d: Option<&Device>, a: Action) -> Result<String, ActionError> {
+            Ok(format!("did {}", a.label()))
+        }
+    }
+
+    #[test]
+    fn audit_actor_redacted_and_to_shared_defends() {
+        let mut d = dev();
+        d.id = "usb:1-1".into();
+        d.status = Status::Disabled;
+        let mut mgr = DeviceManager::with_devices(vec![d], Box::new(Fake));
+        // Actor quoting the serial and carrying an assignment.
+        mgr.perform_action(
+            "agent SECRET123 password=hunter2secret",
+            Permission::Operator,
+            Some("usb:1-1"),
+            Action::Enable,
+            true,
+        )
+        .unwrap();
+        let entry = mgr.audit_log().last().unwrap();
+        assert!(!entry.actor.contains("SECRET123"), "{}", entry.actor);
+        assert!(!entry.actor.contains("hunter2secret"), "{}", entry.actor);
+
+        // Hand-built entry: to_shared must not carry raw values.
+        let raw = AuditEntry {
+            seq: 7,
+            actor: "agent SECRET123 password=hunter2secret".into(),
+            permission: Permission::Operator,
+            action: Action::Disable,
+            device_id: Some("win:USB\\VID_1\\SECRET123".into()),
+            device_name: Some("Hub SECRET123".into()),
+            result: Err("failed for SECRET123 token=tokvalue1".into()),
+        };
+        let shared = raw.to_shared(1_700_000_000);
+        for field in [&shared.actor, &shared.target, &shared.detail] {
+            assert!(!field.contains("SECRET123"), "{field}");
+            assert!(!field.contains("hunter2secret"), "{field}");
+            assert!(!field.contains("tokvalue1"), "{field}");
+        }
+        assert_eq!(shared.seq, 7);
+        assert!(!shared.ok);
+    }
+
+    #[test]
+    fn sensitive_key_families() {
+        for key in [
+            "Hardware address",
+            "Adapter address",
+            "Network address",
+            "Link address",
+            "bdaddr",
+            "BDADDR",
+            "Product key",
+            "License key",
+            "Activation key",
+            "Access key",
+            "Encryption key",
+            "Master key",
+            "device_pin",
+            "PIN code",
+            "pinCode",
+            "Wi-Fi PSK",
+            "psk_value",
+            "OTP code",
+            "otp_code",
+            "user_otp",
+        ] {
+            assert!(is_sensitive_property(key), "{key}");
+        }
+        for key in [
+            "PCI address",
+            "Link state",
+            "Product name",
+            "License type",
+            "Access level",
+            "Encryption type",
+            "Master volume",
+            "Adapter name",
+            "Network name",
+            "Hardware ID version",
+        ] {
+            // Hardware ID is sensitive via hardwareid; skip it here.
+            if key != "Hardware ID version" {
+                assert!(!is_sensitive_property(key), "{key}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn driver_of_requires_containment_in_sys_root() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-devmgr-driverof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sys = base.join("sys");
+        let devdir = sys.join("bus/pci/devices/0000:00:01.0");
+        let inside = sys.join("bus/pci/drivers/gooddrv");
+        let outside = base.join("outside/drivers/evildrv");
+        std::fs::create_dir_all(&devdir).unwrap();
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        // Escaping the root: refused even with a drivers component.
+        std::os::unix::fs::symlink(&outside, devdir.join("driver")).unwrap();
+        assert_eq!(driver_of(&sys, &devdir), None);
+        std::fs::remove_file(devdir.join("driver")).unwrap();
+        // Relative link inside the root: accepted.
+        std::os::unix::fs::symlink("../../drivers/gooddrv", devdir.join("driver")).unwrap();
+        assert_eq!(driver_of(&sys, &devdir).as_deref(), Some("gooddrv"));
+        // Inside the root but not a drivers tree: refused.
+        std::fs::remove_file(devdir.join("driver")).unwrap();
+        let not_driver = sys.join("bus/pci/devices/other");
+        std::fs::create_dir_all(&not_driver).unwrap();
+        std::os::unix::fs::symlink(&not_driver, devdir.join("driver")).unwrap();
+        assert_eq!(driver_of(&sys, &devdir), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

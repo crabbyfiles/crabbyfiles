@@ -15,6 +15,7 @@
 //! (0600); symlink / corrupt / oversized files are refused
 //! and bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -28,21 +29,7 @@ pub const MIN_YEAR: u64 = 1000;
 pub const MAX_YEAR: u64 = 2100;
 
 fn is_format_char(c: char) -> bool {
-    // Canonical invisible/format set (incl. noncharacters):
-    // a recorded label must not visually impersonate another
-    // or hide credential material from review.
-    (c as u32 & 0xffff) >= 0xfffe
-        || matches!(c,
-            '\u{00ad}' | '\u{034f}' | '\u{061c}'
-            | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
-            | '\u{180b}'..='\u{180f}' | '\u{13430}'..='\u{1343f}'
-            | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
-            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-            | '\u{fff9}'..='\u{fffb}' | '\u{fffc}'
-            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+    foundation::text::is_format_char(c)
 }
 
 fn valid_label(text: &str, what: &str) -> Result<(), String> {
@@ -134,13 +121,7 @@ fn canonical_u64(text: &str) -> Option<u64> {
     // Canonical decimal only: no sign, no leading zeros --
     // "+7"/"007" are not shapes the writer emits and must
     // not alias the same value.
-    if text.is_empty()
-        || !text.bytes().all(|b| b.is_ascii_digit())
-        || (text.len() > 1 && text.starts_with('0'))
-    {
-        return None;
-    }
-    text.parse().ok()
+    foundation::text::canonical_u64_option(text)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -345,12 +326,10 @@ impl Bibliography {
                 "bibliography already records {MAX_SOURCES} sources; refusing"
             ));
         }
-        for (i, source) in self.sources.iter().enumerate() {
+        let mut seen_sources_key: HashSet<String> = HashSet::new();
+        for source in &self.sources {
             source.validate()?;
-            if self.sources[..i]
-                .iter()
-                .any(|s| s.key.eq_ignore_ascii_case(&source.key))
-            {
+            if !seen_sources_key.insert(source.key.to_ascii_lowercase()) {
                 return Err(format!(
                     "bibliography already records key {:?}; refusing a duplicate",
                     source.key
@@ -573,6 +552,14 @@ impl Bibliography {
     }
 
     pub fn decode(text: &str) -> Result<Bibliography, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BIBLIOGRAPHY_BYTES {
+            return Err("bibliography file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-bibliography v1") {
             return Err("bibliography file has an unknown header".into());
@@ -616,10 +603,7 @@ impl Bibliography {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -679,6 +663,18 @@ pub fn load_bibliography(dir: &Path) -> Result<Option<Bibliography>, String> {
 
 pub fn save_bibliography(dir: &Path, book: &Bibliography) -> Result<PathBuf, String> {
     book.validate()?;
+    // Encode and size-check before touching disk: a
+    // cap-legal book can encode past the load cap
+    // (escape expansion / multibyte text), and saving it
+    // would brick the sidecar -- load would refuse the
+    // file save just wrote.
+    let encoded = book.encode();
+    if encoded.len() > MAX_BIBLIOGRAPHY_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_BIBLIOGRAPHY_BYTES}-byte file cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = bibliography_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -705,8 +701,7 @@ pub fn save_bibliography(dir: &Path, book: &Bibliography) -> Result<PathBuf, Str
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -726,6 +721,12 @@ pub fn save_bibliography(dir: &Path, book: &Bibliography) -> Result<PathBuf, Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = Bibliography::decode(&"x".repeat(MAX_BIBLIOGRAPHY_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]

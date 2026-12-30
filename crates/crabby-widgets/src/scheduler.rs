@@ -81,11 +81,13 @@ impl Entry {
 pub const MAX_ERROR_CHARS: usize = 200;
 
 fn cap_error(error: &str) -> String {
-    // Bounded scan, and provider errors are display text:
+    // Bounded scan with a junk-prefix budget (a flood of
+    // spaces/format chars must not hide the real error),
+    // and provider errors are display text:
     // bidi/invisible format payload is stripped, not kept.
     let cleaned: String = error
         .chars()
-        .take(MAX_ERROR_CHARS * 4 + 64)
+        .take(16_384)
         .filter_map(|c| {
             if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
                 Some(' ')
@@ -150,7 +152,16 @@ impl RefreshScheduler {
         // entry, differing kind under one id is ambiguous
         // and neither copy is tracked.
         let mut entries: Vec<Entry> = Vec::new();
-        let mut poisoned: Vec<u64> = Vec::new();
+        // HashSet + hard cap: sequential differing-kind id
+        // pairs each freed an entry slot and appended to an
+        // unbounded poisoned Vec, making sync quadratic in
+        // a forged board's length. Past the cap, further
+        // widgets cannot enter the 24-entry registry anyway
+        // once entries+poisoned fill the board cap... except
+        // a later duplicate could poison a retained entry,
+        // so scanning continues with O(1) poisoned checks.
+        let mut poisoned: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut poisoned_full = false;
         for w in &board.widgets {
             if poisoned.contains(&w.id) {
                 continue;
@@ -158,11 +169,19 @@ impl RefreshScheduler {
             if let Some(i) = entries.iter().position(|e| e.widget_id == w.id) {
                 if entries[i].kind != w.kind {
                     entries.remove(i);
-                    poisoned.push(w.id);
+                    if poisoned.len() < crate::model::MAX_WIDGETS * 2 {
+                        poisoned.insert(w.id);
+                    } else {
+                        poisoned_full = true;
+                    }
                 }
                 continue;
             }
-            if entries.len() >= crate::model::MAX_WIDGETS {
+            if entries.len() >= crate::model::MAX_WIDGETS || poisoned_full {
+                // Once the poisoned set is full, admitting a
+                // new id could resurrect an ambiguous id we
+                // could not record; fail closed for new ids
+                // (retained entries above still poison).
                 continue;
             }
             entries.push(
@@ -671,5 +690,37 @@ mod proof176_tests {
         // Error text: NBSP padding is not ASCII whitespace to trim.
         assert_eq!(cap_error("\u{a0}boom\u{a0}"), "\u{a0}boom\u{a0}");
         assert_eq!(cap_error("  boom  "), "boom");
+    }
+
+    #[test]
+    fn proof2211_poisoned_pairs_and_error_junk_prefix() {
+        // Differing-kind id pairs: sync stays bounded and
+        // no ambiguous id is ever due.
+        let mut board = Board::starter();
+        board.widgets.clear();
+        for id in 1..=5_000u64 {
+            for kind in [WidgetKind::Clock, WidgetKind::System] {
+                board.widgets.push(crate::model::WidgetInstance {
+                    id,
+                    kind,
+                    size: kind.default_size(),
+                    config: Default::default(),
+                });
+            }
+        }
+        let mut sched = RefreshScheduler::new();
+        sched.max_per_tick = usize::MAX;
+        sched.sync_board(&board);
+        assert!(
+            sched.due(1_000_000).is_empty(),
+            "{:?}",
+            sched.due(1_000_000)
+        );
+        // Junk prefix must not hide the real error.
+        assert_eq!(cap_error(&format!("{}boom", " ".repeat(5_000))), "boom");
+        assert_eq!(
+            cap_error(&format!("{}boom", "\u{202e}".repeat(5_000))),
+            "boom"
+        );
     }
 }

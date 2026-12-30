@@ -1108,7 +1108,15 @@ pub fn parse_email_summary(j: &Json) -> JmapResult<JmapEmailSummary> {
         keywords,
         flags,
         unknown_keywords,
-        size: j.get("size").and_then(Json::as_u64).unwrap_or(0),
+        // Server-claimed message size is untrusted metadata,
+        // capped at ingest like claimed attachment sizes; see
+        // MAX_CLAIMED_ATTACHMENT_BYTES. A larger claim cannot
+        // describe a message this client could ever import,
+        // fetch, or save, and must not reach display/audit/
+        // quota totals verbatim.
+        size: crate::cap_claimed_attachment_bytes(
+            j.get("size").and_then(Json::as_u64).unwrap_or(0),
+        ),
         received_at: opt_str(j, "receivedAt").unwrap_or_default(),
         message_id: str_list(j, "messageId"),
         in_reply_to: str_list(j, "inReplyTo"),
@@ -1771,6 +1779,13 @@ mod tests {
         assert!(em.flags.read);
         assert_eq!(em.unknown_keywords, vec!["$forwarded"]);
         assert_eq!(em.attachment_blob_ids, vec!["att1"]);
+        assert_eq!(em.size, 1234);
+        // A hostile claimed size is capped at parse, not
+        // stored verbatim for display/audit/quota totals.
+        let hostile =
+            parse_email_summary(&crate::parse_json(r#"{"id":"e2","size":9000000000000}"#).unwrap())
+                .unwrap();
+        assert_eq!(hostile.size, crate::MAX_CLAIMED_ATTACHMENT_BYTES);
         let th = parse_thread(&crate::parse_json(r#"{"id":"t1","emailIds":["e1","e2"]}"#).unwrap())
             .unwrap();
         assert_eq!(th.email_ids.len(), 2);

@@ -65,22 +65,7 @@ use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 
-use crate::host_exec::{hash_hex, journal, scoped_dir};
-use crate::settings_applet_backends::write_atomic_0600;
-
-fn ensure_dir(dir: &Path) -> Result<(), String> {
-    scoped_dir(dir)?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    scoped_dir(dir)?;
-    Ok(())
-}
-
-fn write_scoped(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        ensure_dir(parent)?;
-    }
-    write_atomic_0600(path, text)
-}
+use crate::host_exec::{ensure_dir, hash_hex, ipp_attr as ipp5_attr, journal, write_scoped};
 
 fn read_scoped_text(path: &Path, cap: usize) -> Result<Option<String>, String> {
     // Single-open bounded enforcement in core; vocabulary here.
@@ -509,9 +494,7 @@ pub fn dbus_encode_signal(
         return Err("signal refused: body/signature oversize".into());
     }
     fn pad(buf: &mut Vec<u8>, align: usize) {
-        while buf.len() % align != 0 {
-            buf.push(0);
-        }
+        foundation::text::pad_align(buf, align)
     }
     fn put_string(buf: &mut Vec<u8>, s: &str) {
         buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
@@ -679,9 +662,7 @@ pub fn dbus_parse_nested_variant_body(body: &[u8]) -> Option<(usize, usize, usiz
 
 fn dbus_fixture_nested_body() -> Vec<u8> {
     fn pad(buf: &mut Vec<u8>, align: usize) {
-        while buf.len() % align != 0 {
-            buf.push(0);
-        }
+        foundation::text::pad_align(buf, align)
     }
     fn put_string(buf: &mut Vec<u8>, s: &str) {
         pad(buf, 4);
@@ -2323,14 +2304,6 @@ pub fn ipp_subscription_send(op: u16) -> Result<(), String> {
     Err(format!(
         "ipp subscription op {op:#06x} refused: mutating subscription ops are plan-only in this executor"
     ))
-}
-
-fn ipp5_attr(out: &mut Vec<u8>, tag: u8, name: &str, value: &[u8]) {
-    out.push(tag);
-    out.extend_from_slice(&(name.len() as u16).to_be_bytes());
-    out.extend_from_slice(name.as_bytes());
-    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
-    out.extend_from_slice(value);
 }
 
 /// Typed-groups fixture: operation group (0x01) + printer

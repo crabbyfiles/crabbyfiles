@@ -224,12 +224,10 @@ impl SandboxGrant {
             permission: Permission::parse(parts[1])?,
             scope: GrantScope::parse(parts[2])?,
             state: GrantState::parse(parts[3])?,
-            expires_day: crate::parse_canonical_u64(parts[4]).ok_or_else(|| {
-                format!(
-                    "sandbox expiry day wants a canonical number, got {:?}",
-                    parts[4]
-                )
-            })?,
+            expires_day: foundation::text::parse_canonical_u64_field(
+                parts[4],
+                "sandbox expiry day",
+            )?,
         };
         grant.validate()?;
         Ok(grant)
@@ -268,22 +266,22 @@ impl SandboxGrantsBook {
         if self.grants.len() > MAX_GRANTS {
             return Err(format!("already {MAX_GRANTS} grants; refusing"));
         }
-        let mut seen: Vec<String> = Vec::new();
+        // Seen-set of (folded app id, permission) instead
+        // of a linear rescan over a formatted key string
+        // per grant; error order/message unchanged
+        // (validated app ids cannot contain `|`, so the
+        // tuple key names exactly the old string key).
+        let mut seen: std::collections::HashSet<(String, &'static str)> =
+            std::collections::HashSet::new();
         for grant in &self.grants {
             grant.validate()?;
-            let key = format!(
-                "{}|{}",
-                grant.app_id.to_ascii_lowercase(),
-                grant.permission.key()
-            );
-            if seen.contains(&key) {
+            if !seen.insert((grant.app_id.to_ascii_lowercase(), grant.permission.key())) {
                 return Err(format!(
                     "sandbox grant {} {} repeats; refusing a duplicate",
                     grant.app_id,
                     grant.permission.key()
                 ));
             }
-            seen.push(key);
         }
         Ok(())
     }
@@ -523,6 +521,14 @@ impl SandboxGrantsBook {
     }
 
     pub fn decode(text: &str) -> Result<SandboxGrantsBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_SANDBOX_GRANTS_BYTES {
+            return Err("sandbox grants file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-sandbox-grants v1") {
             return Err("sandbox grants file has an unknown header".into());
@@ -557,11 +563,7 @@ impl SandboxGrantsBook {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace(',', "%2C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_comma_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -604,6 +606,26 @@ pub fn load_sandbox_grants(dir: &Path) -> Result<Option<SandboxGrantsBook>, Stri
 
 pub fn save_sandbox_grants(dir: &Path, book: &SandboxGrantsBook) -> Result<PathBuf, String> {
     book.validate()?;
+    // Round-trip guard: validate() caps counts/fields, not
+    // encoded length, and spec-encoded fields containing
+    // '|' pass validate but fail decode. Never replace a
+    // good file with one the loader would refuse.
+    // Equality alone can be semantic (a version spelled
+    // 1.2 vs 1.2.0), so also require the byte fixed
+    // point, and write this checked `encoded` binding
+    // exactly rather than re-encoding at write time.
+    let encoded = book.encode();
+    if encoded.len() > MAX_SANDBOX_GRANTS_BYTES {
+        return Err(format!(
+            "encoded book is {} bytes, over the {MAX_SANDBOX_GRANTS_BYTES}-byte load cap; refusing to save a file load would refuse",
+            encoded.len()
+        ));
+    }
+    match SandboxGrantsBook::decode(&encoded) {
+        Ok(round_trip) if round_trip == *book && round_trip.encode() == encoded => {}
+        Ok(_) => return Err("book does not round-trip; refusing to save".into()),
+        Err(e) => return Err(format!("book is invalid; refusing to save: {e}")),
+    }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = sandbox_grants_path(dir);
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -630,8 +652,7 @@ pub fn save_sandbox_grants(dir: &Path, book: &SandboxGrantsBook) -> Result<PathB
             options.mode(0o600);
         }
         let mut f = options.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(book.encode().as_bytes())
-            .map_err(|e| e.to_string())?;
+        f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
     match fs::rename(&tmp, &path) {
@@ -736,6 +757,44 @@ mod tests {
     }
 
     #[test]
+    fn validate_duplicate_grant_case_variant_and_error_order() {
+        let grant = |app: &str, permission: Permission| SandboxGrant {
+            app_id: app.into(),
+            permission,
+            scope: GrantScope::Read,
+            state: GrantState::Pending,
+            expires_day: 0,
+        };
+        // Same app (case-variant) + same permission repeats;
+        // same app with a different permission does not.
+        let mut grants: Vec<SandboxGrant> = (0..50)
+            .map(|i| grant(&format!("com.example.app{i}"), Permission::Camera))
+            .collect();
+        grants.push(grant("com.example.app0", Permission::Network));
+        assert!(SandboxGrantsBook {
+            grants: grants.clone()
+        }
+        .validate()
+        .is_ok());
+        grants.push(grant("COM.EXAMPLE.APP0", Permission::Camera));
+        assert_eq!(
+            SandboxGrantsBook { grants }.validate().unwrap_err(),
+            "sandbox grant COM.EXAMPLE.APP0 camera repeats; refusing a duplicate"
+        );
+        // An invalid grant before the repeat errors first.
+        let err = SandboxGrantsBook {
+            grants: vec![
+                grant("com.example.a", Permission::Camera),
+                grant("bad id!", Permission::Camera),
+                grant("COM.EXAMPLE.A", Permission::Camera),
+            ],
+        }
+        .validate()
+        .unwrap_err();
+        assert!(err.contains("wants letters"), "{err}");
+    }
+
+    #[test]
     fn encode_decode_corrupt_and_persistence_0600() {
         let book = SandboxGrantsBook::demo();
         assert_eq!(SandboxGrantsBook::decode(&book.encode()).unwrap(), book);
@@ -766,5 +825,18 @@ mod tests {
             assert!(save_sandbox_grants(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        let over = "x".repeat(MAX_SANDBOX_GRANTS_BYTES + 1);
+        assert_eq!(
+            SandboxGrantsBook::decode(&over).unwrap_err(),
+            "sandbox grants file is too large"
+        );
+        let at = "x".repeat(MAX_SANDBOX_GRANTS_BYTES);
+        assert_ne!(
+            SandboxGrantsBook::decode(&at).unwrap_err(),
+            "sandbox grants file is too large"
+        );
     }
 }

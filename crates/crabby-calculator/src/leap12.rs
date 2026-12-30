@@ -92,11 +92,7 @@ pub const MAX_FORECAST_HORIZON: usize = 10_000;
 pub const MAX_SEASONAL_PERIOD: usize = 1_024;
 
 fn fin(v: f64) -> Option<f64> {
-    if v.is_finite() {
-        Some(v)
-    } else {
-        None
-    }
+    foundation::text::finite_or_none(v)
 }
 
 fn check_series(values: &[f64], min_len: usize) -> Option<()> {

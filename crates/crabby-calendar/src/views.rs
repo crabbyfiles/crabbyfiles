@@ -95,6 +95,7 @@ pub fn month_view(
         DateTime::midnight(grid_start),
         DateTime::midnight(grid_start.add_days(42)),
     );
+    let mut buckets = bucket_by_day(&occs, grid_start, 42).into_iter();
     let mut weeks = Vec::with_capacity(6);
     for w in 0..6 {
         let mut row = Vec::with_capacity(7);
@@ -105,7 +106,7 @@ pub fn month_view(
                 in_month: date.month == month && date.year == year,
                 is_today: date == today,
                 is_selected: date == selected,
-                occurrences: occurrences_on_day(&occs, date),
+                occurrences: buckets.next().unwrap_or_default(),
             });
         }
         weeks.push(row);
@@ -128,6 +129,56 @@ pub fn occurrences_on_day(occs: &[Occurrence], date: Date) -> Vec<Occurrence> {
         .filter(|o| o.start < day_end && o.end > day_start)
         .cloned()
         .collect()
+}
+
+/// Day-index range `[lo, hi)` (relative to `first`) an
+/// occurrence touches, clamped to `day_count` days. Same
+/// semantics as [`occurrences_on_day`]: an event ending
+/// exactly at midnight does not touch the end day, and a
+/// zero-length event at midnight touches no day.
+fn touched_day_range(occ: &Occurrence, first: Date, day_count: usize) -> Option<(usize, usize)> {
+    let base = first.to_days();
+    let lo = occ.start.date.to_days().saturating_sub(base);
+    let last = if occ.end.time == crate::datetime::TimeOfDay::MIDNIGHT {
+        occ.end.date.to_days().saturating_sub(1)
+    } else {
+        occ.end.date.to_days()
+    };
+    let hi = last.saturating_sub(base).saturating_add(1);
+    let lo = lo.clamp(0, day_count as i64) as usize;
+    let hi = hi.clamp(0, day_count as i64) as usize;
+    (lo < hi).then_some((lo, hi))
+}
+
+/// Bucket occurrences by day in one pass. Month/week/
+/// agenda views used to rescan (and re-clone from) the
+/// whole occurrence list for every grid cell -- 42 scans
+/// for a month, 504 for a year. Per-day order matches
+/// [`occurrences_on_day`] exactly.
+fn bucket_by_day(occs: &[Occurrence], first: Date, day_count: usize) -> Vec<Vec<Occurrence>> {
+    let mut buckets: Vec<Vec<Occurrence>> = vec![Vec::new(); day_count];
+    for occ in occs {
+        if let Some((lo, hi)) = touched_day_range(occ, first, day_count) {
+            for bucket in &mut buckets[lo..hi] {
+                bucket.push(occ.clone());
+            }
+        }
+    }
+    buckets
+}
+
+/// Per-day occurrence counts in one pass, without cloning
+/// occurrences the year view only counts.
+fn count_by_day(occs: &[Occurrence], first: Date, day_count: usize) -> Vec<usize> {
+    let mut counts = vec![0usize; day_count];
+    for occ in occs {
+        if let Some((lo, hi)) = touched_day_range(occ, first, day_count) {
+            for count in &mut counts[lo..hi] {
+                *count += 1;
+            }
+        }
+    }
+    counts
 }
 
 /// A timed block positioned in a day/week timeline, with overlap
@@ -187,10 +238,13 @@ pub fn week_view(
         DateTime::midnight(start),
         DateTime::midnight(start.add_days(7)),
     );
+    let buckets = bucket_by_day(&occs, start, 7);
     WeekView {
         week_start,
-        days: (0..7)
-            .map(|i| day_column(&occs, start.add_days(i), today))
+        days: buckets
+            .into_iter()
+            .enumerate()
+            .map(|(i, todays)| day_column_from(todays, start.add_days(i as i64), today))
             .collect(),
     }
 }
@@ -204,7 +258,10 @@ pub fn day_view(store: &CalendarStore, date: Date, today: Date) -> DayColumn {
 }
 
 fn day_column(occs: &[Occurrence], date: Date, today: Date) -> DayColumn {
-    let todays = occurrences_on_day(occs, date);
+    day_column_from(occurrences_on_day(occs, date), date, today)
+}
+
+fn day_column_from(todays: Vec<Occurrence>, date: Date, today: Date) -> DayColumn {
     let (all_day, timed): (Vec<_>, Vec<_>) = todays.into_iter().partition(|o| o.all_day);
     DayColumn {
         date,
@@ -283,18 +340,24 @@ pub struct AgendaDay {
     pub occurrences: Vec<Occurrence>,
 }
 
+/// Longest agenda horizon; a hostile `days` must not turn
+/// into an effectively unbounded expansion + per-day scan.
+pub const MAX_AGENDA_DAYS: i64 = 366;
+
 pub fn agenda_view(store: &CalendarStore, from: Date, days: i64, today: Date) -> Vec<AgendaDay> {
+    let days = days.clamp(0, MAX_AGENDA_DAYS);
     let occs = store.occurrences_between(
         DateTime::midnight(from),
         DateTime::midnight(from.add_days(days)),
     );
-    (0..days)
-        .filter_map(|i| {
-            let date = from.add_days(i);
-            let occurrences = occurrences_on_day(&occs, date);
+    bucket_by_day(&occs, from, days as usize)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, occurrences)| {
             if occurrences.is_empty() {
                 None
             } else {
+                let date = from.add_days(i as i64);
                 Some(AgendaDay {
                     date,
                     is_today: date == today,
@@ -344,10 +407,13 @@ pub fn year_view(
     let year = year.clamp(1, 9999);
     let jan1 = Date::new(year, 1, 1).expect("valid year");
     let start = jan1.start_of_week(week_start).add_days(-7);
-    let occs = store.occurrences_between(
-        DateTime::midnight(start),
-        DateTime::midnight(Date::new(year + 1, 1, 15).expect("valid year")),
-    );
+    let end = Date::new(year + 1, 1, 15).expect("valid year");
+    let occs = store.occurrences_between(DateTime::midnight(start), DateTime::midnight(end));
+    // One counting pass over the whole span instead of 504
+    // rescans that cloned every occurrence per cell just
+    // to take `.len()`.
+    let span = (end.to_days() - start.to_days()).clamp(0, 400) as usize;
+    let counts = count_by_day(&occs, start, span);
     let months = (1..=12u32)
         .map(|month| {
             let first = Date::new(year, month, 1).expect("valid month");
@@ -355,12 +421,16 @@ pub fn year_view(
             let cells = (0..42)
                 .map(|i| {
                     let date = grid_start.add_days(i);
+                    let idx = date.to_days() - start.to_days();
                     YearDay {
                         date,
                         in_month: date.month == month && date.year == year,
                         is_today: date == today,
                         is_selected: date == selected,
-                        event_count: occurrences_on_day(&occs, date).len(),
+                        event_count: usize::try_from(idx)
+                            .ok()
+                            .and_then(|idx| counts.get(idx).copied())
+                            .unwrap_or(0),
                     }
                 })
                 .collect();
@@ -393,7 +463,10 @@ pub struct DragPlan {
 }
 
 pub fn snap_drag_minutes(minute: i64) -> i64 {
-    ((minute + DRAG_SNAP_MINUTES / 2) / DRAG_SNAP_MINUTES) * DRAG_SNAP_MINUTES
+    // Truncating division, as before, but saturating at
+    // the i64 extremes instead of overflowing.
+    (minute.saturating_add(DRAG_SNAP_MINUTES / 2) / DRAG_SNAP_MINUTES)
+        .saturating_mul(DRAG_SNAP_MINUTES)
 }
 
 /// Plan a drag drop. `target_minute` is minutes from
@@ -410,15 +483,18 @@ pub fn plan_drag(
     window_start: i64,
     window_end: i64,
 ) -> DragPlan {
-    let duration = (orig_end.epoch_seconds_as_utc() - orig_start.epoch_seconds_as_utc()) / 60;
+    let duration = orig_end
+        .epoch_seconds_as_utc()
+        .saturating_sub(orig_start.epoch_seconds_as_utc())
+        / 60;
     match mode {
         DragMode::Move => {
-            let latest_start = (window_end - duration).max(window_start);
+            let latest_start = window_end.saturating_sub(duration).max(window_start);
             let minute = snap_drag_minutes(target_minute).clamp(window_start, latest_start);
             let start = DateTime::at(
                 target_date,
                 (minute / 60).clamp(0, 23) as u32,
-                (minute % 60) as u32,
+                minute.rem_euclid(60) as u32,
             );
             DragPlan {
                 start,
@@ -439,7 +515,7 @@ pub fn plan_drag(
                 end: DateTime::at(
                     orig_start.date,
                     (minute / 60).clamp(0, 23) as u32,
-                    (minute % 60) as u32,
+                    minute.rem_euclid(60) as u32,
                 ),
             }
         }
@@ -708,5 +784,69 @@ mod tests {
             1320,
         );
         assert_eq!(huge.end, DateTime::at(d(2026, 12, 16), 22, 0));
+    }
+
+    #[test]
+    fn agenda_horizon_capped_and_snap_saturates() {
+        let store = demo_store();
+        // Hostile horizon clamps to the cap instead of
+        // expanding/scanning effectively forever.
+        let agenda = agenda_view(&store, d(2026, 12, 14), i64::MAX, d(2026, 12, 14));
+        assert!(!agenda.is_empty());
+        assert!(agenda_view(&store, d(2026, 12, 14), -5, d(2026, 12, 14)).is_empty());
+        assert_eq!(snap_drag_minutes(i64::MAX) % DRAG_SNAP_MINUTES, 0);
+        assert_eq!(snap_drag_minutes(-8), 0);
+        assert_eq!(snap_drag_minutes(8), 15);
+    }
+
+    #[test]
+    fn bucketed_views_match_per_day_semantics() {
+        // Multi-day event ending at midnight: touches the
+        // start and middle days, not the end day, in both
+        // the month grid and the year counts.
+        let mut store = demo_store();
+        store.add_event(Event::new(
+            "multi",
+            "work",
+            "Retreat",
+            DateTime::at(d(2026, 12, 20), 12, 0),
+            DateTime::midnight(d(2026, 12, 23)),
+        ));
+        let mv = month_view(
+            &store,
+            2026,
+            12,
+            Weekday::Mon,
+            d(2026, 12, 15),
+            d(2026, 12, 15),
+        );
+        let count_on = |day: u32| {
+            mv.weeks
+                .iter()
+                .flatten()
+                .find(|c| c.date == d(2026, 12, day))
+                .unwrap()
+                .occurrences
+                .iter()
+                .filter(|o| o.title == "Retreat")
+                .count()
+        };
+        assert_eq!(count_on(20), 1);
+        assert_eq!(count_on(21), 1);
+        assert_eq!(count_on(22), 1);
+        assert_eq!(count_on(23), 0);
+        let yv = year_view(&store, 2026, Weekday::Mon, d(2026, 12, 15), d(2026, 12, 15));
+        let dec = &yv.months[11];
+        let year_count = |day: u32| {
+            dec.cells
+                .iter()
+                .find(|c| c.date == d(2026, 12, day))
+                .unwrap()
+                .event_count
+        };
+        // Dec 22 also has the weekly Review; Dec 23 has none.
+        assert_eq!(year_count(21), 1);
+        assert_eq!(year_count(22), 2);
+        assert_eq!(year_count(23), 0);
     }
 }

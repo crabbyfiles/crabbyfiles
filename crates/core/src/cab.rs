@@ -217,6 +217,14 @@ fn parse_cabinet(data: &[u8]) -> Result<Cabinet> {
         read_asciiz(data, &mut pos, limit)?;
     }
 
+    // Every CFDATA block carries an 8-byte header inside the
+    // cabinet and real folders partition the blocks, so the total
+    // block count across all folders is bounded by limit/8. Without
+    // this, overlapping folder chains (every folder pointing at the
+    // same blocks) amplify a small cabinet into billions of
+    // retained block tuples.
+    let max_total_blocks = limit / 8 + 1;
+    let mut total_blocks = 0usize;
     let mut folders = Vec::new();
     for _ in 0..c_folders {
         let coff_cab_start = u32le(data, pos)? as usize;
@@ -226,6 +234,14 @@ fn parse_cabinet(data: &[u8]) -> Result<Cabinet> {
             .checked_add(8 + reserve_folder)
             .filter(|&end| end <= limit)
             .ok_or(invalid("cabinet folder table out of bounds"))?;
+        total_blocks = total_blocks.checked_add(c_cfdata).ok_or_else(|| {
+            ArchiveError::LimitExceeded("cabinet data block count overflow".to_string())
+        })?;
+        if total_blocks > max_total_blocks {
+            return Err(ArchiveError::LimitExceeded(format!(
+                "more than {max_total_blocks} cabinet data blocks"
+            )));
+        }
         let compression = match type_compress & 0x000F {
             0 => CabCompression::Stored,
             1 => CabCompression::Mszip,
@@ -445,6 +461,17 @@ pub(crate) fn decode_cab_folder(data: &[u8], folder_index: usize) -> Result<Vec<
     decode_folder(data, &cabinet, folder_index, None)
 }
 
+/// Decode a folder stream only up to `upto` bytes (extraction
+/// needs no more than its furthest referencing entry end).
+pub(crate) fn decode_cab_folder_upto(
+    data: &[u8],
+    folder_index: usize,
+    upto: u64,
+) -> Result<Vec<u8>> {
+    let cabinet = parse_cabinet(data)?;
+    decode_folder(data, &cabinet, folder_index, Some(upto))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,6 +673,33 @@ mod tests {
     }
 
     #[test]
+    fn chief0211_overlapping_folder_block_chains_refused() {
+        // 64 folders all pointing at the same 64-block chain: the
+        // claimed total (4096 blocks) far exceeds what the cabinet
+        // bytes can partition (limit/8), so listing refuses instead
+        // of retaining thousands of duplicate block tuples.
+        let folders = 64u16;
+        let blocks = 64u16;
+        let data_off = 36 + folders as usize * 8;
+        let total = data_off + blocks as usize * 8;
+        let mut data = vec![0u8; total];
+        data[0..4].copy_from_slice(b"MSCF");
+        data[8..12].copy_from_slice(&(total as u32).to_le_bytes());
+        data[16..20].copy_from_slice(&(total as u32).to_le_bytes()); // coffFiles
+        data[24] = 3;
+        data[25] = 1;
+        data[26..28].copy_from_slice(&folders.to_le_bytes());
+        // cFiles = 0, flags = 0.
+        for i in 0..folders as usize {
+            let at = 36 + i * 8;
+            data[at..at + 4].copy_from_slice(&(data_off as u32).to_le_bytes());
+            data[at + 4..at + 6].copy_from_slice(&blocks.to_le_bytes());
+        }
+        let err = list_cab(&data).unwrap_err();
+        assert!(err.to_string().contains("data blocks"), "{err}");
+    }
+
+    #[test]
     fn mutation_sweep_never_panics() {
         for fixture_hex in [
             include_str!("cab_fixture_stored.hex"),
@@ -662,5 +716,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn chief1011_cab_folder_upto() {
+        let data = fixture(include_str!("cab_fixture_stored.hex"));
+        let entries = list_cab(&data).unwrap();
+        let end = entries[0].folder_offset + entries[0].size;
+        let stream = decode_cab_folder_upto(&data, 0, end).unwrap();
+        // Block-granular: at least the needed end, never more
+        // than the whole folder.
+        assert!(stream.len() as u64 >= end);
+        assert_eq!(
+            &stream[..end as usize],
+            read_cab_entry(&data, &entries[0]).unwrap().as_slice()
+        );
+        assert!(decode_cab_folder(&data, 0).unwrap().len() as u64 >= end);
     }
 }

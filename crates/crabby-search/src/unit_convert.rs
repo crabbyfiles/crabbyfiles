@@ -394,16 +394,118 @@ fn normalize_unit(raw: &str) -> String {
     {
         return "\u{0}".to_string();
     }
+    // One pass, one allocation (chief1441): two `replace`
+    // passes, a filter-collect and a lowercase used to copy
+    // the spelling up to four times per lookup, and lookup
+    // runs per connector candidate per keystroke. The
+    // transformations compose exactly as before: strip a
+    // leading degree sign, `\u{b2}`/`^2` become `2`, spaces
+    // and tabs drop, ASCII folds to lowercase. (`^2` is
+    // matched against the raw next char: the old replace
+    // ran before space removal, so `^ 2` does not become
+    // `2` -- checking the next kept char would change it.)
     let trimmed = raw.trim_matches([' ', '\t']);
-    trimmed
-        .strip_prefix('°')
-        .unwrap_or(trimmed)
-        .replace("\u{00b2}", "2")
-        .replace("^2", "2")
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '\t'))
-        .collect::<String>()
-        .to_ascii_lowercase()
+    let trimmed = trimmed.strip_prefix('\u{b0}').unwrap_or(trimmed);
+    let mut out = String::with_capacity(trimmed.len());
+    let mut chars = trimmed.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => {}
+            '\u{b2}' => out.push('2'),
+            // `^\u{b2}` too: the old passes turned `\u{b2}`
+            // into `2` first, then collapsed the `^2`.
+            '^' if matches!(chars.peek(), Some('2' | '\u{b2}')) => {
+                chars.next();
+                out.push('2');
+            }
+            c => out.push(c.to_ascii_lowercase()),
+        }
+    }
+    out
+}
+
+/// Compile-time sorted index over a static table, so unit
+/// and alias lookup binary-search instead of linearly
+/// scanning 71 units / 186 aliases per connector
+/// candidate per keystroke (chief1441). The sort is
+/// stable, and lookup takes the first equal entry, so
+/// first-match semantics survive even if a duplicate
+/// spelling is ever added to a table.
+const fn sorted_indices<const N: usize>(keys: &[&str; N]) -> [usize; N] {
+    let mut idx = [0usize; N];
+    let mut i = 0;
+    while i < N {
+        idx[i] = i;
+        i += 1;
+    }
+    // Stable bubble sort: N is a few hundred, evaluated
+    // once at compile time.
+    let mut end = N;
+    while end > 1 {
+        let mut j = 0;
+        while j + 1 < end {
+            if str_gt(keys[idx[j]], keys[idx[j + 1]]) {
+                let tmp = idx[j];
+                idx[j] = idx[j + 1];
+                idx[j + 1] = tmp;
+            }
+            j += 1;
+        }
+        end -= 1;
+    }
+    idx
+}
+
+const fn str_gt(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return a[i] > b[i];
+        }
+        i += 1;
+    }
+    a.len() > b.len()
+}
+
+const UNIT_KEYS: [&str; UNITS.len()] = {
+    let mut keys = [""; UNITS.len()];
+    let mut i = 0;
+    while i < UNITS.len() {
+        keys[i] = UNITS[i].symbol;
+        i += 1;
+    }
+    keys
+};
+const UNIT_ORDER: [usize; UNITS.len()] = sorted_indices(&UNIT_KEYS);
+const ALIAS_KEYS: [&str; ALIASES.len()] = {
+    let mut keys = [""; ALIASES.len()];
+    let mut i = 0;
+    while i < ALIASES.len() {
+        keys[i] = ALIASES[i].0;
+        i += 1;
+    }
+    keys
+};
+const ALIAS_ORDER: [usize; ALIASES.len()] = sorted_indices(&ALIAS_KEYS);
+
+/// First index (in table order) whose key equals `key`.
+fn lookup_sorted(keys: &[&str], order: &[usize], key: &str) -> Option<usize> {
+    // Lower bound over the sorted order.
+    let (mut lo, mut hi) = (0, order.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if keys[order[mid]] < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo < order.len() && keys[order[lo]] == key).then(|| order[lo])
+}
+
+fn unit_by_symbol(symbol: &str) -> Option<&'static Unit> {
+    lookup_sorted(&UNIT_KEYS, &UNIT_ORDER, symbol).map(|i| &UNITS[i])
 }
 
 /// Resolve a unit spelling (symbol or alias, any case, optional
@@ -417,10 +519,10 @@ pub fn lookup_unit(raw: &str) -> Option<&'static Unit> {
     // Case-significant data units: Kb/Mb/Gb/Tb are bits,
     // not bytes (8x). Resolve before case folding.
     match raw.trim_matches([' ', '\t']) {
-        "Kb" => return UNITS.iter().find(|u| u.symbol == "kbit"),
-        "Mb" => return UNITS.iter().find(|u| u.symbol == "mbit"),
-        "Gb" => return UNITS.iter().find(|u| u.symbol == "gbit"),
-        "Tb" => return UNITS.iter().find(|u| u.symbol == "tbit"),
+        "Kb" => return unit_by_symbol("kbit"),
+        "Mb" => return unit_by_symbol("mbit"),
+        "Gb" => return unit_by_symbol("gbit"),
+        "Tb" => return unit_by_symbol("tbit"),
         _ => {}
     }
     let key = normalize_unit(raw);
@@ -432,11 +534,11 @@ pub fn lookup_unit(raw: &str) -> Option<&'static Unit> {
     if key.is_empty() {
         return None;
     }
-    if let Some(unit) = UNITS.iter().find(|unit| unit.symbol == key) {
+    if let Some(unit) = unit_by_symbol(&key) {
         return Some(unit);
     }
-    let symbol = ALIASES.iter().find(|(a, _)| *a == key).map(|(_, s)| *s)?;
-    UNITS.iter().find(|unit| unit.symbol == symbol)
+    let symbol = ALIASES[lookup_sorted(&ALIAS_KEYS, &ALIAS_ORDER, &key)?].1;
+    unit_by_symbol(symbol)
 }
 
 fn to_celsius(value: f64, from: &Unit) -> f64 {
@@ -573,8 +675,14 @@ pub fn parse_number(raw: &str) -> Option<f64> {
     if raw.split('/').any(|side| !valid_grouped(side.trim())) {
         return None;
     }
-    let text = raw.replace([',', '_'], "");
-    if text.is_empty() || text.chars().count() > 40 {
+    // Borrowed unless separators must actually be removed
+    // (chief1441): most numbers carry none.
+    let text: std::borrow::Cow<'_, str> = if raw.contains([',', '_']) {
+        raw.replace([',', '_'], "").into()
+    } else {
+        raw.into()
+    };
+    if text.is_empty() || crate::char_count_exceeds(&text, 40) {
         return None;
     }
     let value = if let Some((num, den)) = text.split_once('/') {
@@ -740,7 +848,7 @@ fn group_thousands(raw: &str) -> String {
 /// - `1,000 m in km` (grouped thousands), `2.5 hours in minutes`
 /// - optional leading `convert` / `=` like the calc path
 pub fn parse_conversion(raw: &str) -> Option<Conversion> {
-    if raw.chars().count() > MAX_QUERY_CHARS {
+    if crate::char_count_exceeds(raw, MAX_QUERY_CHARS) {
         return None;
     }
     if raw.chars().any(|c| c.is_control() && c != '\t') {
@@ -759,26 +867,34 @@ pub fn parse_conversion(raw: &str) -> Option<Conversion> {
     }
     // Split on the connector word. The left side must end with
     // a unit, the right side must be exactly a unit.
-    // ASCII-only lowering keeps byte indices aligned with
-    // `text` (Unicode lowering can change byte length).
-    let lower = text.to_ascii_lowercase();
     // Try every connector occurrence in position order: "in"
     // is both the inch symbol and a connector, so the first
     // textual match is not always the split ("5 in to cm").
-    let mut candidates: Vec<(usize, usize)> = Vec::new();
-    for conn in [" in ", " to ", " as ", "->", "=>", "\u{2192}", "="] {
-        let mut from = 0;
-        while let Some(off) = lower[from..].find(conn) {
-            candidates.push((from + off, conn.len()));
-            // Advance by one byte so overlapping connectors
-            // are both candidates ("5 in in cm").
-            from += off + conn.chars().next().map_or(1, |c| c.len_utf8());
+    // Streamed in exactly the old candidate order --
+    // position ascending, longer connector first at one
+    // position -- without lowercasing the whole query,
+    // collecting every candidate, or sorting them
+    // (chief1441). Byte-wise ASCII-insensitive comparison
+    // is the old lowercased `find`: connectors are ASCII
+    // plus the arrow, whose bytes compare exactly, and a
+    // match can only start on a char boundary (ASCII bytes
+    // and the arrow's lead byte never occur inside another
+    // char), so the slices below are the same splits.
+    const CONNECTORS: [&str; 7] = [" in ", " to ", " as ", "\u{2192}", "->", "=>", "="];
+    let bytes = text.as_bytes();
+    for idx in 0..bytes.len() {
+        for conn in CONNECTORS {
+            let conn = conn.as_bytes();
+            if bytes.len() - idx >= conn.len()
+                && bytes[idx..idx + conn.len()].eq_ignore_ascii_case(conn)
+            {
+                if let Some(found) = parse_split(&text[..idx], &text[idx + conn.len()..]) {
+                    return Some(found);
+                }
+            }
         }
     }
-    candidates.sort_by_key(|&(idx, len)| (idx, std::cmp::Reverse(len)));
-    candidates
-        .iter()
-        .find_map(|&(idx, len)| parse_split(&text[..idx], &text[idx + len..]))
+    None
 }
 
 fn parse_split(left: &str, right: &str) -> Option<Conversion> {
@@ -792,24 +908,40 @@ fn parse_single(left: &str, to: &'static Unit) -> Option<Conversion> {
     let left = left.trim_matches([' ', '\t']);
     // A spaced fraction (`1 / 2 inch`) is one number: spaces
     // touching the slash belong to it, other spaces end it.
-    let indexed: Vec<(usize, char)> = left.char_indices().collect();
+    // One streaming pass (chief1441): collecting every
+    // (index, char) and rescanning both directions for
+    // each space made this quadratic in the left side,
+    // repeated per connector candidate. A whole space run
+    // shares one prev/next verdict, so runs are judged
+    // once; the number end is exactly where the old scan
+    // stopped.
     let mut num_end = None;
-    for (n, &(i, c)) in indexed.iter().enumerate() {
-        let prev = indexed[..n]
-            .iter()
-            .rev()
-            .find(|(_, c)| !matches!(c, ' ' | '\t'))
-            .map(|(_, c)| *c);
-        let next = indexed[n + 1..]
-            .iter()
-            .find(|(_, c)| !matches!(c, ' ' | '\t'))
-            .map(|(_, c)| *c);
-        let in_number = c.is_ascii_digit()
-            || matches!(c, '.' | ',' | '_' | '/' | 'e' | 'E' | '-' | '+')
-            || (matches!(c, ' ' | '\t') && (prev == Some('/') || next == Some('/')));
+    let mut prev_nonspace: Option<char> = None;
+    let mut chars = left.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if matches!(c, ' ' | '\t') {
+            // Consume the run, then peek what follows it.
+            let mut run_end = i + c.len_utf8();
+            while let Some(&(j, c2)) = chars.peek() {
+                if !matches!(c2, ' ' | '\t') {
+                    break;
+                }
+                run_end = j + c2.len_utf8();
+                chars.next();
+            }
+            let next_nonspace = chars.peek().map(|&(_, c2)| c2);
+            if prev_nonspace == Some('/') || next_nonspace == Some('/') {
+                num_end = Some(run_end);
+                continue;
+            }
+            break;
+        }
+        let in_number =
+            c.is_ascii_digit() || matches!(c, '.' | ',' | '_' | '/' | 'e' | 'E' | '-' | '+');
         if !in_number {
             break;
         }
+        prev_nonspace = Some(c);
         num_end = Some(i + c.len_utf8());
     }
     let num_end = num_end?;
@@ -1530,5 +1662,150 @@ mod resume2_tests {
         assert_eq!(format_number(9.876_54e-7), "9.87654e-7");
         assert_eq!(format_number(-1.5e-9), "-1.5e-9");
         assert_ne!(format_number(4.9e-7), "0");
+    }
+}
+
+#[cfg(test)]
+mod chief1441_tests {
+    use super::*;
+
+    #[test]
+    fn chief1441_sorted_lookup_matches_linear_first_match() {
+        for unit in UNITS {
+            assert_eq!(
+                unit_by_symbol(unit.symbol).map(|u| u.symbol),
+                UNITS
+                    .iter()
+                    .find(|u| u.symbol == unit.symbol)
+                    .map(|u| u.symbol),
+                "{}",
+                unit.symbol
+            );
+            assert_eq!(
+                lookup_unit(unit.symbol).map(|u| u.symbol),
+                Some(unit.symbol)
+            );
+        }
+        for (alias, symbol) in ALIASES {
+            assert_eq!(
+                lookup_sorted(&ALIAS_KEYS, &ALIAS_ORDER, alias),
+                ALIASES.iter().position(|(a, _)| a == alias),
+                "{alias}"
+            );
+            assert_eq!(
+                lookup_unit(alias).map(|u| u.symbol),
+                Some(*symbol),
+                "{alias}"
+            );
+        }
+        assert_eq!(lookup_unit("furlong"), None);
+        assert_eq!(lookup_unit("Kb").map(|u| u.symbol), Some("kbit"));
+    }
+
+    #[test]
+    fn chief1441_normalize_one_pass_matches_reference() {
+        fn reference(raw: &str) -> String {
+            if raw
+                .chars()
+                .any(|c| c.is_whitespace() && !matches!(c, ' ' | '\t'))
+            {
+                return "\u{0}".to_string();
+            }
+            let trimmed = raw.trim_matches([' ', '\t']);
+            trimmed
+                .strip_prefix('°')
+                .unwrap_or(trimmed)
+                .replace("\u{00b2}", "2")
+                .replace("^2", "2")
+                .chars()
+                .filter(|c| !matches!(c, ' ' | '\t'))
+                .collect::<String>()
+                .to_ascii_lowercase()
+        }
+        for raw in [
+            "km",
+            " KM ",
+            "°F",
+            "° F",
+            "km/h",
+            "km / h",
+            "m²",
+            "m^2",
+            "m^ 2",
+            "m^\u{b2}",
+            "^^2",
+            "^\u{b2}2",
+            "sq ft",
+            "KM\tH",
+            "°km",
+            "a°b",
+            "m^^2",
+            "\u{a0}km",
+            "K\u{212a}",
+            "",
+        ] {
+            assert_eq!(normalize_unit(raw), reference(raw), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn chief1441_connector_stream_matches_candidate_sort() {
+        // Reference: the pre-chief1441 collect-and-sort order.
+        fn reference(raw: &str) -> Option<Conversion> {
+            if crate::char_count_exceeds(raw, MAX_QUERY_CHARS) {
+                return None;
+            }
+            if raw.chars().any(|c| c.is_control() && c != '\t') {
+                return None;
+            }
+            let mut text = raw.trim_matches([' ', '\t']);
+            text = text
+                .strip_prefix('=')
+                .unwrap_or(text)
+                .trim_matches([' ', '\t']);
+            if text.starts_with('=') {
+                return None;
+            }
+            if let Some(rest) = strip_word_prefix(text, "convert") {
+                text = rest.trim_matches([' ', '\t']);
+            }
+            let lower = text.to_ascii_lowercase();
+            let mut candidates: Vec<(usize, usize)> = Vec::new();
+            for conn in [" in ", " to ", " as ", "->", "=>", "\u{2192}", "="] {
+                let mut from = 0;
+                while let Some(off) = lower[from..].find(conn) {
+                    candidates.push((from + off, conn.len()));
+                    from += off + conn.chars().next().map_or(1, |c| c.len_utf8());
+                }
+            }
+            candidates.sort_by_key(|&(idx, len)| (idx, std::cmp::Reverse(len)));
+            candidates
+                .iter()
+                .find_map(|&(idx, len)| parse_split(&text[..idx], &text[idx + len..]))
+        }
+        for q in [
+            "5 km in miles",
+            "5 in to cm",
+            "5 in in cm",
+            "5km=>mi",
+            "5 km = mi",
+            "5 km \u{2192} mi",
+            "5 km->mi",
+            "5 KM IN MI",
+            "1 / 2 inch in cm",
+            "1/2 in to cm",
+            "5 ft 6 in in cm",
+            "convert 5 km to mi",
+            "=5 km to mi",
+            "5 in as cm",
+            "5 to to cm",
+            "hello in world",
+            "5 km in in",
+            "5 = = km",
+            "100 °F in °C",
+            "5km in mi in cm",
+        ] {
+            assert_eq!(parse_conversion(q), reference(q), "{q:?}");
+        }
     }
 }

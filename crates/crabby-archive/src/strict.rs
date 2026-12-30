@@ -3200,14 +3200,7 @@ pub fn audit_zip(data: &[u8]) -> ZipAudit {
 /// emits and other tar readers reject (the round-6 octal
 /// `+` shape in pax clothing).
 pub(crate) fn pax_u64(text: &str) -> Option<u64> {
-    // Canonical decimal: no leading zeros.
-    if text.is_empty()
-        || !text.bytes().all(|b| b.is_ascii_digit())
-        || (text.len() > 1 && text.starts_with('0'))
-    {
-        return None;
-    }
-    text.parse().ok()
+    foundation::text::canonical_u64_option(text)
 }
 
 /// Strict pax timestamp: optional `-`, digits, optional

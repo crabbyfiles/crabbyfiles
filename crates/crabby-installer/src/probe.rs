@@ -110,11 +110,7 @@ fn mount_evidence_overflow() -> Mount {
 /// leading zeros (`+8`/`08` are spellings the kernel never
 /// emits; accepting them launders ambiguous evidence).
 fn canonical_u64(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
-    {
-        return None;
-    }
-    s.parse().ok()
+    foundation::text::canonical_u64_option(s)
 }
 
 fn has_forbidden_control(s: &str) -> bool {

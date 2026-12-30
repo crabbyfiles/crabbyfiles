@@ -292,7 +292,7 @@ fn be_u16(data: &[u8], at: usize) -> Option<u16> {
 }
 
 fn be_u32(data: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
+    foundation::checksum::be_u32(data, at)
 }
 
 fn le_u16(data: &[u8], at: usize) -> Option<u16> {
@@ -300,7 +300,7 @@ fn le_u16(data: &[u8], at: usize) -> Option<u16> {
 }
 
 fn le_u32(data: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
+    foundation::checksum::le_u32(data, at)
 }
 
 /// CRC-32 (PNG polynomial), bitwise. Audit inputs are walked
@@ -7461,12 +7461,7 @@ impl Rng {
     }
 
     pub fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        foundation::checksum::xorshift64star_next(&mut self.0)
     }
 
     pub fn next_u32(&mut self) -> u32 {

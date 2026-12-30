@@ -50,11 +50,7 @@ pub const MAX_FFT_PIXELS: usize = 1_048_576;
 pub const MAX_SPECTRAL_PEAKS: usize = 64;
 
 fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        fallback
-    }
+    foundation::text::finite_clamp(v, lo, hi, fallback)
 }
 
 fn canvas_ok(canvas: &Canvas) -> bool {

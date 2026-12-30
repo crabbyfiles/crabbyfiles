@@ -46,7 +46,7 @@
 
 use crate::library::{
     clean_display_text, html_escape, matches_tokens, parse_netscape_links, query_tokens,
-    storable_url, stored_host,
+    search_window, storable_url, stored_host,
 };
 
 pub const MAX_READING_ITEMS: usize = 5_000;
@@ -60,6 +60,14 @@ pub const MAX_SNAPSHOT_PARAGRAPHS: usize = 40;
 pub const MAX_SNAPSHOT_PARA_CHARS: usize = 2_000;
 pub const MAX_SNAPSHOT_CHARS: usize = 24_000;
 const MAX_SERIALIZED_BYTES: usize = 8 * 1024 * 1024;
+/// Aggregate snapshot+favicon budget kept on load. Per-item
+/// caps alone (5,000 items x 24k snapshot chars, 96k favicon
+/// b64) exceed the 8 MiB serialized bound by >10x, so a list
+/// built entirely through the public API could serialize to a
+/// file `deserialize` refuses whole. `serialize` therefore
+/// guarantees its output fits (see there) and load drops
+/// snapshots/icons past this aggregate instead of the list.
+pub const MAX_AGGREGATE_SNAPSHOT_BYTES: usize = 6 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadingItem {
@@ -468,7 +476,9 @@ impl ReadingList {
             self.items.insert(0, item);
             return Some(id);
         }
-        if self.items.len() >= MAX_READING_ITEMS {
+        if self.items.len() >= MAX_READING_ITEMS || self.next_id == u64::MAX {
+            // chief1111: MAX is the exhausted sentinel;
+            // saturating reused it as a duplicate id.
             return None;
         }
         let id = self.next_id;
@@ -714,15 +724,21 @@ impl ReadingList {
 
     /// All tags in use, sorted, with counts — for filter chips.
     pub fn tag_counts(&self) -> Vec<(String, usize)> {
-        let mut counts: Vec<(String, usize)> = Vec::new();
+        // Hash counting, not a linear find per tag: the
+        // manager page asks every frame, and 5,000 items x
+        // 16 tags with many distinct tags made the find
+        // quadratic in the distinct count. Output is the
+        // same sorted-by-tag list (tags are unique keys).
+        let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for item in &self.items {
             for tag in &item.tags {
-                match counts.iter_mut().find(|(t, _)| t == tag) {
-                    Some((_, n)) => *n += 1,
-                    None => counts.push((tag.clone(), 1)),
-                }
+                *counts.entry(tag.as_str()).or_insert(0) += 1;
             }
         }
+        let mut counts: Vec<(String, usize)> = counts
+            .into_iter()
+            .map(|(t, n)| (t.to_string(), n))
+            .collect();
         counts.sort_by(|a, b| a.0.cmp(&b.0));
         counts
     }
@@ -744,11 +760,67 @@ impl ReadingList {
         tag: Option<&str>,
         unread_only: bool,
     ) -> Vec<&ReadingItem> {
+        self.search_filtered_limited(query, tag, unread_only, usize::MAX)
+    }
+
+    /// [`Self::search_filtered`] windowed: total match
+    /// count plus only the `offset..offset + limit`
+    /// matches, so the reading manager clones/thumbnails
+    /// the rows it paints, not every match (snapshots
+    /// included) on every frame.
+    pub fn search_filtered_window(
+        &self,
+        query: &str,
+        tag: Option<&str>,
+        unread_only: bool,
+        offset: usize,
+        limit: usize,
+    ) -> (usize, Vec<&ReadingItem>) {
+        self.search_filtered_impl(query, tag, unread_only, offset, limit, true)
+    }
+
+    /// The first `limit` matches of
+    /// [`Self::search_filtered`], stopping the scan --
+    /// snapshot paragraphs included -- once they are
+    /// found (the agent surface caps at `MAX_RESULTS`).
+    pub fn search_filtered_limited(
+        &self,
+        query: &str,
+        tag: Option<&str>,
+        unread_only: bool,
+        limit: usize,
+    ) -> Vec<&ReadingItem> {
+        self.search_filtered_impl(query, tag, unread_only, 0, limit, false)
+            .1
+    }
+
+    fn search_filtered_impl(
+        &self,
+        query: &str,
+        tag: Option<&str>,
+        unread_only: bool,
+        offset: usize,
+        limit: usize,
+        count_all: bool,
+    ) -> (usize, Vec<&ReadingItem>) {
         let tokens = query_tokens(query);
-        let tag = tag.map(|t| t.trim().trim_start_matches('#').to_lowercase());
-        self.items
-            .iter()
-            .filter(|i| {
+        // Stored tags are capped at MAX_TAG_CHARS before
+        // lowercasing, so no stored tag exceeds ~144 chars
+        // even after lowercase expansion; a filter tag
+        // truncated to 256 chars still cannot equal one,
+        // exactly as the untruncated tag could not. This
+        // bounds the lowercase copy of a hostile tag.
+        let tag = tag.map(|t| {
+            t.trim()
+                .trim_start_matches('#')
+                .chars()
+                .take(256)
+                .collect::<String>()
+                .to_lowercase()
+        });
+        search_window(
+            &self.items,
+            |i| {
                 (!unread_only || i.is_unread())
                     && tag
                         .as_deref()
@@ -769,8 +841,11 @@ impl ReadingList {
                             ),
                         &tokens,
                     )
-            })
-            .collect()
+            },
+            offset,
+            limit,
+            count_all,
+        )
     }
 
     /// Items in a chosen order, without disturbing list
@@ -783,20 +858,21 @@ impl ReadingList {
                 out.sort_by_key(|i| (i.added_unix, i.id));
             }
             ReadingSort::Title => {
-                out.sort_by(|a, b| {
-                    a.title
-                        .to_lowercase()
-                        .cmp(&b.title.to_lowercase())
-                        .then(b.added_unix.cmp(&a.added_unix))
-                });
+                // Decorate-sort: lowercasing both titles on
+                // every comparison allocated O(n log n)
+                // strings per manager frame. Stable sort by
+                // the precomputed key keeps the old order,
+                // ties included.
+                let mut keyed: Vec<(String, &ReadingItem)> =
+                    out.iter().map(|i| (i.title.to_lowercase(), *i)).collect();
+                keyed.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.added_unix.cmp(&a.1.added_unix)));
+                out = keyed.into_iter().map(|(_, i)| i).collect();
             }
             ReadingSort::Host => {
-                out.sort_by(|a, b| {
-                    a.host()
-                        .to_lowercase()
-                        .cmp(&b.host().to_lowercase())
-                        .then(b.added_unix.cmp(&a.added_unix))
-                });
+                let mut keyed: Vec<(String, &ReadingItem)> =
+                    out.iter().map(|i| (i.host().to_lowercase(), *i)).collect();
+                keyed.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.added_unix.cmp(&a.1.added_unix)));
+                out = keyed.into_iter().map(|(_, i)| i).collect();
             }
             ReadingSort::UnreadFirst => {
                 out.sort_by_key(|i| (!i.is_unread(), std::cmp::Reverse(i.added_unix)));
@@ -816,31 +892,54 @@ impl ReadingList {
         unread_only: bool,
         order: ReadingSort,
     ) -> Vec<&ReadingItem> {
-        let keep: Vec<u64> = self
+        self.search_filtered_sorted_window(query, tag, unread_only, order, 0, usize::MAX)
+            .1
+    }
+
+    /// [`Self::search_filtered_sorted`] windowed: total
+    /// match count plus only the `offset..offset + limit`
+    /// rows in sort order. The keep-set is a hash set --
+    /// the old `keep.contains(&i.id)` made composing
+    /// filter and sort quadratic at the 5,000-item cap,
+    /// on every manager frame.
+    pub fn search_filtered_sorted_window(
+        &self,
+        query: &str,
+        tag: Option<&str>,
+        unread_only: bool,
+        order: ReadingSort,
+        offset: usize,
+        limit: usize,
+    ) -> (usize, Vec<&ReadingItem>) {
+        let keep: std::collections::HashSet<u64> = self
             .search_filtered(query, tag, unread_only)
             .iter()
             .map(|i| i.id)
             .collect();
-        self.sorted(order)
-            .into_iter()
-            .filter(|i| keep.contains(&i.id))
-            .collect()
+        search_window(
+            self.sorted(order),
+            |i| keep.contains(&i.id),
+            offset,
+            limit,
+            true,
+        )
     }
 
     /// Hosts in use, most items first (ties alphabetical) —
     /// for grouping/filter UI. Empty hosts (file URLs) skip.
     pub fn host_counts(&self) -> Vec<(String, usize)> {
-        let mut counts: Vec<(String, usize)> = Vec::new();
+        // Hash counting for the same reason as
+        // `tag_counts`; output order (count desc, host
+        // asc, hosts unique) is unchanged.
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for item in &self.items {
             let host = item.host().to_lowercase();
             if host.is_empty() {
                 continue;
             }
-            match counts.iter_mut().find(|(h, _)| *h == host) {
-                Some((_, n)) => *n += 1,
-                None => counts.push((host, 1)),
-            }
+            *counts.entry(host).or_insert(0) += 1;
         }
+        let mut counts: Vec<(String, usize)> = counts.into_iter().collect();
         counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         counts
     }
@@ -926,8 +1025,8 @@ impl ReadingList {
                 }
                 continue;
             }
-            if self.items.len() >= MAX_READING_ITEMS {
-                break;
+            if self.items.len() >= MAX_READING_ITEMS || self.next_id == u64::MAX {
+                break; // chief1111: exhausted id sentinel
             }
             let title = {
                 let cleaned = clean_display_text(&link.title, crate::library::MAX_TITLE_CHARS);
@@ -967,7 +1066,17 @@ impl ReadingList {
     /// (record-separator joined, escaped as one field). v1
     /// (7 fields) and v2 (8 fields) files still load.
     pub fn serialize(&self) -> String {
-        let mut out = String::from("crabby-reading-list v3\n");
+        // Build each line in three degradable forms so the
+        // output can be guaranteed within MAX_SERIALIZED_BYTES
+        // (the load bound): full, snapshot dropped, snapshot +
+        // favicon dropped. Items are newest-first; degradation
+        // and, in the last resort, omission start from the
+        // oldest item, so recent saves keep their offline
+        // snapshot longest. Without this a full list of
+        // snapshot-bearing items serialized past the bound and
+        // the next load returned an empty list.
+        let header = "crabby-reading-list v3\n";
+        let mut lines: Vec<[String; 3]> = Vec::with_capacity(self.items.len());
         for item in &self.items {
             let read = item
                 .read_unix
@@ -990,8 +1099,8 @@ impl ReadingList {
                 )),
                 None => "-".to_string(),
             };
-            out.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            let base = format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 item.id,
                 item.added_unix,
                 read,
@@ -999,9 +1108,35 @@ impl ReadingList {
                 escape(&item.title),
                 escape(&item.tags.join(",")),
                 escape(&item.note),
-                snapshot,
-                favicon,
-            ));
+            );
+            lines.push([
+                format!("{base}\t{snapshot}\t{favicon}\n"),
+                format!("{base}\t-\t{favicon}\n"),
+                format!("{base}\t-\t-\n"),
+            ]);
+        }
+        let mut level = vec![0usize; lines.len()];
+        let mut total: usize = header.len() + lines.iter().map(|l| l[0].len()).sum::<usize>();
+        for target in [1usize, 2] {
+            let mut i = lines.len();
+            while total > MAX_SERIALIZED_BYTES && i > 0 {
+                i -= 1;
+                if level[i] < target {
+                    total -= lines[i][level[i]].len();
+                    level[i] = target;
+                    total += lines[i][target].len();
+                }
+            }
+        }
+        let mut keep = lines.len();
+        while total > MAX_SERIALIZED_BYTES && keep > 0 {
+            keep -= 1;
+            total -= lines[keep][level[keep]].len();
+        }
+        let mut out = String::with_capacity(total);
+        out.push_str(header);
+        for (line, lvl) in lines.iter().take(keep).zip(&level) {
+            out.push_str(&line[*lvl]);
         }
         out
     }
@@ -1021,6 +1156,7 @@ impl ReadingList {
             | Some("crabby-reading-list v3") => {}
             _ => return list,
         }
+        let mut aggregate_snapshot_bytes = 0usize;
         let mut seen_ids = std::collections::HashSet::new();
         let mut seen_urls = std::collections::HashSet::new();
         for line in lines {
@@ -1064,14 +1200,31 @@ impl ReadingList {
             // breach or hash mismatch drops the snapshot,
             // never the item.
             let snapshot = if fields.len() >= 8 && fields[7] != "-" {
-                parse_snapshot_field(&unescape(fields[7]))
+                parse_snapshot_field(&unescape(fields[7])).filter(|snap| {
+                    let bytes: usize = snap.paragraphs.iter().map(|p| p.len()).sum();
+                    if aggregate_snapshot_bytes + bytes > MAX_AGGREGATE_SNAPSHOT_BYTES {
+                        false
+                    } else {
+                        aggregate_snapshot_bytes += bytes;
+                        true
+                    }
+                })
             } else {
                 None
             };
             // Favicon field (v3): malformation or hash
             // mismatch drops the icon, never the item.
             let favicon = if fields.len() == 9 && fields[8] != "-" {
-                parse_favicon_field(&unescape(fields[8]))
+                parse_favicon_field(&unescape(fields[8])).filter(|fav| {
+                    if aggregate_snapshot_bytes + fav.png_base64.len()
+                        > MAX_AGGREGATE_SNAPSHOT_BYTES
+                    {
+                        false
+                    } else {
+                        aggregate_snapshot_bytes += fav.png_base64.len();
+                        true
+                    }
+                })
             } else {
                 None
             };
@@ -1086,6 +1239,16 @@ impl ReadingList {
                 snapshot,
                 favicon,
             });
+        }
+        if list.next_id == u64::MAX {
+            // chief1111: crafted id at MAX left next_id
+            // saturated, so the next save reused MAX as a
+            // duplicate. Renumber (order preserved) instead
+            // of dropping the list.
+            for (i, item) in list.items.iter_mut().enumerate() {
+                item.id = (i + 1) as u64;
+            }
+            list.next_id = list.items.len() as u64 + 1;
         }
         list
     }
@@ -1239,6 +1402,21 @@ fn unescape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief1111_max_id_renumbered_on_load() {
+        let text = format!(
+            "crabby-reading-list v3\n{}\t1\t-\thttps://e.com/\tt\t\t\t-\t-\n",
+            u64::MAX
+        );
+        let mut list = ReadingList::deserialize(&text);
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].id, 1);
+        let id = list.save("https://f.com/", "t", &[], "", 2).unwrap();
+        assert_eq!(id, 2);
+        list.next_id = u64::MAX;
+        assert_eq!(list.save("https://g.com/", "t", &[], "", 3), None);
+    }
 
     #[test]
     fn save_dedupes_by_normalized_url_and_refreshes() {
@@ -1745,5 +1923,104 @@ mod tests {
             .unwrap();
         assert!(list.export_snapshot_html(bare).is_none());
         assert!(list.export_snapshot_html(9999).is_none());
+    }
+
+    #[test]
+    fn chief1711_serialize_never_exceeds_load_bound() {
+        // 400 snapshot-bearing items: per-item caps allow this,
+        // raw serialization would be ~9.6 MB > 8 MiB load bound
+        // and deserialize would return an empty list.
+        let mut list = ReadingList::new();
+        let para = "word ".repeat(400); // 2000 chars
+        let paras: Vec<String> = (0..12).map(|_| para.clone()).collect();
+        for i in 0..400 {
+            list.save_with_metadata(
+                &format!("https://example.com/a{i}"),
+                &format!("Article {i}"),
+                &paras,
+                1000 + i,
+            )
+            .unwrap();
+        }
+        assert_eq!(list.snapshot_count(), 400);
+        let text = list.serialize();
+        assert!(
+            text.len() <= MAX_SERIALIZED_BYTES,
+            "serialized {} > bound",
+            text.len()
+        );
+        let back = ReadingList::deserialize(&text);
+        // Every item survives; only oldest snapshots degrade.
+        assert_eq!(back.len(), 400);
+        assert!(back.snapshot_count() > 0);
+        assert!(back.snapshot_count() < 400);
+        // Newest (front) keeps its snapshot, oldest loses it.
+        assert!(back.items().first().unwrap().snapshot.is_some());
+        assert!(back.items().last().unwrap().snapshot.is_none());
+    }
+
+    #[test]
+    fn chief1341_windowed_limited_sorted_and_counts_equivalent() {
+        let mut list = ReadingList::new();
+        for i in 0..40 {
+            let tag = if i % 3 == 0 { "rust" } else { "docs" };
+            list.save(
+                &format!("https://h{}.example/a{i}", i % 5),
+                &format!("Rust article {i:02}"),
+                &[tag],
+                "",
+                1_000 + i,
+            )
+            .unwrap();
+        }
+        list.save("https://other.example/", "Cooking", &["food"], "", 2_000)
+            .unwrap();
+
+        for (query, tag, unread) in [
+            ("", None, false),
+            ("rust", None, false),
+            ("rust", Some("#RUST"), false),
+            ("rust", Some("docs"), true),
+            ("cooking", None, false),
+            ("missing", None, false),
+            // A filter tag far past the stored-tag cap
+            // matches nothing, before and after bounding.
+            ("", Some("x"), false),
+        ] {
+            let all = list.search_filtered(query, tag, unread);
+            let (total, window) = list.search_filtered_window(query, tag, unread, 2, 9);
+            assert_eq!(total, all.len(), "{query:?} {tag:?}");
+            assert_eq!(window, all[2.min(all.len())..all.len().min(11)].to_vec());
+            assert_eq!(
+                list.search_filtered_limited(query, tag, unread, 7),
+                all[..all.len().min(7)].to_vec()
+            );
+            for order in ReadingSort::ALL {
+                let sorted = list.search_filtered_sorted(query, tag, unread, order);
+                let (total, window) =
+                    list.search_filtered_sorted_window(query, tag, unread, order, 1, 5);
+                assert_eq!(total, sorted.len(), "{query:?} {order:?}");
+                assert_eq!(
+                    window,
+                    sorted[1.min(sorted.len())..sorted.len().min(6)].to_vec()
+                );
+            }
+        }
+        let huge_tag = "y".repeat(10_000);
+        assert!(list.search_filtered("", Some(&huge_tag), false).is_empty());
+
+        // Counts: exact lists, most-common host first.
+        assert_eq!(
+            list.tag_counts(),
+            vec![
+                ("docs".to_string(), 26),
+                ("food".to_string(), 1),
+                ("rust".to_string(), 14),
+            ]
+        );
+        let hosts = list.host_counts();
+        assert_eq!(hosts.len(), 6);
+        assert_eq!(hosts[0].1, 8);
+        assert_eq!(hosts.last().unwrap(), &("other.example".to_string(), 1));
     }
 }

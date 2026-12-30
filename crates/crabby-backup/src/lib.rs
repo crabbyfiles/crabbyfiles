@@ -160,7 +160,7 @@
 //! invokes periodically. It is not an installed OS service by
 //! itself, and retention is never run implicitly.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -182,6 +182,7 @@ pub use dedup::{
     chunk_path, chunk_present, chunk_ranges, chunk_refs, decode_stored_chunk,
     encode_chunk_for_store, execute_gc, plan_gc, read_chunk_plain, store_chunk_plain, ChunkRef,
     GcChunk, GcPlan, GcReport, CHUNK_CONTAINER_MAGIC, CHUNK_MAX_LEN, CHUNK_MIN_LEN,
+    MAX_GC_CHUNK_REFS, MAX_GC_SCAN_SNAPSHOTS, MAX_GC_STORE_ENTRIES,
 };
 pub mod encryption;
 pub use encryption::{
@@ -269,9 +270,11 @@ pub use retention::{
     MAX_POLICY_TEXT_BYTES, MAX_RETENTION_SNAPSHOTS,
 };
 pub use retention_integrity::{
-    catalog_consistency, catalog_report_lines, discard_partial_snapshots, discard_report_lines,
-    job_shell_from_dir, list_partial_snapshots, partial_report_lines, CatalogReport,
-    DiscardPartialReport, PartialKind, PartialSnapshot, MAX_CATALOG_REPORT_ROWS,
+    catalog_consistency, catalog_report_lines, catalog_report_lines_for, discard_partial_snapshots,
+    discard_report_lines, job_shell_from_dir, list_partial_snapshots,
+    list_partial_snapshots_bounded, partial_report_lines, partial_report_lines_for,
+    scan_partial_snapshots, CatalogReport, DiscardPartialReport, PartialKind, PartialScan,
+    PartialSnapshot, PartialTruncation, MAX_CATALOG_REPORT_ROWS,
 };
 pub mod service;
 pub mod signing;
@@ -431,6 +434,10 @@ pub const MAX_MANIFEST_RECORDS: usize = 16_000_000;
 /// is append-only and unbounded on disk; readers only ever show
 /// recent entries, so the read is bounded to the newest bytes.
 pub const MAX_HISTORY_READ_BYTES: u64 = 4 * 1024 * 1024;
+/// Most history entries [`load_history`] retains (newest).
+/// The byte tail alone still holds hundreds of thousands
+/// of minimal valid lines.
+pub const MAX_HISTORY_ENTRIES: usize = 10_000;
 
 /// Read a snapshot's manifest text with the size bound above.
 /// Every manifest consumer (list/verify/plan/compare/GC/restore
@@ -491,6 +498,18 @@ pub type Result<T> = std::result::Result<T, BackupError>;
 
 fn invalid<T>(msg: impl Into<String>) -> Result<T> {
     Err(BackupError::Invalid(msg.into()))
+}
+
+/// Bounded preview of an attacker-controlled value for an
+/// error message: echoes must never copy a whole hostile
+/// field (which can be hundreds of MiB inside the manifest
+/// byte cap) into logs/history/UI.
+pub(crate) fn preview(text: &str) -> String {
+    let mut out: String = text.chars().take(64).collect();
+    if text.len() > out.len() {
+        out.push_str(&format!("... [{} bytes total]", text.len()));
+    }
+    out
 }
 
 // ---------------------------------------------------------------- schedule
@@ -758,8 +777,9 @@ impl Retention {
             }
         }
         let mut out: Vec<String> = Vec::new();
+        let mut emitted: HashSet<&str> = HashSet::new();
         for (id, _) in snapshots {
-            if !keep_ids.contains(id.as_str()) && !out.contains(id) {
+            if !keep_ids.contains(id.as_str()) && emitted.insert(id.as_str()) {
                 out.push(id.clone());
             }
         }
@@ -846,18 +866,27 @@ impl BackupJob {
         if self.name.chars().any(|c| c.is_control()) || has_invisible_format(&self.name) {
             return invalid("job name contains control or invisible format characters");
         }
-        for path in self
+        for (what, path) in self
             .sources
             .iter()
-            .chain(std::iter::once(&self.destination))
-            .chain(self.signing_key_file.iter())
+            .map(|p| ("source", p))
+            .chain(std::iter::once(("destination", &self.destination)))
+            .chain(self.signing_key_file.iter().map(|p| ("signing key file", p)))
         {
-            if let Some(text) = path.to_str() {
-                if text.chars().any(|c| c.is_control()) || has_invisible_format(text) {
-                    return invalid(format!(
-                        "job path {text:?} contains control or invisible format characters"
-                    ));
-                }
+            // Non-UTF8 paths cannot be recorded in the
+            // manifest/jobs file without lossy rewriting
+            // (display() substitutes U+FFFD, collapsing
+            // distinct sources to one recorded identity).
+            let Some(text) = path.to_str() else {
+                return invalid(format!(
+                    "job {what} path is not valid UTF-8; refusing to record it lossily"
+                ));
+            };
+            if text.chars().any(|c| c.is_control()) || has_invisible_format(text) {
+                return invalid(format!(
+                    "job {what} path {:?} contains control or invisible format characters",
+                    preview(text)
+                ));
             }
         }
         if self.name.chars().count() > MAX_JOB_NAME_CHARS {
@@ -880,7 +909,7 @@ impl BackupJob {
             return invalid(format!("retention keep_days exceeds {MAX_KEEP_DAYS}"));
         }
         if self.id.is_empty() || self.id != slugify(&self.id) {
-            return invalid(format!("job id {:?} is not a safe slug", self.id));
+            return invalid(format!("job id {:?} is not a safe slug", preview(&self.id)));
         }
         if self.sources.is_empty() {
             return invalid("job has no sources");
@@ -1252,10 +1281,15 @@ impl SnapshotManifest {
             escape(&self.job_name)
         ));
         s.push_str(&format!("created\t{}\n", self.created_unix));
-        s.push_str(&format!(
-            "parent\t{}\n",
-            escape(self.parent_id.as_deref().unwrap_or("-"))
-        ));
+        // "-" is the no-parent sentinel; a real parent id
+        // of "-" is escaped distinctly so it round-trips
+        // instead of silently becoming None.
+        let parent_field = match self.parent_id.as_deref() {
+            None => "-".to_string(),
+            Some("-") => "%2D".to_string(),
+            Some(id) => escape(id),
+        };
+        s.push_str(&format!("parent\t{parent_field}\n"));
         if let Some(digest) = &self.parent_manifest_sha256 {
             s.push_str(&format!("parent-manifest-sha256\t{digest}\n"));
         }
@@ -1336,7 +1370,8 @@ impl SnapshotManifest {
         // Singleton records seen so far; a second header/snapshot/job/
         // created/parent line means a hand-edited or spliced manifest,
         // and silently taking the last one would hide that.
-        let mut seen_singletons: Vec<&str> = Vec::new();
+        let mut seen_singletons: HashSet<&str> = HashSet::new();
+        let mut seen_sources: HashSet<String> = HashSet::new();
         // `chunk` records collected in file order, attached to
         // their file records after the parse; indices must run
         // 0,1,2,... per file exactly as the writer emits them.
@@ -1366,9 +1401,29 @@ impl SnapshotManifest {
             if line.is_empty() {
                 continue;
             }
-            let parts: Vec<&str> = line.split('\t').collect();
+            // Bounded split: the widest record has 5 fields.
+            // Collecting every field of a tab-filled line
+            // amplifies a cap-legal manifest into a slice
+            // vector many times its size before the field
+            // count is checked.
+            let parts: Vec<&str> = line.split('\t').take(6).collect();
             let bad =
                 |what: &str| BackupError::Invalid(format!("manifest line {}: {what}", lineno + 1));
+            // Unescape with the field cap judged first: the
+            // escaped form is at most 3x the value, so a raw
+            // field past 3x cap cannot unescape within cap
+            // and is refused without copying it.
+            let uncap = |raw: &str, cap: usize| -> Result<String> {
+                if raw.len() > cap.saturating_mul(3) {
+                    return Err(bad("field is over-long; refusing to parse it"));
+                }
+                let value =
+                    unescape(raw).ok_or_else(|| bad("non-canonical percent escape"))?;
+                if value.len() > cap {
+                    return Err(bad("field is over-long; refusing to parse it"));
+                }
+                Ok(value)
+            };
             if matches!(
                 parts[0],
                 "crabby-backup-manifest"
@@ -1378,10 +1433,9 @@ impl SnapshotManifest {
                     | "parent"
                     | "parent-manifest-sha256"
             ) {
-                if seen_singletons.contains(&parts[0]) {
+                if !seen_singletons.insert(parts[0]) {
                     return Err(bad(&format!("duplicate {} record", parts[0])));
                 }
-                seen_singletons.push(parts[0]);
             }
             match parts[0] {
                 "crabby-backup-manifest" => {
@@ -1401,17 +1455,14 @@ impl SnapshotManifest {
                     if parts.len() != 2 {
                         return Err(bad("snapshot needs exactly one id"));
                     }
-                    m.snapshot_id =
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?
+                    m.snapshot_id = uncap(parts[1], 256)?
                 }
                 "job" => {
                     if !(2..=3).contains(&parts.len()) {
                         return Err(bad("job needs id and optional name"));
                     }
-                    m.job_id =
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
-                    m.job_name = unescape(parts.get(2).copied().unwrap_or(""))
-                        .ok_or_else(|| bad("non-canonical percent escape"))?;
+                    m.job_id = uncap(parts[1], 256)?;
+                    m.job_name = uncap(parts.get(2).copied().unwrap_or(""), 1024)?;
                 }
                 "created" => {
                     if parts.len() != 2 {
@@ -1426,9 +1477,20 @@ impl SnapshotManifest {
                     if parts.len() != 2 {
                         return Err(bad("parent needs exactly one id"));
                     }
-                    let v =
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
-                    m.parent_id = if v == "-" { None } else { Some(v) };
+                    // Raw "-" is the sentinel; "%2D" is a
+                    // real parent id of "-" (the writer's
+                    // one special spelling, handled here
+                    // before uncap: unescape stays strict
+                    // and rejects "%2D" everywhere else).
+                    // A real id of "%2D" escapes to
+                    // "%252D", so the two stay distinct.
+                    m.parent_id = if parts[1] == "-" {
+                        None
+                    } else if parts[1] == "%2D" {
+                        Some("-".to_string())
+                    } else {
+                        Some(uncap(parts[1], 256)?)
+                    };
                 }
                 "parent-manifest-sha256" => {
                     if parts.len() != 2 {
@@ -1444,19 +1506,26 @@ impl SnapshotManifest {
                     if parts.len() != 2 {
                         return Err(bad("source needs exactly one path"));
                     }
-                    m.sources.push(
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?,
-                    )
+                    // Count cap during the parse, not after
+                    // retaining every source record.
+                    if m.sources.len() >= 1024 {
+                        return Err(bad("manifest has more than 1024 sources"));
+                    }
+                    let source = uncap(parts[1], 8192)?;
+                    if source.is_empty() || !seen_sources.insert(source.clone()) {
+                        return Err(bad("manifest sources are empty or duplicated"));
+                    }
+                    m.sources.push(source)
                 }
                 "empty-dir" => {
                     if parts.len() != 2 {
                         return Err(bad("empty-dir needs exactly one rel path"));
                     }
                     let rel_path =
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                        uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
                     if !seen_empty_dirs.insert(rel_path.clone()) {
-                        return Err(bad(&format!("duplicate empty-dir record {rel_path:?}")));
+                        return Err(bad(&format!("duplicate empty-dir record {:?}", preview(&rel_path))));
                     }
                     m.empty_dirs.push(rel_path);
                 }
@@ -1465,7 +1534,7 @@ impl SnapshotManifest {
                         return Err(bad("symlink needs rel, kind, stored, target"));
                     }
                     let rel_path =
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                        uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
                     let target_kind = LinkTargetKind::from_code(parts[2])
                         .ok_or_else(|| bad("symlink kind is not file/dir/unknown"))?;
@@ -1475,7 +1544,7 @@ impl SnapshotManifest {
                         _ => return Err(bad("symlink stored flag is not 0/1")),
                     };
                     let target =
-                        unescape(parts[4]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                        uncap(parts[4], MAX_LINK_TARGET_LEN)?;
                     if target.is_empty()
                         || target.len() > MAX_LINK_TARGET_LEN
                         || target.contains('\0')
@@ -1483,7 +1552,7 @@ impl SnapshotManifest {
                         return Err(bad("symlink target is empty, over-long or NUL-bearing"));
                     }
                     if !seen_links.insert(rel_path.clone()) {
-                        return Err(bad(&format!("duplicate symlink record {rel_path:?}")));
+                        return Err(bad(&format!("duplicate symlink record {:?}", preview(&rel_path))));
                     }
                     m.symlinks.push(SymlinkEntry {
                         rel_path,
@@ -1497,7 +1566,7 @@ impl SnapshotManifest {
                         return Err(bad("dir needs rel, mtime, mode"));
                     }
                     let rel_path =
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                        uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
                     let modified_unix: u64 =
                         parse_canonical_u64(parts[2]).ok_or_else(|| bad("bad dir mtime"))?;
@@ -1519,7 +1588,7 @@ impl SnapshotManifest {
                         Some(mode)
                     };
                     if !seen_dirs.insert(rel_path.clone()) {
-                        return Err(bad(&format!("duplicate dir record {rel_path:?}")));
+                        return Err(bad(&format!("duplicate dir record {:?}", preview(&rel_path))));
                     }
                     m.dirs.push(DirEntry {
                         rel_path,
@@ -1532,13 +1601,13 @@ impl SnapshotManifest {
                         return Err(bad("file needs rel, size, mtime, sha256"));
                     }
                     let rel_path =
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                        uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
                     if !is_sha256_hex(parts[4]) {
                         return Err(bad("sha256 is not 64 hex digits"));
                     }
                     if !seen_files.insert(rel_path.clone()) {
-                        return Err(bad(&format!("duplicate file record {rel_path:?}")));
+                        return Err(bad(&format!("duplicate file record {:?}", preview(&rel_path))));
                     }
                     m.files.push(FileEntry {
                         rel_path,
@@ -1556,7 +1625,7 @@ impl SnapshotManifest {
                         return Err(bad("chunk needs rel, index, sha256, len"));
                     }
                     let rel_path =
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                        uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
                     if !is_sha256_hex(parts[3]) {
                         return Err(bad("chunk sha256 is not 64 hex digits"));
@@ -1572,7 +1641,7 @@ impl SnapshotManifest {
                     }
                     if !seen_chunks.insert((rel_path.clone(), index)) {
                         return Err(bad(&format!(
-                            "duplicate chunk record {rel_path:?} #{index}"
+                            "duplicate chunk record {:?} #{index}", preview(&rel_path)
                         )));
                     }
                     chunk_records.push((
@@ -1589,7 +1658,7 @@ impl SnapshotManifest {
                         return Err(bad("mode needs rel and octal mode"));
                     }
                     let rel_path =
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                        uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
                     // Strict octal, no sign/prefix, within the
                     // recorded range: anything else is splicing.
@@ -1603,7 +1672,7 @@ impl SnapshotManifest {
                         return Err(bad("mode exceeds 07777"));
                     }
                     if !seen_modes.insert(rel_path.clone()) {
-                        return Err(bad(&format!("duplicate mode record {rel_path:?}")));
+                        return Err(bad(&format!("duplicate mode record {:?}", preview(&rel_path))));
                     }
                     mode_records.push((rel_path, mode));
                 }
@@ -1612,17 +1681,17 @@ impl SnapshotManifest {
                         return Err(bad("hardlink needs rel and primary rel"));
                     }
                     let rel_path =
-                        unescape(parts[1]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                        uncap(parts[1], 8192)?;
                     check_rel_path(&rel_path)?;
                     let primary =
-                        unescape(parts[2]).ok_or_else(|| bad("non-canonical percent escape"))?;
+                        uncap(parts[2], 8192)?;
                     check_rel_path(&primary)?;
                     if !seen_hardlinks.insert(rel_path.clone()) {
-                        return Err(bad(&format!("duplicate hardlink record {rel_path:?}")));
+                        return Err(bad(&format!("duplicate hardlink record {:?}", preview(&rel_path))));
                     }
                     hardlink_records.push((rel_path, primary));
                 }
-                other => return Err(bad(&format!("unknown record {other:?}"))),
+                other => return Err(bad(&format!("unknown record {:?}", preview(other)))),
             }
         }
         if m.version == 0 || m.snapshot_id.is_empty() || m.job_id.is_empty() {
@@ -1865,6 +1934,44 @@ impl SnapshotManifest {
     }
 }
 
+/// Whether one path component names a Windows reserved
+/// device, with any extension. Shared by recorded-path and
+/// bundle-id validation so the judgement cannot diverge:
+/// CON/PRN/AUX/NUL, CONIN$/CONOUT$, and COM/LPT followed by
+/// one digit — ASCII 0-9 (COM0/LPT0 included), the
+/// superscript forms Microsoft lists as reserved
+/// (COM¹²³/LPT¹²³), or a fullwidth digit. Spaces before the
+/// first dot are stripped by Win32 (`con .txt` lands as
+/// `con`), so the stem is judged with trailing spaces
+/// removed. Benign neighbours (`com10`, `console`,
+/// `docs.v2`) are not reserved.
+pub(crate) fn is_windows_reserved_component(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let mut chars = stem.chars();
+    let prefix: String = chars.by_ref().take(3).collect();
+    if prefix != "COM" && prefix != "LPT" {
+        return false;
+    }
+    let Some(digit) = chars.next() else {
+        return false;
+    };
+    chars.next().is_none()
+        && (digit.is_ascii_digit()
+            || matches!(digit, '¹' | '²' | '³')
+            || ('０'..='９').contains(&digit))
+}
+
 /// A snapshot-relative path must stay inside the snapshot: no
 /// absolute paths, no `..`, no backslashes, no empty components.
 pub fn check_rel_path(rel: &str) -> Result<()> {
@@ -1876,7 +1983,7 @@ pub fn check_rel_path(rel: &str) -> Result<()> {
         || rel.contains('\\')
         || rel.contains(':')
     {
-        return invalid(format!("unsafe relative path {rel:?}"));
+        return invalid(format!("unsafe relative path {:?}", preview(rel)));
     }
     // Depth cap: ancestor/case-collision checks materialize
     // path prefixes, so a hostile manifest of ~8 KiB paths with
@@ -1887,33 +1994,24 @@ pub fn check_rel_path(rel: &str) -> Result<()> {
             .split('/')
             .any(|c| c.is_empty() || c == "." || c == ".." || c.len() > 1024)
     {
-        return invalid(format!("unsafe relative path {rel:?}"));
+        return invalid(format!("unsafe relative path {:?}", preview(rel)));
     }
     // Windows restore safety: a component ending in a dot or
     // space is silently stripped by Win32 (`file.` lands as
     // `file`, colliding with a real `file`), and the reserved
-    // device names (CON/PRN/AUX/NUL/COM1-9/LPT1-9, with any
-    // extension) do not name files at all. A snapshot holding
-    // one could never restore identically on Windows, so the
-    // path is refused everywhere, at scan and at parse alike.
+    // device names (see `is_windows_reserved_component`, with
+    // any extension) do not name files at all. A snapshot
+    // holding one could never restore identically on
+    // Windows, so the path is refused everywhere, at scan
+    // and at parse alike.
     for component in rel.split('/') {
         if component.ends_with('.') || component.ends_with(' ') {
             return invalid(format!(
-                "relative path {rel:?} has a component ending in a dot or space"
+                "relative path {:?} has a component ending in a dot or space", preview(rel)
             ));
         }
-        let stem = component
-            .split('.')
-            .next()
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || (stem.len() == 4
-                && (stem.starts_with("COM") || stem.starts_with("LPT"))
-                && stem.as_bytes()[3].is_ascii_digit()
-                && stem.as_bytes()[3] != b'0');
-        if reserved {
-            return invalid(format!("relative path {rel:?} uses a reserved device name"));
+        if is_windows_reserved_component(component) {
+            return invalid(format!("relative path {:?} uses a reserved device name", preview(rel)));
         }
     }
     Ok(())
@@ -1928,26 +2026,45 @@ pub fn check_rel_path(rel: &str) -> Result<()> {
 /// each component, which covers the common collision spellings;
 /// it is not a full NTFS/APFS case table (honest limit).
 pub fn check_case_collisions<'a>(paths: impl Iterator<Item = &'a str>) -> Result<()> {
-    let mut seen: HashMap<String, String> = HashMap::new();
+    // Trie keyed by folded component, original component
+    // stored once per node. Storing every full prefix (and
+    // its folded copy) amplified deep distinct-prefix paths
+    // ~128x: sum of prefix lengths per path, retained twice.
+    struct Node {
+        original: String,
+        children: HashMap<String, usize>,
+    }
+    let mut nodes: Vec<Node> = vec![Node {
+        original: String::new(),
+        children: HashMap::new(),
+    }];
     for path in paths {
-        let mut prefix = String::new();
+        let mut at = 0usize;
         for component in path.split('/') {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(component);
-            let folded = prefix.to_lowercase();
-            match seen.get(&folded) {
-                Some(existing) if existing != &prefix => {
-                    return invalid(format!(
-                        "paths {existing:?} and {prefix:?} collide on a case-insensitive filesystem"
-                    ));
+            let folded = component.to_lowercase();
+            let next = match nodes[at].children.get(&folded) {
+                Some(&idx) => {
+                    if nodes[idx].original != component {
+                        return invalid(format!(
+                            "paths under {:?} collide on a case-insensitive filesystem (component {:?} vs {:?})",
+                            preview(path),
+                            preview(&nodes[idx].original),
+                            preview(component)
+                        ));
+                    }
+                    idx
                 }
-                Some(_) => {}
                 None => {
-                    seen.insert(folded, prefix.clone());
+                    let idx = nodes.len();
+                    nodes.push(Node {
+                        original: component.to_string(),
+                        children: HashMap::new(),
+                    });
+                    nodes[at].children.insert(folded, idx);
+                    idx
                 }
-            }
+            };
+            at = next;
         }
     }
     Ok(())
@@ -2542,16 +2659,35 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
                 rest = parent;
             }
         }
+        // Ancestors of every kept directory, maintained as
+        // `kept` grows: "some kept dir is under this one" is
+        // exactly "this dir is an ancestor of a kept dir",
+        // and rescanning all kept dirs (with a fresh
+        // `format!` prefix) per excluded dir was quadratic
+        // on trees with many excluded directories.
+        let mut kept_ancestors: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for dir in &kept {
+            let mut rest = dir.as_str();
+            while let Some((parent, _)) = rest.rsplit_once('/') {
+                kept_ancestors.insert(parent.to_string());
+                rest = parent;
+            }
+        }
         let mut deepest_first: Vec<&DirEntry> = dirs.iter().collect();
         deepest_first.sort_by_key(|d| std::cmp::Reverse(d.rel_path.matches('/').count()));
         for dir in deepest_first {
             if kept.contains(&dir.rel_path) {
                 continue;
             }
-            let under = format!("{}/", dir.rel_path);
             let keeps_something = content_ancestors.contains(dir.rel_path.as_str())
-                || kept.iter().any(|k| k.starts_with(&under));
+                || kept_ancestors.contains(dir.rel_path.as_str());
             if keeps_something {
+                let mut rest = dir.rel_path.as_str();
+                while let Some((parent, _)) = rest.rsplit_once('/') {
+                    kept_ancestors.insert(parent.to_string());
+                    rest = parent;
+                }
                 kept.insert(dir.rel_path.clone());
             }
         }
@@ -3159,8 +3295,10 @@ impl HistoryEntry {
         )
     }
     fn from_line(line: &str) -> Option<Self> {
-        let p: Vec<&str> = line.split('\t').collect();
-        if p.len() != 7 {
+        // Bounded split + field caps before unescaping.
+        let p: Vec<&str> = line.split('\t').take(8).collect();
+        if p.len() != 7 || p[1].len() > 256 * 3 || p[3].len() > 256 * 3 || p[6].len() > 16_384 * 3
+        {
             return None;
         }
         let entry = Self {
@@ -3279,7 +3417,16 @@ pub fn load_history(job_dir: &Path) -> Vec<HistoryEntry> {
     } else {
         &text
     };
-    text.lines().filter_map(HistoryEntry::from_line).collect()
+    // Retain only the newest entries while scanning.
+    let mut entries: std::collections::VecDeque<HistoryEntry> =
+        std::collections::VecDeque::new();
+    for entry in text.lines().filter_map(HistoryEntry::from_line) {
+        if entries.len() >= MAX_HISTORY_ENTRIES {
+            entries.pop_front();
+        }
+        entries.push_back(entry);
+    }
+    entries.into_iter().collect()
 }
 
 // ---------------------------------------------------------------- snapshots on disk
@@ -3299,6 +3446,59 @@ pub struct SnapshotInfo {
 /// unbounded manifests.
 pub const MAX_LISTED_SNAPSHOTS: usize = 4096;
 
+/// Most `snapshots/` entries [`list_snapshots`] will examine
+/// in one listing, counting every entry the OS yields —
+/// dot-prefixed partials, junk, and unreadable entries
+/// included. Matches the crate's other 100,000-entry
+/// catalog caps (`MAX_CATALOG_SCAN_ENTRIES`,
+/// `MAX_RETENTION_SNAPSHOTS`, `MAX_GC_SCAN_SNAPSHOTS`).
+/// Past the cap the scan stops (truncation, documented on
+/// [`list_snapshots`]): retention of the returned names was
+/// already bounded by [`MAX_LISTED_SNAPSHOTS`], but the
+/// scan itself walked every entry, so a hostile or corrupt
+/// snapshots folder with millions of entries made every
+/// listing (GUI refresh, retention, daemon tick) pay for
+/// all of them.
+pub const MAX_SNAPSHOT_SCAN_ENTRIES: usize = 100_000;
+
+/// The lexicographically largest [`MAX_LISTED_SNAPSHOTS`]
+/// names among the first `max_examined` entries, sorted,
+/// retaining at most that many at a time. `None` entries
+/// (unreadable directory entries) and dot-prefixed names
+/// count toward `max_examined` but are never kept, matching
+/// the scan cap in catalog search, where every entry counts.
+/// Entries past the cap are not pulled from the iterator at
+/// all. Collecting every directory entry first and draining
+/// the excess afterwards let a snapshots directory with
+/// millions of entries exhaust memory before the cap
+/// applied; below both caps the retained set (and therefore
+/// which snapshots are listed) is unchanged.
+fn bounded_snapshot_names(
+    entries: impl Iterator<Item = Option<std::ffi::OsString>>,
+    max_examined: usize,
+) -> Vec<std::ffi::OsString> {
+    let mut kept: BTreeSet<std::ffi::OsString> = BTreeSet::new();
+    let mut entries = entries;
+    let mut examined: usize = 0;
+    while examined < max_examined {
+        let Some(entry) = entries.next() else {
+            break;
+        };
+        examined += 1;
+        let Some(name) = entry else {
+            continue;
+        };
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        kept.insert(name);
+        if kept.len() > MAX_LISTED_SNAPSHOTS {
+            kept.pop_first();
+        }
+    }
+    kept.into_iter().collect()
+}
+
 /// All complete snapshots for a job, oldest first. `.partial-`
 /// directories and folders without a parseable manifest are
 /// ignored, as are folders whose name is not exactly the
@@ -3307,6 +3507,18 @@ pub const MAX_LISTED_SNAPSHOTS: usize = 4096;
 /// directory (a spliced/copied catalog entry must not be
 /// listed — and so never pruned or restored — under an
 /// identity its directory does not prove).
+///
+/// Truncation, honestly: at most [`MAX_LISTED_SNAPSHOTS`]
+/// snapshots are listed (the lexicographically newest
+/// directory names), and at most
+/// [`MAX_SNAPSHOT_SCAN_ENTRIES`] entries of `snapshots/` are
+/// examined to find them. The scan examines entries in OS
+/// directory order, which is unspecified, so past the scan
+/// cap a snapshot — even the newest — may be omitted simply
+/// because its entry came after the cap; callers (retention
+/// included) see a bounded view of an over-cap catalog, not
+/// the whole catalog. Below both caps the listing is exact,
+/// as before.
 pub fn list_snapshots(job: &BackupJob) -> Vec<SnapshotInfo> {
     let mut out = Vec::new();
     // The job dir and snapshots/ themselves must be real
@@ -3323,15 +3535,10 @@ pub fn list_snapshots(job: &BackupJob) -> Vec<SnapshotInfo> {
     let Ok(entries) = fs::read_dir(job.snapshots_dir()) else {
         return out;
     };
-    let mut names: Vec<std::ffi::OsString> = entries
-        .flatten()
-        .map(|e| e.file_name())
-        .filter(|n| !n.to_string_lossy().starts_with('.'))
-        .collect();
-    names.sort();
-    if names.len() > MAX_LISTED_SNAPSHOTS {
-        names.drain(..names.len() - MAX_LISTED_SNAPSHOTS);
-    }
+    let names = bounded_snapshot_names(
+        entries.map(|e| e.ok().map(|e| e.file_name())),
+        MAX_SNAPSHOT_SCAN_ENTRIES,
+    );
     for name in names {
         let dir = job.snapshots_dir().join(&name);
         // A symlinked "snapshot" is never listed (and so never
@@ -6127,6 +6334,45 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
             }
         }
     }
+    // Path indexes for the preflight cross-checks below
+    // (hard-link primaries, duplicate/conflicting empty dirs,
+    // links and dir metadata). Set/ancestor lookups, never
+    // pairwise scans: a snapshot with thousands of files and
+    // thousands of links/dirs is legitimate, and the pairwise
+    // form is O(files x links) with allocations per pair, so
+    // restore hung in preflight before writing anything.
+    fn ancestor_prefixes(path: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut rest = path;
+        while let Some((parent, _)) = rest.rsplit_once('/') {
+            out.push(parent);
+            rest = parent;
+        }
+        out
+    }
+    let action_by_path: HashMap<&str, (usize, &RestoreAction)> = plan
+        .actions
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (a.rel_path.as_str(), (i, a)))
+        .collect();
+    let action_paths: HashSet<&str> = action_by_path.keys().copied().collect();
+    let action_ancestors: HashSet<&str> = plan
+        .actions
+        .iter()
+        .flat_map(|a| ancestor_prefixes(&a.rel_path))
+        .collect();
+    let empty_paths: HashSet<&str> = plan
+        .empty_dirs
+        .iter()
+        .map(|d| d.rel_path.as_str())
+        .collect();
+    let empty_ancestors: HashSet<&str> = plan
+        .empty_dirs
+        .iter()
+        .flat_map(|d| ancestor_prefixes(&d.rel_path))
+        .collect();
+    let link_paths: HashSet<&str> = plan.links.iter().map(|l| l.rel_path.as_str()).collect();
     // Preflight every action before writing anything.
     for (index, a) in plan.actions.iter().enumerate() {
         if a.kind == RestoreActionKind::Skip {
@@ -6317,11 +6563,7 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
             // same inode and not itself be a secondary. A
             // primary filtered out of a selective plan is
             // allowed: the secondary copies its bytes instead.
-            let primary = plan
-                .actions
-                .iter()
-                .enumerate()
-                .find(|(_, p)| &p.rel_path == primary_rel);
+            let primary = action_by_path.get(primary_rel.as_str()).copied();
             let bad = primary_rel >= &a.rel_path
                 || matches!(
                     primary,
@@ -6399,7 +6641,8 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
     // Preflight empty directories the same way: destinations must
     // be exactly target_root/<rel>, no symlink/file may block the
     // path, and the target must not have changed since planning.
-    for (i, d) in plan.empty_dirs.iter().enumerate() {
+    let mut seen_empty_dirs: HashSet<&str> = HashSet::new();
+    for d in &plan.empty_dirs {
         check_rel_path(&d.rel_path)?;
         if d.destination != plan.target_root.join(&d.rel_path) {
             return invalid(format!(
@@ -6409,10 +6652,8 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                 d.rel_path
             ));
         }
-        if plan.empty_dirs[..i]
-            .iter()
-            .any(|o| o.rel_path == d.rel_path)
-            || plan.actions.iter().any(|a| a.rel_path == d.rel_path)
+        if !seen_empty_dirs.insert(d.rel_path.as_str())
+            || action_paths.contains(d.rel_path.as_str())
         {
             return invalid(format!(
                 "restore refused: duplicate or file-conflicting empty directory {:?}",
@@ -6509,7 +6750,8 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                 ));
             }
         }
-        for (i, l) in plan.links.iter().enumerate() {
+        let mut seen_links: HashSet<&str> = HashSet::new();
+        for l in &plan.links {
             check_rel_path(&l.rel_path)?;
             if l.target.is_empty()
                 || l.target.len() > MAX_LINK_TARGET_LEN
@@ -6559,17 +6801,14 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                     l.rel_path
                 ));
             }
-            if plan.links[..i].iter().any(|o| o.rel_path == l.rel_path)
-                || plan.actions.iter().any(|a| {
-                    a.rel_path == l.rel_path
-                        || a.rel_path.starts_with(&format!("{}/", l.rel_path))
-                        || l.rel_path.starts_with(&format!("{}/", a.rel_path))
-                })
-                || plan.empty_dirs.iter().any(|d| {
-                    d.rel_path == l.rel_path
-                        || d.rel_path.starts_with(&format!("{}/", l.rel_path))
-                        || l.rel_path.starts_with(&format!("{}/", d.rel_path))
-                })
+            if !seen_links.insert(l.rel_path.as_str())
+                || action_paths.contains(l.rel_path.as_str())
+                || action_ancestors.contains(l.rel_path.as_str())
+                || ancestor_prefixes(&l.rel_path)
+                    .iter()
+                    .any(|a| action_paths.contains(a) || empty_paths.contains(a))
+                || empty_paths.contains(l.rel_path.as_str())
+                || empty_ancestors.contains(l.rel_path.as_str())
             {
                 return invalid(format!(
                     "restore refused: duplicate or conflicting symlink {:?}",
@@ -6631,7 +6870,8 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                 _ => {}
             }
         }
-        for (i, d) in plan.dir_meta.iter().enumerate() {
+        let mut seen_dir_meta: HashSet<&str> = HashSet::new();
+        for d in &plan.dir_meta {
             check_rel_path(&d.rel_path)?;
             if d.modified_unix != 0 && recorded_time(d.modified_unix).is_none() {
                 return invalid(format!(
@@ -6662,9 +6902,9 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                     d.rel_path
                 ));
             }
-            if plan.dir_meta[..i].iter().any(|o| o.rel_path == d.rel_path)
-                || plan.actions.iter().any(|a| a.rel_path == d.rel_path)
-                || plan.links.iter().any(|l| l.rel_path == d.rel_path)
+            if !seen_dir_meta.insert(d.rel_path.as_str())
+                || action_paths.contains(d.rel_path.as_str())
+                || link_paths.contains(d.rel_path.as_str())
             {
                 return invalid(format!(
                     "restore refused: duplicate or conflicting directory metadata {:?}",
@@ -7225,10 +7465,7 @@ pub fn format_unix(unix: u64) -> String {
 }
 
 pub fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    foundation::time::now_unix_u64()
 }
 
 /// Sample jobs/history for the GUI and screenshots. Clearly demo
@@ -7865,11 +8102,10 @@ pub struct Args {
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
-    match s.to_ascii_lowercase().as_str() {
-        "light" => Some(ThemeChoice::Light),
-        "dark" => Some(ThemeChoice::Dark),
-        "glass" => Some(ThemeChoice::Glass),
-        _ => None,
+    match crabby_suite_ui::theme_from_str(s)? {
+        ui::ThemeKind::Light => Some(ThemeChoice::Light),
+        ui::ThemeKind::Dark => Some(ThemeChoice::Dark),
+        ui::ThemeKind::Glass => Some(ThemeChoice::Glass),
     }
 }
 
@@ -11661,6 +11897,74 @@ mod tests {
     }
 
     #[test]
+    fn excluded_directory_kept_only_by_kept_descendant_dir() {
+        // Pinning for the kept-ancestor index: an excluded
+        // directory whose only kept descendant is an empty
+        // kept directory (no kept file/link under it) is
+        // still recorded, while a same-prefix sibling
+        // (`build2x`) does not keep `build2` alive.
+        let tmp = TempDir::new("excludes-kept-descendant");
+        let src = tmp.path().join("documents");
+        write(&src.join("build/inner/junk.bin"), "junk");
+        write(&src.join("build2/junk.bin"), "junk");
+        fs::create_dir_all(src.join("build2x/inner")).unwrap();
+        let mut job = BackupJob::new("Documents", vec![src], tmp.path().join("backups"));
+        job.excludes = vec![
+            "build/".into(),
+            "build2/".into(),
+            "!build/inner/".into(),
+            "!build2/absent.txt".into(),
+        ];
+        let scan = scan_sources(&job).unwrap();
+        let dirs: Vec<&str> = scan.dirs.iter().map(|d| d.rel_path.as_str()).collect();
+        assert!(
+            dirs.contains(&"0-documents/build") && dirs.contains(&"0-documents/build/inner"),
+            "{dirs:?}"
+        );
+        assert!(!dirs.contains(&"0-documents/build2"), "{dirs:?}");
+        assert!(dirs.contains(&"0-documents/build2x/inner"), "{dirs:?}");
+    }
+
+    #[test]
+    fn excluded_ancestor_chain_three_deep_kept_by_descendant() {
+        // Remy #2219 note pin: a kept empty directory three
+        // levels down keeps every excluded ancestor above it
+        // (build, build/a, build/a/b), not just its parent --
+        // the deepest-first kept-ancestor propagation must
+        // chain, and no junk file under them is kept.
+        let tmp = TempDir::new("excludes-deep-chain");
+        let src = tmp.path().join("documents");
+        write(&src.join("keep.txt"), "keep");
+        write(&src.join("build/junk.bin"), "junk");
+        write(&src.join("build/a/junk.bin"), "junk");
+        write(&src.join("build/a/b/junk.bin"), "junk");
+        fs::create_dir_all(src.join("build/a/b/inner")).unwrap();
+        let mut job = BackupJob::new("Documents", vec![src], tmp.path().join("backups"));
+        job.excludes = vec![
+            "build/".into(),
+            "build/a/".into(),
+            "build/a/b/".into(),
+            "!build/a/b/inner/".into(),
+        ];
+        let scan = scan_sources(&job).unwrap();
+        let dirs: Vec<&str> = scan.dirs.iter().map(|d| d.rel_path.as_str()).collect();
+        for want in [
+            "0-documents/build",
+            "0-documents/build/a",
+            "0-documents/build/a/b",
+            "0-documents/build/a/b/inner",
+        ] {
+            assert!(dirs.contains(&want), "{want} missing from {dirs:?}");
+        }
+        let files: Vec<&str> = scan
+            .files
+            .iter()
+            .map(|(f, _)| f.rel_path.as_str())
+            .collect();
+        assert_eq!(files, vec!["0-documents/keep.txt"]);
+    }
+
+    #[test]
     fn source_root_is_never_excluded_and_bad_patterns_fail_validation() {
         let tmp = TempDir::new("excludes-root");
         // A source root literally named like an exclude pattern
@@ -12030,6 +12334,103 @@ mod agent_audit_tests {
         fs::write(target.join("0-src/a.txt"), b"newer").unwrap();
         assert!(execute_restore(&plan).is_err());
         assert_eq!(fs::read(target.join("0-src/a.txt")).unwrap(), b"newer");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Hostile/large snapshot shape: thousands of files AND
+    /// thousands of symlinks. Restore preflight cross-checks
+    /// (duplicate/conflict scans across actions, links,
+    /// empty dirs, dir metadata) must be set-based, not
+    /// pairwise: the pairwise form is O(files x links) with
+    /// two `format!` allocations per pair, so a snapshot a
+    /// user can legitimately hold (or a planted one) hangs
+    /// restore before anything is written.
+    #[cfg(unix)]
+    #[test]
+    fn execute_restore_preflight_scales_with_files_and_links() {
+        const N: usize = 6_000;
+        const EMPTY_SHA256: &str =
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let root = tempdir("preflight-scale");
+        let snapshot_dir = root.join("snapshots/20261227-000000");
+        let files_dir = snapshot_dir.join("files/0-src");
+        fs::create_dir_all(&files_dir).unwrap();
+        let mut manifest = SnapshotManifest {
+            version: MANIFEST_VERSION,
+            snapshot_id: "20261227-000000".into(),
+            job_id: "docs".into(),
+            job_name: "Docs".into(),
+            created_unix: 1_700_000_000,
+            parent_id: None,
+            parent_manifest_sha256: None,
+            sources: vec!["src".into()],
+            empty_dirs: vec![],
+            symlinks: Vec::new(),
+            dirs: vec![],
+            files: Vec::new(),
+        };
+        let target = root.join("target");
+        let mut actions = Vec::new();
+        let mut links = Vec::new();
+        for i in 0..N {
+            let rel = format!("0-src/f{i:05}.txt");
+            fs::write(files_dir.join(format!("f{i:05}.txt")), b"").unwrap();
+            manifest.files.push(FileEntry {
+                rel_path: rel.clone(),
+                size: 0,
+                modified_unix: 0,
+                sha256_hex: EMPTY_SHA256.into(),
+                chunks: vec![],
+                mode: None,
+                hardlink_of: None,
+            });
+            actions.push(RestoreAction {
+                rel_path: rel.clone(),
+                source: snapshot_dir.join("files").join(&rel),
+                destination: target.join(&rel),
+                kind: RestoreActionKind::Copy,
+                size: 0,
+                sha256_hex: EMPTY_SHA256.into(),
+                chunks: vec![],
+                modified_unix: 0,
+                mode: None,
+                hardlink_of: None,
+            });
+            let link_rel = format!("0-src/l{i:05}");
+            manifest.symlinks.push(SymlinkEntry {
+                rel_path: link_rel.clone(),
+                target: "f00000.txt".into(),
+                target_kind: LinkTargetKind::File,
+                stored: false,
+            });
+            links.push(RestoreLinkAction {
+                rel_path: link_rel.clone(),
+                destination: target.join(&link_rel),
+                target: "f00000.txt".into(),
+                target_kind: LinkTargetKind::File,
+                kind: RestoreLinkActionKind::Create,
+            });
+        }
+        fs::write(snapshot_dir.join(MANIFEST_NAME), manifest.to_text()).unwrap();
+        let plan = RestorePlan {
+            snapshot_id: manifest.snapshot_id.clone(),
+            snapshot_dir: snapshot_dir.clone(),
+            target_root: target.clone(),
+            policy: ConflictPolicy::FailOnConflict,
+            actions,
+            empty_dirs: vec![],
+            links,
+            dir_meta: vec![],
+        };
+        let started = std::time::Instant::now();
+        let report = execute_restore(&plan).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(report.copied, N);
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "restore of {N} files + {N} links took {elapsed:?}; \
+             preflight cross-checks must not be pairwise"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }
@@ -13354,6 +13755,11 @@ mod hardlink_tests {
             "0-docs/NUL",
             "0-docs/com1.log",
             "0-docs/LPT9",
+            "0-docs/COM0",
+            "0-docs/LPT0.txt",
+            "0-docs/COM¹",
+            "0-docs/CONIN$",
+            "0-docs/con .txt",
             "0-docs/file.",
             "0-docs/file ",
             "0-docs/dir./a.txt",
@@ -13364,7 +13770,6 @@ mod hardlink_tests {
             "0-docs/console.txt",
             "0-docs/com10",
             "0-docs/a.b",
-            "0-docs/COM0",
         ] {
             assert!(check_rel_path(ok).is_ok(), "{ok}");
         }
@@ -13516,6 +13921,39 @@ mod hardlink_tests {
             SnapshotManifest::from_text(&ok).unwrap().files[0].rel_path,
             "a%b.txt"
         );
+    }
+
+    #[test]
+    fn remy_2532_parent_dash_id_round_trips_distinctly() {
+        // "-" is the no-parent sentinel, so the writer spells a
+        // real parent id of "-" as "%2D" and the parser must
+        // accept exactly that spelling back; a real id of
+        // "%2D" escapes to "%252D" and stays distinct.
+        let base = "crabby-backup-manifest\t1\nsnapshot\ts1\njob\tj\tJ\ncreated\t1\nparent\t-\nsource\t/src\n";
+        let mut m = SnapshotManifest::from_text(base).unwrap();
+        assert_eq!(m.parent_id, None);
+        for (parent, raw) in [
+            (None, "parent\t-\n"),
+            (Some("-"), "parent\t%2D\n"),
+            (Some("%2D"), "parent\t%252D\n"),
+        ] {
+            m.parent_id = parent.map(str::to_string);
+            let text = m.to_text();
+            assert!(text.contains(raw), "{parent:?}: {text:?}");
+            assert_eq!(
+                SnapshotManifest::from_text(&text)
+                    .unwrap()
+                    .parent_id
+                    .as_deref(),
+                parent,
+                "{parent:?}"
+            );
+        }
+        // "%2D" is special only as the whole parent field: the
+        // writer never escapes a "-" inside a longer id, so an
+        // embedded spelling is still non-canonical.
+        let bad = base.replace("parent\t-", "parent\tx%2Dy");
+        assert!(SnapshotManifest::from_text(&bad).is_err());
     }
 
     #[test]
@@ -14357,6 +14795,93 @@ mod backup3_hardening_tests {
     }
 
     #[test]
+    fn bounded_snapshot_names_keeps_largest_capped_set() {
+        // Reverse order input, more than the cap: exactly
+        // the lexicographically largest MAX_LISTED_SNAPSHOTS
+        // names survive, sorted (the pre-streaming
+        // collect-sort-drain result).
+        let total = MAX_LISTED_SNAPSHOTS + 37;
+        let names = (0..total)
+            .rev()
+            .map(|i| Some(std::ffi::OsString::from(format!("snap-{i:06}"))));
+        let kept = bounded_snapshot_names(names, MAX_SNAPSHOT_SCAN_ENTRIES);
+        assert_eq!(kept.len(), MAX_LISTED_SNAPSHOTS);
+        assert_eq!(
+            kept.first().unwrap().to_string_lossy(),
+            format!("snap-{:06}", total - MAX_LISTED_SNAPSHOTS)
+        );
+        assert_eq!(
+            kept.last().unwrap().to_string_lossy(),
+            format!("snap-{:06}", total - 1)
+        );
+        assert!(kept.windows(2).all(|w| w[0] < w[1]));
+        // Under the cap everything is kept, sorted.
+        let small = bounded_snapshot_names(
+            ["b", "a"]
+                .into_iter()
+                .map(|n| Some(std::ffi::OsString::from(n))),
+            MAX_SNAPSHOT_SCAN_ENTRIES,
+        );
+        assert_eq!(
+            small
+                .iter()
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["a".to_string(), "b".to_string()]
+        );
+    }
+
+    #[test]
+    fn bounded_snapshot_names_scan_cap_counts_every_entry() {
+        let names = |raw: &[Option<&str>]| {
+            raw.iter()
+                .map(|n| n.map(std::ffi::OsString::from))
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        let kept = |raw: &[Option<&str>], cap: usize| {
+            bounded_snapshot_names(names(raw), cap)
+                .iter()
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        // Exactly at the cap: every entry is examined, dot
+        // and unreadable entries are skipped but counted,
+        // and the rest are kept sorted (below-cap behavior).
+        assert_eq!(
+            kept(&[Some(".partial-x"), None, Some("b"), Some("a")], 4),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        // Over the cap: entries past it are never examined,
+        // even when they would sort into the kept set.
+        assert_eq!(
+            kept(&[Some("c"), Some("a"), Some("b"), Some("d")], 3),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+        // Dot/unreadable entries consume scan budget: "b"
+        // sits past the cap behind them and is not listed.
+        assert_eq!(
+            kept(&[Some(".partial-x"), None, Some("a"), Some("b")], 3),
+            vec!["a".to_string()]
+        );
+        // The iterator is not pulled past the cap at all:
+        // scan work, not just retention, is bounded.
+        let pulls = std::cell::Cell::new(0usize);
+        let endless = (0..).map(|i| {
+            pulls.set(pulls.get() + 1);
+            Some(std::ffi::OsString::from(format!("snap-{i:06}")))
+        });
+        let kept = bounded_snapshot_names(endless, 5);
+        assert_eq!(pulls.get(), 5);
+        assert_eq!(kept.len(), 5);
+        // The production cap matches the crate's other
+        // 100,000-entry catalog caps and leaves room for
+        // every listed snapshot plus partials/junk.
+        assert_eq!(MAX_SNAPSHOT_SCAN_ENTRIES, 100_000);
+        assert!(MAX_SNAPSHOT_SCAN_ENTRIES > MAX_LISTED_SNAPSHOTS);
+    }
+
+    #[test]
     fn list_snapshots_requires_dir_manifest_job_identity() {
         let tmp = TempDir::new("identity");
         let src = tmp.path().join("src");
@@ -14611,7 +15136,7 @@ mod backup5_tests {
         let job_dir = dir.join("job");
         fs::create_dir_all(&job_dir).unwrap();
         std::os::unix::fs::symlink(&real, job_dir.join("snapshots")).unwrap();
-        assert!(crate::catalog_search::load_job_manifests(&job_dir).is_err());
+        assert!(crate::catalog_search::for_each_job_manifest(&job_dir, |_| Ok(())).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

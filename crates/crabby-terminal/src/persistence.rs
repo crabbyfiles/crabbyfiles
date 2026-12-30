@@ -862,10 +862,7 @@ fn parse_points(s: &str) -> Option<f32> {
 }
 
 fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('\t', "\\t")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+    foundation::text::escape_field_replace_chain(s)
 }
 
 /// Inverse of [`escape`], exactly: an unknown escape or a

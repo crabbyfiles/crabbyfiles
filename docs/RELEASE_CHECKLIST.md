@@ -40,7 +40,7 @@ and does not imply that every planned asset shipped.
       install/upgrade/uninstall, real-Mac smoke (see sections
       below; none claimed from headless/CI evidence).
 - [ ] Code signing decision (Authenticode/Developer ID not
-      purchased; publishing unsigned is Roshan's call), then
+      purchased; publishing unsigned is the owner's call), then
       tag/assets/SHA256SUMS/winget/AUR in that order.
 
 ## Version & docs

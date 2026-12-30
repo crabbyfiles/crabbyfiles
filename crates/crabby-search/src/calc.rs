@@ -28,7 +28,7 @@ const FUNCTIONS: &[&str] = &[
 /// arithmetic expression (so plain search text never becomes a
 /// bogus calculator result).
 pub fn evaluate(expr: &str) -> Option<f64> {
-    if expr.chars().count() > MAX_EXPR_CHARS {
+    if crate::char_count_exceeds(expr, MAX_EXPR_CHARS) {
         return None;
     }
     let s = expr.trim_matches([' ', '\t']);
@@ -65,27 +65,56 @@ pub fn evaluate(expr: &str) -> Option<f64> {
 /// a calculator result (contains an operator or a function, so
 /// a bare number stays a search).
 pub fn looks_like_math(query: &str) -> bool {
-    if query.chars().count() > MAX_EXPR_CHARS {
+    if crate::char_count_exceeds(query, MAX_EXPR_CHARS) {
         return false;
     }
     let q = query.trim_matches([' ', '\t']);
     if q.starts_with('=') {
         return evaluate(q).is_some();
     }
-    let has_op = q
-        .chars()
-        .any(|c| "+-*/^%()!\u{00d7}\u{00f7}\u{2212}".contains(c));
-    let has_fn = FUNCTIONS.iter().any(|f| contains_ascii_ci(q, f));
-    (has_op || has_fn) && evaluate(q).is_some()
-}
-
-fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || n.len() > h.len() {
+    // Evaluate first, and only scan for a function name
+    // when no operator already qualifies (chief1441):
+    // the old order ran fifteen substring scans over the
+    // query on every keystroke, then parsed it anyway.
+    // All three tests are pure, so the result is identical.
+    if evaluate(q).is_none() {
         return false;
     }
-    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+    q.chars()
+        .any(|c| "+-*/^%()!\u{00d7}\u{00f7}\u{2212}".contains(c))
+        || FUNCTIONS.iter().any(|f| crate::contains_ascii_ci(q, f))
+}
+
+/// ASCII case-insensitive equality of a parser word slice
+/// against a known name, without collecting/lowercasing
+/// the word into a fresh String per lookahead
+/// (chief1441). Parser words are ASCII alphanumeric by
+/// construction, so this is exactly the old
+/// collect-then-`to_ascii_lowercase` comparison.
+fn word_eq_ci(word: &[char], name: &str) -> bool {
+    word.len() == name.len()
+        && word
+            .iter()
+            .zip(name.bytes())
+            .all(|(c, b)| c.eq_ignore_ascii_case(&(b as char)))
+}
+
+fn is_known_word(word: &[char]) -> bool {
+    ["pi", "e", "tau"].iter().any(|n| word_eq_ci(word, n))
+        || FUNCTIONS.iter().any(|n| word_eq_ci(word, n))
+}
+
+fn function_name(word: &[char]) -> Option<&'static str> {
+    FUNCTIONS.iter().copied().find(|n| word_eq_ci(word, n))
+}
+
+/// The ASCII-alphanumeric word starting at `start`.
+fn word_at(chars: &[char], start: usize) -> &[char] {
+    let mut end = start;
+    while end < chars.len() && chars[end].is_ascii_alphanumeric() {
+        end += 1;
+    }
+    &chars[start..end]
 }
 
 /// Format a result the way the overlay shows/copies it.
@@ -127,7 +156,8 @@ pub fn format_result(v: f64) -> String {
         10
     };
     let mut s = format!("{v:.decimals$}");
-    while s.contains('.') && s.ends_with('0') {
+    let has_dot = s.contains('.');
+    while has_dot && s.ends_with('0') {
         s.pop();
     }
     if s.ends_with('.') {
@@ -182,9 +212,9 @@ impl Parser {
         let mut v = self.term()?;
         loop {
             if self.eat('+') {
-                v += self.term()?;
+                v = finite(v + self.term()?)?;
             } else if self.eat('-') || self.eat('\u{2212}') {
-                v -= self.term()?;
+                v = finite(v - self.term()?)?;
             } else {
                 return Some(v);
             }
@@ -194,13 +224,13 @@ impl Parser {
         let mut v = self.unary()?;
         loop {
             if self.eat('*') || self.eat('\u{00d7}') || self.eat_multiply_x() {
-                v *= self.unary()?;
+                v = finite(v * self.unary()?)?;
             } else if self.eat('/') || self.eat('\u{00f7}') {
                 let d = self.unary()?;
                 if d == 0.0 {
                     return None;
                 }
-                v /= d;
+                v = finite(v / d)?;
             } else if self.peek() == Some('%') {
                 // Ambiguous: binary modulo vs postfix percent.
                 // `a % b` (space after) is modulo; `a%` at end or
@@ -216,14 +246,14 @@ impl Parser {
                     if d == 0.0 {
                         return None;
                     }
-                    v %= d;
+                    v = finite(v % d)?;
                 } else {
                     self.pos = save;
                     return Some(v);
                 }
             } else if self.starts_implicit_factor() {
                 // `2(3+4)`, `2pi`, `(2)(3)`, `3 sqrt(4)`.
-                v *= self.unary()?;
+                v = finite(v * self.unary()?)?;
             } else {
                 return Some(v);
             }
@@ -255,14 +285,7 @@ impl Parser {
         };
         let value_start = match rest.get(start) {
             Some(c) if c.is_ascii_digit() || *c == '.' || *c == '(' => true,
-            Some(c) if c.is_ascii_alphabetic() => {
-                let word: String = rest[start..]
-                    .iter()
-                    .take_while(|c| c.is_ascii_alphanumeric())
-                    .collect::<String>()
-                    .to_ascii_lowercase();
-                matches!(word.as_str(), "pi" | "e" | "tau") || FUNCTIONS.contains(&word.as_str())
-            }
+            Some(c) if c.is_ascii_alphabetic() => is_known_word(word_at(rest, start)),
             _ => false,
         };
         if value_start {
@@ -279,12 +302,7 @@ impl Parser {
             Some(c) if c.is_ascii_alphabetic() => {
                 // Only known constants/functions multiply
                 // implicitly; unknown names stay invalid.
-                let rest: String = self.chars[self.pos..]
-                    .iter()
-                    .take_while(|c| c.is_ascii_alphanumeric())
-                    .collect::<String>()
-                    .to_ascii_lowercase();
-                matches!(rest.as_str(), "pi" | "e" | "tau") || FUNCTIONS.contains(&rest.as_str())
+                is_known_word(word_at(&self.chars, self.pos))
             }
             _ => false,
         }
@@ -335,15 +353,24 @@ impl Parser {
                 while self.pos < self.chars.len() && self.chars[self.pos].is_ascii_alphanumeric() {
                     self.pos += 1;
                 }
-                let name: String = self.chars[start..self.pos]
-                    .iter()
-                    .collect::<String>()
-                    .to_ascii_lowercase();
-                match name.as_str() {
-                    "pi" => std::f64::consts::PI,
-                    "e" => std::f64::consts::E,
-                    "tau" => std::f64::consts::TAU,
-                    _ if FUNCTIONS.contains(&name.as_str()) => {
+                let word = &self.chars[start..self.pos];
+                // Resolve to a static spelling in place
+                // (chief1441) instead of allocating the
+                // lowercased name; unknown names stay None.
+                let name: Option<&'static str> = if word_eq_ci(word, "pi") {
+                    Some("pi")
+                } else if word_eq_ci(word, "e") {
+                    Some("e")
+                } else if word_eq_ci(word, "tau") {
+                    Some("tau")
+                } else {
+                    function_name(word)
+                };
+                match name {
+                    Some("pi") => std::f64::consts::PI,
+                    Some("e") => std::f64::consts::E,
+                    Some("tau") => std::f64::consts::TAU,
+                    Some(name) => {
                         group_like = true;
                         if !self.eat('(') {
                             return None;
@@ -352,7 +379,7 @@ impl Parser {
                         if !self.eat(')') {
                             return None;
                         }
-                        let result = match name.as_str() {
+                        let result = match name {
                             "sqrt" => arg.sqrt(),
                             "abs" => arg.abs(),
                             "round" => arg.round(),
@@ -374,7 +401,7 @@ impl Parser {
                         }
                         result
                     }
-                    _ => return None,
+                    None => return None,
                 }
             }
             _ => return None,
@@ -404,13 +431,7 @@ impl Parser {
                             true
                         }
                         Some(c) if c.is_ascii_alphabetic() => {
-                            let word: String = self.chars[self.pos..]
-                                .iter()
-                                .take_while(|c| c.is_ascii_alphanumeric())
-                                .collect::<String>()
-                                .to_ascii_lowercase();
-                            matches!(word.as_str(), "pi" | "e" | "tau")
-                                || FUNCTIONS.contains(&word.as_str())
+                            is_known_word(word_at(&self.chars, self.pos))
                         }
                         _ => false,
                     };
@@ -422,7 +443,7 @@ impl Parser {
                         self.pos = save; // leave for term() modulo
                         break;
                     }
-                    v /= 100.0;
+                    v = finite(v / 100.0)?;
                     group_like = false;
                 }
                 Some('!') => {
@@ -457,11 +478,11 @@ impl Parser {
         if !seen_digit {
             return None;
         }
-        let raw: String = self.chars[start..self.pos].iter().collect();
-        if !valid_grouping(&raw) {
+        let raw = &self.chars[start..self.pos];
+        if !valid_grouping(raw) {
             return None;
         }
-        let mut text: String = raw.chars().filter(|c| *c != '_' && *c != ',').collect();
+        let mut text: String = raw.iter().filter(|c| **c != '_' && **c != ',').collect();
         // Scientific notation, only when `e` really starts an
         // exponent; otherwise it is the constant in an
         // implicit multiplication (`2e` = 2 * e).
@@ -483,45 +504,55 @@ impl Parser {
                 }
             }
         }
-        text.parse::<f64>().ok()
+        text.parse::<f64>().ok().and_then(finite)
     }
+}
+
+/// Every intermediate must stay finite: an overflowed
+/// subexpression must not launder through a later operation
+/// into a plausible answer (`1/(1e308+1e308)` is not 0,
+/// `1/1e999` is not 0), the same rule `power` already
+/// applied to `powf`. Rejecting is honest; the true value
+/// is outside f64 range either way.
+fn finite(v: f64) -> Option<f64> {
+    v.is_finite().then_some(v)
 }
 
 /// Thousands separators must actually group by thousands:
 /// `1,000` and `1_000_000` are numbers, `1,2` is not
 /// silently `12`.
-fn valid_grouping(raw: &str) -> bool {
-    let int_part = raw.split('.').next().unwrap_or(raw);
+fn valid_grouping(raw: &[char]) -> bool {
+    // Slice form (chief1441): the caller used to collect
+    // the number into a String just so this could split
+    // it, then collect it again without separators.
+    let dot = raw.iter().position(|c| *c == '.');
+    let int_part = match dot {
+        Some(i) => &raw[..i],
+        None => raw,
+    };
+    let frac = dot.map(|i| &raw[i + 1..]);
     // Separators belong to the integer part only: '.,000' and
     // '.5,0' must not silently become 0 / 0.50.
-    if raw
-        .split('.')
-        .nth(1)
-        .is_some_and(|frac| frac.contains([',', '_']))
-    {
+    if frac.is_some_and(|frac| frac.iter().any(|c| matches!(c, ',' | '_'))) {
         return false;
     }
-    if !int_part.contains([',', '_']) {
-        return !raw.ends_with(['_', ',']);
+    if !int_part.iter().any(|c| matches!(c, ',' | '_')) {
+        return !matches!(raw.last(), Some('_' | ','));
     }
-    let sep = if int_part.contains(',') { ',' } else { '_' };
-    if int_part.contains(if sep == ',' { '_' } else { ',' }) {
+    let sep = if int_part.contains(&',') { ',' } else { '_' };
+    if int_part.contains(&if sep == ',' { '_' } else { ',' }) {
         return false; // mixed separators
     }
-    let mut groups = int_part.split(sep);
-    let first = groups.next().unwrap_or("");
+    let mut groups = int_part.split(|c| *c == sep);
+    let first = groups.next().unwrap_or(&[]);
     if first.is_empty()
         || first.len() > 3
-        || first.starts_with('0')
-        || !first.chars().all(|c| c.is_ascii_digit())
+        || first[0] == '0'
+        || !first.iter().all(|c| c.is_ascii_digit())
     {
         return false;
     }
-    groups.all(|g| g.len() == 3 && g.chars().all(|c| c.is_ascii_digit()))
-        && !raw
-            .split('.')
-            .nth(1)
-            .is_some_and(|frac| frac.contains([',', '_']))
+    groups.all(|g| g.len() == 3 && g.iter().all(|c| c.is_ascii_digit()))
 }
 
 fn factorial(v: f64) -> Option<f64> {
@@ -828,5 +859,125 @@ mod resume2_tests {
         // collapses a nonzero value to 0 or inflates it.
         assert_ne!(format_result(9.99e-7), "0");
         assert_eq!(format_result(0.000_123_456_789), "0.000123456789");
+    }
+}
+
+#[cfg(test)]
+mod chief2211_tests {
+    use super::*;
+    #[test]
+    fn overflowed_intermediate_never_launders_into_an_answer() {
+        // Each of these overflowed to inf in a subexpression
+        // and a later operation turned it into a plausible
+        // finite answer (0) before the finite-intermediate
+        // rule; power() already refused this for powf.
+        for q in [
+            "1/(1e308+1e308)", // was 0
+            "1/(1e308*10)",    // was 0
+            "1/1e999",         // overflowed literal, was 0
+            "1/(170!*170!)",   // was 0
+            "2/(1e308-(-1e308))",
+            "1e308+1e308",
+            "1e999",
+            "0*1e999",
+            "(1e308*10)%",
+        ] {
+            assert_eq!(evaluate(q), None, "{q}");
+            assert!(!looks_like_math(q), "{q}");
+        }
+        // Large-but-finite arithmetic is unaffected.
+        assert_eq!(evaluate("1e308/1e308"), Some(1.0));
+        assert_eq!(evaluate("1e308-1e308"), Some(0.0));
+        assert_eq!(evaluate("170!/170!"), Some(1.0));
+        assert!(evaluate("1e308 % 3").is_some());
+        assert_eq!(evaluate("2^1023/2^1023"), Some(1.0));
+    }
+}
+
+#[cfg(test)]
+mod chief1441_tests {
+    use super::*;
+
+    #[test]
+    fn chief1441_word_lookaheads_stay_case_insensitive_and_exact() {
+        for (q, want) in [
+            ("2PI", std::f64::consts::TAU),
+            ("2 Pi", std::f64::consts::TAU),
+            ("3 SQRT(4)", 6.0),
+            ("2xSQRT(9)", 6.0),
+            ("2x-3", -6.0),
+            ("50% SQRT(4)", 1.0),
+            ("LOG2(8)", 3.0),
+            ("AsIn(1)", std::f64::consts::FRAC_PI_2),
+        ] {
+            let got = evaluate(q).unwrap_or_else(|| panic!("{q}"));
+            assert!((got - want).abs() < 1e-12, "{q}: {got} != {want}");
+        }
+        for q in ["2unknown", "2xunknown", "2x", "sqrtx(4)", "pie", "2pie"] {
+            assert_eq!(evaluate(q), None, "{q}");
+        }
+        assert!(looks_like_math("sqrt(4)"));
+        assert!(looks_like_math("2+2"));
+        assert!(!looks_like_math("terminal"));
+        assert!(!looks_like_math("2026"));
+    }
+
+    #[test]
+    fn chief1441_grouping_slice_matches_reference() {
+        // Reference: the pre-chief1441 &str implementation.
+        fn reference(raw: &str) -> bool {
+            let int_part = raw.split('.').next().unwrap_or(raw);
+            if raw
+                .split('.')
+                .nth(1)
+                .is_some_and(|frac| frac.contains([',', '_']))
+            {
+                return false;
+            }
+            if !int_part.contains([',', '_']) {
+                return !raw.ends_with(['_', ',']);
+            }
+            let sep = if int_part.contains(',') { ',' } else { '_' };
+            if int_part.contains(if sep == ',' { '_' } else { ',' }) {
+                return false;
+            }
+            let mut groups = int_part.split(sep);
+            let first = groups.next().unwrap_or("");
+            if first.is_empty()
+                || first.len() > 3
+                || first.starts_with('0')
+                || !first.chars().all(|c| c.is_ascii_digit())
+            {
+                return false;
+            }
+            groups.all(|g| g.len() == 3 && g.chars().all(|c| c.is_ascii_digit()))
+        }
+        for raw in [
+            "1",
+            "12.5",
+            "1,000",
+            "1_000_000",
+            "1,2",
+            "1,00",
+            "01,000",
+            "1,000.5",
+            "1.5,0",
+            ".,000",
+            ".5",
+            "1,",
+            "1_",
+            ",100",
+            "1234,567",
+            "1,000_000",
+            "12,345,678",
+            "0,001",
+            "100,00",
+            "",
+        ] {
+            let chars: Vec<char> = raw.chars().collect();
+            assert_eq!(valid_grouping(&chars), reference(raw), "{raw:?}");
+        }
+        assert_eq!(evaluate("1,000+1"), Some(1001.0));
+        assert_eq!(evaluate("1,2"), None);
     }
 }

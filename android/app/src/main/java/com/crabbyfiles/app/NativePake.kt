@@ -27,6 +27,7 @@ object NativePake {
     private external fun nativeResponderStart(secret: ByteArray, payload: ByteArray): ByteArray?
     private external fun nativeResponderVerify(handle: Long, cA: ByteArray): ByteArray?
     private external fun nativeClose(handle: Long)
+    private external fun nativeRotate()
 
     class Initiator internal constructor(
         private val handle: Long,
@@ -59,6 +60,15 @@ object NativePake {
 
         fun close() = nativeClose(handle)
     }
+
+    /**
+     * Explicit PIN/token rotation: invalidate every live PAKE
+     * state and reset the PIN budget (Rust `nativeRotate`).
+     * User-confirmed local action only, never peer-triggerable;
+     * serialize against in-flight native calls and use of
+     * returned arrays (see crates/crabby-nearby-jni contract).
+     */
+    fun rotate() = nativeRotate()
 
     fun initiatorStart(secret: String): Initiator {
         val out = nativeInitiatorStart(secret.toByteArray(Charsets.UTF_8))

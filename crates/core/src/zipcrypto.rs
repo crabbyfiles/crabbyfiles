@@ -94,7 +94,7 @@ impl ZipEncryption {
 
 /// One central-directory record, with the fields core's
 /// `ZipEntry` drops (flags, DOS time) that decryption needs.
-struct CentralEntry {
+pub(crate) struct CentralEntry {
     flags: u16,
     method: u16,
     dos_time: u16,
@@ -149,7 +149,7 @@ fn u32le(d: &[u8], o: usize) -> Result<u32> {
 /// are refused (core's lister refuses them too, so an
 /// `ArchiveDoc` never contains one; this keeps the standalone
 /// API equally honest).
-fn central_entries(data: &[u8]) -> Result<Vec<CentralEntry>> {
+pub(crate) fn central_entries(data: &[u8]) -> Result<Vec<CentralEntry>> {
     if data.len() < 22 {
         return Err(ArchiveError::Invalid("too small for zip"));
     }
@@ -173,7 +173,14 @@ fn central_entries(data: &[u8]) -> Result<Vec<CentralEntry>> {
     if total == 0xFFFF || cd_offset == 0xFFFF_FFFF {
         return Err(ArchiveError::Unsupported("zip64"));
     }
-    let mut entries = Vec::with_capacity(total);
+    // Bound the reservation by the declared directory size
+    // (every central entry is at least its 46-byte fixed part)
+    // and by the file itself: a tiny file declaring 65k entries
+    // and a multi-megabyte directory must not reserve for
+    // them. Entries physically present beyond a lying cd_size
+    // still parse; the vec just grows.
+    let cd_size = u32le(data, eocd + 12)? as usize;
+    let mut entries = Vec::with_capacity(total.min(cd_size.min(data.len()) / 46));
     let mut pos = cd_offset as usize;
     for _ in 0..total {
         if data.get(pos..pos + 4) != Some(b"PK\x01\x02") {
@@ -341,6 +348,18 @@ pub fn decrypt_zip_entry(data: &[u8], index: usize, password: &[u8]) -> Result<V
     let entry = entries
         .get(index)
         .ok_or(ArchiveError::Invalid("archive entry index"))?;
+    decrypt_central_entry(data, entry, password)
+}
+
+/// Decrypt one already-parsed central entry. Extraction parses
+/// the central directory once for the whole archive instead of
+/// re-parsing (and identity-searching) it per encrypted entry,
+/// which was quadratic in entry count.
+pub(crate) fn decrypt_central_entry(
+    data: &[u8],
+    entry: &CentralEntry,
+    password: &[u8],
+) -> Result<Vec<u8>> {
     let kind = entry.encryption();
     match kind {
         ZipEncryption::Traditional | ZipEncryption::WinZipAes => {}
@@ -889,12 +908,7 @@ mod tests {
     use super::test_fixtures::{build_zip, FixtureEntry};
     use super::*;
 
-    fn unhex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
+    use foundation::text::unhex;
 
     // Known vectors generated 2026-12-16 with Info-ZIP
     // `zip -X -P crabby-test-password` (traditional
@@ -1259,5 +1273,26 @@ mod tests {
         zip[pos] ^= 0xFF;
         let err = decrypt_zip_entry(&zip, 0, b"pw").unwrap_err();
         assert!(err.to_string().contains("corrupt"), "{err}");
+    }
+
+    #[test]
+    fn chief0741_central_entries_lying_cd_size_still_parses() {
+        // One physical central entry; EOCD declares a huge
+        // cd_size. The reservation is bounded by the file
+        // itself, and parsing is unchanged.
+        let mut data = Vec::new();
+        let mut central = vec![0u8; 46];
+        central[0..4].copy_from_slice(b"PK\x01\x02");
+        data.extend_from_slice(&central);
+        let cd_offset = 0u32;
+        let mut eocd = vec![0u8; 22];
+        eocd[0..4].copy_from_slice(b"PK\x05\x06");
+        eocd[8..10].copy_from_slice(&1u16.to_le_bytes());
+        eocd[10..12].copy_from_slice(&1u16.to_le_bytes());
+        eocd[12..16].copy_from_slice(&3_000_000u32.to_le_bytes());
+        eocd[16..20].copy_from_slice(&cd_offset.to_le_bytes());
+        data.extend_from_slice(&eocd);
+        let entries = central_entries(&data).unwrap();
+        assert_eq!(entries.len(), 1);
     }
 }

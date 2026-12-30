@@ -77,10 +77,24 @@ fn b64_value(byte: u8) -> Option<u32> {
 /// error, and any non-alphabet byte (including the URL-safe
 /// `-`/`_`) is an error.
 pub fn base64_decode_forgiving(input: &str) -> Result<Vec<u8>, String> {
-    let mut data: Vec<u8> = input
-        .bytes()
-        .filter(|b| !matches!(b, b'\t' | b'\n' | 0x0c | b'\r' | b' '))
-        .collect();
+    // Collect with the cap enforced as we go: checking only
+    // after collecting copied the whole (possibly far
+    // over-cap) input first. Whitespace does not count
+    // toward the cap, matching the post-collect check this
+    // replaces.
+    let cap = MAX_WEBAPI_BYTES / 3 * 4 + 4;
+    let mut data: Vec<u8> = Vec::with_capacity(input.len().min(cap));
+    for byte in input.bytes() {
+        if matches!(byte, b'\t' | b'\n' | 0x0c | b'\r' | b' ') {
+            continue;
+        }
+        data.push(byte);
+        // +2: up to two trailing '=' are stripped below
+        // before the cap is judged, as before.
+        if data.len() > cap + 2 {
+            return Err("the string to be decoded exceeds the Crabby size cap".into());
+        }
+    }
     if data.len() % 4 == 0 {
         let mut stripped = 0;
         while stripped < 2 && data.last() == Some(&b'=') {
@@ -91,7 +105,7 @@ pub fn base64_decode_forgiving(input: &str) -> Result<Vec<u8>, String> {
     if data.len() % 4 == 1 {
         return Err("the string to be decoded is not correctly encoded".into());
     }
-    if data.len() > MAX_WEBAPI_BYTES / 3 * 4 + 4 {
+    if data.len() > cap {
         return Err("the string to be decoded exceeds the Crabby size cap".into());
     }
     let mut out = Vec::with_capacity(data.len() / 4 * 3 + 3);
@@ -113,7 +127,15 @@ pub fn base64_decode_forgiving(input: &str) -> Result<Vec<u8>, String> {
 /// `btoa`: the input is a binary (Latin-1) string; any code
 /// point above U+00FF is an `InvalidCharacterError`.
 pub fn btoa(input: &str) -> Result<String, String> {
-    let mut bytes = Vec::with_capacity(input.len());
+    // Enforce the result cap before allocating: the
+    // encoded form is 4/3 the character count, and
+    // preallocating for an over-cap input (even one whose
+    // first character is invalid) was unbounded work.
+    let chars = input.chars().count();
+    if chars.div_ceil(3) * 4 > MAX_WEBAPI_BYTES {
+        return Err("the string to be encoded exceeds the Crabby size cap".into());
+    }
+    let mut bytes = Vec::with_capacity(chars);
     for ch in input.chars() {
         let code = ch as u32;
         if code > 0xff {
@@ -842,5 +864,28 @@ mod tests {
         let (a, _) = random_bytes(16);
         let (b, _) = random_bytes(16);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn chief0641b_base64_cap_enforced_during_collect() {
+        // Over-cap non-whitespace is refused with the cap
+        // wording; whitespace does not count toward the cap
+        // and trailing '=' stripping still applies first.
+        let over = "A".repeat(MAX_WEBAPI_BYTES / 3 * 4 + 8);
+        let err = base64_decode_forgiving(&over).unwrap_err();
+        assert!(err.contains("size cap"), "{err}");
+        let spaced = format!("{} \t\n", "QUJD".repeat(10));
+        assert_eq!(base64_decode_forgiving(&spaced).unwrap(), b"ABC".repeat(10));
+        assert_eq!(base64_decode_forgiving("QQ==").unwrap(), b"A");
+        assert!(base64_decode_forgiving("Q").is_err());
+    }
+
+    #[test]
+    fn chief0641b_btoa_cap_before_allocating() {
+        let over = "A".repeat(MAX_WEBAPI_BYTES / 4 * 3 + 3);
+        let err = btoa(&over).unwrap_err();
+        assert!(err.contains("size cap"), "{err}");
+        assert_eq!(btoa("ABC").unwrap(), "QUJD");
+        assert!(btoa("\u{20ac}").is_err());
     }
 }

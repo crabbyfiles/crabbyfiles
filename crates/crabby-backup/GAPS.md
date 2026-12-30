@@ -645,3 +645,12 @@ not the scan; chunk presence is checked, chunk bytes are not
 re-hashed on reuse (verify hash-checks); GUI resume status and
 agent-bus resume fields are not wired yet; real
 Windows/macOS/power-loss proof owed.
+
+Portable-label hardening (chief 2211 lane, 2026-12-26):
+backup-set JSON import now decodes `\uXXXX` surrogate pairs
+(the spelling standard encoders emit for non-BMP characters)
+and refuses lone surrogate halves by name; materialization
+path labels refuse `.`/`..` segments split on backslash as
+well as `/`, so Windows/UNC traversal spellings
+(`C:\a\..\b`, `~/a\..\..\x`) cannot slip past the portable
+label check. Real Windows materialization proof remains owed.

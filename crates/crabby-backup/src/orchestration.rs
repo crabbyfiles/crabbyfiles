@@ -637,6 +637,86 @@ fn critical_path(nodes: &BTreeMap<&str, &JobNode>) -> (Vec<String>, u64) {
 }
 
 /// Build the wave plan. See module docs for the discipline.
+
+/// Propagate `deferred` to dependents in `order`, exactly as
+/// the repeated scan passes this replaces did: each pass
+/// visited `order` front to back, a job deferred in a pass
+/// was visible to later jobs in that same pass, and the
+/// named dependency was the first entry of `depends_on`
+/// already deferred at that job's scan. A reverse-order
+/// chain took one full pass per job (and cloned the
+/// remaining set per pass). Here each job finalises once at
+/// its earliest (pass, position) scan time via a min-heap
+/// over reverse edges; the reason is then re-derived by
+/// scanning `depends_on` for the first dependency deferred
+/// before that scan, so reasons are unchanged. Returns the
+/// newly deferred ids.
+fn propagate_deferred(
+    order: &[&str],
+    by_id: &BTreeMap<&str, &JobNode>,
+    deferred: &mut BTreeMap<String, String>,
+) -> Vec<String> {
+    use std::cmp::Reverse;
+    let mut dependents: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, id) in order.iter().enumerate() {
+        if deferred.contains_key(*id) {
+            continue;
+        }
+        for dep in &by_id[id].depends_on {
+            dependents.entry(dep.as_str()).or_default().push(i);
+        }
+    }
+    // Scan time at which each newly deferred job finalised;
+    // jobs deferred before the call count as time -infinity.
+    let mut finalised_at: HashMap<&str, (usize, usize)> = HashMap::new();
+    let mut heap: std::collections::BinaryHeap<Reverse<(usize, usize)>> =
+        std::collections::BinaryHeap::new();
+    for (i, id) in order.iter().enumerate() {
+        if deferred.contains_key(*id) {
+            continue;
+        }
+        if by_id[id]
+            .depends_on
+            .iter()
+            .any(|dep| deferred.contains_key(dep.as_str()))
+        {
+            heap.push(Reverse((0, i)));
+        }
+    }
+    let mut newly: Vec<String> = Vec::new();
+    while let Some(Reverse((pass, i))) = heap.pop() {
+        let id = order[i];
+        if deferred.contains_key(id) {
+            continue;
+        }
+        let dep = by_id[id]
+            .depends_on
+            .iter()
+            .find(|dep| {
+                finalised_at
+                    .get(dep.as_str())
+                    .is_some_and(|&at| at < (pass, i))
+                    || (deferred.contains_key(dep.as_str())
+                        && !finalised_at.contains_key(dep.as_str()))
+            })
+            .expect("a deferred dependency triggered this scan")
+            .clone();
+        deferred.insert(id.to_string(), format!("depends on deferred job {dep}"));
+        finalised_at.insert(id, (pass, i));
+        newly.push(id.to_string());
+        if let Some(entries) = dependents.get(id) {
+            for &entry in entries {
+                if deferred.contains_key(order[entry]) {
+                    continue;
+                }
+                let at = if entry > i { pass } else { pass + 1 };
+                heap.push(Reverse((at, entry)));
+            }
+        }
+    }
+    newly
+}
+
 pub fn plan_orchestration(nodes: &[JobNode], policy: &OrchestrationPolicy) -> OrchestrationPlan {
     let mut plan = OrchestrationPlan {
         policy: policy.clone(),
@@ -742,27 +822,9 @@ pub fn plan_orchestration(nodes: &[JobNode], policy: &OrchestrationPolicy) -> Or
             deferred.insert(node.job_id.clone(), "job is disabled".into());
         }
     }
-    loop {
-        let mut added = false;
-        for node in nodes {
-            if deferred.contains_key(&node.job_id) {
-                continue;
-            }
-            if let Some(dep) = node
-                .depends_on
-                .iter()
-                .find(|d| deferred.contains_key(d.as_str()))
-            {
-                deferred.insert(
-                    node.job_id.clone(),
-                    format!("depends on deferred job {dep}"),
-                );
-                added = true;
-            }
-        }
-        if !added {
-            break;
-        }
+    {
+        let order: Vec<&str> = nodes.iter().map(|n| n.job_id.as_str()).collect();
+        propagate_deferred(&order, &by_id, &mut deferred);
     }
 
     let mut scheduled: BTreeSet<String> = BTreeSet::new();
@@ -912,22 +974,10 @@ pub fn plan_orchestration(nodes: &[JobNode], policy: &OrchestrationPolicy) -> Or
             }
             // Propagate deferrals to dependents, then retry:
             // other branches may still be schedulable.
-            loop {
-                let mut added = false;
-                for id in remaining.clone() {
-                    let node = by_id[id.as_str()];
-                    if let Some(dep) = node
-                        .depends_on
-                        .iter()
-                        .find(|d| deferred.contains_key(d.as_str()))
-                    {
-                        deferred.insert(id.clone(), format!("depends on deferred job {dep}"));
-                        remaining.remove(&id);
-                        added = true;
-                    }
-                }
-                if !added {
-                    break;
+            {
+                let order: Vec<&str> = remaining.iter().map(String::as_str).collect();
+                for id in propagate_deferred(&order, &by_id, &mut deferred) {
+                    remaining.remove(&id);
                 }
             }
             if remaining.is_empty() {
@@ -947,22 +997,10 @@ pub fn plan_orchestration(nodes: &[JobNode], policy: &OrchestrationPolicy) -> Or
         plan.waves.push(wave);
         // Dependents of jobs deferred for budget/window also
         // defer: their prerequisite is not running this tick.
-        loop {
-            let mut added = false;
-            for id in remaining.clone() {
-                let node = by_id[id.as_str()];
-                if let Some(dep) = node
-                    .depends_on
-                    .iter()
-                    .find(|d| deferred.contains_key(d.as_str()))
-                {
-                    deferred.insert(id.clone(), format!("depends on deferred job {dep}"));
-                    remaining.remove(&id);
-                    added = true;
-                }
-            }
-            if !added {
-                break;
+        {
+            let order: Vec<&str> = remaining.iter().map(String::as_str).collect();
+            for id in propagate_deferred(&order, &by_id, &mut deferred) {
+                remaining.remove(&id);
             }
         }
     }
@@ -1386,5 +1424,34 @@ mod tests {
         let lines = sim.report_lines("a");
         assert!(lines[0].contains("if a fails"), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("rerun set: a, b")));
+    }
+
+    #[test]
+    fn chief0641_deferred_reason_uses_scan_time_not_dep_order_alone() {
+        // A names B before C, but B only defers after A's
+        // pass-1 scan (B sits after A and defers via E in
+        // that same pass), while C already deferred in
+        // pass 0. The repeated-scan reason for A is C.
+        let mut a = node("a");
+        a.depends_on = vec!["b".into(), "c".into()];
+        let mut b = node("b");
+        b.depends_on = vec!["e".into()];
+        let mut e = node("e");
+        e.depends_on = vec!["f".into()];
+        let mut c = node("c");
+        c.depends_on = vec!["f".into()];
+        let mut f = node("f");
+        f.enabled = false;
+        let plan = plan_orchestration(&[a, b, e, c, f], &policy());
+        let reason = |id: &str| {
+            plan.deferred
+                .iter()
+                .find(|d| d.job_id == id)
+                .map(|d| d.reason.as_str())
+        };
+        assert_eq!(reason("a"), Some("depends on deferred job c"));
+        assert_eq!(reason("b"), Some("depends on deferred job e"));
+        assert_eq!(reason("f"), Some("job is disabled"));
+        assert!(plan.waves.is_empty());
     }
 }

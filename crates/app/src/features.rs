@@ -17,6 +17,159 @@ use std::sync::mpsc::channel;
 
 pub(crate) const PREVIEW_W: f32 = 304.0;
 
+/// Prefix sums of treemap item sizes (`prefix[i]` = sum of the
+/// first `i` sizes), in `u128` so a folder of huge files cannot
+/// overflow the running total. Built once per draw/click: the
+/// recursive layout below used to re-sum its whole slice at
+/// every node, which is quadratic on a size-skewed folder (one
+/// file at least half the total splits off one item at a time,
+/// re-summing the remainder each level, every frame).
+fn treemap_prefix(items: &[(String, u64, PathBuf, bool)]) -> Vec<u128> {
+    let mut prefix = Vec::with_capacity(items.len() + 1);
+    prefix.push(0);
+    for item in items {
+        prefix.push(prefix.last().unwrap() + u128::from(item.1));
+    }
+    prefix
+}
+
+/// Split point and first-half size fraction for the treemap
+/// range `start..end` (at least two items): the first index
+/// whose cumulative size reaches half the range total, clamped
+/// so both halves are non-empty -- exactly the old linear
+/// scan's split, found by binary search over the prefix sums.
+fn treemap_split(prefix: &[u128], start: usize, end: usize) -> (usize, f32) {
+    let base = prefix[start];
+    let total = prefix[end] - base;
+    let reach = prefix[start + 1..=end].partition_point(|&cum| (cum - base) * 2 < total);
+    let split = (start + 1 + reach).min(end - 1).max(start + 1);
+    let first_total = prefix[split] - base;
+    (split, first_total as f32 / total.max(1) as f32)
+}
+
+fn treemap_layout(
+    prefix: &[u128],
+    start: usize,
+    end: usize,
+    rect: Rect,
+    out: &mut Vec<(Rect, usize)>,
+) {
+    if start >= end || rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
+    if end - start == 1 {
+        out.push((rect, start));
+        return;
+    }
+    let (split, frac) = treemap_split(prefix, start, end);
+    if rect.width() >= rect.height() {
+        let w1 = rect.width() * frac;
+        treemap_layout(
+            prefix,
+            start,
+            split,
+            Rect::new(rect.left(), rect.top(), w1, rect.height()),
+            out,
+        );
+        treemap_layout(
+            prefix,
+            split,
+            end,
+            Rect::new(
+                rect.left() + w1,
+                rect.top(),
+                rect.width() - w1,
+                rect.height(),
+            ),
+            out,
+        );
+    } else {
+        let h1 = rect.height() * frac;
+        treemap_layout(
+            prefix,
+            start,
+            split,
+            Rect::new(rect.left(), rect.top(), rect.width(), h1),
+            out,
+        );
+        treemap_layout(
+            prefix,
+            split,
+            end,
+            Rect::new(
+                rect.left(),
+                rect.top() + h1,
+                rect.width(),
+                rect.height() - h1,
+            ),
+            out,
+        );
+    }
+}
+
+fn treemap_find(
+    prefix: &[u128],
+    start: usize,
+    end: usize,
+    rect: Rect,
+    point: Point,
+) -> Option<usize> {
+    if start >= end || !rect.contains(point) {
+        return None;
+    }
+    if end - start == 1 {
+        return Some(start);
+    }
+    let (split, frac) = treemap_split(prefix, start, end);
+    if rect.width() >= rect.height() {
+        let w1 = rect.width() * frac;
+        treemap_find(
+            prefix,
+            start,
+            split,
+            Rect::new(rect.left(), rect.top(), w1, rect.height()),
+            point,
+        )
+        .or_else(|| {
+            treemap_find(
+                prefix,
+                split,
+                end,
+                Rect::new(
+                    rect.left() + w1,
+                    rect.top(),
+                    rect.width() - w1,
+                    rect.height(),
+                ),
+                point,
+            )
+        })
+    } else {
+        let h1 = rect.height() * frac;
+        treemap_find(
+            prefix,
+            start,
+            split,
+            Rect::new(rect.left(), rect.top(), rect.width(), h1),
+            point,
+        )
+        .or_else(|| {
+            treemap_find(
+                prefix,
+                split,
+                end,
+                Rect::new(
+                    rect.left(),
+                    rect.top() + h1,
+                    rect.width(),
+                    rect.height() - h1,
+                ),
+                point,
+            )
+        })
+    }
+}
+
 /// Worker duplicate scan: the finder used to hash synchronously
 /// on the UI thread, freezing the window on large trees.
 pub(crate) struct DupJob {
@@ -406,7 +559,16 @@ impl App {
                 ));
             }
             if crate::views::is_image_ext(&entry.extension) && entry.size <= 64 * 1024 * 1024 {
-                if let Ok(bytes) = std::fs::read(&entry.path) {
+                // Bounded single-open read at the same 64 MiB
+                // the size check above uses: a file swapped
+                // for a FIFO/device or grown past the cap
+                // after listing refuses promptly instead of
+                // hanging/slurping the preview worker;
+                // over-cap skips the image like unreadable,
+                // and a symlink to a regular image still loads.
+                if let Ok(Some(bytes)) =
+                    foundation::fs::read_bytes_bounded(&entry.path, 64 * 1024 * 1024, true)
+                {
                     if let Ok(img) = decode_image(&bytes) {
                         fields.push((
                             i18n::t("preview.dimensions"),
@@ -818,6 +980,29 @@ pub(crate) fn top_button_shows_label(rect_w: f32, label_w: f32) -> bool {
     rect_w >= 54.0 && label_w + 22.0 <= rect_w - 4.0
 }
 
+/// Top-button actions hidden below 520px, in overflow-menu
+/// order (panes first, then the two hidden view modes). The
+/// overflow menu lists exactly these; `top_buttons_for` keeps
+/// the other four essentials plus the overflow button itself
+/// on screen, so every top action stays reachable (#1333).
+pub(crate) const TOP_OVERFLOW_IDS: [&str; 5] = [
+    "preview",
+    "dual",
+    "terminal",
+    "view-columns",
+    "view-gallery",
+];
+
+/// Hidden top-button ids at window width `w`: the overflow set
+/// below 520px, none at/above it (pure, for geometry tests).
+pub(crate) fn top_hidden_ids(w: f32) -> &'static [&'static str] {
+    if w < 520.0 {
+        &TOP_OVERFLOW_IDS
+    } else {
+        &[]
+    }
+}
+
 impl App {
     // ---- breadcrumbs -----------------------------------------------------
     /// Ancestor chain + fitted labels + overflow layout for the
@@ -1025,9 +1210,12 @@ impl App {
         ];
         // Narrow windows shrink the cluster (see
         // `top_cluster_width`): proportional at >=700px,
-        // uniform icon-only below, four essentials below
-        // 520px. The old fixed 664px cluster clipped off the
-        // leading edge around 610px (#1333).
+        // uniform icon-only below, four essentials plus the
+        // overflow ("More") button below 520px. The old fixed
+        // 664px cluster clipped off the leading edge around
+        // 610px (#1333); the overflow button keeps the five
+        // hidden actions reachable by pointer/keyboard/AT
+        // instead of shortcuts/menus only.
         let cluster = crate::top_cluster_width(w);
         let scaled: Vec<(&'static str, f32)> = if w >= 700.0 {
             let scale = cluster / 664.0;
@@ -1035,11 +1223,16 @@ impl App {
         } else if w >= 520.0 {
             labels.iter().map(|(id, _)| (*id, 42.0)).collect()
         } else {
-            labels
-                .iter()
-                .filter(|(id, _)| matches!(*id, "settings" | "theme" | "view-grid" | "view-list"))
-                .map(|(id, _)| (*id, 42.0))
-                .collect()
+            // Label order is trailing-first: settings at the
+            // trailing edge, overflow beside it, then the
+            // remaining essentials.
+            vec![
+                ("settings", 42.0),
+                ("overflow", 42.0),
+                ("theme", 42.0),
+                ("view-grid", 42.0),
+                ("view-list", 42.0),
+            ]
         };
         let mut out = Vec::new();
         if rtl {
@@ -1079,7 +1272,8 @@ impl App {
                 "view-list" => (i18n::t("view.list"), self.view == ViewMode::List),
                 "view-grid" => (i18n::t("view.grid"), self.view == ViewMode::Grid),
                 "view-columns" => (i18n::t("view.columns"), self.view == ViewMode::Columns),
-                _ => (i18n::t("view.gallery"), self.view == ViewMode::Gallery),
+                "view-gallery" => (i18n::t("view.gallery"), self.view == ViewMode::Gallery),
+                _ => (i18n::t("top.more"), false),
             };
             let d = self.design();
             p.rounded_rect(
@@ -1107,7 +1301,8 @@ impl App {
                 "view-list" => Some(crate::icons::Glyph::List),
                 "view-grid" => Some(crate::icons::Glyph::Grid),
                 "view-columns" => Some(crate::icons::Glyph::Columns),
-                _ => Some(crate::icons::Glyph::Gallery),
+                "view-gallery" => Some(crate::icons::Glyph::Gallery),
+                _ => Some(crate::icons::Glyph::More),
             };
             // Compact (narrow-window) buttons are icon-only:
             // the label would not fit beside the glyph, and a
@@ -1157,6 +1352,89 @@ impl App {
                 );
             }
         }
+    }
+
+    /// Overflow-menu entries: exactly the top-button actions
+    /// hidden below 520px, with the same checked state the
+    /// buttons themselves show. Ids are the top-button ids, so
+    /// activation routes through `menu_action` to the same
+    /// toggles/view switches as a button click.
+    pub(crate) fn top_overflow_entries(&self) -> Vec<MenuEntry> {
+        TOP_OVERFLOW_IDS
+            .iter()
+            .map(|id| {
+                let (label, checked, shortcut) = match *id {
+                    "preview" => (
+                        i18n::t("a11y.preview_pane"),
+                        self.preview_open,
+                        "Ctrl+Shift+V",
+                    ),
+                    "dual" => (i18n::t("a11y.dual_pane"), self.dual, ""),
+                    "terminal" => (i18n::t("menu.terminal"), self.terminal.open, "Ctrl+`"),
+                    "view-columns" => (
+                        i18n::t("menu.column_view"),
+                        self.view == ViewMode::Columns,
+                        "Ctrl+3",
+                    ),
+                    _ => (
+                        i18n::t("menu.gallery_view"),
+                        self.view == ViewMode::Gallery,
+                        "Ctrl+4",
+                    ),
+                };
+                let mut item = MenuItem::new(id, label).checked(checked).shortcut(shortcut);
+                if let Some(icon) = crate::menu_icon_for(id) {
+                    item = item.icon(icon);
+                }
+                MenuEntry::Item(item)
+            })
+            .collect()
+    }
+
+    /// Open the narrow-window overflow menu under its button.
+    /// Mouse activation passes the real `text` measurer;
+    /// keyboard/AT activation has none in scope, so it passes
+    /// `None` and a conservative width estimate sizes the menu
+    /// (the 248px menu minimum dominates these short labels;
+    /// the estimate only widens, never clips). Selection, Esc,
+    /// and outside click follow the shared `ContextMenu`
+    /// conventions in `on_key`/`on_mouse_down`.
+    pub(crate) fn open_top_overflow_menu(&mut self, w: f32, h: f32, text: Option<&TextRenderer>) {
+        let Some((_, btn)) = Self::top_buttons(w)
+            .into_iter()
+            .find(|(id, _)| *id == "overflow")
+        else {
+            return;
+        };
+        struct EstimateText;
+        impl TextDraw for EstimateText {
+            fn measure(&self, text: &str, size: f32) -> f32 {
+                text.chars().count() as f32 * size * 0.62
+            }
+            fn draw(
+                &self,
+                _painter: &mut Painter,
+                _text: &str,
+                _x: f32,
+                _y_baseline: f32,
+                _size: f32,
+                _color: Color,
+            ) {
+            }
+        }
+        let mut menu = ContextMenu::new(self.top_overflow_entries());
+        menu.set_reduced_motion(self.settings.reduce_motion);
+        // Anchor at the button's trailing-bottom corner;
+        // open_at clamps the menu inside the viewport (in RTL
+        // the button sits at the leading edge and the clamp
+        // keeps the menu on-window the same way).
+        let at = Point::new(btn.right(), btn.bottom() + 4.0);
+        let viewport = Rect::new(0.0, 0.0, w, h);
+        match text {
+            Some(text) => menu.open_at(at, viewport, text, self.theme.font_size),
+            None => menu.open_at(at, viewport, &EstimateText, self.theme.font_size),
+        }
+        self.menu = Some(menu);
     }
 
     // ---- dual pane -------------------------------------------------------
@@ -2443,6 +2721,7 @@ impl App {
         });
         self.dup_view = Some(Vec::new());
         self.dup_plan = None;
+        self.dup_remove_set.clear();
         self.dup_detect = None;
         self.dup_confirm = false;
         self.overlay_scroll = 0.0;
@@ -2472,6 +2751,7 @@ impl App {
         if report.cancelled {
             self.dup_view = None;
             self.dup_plan = None;
+            self.dup_remove_set.clear();
             self.dup_detect = None;
             self.tab().status = i18n::t("dup.cancelled");
             return true;
@@ -2551,13 +2831,19 @@ impl App {
     /// confirmed no longer exists.
     pub(crate) fn rebuild_dup_plan(&mut self) {
         if let Some(groups) = &self.dup_view {
-            self.dup_plan = Some(build_plan(
+            let plan = build_plan(
                 groups,
                 &PlanOptions {
                     rule: self.dup_rule,
                     ..Default::default()
                 },
-            ));
+            );
+            self.dup_remove_set = plan
+                .remove_set()
+                .into_iter()
+                .map(|p| p.to_path_buf())
+                .collect();
+            self.dup_plan = Some(plan);
         }
         self.dup_confirm = false;
         self.rebuild_dup_detect();
@@ -2667,6 +2953,7 @@ impl App {
         }
         self.dup_view = None;
         self.dup_plan = None;
+        self.dup_remove_set.clear();
         self.dup_detect = None;
         self.reload();
     }
@@ -2758,11 +3045,18 @@ impl App {
             self.tab().status = i18n::t("checksum.none");
             return;
         };
-        // Bound the read: a manifest is a text index, not a blob.
-        let text = std::fs::metadata(&manifest_path)
+        // Bounded single-open read: a manifest is a text
+        // index, not a blob (16 MiB, as before). The cap is
+        // enforced from bytes actually read through a
+        // non-blocking regular-only open, so a manifest
+        // swapped for a FIFO/device or grown past its stat
+        // size can neither hang nor slip past the bound;
+        // over-cap is the same unreadable status, and a
+        // symlink to a regular manifest still loads.
+        let text = foundation::fs::read_bytes_bounded(&manifest_path, 16 * 1024 * 1024, true)
             .ok()
-            .filter(|m| m.len() <= 16 * 1024 * 1024)
-            .and_then(|_| std::fs::read_to_string(&manifest_path).ok());
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok());
         let Some(text) = text else {
             let detail = manifest_path.display().to_string();
             self.tab().status = i18n::tf("checksum.unreadable", &[("detail", &detail)]);
@@ -2993,7 +3287,9 @@ impl App {
                     // Keep/trash marker from the cleanup plan so
                     // the confirmation shows exactly what moves.
                     let (marker, color) = match &self.dup_plan {
-                        Some(plan) if plan.removes(path) => (i18n::t("dup.marker_trash"), t.danger),
+                        Some(_) if self.dup_remove_set.contains(path) => {
+                            (i18n::t("dup.marker_trash"), t.danger)
+                        }
                         Some(_) => (i18n::t("dup.marker_keep"), t.accent),
                         None => (String::new(), t.text),
                     };
@@ -3050,78 +3346,8 @@ impl App {
             Color::rgb(249, 115, 22),
             Color::rgb(100, 116, 139),
         ];
-        fn layout(
-            items: &[(String, u64, PathBuf, bool)],
-            rect: Rect,
-            depth: usize,
-            out: &mut Vec<(Rect, usize)>,
-            offset: usize,
-        ) {
-            if items.is_empty() || rect.width() < 4.0 || rect.height() < 4.0 {
-                return;
-            }
-            if items.len() == 1 {
-                out.push((rect, offset));
-                return;
-            }
-            let total: u64 = items.iter().map(|i| i.1).sum();
-            // Split near half by size.
-            let (mut acc, mut split) = (0u64, 1usize);
-            for (i, item) in items.iter().enumerate() {
-                acc += item.1;
-                if acc * 2 >= total {
-                    split = (i + 1).min(items.len() - 1).max(1);
-                    break;
-                }
-            }
-            let first_total: u64 = items[..split].iter().map(|i| i.1).sum();
-            let frac = first_total as f32 / total.max(1) as f32;
-            if rect.width() >= rect.height() {
-                let w1 = rect.width() * frac;
-                layout(
-                    &items[..split],
-                    Rect::new(rect.left(), rect.top(), w1, rect.height()),
-                    depth + 1,
-                    out,
-                    offset,
-                );
-                layout(
-                    &items[split..],
-                    Rect::new(
-                        rect.left() + w1,
-                        rect.top(),
-                        rect.width() - w1,
-                        rect.height(),
-                    ),
-                    depth + 1,
-                    out,
-                    offset + split,
-                );
-            } else {
-                let h1 = rect.height() * frac;
-                layout(
-                    &items[..split],
-                    Rect::new(rect.left(), rect.top(), rect.width(), h1),
-                    depth + 1,
-                    out,
-                    offset,
-                );
-                layout(
-                    &items[split..],
-                    Rect::new(
-                        rect.left(),
-                        rect.top() + h1,
-                        rect.width(),
-                        rect.height() - h1,
-                    ),
-                    depth + 1,
-                    out,
-                    offset + split,
-                );
-            }
-        }
         let mut tiles = Vec::new();
-        layout(items, area, 0, &mut tiles, 0);
+        treemap_layout(&treemap_prefix(items), 0, items.len(), area, &mut tiles);
         for (tile, idx) in tiles {
             let (name, size, _, is_dir) = &items[idx];
             let inset = Rect::new(
@@ -3159,7 +3385,7 @@ impl App {
         if self.treemap.is_none() {
             return false;
         }
-        // Recompute tiles the same way draw does (small N in a folder view).
+        // Recompute tiles the same way draw does.
         let items = self.treemap.clone().unwrap();
         let r = self.content_overlay_rect(w, h);
         let area = Rect::new(
@@ -3168,74 +3394,13 @@ impl App {
             r.width() - 32.0,
             r.height() - 66.0,
         );
-        fn find(
-            items: &[(String, u64, PathBuf, bool)],
-            rect: Rect,
-            p: Point,
-            offset: usize,
-        ) -> Option<usize> {
-            if items.is_empty() || !rect.contains(p) {
-                return None;
-            }
-            if items.len() == 1 {
-                return Some(offset);
-            }
-            let total: u64 = items.iter().map(|i| i.1).sum();
-            let (mut acc, mut split) = (0u64, 1usize);
-            for (i, item) in items.iter().enumerate() {
-                acc += item.1;
-                if acc * 2 >= total {
-                    split = (i + 1).min(items.len() - 1).max(1);
-                    break;
-                }
-            }
-            let first_total: u64 = items[..split].iter().map(|i| i.1).sum();
-            let frac = first_total as f32 / total.max(1) as f32;
-            if rect.width() >= rect.height() {
-                let w1 = rect.width() * frac;
-                find(
-                    &items[..split],
-                    Rect::new(rect.left(), rect.top(), w1, rect.height()),
-                    p,
-                    offset,
-                )
-                .or_else(|| {
-                    find(
-                        &items[split..],
-                        Rect::new(
-                            rect.left() + w1,
-                            rect.top(),
-                            rect.width() - w1,
-                            rect.height(),
-                        ),
-                        p,
-                        offset + split,
-                    )
-                })
-            } else {
-                let h1 = rect.height() * frac;
-                find(
-                    &items[..split],
-                    Rect::new(rect.left(), rect.top(), rect.width(), h1),
-                    p,
-                    offset,
-                )
-                .or_else(|| {
-                    find(
-                        &items[split..],
-                        Rect::new(
-                            rect.left(),
-                            rect.top() + h1,
-                            rect.width(),
-                            rect.height() - h1,
-                        ),
-                        p,
-                        offset + split,
-                    )
-                })
-            }
-        }
-        if let Some(idx) = find(&items, area, Point::new(x, y), 0) {
+        if let Some(idx) = treemap_find(
+            &treemap_prefix(&items),
+            0,
+            items.len(),
+            area,
+            Point::new(x, y),
+        ) {
             let (_, _, path, is_dir) = items[idx].clone();
             if is_dir {
                 self.treemap = None;
@@ -5411,6 +5576,7 @@ impl App {
                 }
                 self.dup_view = None;
                 self.dup_plan = None;
+                self.dup_remove_set.clear();
                 self.dup_detect = None;
                 self.dup_confirm = false;
                 self.treemap = None;
@@ -5841,6 +6007,191 @@ mod shortcut_docs_tests {
                 "implemented shortcut {shortcut:?} is not documented \
                  in docs/USER_GUIDE.md"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod dup_remove_cache_tests {
+    use crate::App;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    #[test]
+    fn rebuild_dup_plan_refreshes_remove_cache() {
+        let mut app = App::new();
+        app.dup_view = Some(vec![crabby_core::DuplicateGroup {
+            size: 10,
+            sha256_hex: "00".into(),
+            paths: vec![
+                PathBuf::from("/a/x.bin"),
+                PathBuf::from("/b/x.bin"),
+                PathBuf::from("/c/x.bin"),
+            ],
+        }]);
+        app.rebuild_dup_plan();
+        let plan = app.dup_plan.as_ref().unwrap();
+        let expected: HashSet<PathBuf> = plan
+            .remove_set()
+            .into_iter()
+            .map(|p| p.to_path_buf())
+            .collect();
+        assert_eq!(expected.len(), 2);
+        assert_eq!(app.dup_remove_set, expected);
+        assert!(!app.dup_remove_set.contains(&plan.groups[0].keep));
+        // Rebuilding over an empty view empties the cache
+        // with the plan, never leaving stale trash markers.
+        app.dup_view = Some(Vec::new());
+        app.rebuild_dup_plan();
+        assert!(app.dup_plan.as_ref().unwrap().is_empty());
+        assert!(app.dup_remove_set.is_empty());
+    }
+
+    #[test]
+    fn chief0541_treemap_prefix_layout_matches_resumming_reference() {
+        use super::{treemap_find, treemap_layout, treemap_prefix};
+        use foundation::{Point, Rect};
+        // The pre-optimization layout, verbatim: re-sum the
+        // slice at every node, linear split scan.
+        fn reference(
+            items: &[(String, u64, PathBuf, bool)],
+            rect: Rect,
+            out: &mut Vec<(Rect, usize)>,
+            offset: usize,
+        ) {
+            if items.is_empty() || rect.width() < 4.0 || rect.height() < 4.0 {
+                return;
+            }
+            if items.len() == 1 {
+                out.push((rect, offset));
+                return;
+            }
+            let total: u64 = items.iter().map(|i| i.1).sum();
+            let (mut acc, mut split) = (0u64, 1usize);
+            for (i, item) in items.iter().enumerate() {
+                acc += item.1;
+                if acc * 2 >= total {
+                    split = (i + 1).min(items.len() - 1).max(1);
+                    break;
+                }
+            }
+            let first_total: u64 = items[..split].iter().map(|i| i.1).sum();
+            let frac = first_total as f32 / total.max(1) as f32;
+            if rect.width() >= rect.height() {
+                let w1 = rect.width() * frac;
+                reference(
+                    &items[..split],
+                    Rect::new(rect.left(), rect.top(), w1, rect.height()),
+                    out,
+                    offset,
+                );
+                reference(
+                    &items[split..],
+                    Rect::new(
+                        rect.left() + w1,
+                        rect.top(),
+                        rect.width() - w1,
+                        rect.height(),
+                    ),
+                    out,
+                    offset + split,
+                );
+            } else {
+                let h1 = rect.height() * frac;
+                reference(
+                    &items[..split],
+                    Rect::new(rect.left(), rect.top(), rect.width(), h1),
+                    out,
+                    offset,
+                );
+                reference(
+                    &items[split..],
+                    Rect::new(
+                        rect.left(),
+                        rect.top() + h1,
+                        rect.width(),
+                        rect.height() - h1,
+                    ),
+                    out,
+                    offset + split,
+                );
+            }
+        }
+        let tile_key = |tiles: &[(Rect, usize)]| {
+            tiles
+                .iter()
+                .map(|(r, i)| {
+                    (
+                        r.left().to_bits(),
+                        r.top().to_bits(),
+                        r.width().to_bits(),
+                        r.height().to_bits(),
+                        *i,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        // Skewed (split=1 repeatedly), equal, zero-size, and
+        // deterministic pseudo-random size sets.
+        let mut sets: Vec<Vec<u64>> = vec![
+            vec![1_000_000],
+            vec![1_000_000, 1, 1, 1, 1, 1, 1, 1],
+            vec![5, 5, 5, 5, 5],
+            vec![0, 0, 0, 0],
+            vec![0, 10, 0, 10, 0],
+            vec![u64::MAX / 4, u64::MAX / 4, 3],
+        ];
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for len in [2usize, 3, 17, 100, 1000] {
+            let mut sizes = Vec::new();
+            for _ in 0..len {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                sizes.push((state >> 33) % 10_000);
+            }
+            sizes.sort_by(|a, b| b.cmp(a));
+            sets.push(sizes);
+        }
+        for sizes in sets {
+            let items: Vec<(String, u64, PathBuf, bool)> = sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &size)| {
+                    (
+                        format!("f{i}"),
+                        size,
+                        PathBuf::from(format!("/f{i}")),
+                        false,
+                    )
+                })
+                .collect();
+            for area in [
+                Rect::new(0.0, 0.0, 800.0, 600.0),
+                Rect::new(10.0, 20.0, 300.0, 900.0),
+            ] {
+                let mut expected = Vec::new();
+                reference(&items, area, &mut expected, 0);
+                let prefix = treemap_prefix(&items);
+                let mut actual = Vec::new();
+                treemap_layout(&prefix, 0, items.len(), area, &mut actual);
+                assert_eq!(tile_key(&actual), tile_key(&expected), "sizes {sizes:?}");
+                // Click lookup agrees with the tile containing
+                // each tile's center (where one exists).
+                for (tile, idx) in &actual {
+                    if tile.width() > 1.0 && tile.height() > 1.0 {
+                        let center = Point::new(
+                            tile.left() + tile.width() / 2.0,
+                            tile.top() + tile.height() / 2.0,
+                        );
+                        assert_eq!(
+                            treemap_find(&prefix, 0, items.len(), area, center),
+                            Some(*idx),
+                            "sizes {sizes:?} tile {idx}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

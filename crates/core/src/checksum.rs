@@ -69,6 +69,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::sha256::to_hex;
 
+/// ASCII-case-insensitive `ends_with` for the lowercase-ASCII
+/// suffixes below: exactly `name.to_ascii_lowercase()
+/// .ends_with(suffix)` without folding (allocating) the whole
+/// name. A suffix-length tail that is not a char boundary
+/// cannot equal an ASCII suffix, so it is simply false.
+fn ends_with_ascii_ci(name: &str, suffix: &str) -> bool {
+    name.len() >= suffix.len()
+        && name
+            .get(name.len() - suffix.len()..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+}
+
+/// `name` without an ASCII-case-insensitive `suffix`, if present.
+fn strip_suffix_ascii_ci<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+    ends_with_ascii_ci(name, suffix).then(|| &name[..name.len() - suffix.len()])
+}
+
 /// Conventional manifest file name written at a folder root.
 pub const MANIFEST_NAME: &str = "SHA256SUMS";
 /// Names probed, in order, when looking for a manifest in a
@@ -207,12 +224,23 @@ impl ChecksumAlg {
     /// `sfv`, ...), case-insensitive. `None` for anything else:
     /// callers refuse by name instead of guessing.
     pub fn from_tag(tag: &str) -> Option<ChecksumAlg> {
-        let normalized: String = tag
-            .chars()
-            .filter(|c| !matches!(c, '-' | '_' | ' '))
-            .collect::<String>()
-            .to_ascii_lowercase();
-        match normalized.as_str() {
+        // Normalized into a stack buffer: the longest accepted
+        // spelling is 10 bytes, anything longer (or non-ASCII,
+        // which ASCII folding leaves unmatched) is None without
+        // allocating a filtered + folded copy of hostile input.
+        let mut buf = [0u8; 10];
+        let mut len = 0usize;
+        for c in tag.chars() {
+            if matches!(c, '-' | '_' | ' ') {
+                continue;
+            }
+            if !c.is_ascii() || len == buf.len() {
+                return None;
+            }
+            buf[len] = (c as u8).to_ascii_lowercase();
+            len += 1;
+        }
+        match std::str::from_utf8(&buf[..len]).unwrap_or("") {
             "sha256" => Some(ChecksumAlg::Sha256),
             "sha512" => Some(ChecksumAlg::Sha512),
             "sha384" => Some(ChecksumAlg::Sha384),
@@ -254,7 +282,21 @@ impl ChecksumAlg {
     /// Algorithm named by a BSD tag (`SHA256`, `MD5`, ...),
     /// case-insensitive, dashes ignored.
     pub fn from_bsd_tag(tag: &str) -> Option<ChecksumAlg> {
-        match tag.to_ascii_uppercase().replace('-', "").as_str() {
+        // Same stack-buffer normalization as `from_tag`
+        // (uppercase, dashes dropped; longest spelling 10).
+        let mut buf = [0u8; 10];
+        let mut len = 0usize;
+        for c in tag.chars() {
+            if c == '-' {
+                continue;
+            }
+            if !c.is_ascii() || len == buf.len() {
+                return None;
+            }
+            buf[len] = (c as u8).to_ascii_uppercase();
+            len += 1;
+        }
+        match std::str::from_utf8(&buf[..len]).unwrap_or("") {
             "SHA256" => Some(ChecksumAlg::Sha256),
             "SHA512" => Some(ChecksumAlg::Sha512),
             "SHA384" => Some(ChecksumAlg::Sha384),
@@ -272,7 +314,6 @@ impl ChecksumAlg {
     /// Algorithm implied by a manifest file name extension
     /// (`*.md5`, `*.sha256sum`, `*.sfv`, ...), if any.
     pub fn from_manifest_name(name: &str) -> Option<ChecksumAlg> {
-        let lower = name.to_ascii_lowercase();
         for (suffix, alg) in [
             (".sha256sum", ChecksumAlg::Sha256),
             (".sha256", ChecksumAlg::Sha256),
@@ -300,28 +341,52 @@ impl ChecksumAlg {
             (".md5", ChecksumAlg::Md5),
             (".sfv", ChecksumAlg::Crc32),
         ] {
-            if lower.ends_with(suffix) {
+            if ends_with_ascii_ci(name, suffix) {
                 return Some(alg);
             }
         }
         // Conventional whole-folder names carry it in the stem.
-        let stem = lower.strip_suffix(".txt").unwrap_or(&lower);
-        match stem {
-            "sha256sums" | "sha256sum" => Some(ChecksumAlg::Sha256),
-            "sha512sums" | "sha512sum" => Some(ChecksumAlg::Sha512),
-            "sha384sums" | "sha384sum" => Some(ChecksumAlg::Sha384),
-            "sha224sums" | "sha224sum" => Some(ChecksumAlg::Sha224),
+        let stem = strip_suffix_ascii_ci(name, ".txt").unwrap_or(name);
+        let is = |patterns: &[&str]| patterns.iter().any(|p| stem.eq_ignore_ascii_case(p));
+        if is(&["sha256sums", "sha256sum"]) {
+            Some(ChecksumAlg::Sha256)
+        } else if is(&["sha512sums", "sha512sum"]) {
+            Some(ChecksumAlg::Sha512)
+        } else if is(&["sha384sums", "sha384sum"]) {
+            Some(ChecksumAlg::Sha384)
+        } else if is(&["sha224sums", "sha224sum"]) {
+            Some(ChecksumAlg::Sha224)
+        } else if is(&[
             // GNU b2sum's conventional names. Bare "blake2sums"
             // is BLAKE2b-512 in the wild (b2sum default); the
             // s-variant always spells out its 256.
-            "b2sums" | "b2sum" | "blake2sums" | "blake2sum" | "blake2b512sums"
-            | "blake2b512sum" | "blake2bsums" | "blake2bsum" => Some(ChecksumAlg::Blake2b512),
-            "blake2s256sums" | "blake2s256sum" | "blake2ssums" | "blake2ssum" | "b2ssums"
-            | "b2ssum" => Some(ChecksumAlg::Blake2s256),
-            "sha1sums" | "sha1sum" => Some(ChecksumAlg::Sha1),
-            "md5sums" | "md5sum" => Some(ChecksumAlg::Md5),
-            "crc32sums" => Some(ChecksumAlg::Crc32),
-            _ => None,
+            "b2sums",
+            "b2sum",
+            "blake2sums",
+            "blake2sum",
+            "blake2b512sums",
+            "blake2b512sum",
+            "blake2bsums",
+            "blake2bsum",
+        ]) {
+            Some(ChecksumAlg::Blake2b512)
+        } else if is(&[
+            "blake2s256sums",
+            "blake2s256sum",
+            "blake2ssums",
+            "blake2ssum",
+            "b2ssums",
+            "b2ssum",
+        ]) {
+            Some(ChecksumAlg::Blake2s256)
+        } else if is(&["sha1sums", "sha1sum"]) {
+            Some(ChecksumAlg::Sha1)
+        } else if is(&["md5sums", "md5sum"]) {
+            Some(ChecksumAlg::Md5)
+        } else if is(&["crc32sums"]) {
+            Some(ChecksumAlg::Crc32)
+        } else {
+            None
         }
     }
 
@@ -376,7 +441,13 @@ impl ManifestEntry {
     pub fn new(algorithm: ChecksumAlg, digest_hex: String, path: String) -> ManifestEntry {
         ManifestEntry {
             algorithm,
-            digest_hex: digest_hex.to_ascii_lowercase(),
+            // Reuse the allocation when already lowercase
+            // (the common case: our own hex output).
+            digest_hex: if digest_hex.bytes().any(|b| b.is_ascii_uppercase()) {
+                digest_hex.to_ascii_lowercase()
+            } else {
+                digest_hex
+            },
             path,
         }
     }
@@ -450,7 +521,7 @@ fn hash_file_alg_capped(
         ChecksumAlg::Md5 => Hasher::Md5(crate::smb::Md5::new()),
         ChecksumAlg::Crc32 => Hasher::Crc32(0xFFFF_FFFF),
     };
-    let mut file = std::fs::File::open(path)?;
+    let mut file = foundation::fs::open_regular_nonblocking(path, true)?;
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
     loop {
@@ -933,12 +1004,17 @@ pub fn create_manifest(
 /// (`B2SUMS`, `*.b2`, ...) -- exactly like GNU `b2sum -c`,
 /// which knows its algorithm from the tool, not the line.
 pub fn format_manifest(entries: &[ManifestEntry]) -> String {
-    let mut out = String::new();
+    let capacity = entries.iter().fold(0usize, |acc, e| {
+        acc.saturating_add(e.path.len())
+            .saturating_add(e.digest_hex.len())
+            .saturating_add(4)
+    });
+    let mut out = String::with_capacity(capacity);
     for entry in entries {
         if entry.algorithm == ChecksumAlg::Crc32 {
             out.push_str(&entry.path);
             out.push(' ');
-            out.push_str(&entry.digest_hex.to_ascii_uppercase());
+            out.extend(entry.digest_hex.chars().map(|c| c.to_ascii_uppercase()));
             out.push('\n');
             continue;
         }
@@ -1018,6 +1094,16 @@ fn normalize_escaped_path(raw_path: &str) -> Result<String, String> {
     {
         return Err("path contains a control character".to_string());
     }
+    // Fast path: nothing to drop or refuse, so the joined
+    // form is the string already owned.
+    if unescaped.split('/').all(|part| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && !part.split('\\').any(is_windows_dot_space_component)
+    }) {
+        return Ok(unescaped);
+    }
     let mut parts: Vec<&str> = Vec::new();
     for part in unescaped.split('/') {
         match part {
@@ -1058,6 +1144,14 @@ fn normalize_manifest_path(raw: &str) -> Result<String, String> {
     }
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         return Err("absolute path not allowed".to_string());
+    }
+    // Fast path: already in normalized `/` form.
+    if !raw.contains('\\')
+        && raw
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && !is_windows_dot_space_component(part))
+    {
+        return Ok(raw.to_string());
     }
     let mut parts: Vec<&str> = Vec::new();
     for part in raw.split(['/', '\\']) {
@@ -1279,7 +1373,6 @@ fn parse_sfv_line(line: &str) -> Result<Option<ManifestEntry>, String> {
 /// whole-folder names (`checksums.sha256`, `SHA256SUMS`,
 /// `md5sums.txt`), whose stem names no single target.
 fn sidecar_target_name(manifest_name: &str) -> Option<String> {
-    let lower = manifest_name.to_ascii_lowercase();
     let stem = [
         ".sha256sum",
         ".sha512sum",
@@ -1308,19 +1401,30 @@ fn sidecar_target_name(manifest_name: &str) -> Option<String> {
         ".sfv",
     ]
     .iter()
-    .find_map(|suffix| {
-        lower
-            .strip_suffix(suffix)
-            .map(|_| &manifest_name[..manifest_name.len() - suffix.len()])
-    })?;
+    .find_map(|suffix| strip_suffix_ascii_ci(manifest_name, suffix))?;
     if stem.is_empty() {
         return None;
     }
-    match stem.to_ascii_lowercase().as_str() {
-        "checksums" | "checksum" | "sums" | "sha256sums" | "sha512sums" | "sha384sums"
-        | "sha224sums" | "b2sums" | "blake2sums" | "blake2b512sums" | "blake2s256sums"
-        | "sha1sums" | "md5sums" | "crc32sums" => None,
-        _ => Some(stem.to_string()),
+    const WHOLE_FOLDER: &[&str] = &[
+        "checksums",
+        "checksum",
+        "sums",
+        "sha256sums",
+        "sha512sums",
+        "sha384sums",
+        "sha224sums",
+        "b2sums",
+        "blake2sums",
+        "blake2b512sums",
+        "blake2s256sums",
+        "sha1sums",
+        "md5sums",
+        "crc32sums",
+    ];
+    if WHOLE_FOLDER.iter().any(|p| stem.eq_ignore_ascii_case(p)) {
+        None
+    } else {
+        Some(stem.to_string())
     }
 }
 
@@ -1424,9 +1528,27 @@ impl VerifyReport {
 
     /// Distinct algorithms present, strongest first.
     pub fn algorithms(&self) -> Vec<ChecksumAlg> {
+        // One pass over results into fixed slots (was a full
+        // rescan per algorithm); ALL order preserved.
+        let mut present = [false; ChecksumAlg::ALL.len()];
+        for result in &self.results {
+            let slot = match result.algorithm {
+                ChecksumAlg::Sha256 => 0,
+                ChecksumAlg::Sha512 => 1,
+                ChecksumAlg::Sha384 => 2,
+                ChecksumAlg::Blake2b512 => 3,
+                ChecksumAlg::Blake2s256 => 4,
+                ChecksumAlg::Sha224 => 5,
+                ChecksumAlg::Sha1 => 6,
+                ChecksumAlg::Md5 => 7,
+                ChecksumAlg::Crc32 => 8,
+            };
+            present[slot] = true;
+        }
         ChecksumAlg::ALL
             .into_iter()
-            .filter(|alg| self.results.iter().any(|r| r.algorithm == *alg))
+            .zip(present)
+            .filter_map(|(alg, seen)| seen.then_some(alg))
             .collect()
     }
 
@@ -1503,7 +1625,9 @@ fn verify_one(
     {
         return VerifyStatus::EscapesRoot;
     }
-    let mut full = root.to_path_buf();
+    let mut full =
+        PathBuf::with_capacity(root.as_os_str().len().saturating_add(entry.path.len() + 1));
+    full.push(root);
     for part in entry.path.split('/') {
         match part {
             "" | "." => {}
@@ -2903,5 +3027,94 @@ mod tests {
         ] {
             assert!(!is_root_manifest_name(name), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod chief1611_tests {
+    use super::*;
+
+    #[test]
+    fn tag_and_name_parsing_unchanged_for_case_and_hostile_input() {
+        assert_eq!(ChecksumAlg::from_tag("SHA-256"), Some(ChecksumAlg::Sha256));
+        assert_eq!(
+            ChecksumAlg::from_tag("blake2_b"),
+            Some(ChecksumAlg::Blake2b512)
+        );
+        assert_eq!(ChecksumAlg::from_tag("b2s"), Some(ChecksumAlg::Blake2s256));
+        assert_eq!(ChecksumAlg::from_tag(&"x".repeat(100_000)), None);
+        assert_eq!(ChecksumAlg::from_tag("sha256\u{00e9}"), None);
+        assert_eq!(
+            ChecksumAlg::from_bsd_tag("sha-512"),
+            Some(ChecksumAlg::Sha512)
+        );
+        assert_eq!(
+            ChecksumAlg::from_bsd_tag("BLAKE2S256"),
+            Some(ChecksumAlg::Blake2s256)
+        );
+        assert_eq!(ChecksumAlg::from_bsd_tag(&"A".repeat(100_000)), None);
+        assert_eq!(
+            ChecksumAlg::from_manifest_name("Release.ISO.SHA256"),
+            Some(ChecksumAlg::Sha256)
+        );
+        assert_eq!(
+            ChecksumAlg::from_manifest_name("SHA256SUMS.TXT"),
+            Some(ChecksumAlg::Sha256)
+        );
+        assert_eq!(
+            ChecksumAlg::from_manifest_name("checksums.B2"),
+            Some(ChecksumAlg::Blake2b512)
+        );
+        assert_eq!(ChecksumAlg::from_manifest_name("notes.txt"), None);
+        // Bare-digest sidecar still names its target by stem.
+        let digest = "ab".repeat(32);
+        let parse = parse_manifest_named(&digest, Some("Ubuntu.ISO.SHA256"));
+        assert_eq!(parse.entries.len(), 1);
+        assert_eq!(parse.entries[0].path, "Ubuntu.ISO");
+        let parse = parse_manifest_named(&digest, Some("SHA256SUMS"));
+        assert_eq!(parse.entries.len(), 0);
+        assert_eq!(parse.errors.len(), 1);
+    }
+
+    #[test]
+    fn format_and_algorithms_unchanged() {
+        let entries = vec![
+            ManifestEntry::new(ChecksumAlg::Crc32, "deadbeef".into(), "a.bin".into()),
+            ManifestEntry::new(ChecksumAlg::Sha256, "AB".repeat(32), "sub/b.txt".into()),
+        ];
+        assert_eq!(entries[1].digest_hex, "ab".repeat(32));
+        let text = format_manifest(&entries);
+        assert_eq!(
+            text,
+            format!("a.bin DEADBEEF\n{} *sub/b.txt\n", "ab".repeat(32))
+        );
+        let report = VerifyReport {
+            results: vec![
+                VerifyEntry {
+                    path: "a".into(),
+                    algorithm: ChecksumAlg::Md5,
+                    status: VerifyStatus::Ok,
+                },
+                VerifyEntry {
+                    path: "b".into(),
+                    algorithm: ChecksumAlg::Sha256,
+                    status: VerifyStatus::Ok,
+                },
+                VerifyEntry {
+                    path: "c".into(),
+                    algorithm: ChecksumAlg::Md5,
+                    status: VerifyStatus::Ok,
+                },
+            ],
+            cancelled: false,
+        };
+        assert_eq!(report.algorithms(), [ChecksumAlg::Sha256, ChecksumAlg::Md5]);
+        // Normalized and separator-spelled paths agree.
+        let hex = "cd".repeat(32);
+        let parse = parse_manifest(&format!(
+            "{hex} *sub/./a.txt\n{hex} *sub\\\\b.txt\n{hex} *plain.txt\n"
+        ));
+        let paths: Vec<&str> = parse.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["sub/a.txt", "sub/b.txt", "plain.txt"]);
     }
 }

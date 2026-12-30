@@ -84,11 +84,7 @@ pub const MAX_BOOLEAN_POINTS: usize = 4_096;
 pub const MAX_COORD_18: f32 = 1.0e6;
 
 fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        fallback
-    }
+    foundation::text::finite_clamp(v, lo, hi, fallback)
 }
 
 /// Checked product of work factors against [`MAX_LEAP18_WORK`].
@@ -115,12 +111,7 @@ fn valid_canvas(canvas: &Canvas) -> Option<(usize, usize)> {
 }
 
 fn channels(color: u32) -> (u8, u8, u8, u8) {
-    (
-        (color >> 24) as u8,
-        (color >> 16) as u8,
-        (color >> 8) as u8,
-        color as u8,
-    )
+    foundation::text::argb_channels(color)
 }
 
 fn argb(a: u8, r: f64, g: f64, b: f64) -> u32 {

@@ -178,22 +178,28 @@ pub fn sanitize_query(raw: &str) -> SanitizedQuery {
     // cap, so without this a megabyte of bidi marks is
     // walked whole).
     let mut scanned = 0usize;
+    // Track the cleaned length incrementally: recounting
+    // `cleaned.chars()` per input char made sanitising
+    // quadratic in the (bounded) scan.
+    let mut cleaned_chars = 0usize;
     for c in raw.chars() {
         scanned += 1;
         if scanned > MAX_FED_QUERY_CHARS * 4 + 1_024 {
             truncated = true;
             break;
         }
-        if cleaned.chars().count() >= MAX_FED_QUERY_CHARS {
+        if cleaned_chars >= MAX_FED_QUERY_CHARS {
             truncated = true;
             break;
         }
         if c.is_whitespace() {
             cleaned.push(' ');
+            cleaned_chars += 1;
         } else if is_stripped(c) {
             stripped += 1;
         } else {
             cleaned.push(c);
+            cleaned_chars += 1;
         }
     }
     let mut tokens: Vec<String> = Vec::new();
@@ -417,14 +423,15 @@ impl Tier {
     }
 }
 
-fn is_subsequence(needle: &[char], hay: &[char]) -> bool {
-    let mut it = hay.iter();
-    needle.iter().all(|n| it.by_ref().any(|h| h == n))
-}
-
-/// Tier at which one folded token matches a candidate, or
-/// `None`. Title matches outrank keyword/subtitle matches.
-fn token_tier(tok: &str, title_f: &str, keywords_f: &[String], subtitle_f: &str) -> Option<Tier> {
+/// Tier at which one folded token matches the folded
+/// title alone, or `None` when only a keyword/subtitle
+/// could still match it. Split from the keyword check so
+/// callers fold keywords/subtitle lazily: most candidates
+/// settle on the title, yet every non-exact candidate
+/// used to pay both folds up front. The subsequence scan
+/// streams chars instead of collecting two `Vec<char>`s
+/// per token per candidate.
+fn token_title_tier(tok: &str, title_f: &str) -> Option<Tier> {
     if title_f == tok {
         return Some(Tier::Exact);
     }
@@ -440,13 +447,11 @@ fn token_tier(tok: &str, title_f: &str, keywords_f: &[String], subtitle_f: &str)
     if title_f.contains(tok) {
         return Some(Tier::Substring);
     }
-    let tok_chars: Vec<char> = tok.chars().collect();
-    let title_chars: Vec<char> = title_f.chars().collect();
-    if tok_chars.len() >= 2 && is_subsequence(&tok_chars, &title_chars) {
-        return Some(Tier::Fuzzy);
-    }
-    if keywords_f.iter().any(|k| k.contains(tok)) || subtitle_f.contains(tok) {
-        return Some(Tier::Keyword);
+    if tok.chars().nth(1).is_some() {
+        let mut hay = title_f.chars();
+        if tok.chars().all(|n| hay.by_ref().any(|h| h == n)) {
+            return Some(Tier::Fuzzy);
+        }
     }
     None
 }
@@ -580,54 +585,102 @@ struct Scored {
     dedup_key: Option<String>,
 }
 
-/// Tier at which a candidate matches the query, with its
-/// sanitised title/subtitle and folded title, or `None` for
-/// no match / unusable title. Used for visible candidates
-/// and to decide whether a suppressed candidate counts at
-/// all (only query-matching suppressed items are counted).
+/// What one candidate amounts to for one query, decided
+/// in a single pass. The caller used to re-derive the
+/// invalid case from a bare `None` -- re-running
+/// `valid_id` and re-sanitising (allocating) the title
+/// for every non-matching visible candidate, plus a
+/// `valid_id` re-check on the match path that could
+/// never fire -- so the verdict now carries the answer.
+enum CandidateVerdict {
+    /// Matches at this tier, with sanitised title/subtitle
+    /// and folded title. The folded subtitle rides along
+    /// when matching already paid for it, so the caller
+    /// does not fold it a second time for dedup; `None`
+    /// means it was never needed.
+    Match(Tier, String, String, String, Option<String>),
+    /// Valid id and title, but no match (or not a browse
+    /// row): never counted anywhere.
+    NoMatch,
+    /// Invalid id or unusable title: counted as
+    /// `invalid_skipped` when the candidate is visible.
+    Invalid,
+    /// A query token folds away entirely, so nothing can
+    /// match and validity was never examined (examining
+    /// it for private/suppressed candidates would be new
+    /// work on a degenerate query): the caller checks
+    /// validity once, only for visible candidates, as it
+    /// always did on this path.
+    EmptyFold,
+}
+
+/// Tier at which a candidate matches the query. Used for
+/// visible candidates and to decide whether a suppressed
+/// candidate counts at all (only query-matching
+/// suppressed items are counted).
 fn candidate_tier(
     cand: &Candidate,
     browse: bool,
     has_empty_fold: bool,
     query_fold: &str,
     tokens_fold: &[String],
-) -> Option<(Tier, String, String, String)> {
-    if has_empty_fold || !valid_id(&cand.id) {
-        return None;
+) -> CandidateVerdict {
+    if has_empty_fold {
+        return CandidateVerdict::EmptyFold;
     }
-    let title = sanitize_label(&cand.title, MAX_FED_LABEL_CHARS)?;
+    if !valid_id(&cand.id) {
+        return CandidateVerdict::Invalid;
+    }
+    let Some(title) = sanitize_label(&cand.title, MAX_FED_LABEL_CHARS) else {
+        return CandidateVerdict::Invalid;
+    };
     let subtitle = sanitize_label(&cand.subtitle, MAX_FED_LABEL_CHARS).unwrap_or_default();
     let title_f = fold(&title);
+    let mut subtitle_f: Option<String> = None;
     let tier = if browse {
         // Start home: pinned items and recents only.
         if cand.pinned || cand.source == Source::Recent {
             Tier::Browse
         } else {
-            return None;
+            return CandidateVerdict::NoMatch;
         }
     } else if title_f == query_fold {
         Tier::Exact
     } else if title_f.starts_with(query_fold) && tokens_fold.len() == 1 {
         Tier::Prefix
     } else {
-        let keywords_f: Vec<String> = cand
-            .keywords
-            .iter()
-            .take(MAX_KEYWORDS)
-            .filter_map(|k| sanitize_label(k, MAX_FED_LABEL_CHARS))
-            .map(|k| fold(&k))
-            .collect();
-        let subtitle_f = fold(&subtitle);
+        // Keywords/subtitle fold lazily, once, only when a
+        // token misses the title entirely: title-settled
+        // candidates never pay for either fold.
+        let mut keywords_f: Option<Vec<String>> = None;
         let mut worst: Option<Tier> = None;
         for tok in tokens_fold {
-            match token_tier(tok, &title_f, &keywords_f, &subtitle_f) {
-                Some(t) => worst = Some(worst.map_or(t, |w: Tier| w.min(t))),
-                None => return None,
-            }
+            let tier = match token_title_tier(tok, &title_f) {
+                Some(t) => t,
+                None => {
+                    let keywords_f = keywords_f.get_or_insert_with(|| {
+                        cand.keywords
+                            .iter()
+                            .take(MAX_KEYWORDS)
+                            .filter_map(|k| sanitize_label(k, MAX_FED_LABEL_CHARS))
+                            .map(|k| fold(&k))
+                            .collect()
+                    });
+                    let subtitle_f = subtitle_f.get_or_insert_with(|| fold(&subtitle));
+                    if keywords_f.iter().any(|k| k.contains(tok.as_str()))
+                        || subtitle_f.contains(tok.as_str())
+                    {
+                        Tier::Keyword
+                    } else {
+                        return CandidateVerdict::NoMatch;
+                    }
+                }
+            };
+            worst = Some(worst.map_or(tier, |w: Tier| w.min(tier)));
         }
         worst.unwrap_or(Tier::Keyword)
     };
-    Some((tier, title, subtitle, title_f))
+    CandidateVerdict::Match(tier, title, subtitle, title_f, subtitle_f)
 }
 
 /// Build the federation plan. Deterministic: same inputs,
@@ -643,11 +696,14 @@ pub fn plan_federation(
     let query = sanitize_query(raw_query);
     let caps = caps.clamped();
     let browse = query.tokens.is_empty();
+    // Fold each token once: the empty-fold check reads the
+    // same folds the matcher uses (it used to fold every
+    // token a second time just to test emptiness).
+    let tokens_fold: Vec<String> = query.tokens.iter().map(|t| fold(t)).collect();
     // A token that folds away entirely (combining marks only)
     // is not a prefix of everything: it matches nothing.
-    let has_empty_fold = query.tokens.iter().any(|t| fold(t).is_empty());
+    let has_empty_fold = tokens_fold.iter().any(|t| t.is_empty());
     let query_fold = fold(&query.text);
-    let tokens_fold: Vec<String> = query.tokens.iter().map(|t| fold(t)).collect();
 
     let mut scored: Vec<Scored> = Vec::new();
     let mut invalid_skipped = 0usize;
@@ -666,19 +722,35 @@ pub fn plan_federation(
         // opted-out candidates are counted only when they
         // would have matched this query, so the counts never
         // leak how many such items exist in total.
-        let Some((tier, title, subtitle, title_f)) =
-            candidate_tier(cand, browse, has_empty_fold, &query_fold, &tokens_fold)
-        else {
-            if !cand.private && policy.suppression(cand.source).is_none() {
-                // Only visible candidates count as invalid;
-                // a withheld item's shape is not reported.
-                if !valid_id(&cand.id) || sanitize_label(&cand.title, MAX_FED_LABEL_CHARS).is_none()
-                {
-                    invalid_skipped += 1;
+        let (tier, title, subtitle, title_f, subtitle_f) =
+            match candidate_tier(cand, browse, has_empty_fold, &query_fold, &tokens_fold) {
+                CandidateVerdict::Match(tier, title, subtitle, title_f, subtitle_f) => {
+                    (tier, title, subtitle, title_f, subtitle_f)
                 }
-            }
-            continue;
-        };
+                CandidateVerdict::NoMatch => continue,
+                CandidateVerdict::Invalid => {
+                    // Only visible candidates count as
+                    // invalid; a withheld item's shape is
+                    // not reported.
+                    if !cand.private && policy.suppression(cand.source).is_none() {
+                        invalid_skipped += 1;
+                    }
+                    continue;
+                }
+                CandidateVerdict::EmptyFold => {
+                    // Validity was not examined above; check
+                    // it once here, visible candidates only,
+                    // exactly as the old re-check did.
+                    if !cand.private
+                        && policy.suppression(cand.source).is_none()
+                        && (!valid_id(&cand.id)
+                            || sanitize_label(&cand.title, MAX_FED_LABEL_CHARS).is_none())
+                    {
+                        invalid_skipped += 1;
+                    }
+                    continue;
+                }
+            };
         if cand.private {
             suppressed_private += 1;
             continue;
@@ -687,10 +759,8 @@ pub fn plan_federation(
             suppressed_by_policy += 1;
             continue;
         }
-        if !valid_id(&cand.id) {
-            invalid_skipped += 1;
-            continue;
-        }
+        // No valid_id re-check here: a Match verdict already
+        // established it, so the old check could never fire.
         seen_per_source[cand.source.index()] += 1;
         if seen_per_source[cand.source.index()] > MAX_CANDIDATES_PER_SOURCE {
             truncated_candidates += 1;
@@ -725,7 +795,10 @@ pub fn plan_federation(
                 accessibility_label: String::new(),
             },
             title_fold: title_f,
-            subtitle_fold: fold(&subtitle),
+            // Reuse the matching fold when it was paid for;
+            // browse/exact/prefix/title-only matches fold
+            // here, once, as they always did.
+            subtitle_fold: subtitle_f.unwrap_or_else(|| fold(&subtitle)),
             dedup_key: cand.dedup_key.as_deref().and_then(|k| {
                 sanitize_label(k, MAX_FED_ID_CHARS).map(|clean| {
                     let folded = fold(&clean);
@@ -1801,5 +1874,290 @@ mod hardening_tests {
             .keywords
             .iter()
             .all(|k| k.chars().count() <= MAX_FED_LABEL_CHARS * 4));
+    }
+}
+
+#[cfg(test)]
+mod chief1241_lane2_tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_372_330;
+
+    fn plan(q: &str, cands: &[Candidate]) -> FederationPlan {
+        plan_federation(q, cands, &PrivacyPolicy::default(), Caps::default(), NOW)
+    }
+
+    #[test]
+    fn sanitize_query_caps_unchanged_on_hostile_input() {
+        // Incremental length tracking must keep the exact
+        // caps: 256 cleaned chars, stripped chars free,
+        // scan bound past that.
+        let q = sanitize_query(&"a".repeat(10_000));
+        // Cleaned cap is MAX_FED_QUERY_CHARS; the joined
+        // text then shows the per-token cap.
+        assert_eq!(q.text.chars().count(), MAX_FED_TOKEN_CHARS);
+        assert!(q.truncated);
+        // Stripped marks do not advance the length cap.
+        let q = sanitize_query(&format!("{}term", "\u{202e}".repeat(100)));
+        assert_eq!(q.text, "term");
+        assert_eq!(q.stripped, 100);
+        assert!(!q.truncated);
+        // A megabyte of stripped marks hits the scan bound.
+        let q = sanitize_query(&"\u{202e}".repeat(100_000));
+        assert!(q.truncated);
+        assert!(q.text.is_empty());
+        // Whitespace folds to spaces and counts toward
+        // the cleaned cap, so the trailing token is cut.
+        let q = sanitize_query(&format!("{}\tx", " ".repeat(300)));
+        assert!(q.truncated);
+        assert!(q.text.is_empty());
+    }
+
+    #[test]
+    fn lazy_keyword_subtitle_fold_keeps_tiers() {
+        // Title-settled, keyword-only, subtitle-only, and
+        // fuzzy candidates keep their tiers now that
+        // keywords/subtitle fold only on a title miss;
+        // multi-token worst-tier still applies.
+        let mut kw = Candidate::new(Source::Apps, "kw", "Zebra");
+        kw.keywords = vec!["terminal".into()];
+        let mut sub = Candidate::new(Source::Apps, "sub", "Zebra Two");
+        sub.subtitle = "open terminal here".into();
+        let cands = vec![
+            kw,
+            sub,
+            Candidate::new(Source::Apps, "fuzzy", "Text Editor Mini"),
+            Candidate::new(Source::Apps, "title", "Terminal"),
+            Candidate::new(Source::Apps, "none", "Banana"),
+        ];
+        let p = plan("terminal", &cands);
+        let tier_of = |id: &str| p.flat.iter().find(|r| r.id == id).map(|r| r.tier);
+        assert_eq!(tier_of("title"), Some(Tier::Exact));
+        assert_eq!(tier_of("kw"), Some(Tier::Keyword));
+        assert_eq!(tier_of("sub"), Some(Tier::Keyword));
+        assert_eq!(tier_of("none"), None);
+        // Fuzzy subsequence (streaming, no Vec<char>) and
+        // its two-char minimum are unchanged.
+        let p = plan("tem", &cands);
+        assert!(p
+            .flat
+            .iter()
+            .any(|r| r.id == "fuzzy" && r.tier == Tier::Fuzzy));
+        let p = plan("t", &cands);
+        assert!(!p.flat.iter().any(|r| r.tier == Tier::Fuzzy));
+        // Second token only in keywords: worst tier wins.
+        let mut both = Candidate::new(Source::Apps, "both", "Terminal");
+        both.keywords = vec!["settings".into()];
+        let p = plan("terminal settings", &[both]);
+        assert_eq!(p.flat.len(), 1);
+        assert_eq!(p.flat[0].tier, Tier::Keyword);
+        // A token folding away entirely still matches
+        // nothing (empty-fold check on the shared folds).
+        let p = plan("\u{301}", &cands);
+        assert!(p.flat.is_empty());
+    }
+
+    #[test]
+    fn large_candidate_set_plans_identically() {
+        // Candidate-cap scale: dedup/order/counts stable
+        // with the fold-once path.
+        let cands: Vec<Candidate> = (0..MAX_FED_CANDIDATES)
+            .map(|i| {
+                let mut c =
+                    Candidate::new(Source::Files, format!("file:{i}"), format!("Report {i}"));
+                c.subtitle = "quarterly report".into();
+                c.keywords = vec!["report".into(), "quarterly".into()];
+                c
+            })
+            .collect();
+        let p = plan("report", &cands);
+        assert!(!p.flat.is_empty());
+        assert!(p.flat.iter().all(|r| r.tier == Tier::Prefix));
+        let p2 = plan("report quarterly", &cands);
+        assert!(!p2.flat.is_empty());
+        assert!(p2.flat.iter().all(|r| r.tier == Tier::Keyword));
+    }
+}
+
+#[cfg(test)]
+mod chief1341_lane2_tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_372_330;
+
+    fn cand(source: Source, id: &str, title: &str) -> Candidate {
+        Candidate::new(source, id, title)
+    }
+
+    fn plan(q: &str, cands: &[Candidate]) -> FederationPlan {
+        plan_federation(q, cands, &PrivacyPolicy::default(), Caps::default(), NOW)
+    }
+
+    #[test]
+    fn invalid_counting_decided_once_per_candidate() {
+        // Visible invalid id / unusable title count;
+        // visible valid non-matches do not; a withheld
+        // (private or suppressed) invalid candidate is
+        // neither invalid-counted nor suppression-counted,
+        // because it never matched.
+        let mut private_invalid = cand(Source::Files, "bad\nid", "Terminal");
+        private_invalid.private = true;
+        let mut private_match = cand(Source::Files, "secret", "Terminal");
+        private_match.private = true;
+        let p = plan(
+            "terminal",
+            &[
+                cand(Source::Apps, "bad\nid", "Terminal"),
+                cand(Source::Apps, "empty-title", "\u{200b}\u{feff}"),
+                cand(Source::Apps, "valid-nomatch", "Calculator"),
+                cand(Source::Apps, "valid-match", "Terminal"),
+                private_invalid,
+                private_match,
+            ],
+        );
+        assert_eq!(p.invalid_skipped, 2);
+        assert_eq!(p.suppressed_private, 1);
+        assert_eq!(p.flat.len(), 1);
+        assert_eq!(p.flat[0].id, "valid-match");
+
+        // Suppressed source: invalid shape stays unreported.
+        let policy = PrivacyPolicy::default().disable(Source::Files);
+        let p = plan_federation(
+            "terminal",
+            &[
+                cand(Source::Files, "bad\nid", "Terminal"),
+                cand(Source::Files, "ok", "Terminal"),
+            ],
+            &policy,
+            Caps::default(),
+            NOW,
+        );
+        assert_eq!(p.invalid_skipped, 0);
+        assert_eq!(p.suppressed_by_policy, 1);
+        assert!(p.flat.is_empty());
+
+        // Browse: an invalid pinned row counts invalid; a
+        // valid non-browse row is a plain no-match.
+        let mut pinned_invalid = cand(Source::Apps, "bad\nid", "Files");
+        pinned_invalid.pinned = true;
+        let p = plan(
+            "",
+            &[pinned_invalid, cand(Source::Apps, "plain", "Calculator")],
+        );
+        assert_eq!(p.invalid_skipped, 1);
+        assert!(p.flat.is_empty());
+    }
+
+    #[test]
+    fn empty_fold_query_still_counts_visible_invalid_only() {
+        // A combining-mark-only token folds away: nothing
+        // matches, but visible invalid candidates still
+        // count exactly as the old re-check counted them,
+        // and withheld ones still do not.
+        let mut private_invalid = cand(Source::Files, "bad\nid", "Terminal");
+        private_invalid.private = true;
+        let p = plan(
+            "\u{301}",
+            &[
+                cand(Source::Apps, "bad\nid", "Terminal"),
+                cand(Source::Apps, "empty-title", "\u{200b}\u{feff}"),
+                cand(Source::Apps, "valid", "Terminal"),
+                private_invalid,
+            ],
+        );
+        assert_eq!(p.invalid_skipped, 2);
+        assert_eq!(p.suppressed_private, 0);
+        assert!(p.flat.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod chief2141_lane3_tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_372_330;
+
+    fn cand(source: Source, id: &str, subtitle: &str) -> Candidate {
+        let mut c = Candidate::new(source, id, "Terminal");
+        c.subtitle = subtitle.into();
+        c
+    }
+    fn plan(cands: &[Candidate]) -> FederationPlan {
+        plan_federation(
+            "terminal",
+            cands,
+            &PrivacyPolicy::default(),
+            Caps::default(),
+            NOW,
+        )
+    }
+    fn ids(p: &FederationPlan) -> Vec<&str> {
+        p.flat.iter().map(|r| r.id.as_str()).collect()
+    }
+
+    #[test]
+    fn dedup_survivor_is_first_kept_across_all_predicates() {
+        // Key points at kept[0]; id and title+subtitle point
+        // at kept[1]. The first kept row survives.
+        let mut a = cand(Source::Apps, "a", "one");
+        a.pinned = true;
+        a.dedup_key = Some("k1".into());
+        let mut b = cand(Source::Files, "b", "two");
+        b.pinned = true;
+        let mut x = cand(Source::Settings, "b", "two");
+        x.dedup_key = Some("k1".into());
+        let p = plan(&[x, b, a]);
+        assert_eq!(ids(&p), ["a", "b"]);
+        assert_eq!(p.duplicates_removed, 1);
+        assert_eq!(p.flat[0].merged_sources, [Source::Settings]);
+        assert!(p.flat[1].merged_sources.is_empty());
+
+        // Reverse: key points at kept[1]; id and
+        // title+subtitle point at kept[0]. Still kept[0]:
+        // survivor choice is by kept order, not by which
+        // predicate is checked first.
+        let mut a = cand(Source::Apps, "a", "one");
+        a.pinned = true;
+        a.dedup_key = Some("other".into());
+        let mut b = cand(Source::Files, "b", "two");
+        b.pinned = true;
+        b.dedup_key = Some("k1".into());
+        let mut x = cand(Source::Settings, "a", "one");
+        x.dedup_key = Some("k1".into());
+        let p = plan(&[x, b, a]);
+        assert_eq!(ids(&p), ["a", "b"]);
+        assert_eq!(p.duplicates_removed, 1);
+        assert_eq!(p.flat[0].merged_sources, [Source::Settings]);
+        assert!(p.flat[1].merged_sources.is_empty());
+    }
+
+    #[test]
+    fn dedup_recent_title_both_directions_and_empty_subtitle() {
+        // Recent kept first, canonical row merges into it.
+        let mut recent = cand(Source::Recent, "r", "");
+        recent.pinned = true;
+        let p = plan(&[cand(Source::Apps, "a", ""), recent]);
+        assert_eq!(ids(&p), ["r"]);
+        assert_eq!(p.flat[0].merged_sources, [Source::Apps]);
+
+        // Canonical kept first, Recent merges into it.
+        let mut app = cand(Source::Apps, "a", "");
+        app.pinned = true;
+        let p = plan(&[cand(Source::Recent, "r", ""), app]);
+        assert_eq!(ids(&p), ["a"]);
+        assert_eq!(p.flat[0].merged_sources, [Source::Recent]);
+
+        // Two Recent rows with the same title collapse.
+        let mut recent = cand(Source::Recent, "r1", "");
+        recent.pinned = true;
+        let p = plan(&[cand(Source::Recent, "r2", ""), recent]);
+        assert_eq!(ids(&p), ["r1"]);
+        assert_eq!(p.duplicates_removed, 1);
+
+        // Same title with an empty subtitle is not a
+        // title+subtitle duplicate: both non-Recent rows stay.
+        let p = plan(&[cand(Source::Files, "f", ""), cand(Source::Apps, "a", "")]);
+        assert_eq!(ids(&p), ["a", "f"]);
+        assert_eq!(p.duplicates_removed, 0);
     }
 }

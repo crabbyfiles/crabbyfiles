@@ -19,7 +19,7 @@ use crate::{Disk, DiskKind, DiskSnapshot, Health, Partition, Usage, Volume};
 
 // ---------- Windows model (pure builder, fixture-tested) ----------
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct WindowsVolume {
     /// Drive letter with colon, e.g. "C:".
     pub letter: String,
@@ -30,6 +30,106 @@ pub struct WindowsVolume {
     pub drive_type: u32,
     pub usage: Option<Usage>,
     pub serial: Option<u32>,
+    /// OS-reported read-only volume state (`FILE_READ_ONLY_VOLUME`
+    /// from `GetVolumeInformationW`): `Some(true)` read-only,
+    /// `Some(false)` writable, `None` unmeasured. Drive type
+    /// alone never proves writable (write-protected removable
+    /// media is still type 2).
+    pub read_only: Option<bool>,
+}
+
+/// A free-text field that is itself a bare secret key word
+/// (`password`, `--token`, `secret:`): on its own it is not
+/// credential material, but it turns a credential-shaped
+/// sibling field into its value when the two are stored /
+/// printed together.
+fn bare_secret_field(s: &str) -> bool {
+    // Multiword fields arm like single tokens (Remy
+    // #2525): `my password` beside a plain sibling.
+    crate::bare_key_field(s)
+}
+
+/// Whether a sibling free-text field is judged beside a
+/// bare secret key: plain values count (Remy #2523),
+/// judged by the shared generic plain judgement, so
+/// `plainsecret` / `NTFS` / `/Volumes/Data` beside a
+/// `password` label are its apparent value, while prose
+/// values (`menu`) and validated shapes stand. Without a
+/// bare-key sibling nothing here condemns a field:
+/// `My Passport` / `NTFS` is untouched.
+fn credential_sibling_field(s: &str) -> bool {
+    crate::plain_sibling_value_judged(s)
+}
+
+/// Cross-field redaction for storage/snapshot construction:
+/// when one free-text field is a bare secret key word, a
+/// plain-judged sibling is stored as `[redacted]` rather than
+/// as the key's apparent value. Innocent pairs
+/// (`My Passport` / `NTFS`) are untouched: neither is a bare
+/// key, and `NTFS` is not credential-shaped.
+fn redact_credential_sibling(key_bare: bool, field: &mut Option<String>) {
+    if key_bare && field.as_deref().is_some_and(credential_sibling_field) {
+        *field = Some("[redacted]".to_string());
+    }
+}
+
+/// Debug rendering of a free-text field whose sibling may be
+/// a bare secret key word (see [`redact_credential_sibling`]).
+fn debug_cross_redacted(key_bare: bool, value: &str) -> String {
+    if key_bare && credential_sibling_field(value) {
+        "[redacted]".to_string()
+    } else {
+        crate::debug_redacted(value)
+    }
+}
+
+fn debug_cross_redacted_opt(key_bare: bool, value: &Option<String>) -> Option<String> {
+    value.as_deref().map(|v| debug_cross_redacted(key_bare, v))
+}
+
+/// Identity sibling (letter/identifier/uuid) beside a bare
+/// secret key: judged whatever its shape.
+fn debug_cross_forced(key_bare: bool, value: &str) -> String {
+    if key_bare && !value.trim().is_empty() {
+        "[redacted]".to_string()
+    } else {
+        crate::debug_redacted(value)
+    }
+}
+
+fn debug_cross_forced_opt(key_bare: bool, value: &Option<String>) -> Option<String> {
+    value.as_deref().map(|v| debug_cross_forced(key_bare, v))
+}
+
+/// Manual Debug: derived Debug would print a hand-built
+/// label/filesystem verbatim, secret shapes included. A bare
+/// secret key in one field also redacts a credential-shaped
+/// sibling, which per-field redaction alone would leave as
+/// the key's apparent value.
+impl std::fmt::Debug for WindowsVolume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label_bare = bare_secret_field(&self.label);
+        let filesystem_bare = bare_secret_field(&self.filesystem);
+        let letter_bare = bare_secret_field(&self.letter);
+        f.debug_struct("WindowsVolume")
+            .field(
+                "letter",
+                &debug_cross_forced(label_bare || filesystem_bare, &self.letter),
+            )
+            .field(
+                "label",
+                &debug_cross_redacted(filesystem_bare || letter_bare, &self.label),
+            )
+            .field(
+                "filesystem",
+                &debug_cross_redacted(label_bare || letter_bare, &self.filesystem),
+            )
+            .field("drive_type", &self.drive_type)
+            .field("usage", &self.usage)
+            .field("serial", &self.serial)
+            .field("read_only", &self.read_only)
+            .finish()
+    }
 }
 
 pub fn windows_drive_kind(drive_type: u32) -> DiskKind {
@@ -88,14 +188,31 @@ fn disk_identifier(s: &str, partition: bool) -> bool {
 /// Build a snapshot from enumerated Windows volumes. Each drive letter
 /// becomes one Disk with a single Partition (the volume itself); the
 /// note is explicit that this is not a physical partition layout.
-pub fn snapshot_from_windows_volumes(volumes: Vec<WindowsVolume>) -> DiskSnapshot {
+pub fn snapshot_from_windows_volumes(mut volumes: Vec<WindowsVolume>) -> DiskSnapshot {
+    // Only 26 drive letters exist; a hand-built list far beyond
+    // that is hostile input, and the duplicate/serial scans are
+    // quadratic in its length. Consider a bounded prefix and
+    // count the rest as dropped (reported below).
+    let overflow_dropped = volumes.len().saturating_sub(4096);
+    volumes.truncate(4096);
     let mut disks = Vec::new();
     let mut vols = Vec::new();
     let mut warnings = Vec::new();
-    let mut dropped = 0usize;
+    let mut dropped = overflow_dropped;
     // A 32-bit serial claimed by two letters is not an identity.
     let mut serial_counts: Vec<(u32, usize)> = Vec::new();
+    // Only rows that will be accepted (valid letter, first
+    // occurrence) can claim a serial: a dropped row must not
+    // poison the identity of a kept one.
+    let mut accepted_letters: Vec<&str> = Vec::new();
     for v in &volumes {
+        let letter_ok = v.letter.len() == 2
+            && v.letter.as_bytes()[0].is_ascii_uppercase()
+            && v.letter.as_bytes()[1] == b':';
+        if !letter_ok || accepted_letters.contains(&v.letter.as_str()) {
+            continue;
+        }
+        accepted_letters.push(v.letter.as_str());
         if let Some(s) = v.serial.filter(|s| *s != 0) {
             match serial_counts.iter_mut().find(|(k, _)| *k == s) {
                 Some((_, c)) => *c += 1,
@@ -119,12 +236,33 @@ pub fn snapshot_from_windows_volumes(volumes: Vec<WindowsVolume>) -> DiskSnapsho
         let mount = format!("{}\\", v.letter);
         let usage = v.usage.and_then(valid_usage);
         let size = usage.map(|u| u.total_bytes).unwrap_or(0);
-        let label = clean_text(&v.label).then(|| crate::redact_path_secrets(&v.label));
-        let filesystem = clean_text(&v.filesystem).then(|| v.filesystem.clone());
-        // Only known writable types (removable 2, fixed 3) are
-        // writable; CD-ROM, remote, RAM, unknown/no-root and
-        // unrecognised types fail closed.
-        let read_only = !matches!(v.drive_type, 2 | 3);
+        // Bare-key judgement on the original fields, before
+        // per-field redaction can rewrite the key spelling
+        // (`password&#37;2e` redacts alone to
+        // `password&#37;[redacted]`, which no longer cores
+        // to the key — Remy #2530).
+        // A label dropped as unclean (format/tag
+        // material, `pass\u{fe0f}word`,
+        // `password\u{e0026}quot`, Remy #2542) still
+        // arms its sibling: assembly judgement runs
+        // on the original field, never gated on the
+        // field surviving storage.
+        let label_bare = bare_secret_field(&v.label);
+        let filesystem_bare = bare_secret_field(&v.filesystem);
+        let mut label = clean_text(&v.label).then(|| crate::redact_display_text(&v.label, 512));
+        let mut filesystem =
+            clean_text(&v.filesystem).then(|| crate::redact_display_text(&v.filesystem, 512));
+        // Cross-field: a bare secret key as the label turns a
+        // credential-shaped filesystem into its apparent
+        // value in the stored snapshot (and vice versa);
+        // per-field redaction alone leaves both halves.
+        redact_credential_sibling(filesystem_bare, &mut label);
+        redact_credential_sibling(label_bare, &mut filesystem);
+        // Writable requires both a writable-capable type
+        // (removable 2, fixed 3) and OS evidence the volume is
+        // not read-only; CD-ROM, remote, RAM, unknown/no-root,
+        // unrecognised types, and unmeasured state fail closed.
+        let read_only = !(matches!(v.drive_type, 2 | 3) && v.read_only == Some(false));
         let serial_uuid = v
             .serial
             .filter(|s| *s != 0)
@@ -264,7 +402,20 @@ pub fn parse_diskutil_list(text: &str) -> Vec<Disk> {
     let mut current: Option<usize> = None;
     let mut whole_row_seen: Vec<bool> = Vec::new();
     let mut last_row: Option<u32> = None;
+    // Duplicate checks as sets: scanning every disk/partition
+    // per hostile row is quadratic in the line cap.
+    let mut disk_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut partition_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut partition_numbers: std::collections::HashSet<(usize, u32)> =
+        std::collections::HashSet::new();
     for raw in text.lines().take(65_536) {
+        if raw.len() > 8192 {
+            // An overlong line is not diskutil output; poison the
+            // context instead of tokenising/joining megabytes.
+            current = None;
+            last_row = None;
+            continue;
+        }
         if raw.is_empty() || raw.trim_matches(' ').is_empty() {
             // Blank (or blank-indented) line: separator at best,
             // context poison either way. A following header
@@ -297,8 +448,9 @@ pub fn parse_diskutil_list(text: &str) -> Vec<Disk> {
             last_row = None;
             current = match parsed {
                 Some((name, kind, removable))
-                    if !disks.iter().any(|d| d.name == name) && disks.len() < 1024 =>
+                    if !disk_names.contains(&name) && disks.len() < 1024 =>
                 {
+                    disk_names.insert(name.clone());
                     disks.push(Disk {
                         name,
                         kind,
@@ -377,6 +529,17 @@ pub fn parse_diskutil_list(text: &str) -> Vec<Disk> {
             let size = parse_diskutil_size(tokens[tokens.len() - 3], tokens[tokens.len() - 2])
                 .filter(|n| *n > 0)?;
             let type_and_name = tokens[..tokens.len() - 3].join(" ");
+            // Redact the joined type+name before splitting it:
+            // a bare secret key as the type with a
+            // credential-shaped name (or a secret shape
+            // straddling the split) is only recognisable
+            // across the join; splitting first and redacting
+            // each field alone leaves both halves. Innocent
+            // rows (`EFI System`, `Microsoft Basic Data
+            // My Passport`) survive: `Basic` only redacts a
+            // credential-shaped next token. The split fields
+            // are still clean-checked below.
+            let type_and_name = crate::redact_display_text(&type_and_name, 512);
             const MULTIWORD_TYPES: &[&str] = &[
                 "Microsoft Basic Data",
                 "Microsoft Reserved",
@@ -419,6 +582,12 @@ pub fn parse_diskutil_list(text: &str) -> Vec<Disk> {
             continue;
         };
         last_row = Some(number);
+        if fs_type == "Free Space" && identifier == "-" {
+            // Unallocated region, not a partition: diskutil
+            // prints identifier "-". Skip it without poisoning
+            // the disk context for following rows.
+            continue;
+        }
         let disk = &mut disks[idx];
         if number == 0 {
             // Whole-disk row (partition scheme): sets disk size,
@@ -430,32 +599,47 @@ pub fn parse_diskutil_list(text: &str) -> Vec<Disk> {
             }
             whole_row_seen[idx] = true;
             disk.size_bytes = size;
-            if disk.model.is_none() {
-                disk.model = label.filter(|l| l != "-");
-            }
+            // The scheme row's name is not a hardware model.
             continue;
         }
         if !disk_identifier(&identifier, true)
             || !identifier.starts_with(&disk.name)
             || identifier[disk.name.len()..].strip_prefix('s').is_none()
-            || disk
-                .partitions
-                .iter()
-                .any(|p| p.number == Some(number) || p.name == identifier)
+            || partition_ids.contains(&identifier)
+            || partition_numbers.contains(&(idx, number))
             || disk.partitions.len() >= 1024
         {
             current = None;
             last_row = None;
             continue;
         }
+        partition_ids.insert(identifier.clone());
+        partition_numbers.insert((idx, number));
+        // Bare-key judgement on the original fields, before
+        // per-field redaction rewrites the key spelling
+        // (Remy #2530, as in the Windows snapshot builder).
+        let filesystem_bare = bare_secret_field(&fs_type);
+        let label_bare = label
+            .as_deref()
+            .filter(|l| *l != "-")
+            .is_some_and(bare_secret_field);
+        let mut filesystem = Some(crate::redact_display_text(&fs_type, 512));
+        let mut label = label
+            .filter(|l| l != "-")
+            .map(|l| crate::redact_display_text(&l, 512));
+        // Cross-field in the reverse order too (credential
+        // type, bare-key label), which joined redaction
+        // before the split cannot see.
+        redact_credential_sibling(label_bare, &mut filesystem);
+        redact_credential_sibling(filesystem_bare, &mut label);
         disk.partitions.push(Partition {
             name: identifier,
             parent: disk.name.clone(),
             number: Some(number),
             size_bytes: size,
             start_sector: None,
-            filesystem: Some(fs_type),
-            label: label.filter(|l| l != "-"),
+            filesystem,
+            label,
             uuid: None,
             mount_points: Vec::new(),
             usage: None,
@@ -474,7 +658,7 @@ pub fn parse_diskutil_list(text: &str) -> Vec<Disk> {
     disks
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct DiskutilInfo {
     pub identifier: String,
     pub volume_name: Option<String>,
@@ -484,6 +668,54 @@ pub struct DiskutilInfo {
     pub free_bytes: Option<u64>,
     pub uuid: Option<String>,
     pub read_only: bool,
+}
+
+/// Manual Debug: derived Debug would print a hand-built
+/// volume name/mount point/filesystem verbatim, secret
+/// shapes included. A bare secret key in one free-text field
+/// also redacts plain-judged siblings, which per-field
+/// redaction alone would leave as the key's apparent value.
+impl std::fmt::Debug for DiskutilInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name_bare = self.volume_name.as_deref().is_some_and(bare_secret_field);
+        let mount_bare = self.mount_point.as_deref().is_some_and(bare_secret_field);
+        let filesystem_bare = self.filesystem.as_deref().is_some_and(bare_secret_field);
+        let identifier_bare = bare_secret_field(&self.identifier);
+        f.debug_struct("DiskutilInfo")
+            .field(
+                "identifier",
+                &debug_cross_forced(name_bare || mount_bare || filesystem_bare, &self.identifier),
+            )
+            .field(
+                "volume_name",
+                &debug_cross_redacted_opt(
+                    mount_bare || filesystem_bare || identifier_bare,
+                    &self.volume_name,
+                ),
+            )
+            .field(
+                "mount_point",
+                &debug_cross_redacted_opt(
+                    name_bare || filesystem_bare || identifier_bare,
+                    &self.mount_point,
+                ),
+            )
+            .field(
+                "filesystem",
+                &debug_cross_redacted_opt(
+                    name_bare || mount_bare || identifier_bare,
+                    &self.filesystem,
+                ),
+            )
+            .field("total_bytes", &self.total_bytes)
+            .field("free_bytes", &self.free_bytes)
+            .field(
+                "uuid",
+                &debug_cross_forced_opt(name_bare || mount_bare || filesystem_bare, &self.uuid),
+            )
+            .field("read_only", &self.read_only)
+            .finish()
+    }
 }
 
 /// Extract the exact byte count from a diskutil size field like
@@ -559,6 +791,11 @@ fn clean_value(s: &str) -> bool {
 }
 
 fn canonical_uuid(s: &str) -> bool {
+    // Length first: splitting a hand-built megabyte string
+    // into groups is work a 36-char identity never needs.
+    if s.len() != 36 {
+        return false;
+    }
     // The all-zero UUID is "no UUID reported", not an identity.
     let groups: Vec<&str> = s.split('-').collect();
     groups.len() == 5
@@ -597,12 +834,19 @@ pub fn parse_diskutil_info(text: &str) -> DiskutilInfo {
     let mut ro_no: Vec<&'static str> = Vec::new();
     let mut ro_yes = false;
     let mut ro_poison = false;
-    if text.lines().count() > 512 {
+    if text.lines().take(513).count() > 512 {
         // A conflicting read-only row past the cap must not be
         // invisible: truncated info never mints writable.
         ro_poison = true;
     }
     for raw in text.lines().take(512) {
+        if raw.len() > 8192 {
+            // Overlong line: not diskutil output. It could be a
+            // read-only row in a shape we refuse to scan, so the
+            // read-only state fails closed.
+            ro_poison = true;
+            continue;
+        }
         // Any line that presents itself as a read-only row but is
         // not in canonical shape poisons the read-only state,
         // wherever it appears and whatever canonical rows say.
@@ -711,11 +955,15 @@ pub fn parse_diskutil_info(text: &str) -> DiskutilInfo {
                 info.identifier = value.to_string()
             }
             "Volume Name" if value != "Not applicable (no file system)" && clean_value(value) => {
-                info.volume_name = Some(value.to_string())
+                info.volume_name = Some(crate::redact_display_text(value, 512))
             }
-            "Mount Point" if canonical_mount(value) => info.mount_point = Some(value.to_string()),
-            "File System Personality" if clean_value(value) => {
-                info.filesystem = Some(value.to_string())
+            "Mount Point" if canonical_mount(value) => {
+                info.mount_point = Some(crate::redact_display_text(value, 512))
+            }
+            // "None" is diskutil's no-filesystem sentinel, not
+            // a filesystem personality.
+            "File System Personality" if value != "None" && clean_value(value) => {
+                info.filesystem = Some(crate::redact_display_text(value, 512))
             }
             "Volume Total Space" | "Disk Size" => {
                 info.total_bytes = exact_bytes(value);
@@ -728,6 +976,24 @@ pub fn parse_diskutil_info(text: &str) -> DiskutilInfo {
             }
             _ => {}
         }
+    }
+    // Cross-field: a bare secret key as the volume name
+    // turns a plain-judged mount point / filesystem
+    // into its apparent value in the stored info (and any
+    // bare-key sibling does the same to the others);
+    // per-field redaction alone leaves both halves.
+    let name_bare = info.volume_name.as_deref().is_some_and(bare_secret_field);
+    let mount_bare = info.mount_point.as_deref().is_some_and(bare_secret_field);
+    let filesystem_bare = info.filesystem.as_deref().is_some_and(bare_secret_field);
+    redact_credential_sibling(mount_bare || filesystem_bare, &mut info.volume_name);
+    redact_credential_sibling(name_bare || filesystem_bare, &mut info.mount_point);
+    redact_credential_sibling(name_bare || mount_bare, &mut info.filesystem);
+    if name_bare || mount_bare || filesystem_bare {
+        // Identity sibling judged in storage too: a uuid
+        // beside a bare secret key is not stored as its
+        // apparent value. The identifier is retained for
+        // matching and judged in Debug.
+        info.uuid = None;
     }
     info.read_only = ro_poison || ro_yes || ro_no.is_empty();
     info
@@ -748,6 +1014,38 @@ pub fn parse_diskutil_list_checked(text: &str) -> (Vec<Disk>, bool) {
     (disks, complete)
 }
 pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSnapshot {
+    // Bounded consideration: the sampler caps info attempts at
+    // 64; a hand-built slice orders of magnitude larger would
+    // make the per-partition claim scans quadratic. Excess infos
+    // are ignored and reported, never silently trusted.
+    let infos_overflow = infos.len().saturating_sub(4096);
+    let infos = &infos[..infos.len().min(4096)];
+    // Cross-field redaction for hand-built infos (parsed ones
+    // already had it at storage): a bare secret key as the
+    // volume name turns a plain-judged mount point /
+    // filesystem into its apparent value in the snapshot,
+    // its warnings, and its volumes. Applying it to an owned
+    // copy up front keeps every downstream use (claims,
+    // duplicate warnings, partition/disk/volume fields)
+    // consistent; a redacted mount (`[redacted]`) is then simply
+    // non-canonical and untrusted, as any other bad mount.
+    let infos_owned: Vec<DiskutilInfo> = infos
+        .iter()
+        .cloned()
+        .map(|mut info| {
+            let name_bare = info.volume_name.as_deref().is_some_and(bare_secret_field);
+            let mount_bare = info.mount_point.as_deref().is_some_and(bare_secret_field);
+            let filesystem_bare = info.filesystem.as_deref().is_some_and(bare_secret_field);
+            redact_credential_sibling(mount_bare || filesystem_bare, &mut info.volume_name);
+            redact_credential_sibling(name_bare || filesystem_bare, &mut info.mount_point);
+            redact_credential_sibling(name_bare || mount_bare, &mut info.filesystem);
+            if name_bare || mount_bare || filesystem_bare {
+                info.uuid = None;
+            }
+            info
+        })
+        .collect();
+    let infos: &[DiskutilInfo] = &infos_owned;
     let (mut disks, list_complete) = parse_diskutil_list_checked(list_text);
     let mut volumes = Vec::new();
     let mut warnings = Vec::new();
@@ -771,7 +1069,10 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
         if info.identifier.is_empty() {
             continue;
         }
-        if let Some(mount) = info.mount_point.as_deref() {
+        // Only a canonical mount can claim/poison a mount
+        // point; a hand-built non-canonical (or huge) string
+        // is not evidence about any real mount.
+        if let Some(mount) = info.mount_point.as_deref().filter(|m| canonical_mount(m)) {
             mount_claims.push((mount.to_string(), info.identifier.as_str()));
         }
         if let Some(uuid) = info.uuid.as_deref() {
@@ -781,32 +1082,63 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
             }
         }
     }
-    let duplicated = |claims: &[(String, &str)], value: &str| {
-        let mut ids: Vec<&str> = claims
-            .iter()
-            .filter(|(v, _)| v.eq_ignore_ascii_case(value))
-            .map(|(_, id)| *id)
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ids.len() > 1
+    if infos_overflow > 0 {
+        warnings.push(format!(
+            "{infos_overflow} diskutil info record(s) past the 4096 cap ignored; mount/read-only state may be unmeasured"
+        ));
+    }
+    // Precompute duplicated claim values once: scanning every
+    // claim for every partition is quadratic on crafted input.
+    // Mount points compare case-insensitively here exactly as
+    // the previous per-partition scan did (macOS volumes are
+    // commonly case-insensitive; erring toward "duplicated"
+    // only withholds trust).
+    let duplicated_values = |claims: &[(String, &str)]| -> std::collections::HashSet<String> {
+        let mut by_value: std::collections::HashMap<String, std::collections::HashSet<&str>> =
+            std::collections::HashMap::new();
+        for (value, id) in claims {
+            by_value
+                .entry(value.to_ascii_lowercase())
+                .or_default()
+                .insert(id);
+        }
+        by_value
+            .into_iter()
+            .filter(|(_, ids)| ids.len() > 1)
+            .map(|(value, _)| value)
+            .collect()
+    };
+    let duplicated_mounts = duplicated_values(&mount_claims);
+    let duplicated_uuids = duplicated_values(&uuid_claims);
+    let duplicated = |set: &std::collections::HashSet<String>, value: &str| {
+        set.contains(&value.to_ascii_lowercase())
     };
     let mut warned_mounts: Vec<String> = Vec::new();
     let mut warned_uuids: Vec<String> = Vec::new();
+    let mut warned_invalid_uuid = false;
+    let mut unmeasured: Vec<String> = Vec::new();
+    // Identifier -> (claim count, first info): scanning every
+    // info for every partition is quadratic on crafted input
+    // (65k list rows x 4096 infos).
+    let mut info_by_id: std::collections::HashMap<&str, (usize, &DiskutilInfo)> =
+        std::collections::HashMap::new();
+    for info in infos {
+        let entry = info_by_id
+            .entry(info.identifier.as_str())
+            .or_insert((0, info));
+        entry.0 += 1;
+    }
+    let single_info = |name: &str| -> Option<&DiskutilInfo> {
+        match info_by_id.get(name) {
+            Some((1, info)) => Some(info),
+            _ => None,
+        }
+    };
     for disk in &mut disks {
         for part in &mut disk.partitions {
             // Duplicate infos for one identifier poison it.
-            let mut hits = infos.iter().filter(|i| i.identifier == part.name);
-            let (Some(info), None) = (hits.next(), hits.next()) else {
-                warnings.push(format!(
-                    "no single diskutil info for {}; mount/read-only state is unmeasured (shown read-only)",
-                    part.name
-                ));
-                warnings.push(format!(
-                    "{}{} mount state unmeasured",
-                    crate::MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX,
-                    part.name
-                ));
+            let Some(info) = single_info(&part.name) else {
+                unmeasured.push(part.name.clone());
                 continue;
             };
             if let Some(total) = info.total_bytes.filter(|n| *n > 0) {
@@ -815,27 +1147,45 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
             // Hand-built infos are revalidated like parsed ones:
             // control/bidi/huge filesystem or label text is dropped.
             if let Some(fs) = info.filesystem.as_deref().filter(|f| clean_value(f)) {
-                part.filesystem = Some(fs.to_string());
+                part.filesystem = Some(crate::redact_display_text(fs, 512));
             }
             if let Some(label) = info.volume_name.as_deref().filter(|l| clean_value(l)) {
-                part.label = Some(crate::redact_path_secrets(label));
+                part.label = Some(crate::redact_display_text(label, 512));
             }
             part.uuid = match info.uuid.as_deref() {
-                Some(uuid) if canonical_uuid(uuid) && !duplicated(&uuid_claims, uuid) => {
+                Some(uuid) if canonical_uuid(uuid) && !duplicated(&duplicated_uuids, uuid) => {
                     Some(uuid.to_string())
                 }
-                Some(uuid) => {
+                Some(uuid) if canonical_uuid(uuid) => {
                     if !warned_uuids.iter().any(|w| w == uuid) {
                         warned_uuids.push(uuid.to_string());
                         warnings.push(format!(
-                            "duplicate or invalid UUID {uuid} claimed by multiple devices; UUID not trusted"
+                            "duplicate UUID {uuid} claimed by multiple devices; UUID not trusted"
                         ));
+                    }
+                    None
+                }
+                Some(_) => {
+                    // Never echo a non-canonical UUID: hand-built
+                    // text can be huge, control-bearing, or
+                    // secret-shaped, and warnings print raw.
+                    if !warned_invalid_uuid {
+                        warned_invalid_uuid = true;
+                        warnings.push("invalid UUID claimed by a device; UUID not trusted".into());
                     }
                     None
                 }
                 None => None,
             };
             part.read_only = info.read_only;
+            // Final stored pair cross-field: the label may
+            // come from the list row and the filesystem from
+            // info (or vice versa), so neither source's own
+            // cross-field pass saw both halves.
+            let label_bare = part.label.as_deref().is_some_and(bare_secret_field);
+            let filesystem_bare = part.filesystem.as_deref().is_some_and(bare_secret_field);
+            redact_credential_sibling(filesystem_bare, &mut part.label);
+            redact_credential_sibling(label_bare, &mut part.filesystem);
             if let (Some(total), Some(free)) = (info.total_bytes, info.free_bytes) {
                 part.usage = valid_usage(Usage {
                     total_bytes: total,
@@ -855,23 +1205,25 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
                         part.name
                     ));
                 } else {
-                    if duplicated(&mount_claims, mount) {
+                    if duplicated(&duplicated_mounts, mount) {
                         if !warned_mounts.iter().any(|w| w == mount) {
                             warned_mounts.push(mount.clone());
+                            let shown = crate::redact_display_text(mount, 512);
                             warnings.push(format!(
-                                "duplicate mount point {mount} claimed by multiple devices; mount not trusted"
+                                "duplicate mount point {shown} claimed by multiple devices; mount not trusted"
                             ));
                             warnings.push(format!(
-                                "{}duplicate mount point {mount}",
+                                "{}duplicate mount point {shown}",
                                 crate::MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX
                             ));
                         }
                         continue;
                     }
+                    let mount = crate::redact_display_text(mount, 512);
                     part.mount_points = vec![mount.clone()];
                     volumes.push(Volume {
                         source: format!("/dev/{}", part.name),
-                        mount_point: mount.clone(),
+                        mount_point: mount,
                         filesystem: part.filesystem.clone().unwrap_or_default(),
                         options: String::new(),
                         read_only: info.read_only,
@@ -880,23 +1232,26 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
                 }
             }
         }
-        let mut hits = infos.iter().filter(|i| i.identifier == disk.name);
-        if let (Some(info), None) = (hits.next(), hits.next()) {
+        if let Some(info) = single_info(&disk.name) {
             if let Some(total) = info.total_bytes.filter(|n| *n > 0) {
                 disk.size_bytes = total;
             }
             disk.read_only = info.read_only;
             if disk.partitions.is_empty() {
                 if let Some(fs) = info.filesystem.as_deref().filter(|f| clean_value(f)) {
-                    disk.filesystem = Some(fs.to_string());
+                    disk.filesystem = Some(crate::redact_display_text(fs, 512));
                 }
                 if let Some(label) = info.volume_name.as_deref().filter(|l| clean_value(l)) {
-                    disk.label = Some(crate::redact_path_secrets(label));
+                    disk.label = Some(crate::redact_display_text(label, 512));
                 }
+                let label_bare = disk.label.as_deref().is_some_and(bare_secret_field);
+                let filesystem_bare = disk.filesystem.as_deref().is_some_and(bare_secret_field);
+                redact_credential_sibling(filesystem_bare, &mut disk.label);
+                redact_credential_sibling(label_bare, &mut disk.filesystem);
                 if let Some(uuid) = info
                     .uuid
                     .as_deref()
-                    .filter(|u| canonical_uuid(u) && !duplicated(&uuid_claims, u))
+                    .filter(|u| canonical_uuid(u) && !duplicated(&duplicated_uuids, u))
                 {
                     disk.uuid = Some(uuid.to_string());
                 }
@@ -908,11 +1263,12 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
                     });
                 }
                 if let Some(mount) = &info.mount_point {
-                    if canonical_mount(mount) && !duplicated(&mount_claims, mount) {
+                    if canonical_mount(mount) && !duplicated(&duplicated_mounts, mount) {
+                        let mount = crate::redact_display_text(mount, 512);
                         disk.mount_points = vec![mount.clone()];
                         volumes.push(Volume {
                             source: format!("/dev/{}", disk.name),
-                            mount_point: mount.clone(),
+                            mount_point: mount,
                             filesystem: disk.filesystem.clone().unwrap_or_default(),
                             options: String::new(),
                             read_only: info.read_only,
@@ -926,6 +1282,50 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
                         ));
                     }
                 }
+            }
+        }
+    }
+    if !unmeasured.is_empty() {
+        // Aggregated: one warning pair per partition would let
+        // a hostile 65k-row list mint 130k warning strings.
+        let shown = unmeasured
+            .iter()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = if unmeasured.len() > 8 {
+            format!(" and {} more", unmeasured.len() - 8)
+        } else {
+            String::new()
+        };
+        warnings.push(format!(
+            "no single diskutil info for {} partition(s) ({shown}{more}); mount/read-only state is unmeasured (shown read-only)",
+            unmeasured.len()
+        ));
+        warnings.push(format!(
+            "{}mount state unmeasured for {} partition(s)",
+            crate::MOUNT_KNOWLEDGE_INCOMPLETE_PREFIX,
+            unmeasured.len()
+        ));
+    }
+    for disk in &disks {
+        // Physical partitions cannot exceed the disk (APFS
+        // synthesized volumes can, by thin provisioning, so
+        // virtual disks are exempt). Slack covers printed-size
+        // rounding: ~0.1 GB per row plus 2% of the disk.
+        if disk.kind == DiskKind::Physical && disk.size_bytes > 0 && !disk.partitions.is_empty() {
+            let sum = disk
+                .partitions
+                .iter()
+                .fold(0u64, |a, p| a.saturating_add(p.size_bytes));
+            let slack =
+                disk.size_bytes / 50 + (disk.partitions.len() as u64).saturating_mul(100_000_000);
+            if sum > disk.size_bytes.saturating_add(slack) {
+                warnings.push(format!(
+                    "partition sizes on {} sum to {sum} bytes, exceeding the {}-byte disk; sizes are inconsistent",
+                    disk.name, disk.size_bytes
+                ));
             }
         }
     }
@@ -1019,7 +1419,7 @@ pub(crate) fn sample_macos() -> DiskSnapshot {
     }
     if skipped > 0 {
         snap.warnings.push(format!(
-            "{skipped} diskutil info result(s) missing, capped, truncated, or              mismatched; mount/read-only state for those devices is unmeasured"
+            "{skipped} diskutil info result(s) missing, capped, truncated, or mismatched; mount/read-only state for those devices is unmeasured"
         ));
     }
     snap
@@ -1055,9 +1455,13 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn wide_to_string(buf: &[u16]) -> String {
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    // No NUL terminator in the buffer: the value was truncated
+    // or corrupt, and the full buffer is not the label.
+    let Some(len) = buf.iter().position(|&c| c == 0) else {
+        return String::new();
+    };
     // Strict: unpaired surrogates are corrupt identity, not a
     // repaired label containing U+FFFD.
     String::from_utf16(&buf[..len]).unwrap_or_default()
@@ -1077,6 +1481,7 @@ pub(crate) fn sample_windows() -> DiskSnapshot {
         let mut name_buf = [0u16; 261];
         let mut fs_buf = [0u16; 261];
         let mut serial: u32 = 0;
+        let mut fs_flags: u32 = 0;
         let ok = unsafe {
             ffi::GetVolumeInformationW(
                 root.as_ptr(),
@@ -1084,21 +1489,25 @@ pub(crate) fn sample_windows() -> DiskSnapshot {
                 name_buf.len() as u32,
                 &mut serial,
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                &mut fs_flags,
                 fs_buf.as_mut_ptr(),
                 fs_buf.len() as u32,
             )
         };
         // An empty optical/removable drive fails volume info; still
-        // list the letter with unknown label/filesystem.
-        let (label, filesystem, serial) = if ok != 0 {
+        // list the letter with unknown label/filesystem and
+        // unmeasured read-only state.
+        // FILE_READ_ONLY_VOLUME: the volume is read-only.
+        const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
+        let (label, filesystem, serial, read_only) = if ok != 0 {
             (
                 wide_to_string(&name_buf),
                 wide_to_string(&fs_buf),
                 Some(serial),
+                Some(fs_flags & FILE_READ_ONLY_VOLUME != 0),
             )
         } else {
-            (String::new(), String::new(), None)
+            (String::new(), String::new(), None, None)
         };
         let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
         let usage = if unsafe {
@@ -1121,6 +1530,7 @@ pub(crate) fn sample_windows() -> DiskSnapshot {
             drive_type,
             usage,
             serial,
+            read_only,
         });
     }
     if volumes.is_empty() {
@@ -1154,6 +1564,7 @@ mod tests {
                     available_bytes: 200_000_000_000,
                 }),
                 serial: Some(0x1A2B_3C4D),
+                read_only: Some(false),
             },
             WindowsVolume {
                 letter: "D:".into(),
@@ -1162,6 +1573,7 @@ mod tests {
                 drive_type: 2,
                 usage: None,
                 serial: None,
+                read_only: Some(false),
             },
             WindowsVolume {
                 letter: "Z:".into(),
@@ -1170,6 +1582,7 @@ mod tests {
                 drive_type: 4,
                 usage: None,
                 serial: None,
+                read_only: None,
             },
         ]);
         assert_eq!(snap.disks.len(), 3);
@@ -1463,6 +1876,7 @@ mod proof131_tests {
                 available_bytes: 200,
             }),
             serial: None,
+            read_only: Some(false),
         };
         // Unknown drive types are not physical; free>total no usage.
         let snap = snapshot_from_windows_volumes(vec![vol("C:", 99)]);
@@ -1501,6 +1915,7 @@ mod audit_disk3_tests {
                     available_bytes: 500, // available > free: rejected
                 }),
                 serial: Some(0),
+                read_only: Some(false),
             },
             WindowsVolume {
                 letter: "D:".into(),
@@ -1513,6 +1928,7 @@ mod audit_disk3_tests {
                     available_bytes: 0,
                 }),
                 serial: Some(0xABCD),
+                read_only: Some(true),
             },
         ]);
         // Label is not a model; serial 0 mints no UUID; the
@@ -1752,6 +2168,7 @@ mod disk4_winmac_tests {
                 free_bytes: 500,
                 available_bytes: 500,
             }),
+            read_only: Some(false),
         };
         let snap =
             snapshot_from_windows_volumes(vec![mk("C:", 0, 7), mk("D:", 3, 7), mk("bad", 3, 9)]);
@@ -1762,5 +2179,232 @@ mod disk4_winmac_tests {
         assert!(snap.warnings.iter().any(|w| w.contains("dropped")));
         let empty = snapshot_from_windows_volumes(vec![]);
         assert!(empty.warnings.iter().any(|w| w.contains("zero disks")));
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    #[test]
+    fn overlong_diskutil_lines_fail_closed() {
+        let list = format!(
+            "/dev/disk0 (internal, physical):\n{}\n   1:  Apple_APFS  Data  10.0 GB  disk0s1\n",
+            " ".repeat(9000)
+        );
+        let disks = parse_diskutil_list(&list);
+        assert_eq!(disks.len(), 1);
+        assert!(
+            disks[0].partitions.is_empty(),
+            "row after overlong line must not attach"
+        );
+
+        let info = parse_diskutil_info(&format!(
+            "Device Identifier: disk0s1\nRead-Only Media: No\n{}\n",
+            "x".repeat(9000)
+        ));
+        assert!(info.read_only, "overlong line must not mint writable");
+    }
+
+    #[test]
+    fn windows_volume_overflow_is_dropped_and_reported() {
+        let volumes: Vec<WindowsVolume> = (0..5000)
+            .map(|_| WindowsVolume {
+                letter: "bad".into(),
+                ..Default::default()
+            })
+            .collect();
+        let snap = snapshot_from_windows_volumes(volumes);
+        assert!(snap
+            .warnings
+            .iter()
+            .any(|w| w.contains("5000 Windows volume")));
+    }
+}
+
+#[cfg(test)]
+mod depth2_tests {
+    use super::*;
+
+    fn win(letter: &str, ty: u32, read_only: Option<bool>) -> WindowsVolume {
+        WindowsVolume {
+            letter: letter.into(),
+            label: "Data".into(),
+            filesystem: "NTFS".into(),
+            drive_type: ty,
+            usage: None,
+            serial: None,
+            read_only,
+        }
+    }
+
+    #[test]
+    fn windows_writable_requires_os_evidence() {
+        // Drive type alone does not prove writable.
+        let snap = snapshot_from_windows_volumes(vec![
+            win("C:", 3, None),
+            win("D:", 2, Some(true)),  // write-protected removable
+            win("E:", 3, Some(false)), // measured writable
+            win("F:", 5, Some(false)), // CD-ROM type stays read-only
+        ]);
+        let ro: Vec<bool> = snap.disks.iter().map(|d| d.read_only).collect();
+        assert_eq!(ro, [true, true, false, true]);
+        assert!(snap.volumes[..2].iter().all(|v| v.read_only));
+        assert!(!snap.volumes[2].read_only);
+    }
+
+    #[test]
+    fn windows_dropped_row_cannot_poison_serial() {
+        let mut bad = win("c:", 3, Some(false));
+        bad.serial = Some(7);
+        let mut good = win("D:", 3, Some(false));
+        good.serial = Some(7);
+        let snap = snapshot_from_windows_volumes(vec![bad, good]);
+        assert_eq!(snap.disks.len(), 1);
+        assert_eq!(
+            snap.disks[0].partitions[0].uuid.as_deref(),
+            Some("00000007")
+        );
+    }
+
+    #[test]
+    fn windows_label_and_filesystem_redacted() {
+        let mut v = win("C:", 3, Some(false));
+        v.label = "password=hunter2".into();
+        v.filesystem = "password=hunter2".into();
+        let snap = snapshot_from_windows_volumes(vec![v]);
+        let disk = &snap.disks[0];
+        assert!(!disk.label.as_deref().unwrap_or("").contains("hunter2"));
+        assert!(!disk.filesystem.as_deref().unwrap_or("").contains("hunter2"));
+        assert!(!snap.volumes[0].filesystem.contains("hunter2"));
+    }
+
+    #[test]
+    fn diskutil_free_space_row_and_no_model_fabrication() {
+        let list = "\
+/dev/disk0 (internal, physical):
+   0:      GUID_partition_scheme SchemeName              *500.3 GB   disk0
+   1:                        EFI EFI                     314.6 MB   disk0s1
+   2:                  Free Space                        10.0 GB   -
+   3:                 Apple_APFS Container disk3         494.4 GB   disk0s2
+";
+        let disks = parse_diskutil_list(list);
+        assert_eq!(disks.len(), 1);
+        // Scheme-row name is not a hardware model.
+        assert_eq!(disks[0].model, None);
+        // Free Space row skipped; the following row still attaches.
+        let names: Vec<&str> = disks[0]
+            .partitions
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(names, ["disk0s1", "disk0s2"]);
+    }
+
+    #[test]
+    fn diskutil_text_redacted_and_none_filesystem() {
+        let list = "\
+/dev/disk0 (internal, physical):
+   0:      GUID_partition_scheme                        *500.3 GB   disk0
+   1:      password=hunter2 password=hunter2             10.0 GB    disk0s1
+";
+        let disks = parse_diskutil_list(list);
+        let part = &disks[0].partitions[0];
+        assert!(!part.filesystem.as_deref().unwrap_or("").contains("hunter2"));
+        assert!(!part.label.as_deref().unwrap_or("").contains("hunter2"));
+        let info =
+            parse_diskutil_info("Volume Name: password=hunter2\nFile System Personality: None\n");
+        assert!(!info
+            .volume_name
+            .as_deref()
+            .unwrap_or("")
+            .contains("hunter2"));
+        assert_eq!(info.filesystem, None);
+    }
+
+    #[test]
+    fn snapshot_warnings_do_not_echo_hostile_text() {
+        let list = "\
+/dev/disk0 (internal, physical):
+   0:      GUID_partition_scheme                        *500.3 GB   disk0
+   1:                 Apple_APFS Container disk3         494.4 GB   disk0s2
+   2:                 Apple_APFS Container disk4         10.0 GB    disk0s3
+";
+        let mk = |id: &str| DiskutilInfo {
+            identifier: id.into(),
+            mount_point: Some("/Volumes/password=hunter2".into()),
+            uuid: Some("password=hunter2\u{202e}".repeat(100)),
+            read_only: false,
+            ..Default::default()
+        };
+        let snap = snapshot_from_diskutil(list, &[mk("disk0s2"), mk("disk0s3")]);
+        assert!(snap.volumes.is_empty());
+        for w in &snap.warnings {
+            assert!(!w.contains("hunter2"), "{w}");
+            assert!(w.len() < 512, "{w}");
+        }
+    }
+
+    #[test]
+    fn snapshot_unmeasured_aggregated_and_size_inconsistency() {
+        let list = "\
+/dev/disk0 (internal, physical):
+   0:      GUID_partition_scheme                        *10.0 GB    disk0
+   1:                 Apple_APFS Container disk3         900.0 GB   disk0s2
+   2:                 Apple_APFS Container disk4         10.0 GB    disk0s3
+   3:                 Apple_APFS Container disk5         10.0 GB    disk0s4
+";
+        let snap = snapshot_from_diskutil(list, &[]);
+        assert!(
+            snap.warnings
+                .iter()
+                .any(|w| w.contains("3 partition(s)") && w.contains("unmeasured")),
+            "{:?}",
+            snap.warnings
+        );
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("exceeding")),
+            "{:?}",
+            snap.warnings
+        );
+        // Warning count stays bounded regardless of row count.
+        assert!(snap.warnings.len() <= 6, "{:?}", snap.warnings);
+    }
+
+    #[test]
+    fn debug_and_stored_labels_redact_bearer_shapes() {
+        // Derived Debug printed hand-built labels verbatim and
+        // stored labels used path-only redaction, which leaked
+        // Bearer/Basic and note:password= shapes.
+        let mut v = win("C:", 3, Some(false));
+        v.label = "Bearer hunter2secret".into();
+        v.filesystem = "note:password=hunter2secret".into();
+        assert!(!format!("{v:?}").contains("hunter2"));
+        let snap = snapshot_from_windows_volumes(vec![v]);
+        assert!(!snap.disks[0]
+            .label
+            .as_deref()
+            .unwrap_or("")
+            .contains("hunter2"));
+        assert!(!snap.disks[0]
+            .filesystem
+            .as_deref()
+            .unwrap_or("")
+            .contains("hunter2"));
+        let info = DiskutilInfo {
+            identifier: "disk0s1".into(),
+            volume_name: Some("Basic hunter2secret".into()),
+            mount_point: Some("/Volumes/Bearer hunter2secret".into()),
+            filesystem: Some("password%3Dhunter2secret".into()),
+            ..Default::default()
+        };
+        assert!(!format!("{info:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn wide_string_unterminated_is_unknown() {
+        assert_eq!(wide_to_string(&[b'A' as u16, b'B' as u16]), "");
+        assert_eq!(wide_to_string(&[b'A' as u16, 0, b'B' as u16]), "A");
+        assert_eq!(wide_to_string(&[]), "");
     }
 }

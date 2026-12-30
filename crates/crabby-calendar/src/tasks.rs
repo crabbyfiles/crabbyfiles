@@ -451,7 +451,9 @@ impl Task {
 /// Sorted copy of task references for display.
 pub fn sorted_tasks<'a>(tasks: &'a [Task], now: DateTime) -> Vec<&'a Task> {
     let mut out: Vec<&Task> = tasks.iter().collect();
-    out.sort_by(|a, b| a.sort_key(now).cmp(&b.sort_key(now)));
+    // Cached key: sort_key allocates the lowercased summary,
+    // so build it once per task, not twice per comparison.
+    out.sort_by_cached_key(|t| t.sort_key(now));
     out
 }
 
@@ -563,6 +565,41 @@ fn unfold(text: &str) -> Vec<String> {
     lines
 }
 
+/// Merge one EXDATE/RDATE line's parsed dates into the
+/// target list. The target is sorted after every line
+/// (it starts empty in the parser), so membership is a
+/// binary search and the merge is linear: rebuilding a
+/// HashSet of the whole target and re-sorting it per
+/// line made a hostile document of duplicate-date lines
+/// quadratic in the cap (1024) per line. Pre-existing
+/// entries (even duplicates) are kept, each new date is
+/// added once, result sorted -- exactly as before. A
+/// line adding nothing leaves the target untouched.
+pub(crate) fn merge_recurrence_dates(target: &mut Vec<DateTime>, mut dates: Vec<DateTime>) {
+    dates.sort_unstable();
+    dates.dedup();
+    dates.retain(|d| target.binary_search(d).is_err());
+    if dates.is_empty() {
+        return;
+    }
+    if target.is_empty() {
+        *target = dates;
+        return;
+    }
+    let old = std::mem::take(target);
+    target.reserve(old.len() + dates.len());
+    let mut old = old.into_iter().peekable();
+    let mut new = dates.into_iter().peekable();
+    loop {
+        match (old.peek(), new.peek()) {
+            (Some(&o), Some(&n)) if n < o => target.push(new.next().unwrap()),
+            (Some(_), _) => target.push(old.next().unwrap()),
+            (None, Some(_)) => target.push(new.next().unwrap()),
+            (None, None) => break,
+        }
+    }
+}
+
 /// Parse every `VTODO` in a `VCALENDAR` document (or a bare
 /// `VTODO`). Bounded; malformed tasks without UID+SUMMARY are
 /// skipped, never half-imported. `calendar_id` is stamped on
@@ -672,30 +709,34 @@ pub fn parse_tasks(text: &str, calendar_id: &str) -> Vec<Task> {
             // line must parse and fit the cap, else the whole
             // line stays verbatim in `extra`.
             "EXDATE" | "RDATE" => {
-                let parsed: Option<Vec<DateTime>> = value
-                    .split(',')
-                    .map(|v| {
-                        // RDATE PERIOD: start/end or start/duration.
-                        let start = v.trim().split('/').next().unwrap_or("");
-                        parse_ics_datetime(start).map(|(dt, _)| dt)
-                    })
-                    .collect();
+                // Count before parsing: a hostile line can
+                // carry unbounded comma-separated dates, and
+                // materialising them all only to refuse the
+                // line at the cap was unbounded allocation.
+                // Over-cap and unparseable both keep the line
+                // verbatim in `extra`, as before.
+                let over_cap = task.exdates.len() + task.rdates.len() + value.split(',').count()
+                    > MAX_TASK_RECURRENCE_DATES;
+                let parsed: Option<Vec<DateTime>> = if over_cap {
+                    None
+                } else {
+                    value
+                        .split(',')
+                        .map(|v| {
+                            // RDATE PERIOD: start/end or start/duration.
+                            let start = v.trim().split('/').next().unwrap_or("");
+                            parse_ics_datetime(start).map(|(dt, _)| dt)
+                        })
+                        .collect()
+                };
                 match parsed {
-                    Some(dates)
-                        if task.exdates.len() + task.rdates.len() + dates.len()
-                            <= MAX_TASK_RECURRENCE_DATES =>
-                    {
+                    Some(dates) => {
                         let target = if name == "EXDATE" {
                             &mut task.exdates
                         } else {
                             &mut task.rdates
                         };
-                        for d in dates {
-                            if !target.contains(&d) {
-                                target.push(d);
-                            }
-                        }
-                        target.sort();
+                        merge_recurrence_dates(target, dates);
                     }
                     _ => push_extra(task, &line),
                 }
@@ -1036,10 +1077,25 @@ pub fn busy_minutes_in_working_hours(
 /// whose target is missing or still open. A completed or
 /// cancelled dependency no longer blocks.
 pub fn task_blocked_by(tasks: &[Task], task: &Task) -> Vec<String> {
+    blocked_by_indexed(&first_task_by_uid(tasks), task)
+}
+
+/// First task per uid wins, exactly as the old
+/// `tasks.iter().find(...)` per relation resolved
+/// duplicate uids.
+fn first_task_by_uid(tasks: &[Task]) -> std::collections::HashMap<&str, &Task> {
+    let mut by_uid: std::collections::HashMap<&str, &Task> = std::collections::HashMap::new();
+    for task in tasks {
+        by_uid.entry(task.uid.as_str()).or_insert(task);
+    }
+    by_uid
+}
+
+fn blocked_by_indexed(by_uid: &std::collections::HashMap<&str, &Task>, task: &Task) -> Vec<String> {
     task.relations
         .iter()
         .filter(|r| r.reltype == TaskRelType::DependsOn)
-        .filter(|r| match tasks.iter().find(|t| t.uid == r.uid) {
+        .filter(|r| match by_uid.get(r.uid.as_str()) {
             Some(dep) => dep.status.is_open(),
             None => true, // missing dependency blocks, named
         })
@@ -1050,9 +1106,13 @@ pub fn task_blocked_by(tasks: &[Task], task: &Task) -> Vec<String> {
 /// Open tasks with no unmet dependency, in due order
 /// ([`sorted_tasks`] order) — the "what can I start now" list.
 pub fn ready_tasks<'a>(tasks: &'a [Task], now: DateTime) -> Vec<&'a Task> {
+    // One uid index for the whole list: calling
+    // task_blocked_by per task rescanned all tasks per
+    // relation (quadratic in task count).
+    let by_uid = first_task_by_uid(tasks);
     sorted_tasks(tasks, now)
         .into_iter()
-        .filter(|t| t.status.is_open() && task_blocked_by(tasks, t).is_empty())
+        .filter(|t| t.status.is_open() && blocked_by_indexed(&by_uid, t).is_empty())
         .collect()
 }
 
@@ -1082,42 +1142,79 @@ pub fn task_dependency_cycles(tasks: &[Task]) -> Vec<Vec<String>> {
     }
     let mut marks: BTreeMap<&str, Mark> = BTreeMap::new();
     let mut cycles: Vec<Vec<String>> = Vec::new();
-    fn dfs<'a>(
-        node: &'a str,
-        edges: &std::collections::BTreeMap<&'a str, Vec<&'a str>>,
-        marks: &mut std::collections::BTreeMap<&'a str, Mark>,
-        stack: &mut Vec<&'a str>,
-        cycles: &mut Vec<Vec<String>>,
-    ) {
-        marks.insert(node, Mark::Visiting);
-        stack.push(node);
-        if let Some(nexts) = edges.get(node) {
-            for next in nexts {
-                if !edges.contains_key(next) {
-                    continue; // missing target: blocked, not a cycle
-                }
-                match marks.get(next) {
-                    Some(Mark::Visiting) => {
-                        if let Some(pos) = stack.iter().position(|n| n == next) {
-                            let mut cycle: Vec<String> =
-                                stack[pos..].iter().map(|n| n.to_string()).collect();
-                            cycle.push(next.to_string());
-                            if cycles.len() < 64 && !cycles.contains(&cycle) {
+    // Dedupe key is the (node, next) edge pair, not the
+    // cycle path: a node is processed in one DFS activation
+    // with a fixed ancestor stack, so the pair determines
+    // the stack slice (and equal slices share their last
+    // and first uids, i.e. the pair). Hashing the slice
+    // itself paid O(path) per duplicate back edge: with
+    // duplicates concentrated at a deep node (chain edge
+    // first, then k back edges to the root) the cap has
+    // not filled, so k duplicates each hashed a path of
+    // length ~n for O(k n) work on O(n + k) input (Remy
+    // review of #2341). Pair hashing
+    // is input-proportional (the two uids are the edge),
+    // the cap is checked before any dedupe work, and
+    // strings are cloned only for an accepted cycle (at
+    // most 64, each the size of the reported output).
+    // Discovery order and the 64-cycle cap are unchanged.
+    let mut seen_cycles: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+    // Iterative DFS with an explicit frame stack: the
+    // recursive form overflowed the call stack on a long
+    // dependency chain (hostile or merely large), which
+    // is a crash, not a bounded result. Frame order is
+    // exactly the recursive pre-order: roots in uid
+    // order, edges in relation order.
+    let mut stack: Vec<&str> = Vec::new();
+    let mut stack_pos: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut frames: Vec<(&str, usize)> = Vec::new();
+    for root in edges.keys() {
+        if marks.contains_key(root) {
+            continue;
+        }
+        marks.insert(root, Mark::Visiting);
+        stack_pos.insert(root, stack.len());
+        stack.push(root);
+        frames.push((root, 0));
+        while let Some(&(node, index)) = frames.last() {
+            let nexts = &edges[node];
+            if index >= nexts.len() {
+                frames.pop();
+                stack.pop();
+                stack_pos.remove(node);
+                marks.insert(node, Mark::Done);
+                continue;
+            }
+            frames.last_mut().expect("frame present").1 += 1;
+            let next = nexts[index];
+            if !edges.contains_key(next) {
+                continue; // missing target: blocked, not a cycle
+            }
+            match marks.get(next) {
+                Some(Mark::Visiting) => {
+                    // Cap first: past 64 nothing is
+                    // recorded, so a hostile graph with
+                    // many back edges over a long chain
+                    // pays no dedupe or path work per edge.
+                    if cycles.len() < 64 {
+                        if let Some(&pos) = stack_pos.get(next) {
+                            if seen_cycles.insert((node, next)) {
+                                let mut cycle: Vec<String> =
+                                    stack[pos..].iter().map(|n| n.to_string()).collect();
+                                cycle.push(next.to_string());
                                 cycles.push(cycle);
                             }
                         }
                     }
-                    Some(Mark::Done) => {}
-                    None => dfs(next, edges, marks, stack, cycles),
+                }
+                Some(Mark::Done) => {}
+                None => {
+                    marks.insert(next, Mark::Visiting);
+                    stack_pos.insert(next, stack.len());
+                    stack.push(next);
+                    frames.push((next, 0));
                 }
             }
-        }
-        stack.pop();
-        marks.insert(node, Mark::Done);
-    }
-    for uid in edges.keys() {
-        if !marks.contains_key(uid) {
-            dfs(uid, &edges, &mut marks, &mut Vec::new(), &mut cycles);
         }
     }
     cycles
@@ -1254,24 +1351,35 @@ pub fn plan_task_sync(
             *remote_counts.entry(uid.as_str()).or_default() += 1;
         }
     }
-    let mut conflicted: Vec<&str> = Vec::new();
+    // Remote indexes by UID, built once: finding the
+    // remote twin by scanning `remote` per local task
+    // (and rescanning it per duplicate) was quadratic in
+    // collection size. First remote entry per UID wins,
+    // as the old `find` did; every entry is listed so
+    // duplicate marking still covers all twins.
+    let mut remote_by_uid: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (idx, res) in remote.iter().enumerate() {
+        if let Some(uid) = &res.uid {
+            remote_by_uid.entry(uid.as_str()).or_default().push(idx);
+        }
+    }
+    let mut conflicted: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for task in local.iter().take(MAX_TASKS) {
         let duplicate_local = local_counts[task.uid.as_str()] > 1;
         let duplicate_remote = remote_counts.get(task.uid.as_str()).copied().unwrap_or(0) > 1;
         if duplicate_local || duplicate_remote {
-            for (idx, res) in remote.iter().enumerate() {
-                if res.uid.as_deref() == Some(task.uid.as_str()) {
+            if let Some(idxs) = remote_by_uid.get(task.uid.as_str()) {
+                for &idx in idxs {
                     matched_remote[idx] = true;
                 }
             }
-            if !conflicted.contains(&task.uid.as_str()) {
-                conflicted.push(task.uid.as_str());
+            if conflicted.insert(task.uid.as_str()) {
                 actions.push(TaskSyncAction::Conflict {
                     uid: task.uid.clone(),
-                    href: remote
-                        .iter()
-                        .find(|r| r.uid.as_deref() == Some(task.uid.as_str()))
-                        .map(|r| r.href.clone())
+                    href: remote_by_uid
+                        .get(task.uid.as_str())
+                        .and_then(|idxs| idxs.first())
+                        .map(|&idx| remote[idx].href.clone())
                         .unwrap_or_else(|| task_resource_href(collection_href, &task.uid)),
                     reason: if duplicate_local {
                         "duplicate task UID locally; identity is ambiguous".into()
@@ -1283,10 +1391,10 @@ pub fn plan_task_sync(
             continue;
         }
         let local_hash = task_content_hash(task);
-        let found = remote
-            .iter()
-            .enumerate()
-            .find(|(_, r)| r.uid.as_deref() == Some(task.uid.as_str()));
+        let found = remote_by_uid
+            .get(task.uid.as_str())
+            .and_then(|idxs| idxs.first())
+            .map(|&idx| (idx, &remote[idx]));
         match found {
             None => actions.push(TaskSyncAction::Upload {
                 uid: task.uid.clone(),
@@ -1406,6 +1514,46 @@ mod tests {
         assert!(written.contains("X-CUSTOM-THING:keep-me"));
         // No UID/summary: skipped, not half-imported.
         assert!(parse_tasks("BEGIN:VTODO\r\nSUMMARY:No uid\r\nEND:VTODO\r\n", "c").is_empty());
+    }
+
+    #[test]
+    fn blocked_by_duplicate_uid_first_task_wins() {
+        let now = dt(2026, 12, 18, 12, 0);
+        let mut dependent = Task::new("main", "c", "Main");
+        dependent.relations = vec![
+            TaskRelation {
+                reltype: TaskRelType::DependsOn,
+                uid: "dep".into(),
+            },
+            TaskRelation {
+                reltype: TaskRelType::DependsOn,
+                uid: "missing".into(),
+            },
+        ];
+        // First "dep" is completed, duplicate is open: the
+        // first match wins, so only the missing dep blocks.
+        let mut done_first = Task::new("dep", "c", "Done copy");
+        done_first.complete(now);
+        let open_copy = Task::new("dep", "c", "Open copy");
+        let tasks = vec![done_first, open_copy, dependent.clone()];
+        assert_eq!(
+            task_blocked_by(&tasks, &dependent),
+            vec!["missing".to_string()]
+        );
+        // Reversed: first "dep" open blocks even though a
+        // later duplicate is completed.
+        let mut done_copy = Task::new("dep", "c", "Done copy");
+        done_copy.complete(now);
+        let tasks = vec![
+            Task::new("dep", "c", "Open copy"),
+            done_copy,
+            dependent.clone(),
+        ];
+        assert_eq!(
+            task_blocked_by(&tasks, &dependent),
+            vec!["dep".to_string(), "missing".to_string()]
+        );
+        assert!(ready_tasks(&tasks, now).iter().all(|t| t.uid != "main"));
     }
 
     #[test]
@@ -1676,6 +1824,236 @@ mod tests {
     }
 
     #[test]
+    fn chief0641_task_sync_batch_first_remote_and_duplicates() {
+        // Indexed remote lookup: first remote twin wins
+        // for href/hash, duplicate UIDs on either side are
+        // one conflict each (first href), and every
+        // duplicate remote twin is matched (no downloads
+        // or deletes planned for them afterwards).
+        let mut local: Vec<Task> = (0..200)
+            .map(|i| Task::new(&format!("t{i}"), "cal", "Task"))
+            .collect();
+        local.push(Task::new("dup-local", "cal", "A"));
+        local.push(Task::new("dup-local", "cal", "B"));
+        local.push(Task::new("dup-remote", "cal", "C"));
+        let mut remote: Vec<RemoteTaskResource> = (0..200)
+            .rev()
+            .map(|i| RemoteTaskResource {
+                href: format!("/cal/t{i}.ics"),
+                etag: None,
+                uid: Some(format!("t{i}")),
+                content_hash: Some(task_content_hash(&local[i])),
+            })
+            .collect();
+        remote.push(RemoteTaskResource {
+            href: "/cal/first-dup.ics".into(),
+            etag: None,
+            uid: Some("dup-remote".into()),
+            content_hash: Some("h1".into()),
+        });
+        remote.push(RemoteTaskResource {
+            href: "/cal/second-dup.ics".into(),
+            etag: None,
+            uid: Some("dup-remote".into()),
+            content_hash: Some("h2".into()),
+        });
+        let plan = plan_task_sync("/cal", &local, &remote, &[]);
+        assert_eq!(plan.len(), 202, "{plan:?}");
+        assert!(plan[..200]
+            .iter()
+            .all(|a| matches!(a, TaskSyncAction::Unchanged { .. })));
+        match &plan[200] {
+            TaskSyncAction::Conflict { uid, href, reason } => {
+                assert_eq!(uid, "dup-local");
+                assert!(href.contains("dup-local"), "{href}");
+                assert!(reason.contains("locally"), "{reason}");
+            }
+            other => panic!("expected dup-local conflict, got {other:?}"),
+        }
+        match &plan[201] {
+            TaskSyncAction::Conflict { uid, href, reason } => {
+                assert_eq!(uid, "dup-remote");
+                assert_eq!(href, "/cal/first-dup.ics");
+                assert!(reason.contains("remotely"), "{reason}");
+            }
+            other => panic!("expected dup-remote conflict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chief0641_dependency_cycles_many_back_edges() {
+        // Long chain with repeated back edges: cycles are
+        // discovered in DFS order, deduped, capped at 64.
+        let mut tasks: Vec<Task> = Vec::new();
+        for i in 0..300 {
+            let mut t = Task::new(&format!("n{i:03}"), "c", "T");
+            if i + 1 < 300 {
+                t.relations.push(TaskRelation {
+                    reltype: TaskRelType::DependsOn,
+                    uid: format!("n{:03}", i + 1),
+                });
+            }
+            // Every node also depends back on n000 (twice:
+            // the repeat must not duplicate the cycle).
+            if i > 0 {
+                for _ in 0..2 {
+                    t.relations.push(TaskRelation {
+                        reltype: TaskRelType::DependsOn,
+                        uid: "n000".into(),
+                    });
+                }
+            }
+            tasks.push(t);
+        }
+        let cycles = task_dependency_cycles(&tasks);
+        assert_eq!(cycles.len(), 64, "cap holds under many back edges");
+        assert_eq!(cycles[0].first().map(String::as_str), Some("n000"));
+        assert_eq!(cycles[0].last().map(String::as_str), Some("n000"));
+        let unique: std::collections::HashSet<_> = cycles.iter().collect();
+        assert_eq!(unique.len(), cycles.len(), "no duplicate cycles");
+        // Self-loop still reported exactly once.
+        let mut selfish = Task::new("self", "c", "S");
+        selfish.relations = vec![
+            TaskRelation {
+                reltype: TaskRelType::DependsOn,
+                uid: "self".into(),
+            },
+            TaskRelation {
+                reltype: TaskRelType::DependsOn,
+                uid: "self".into(),
+            },
+        ];
+        assert_eq!(
+            task_dependency_cycles(&[selfish]),
+            vec![vec!["self".to_string(), "self".to_string()]]
+        );
+    }
+
+    #[test]
+    fn chief0741_dependency_cycles_exact_order_and_duplicates() {
+        // Slice-keyed dedupe + cap-first: exact discovery
+        // order, duplicate back edges, and a second cycle
+        // sharing a node are pinned.
+        let rel = |uid: &str| TaskRelation {
+            reltype: TaskRelType::DependsOn,
+            uid: uid.into(),
+        };
+        let mut a = Task::new("a", "c", "A");
+        a.relations = vec![rel("b"), rel("b")];
+        let mut b = Task::new("b", "c", "B");
+        b.relations = vec![rel("a"), rel("a"), rel("c")];
+        let mut c = Task::new("c", "c", "C");
+        c.relations = vec![rel("b"), rel("c")];
+        assert_eq!(
+            task_dependency_cycles(&[a, b, c]),
+            vec![
+                vec!["a".to_string(), "b".to_string(), "a".to_string()],
+                vec!["b".to_string(), "c".to_string(), "b".to_string()],
+                vec!["c".to_string(), "c".to_string()],
+            ]
+        );
+    }
+
+    #[test]
+    fn chief1011_dependency_cycles_duplicate_back_edge_chain() {
+        // Remy #2341 must-fix shape: chain n0 -> ... ->
+        // n9999, every node also depending on n0 eight
+        // times with the back edges listed before the
+        // chain edge. Duplicate back edges dedupe on the
+        // (node, next) pair, so work stays proportional
+        // to the edge list; the iterative DFS also walks
+        // the 10k-deep chain without call-stack growth.
+        // Exact discovery: at depth i the first back edge
+        // reports [n0, n1, ..., ni, n0]; the cap fills at
+        // i = 64 and every later edge is cap-skipped.
+        let rel = |uid: String| TaskRelation {
+            reltype: TaskRelType::DependsOn,
+            uid,
+        };
+        let mut tasks: Vec<Task> = Vec::new();
+        for i in 0..10_000usize {
+            let mut t = Task::new(&format!("n{i:05}"), "c", "T");
+            if i > 0 {
+                for _ in 0..8 {
+                    t.relations.push(rel("n00000".into()));
+                }
+            }
+            if i + 1 < 10_000 {
+                t.relations.push(rel(format!("n{:05}", i + 1)));
+            }
+            tasks.push(t);
+        }
+        let cycles = task_dependency_cycles(&tasks);
+        assert_eq!(cycles.len(), 64, "cap holds under duplicate back edges");
+        assert_eq!(
+            cycles[0],
+            vec![
+                "n00000".to_string(),
+                "n00001".to_string(),
+                "n00000".to_string()
+            ]
+        );
+        assert_eq!(cycles[63].len(), 66);
+        assert_eq!(cycles[63][0], "n00000");
+        assert_eq!(cycles[63][1], "n00001");
+        assert_eq!(cycles[63][64], "n00064");
+        assert_eq!(cycles[63][65], "n00000");
+        let unique: std::collections::HashSet<_> = cycles.iter().collect();
+        assert_eq!(unique.len(), cycles.len(), "no duplicate cycles");
+        // A long acyclic chain is a DAG verdict, not a
+        // stack overflow.
+        let mut chain: Vec<Task> = Vec::new();
+        for i in 0..20_000usize {
+            let mut t = Task::new(&format!("n{i:05}"), "c", "T");
+            if i + 1 < 20_000 {
+                t.relations.push(rel(format!("n{:05}", i + 1)));
+            }
+            chain.push(t);
+        }
+        assert!(task_dependency_cycles(&chain).is_empty());
+    }
+
+    #[test]
+    fn chief0741_task_exdate_many_duplicate_lines() {
+        // Binary-search merge: thousands of duplicate
+        // EXDATE lines add nothing and stay sorted; a
+        // later new date merges in order.
+        let mut doc = String::from(
+            "BEGIN:VTODO\r\nUID:t1\r\nSUMMARY:T\r\nEXDATE:20261203T090000,20261201T090000\r\n",
+        );
+        for _ in 0..5_000 {
+            doc.push_str("EXDATE:20261201T090000,20261203T090000,20261201T090000\r\n");
+        }
+        doc.push_str("EXDATE:20261202T090000\r\nEND:VTODO\r\n");
+        let tasks = parse_tasks(&doc, "c");
+        assert_eq!(tasks[0].exdates.len(), 3);
+        assert!(tasks[0].exdates.windows(2).all(|w| w[0] < w[1]));
+        assert!(tasks[0].extra.is_empty(), "{:?}", tasks[0].extra);
+    }
+
+    #[test]
+    fn chief0641_task_exdate_dedupe_sort_and_over_cap_extra() {
+        // EXDATE dedupes first-occurrence and sorts; an
+        // over-cap hostile line stays verbatim in extra
+        // without being modelled.
+        let doc = "BEGIN:VTODO\r\nUID:t1\r\nSUMMARY:T\r\n\
+            EXDATE:20261203T090000,20261201T090000,20261203T090000\r\n\
+            RDATE:20261202T090000,20261202T090000\r\nEND:VTODO\r\n";
+        let tasks = parse_tasks(doc, "c");
+        assert_eq!(tasks[0].exdates.len(), 2);
+        assert!(tasks[0].exdates[0] < tasks[0].exdates[1]);
+        assert_eq!(tasks[0].rdates.len(), 1);
+        let many = vec!["20261201T090000"; MAX_TASK_RECURRENCE_DATES + 1].join(",");
+        let doc = format!("BEGIN:VTODO\r\nUID:t2\r\nSUMMARY:T\r\nEXDATE:{many}\r\nEND:VTODO\r\n");
+        let tasks = parse_tasks(&doc, "c");
+        assert!(tasks[0].exdates.is_empty());
+        assert!(
+            tasks[0].extra.iter().any(|l| l.starts_with("EXDATE:")),
+            "over-cap line verbatim in extra"
+        );
+    }
+
+    #[test]
     fn leap7_task_sync_planner_decisions() {
         let mut local = Task::new("t1", "cal", "One");
         let known = vec![("t1".to_string(), task_content_hash(&local))];
@@ -1728,5 +2106,33 @@ mod tests {
         );
         assert!(matches!(plan[1], TaskSyncAction::Download { .. }));
         assert!(matches!(&plan[2], TaskSyncAction::Delete { uid, .. } if uid == "gone"));
+    }
+
+    #[test]
+    fn chief1241_dependency_cycles_deep_duplicate_back_edges() {
+        // Chain edge first, duplicates concentrated at the
+        // deepest node: cap has not filled, so this is the
+        // shape that paid O(path) hashing per duplicate.
+        let rel = |uid: String| TaskRelation {
+            reltype: TaskRelType::DependsOn,
+            uid,
+        };
+        let mut tasks: Vec<Task> = Vec::new();
+        for i in 0..2_000usize {
+            let mut t = Task::new(&format!("n{i:05}"), "c", "T");
+            if i + 1 < 2_000 {
+                t.relations.push(rel(format!("n{:05}", i + 1)));
+            } else {
+                for _ in 0..5_000 {
+                    t.relations.push(rel("n00000".into()));
+                }
+            }
+            tasks.push(t);
+        }
+        let cycles = task_dependency_cycles(&tasks);
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0].len(), 2_001);
+        assert_eq!(cycles[0][0], "n00000");
+        assert_eq!(cycles[0][2_000], "n00000");
     }
 }

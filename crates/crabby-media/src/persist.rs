@@ -812,7 +812,7 @@ fn plain_decimal(s: &str) -> bool {
 }
 
 fn plain_uint(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s.len() == 1 || !s.starts_with('0'))
+    foundation::text::plain_uint(s)
 }
 
 /// Parse a state file strictly (see module docs): unknown

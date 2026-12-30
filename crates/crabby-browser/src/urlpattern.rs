@@ -364,9 +364,24 @@ fn punycode_encode(label: &str) -> String {
 /// through lowercased. `None` on malformed percent escapes.
 fn canonical_host_label(label: &str) -> Option<String> {
     let decoded = percent_decode_host(label)?;
+    canonical_decoded_host_label(&decoded)
+}
+
+/// chief1111: label canonicalization for already-decoded
+/// text. canonicalize_host percent-decodes the whole host
+/// once; routing its labels through canonical_host_label
+/// decoded a second time, so "example%252ecom" matched
+/// "example.com" while navigation sees a different host.
+fn canonical_decoded_host_label(decoded: &str) -> Option<String> {
     let lowered: String = decoded.chars().flat_map(|c| c.to_lowercase()).collect();
     if lowered.is_ascii() {
         Some(lowered)
+    } else if lowered.chars().take(65).count() > 64 {
+        // Punycode is quadratic in distinct code points and
+        // a valid IDNA label encodes to at most 63 bytes
+        // (so at most ~59 input chars); longer non-ASCII
+        // labels are invalid, refuse before encoding.
+        None
     } else {
         Some(format!("xn--{}", punycode_encode(&lowered)))
     }
@@ -485,7 +500,7 @@ fn canonicalize_host(host: &str) -> Option<String> {
     }
     let mut labels = Vec::new();
     for label in decoded.split('.') {
-        labels.push(canonical_host_label(label)?);
+        labels.push(canonical_decoded_host_label(label)?);
     }
     Some(labels.join("."))
 }
@@ -626,9 +641,12 @@ fn remove_dot_segments(path: &str) -> String {
         return path.to_string();
     }
     let absolute = path.starts_with('/');
+    // Segments collected once: recounting split('/') per
+    // empty segment made slash-heavy paths quadratic.
+    let segments: Vec<&str> = path.split('/').collect();
     let mut out: Vec<&str> = Vec::new();
     let mut trailing_slash = false;
-    for (i, seg) in path.split('/').enumerate() {
+    for (i, seg) in segments.iter().enumerate() {
         if i == 0 && seg.is_empty() && absolute {
             continue;
         }
@@ -639,14 +657,14 @@ fn remove_dot_segments(path: &str) -> String {
             trailing_slash = true;
         } else if seg.is_empty() {
             // Interior or trailing empty segment (// or final /).
-            if i + 1 == path.split('/').count() {
+            if i + 1 == segments.len() {
                 trailing_slash = true;
             } else {
-                out.push(seg);
+                out.push(*seg);
                 trailing_slash = false;
             }
         } else {
-            out.push(seg);
+            out.push(*seg);
             trailing_slash = false;
         }
     }
@@ -871,7 +889,17 @@ fn canonical_concrete_port(port: &str, scheme: &str) -> Option<String> {
     if !port.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let value: u32 = port.trim_start_matches('0').parse().unwrap_or(0);
+    // chief1111: an over-u32 digit string used to fall back
+    // to port 0 and match a :0 pattern; reject it instead.
+    let trimmed = port.trim_start_matches('0');
+    if trimmed.len() > 5 {
+        return None;
+    }
+    let value: u32 = if trimmed.is_empty() {
+        0
+    } else {
+        trimmed.parse().ok()?
+    };
     if value > 65535 {
         return None;
     }
@@ -993,32 +1021,27 @@ pub fn split_init_input(init: &UrlPatternInit) -> Option<Vec<String>> {
             }
         }
     }
-    parts[0] = parts[0].trim_end_matches(':').to_ascii_lowercase();
+    {
+        let mut scheme = std::mem::take(&mut parts[0]);
+        while scheme.ends_with(':') {
+            scheme.pop();
+        }
+        scheme.make_ascii_lowercase();
+        parts[0] = scheme;
+    }
     parts[3] = if parts[3].starts_with('[') {
-        canonicalize_ipv6_host(&parts[3].clone())?
+        canonicalize_ipv6_host(&std::mem::take(&mut parts[3]))?
     } else {
-        canonicalize_host(&parts[3].clone())?
+        canonicalize_host(&std::mem::take(&mut parts[3]))?
     };
-    parts[4] = canonical_concrete_port(&parts[4].clone(), &parts[0].clone())?;
-    parts[5] = encode_concrete(&remove_dot_segments(&parts[5].clone()), "^{}");
-    parts[6] = encode_concrete(
-        parts[6]
-            .strip_prefix('?')
-            .unwrap_or(&parts[6])
-            .to_string()
-            .as_str(),
-        "",
-    );
-    parts[7] = encode_concrete(
-        parts[7]
-            .strip_prefix('#')
-            .unwrap_or(&parts[7])
-            .to_string()
-            .as_str(),
-        "",
-    );
-    parts[1] = encode_concrete(&parts[1].clone(), "/:;=@[\\]^|");
-    parts[2] = encode_concrete(&parts[2].clone(), "/:;=@[\\]^|");
+    parts[4] = canonical_concrete_port(&std::mem::take(&mut parts[4]), &parts[0])?;
+    parts[5] = encode_concrete(&remove_dot_segments(&std::mem::take(&mut parts[5])), "^{}");
+    let search = std::mem::take(&mut parts[6]);
+    parts[6] = encode_concrete(search.strip_prefix('?').unwrap_or(&search), "");
+    let hash = std::mem::take(&mut parts[7]);
+    parts[7] = encode_concrete(hash.strip_prefix('#').unwrap_or(&hash), "");
+    parts[1] = encode_concrete(&std::mem::take(&mut parts[1]), "/:;=@[\\]^|");
+    parts[2] = encode_concrete(&std::mem::take(&mut parts[2]), "/:;=@[\\]^|");
     Some(parts)
 }
 
@@ -1043,7 +1066,9 @@ enum Token {
 #[derive(Default)]
 struct ParseState {
     wildcard: usize,
-    names: Vec<String>,
+    /// Group names seen (duplicate check); a set, since a
+    /// Vec scan per group made many-group patterns quadratic.
+    names: std::collections::HashSet<String>,
     has_regexp: bool,
 }
 
@@ -1115,7 +1140,7 @@ fn parse_tokens(
                         "URLPattern: duplicate group name '{name}' in {component} pattern"
                     ));
                 }
-                state.names.push(name.clone());
+                state.names.insert(name.clone());
                 let (regex, next) = if j < chars.len() && chars[j] == '(' {
                     let (text, after) = read_balanced(&chars, j)?;
                     validate_custom_regex(&text)?;
@@ -2421,6 +2446,29 @@ fn split_pattern(pattern: &str) -> Option<Vec<String>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn chief1111_host_decoded_once_and_port_overflow_rejected() {
+        assert_eq!(
+            canonicalize_host("example%252ecom").as_deref(),
+            Some("example%2ecom")
+        );
+        assert_eq!(
+            canonicalize_host("example%2ecom").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(canonical_concrete_port("4294967296", "https"), None);
+        assert_eq!(
+            canonical_concrete_port("000000000000000000000443", "https").as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            canonical_concrete_port("65535", "https").as_deref(),
+            Some("65535")
+        );
+        assert_eq!(canonical_concrete_port("65536", "https"), None);
+        assert_eq!(canonical_concrete_port("0", "https").as_deref(), Some("0"));
+    }
+
     fn group(m: &UrlPatternMatch, component: &str, name: &str) -> Option<String> {
         m.component(component)?
             .groups
@@ -3168,5 +3216,39 @@ mod tests {
             ..Default::default()
         })
         .is_none());
+    }
+
+    #[test]
+    fn chief0641b_hostile_pattern_and_host_inputs_bounded() {
+        // Slash-heavy path: dot-segment removal is linear
+        // now (segments collected once).
+        let slashes = format!("{}.", "/".repeat(50_000));
+        let cleaned = remove_dot_segments(&slashes);
+        assert!(cleaned.ends_with('/') && !cleaned.contains('.'));
+        assert_eq!(remove_dot_segments("/a/b/../c/"), "/a/c/");
+        assert_eq!(remove_dot_segments("/a/./b"), "/a/b");
+        // Over-long non-ASCII label refused before punycode;
+        // a real IDNA label still encodes.
+        let label: String = (0..20_000u32)
+            .filter_map(|i| char::from_u32(0x4e00 + i))
+            .collect();
+        assert_eq!(canonical_host_label(&label), None);
+        assert_eq!(
+            canonical_host_label("m\u{fc}nchen").as_deref(),
+            Some("xn--mnchen-3ya")
+        );
+        // Many-group pattern constructs (set-based duplicate
+        // check); duplicates still refuse.
+        let pathname = (0..50).map(|i| format!("/:a{i}")).collect::<String>();
+        let built = UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some(pathname),
+            ..Default::default()
+        });
+        assert!(built.is_ok(), "{built:?}");
+        assert!(UrlPattern::from_init(&UrlPatternInit {
+            pathname: Some("/:id/:id".into()),
+            ..Default::default()
+        })
+        .is_err());
     }
 }

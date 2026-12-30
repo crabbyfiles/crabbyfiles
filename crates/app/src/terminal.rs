@@ -3099,18 +3099,27 @@ mod conpty_helpers {
     /// values the Unix backend sets). Duplicate names keep the
     /// last value; malformed names are dropped.
     pub fn build_env_block(vars: impl IntoIterator<Item = (String, String)>) -> Vec<u16> {
+        // ASCII-uppercase name -> entry index: duplicate lookup
+        // is one hash probe instead of a case-insensitive scan
+        // (with an uppercase allocation per comparison in the
+        // sort). First casing wins, last value wins, exactly as
+        // the old linear `find` left them; non-ASCII names only
+        // merge when byte-identical, as `eq_ignore_ascii_case`
+        // decided.
         let mut entries: Vec<(String, String)> = Vec::new();
+        let mut index: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
         let mut set = |name: &str, value: String| {
             if name.is_empty() || name.contains('=') {
                 return;
             }
-            if let Some(existing) = entries
-                .iter_mut()
-                .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            {
-                existing.1 = value;
-            } else {
-                entries.push((name.to_string(), value));
+            use std::collections::hash_map::Entry;
+            match index.entry(name.to_ascii_uppercase()) {
+                Entry::Occupied(slot) => entries[*slot.get()].1 = value,
+                Entry::Vacant(slot) => {
+                    slot.insert(entries.len());
+                    entries.push((name.to_string(), value));
+                }
             }
         };
         for (name, value) in vars {
@@ -3118,7 +3127,7 @@ mod conpty_helpers {
         }
         set("TERM", "xterm-256color".to_string());
         set("COLORTERM", "truecolor".to_string());
-        entries.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+        entries.sort_by_cached_key(|(name, _)| name.to_ascii_uppercase());
         let mut block = Vec::new();
         for (name, value) in entries {
             block.extend(format!("{name}={value}").encode_utf16());
@@ -4635,6 +4644,52 @@ mod tests {
                 "TERM=xterm-256color",
             ]
         );
+    }
+
+    #[test]
+    fn chief2141_env_block_duplicates_first_casing_last_value() {
+        use super::conpty_helpers::build_env_block;
+        let decode = |vars: Vec<(&str, &str)>| {
+            let block = build_env_block(
+                vars.into_iter()
+                    .map(|(n, v)| (n.to_string(), v.to_string())),
+            );
+            let text = String::from_utf16(&block).unwrap();
+            text.split('\0')
+                .filter(|e| !e.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        // Duplicate names merge ASCII-case-insensitively: first
+        // casing kept, last value wins -- including the forced
+        // TERM/COLORTERM overriding a lowercase original.
+        assert_eq!(
+            decode(vec![
+                ("Path", "one"),
+                ("PATH", "two"),
+                ("term", "dumb"),
+                ("colorterm", "no"),
+                ("Zed", "z"),
+            ]),
+            // Forced TERM/COLORTERM keep the original casing.
+            [
+                "colorterm=truecolor",
+                "Path=two",
+                "term=xterm-256color",
+                "Zed=z",
+            ]
+            .map(str::to_string)
+        );
+        // Empty input still forces TERM/COLORTERM, sorted.
+        assert_eq!(
+            decode(vec![]),
+            ["COLORTERM=truecolor", "TERM=xterm-256color"].map(str::to_string)
+        );
+        // Non-ASCII names merge only when byte-identical.
+        let entries = decode(vec![("\u{c4}PFEL", "1"), ("\u{e4}pfel", "2"), ("\u{c4}PFEL", "3")]);
+        assert!(entries.contains(&"\u{c4}PFEL=3".to_string()), "{entries:?}");
+        assert!(entries.contains(&"\u{e4}pfel=2".to_string()), "{entries:?}");
+        assert_eq!(entries.len(), 4, "{entries:?}");
     }
 
     /// Binary PPM (P6) fixture: self-describing, no encoder.

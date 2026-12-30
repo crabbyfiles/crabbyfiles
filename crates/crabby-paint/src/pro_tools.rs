@@ -110,12 +110,7 @@ fn sane_point(p: (f32, f32)) -> Option<(f32, f32)> {
 }
 
 fn channels(px: u32) -> [f32; 4] {
-    [
-        ((px >> 24) & 0xff) as f32,
-        ((px >> 16) & 0xff) as f32,
-        ((px >> 8) & 0xff) as f32,
-        (px & 0xff) as f32,
-    ]
+    foundation::color::channels(px)
 }
 
 fn pack(c: [f32; 4]) -> u32 {

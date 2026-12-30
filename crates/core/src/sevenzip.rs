@@ -12,7 +12,13 @@
 //! time carry it in the FilesInfo MTime property (FILETIME);
 //! entries without one leave the property's defined-bit clear
 //! rather than fabricating an epoch. No encryption, no anti
-//! items.
+//! items. [`SevenZipStreamWriter`] is the streaming counterpart
+//! for inputs too large to buffer: entries are copied from
+//! readers in bounded chunks into one solid folder, Copy-coded
+//! by default or LZMA2-coded via
+//! [`SevenZipStreamWriter::with_lzma2`] (bounded intake spans
+//! fed to core's chunked LZMA2 encoder), with only per-entry
+//! metadata retained until the trailing header is written.
 //!
 //! Supported:
 //! - Signature header and next-header CRC-32 verification
@@ -56,16 +62,18 @@
 //! whose attributes mark a Unix symlink is extracted as a regular
 //! file holding the target text, never as a symlink.
 
-use std::collections::HashSet;
-#[cfg(any(unix, test))]
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::archive::{
-    crc32, create_contained_dir, inflate_capped, prepare_dest, safe_join, write_contained_file,
-    ArchiveError, ExtractionBudget, ExtractionReport, MtimeRestorer, Result,
+    crc32, crc32_update, create_contained_dir, inflate_capped, prepare_dest, safe_join,
+    write_contained_file, ArchiveError, ExtractionBudget, ExtractionReport, MtimeRestorer, Result,
 };
-use crate::lzma::{decode_lzma, decode_lzma2, encode_lzma, LzmaProps};
+use crate::lzma::{
+    decode_lzma, decode_lzma2, encode_lzma, encode_lzma2, lzma2_dict_prop, LzmaProps,
+};
 
 const SIGNATURE: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
 const MAX_FILES: u64 = 1 << 24;
@@ -195,6 +203,9 @@ impl<'a> Cursor<'a> {
         }
         Ok(value)
     }
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
     fn bitset(&mut self, count: usize) -> Result<Vec<bool>> {
         let bytes = self.bytes(count.div_ceil(8))?;
         Ok((0..count)
@@ -204,6 +215,14 @@ impl<'a> Cursor<'a> {
     /// "All defined" byte, followed by a bitset when not all defined.
     fn defined_bitset(&mut self, count: usize) -> Result<Vec<bool>> {
         if self.byte()? != 0 {
+            // An all-defined marker is one byte; every caller
+            // then reads per-item values (digests/times/attrs)
+            // from the remaining header. Refuse counts that
+            // cannot be backed by those bytes before allocating
+            // a bool per declared item.
+            if count > self.remaining().saturating_mul(8).saturating_add(1024) {
+                return Err(ArchiveError::Invalid("7z defined count exceeds header"));
+            }
             Ok(vec![true; count])
         } else {
             self.bitset(count)
@@ -211,6 +230,10 @@ impl<'a> Cursor<'a> {
     }
     fn digests(&mut self, count: usize) -> Result<Vec<Option<u32>>> {
         let defined = self.defined_bitset(count)?;
+        let defined_count = defined.iter().filter(|&&d| d).count();
+        if defined_count > self.remaining() / 4 {
+            return Err(ArchiveError::Invalid("7z truncated"));
+        }
         let mut out = Vec::with_capacity(count);
         for d in defined {
             out.push(if d { Some(self.u32le()?) } else { None });
@@ -241,10 +264,17 @@ struct Folder {
 
 impl Folder {
     fn total_in(&self) -> u64 {
-        self.coders.iter().map(|c| c.num_in).sum()
+        // Coder stream counts are hostile vint u64s: saturate
+        // instead of overflowing (the folder parse then fails
+        // on the truncated bind/packed stream lists).
+        self.coders
+            .iter()
+            .fold(0u64, |a, c| a.saturating_add(c.num_in))
     }
     fn total_out(&self) -> u64 {
-        self.coders.iter().map(|c| c.num_out).sum()
+        self.coders
+            .iter()
+            .fold(0u64, |a, c| a.saturating_add(c.num_out))
     }
     fn has_aes(&self) -> bool {
         self.coders.iter().any(|c| c.id == AES_CODER_ID)
@@ -293,7 +323,8 @@ fn parse_folder(cur: &mut Cursor) -> Result<Folder> {
             (1, 1)
         };
         let props = if flags & 0x20 != 0 {
-            let n = cur.vint()? as usize;
+            let n = usize::try_from(cur.vint()?)
+                .map_err(|_| ArchiveError::Invalid("7z coder properties truncated"))?;
             cur.bytes(n)?.to_vec()
         } else {
             Vec::new()
@@ -324,7 +355,14 @@ fn parse_folder(cur: &mut Cursor) -> Result<Folder> {
     for _ in 0..total_out - 1 {
         bind_pairs.push((cur.vint()?, cur.vint()?));
     }
-    let num_packed = total_in - (total_out - 1);
+    // Packed streams are what bind pairs do not consume; a
+    // folder declaring more outputs than inputs+1 underflowed
+    // here (panic in debug, a huge packed-stream loop in
+    // release) on a few header bytes.
+    let num_packed = total_in
+        .checked_sub(total_out - 1)
+        .filter(|&n| n > 0)
+        .ok_or(ArchiveError::Invalid("7z folder stream counts"))?;
     let packed_in = if num_packed == 1 {
         let bound_in: HashSet<u64> = bind_pairs.iter().map(|&(i, _)| i).collect();
         let first = (0..total_in)
@@ -343,6 +381,38 @@ fn parse_folder(cur: &mut Cursor) -> Result<Folder> {
         packed_in,
         ..folder
     })
+}
+
+/// Refuse a declared substream total past the file cap
+/// before anything allocates in proportion to it: a few
+/// header bytes must not amplify into unbounded vectors
+/// (substreams correspond to files with streams, so
+/// `MAX_FILES` is the natural bound). Checked at the
+/// allocation points (`K_CRC`, the default-fill loop), not
+/// on read, so a later `K_NUM_UNPACK_STREAM` overwriting an
+/// earlier huge value is still accepted exactly as before.
+fn check_substream_total(sub_num: &[u64]) -> Result<()> {
+    check_substream_total_within(sub_num, usize::MAX)
+}
+
+/// As above, plus an input-proportional bound at allocation
+/// points: substreams correspond to named files (at least a
+/// two-byte name terminator each in the remaining header) or
+/// to digest/size records in it, so a total far beyond the
+/// remaining header bytes is a declaration-only amplification.
+fn check_substream_total_within(sub_num: &[u64], remaining: usize) -> Result<()> {
+    let limit = (remaining as u64)
+        .saturating_mul(8)
+        .saturating_add(4096)
+        .min(MAX_FILES);
+    let mut total: u64 = 0;
+    for &n in sub_num {
+        total = total
+            .checked_add(n)
+            .filter(|&t| t <= limit)
+            .ok_or(ArchiveError::Invalid("7z substream count"))?;
+    }
+    Ok(())
 }
 
 fn parse_streams_info(cur: &mut Cursor) -> Result<StreamsInfo> {
@@ -426,6 +496,7 @@ fn parse_streams_info(cur: &mut Cursor) -> Result<StreamsInfo> {
                             }
                         }
                         K_CRC => {
+                            check_substream_total_within(&info.sub_num, cur.remaining())?;
                             // Digests for every substream except folders
                             // with a single substream whose folder digest
                             // is already defined.
@@ -463,11 +534,23 @@ fn parse_streams_info(cur: &mut Cursor) -> Result<StreamsInfo> {
     if info.sub_sizes.is_empty() {
         info.sub_sizes = vec![Vec::new(); info.folders.len()];
     }
+    check_substream_total_within(&info.sub_num, cur.remaining())?;
     for (i, folder) in info.folders.iter().enumerate() {
         let n = info.sub_num[i] as usize;
-        let known: u64 = info.sub_sizes[i].iter().sum();
+        if info.sub_sizes[i].len() > n {
+            return Err(ArchiveError::Invalid("7z substream count"));
+        }
+        // Substream sizes are hostile vint u64s: a plain sum
+        // overflowed (panic/wrap past the exceed check below).
+        let known: u64 = info.sub_sizes[i]
+            .iter()
+            .try_fold(0u64, |a, &size| a.checked_add(size))
+            .ok_or(ArchiveError::Invalid("7z substream sizes exceed folder"))?;
         let total = folder.unpack_size();
-        if known > total {
+        if known > total || (info.sub_sizes[i].len() == n && n > 0 && known != total) {
+            // Explicit sizes for every substream (only
+            // reachable via repeated K_SIZE sections) must
+            // partition the folder exactly.
             return Err(ArchiveError::Invalid("7z substream sizes exceed folder"));
         }
         while info.sub_sizes[i].len() < n {
@@ -703,7 +786,7 @@ fn apply_coder(
         // BZip2; the packed stream is a complete bzip2 stream (the
         // coder properties carry the block-size level, which the
         // stream header already states).
-        [0x04, 0x02, 0x02] => crate::bzip2::decode_bzip2(input)?,
+        [0x04, 0x02, 0x02] => crate::bzip2::decode_bzip2_capped(input, expected_size)?,
         id if id == AES_CODER_ID => {
             let password = password.ok_or(ArchiveError::Unsupported(
                 "password-protected 7z data (password required)",
@@ -821,29 +904,84 @@ fn folder_packed_range(
     archive_len: usize,
 ) -> Result<(usize, usize)> {
     let mut pack_index = 0usize;
-    let mut offset = 32u64 + info.pack_pos;
+    // Pack sizes are hostile u64s: saturate every sum so an
+    // overflowing total lands in packed_range's truncation
+    // error instead of panicking (debug) or wrapping to a
+    // small in-range offset (release).
+    let mut offset = 32u64.saturating_add(info.pack_pos);
     for (i, folder) in info.folders.iter().enumerate() {
         let mut size = 0u64;
         for _ in 0..folder.packed_in.len() {
-            size += info
-                .pack_sizes
-                .get(pack_index)
-                .copied()
-                .ok_or(ArchiveError::Invalid("7z pack sizes missing"))?;
+            size = size.saturating_add(
+                info.pack_sizes
+                    .get(pack_index)
+                    .copied()
+                    .ok_or(ArchiveError::Invalid("7z pack sizes missing"))?,
+            );
             pack_index += 1;
         }
         if i == index {
-            let start = usize::try_from(offset)
-                .map_err(|_| ArchiveError::Invalid("7z pack offset overflow"))?;
-            let end = start
-                .checked_add(size as usize)
-                .filter(|&e| e <= archive_len)
-                .ok_or(ArchiveError::Invalid("7z packed data truncated"))?;
-            return Ok((start, end));
+            return packed_range(offset, size, archive_len);
         }
-        offset += size;
+        offset = offset.saturating_add(size);
     }
     Err(ArchiveError::Invalid("7z folder index"))
+}
+
+/// Packed `(offset, size)` per folder in one pass, for callers
+/// touching many folders: resolving each folder's range from
+/// scratch rescans every earlier folder, quadratic at the
+/// folder-count cap. `None` from the first folder whose pack
+/// sizes are missing onward, so a caller touching folders in
+/// order reports the same error at the same folder as
+/// [`folder_packed_range`] would, and untouched later folders
+/// never fail an earlier read.
+fn folder_packed_offsets(info: &StreamsInfo) -> Vec<Option<(u64, u64)>> {
+    let mut offsets = Vec::with_capacity(info.folders.len());
+    let mut pack_index = 0usize;
+    let mut offset = 32u64.saturating_add(info.pack_pos);
+    let mut missing = false;
+    for folder in &info.folders {
+        if missing {
+            offsets.push(None);
+            continue;
+        }
+        let mut size = 0u64;
+        for _ in 0..folder.packed_in.len() {
+            match info.pack_sizes.get(pack_index) {
+                Some(n) => size = size.saturating_add(*n),
+                None => missing = true,
+            }
+            pack_index += 1;
+        }
+        if missing {
+            offsets.push(None);
+        } else {
+            offsets.push(Some((offset, size)));
+            offset = offset.saturating_add(size);
+        }
+    }
+    offsets
+}
+
+fn packed_range(offset: u64, size: u64, archive_len: usize) -> Result<(usize, usize)> {
+    let start =
+        usize::try_from(offset).map_err(|_| ArchiveError::Invalid("7z pack offset overflow"))?;
+    let size =
+        usize::try_from(size).map_err(|_| ArchiveError::Invalid("7z packed data truncated"))?;
+    let end = start
+        .checked_add(size)
+        .filter(|&e| e <= archive_len)
+        .ok_or(ArchiveError::Invalid("7z packed data truncated"))?;
+    Ok((start, end))
+}
+
+fn packed_range_from(
+    offset_size: Option<(u64, u64)>,
+    archive_len: usize,
+) -> Result<(usize, usize)> {
+    let (offset, size) = offset_size.ok_or(ArchiveError::Invalid("7z pack sizes missing"))?;
+    packed_range(offset, size, archive_len)
 }
 
 // ---------- files info ----------
@@ -878,7 +1016,12 @@ fn unix_to_filetime(unix: i64) -> Option<u64> {
 
 fn parse_files_info(cur: &mut Cursor) -> Result<FilesInfo> {
     let num_files = cur.vint()?;
-    if num_files > MAX_FILES {
+    // Every listed file carries at least its name record in
+    // the remaining header (an empty name is its two-byte
+    // terminator); a count beyond that is declaration-only
+    // and must not allocate six per-file vectors.
+    let backed = (cur.remaining() as u64 / 2).saturating_add(64);
+    if num_files > MAX_FILES.min(backed) {
         return Err(ArchiveError::Invalid("7z file count"));
     }
     let n = num_files as usize;
@@ -895,7 +1038,8 @@ fn parse_files_info(cur: &mut Cursor) -> Result<FilesInfo> {
         if id == K_END {
             break;
         }
-        let size = cur.vint()? as usize;
+        let size = usize::try_from(cur.vint()?)
+            .map_err(|_| ArchiveError::Invalid("7z files info truncated"))?;
         let prop_end = cur
             .pos
             .checked_add(size)
@@ -1011,7 +1155,8 @@ fn parse_header_bytes(
                     break;
                 }
                 cur.byte()?;
-                let size = cur.vint()? as usize;
+                let size = usize::try_from(cur.vint()?)
+                    .map_err(|_| ArchiveError::Invalid("7z truncated"))?;
                 cur.bytes(size)?;
             },
             K_MAIN_STREAMS_INFO => streams = Some(parse_streams_info(&mut cur)?),
@@ -1019,8 +1164,9 @@ fn parse_header_bytes(
             K_ENCODED_HEADER => {
                 let info = parse_streams_info(&mut cur)?;
                 let mut decoded = Vec::new();
+                let packed_offsets = folder_packed_offsets(&info);
                 for i in 0..info.folders.len() {
-                    let (start, end) = folder_packed_range(&info, i, archive.len())?;
+                    let (start, end) = packed_range_from(packed_offsets[i], archive.len())?;
                     decoded.extend_from_slice(&decode_folder(
                         &info.folders[i],
                         &archive[start..end],
@@ -1070,10 +1216,15 @@ fn parse_archive(data: &[u8], password: Option<&[u8]>) -> Result<Parsed> {
     let next_size = u64::from_le_bytes(data[20..28].try_into().unwrap());
     let next_crc = u32::from_le_bytes(data[28..32].try_into().unwrap());
     let header_start = 32usize
-        .checked_add(next_offset as usize)
+        .checked_add(
+            usize::try_from(next_offset)
+                .map_err(|_| ArchiveError::Invalid("7z header offset overflow"))?,
+        )
         .ok_or(ArchiveError::Invalid("7z header offset overflow"))?;
     let header_end = header_start
-        .checked_add(next_size as usize)
+        .checked_add(
+            usize::try_from(next_size).map_err(|_| ArchiveError::Invalid("7z header truncated"))?,
+        )
         .filter(|&e| e <= data.len())
         .ok_or(ArchiveError::Invalid("7z header truncated"))?;
     let header = &data[header_start..header_end];
@@ -1114,7 +1265,7 @@ fn parse_archive(data: &[u8], password: Option<&[u8]>) -> Result<Parsed> {
                         None
                     });
                 assignments[next_file] = Some((folder_idx, offset, sub_size, digest));
-                offset += sub_size;
+                offset = offset.saturating_add(sub_size);
                 next_file += 1;
             }
         }
@@ -1131,7 +1282,7 @@ fn parse_archive(data: &[u8], password: Option<&[u8]>) -> Result<Parsed> {
                     let mut ok = true;
                     for _ in 0..folder.packed_in.len() {
                         match info.pack_sizes.get(pack_index) {
-                            Some(n) => size += n,
+                            Some(n) => size = size.saturating_add(*n),
                             None => ok = false,
                         }
                         pack_index += 1;
@@ -1143,6 +1294,10 @@ fn parse_archive(data: &[u8], password: Option<&[u8]>) -> Result<Parsed> {
         None => Vec::new(),
     };
 
+    // Folder method labels are rebuilt per entry otherwise:
+    // a solid folder with many coders and many entries would
+    // re-join the same label for every file.
+    let mut method_labels: HashMap<usize, String> = HashMap::new();
     let mut entries = Vec::with_capacity(files.names.len());
     for i in 0..files.names.len() {
         let has_stream = !files.empty_stream[i];
@@ -1161,12 +1316,17 @@ fn parse_archive(data: &[u8], password: Option<&[u8]>) -> Result<Parsed> {
             match (folder_index, &streams) {
                 (Some(f), Some(info)) => {
                     let folder = &info.folders[f];
-                    let method = folder
-                        .coders
-                        .iter()
-                        .map(|c| coder_label(&c.id))
-                        .collect::<Vec<_>>()
-                        .join("+");
+                    let method = method_labels
+                        .entry(f)
+                        .or_insert_with(|| {
+                            folder
+                                .coders
+                                .iter()
+                                .map(|c| coder_label(&c.id))
+                                .collect::<Vec<_>>()
+                                .join("+")
+                        })
+                        .clone();
                     let solid = info.sub_num.get(f).copied().unwrap_or(1) > 1;
                     let folder_packed_size = folder_packed.get(f).copied().flatten();
                     (
@@ -1213,6 +1373,23 @@ pub fn list_7z_with_password(data: &[u8], password: Option<&[u8]>) -> Result<Vec
     Ok(parse_archive(data, password)?.entries)
 }
 
+/// Byte range of one entry inside its decoded folder. Offset
+/// and size are hostile u64s (crafted substream sizes): every
+/// conversion/addition is checked, in both the read and the
+/// extract path (the extract path previously added plainly,
+/// panicking or wrapping into a slicing panic).
+fn entry_folder_range(entry: &SevenZipEntry, folder_len: usize) -> Result<(usize, usize)> {
+    let from = usize::try_from(entry.offset_in_folder)
+        .map_err(|_| ArchiveError::Invalid("7z entry past folder end"))?;
+    let size = usize::try_from(entry.size)
+        .map_err(|_| ArchiveError::Invalid("7z entry past folder end"))?;
+    let to = from
+        .checked_add(size)
+        .filter(|&e| e <= folder_len)
+        .ok_or(ArchiveError::Invalid("7z entry past folder end"))?;
+    Ok((from, to))
+}
+
 fn read_entry_from(
     parsed: &Parsed,
     data: &[u8],
@@ -1240,11 +1417,7 @@ fn read_entry_from(
         password,
         "wrong password or corrupt encrypted 7z entry",
     )?;
-    let from = entry.offset_in_folder as usize;
-    let to = from
-        .checked_add(entry.size as usize)
-        .filter(|&e| e <= folder_data.len())
-        .ok_or(ArchiveError::Invalid("7z entry past folder end"))?;
+    let (from, to) = entry_folder_range(entry, folder_data.len())?;
     let out = folder_data[from..to].to_vec();
     if let Some(expected) = entry.crc32 {
         let actual = crc32(&out);
@@ -1371,22 +1544,71 @@ pub fn extract_7z_with_password_progress_with_report(
         safe_join(dest, &entry.name)?;
         budget.check_entry(if entry.is_dir { 0 } else { entry.size }, None)?;
     }
+    // Charge each referenced folder's unreferenced gap: an
+    // anti/directory substream sharing a folder with one tiny
+    // file is charged ~0 by entry sizes, but decoding
+    // materializes the whole folder stream. The gap binds
+    // against the total cap and the whole-archive ratio
+    // below, before any folder is decoded.
+    if let Some(info) = &parsed.streams {
+        let mut folder_entry_bytes = vec![0u64; info.folders.len()];
+        let mut folder_referenced = vec![false; info.folders.len()];
+        for entry in &parsed.entries {
+            if entry.is_anti || entry.is_dir || !entry.has_stream {
+                continue;
+            }
+            if let Some(folder_idx) = entry.folder_index {
+                if let Some(slot) = folder_entry_bytes.get_mut(folder_idx) {
+                    *slot = slot.saturating_add(entry.size);
+                    folder_referenced[folder_idx] = true;
+                }
+            }
+        }
+        for (folder_idx, folder) in info.folders.iter().enumerate() {
+            if folder_referenced[folder_idx] {
+                budget.charge_decoded_gap(
+                    folder
+                        .unpack_size()
+                        .saturating_sub(folder_entry_bytes[folder_idx]),
+                )?;
+            }
+        }
+    }
     budget.check_archive_ratio(budget.total_bytes(), data.len() as u64)?;
     let total: u64 = parsed
         .entries
         .iter()
         .filter(|e| !e.is_dir && !e.is_anti)
-        .map(|e| e.size)
-        .sum();
+        .fold(0u64, |acc, e| acc.saturating_add(e.size));
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
     let mut done: u64 = 0;
-    // Decode each folder once, on first use.
+    // Decode each folder once, on first use. Packed offsets
+    // are resolved in one pass up front (errors still surface
+    // only when a folder is first touched).
     let mut folder_cache: Vec<Option<Vec<u8>>> = match &parsed.streams {
         Some(info) => vec![None; info.folders.len()],
         None => Vec::new(),
     };
+    let packed_offsets: Vec<Option<(u64, u64)>> = match &parsed.streams {
+        Some(info) => folder_packed_offsets(info),
+        None => Vec::new(),
+    };
+    // Evict each decoded folder after its last referencing
+    // entry instead of retaining every folder to the end.
+    let mut folder_remaining = vec![0usize; folder_cache.len()];
+    for entry in &parsed.entries {
+        if entry.is_anti || entry.is_dir || !entry.has_stream {
+            continue;
+        }
+        if let Some(slot) = entry
+            .folder_index
+            .and_then(|idx| folder_remaining.get_mut(idx))
+        {
+            *slot += 1;
+        }
+    }
     for entry in &parsed.entries {
         if entry.is_anti {
             continue;
@@ -1405,7 +1627,7 @@ pub fn extract_7z_with_password_progress_with_report(
             let info = parsed.streams.as_ref().unwrap();
             let folder_idx = entry.folder_index.unwrap();
             if folder_cache[folder_idx].is_none() {
-                let (start, end) = folder_packed_range(info, folder_idx, data.len())?;
+                let (start, end) = packed_range_from(packed_offsets[folder_idx], data.len())?;
                 folder_cache[folder_idx] = Some(decode_folder(
                     &info.folders[folder_idx],
                     &data[start..end],
@@ -1414,12 +1636,13 @@ pub fn extract_7z_with_password_progress_with_report(
                 )?);
             }
             let folder_data = folder_cache[folder_idx].as_ref().unwrap();
-            let from = entry.offset_in_folder as usize;
-            let to = from + entry.size as usize;
-            if to > folder_data.len() {
-                return Err(ArchiveError::Invalid("7z entry past folder end"));
+            let (from, to) = entry_folder_range(entry, folder_data.len())?;
+            let slice = folder_data[from..to].to_vec();
+            folder_remaining[folder_idx] = folder_remaining[folder_idx].saturating_sub(1);
+            if folder_remaining[folder_idx] == 0 {
+                folder_cache[folder_idx] = None;
             }
-            folder_data[from..to].to_vec()
+            slice
         } else {
             Vec::new()
         };
@@ -1447,7 +1670,7 @@ pub fn extract_7z_with_password_progress_with_report(
             }
         }
         written.push(path);
-        done += entry.size;
+        done = done.saturating_add(entry.size);
     }
     let _ = progress(total, total);
     let (mtimes_restored, mtime_warnings) = mtimes.finish();
@@ -1768,6 +1991,731 @@ impl SevenZipWriter {
     }
 }
 
+// ---------- streaming writer ----------
+
+/// Per-entry metadata retained by [`SevenZipStreamWriter`] until
+/// the trailing header is written. Entry *data* is never
+/// retained; this is name/size/CRC/mtime only, like
+/// [`crate::archive::ZipStreamWriter`]'s central-directory state.
+struct StreamEntryMeta {
+    name: String,
+    is_dir: bool,
+    /// Unpacked size; 0 for directories and empty files.
+    size: u64,
+    /// `Some` only for non-empty files (the ones with a stream);
+    /// directories and empty files are empty-stream entries.
+    crc: Option<u32>,
+    mtime: Option<i64>,
+}
+
+/// Read, retrying on `Interrupted` (a signal is not an error).
+fn read_retry(reader: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+/// Normalize an entry name the way [`SevenZipWriter`] does
+/// (backslashes to `/`, a directory's trailing `/` stripped),
+/// then refuse by name anything extraction would refuse: empty
+/// or absolute names, drive prefixes, empty/`.`/`..`
+/// components, and — via [`safe_join`], the extraction rules —
+/// reserved device names, `:` (alternate data streams),
+/// `<>\"|?*`/control characters, and trailing dot/space
+/// components. A file name ending in `/` is refused too: the
+/// reader would list it as a directory. Names over the
+/// reader's 65536 UTF-16-unit cap are refused up front rather
+/// than written unreadable.
+fn normalize_stream_name(name: &str, dir: bool) -> io::Result<String> {
+    let refuse = |why: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("7z entry name {name:?} refused: {why}"),
+        )
+    };
+    let normalized = name.replace('\\', "/");
+    let trimmed = if dir {
+        normalized.trim_end_matches('/')
+    } else {
+        normalized.as_str()
+    };
+    if trimmed.is_empty() {
+        return Err(refuse("empty name"));
+    }
+    if !dir && trimmed.ends_with('/') {
+        return Err(refuse("file name ends with '/'"));
+    }
+    if trimmed.starts_with('/') {
+        return Err(refuse("absolute path"));
+    }
+    for component in trimmed.split('/') {
+        if component.is_empty() {
+            return Err(refuse("empty path component"));
+        }
+        if component == "." || component == ".." {
+            return Err(refuse("dot path component"));
+        }
+    }
+    if safe_join(Path::new("."), trimmed).is_err() {
+        return Err(refuse("unsafe path component"));
+    }
+    if trimmed.encode_utf16().count() > 1 << 16 {
+        return Err(refuse("name exceeds 65536 UTF-16 units"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Folder coder for [`SevenZipStreamWriter`], chosen at
+/// construction. Deflate is not offered here: core's deflate
+/// encoder takes a whole slice, while LZMA2's chunked format
+/// codes bounded spans independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamCoder {
+    Copy,
+    Lzma2,
+}
+
+/// LZMA2 intake span: unpacked bytes buffered before one
+/// [`encode_lzma2`] call, and also the declared dictionary
+/// size (each span's chunks reset the dictionary, so a larger
+/// window would never be used). 1 MiB is the largest span
+/// core's encoder codes as one compressed chunk.
+const LZMA2_SPAN: usize = 1 << 20;
+
+/// Streaming 7z writer: entries are copied from readers to the
+/// sink in bounded (64 KiB) chunks as they are added, so
+/// neither a whole file nor the whole archive is held in
+/// memory — only per-entry metadata (name/size/CRC/mtime) is
+/// retained for the trailing header, which is itself built in
+/// memory at [`finish`](Self::finish) at a size proportional
+/// to the entry count and names, never to the data.
+///
+/// The sink must be seekable, as with 7-Zip, libarchive, and
+/// py7zr: the 32-byte signature header precedes the packed
+/// data but carries the packed size and the trailing header's
+/// size/CRC, which exist only once every entry has streamed.
+/// The first entry writes a zeroed placeholder at the sink's
+/// current position; `finish` appends the header, seeks back
+/// to patch the signature header, and leaves the cursor at
+/// the end of the archive. Bytes already in the sink after
+/// that point are not truncated (the caller owns the sink —
+/// write to a temp file and rename on success).
+///
+/// Layout mirrors [`SevenZipWriter`]: one solid folder holding
+/// every non-empty file in entry order (substream sizes/CRCs
+/// when it holds more than one), plain header, UTF-16LE names,
+/// MTime and Windows attributes as there. [`Self::new`] codes
+/// the folder with Copy (stored); for the same entries its
+/// output is byte-identical to `SevenZipWriter::finish(false)`.
+/// [`Self::with_lzma2`] codes the same solid folder with LZMA2
+/// instead (see there for the memory bound).
+///
+/// Each file declares its size up front (from metadata, in
+/// the usual case). A reader that ends early or has more data
+/// after the declared size — the file changed while archiving
+/// — is refused by name rather than silently archiving a
+/// different byte count than declared.
+///
+/// Failure rules, mirroring `ZipStreamWriter`: a refused name,
+/// duplicate name, entry-count/size overflow, or a
+/// stat/open failure in
+/// [`add_file_from_path`](Self::add_file_from_path) writes
+/// nothing for that entry and does not poison the writer.
+/// Any I/O error or size mismatch once an entry has started
+/// streaming poisons it — partial packed data is already on
+/// the sink — so further adds and `finish` refuse with
+/// `InvalidData` and the output must be discarded.
+pub struct SevenZipStreamWriter<W: Write + Seek> {
+    inner: W,
+    coder: StreamCoder,
+    /// Sink position of the signature header, recorded when
+    /// the placeholder is written on the first entry (or at
+    /// `finish` for an empty archive).
+    base: Option<u64>,
+    entries: Vec<StreamEntryMeta>,
+    names: HashSet<String>,
+    /// Packed bytes written so far.
+    packed_len: u64,
+    /// Running CRC-32 state over the packed bytes, in
+    /// [`crc32_update`] form (seeded `0xFFFF_FFFF`, XORed at
+    /// the end).
+    packed_crc: u32,
+    /// Unpacked folder bytes streamed so far (equals
+    /// `packed_len` for Copy; the folder's unpack size in the
+    /// header either way).
+    unpack_len: u64,
+    /// Running CRC-32 state over the unpacked folder bytes,
+    /// same form as `packed_crc` (the folder digest; equal to
+    /// the pack CRC for Copy).
+    unpack_crc: u32,
+    /// LZMA2 intake buffer: unpacked bytes not yet coded,
+    /// always shorter than [`LZMA2_SPAN`] between entries and
+    /// never more than one span. Always empty for Copy.
+    pending: Vec<u8>,
+    failed: bool,
+}
+
+impl<W: Write + Seek> SevenZipStreamWriter<W> {
+    /// Copy-coded (stored) streaming writer; see the type docs.
+    pub fn new(inner: W) -> Self {
+        Self::with_coder(inner, StreamCoder::Copy)
+    }
+
+    /// LZMA2-coded streaming writer: the same solid folder and
+    /// entry API as [`Self::new`], compressed.
+    ///
+    /// Core's LZMA encoder takes a whole slice, so intake is
+    /// buffered into bounded 1 MiB spans (spanning entry
+    /// boundaries — the folder stays solid) and each full span
+    /// is coded with [`encode_lzma2`] and written out before
+    /// more is read; the final partial span and the LZMA2
+    /// terminator are written at [`finish`](Self::finish).
+    /// Memory is therefore bounded independently of entry and
+    /// archive size: one 1 MiB intake span, the encoder's
+    /// per-span scratch (hash chains, a few bytes per span
+    /// byte), and one coded span (at most the span plus chunk
+    /// headers). What is *not* bounded is the per-entry
+    /// metadata and trailing header, proportional to entry
+    /// count and names, as with Copy.
+    ///
+    /// Honest ratio limits: every span's LZMA2 chunks reset
+    /// the dictionary, so matches never cross a 1 MiB span
+    /// boundary and ratios trail a shared-dictionary encoder
+    /// (and 7-Zip) on data with long-range redundancy. A span
+    /// that would not shrink is emitted as uncompressed LZMA2
+    /// chunks, so incompressible data grows by at most the
+    /// chunk headers (3 bytes per 64 KiB) plus the terminator
+    /// — never by a whole failed compression attempt. The
+    /// header honestly lists the folder method as `LZMA2`
+    /// either way. An archive with no non-empty files has no
+    /// folder at all, exactly as with Copy.
+    pub fn with_lzma2(inner: W) -> Self {
+        Self::with_coder(inner, StreamCoder::Lzma2)
+    }
+
+    fn with_coder(inner: W, coder: StreamCoder) -> Self {
+        Self {
+            inner,
+            coder,
+            base: None,
+            entries: Vec::new(),
+            names: HashSet::new(),
+            packed_len: 0,
+            packed_crc: 0xFFFF_FFFF,
+            unpack_len: 0,
+            unpack_crc: 0xFFFF_FFFF,
+            pending: Vec::new(),
+            failed: false,
+        }
+    }
+
+    pub fn get_ref(&self) -> &W {
+        &self.inner
+    }
+
+    /// The inner writer, without writing the header or patching
+    /// the signature header (the result is a truncated archive;
+    /// `finish` is the normal way out).
+    pub fn into_inner(self) -> W {
+        self.inner
+    }
+
+    fn check_usable(&self) -> io::Result<()> {
+        if self.failed {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "7z stream writer already failed; archive is incomplete",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Refuse a duplicate name or an entry count past the
+    /// reader's cap, before anything is written for the entry.
+    fn check_new_entry(&self, name: &str) -> io::Result<()> {
+        if self.names.contains(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("7z entry name {name:?} refused: duplicate entry name"),
+            ));
+        }
+        if self.entries.len() as u64 >= MAX_FILES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("7z entry name {name:?} refused: entry count exceeds {MAX_FILES}"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Write the 32-byte signature-header placeholder at the
+    /// sink's current position, once. An I/O error here
+    /// poisons the writer: the placeholder may be partial.
+    fn ensure_started(&mut self) -> io::Result<()> {
+        if self.base.is_some() {
+            return Ok(());
+        }
+        let result = (|| {
+            let base = self.inner.stream_position()?;
+            self.inner.write_all(&[0u8; 32])?;
+            Ok::<u64, io::Error>(base)
+        })();
+        match result {
+            Ok(base) => {
+                self.base = Some(base);
+                Ok(())
+            }
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    pub fn add_dir(&mut self, name: &str) -> io::Result<()> {
+        self.add_dir_with_mtime(name, None)
+    }
+
+    /// Directory entry carrying its source modification time
+    /// (Unix seconds), as in
+    /// [`SevenZipWriter::add_dir_with_mtime`].
+    pub fn add_dir_with_mtime(&mut self, name: &str, modified_unix: Option<i64>) -> io::Result<()> {
+        self.check_usable()?;
+        let name = normalize_stream_name(name, true)?;
+        self.check_new_entry(&name)?;
+        self.ensure_started()?;
+        self.names.insert(name.clone());
+        self.entries.push(StreamEntryMeta {
+            name,
+            is_dir: true,
+            size: 0,
+            crc: None,
+            mtime: modified_unix,
+        });
+        Ok(())
+    }
+
+    /// Stream one file entry: exactly `declared_size` bytes are
+    /// copied from `reader` in 64 KiB chunks, CRC'd
+    /// incrementally, and counted. A reader that ends early or
+    /// yields more after `declared_size` bytes is an
+    /// `InvalidData` size-mismatch refusal naming the entry;
+    /// either mismatch, or any reader/sink I/O error, poisons
+    /// the writer (see the type docs). Returns the byte count
+    /// archived (always `declared_size` on success). A declared
+    /// size that would overflow the packed total is refused
+    /// before the reader is touched and does not poison.
+    pub fn add_file_reader(
+        &mut self,
+        name: &str,
+        declared_size: u64,
+        reader: &mut dyn Read,
+        modified_unix: Option<i64>,
+    ) -> io::Result<u64> {
+        self.check_usable()?;
+        let name = normalize_stream_name(name, false)?;
+        self.check_new_entry(&name)?;
+        // The unpacked total is the one known up front (for
+        // LZMA2 the packed size exists only as spans are
+        // coded; its overflow is checked per packed write).
+        // For Copy the two totals are the same number.
+        if self.unpack_len.checked_add(declared_size).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "7z entry {name:?} refused: declared size {declared_size} \
+                     overflows the archive unpacked size {}",
+                    self.unpack_len
+                ),
+            ));
+        }
+        let crc = match self.stream_entry(&name, declared_size, reader) {
+            Ok(crc) => crc,
+            Err(e) => {
+                self.failed = true;
+                return Err(e);
+            }
+        };
+        self.names.insert(name.clone());
+        self.entries.push(StreamEntryMeta {
+            name,
+            is_dir: false,
+            size: declared_size,
+            crc,
+            mtime: modified_unix,
+        });
+        Ok(declared_size)
+    }
+
+    /// The streaming half of [`Self::add_file_reader`]; any
+    /// error leaves partial packed data on the sink, so the
+    /// caller poisons the writer.
+    fn stream_entry(
+        &mut self,
+        name: &str,
+        declared_size: u64,
+        reader: &mut dyn Read,
+    ) -> io::Result<Option<u32>> {
+        self.ensure_started()?;
+        let mut remaining = declared_size;
+        let mut entry_crc = 0xFFFF_FFFFu32;
+        let mut buf = [0u8; 64 * 1024];
+        while remaining > 0 {
+            let want = remaining.min(buf.len() as u64) as usize;
+            let n = read_retry(reader, &mut buf[..want])?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "7z entry {name:?} size mismatch: declared \
+                         {declared_size} bytes, reader ended after {}",
+                        declared_size - remaining
+                    ),
+                ));
+            }
+            entry_crc = crc32_update(entry_crc, &buf[..n]);
+            self.unpack_crc = crc32_update(self.unpack_crc, &buf[..n]);
+            // Bounded by the caller's overflow pre-check:
+            // unpack_len + remaining never exceeds the checked
+            // total.
+            self.unpack_len += n as u64;
+            match self.coder {
+                StreamCoder::Copy => self.write_packed(&buf[..n])?,
+                StreamCoder::Lzma2 => self.feed_lzma2(&buf[..n])?,
+            }
+            remaining -= n as u64;
+        }
+        // One probe byte: more data than declared means the
+        // source grew (or the declared size was wrong), and
+        // archiving only the declared prefix would silently
+        // truncate it. The probe byte is consumed; the writer
+        // is poisoned either way on mismatch.
+        let mut probe = [0u8; 1];
+        if read_retry(reader, &mut probe)? > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "7z entry {name:?} size mismatch: reader has more \
+                     data after the declared {declared_size} bytes"
+                ),
+            ));
+        }
+        Ok((declared_size > 0).then_some(entry_crc ^ 0xFFFF_FFFF))
+    }
+
+    /// Write packed bytes to the sink, counting and CRC'ing
+    /// them. Any error leaves partial packed data on the sink,
+    /// so callers poison the writer.
+    fn write_packed(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.packed_len = self
+            .packed_len
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "7z archive packed size overflows u64",
+                )
+            })?;
+        self.inner.write_all(bytes)?;
+        self.packed_crc = crc32_update(self.packed_crc, bytes);
+        Ok(())
+    }
+
+    /// Buffer unpacked bytes into the LZMA2 intake span,
+    /// coding and writing each span as it fills. Spans are
+    /// folder-wide: an entry boundary does not flush, so the
+    /// folder stays solid across entries.
+    fn feed_lzma2(&mut self, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            let take = (LZMA2_SPAN - self.pending.len()).min(data.len());
+            self.pending.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.pending.len() == LZMA2_SPAN {
+                self.flush_lzma2_pending()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Code the buffered intake span (if any) as LZMA2 chunks
+    /// and write them. [`encode_lzma2`] appends the stream
+    /// terminator; it is stripped here and written once by
+    /// [`finish`](Self::finish), so concatenated spans form
+    /// one LZMA2 stream. That concatenation is valid because
+    /// every span's compressed chunks carry reset indicator 3
+    /// (dictionary + state + properties) and its uncompressed
+    /// chunks carry a dictionary reset — either may follow any
+    /// chunk. The declared dictionary is one span, the most a
+    /// reset-per-span stream can reference.
+    fn flush_lzma2_pending(&mut self) -> io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let span = std::mem::take(&mut self.pending);
+        let encoded = encode_lzma2(&span, LZMA2_SPAN as u32, true).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("7z LZMA2 encode failed: {e}"),
+            )
+        })?;
+        // A non-empty span encodes to at least one chunk plus
+        // the terminator.
+        debug_assert!(encoded.len() > 1 && encoded[encoded.len() - 1] == 0);
+        self.write_packed(&encoded[..encoded.len() - 1])
+    }
+
+    /// [`Self::add_file_reader`] for an in-memory slice.
+    pub fn add_file(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        modified_unix: Option<i64>,
+    ) -> io::Result<()> {
+        let mut slice = data;
+        self.add_file_reader(name, data.len() as u64, &mut slice, modified_unix)?;
+        Ok(())
+    }
+
+    /// Stream a regular file from disk: the declared size and
+    /// modification time come from its metadata, so a file
+    /// that grows or shrinks between sizing and reading is
+    /// caught by the size-mismatch refusal. Symlinks are
+    /// followed (the target's content is archived under
+    /// `name`); anything that is not a regular file is
+    /// refused by name. Stat/open failures write nothing and
+    /// do not poison the writer.
+    pub fn add_file_from_path(&mut self, name: &str, path: &Path) -> io::Result<u64> {
+        self.check_usable()?;
+        let name = normalize_stream_name(name, false)?;
+        self.check_new_entry(&name)?;
+        let meta = fs::metadata(path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("7z entry {name:?}: cannot stat {}: {e}", path.display()),
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "7z entry {name:?} refused: {} is not a regular file",
+                    path.display()
+                ),
+            ));
+        }
+        let mtime = meta.modified().ok().and_then(system_time_unix);
+        let mut file = fs::File::open(path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("7z entry {name:?}: cannot open {}: {e}", path.display()),
+            )
+        })?;
+        self.add_file_reader(&name, meta.len(), &mut file, mtime)
+    }
+
+    /// Append the trailing header, patch the signature header
+    /// with the packed size and the header's size/CRC, flush,
+    /// and return the inner writer positioned at the end of
+    /// the archive. On a poisoned writer this refuses without
+    /// writing; on an I/O error the archive is incomplete and
+    /// must be discarded.
+    pub fn finish(mut self) -> io::Result<W> {
+        self.check_usable()?;
+        self.ensure_started()?;
+        // Code the final partial LZMA2 span and terminate the
+        // stream before the header is built, so the packed
+        // size/CRC in it are final. The terminator is owed
+        // whenever the folder has any unpacked bytes, even if
+        // they filled whole spans and nothing is pending. No
+        // non-empty files means no folder and no terminator.
+        if self.coder == StreamCoder::Lzma2 && self.unpack_len > 0 {
+            self.flush_lzma2_pending()?;
+            self.write_packed(&[0])?;
+        }
+        let base = self.base.expect("ensure_started set base");
+        let header = self.build_header();
+        let end = base
+            .checked_add(32)
+            .and_then(|v| v.checked_add(self.packed_len))
+            .and_then(|v| v.checked_add(header.len() as u64))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "7z archive size overflows the sink position",
+                )
+            })?;
+        self.inner.write_all(&header)?;
+        // Signature header: signature, version 0.4, CRC of the
+        // 20-byte start header, then next-header offset (the
+        // packed size), size, and CRC.
+        let mut start = [0u8; 20];
+        start[0..8].copy_from_slice(&self.packed_len.to_le_bytes());
+        start[8..16].copy_from_slice(&(header.len() as u64).to_le_bytes());
+        start[16..20].copy_from_slice(&crc32(&header).to_le_bytes());
+        let mut signature = [0u8; 32];
+        signature[..6].copy_from_slice(&SIGNATURE);
+        signature[6..8].copy_from_slice(&[0, 4]);
+        signature[8..12].copy_from_slice(&crc32(&start).to_le_bytes());
+        signature[12..32].copy_from_slice(&start);
+        self.inner.seek(SeekFrom::Start(base))?;
+        self.inner.write_all(&signature)?;
+        self.inner.seek(SeekFrom::Start(end))?;
+        self.inner.flush()?;
+        Ok(self.inner)
+    }
+
+    /// The trailing plain header, mirroring
+    /// [`SevenZipWriter`]'s layout from the retained metadata
+    /// alone (Copy or LZMA2 folder coder).
+    fn build_header(&self) -> Vec<u8> {
+        let stream_files: Vec<&StreamEntryMeta> =
+            self.entries.iter().filter(|e| e.crc.is_some()).collect();
+        let packed_crc = self.packed_crc ^ 0xFFFF_FFFF;
+        let unpack_crc = self.unpack_crc ^ 0xFFFF_FFFF;
+        let mut header = vec![K_HEADER];
+        if !stream_files.is_empty() {
+            header.push(K_MAIN_STREAMS_INFO);
+            // PackInfo: one packed stream at offset 0, with its CRC.
+            header.push(K_PACK_INFO);
+            push_vint(&mut header, 0);
+            push_vint(&mut header, 1);
+            header.push(K_SIZE);
+            push_vint(&mut header, self.packed_len);
+            header.push(K_CRC);
+            header.push(1); // all digests defined
+            header.extend_from_slice(&packed_crc.to_le_bytes());
+            header.push(K_END);
+            // UnpackInfo: one folder, one coder, folder CRC
+            // over the unpacked bytes (for Copy that equals
+            // the packed CRC, as before).
+            let (coder_id, coder_props): (&[u8], Option<[u8; 1]>) = match self.coder {
+                StreamCoder::Copy => (&[0x00], None),
+                // LZMA2: the one property byte is the
+                // dictionary-size prop for one intake span.
+                StreamCoder::Lzma2 => (&[0x21], Some([lzma2_dict_prop(LZMA2_SPAN as u32)])),
+            };
+            header.push(K_UNPACK_INFO);
+            header.push(K_FOLDER);
+            push_vint(&mut header, 1);
+            header.push(0); // folder data inline, not external
+            push_vint(&mut header, 1); // coders in folder
+                                       // Id length in the low nibble; 0x20 flags coder
+                                       // properties following the id.
+            header.push(coder_id.len() as u8 | if coder_props.is_some() { 0x20 } else { 0 });
+            header.extend_from_slice(coder_id);
+            if let Some(props) = coder_props {
+                push_vint(&mut header, props.len() as u64);
+                header.extend_from_slice(&props);
+            }
+            header.push(K_CODERS_UNPACK_SIZE);
+            push_vint(&mut header, self.unpack_len);
+            header.push(K_CRC);
+            header.push(1);
+            header.extend_from_slice(&unpack_crc.to_le_bytes());
+            header.push(K_END);
+            // SubStreamsInfo only when the folder holds more than
+            // one file, as in the buffered writer.
+            if stream_files.len() > 1 {
+                header.push(K_SUB_STREAMS_INFO);
+                header.push(K_NUM_UNPACK_STREAM);
+                push_vint(&mut header, stream_files.len() as u64);
+                header.push(K_SIZE);
+                for entry in &stream_files[..stream_files.len() - 1] {
+                    push_vint(&mut header, entry.size);
+                }
+                header.push(K_CRC);
+                header.push(1);
+                for entry in &stream_files {
+                    header.extend_from_slice(&entry.crc.expect("stream file").to_le_bytes());
+                }
+                header.push(K_END);
+            }
+            header.push(K_END); // main streams info
+        }
+
+        // FilesInfo.
+        header.push(K_FILES_INFO);
+        push_vint(&mut header, self.entries.len() as u64);
+        let empty_stream: Vec<bool> = self.entries.iter().map(|e| e.crc.is_none()).collect();
+        if empty_stream.iter().any(|&b| b) {
+            let mut payload = Vec::new();
+            push_bitset(&mut payload, &empty_stream);
+            push_property(&mut header, K_EMPTY_STREAM, &payload);
+            // Among empty-stream entries: 1 = empty file, 0 = directory.
+            let empty_file: Vec<bool> = self
+                .entries
+                .iter()
+                .filter(|e| e.crc.is_none())
+                .map(|e| !e.is_dir)
+                .collect();
+            let mut payload = Vec::new();
+            push_bitset(&mut payload, &empty_file);
+            push_property(&mut header, K_EMPTY_FILE, &payload);
+        }
+        let mut names = vec![0u8]; // names inline, not external
+        for entry in &self.entries {
+            for unit in entry.name.encode_utf16() {
+                names.extend_from_slice(&unit.to_le_bytes());
+            }
+            names.extend_from_slice(&[0, 0]);
+        }
+        push_property(&mut header, K_NAME, &names);
+        // MTime property, only when at least one entry has a
+        // representable time (as in the buffered writer).
+        let filetimes: Vec<Option<u64>> = self
+            .entries
+            .iter()
+            .map(|e| e.mtime.and_then(unix_to_filetime))
+            .collect();
+        if filetimes.iter().any(|t| t.is_some()) {
+            let mut payload = Vec::new();
+            if filetimes.iter().all(|t| t.is_some()) {
+                payload.push(1); // all defined
+            } else {
+                payload.push(0);
+                push_bitset(
+                    &mut payload,
+                    &filetimes.iter().map(|t| t.is_some()).collect::<Vec<_>>(),
+                );
+            }
+            payload.push(0); // times inline, not external
+            for ticks in filetimes.iter().flatten() {
+                payload.extend_from_slice(&ticks.to_le_bytes());
+            }
+            push_property(&mut header, K_MTIME, &payload);
+        }
+        let mut attribs = vec![1u8, 0]; // all defined, inline
+        for entry in &self.entries {
+            // Unix mode in the high 16 bits + 0x8000 marker, as
+            // the buffered writer (and libarchive) writes.
+            let attrib: u32 = if entry.is_dir {
+                (0o40755 << 16) | 0x8010 // directory
+            } else {
+                (0o100644 << 16) | 0x8020 // archive
+            };
+            attribs.extend_from_slice(&attrib.to_le_bytes());
+        }
+        push_property(&mut header, K_WIN_ATTRIB, &attribs);
+        header.push(K_END); // files info
+        header.push(K_END); // header
+        header
+    }
+}
+
+/// Whole Unix seconds for a filesystem timestamp (sub-second
+/// precision is dropped; the MTime property is written from
+/// whole seconds everywhere in this module).
+fn system_time_unix(time: std::time::SystemTime) -> Option<i64> {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok(),
+        Err(e) => i64::try_from(e.duration().as_secs()).ok().map(|s| -s),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1841,6 +2789,82 @@ mod tests {
         );
         assert_eq!(read_7z_entry(&data, &entries[1]).unwrap(), b"");
         assert!(entries[2].is_dir);
+    }
+
+    #[test]
+    fn substream_count_capped_before_allocation() {
+        // One Copy folder, unpack size 10, then a substreams
+        // section built from `sections`.
+        let streams = |sections: &[u8]| -> Vec<u8> {
+            let mut data = vec![
+                K_UNPACK_INFO,
+                K_FOLDER,
+                1,
+                0, // one folder, inline
+                1,
+                1,
+                0, // one coder, 1-byte id, Copy
+                K_CODERS_UNPACK_SIZE,
+                10,
+                K_END,
+                K_SUB_STREAMS_INFO,
+            ];
+            data.extend_from_slice(sections);
+            data.extend_from_slice(&[K_END, K_END]);
+            data
+        };
+        let num = |n: u64| -> Vec<u8> {
+            let mut v = vec![K_NUM_UNPACK_STREAM];
+            push_vint(&mut v, n);
+            v
+        };
+        // Huge declared count, no sizes/digests: refused at
+        // the fill loop instead of allocating ∝ count.
+        let data = streams(&num(1 << 40));
+        let mut cur = Cursor::new(&data);
+        assert!(matches!(
+            parse_streams_info(&mut cur),
+            Err(ArchiveError::Invalid("7z substream count"))
+        ));
+        // Huge count reaching K_CRC: refused before digest
+        // vectors are built (no digest bytes follow).
+        let mut section = num(1 << 40);
+        section.push(K_CRC);
+        let data = streams(&section);
+        let mut cur = Cursor::new(&data);
+        assert!(matches!(
+            parse_streams_info(&mut cur),
+            Err(ArchiveError::Invalid("7z substream count"))
+        ));
+        // Huge-then-overwritten-small still parses, exactly
+        // as before the cap (validation is not on read).
+        let mut section = num(1 << 40);
+        section.extend(num(2));
+        section.extend([K_SIZE, 4]);
+        let data = streams(&section);
+        let mut cur = Cursor::new(&data);
+        let info = parse_streams_info(&mut cur).unwrap();
+        assert_eq!(info.sub_sizes, [vec![4, 6]]);
+        // Valid multi-substream defaults: last takes the rest.
+        let mut section = num(3);
+        section.extend([K_SIZE, 2, 3]);
+        let data = streams(&section);
+        let mut cur = Cursor::new(&data);
+        assert_eq!(
+            parse_streams_info(&mut cur).unwrap().sub_sizes,
+            [vec![2, 3, 5]]
+        );
+        // Zero substreams keeps its old shape.
+        let data = streams(&num(0));
+        let mut cur = Cursor::new(&data);
+        let info = parse_streams_info(&mut cur).unwrap();
+        assert_eq!(info.sub_num, [0]);
+        assert_eq!(info.sub_sizes, [Vec::<u64>::new()]);
+        // Cap arithmetic: at cap ok, past cap / overflow refused.
+        assert!(check_substream_total(&[MAX_FILES]).is_ok());
+        assert!(check_substream_total(&[MAX_FILES, 1]).is_err());
+        assert!(check_substream_total(&[u64::MAX, 1]).is_err());
+        assert!(check_substream_total(&[]).is_ok());
     }
 
     #[test]
@@ -2728,5 +3752,737 @@ mod tests {
         assert_eq!(written.len(), 3);
         assert_eq!(fs::read(dest.join("dir/data.bin")).unwrap(), bin);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1841_stream_roundtrip_multi_entry() {
+        // Files, a directory, and an empty file streamed through
+        // the reader API, then listed/read back through the
+        // existing reader; the bytes must also match the
+        // buffered writer's Copy output for the same entries
+        // (the layout third-party readers already accept).
+        let hello = b"hello streamed 7z\n".repeat(40);
+        let bin: Vec<u8> = (0..5000u32).map(|i| (i * 17 + i / 13) as u8).collect();
+        let mut writer = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()));
+        writer
+            .add_dir_with_mtime("docs/", Some(1_700_000_000))
+            .unwrap();
+        let mut hello_reader: &[u8] = &hello;
+        assert_eq!(
+            writer
+                .add_file_reader(
+                    "docs/hello.txt",
+                    hello.len() as u64,
+                    &mut hello_reader,
+                    Some(1_700_000_100),
+                )
+                .unwrap(),
+            hello.len() as u64
+        );
+        writer.add_file("empty.txt", b"", None).unwrap();
+        writer
+            .add_file("docs/data.bin", &bin, Some(1_700_000_200))
+            .unwrap();
+        let streamed = writer.finish().unwrap().into_inner();
+
+        let mut buffered = SevenZipWriter::new();
+        buffered.add_dir_with_mtime("docs", Some(1_700_000_000));
+        buffered.add_file_with_mtime("docs/hello.txt", &hello, Some(1_700_000_100));
+        buffered.add_file_with_mtime("empty.txt", b"", None);
+        buffered.add_file_with_mtime("docs/data.bin", &bin, Some(1_700_000_200));
+        assert_eq!(streamed, buffered.finish(false));
+
+        let entries = list_7z(&streamed).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["docs", "docs/hello.txt", "empty.txt", "docs/data.bin"]
+        );
+        assert!(entries[0].is_dir);
+        assert_eq!(entries[0].mtime_unix, Some(1_700_000_000));
+        assert_eq!(entries[1].size, hello.len() as u64);
+        assert_eq!(entries[1].crc32, Some(crc32(&hello)));
+        assert_eq!(entries[1].method, "Copy");
+        assert!(entries[1].solid);
+        assert_eq!(entries[2].size, 0);
+        assert!(!entries[2].is_dir);
+        assert_eq!(entries[2].mtime_unix, None);
+        assert_eq!(entries[3].crc32, Some(crc32(&bin)));
+        assert_eq!(read_7z_entry(&streamed, &entries[1]).unwrap(), hello);
+        assert_eq!(read_7z_entry(&streamed, &entries[2]).unwrap(), b"");
+        assert_eq!(read_7z_entry(&streamed, &entries[3]).unwrap(), bin);
+
+        // An archive of only empty-stream entries (and an empty
+        // archive) has no packed data; the placeholder is still
+        // patched and the reader accepts both.
+        let mut writer = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()));
+        writer.add_dir("only-dir").unwrap();
+        writer.add_file("only-empty", b"", None).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let entries = list_7z(&bytes).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].is_dir && !entries[1].is_dir);
+        let bytes = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()))
+            .finish()
+            .unwrap()
+            .into_inner();
+        assert!(is_7z(&bytes));
+        assert_eq!(list_7z(&bytes).unwrap().len(), 0);
+    }
+
+    /// Reader that never returns more than `cap` bytes per call,
+    /// forcing the writer's chunk loop to iterate.
+    struct CappedReader<'a> {
+        data: &'a [u8],
+        cap: usize,
+    }
+
+    impl Read for CappedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.cap).min(self.data.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn chief1841_stream_large_entry_in_chunks() {
+        // >1 MiB patterned entry delivered in 997-byte reads,
+        // followed by a small entry so substream offsets after a
+        // large stream are exercised too.
+        let big: Vec<u8> = (0..(1024 * 1024 + 12_345u32))
+            .map(|i| ((i * 31 + i / 7) % 251) as u8)
+            .collect();
+        let tail = b"after the big one".to_vec();
+        let mut writer = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()));
+        let mut reader = CappedReader {
+            data: &big,
+            cap: 997,
+        };
+        assert_eq!(
+            writer
+                .add_file_reader("big.bin", big.len() as u64, &mut reader, None)
+                .unwrap(),
+            big.len() as u64
+        );
+        writer.add_file("tail.txt", &tail, None).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        // Stored: archive is the data plus header overhead only.
+        assert!(bytes.len() > big.len() && bytes.len() < big.len() + 4096);
+        let entries = list_7z(&bytes).unwrap();
+        assert_eq!(entries[0].size, big.len() as u64);
+        assert_eq!(entries[0].crc32, Some(crc32(&big)));
+        assert_eq!(read_7z_entry(&bytes, &entries[0]).unwrap(), big);
+        assert_eq!(read_7z_entry(&bytes, &entries[1]).unwrap(), tail);
+    }
+
+    #[test]
+    fn chief1841_stream_size_mismatch_refused() {
+        // Shorter than declared: refused by name, writer poisoned.
+        let mut writer = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()));
+        let mut short: &[u8] = b"four";
+        let err = writer
+            .add_file_reader("short.txt", 10, &mut short, None)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("short.txt"), "{err}");
+        assert!(err.to_string().contains("declared 10"), "{err}");
+        assert!(writer.add_dir("later").is_err());
+        assert!(writer.finish().is_err());
+
+        // Longer than declared: refused by name, writer poisoned,
+        // even though the declared prefix was written cleanly.
+        let mut writer = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()));
+        let mut long: &[u8] = b"five!";
+        let err = writer
+            .add_file_reader("long.txt", 2, &mut long, None)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("long.txt"), "{err}");
+        assert!(err.to_string().contains("more data"), "{err}");
+        assert!(writer.add_file("later.txt", b"x", None).is_err());
+        assert!(writer.finish().is_err());
+
+        // Declared empty but the reader has a byte: same refusal.
+        let mut writer = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()));
+        let mut one: &[u8] = b"x";
+        let err = writer
+            .add_file_reader("not-empty.txt", 0, &mut one, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("not-empty.txt"), "{err}");
+        assert!(writer.finish().is_err());
+    }
+
+    #[test]
+    fn chief1841_stream_unsafe_and_duplicate_names_refused() {
+        let mut writer = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()));
+        for bad in [
+            "",
+            "/abs.txt",
+            "../evil.txt",
+            "a/../b.txt",
+            "a/./b.txt",
+            "a//b.txt",
+            "C:/win.txt",
+            "C:\\win.txt",
+            "dir/file.txt/",
+            "trailing. /x.txt",
+            "CON.txt",
+            "a:b.txt",
+        ] {
+            let err = writer.add_file(bad, b"x", None).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{bad:?}");
+            assert!(err.to_string().contains("refused"), "{bad:?}: {err}");
+        }
+        assert!(writer.add_dir("..").is_err());
+        // Refusals wrote nothing and did not poison the writer.
+        assert_eq!(writer.get_ref().position(), 0);
+        assert!(writer.get_ref().get_ref().is_empty());
+
+        writer.add_file("a/b.txt", b"one", None).unwrap();
+        // Duplicate after normalization (backslash form, and a
+        // directory colliding with the file's parent name added
+        // as a file) is refused without poisoning.
+        let err = writer.add_file("a\\b.txt", b"two", None).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        writer.add_dir("a").unwrap();
+        let err = writer.add_file("a", b"x", None).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        let bytes = writer.finish().unwrap().into_inner();
+        let entries = list_7z(&bytes).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a/b.txt", "a"]);
+        assert_eq!(read_7z_entry(&bytes, &entries[0]).unwrap(), b"one");
+    }
+
+    #[test]
+    fn chief1841_stream_overflow_refused_without_poison() {
+        let mut writer = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()));
+        writer.add_file("first.txt", b"data", None).unwrap();
+        // Declared size that overflows the packed total is
+        // refused before the reader is touched.
+        let mut reader: &[u8] = b"";
+        let err = writer
+            .add_file_reader("huge.bin", u64::MAX, &mut reader, None)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("huge.bin"), "{err}");
+        assert!(err.to_string().contains("overflows"), "{err}");
+        // Not poisoned: the archive still finishes with the
+        // first entry intact.
+        let bytes = writer.finish().unwrap().into_inner();
+        let entries = list_7z(&bytes).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(read_7z_entry(&bytes, &entries[0]).unwrap(), b"data");
+    }
+
+    /// Sink that accepts `budget` bytes total, then fails every
+    /// write; seeks delegate to the inner cursor.
+    struct FailAfter {
+        inner: io::Cursor<Vec<u8>>,
+        budget: usize,
+    }
+
+    impl Write for FailAfter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.budget == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "injected sink failure",
+                ));
+            }
+            let n = buf.len().min(self.budget);
+            self.budget -= n;
+            self.inner.write(&buf[..n])
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl Seek for FailAfter {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    /// Reader that yields its bytes, then fails instead of EOF.
+    struct FailReader<'a> {
+        data: &'a [u8],
+    }
+
+    impl Read for FailReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.data.is_empty() {
+                return Err(io::Error::other("injected reader failure"));
+            }
+            let n = buf.len().min(self.data.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn chief1841_stream_mid_entry_io_error_poisons() {
+        // Sink fails mid-entry (32-byte placeholder + 8 of 100
+        // content bytes fit the budget): the add errors, and
+        // every later use refuses instead of finishing a header
+        // that would not match the bytes on the sink.
+        let sink = FailAfter {
+            inner: io::Cursor::new(Vec::new()),
+            budget: 40,
+        };
+        let mut writer = SevenZipStreamWriter::new(sink);
+        let data = vec![7u8; 100];
+        let err = writer.add_file("big.bin", &data, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        let err = writer.add_dir("later").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("already failed"), "{err}");
+        assert!(writer.finish().is_err());
+
+        // Reader fails mid-entry: same poisoning.
+        let mut writer = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()));
+        let mut reader = FailReader { data: b"partial" };
+        let err = writer
+            .add_file_reader("partial.bin", 100, &mut reader, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("injected reader failure"), "{err}");
+        assert!(writer.add_file("later.txt", b"x", None).is_err());
+        assert!(writer.finish().is_err());
+    }
+
+    #[test]
+    fn chief1841_stream_add_file_from_path() {
+        let dir = tempdir("chief1841-path");
+        let source = dir.join("source.bin");
+        let content: Vec<u8> = (0..70_000u32).map(|i| (i % 253) as u8).collect();
+        fs::write(&source, &content).unwrap();
+
+        let mut writer = SevenZipStreamWriter::new(io::Cursor::new(Vec::new()));
+        // Missing source and a directory source are refused by
+        // entry name without poisoning or writing anything.
+        let err = writer
+            .add_file_from_path("missing.bin", &dir.join("nope.bin"))
+            .unwrap_err();
+        assert!(err.to_string().contains("missing.bin"), "{err}");
+        let err = writer.add_file_from_path("dir.bin", &dir).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        assert!(writer.get_ref().get_ref().is_empty());
+
+        assert_eq!(
+            writer
+                .add_file_from_path("nested/source.bin", &source)
+                .unwrap(),
+            content.len() as u64
+        );
+        let bytes = writer.finish().unwrap().into_inner();
+        let entries = list_7z(&bytes).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "nested/source.bin");
+        assert_eq!(entries[0].size, content.len() as u64);
+        assert_eq!(entries[0].crc32, Some(crc32(&content)));
+        assert!(entries[0].mtime_unix.is_some());
+        assert_eq!(read_7z_entry(&bytes, &entries[0]).unwrap(), content);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief1911_stream_lzma2_roundtrip_multi_entry() {
+        // Compressible + incompressible + empty + directory in
+        // one solid LZMA2 folder, read back through the
+        // existing reader; the folder really shrinks.
+        let text = b"streaming lzma2 keeps memory bounded. ".repeat(9_000);
+        let mut lcg = 0x2545_F491u32;
+        let random: Vec<u8> = (0..50_000)
+            .map(|_| {
+                lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (lcg >> 24) as u8
+            })
+            .collect();
+        let tail = b"tail after random".to_vec();
+        let unpacked = text.len() + random.len() + tail.len();
+
+        let mut writer = SevenZipStreamWriter::with_lzma2(io::Cursor::new(Vec::new()));
+        writer
+            .add_dir_with_mtime("docs/", Some(1_700_000_000))
+            .unwrap();
+        let mut text_reader: &[u8] = &text;
+        writer
+            .add_file_reader(
+                "docs/text.txt",
+                text.len() as u64,
+                &mut text_reader,
+                Some(1_700_000_100),
+            )
+            .unwrap();
+        writer.add_file("empty.txt", b"", None).unwrap();
+        writer.add_file("random.bin", &random, None).unwrap();
+        writer.add_file("tail.txt", &tail, None).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+
+        assert!(
+            bytes.len() < unpacked / 2,
+            "compressed {} vs unpacked {unpacked}",
+            bytes.len()
+        );
+        let entries = list_7z(&bytes).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "docs",
+                "docs/text.txt",
+                "empty.txt",
+                "random.bin",
+                "tail.txt"
+            ]
+        );
+        assert!(entries[0].is_dir);
+        for entry in [&entries[1], &entries[3], &entries[4]] {
+            assert_eq!(entry.method, "LZMA2", "{}", entry.name);
+            assert!(entry.solid, "{}", entry.name);
+        }
+        assert_eq!(entries[1].size, text.len() as u64);
+        assert_eq!(entries[1].crc32, Some(crc32(&text)));
+        assert_eq!(entries[1].mtime_unix, Some(1_700_000_100));
+        assert_eq!(entries[2].size, 0);
+        assert_eq!(read_7z_entry(&bytes, &entries[1]).unwrap(), text);
+        assert_eq!(read_7z_entry(&bytes, &entries[2]).unwrap(), b"");
+        assert_eq!(read_7z_entry(&bytes, &entries[3]).unwrap(), random);
+        assert_eq!(read_7z_entry(&bytes, &entries[4]).unwrap(), tail);
+    }
+
+    #[test]
+    fn chief1911_stream_lzma2_large_entry_multi_chunk() {
+        // 2.5 MiB entry delivered in small reads crosses
+        // several 1 MiB intake spans (and many LZMA2 chunks);
+        // a tail entry after it proves substream offsets.
+        let mut big = b"bounded spans, solid folder, honest ratios. ".repeat(60_000);
+        for i in (0..big.len()).step_by(4093) {
+            big[i] = (i / 4093) as u8;
+        }
+        assert!(big.len() > 2 * LZMA2_SPAN);
+        let tail = b"after the spans".to_vec();
+        let mut writer = SevenZipStreamWriter::with_lzma2(io::Cursor::new(Vec::new()));
+        let mut reader = CappedReader {
+            data: &big,
+            cap: 8191,
+        };
+        assert_eq!(
+            writer
+                .add_file_reader("big.txt", big.len() as u64, &mut reader, None)
+                .unwrap(),
+            big.len() as u64
+        );
+        writer.add_file("tail.txt", &tail, None).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        assert!(
+            bytes.len() < big.len() / 8,
+            "compressed {} vs unpacked {}",
+            bytes.len(),
+            big.len()
+        );
+        let entries = list_7z(&bytes).unwrap();
+        assert_eq!(entries[0].method, "LZMA2");
+        assert_eq!(entries[0].crc32, Some(crc32(&big)));
+        assert_eq!(read_7z_entry(&bytes, &entries[0]).unwrap(), big);
+        assert_eq!(read_7z_entry(&bytes, &entries[1]).unwrap(), tail);
+
+        // Exactly one full span: nothing is pending at finish,
+        // but the LZMA2 terminator is still owed and written.
+        let exact = b"exact span boundary. ".repeat(LZMA2_SPAN / 21 + 1);
+        let exact = &exact[..LZMA2_SPAN];
+        let mut writer = SevenZipStreamWriter::with_lzma2(io::Cursor::new(Vec::new()));
+        writer.add_file("exact.bin", exact, None).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let entries = list_7z(&bytes).unwrap();
+        assert_eq!(entries[0].size, LZMA2_SPAN as u64);
+        assert_eq!(read_7z_entry(&bytes, &entries[0]).unwrap(), exact);
+    }
+
+    #[test]
+    fn chief1911_stream_lzma2_empty_entries() {
+        // No non-empty files: no folder, no LZMA2 stream, same
+        // shape as the Copy writer's empty-stream archive.
+        let mut writer = SevenZipStreamWriter::with_lzma2(io::Cursor::new(Vec::new()));
+        writer.add_dir("only-dir").unwrap();
+        writer.add_file("only-empty", b"", None).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let entries = list_7z(&bytes).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].is_dir && !entries[1].is_dir);
+        assert_eq!(read_7z_entry(&bytes, &entries[1]).unwrap(), b"");
+
+        let bytes = SevenZipStreamWriter::with_lzma2(io::Cursor::new(Vec::new()))
+            .finish()
+            .unwrap()
+            .into_inner();
+        assert!(is_7z(&bytes));
+        assert_eq!(list_7z(&bytes).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn chief1911_stream_lzma2_poison_on_error() {
+        // Reader fails after more than a full span has already
+        // been coded and written: poisoned, later adds and
+        // finish refuse.
+        let data = vec![b'x'; LZMA2_SPAN + 100];
+        let mut writer = SevenZipStreamWriter::with_lzma2(io::Cursor::new(Vec::new()));
+        let mut reader = FailReader { data: &data };
+        let err = writer
+            .add_file_reader("big.bin", (data.len() + 100) as u64, &mut reader, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("injected reader failure"), "{err}");
+        let err = writer.add_dir("later").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("already failed"), "{err}");
+        assert!(writer.finish().is_err());
+
+        // Size mismatch (more data than declared) poisons too,
+        // even though the declared prefix only reached the
+        // intake buffer and nothing was coded yet.
+        let mut writer = SevenZipStreamWriter::with_lzma2(io::Cursor::new(Vec::new()));
+        let mut long: &[u8] = b"five!";
+        let err = writer
+            .add_file_reader("long.txt", 2, &mut long, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("more data"), "{err}");
+        assert!(writer.add_file("later.txt", b"x", None).is_err());
+        assert!(writer.finish().is_err());
+
+        // Sink failure while a coded span is written poisons.
+        let sink = FailAfter {
+            inner: io::Cursor::new(Vec::new()),
+            budget: 40,
+        };
+        let mut writer = SevenZipStreamWriter::with_lzma2(sink);
+        let err = writer.add_file("big.bin", &data, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert!(writer.finish().is_err());
+    }
+
+    #[test]
+    fn chief1911_stream_lzma2_refusals_preserved() {
+        // Unsafe/duplicate/overflow refusals match the Copy
+        // writer: refused by name, nothing written for the
+        // entry, writer not poisoned.
+        let mut writer = SevenZipStreamWriter::with_lzma2(io::Cursor::new(Vec::new()));
+        for bad in ["", "/abs.txt", "../evil.txt", "CON.txt", "dir/file.txt/"] {
+            let err = writer.add_file(bad, b"x", None).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{bad:?}");
+            assert!(err.to_string().contains("refused"), "{bad:?}: {err}");
+        }
+        assert!(writer.get_ref().get_ref().is_empty());
+
+        writer.add_file("a/b.txt", b"one", None).unwrap();
+        let err = writer.add_file("a\\b.txt", b"two", None).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        let mut reader: &[u8] = b"";
+        let err = writer
+            .add_file_reader("huge.bin", u64::MAX, &mut reader, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("overflows"), "{err}");
+
+        let bytes = writer.finish().unwrap().into_inner();
+        let entries = list_7z(&bytes).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(read_7z_entry(&bytes, &entries[0]).unwrap(), b"one");
+    }
+
+    #[test]
+    fn chief0541_folder_packed_offsets_match_per_folder_ranges() {
+        // Hand-built streams info: folders with 0, 1, and 2
+        // packed streams, then a folder whose pack sizes run
+        // out. The one-pass offsets must agree with resolving
+        // each folder from scratch, including where the
+        // missing-sizes error lands.
+        let folder = |packed: usize| Folder {
+            coders: Vec::new(),
+            bind_pairs: Vec::new(),
+            packed_in: vec![0; packed],
+            unpack_sizes: Vec::new(),
+            digest: None,
+        };
+        let info = StreamsInfo {
+            pack_pos: 100,
+            pack_sizes: vec![10, 20, 30],
+            folders: vec![folder(0), folder(1), folder(2), folder(1), folder(1)],
+            sub_num: vec![1; 5],
+            sub_sizes: vec![Vec::new(); 5],
+            sub_digests: vec![Vec::new(); 5],
+        };
+        let offsets = folder_packed_offsets(&info);
+        assert_eq!(
+            offsets,
+            vec![Some((132, 0)), Some((132, 10)), Some((142, 50)), None, None]
+        );
+        for i in 0..info.folders.len() {
+            let from_offsets = packed_range_from(offsets[i], 10_000).map_err(|e| e.to_string());
+            let from_scratch = folder_packed_range(&info, i, 10_000).map_err(|e| e.to_string());
+            assert_eq!(from_offsets, from_scratch, "folder {i}");
+        }
+        // Truncation error identity also matches.
+        assert_eq!(
+            packed_range_from(offsets[2], 150).unwrap_err().to_string(),
+            folder_packed_range(&info, 2, 150).unwrap_err().to_string()
+        );
+    }
+
+    #[test]
+    fn chief0741_pack_size_sums_saturate_not_overflow() {
+        // Hostile pack sizes near u64::MAX: sums saturate and
+        // land in the truncation error, never panic or wrap
+        // to a small in-range offset. Untouched early folders
+        // still resolve.
+        let folder = |packed: usize| Folder {
+            coders: Vec::new(),
+            bind_pairs: Vec::new(),
+            packed_in: vec![0; packed],
+            unpack_sizes: Vec::new(),
+            digest: None,
+        };
+        let info = StreamsInfo {
+            pack_pos: u64::MAX,
+            pack_sizes: vec![10, u64::MAX, 1, u64::MAX],
+            folders: vec![folder(1), folder(2), folder(1)],
+            sub_num: vec![1; 3],
+            sub_sizes: vec![Vec::new(); 3],
+            sub_digests: vec![Vec::new(); 3],
+        };
+        let offsets = folder_packed_offsets(&info);
+        assert_eq!(offsets[0], Some((u64::MAX, 10)));
+        assert_eq!(offsets[1], Some((u64::MAX, u64::MAX)));
+        assert_eq!(offsets[2], Some((u64::MAX, u64::MAX)));
+        for i in 0..3 {
+            let err = folder_packed_range(&info, i, 10_000).unwrap_err();
+            assert!(
+                err.to_string().contains("overflow") || err.to_string().contains("truncated"),
+                "folder {i}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn chief1011_folder_and_substream_overflow_refused() {
+        // Folder declaring more outputs than inputs+1:
+        // num_packed underflowed (panic/wrap) before.
+        let mut data = vec![1, 0x11, 0x00, 1, 10];
+        data.extend([0u8; 18]); // 9 bind pairs
+        let mut cur = Cursor::new(&data);
+        assert!(matches!(
+            parse_folder(&mut cur),
+            Err(ArchiveError::Invalid("7z folder stream counts"))
+        ));
+        // Coder stream counts summing past u64::MAX: saturate
+        // and fail on the truncated bind list, never overflow.
+        let mut data = vec![2];
+        for _ in 0..2 {
+            data.extend([0x11, 0x00]);
+            push_vint(&mut data, u64::MAX);
+            push_vint(&mut data, u64::MAX);
+        }
+        let mut cur = Cursor::new(&data);
+        assert!(parse_folder(&mut cur).is_err());
+        // Substream sizes summing past u64::MAX.
+        let mut section = vec![K_NUM_UNPACK_STREAM, 3, K_SIZE];
+        push_vint(&mut section, u64::MAX);
+        push_vint(&mut section, u64::MAX);
+        let mut data = vec![
+            K_UNPACK_INFO,
+            K_FOLDER,
+            1,
+            0,
+            1,
+            1,
+            0,
+            K_CODERS_UNPACK_SIZE,
+            10,
+            K_END,
+            K_SUB_STREAMS_INFO,
+        ];
+        data.extend_from_slice(&section);
+        data.extend([K_END, K_END]);
+        let mut cur = Cursor::new(&data);
+        assert!(matches!(
+            parse_streams_info(&mut cur),
+            Err(ArchiveError::Invalid("7z substream sizes exceed folder"))
+        ));
+        // Repeated K_SIZE sections declaring more substream
+        // sizes than substreams.
+        let mut data = vec![
+            K_UNPACK_INFO,
+            K_FOLDER,
+            1,
+            0,
+            1,
+            1,
+            0,
+            K_CODERS_UNPACK_SIZE,
+            10,
+            K_END,
+            K_SUB_STREAMS_INFO,
+            K_NUM_UNPACK_STREAM,
+            2,
+            K_SIZE,
+            1,
+            K_SIZE,
+            1,
+            K_SIZE,
+            1,
+            K_END,
+            K_END,
+        ];
+        let mut cur = Cursor::new(&data);
+        assert!(matches!(
+            parse_streams_info(&mut cur),
+            Err(ArchiveError::Invalid("7z substream count"))
+        ));
+        data.clear();
+        // Entry range inside decoded folder: checked in both
+        // read and extract paths via the shared helper.
+        let mut entry = SevenZipEntry {
+            name: "x".into(),
+            size: u64::MAX,
+            is_dir: false,
+            is_anti: false,
+            mtime_unix: None,
+            crc32: None,
+            attrib: None,
+            has_stream: true,
+            method: String::new(),
+            packed_size: None,
+            folder_packed_size: None,
+            solid: false,
+            encrypted: false,
+            folder_index: Some(0),
+            offset_in_folder: u64::MAX - 1,
+        };
+        assert!(entry_folder_range(&entry, 16).is_err());
+        entry.offset_in_folder = 4;
+        entry.size = 12;
+        assert_eq!(entry_folder_range(&entry, 16).unwrap(), (4, 16));
+    }
+
+    #[test]
+    fn chief1011_declared_counts_backed_by_header() {
+        // 16M files declared in a handful of header bytes.
+        let mut data = vec![0xFF, 0xFF, 0xFF, 0xFF, 0x0F, K_END];
+        // vint encoding above may not be exact; build via writer helper if present is overkill:
+        // use a plain huge vint: 0xFE + 7 bytes little-endian.
+        data = vec![0xFE];
+        data.extend_from_slice(&(16_777_216u64).to_le_bytes()[..7]);
+        data.push(K_END);
+        let mut cur = Cursor::new(&data);
+        assert!(parse_files_info(&mut cur).is_err());
+        // All-defined digests with no digest bytes behind them.
+        let data = [1u8];
+        let mut cur = Cursor::new(&data);
+        assert!(cur.digests(1_000_000).is_err());
+        assert!(check_substream_total_within(&[1_000_000], 16).is_err());
+        assert!(check_substream_total_within(&[2], 16).is_ok());
     }
 }

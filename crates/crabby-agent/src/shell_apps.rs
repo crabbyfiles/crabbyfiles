@@ -1272,7 +1272,11 @@ fn load_profiles_bounded() -> Result<crabby_shell::settings_profiles::ProfileSto
     use std::io::Read;
     const MAX_PROFILES_BYTES: u64 = 2 * 1024 * 1024;
     let path = crabby_shell::settings_profiles::profiles_path(&crabby_shell::data_dir());
-    let mut f = match std::fs::File::open(&path) {
+    // Single non-blocking regular-only open: a FIFO/device
+    // planted at the profiles path refuses promptly instead
+    // of hanging the verb; a symlink to a regular file still
+    // loads (the shell's own loader posture).
+    let mut f = match foundation::fs::open_regular_nonblocking(&path, true) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(crabby_shell::settings_profiles::ProfileStore::new())
@@ -6248,8 +6252,11 @@ impl SemanticApp for NotificationsApp {
             }
             "dismiss" => {
                 let id = arg_u64(args, "id")?;
-                let snapshot = self.api.center.get(id).cloned().map(|n| vec![n]);
-                let ok = self.api.dismiss(id, now).map_err(err)?;
+                let snapshot = self.api.get(id, now).ok().flatten().map(|n| vec![n]);
+                let ok = self
+                    .api
+                    .dismiss_confirmed(id, confirmed, now)
+                    .map_err(err)?;
                 match (ok, snapshot) {
                     (true, Some(items)) => {
                         let key = self.stash_notifications(items);
@@ -6270,10 +6277,20 @@ impl SemanticApp for NotificationsApp {
             }
             "snooze" => {
                 let id = arg_u64(args, "id")?;
-                let previous = self.api.center.get(id).map(|n| n.snoozed_until_unix);
+                let previous = self
+                    .api
+                    .get(id, now)
+                    .ok()
+                    .flatten()
+                    .map(|n| n.snoozed_until_unix);
                 let until = self
                     .api
-                    .snooze(id, opt_u64(args, "minutes")?.unwrap_or(15) as i64, now)
+                    .snooze_confirmed(
+                        id,
+                        opt_u64(args, "minutes")?.unwrap_or(15) as i64,
+                        confirmed,
+                        now,
+                    )
                     .map_err(err)?;
                 undoable(
                     Json::obj(vec![("snoozed_until_unix", Json::Num(until as f64))]),
@@ -6307,7 +6324,7 @@ impl SemanticApp for NotificationsApp {
                 )
             }
             "clear_all" => {
-                let snapshot = self.api.center.items().to_vec();
+                let snapshot = self.api.snapshot_items(now).unwrap_or_default();
                 let n = self
                     .api
                     .clear_all(opt_bool(args, "include_critical", false)?, confirmed, now)
@@ -6338,8 +6355,8 @@ impl SemanticApp for NotificationsApp {
                         })
                     }
                 };
-                let previous = self.api.center.focus;
-                self.api.set_focus(mode, now).map_err(err)?;
+                let previous = self.api.focus_mode(now).map_err(err)?;
+                self.api.set_focus(mode, confirmed, now).map_err(err)?;
                 undoable(
                     Json::obj(vec![("focus", Json::s(mode.label()))]),
                     format!("Restore focus mode {}", previous.label()),
@@ -6391,17 +6408,16 @@ impl SemanticApp for NotificationsApp {
                 )
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 schedule.enabled = opt_bool(args, "enabled", true)?;
-                let previous = self
-                    .api
-                    .center
-                    .schedules
-                    .schedules()
-                    .iter()
-                    .find(|s| s.name.eq_ignore_ascii_case(&schedule.name))
-                    .cloned();
+                let previous = self.api.list_schedules(now).ok().and_then(|rows| {
+                    rows.iter()
+                        .find(|s| s.name.eq_ignore_ascii_case(&schedule.name))
+                        .cloned()
+                });
                 let result = focus_schedule_json(&schedule);
                 let name = schedule.name.clone();
-                self.api.upsert_schedule(schedule, now).map_err(err)?;
+                self.api
+                    .upsert_schedule(schedule, confirmed, now)
+                    .map_err(err)?;
                 match previous {
                     Some(previous) => undoable(
                         result,
@@ -6423,15 +6439,15 @@ impl SemanticApp for NotificationsApp {
             }
             "remove_schedule" => {
                 let name = arg_str(args, "name")?.to_string();
-                let previous = self
+                let previous = self.api.list_schedules(now).ok().and_then(|rows| {
+                    rows.iter()
+                        .find(|s| s.name.eq_ignore_ascii_case(&name))
+                        .cloned()
+                });
+                let removed = self
                     .api
-                    .center
-                    .schedules
-                    .schedules()
-                    .iter()
-                    .find(|s| s.name.eq_ignore_ascii_case(&name))
-                    .cloned();
-                let removed = self.api.remove_schedule(&name, now).map_err(err)?;
+                    .remove_schedule(&name, confirmed, now)
+                    .map_err(err)?;
                 match (removed, previous) {
                     (true, Some(previous)) => undoable(
                         Json::obj(vec![("removed", Json::Bool(true))]),
@@ -6452,8 +6468,9 @@ impl SemanticApp for NotificationsApp {
                 let field = arg_str(args, "field")?.to_string();
                 let previous = self
                     .api
-                    .center
-                    .permission(&app_id)
+                    .app_permission(&app_id, now)
+                    .ok()
+                    .flatten()
                     .map(|p| match field.as_str() {
                         "allowed" => p.allowed,
                         "banners" => p.banners,
@@ -6503,38 +6520,28 @@ impl SemanticApp for NotificationsApp {
                         reason: "notification snapshot expired (too many later mutations)".into(),
                     })?;
                 let (_, items) = self.undo_notifications.remove(pos);
-                let restored = self.api.center.restore_items(items);
+                let restored = self.api.restore_items(items, true, now).map_err(err)?;
                 Ok(Json::obj(vec![("restored", Json::Num(restored as f64))]))
             }
             Some("restore_snooze") => {
                 let id = arg_u64(&token.payload, "id")?;
                 let until = opt_i64(&token.payload, "snoozed_until_unix")?;
-                // Center has no unsnooze verb; restore the field
-                // directly on the live item.
-                let item = self
+                if !self
                     .api
-                    .center
-                    .items()
-                    .iter()
-                    .position(|n| n.id == id)
-                    .ok_or_else(|| BusError::Failed {
+                    .set_snoozed_until_confirmed(id, until, true, now)
+                    .map_err(err)?
+                {
+                    return Err(BusError::Failed {
                         reason: format!("notification {id} is no longer live"),
-                    })?;
-                let _ = item;
-                // items() is a slice; use the center's snooze
-                // state via a fresh snapshot restore instead:
-                let snapshot = self.api.center.get(id).cloned().unwrap();
-                let mut restored = snapshot;
-                restored.snoozed_until_unix = until;
-                self.api.center.dismiss(id, now);
-                self.api.center.restore_items(vec![restored]);
+                    });
+                }
                 Ok(Json::obj(vec![("id", Json::Num(id as f64))]))
             }
             Some("set_focus") => {
                 let mode = opt_str(&token.payload, "mode")?
                     .and_then(crabby_notifications::model::FocusMode::parse)
                     .unwrap_or(crabby_notifications::model::FocusMode::Off);
-                self.api.set_focus(mode, now).map_err(err)?;
+                self.api.set_focus(mode, true, now).map_err(err)?;
                 Ok(Json::obj(vec![("focus", Json::s(mode.label()))]))
             }
             Some("upsert_schedule") => {
@@ -6560,12 +6567,12 @@ impl SemanticApp for NotificationsApp {
                 .map_err(|reason| BusError::Failed { reason })?;
                 schedule.enabled = opt_bool(&row, "enabled", true)?;
                 let result = focus_schedule_json(&schedule);
-                self.api.upsert_schedule(schedule, now).map_err(err)?;
+                self.api.upsert_schedule(schedule, true, now).map_err(err)?;
                 Ok(result)
             }
             Some("remove_schedule") => {
                 let name = arg_str(&token.payload, "name")?;
-                let removed = self.api.remove_schedule(name, now).map_err(err)?;
+                let removed = self.api.remove_schedule(name, true, now).map_err(err)?;
                 Ok(Json::obj(vec![("removed", Json::Bool(removed))]))
             }
             Some("set_app_permission") => {
@@ -6760,6 +6767,7 @@ impl SemanticApp for SearchApp {
                         false,
                         schema(&[("text", "string", true), ("limit", "integer", false)]),
                     ),
+                    "providers" => (false, schema(&[])),
                     "execute" => (true, schema(&[("id", "string", true)])),
                     // explain_query runs the masked search for
                     // counts and may suggest title words:
@@ -6898,14 +6906,6 @@ impl SemanticApp for SearchApp {
                 ("page_size", "integer", false),
             ]),
         ));
-        out.push(desc(
-            "search",
-            "providers",
-            "List search providers with honest source status (files scoped to host-granted roots; installed-apps inventory only on host opt-in; clipboard not wired)",
-            false,
-            false,
-            schema(&[]),
-        ));
         out
     }
     fn call(
@@ -6952,7 +6952,8 @@ impl SemanticApp for SearchApp {
                 "providers",
                 Json::Arr(
                     self.api
-                        .providers()
+                        .providers(now)
+                        .map_err(err)?
                         .iter()
                         .map(|(label, status, note)| {
                             Json::obj(vec![
@@ -7970,7 +7971,7 @@ impl LauncherApp {
     }
 }
 
-fn launcher_entry_json(e: &crabby_launcher::registry::AppEntry) -> Json {
+fn launcher_entry_json(e: &crabby_launcher::agent::AppSummary) -> Json {
     // No argv: it can carry private paths/arguments.
     Json::obj(vec![
         ("id", Json::s(&e.id)),
@@ -8057,7 +8058,7 @@ impl SemanticApp for LauncherApp {
             }
             "pinned_recent_frequent" => {
                 let limit = opt_u64(args, "limit")?.unwrap_or(10) as usize;
-                let section = |items: Vec<&crabby_launcher::registry::AppEntry>| {
+                let section = |items: Vec<crabby_launcher::agent::AppSummary>| {
                     Json::Arr(items.iter().map(|e| launcher_entry_json(e)).collect())
                 };
                 read(Json::obj(vec![
@@ -8083,7 +8084,7 @@ impl SemanticApp for LauncherApp {
             }
             "set_pinned" => {
                 let app_id = arg_str(args, "app_id")?.to_string();
-                let previous = self.api.registry.is_pinned(&app_id);
+                let previous = self.api.is_pinned(&app_id).map_err(err)?;
                 self.api
                     .set_pinned(&app_id, arg_bool(args, "pinned")?, confirmed, now)
                     .map_err(err)?;
@@ -8765,12 +8766,17 @@ impl WmApp {
     fn sync_in(&mut self) {
         if let Some(surface) = &mut self.surface {
             surface.reload();
-            self.api.wm = surface.manager().wm().clone();
+            let _ = self.api.replace_wm(surface.manager().wm().clone());
         }
     }
     fn sync_out(&mut self) -> Result<(), BusError> {
         if let Some(surface) = &mut self.surface {
-            let out = surface.commit_wm(self.api.wm.clone());
+            let Some(model) = self.api.wm_snapshot() else {
+                return Err(BusError::Failed {
+                    reason: "wm snapshot refused (no read grant)".into(),
+                });
+            };
+            let out = surface.commit_wm(model);
             if out.status == crabby_shell::shell_surfaces::SurfaceStatus::Refused {
                 return Err(BusError::Failed {
                     reason: out.message,
@@ -8928,7 +8934,7 @@ impl WmApp {
                 )]))
             }
             "focus" => {
-                let previous = self.api.wm.focused;
+                let previous = self.api.focused();
                 self.api.focus(arg_u64(args, "id")?, now).map_err(err)?;
                 undoable(
                     Json::obj(vec![("focused", Json::Bool(true))]),
@@ -8944,13 +8950,12 @@ impl WmApp {
             }
             "switch_workspace" => {
                 let monitor = arg_u64(args, "monitor")?;
-                let previous = self
-                    .api
-                    .wm
-                    .monitors
-                    .iter()
-                    .find(|m| m.id == monitor)
-                    .map(|m| m.workspace);
+                let previous = self.api.wm_snapshot().and_then(|wm| {
+                    wm.monitors
+                        .iter()
+                        .find(|m| m.id == monitor)
+                        .map(|m| m.workspace)
+                });
                 self.api
                     .switch_workspace(monitor, arg_u64(args, "workspace")?, now)
                     .map_err(err)?;
@@ -8974,11 +8979,8 @@ impl WmApp {
                 let id = arg_u64(args, "id")?;
                 let previous = self
                     .api
-                    .wm
-                    .windows
-                    .iter()
-                    .find(|w| w.id == id)
-                    .map(|w| w.workspace);
+                    .wm_snapshot()
+                    .and_then(|wm| wm.windows.iter().find(|w| w.id == id).map(|w| w.workspace));
                 self.api
                     .move_to_workspace(id, arg_u64(args, "workspace")?, now)
                     .map_err(err)?;
@@ -9002,11 +9004,8 @@ impl WmApp {
                 let id = arg_u64(args, "id")?;
                 let previous = self
                     .api
-                    .wm
-                    .windows
-                    .iter()
-                    .find(|w| w.id == id)
-                    .map(|w| w.monitor);
+                    .wm_snapshot()
+                    .and_then(|wm| wm.windows.iter().find(|w| w.id == id).map(|w| w.monitor));
                 self.api
                     .move_to_monitor(id, arg_u64(args, "monitor")?, now)
                     .map_err(err)?;
@@ -9032,13 +9031,12 @@ impl WmApp {
                         reason: "unknown layout (BSP|grid|master-stack|floating)".into(),
                     })?;
                 let workspace = arg_u64(args, "workspace")?;
-                let previous = self
-                    .api
-                    .wm
-                    .workspaces
-                    .iter()
-                    .find(|w| w.id == workspace)
-                    .map(|w| w.layout.label().to_string());
+                let previous = self.api.wm_snapshot().and_then(|wm| {
+                    wm.workspaces
+                        .iter()
+                        .find(|w| w.id == workspace)
+                        .map(|w| w.layout.label().to_string())
+                });
                 self.api.tile(workspace, layout, now).map_err(err)?;
                 match previous {
                     Some(previous) => undoable(
@@ -9068,13 +9066,12 @@ impl WmApp {
                         reason: format!("unknown snap zone {zone_name:?}"),
                     })?;
                 let id = arg_u64(args, "id")?;
-                let previous = self
-                    .api
-                    .wm
-                    .windows
-                    .iter()
-                    .find(|w| w.id == id)
-                    .map(|w| (w.rect, w.restore_rect, w.state, w.prev_state));
+                let previous = self.api.wm_snapshot().and_then(|wm| {
+                    wm.windows
+                        .iter()
+                        .find(|w| w.id == id)
+                        .map(|w| (w.rect, w.restore_rect, w.state, w.prev_state))
+                });
                 self.api.snap(id, zone, now).map_err(err)?;
                 match previous {
                     Some((rect, restore_rect, state, prev_state)) => undoable(
@@ -9114,13 +9111,12 @@ impl WmApp {
                     }
                 };
                 let id = arg_u64(args, "id")?;
-                let previous = self
-                    .api
-                    .wm
-                    .windows
-                    .iter()
-                    .find(|w| w.id == id)
-                    .map(|w| w.state.label().to_string());
+                let previous = self.api.wm_snapshot().and_then(|wm| {
+                    wm.windows
+                        .iter()
+                        .find(|w| w.id == id)
+                        .map(|w| w.state.label().to_string())
+                });
                 self.api.set_state(id, state, now).map_err(err)?;
                 match previous {
                     Some(previous) => undoable(
@@ -9159,7 +9155,15 @@ impl WmApp {
                         self.api.focus(id, now).map_err(err)?;
                     }
                     None => {
-                        self.api.wm.focused = None;
+                        let mut model = self.api.wm_snapshot().ok_or_else(|| BusError::Failed {
+                            reason: "wm snapshot refused (no read grant)".into(),
+                        })?;
+                        model.focused = None;
+                        if !self.api.replace_wm(model) {
+                            return Err(BusError::Failed {
+                                reason: "wm focus clear refused".into(),
+                            });
+                        }
                     }
                 }
                 Ok(Json::obj(vec![("focused", Json::Bool(true))]))
@@ -9222,9 +9226,10 @@ impl WmApp {
                     "fullscreen" => crabby_wm::model::WindowState::Fullscreen,
                     _ => crabby_wm::model::WindowState::Normal,
                 };
-                let window = self
-                    .api
-                    .wm
+                let mut model = self.api.wm_snapshot().ok_or_else(|| BusError::Failed {
+                    reason: "wm snapshot refused (no read grant)".into(),
+                })?;
+                let window = model
                     .windows
                     .iter_mut()
                     .find(|w| w.id == id)
@@ -9245,6 +9250,11 @@ impl WmApp {
                 };
                 window.state = parse_state("state");
                 window.prev_state = parse_state("prev_state");
+                if !self.api.replace_wm(model) {
+                    return Err(BusError::Failed {
+                        reason: "wm placement restore refused".into(),
+                    });
+                }
                 Ok(Json::obj(vec![("restored", Json::Bool(true))]))
             }
             _ => Err(BusError::Failed {
@@ -9547,7 +9557,7 @@ impl SemanticApp for DevmgrApp {
         }
         let outcome = self
             .manager
-            .undo_last(&self.actor.clone(), crabby_devmgr::Permission::Admin)
+            .undo_last(&self.actor.clone(), crabby_devmgr::Permission::Admin, true)
             .map_err(|e| err(e.to_string()))?;
         self.undoable_actions.pop();
         Ok(Json::obj(vec![("message", Json::s(&outcome.message))]))

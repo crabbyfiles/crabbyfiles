@@ -14,6 +14,7 @@
 //! symlink / corrupt / oversized files are refused and
 //! bounds refuse rather than clamp.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -217,7 +218,9 @@ impl NotificationRule {
         } else if self.quiet_end > self.quiet_start {
             self.quiet_end - self.quiet_start
         } else {
-            1440 - self.quiet_start + self.quiet_end
+            1440u64
+                .saturating_sub(self.quiet_start)
+                .saturating_add(self.quiet_end)
         }
     }
 }
@@ -251,9 +254,10 @@ impl NotificationRulesBook {
                 "already {MAX_ENTRIES} notification_rules entries; refusing"
             ));
         }
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut seen_names: HashSet<&str> = HashSet::new();
+        for e in &self.entries {
             e.validate()?;
-            if self.entries[..i].iter().any(|x| x.name == e.name) {
+            if !seen_names.insert(e.name.as_str()) {
                 return Err(format!(
                     "notification rule {0:?} is recorded twice; refusing duplicate",
                     e.name
@@ -501,6 +505,14 @@ impl NotificationRulesBook {
         out
     }
     pub fn decode(text: &str) -> Result<NotificationRulesBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_BYTES {
+            return Err("notification-rules file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-backup-notification-rules v1") {
             return Err("notification_rules file has an unknown header".into());
@@ -648,7 +660,21 @@ pub fn save_notification_rules(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = NotificationRulesBook::decode(&"x".repeat(MAX_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
+
+    #[test]
+    fn chief1111_extreme_quiet_window_no_underflow() {
+        let mut book = NotificationRulesBook::demo();
+        book.entries[0].quiet_start = u64::MAX;
+        book.entries[0].quiet_end = 0;
+        assert_eq!(book.entries[0].quiet_minutes(), 0);
+    }
 
     #[test]
     #[cfg(unix)]

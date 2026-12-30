@@ -108,7 +108,9 @@ use crabby_archive::{
     Result as ArchiveResult, SortKey,
 };
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::chrome::{parse_render_size, DamagePresenter, PresentDecision};
+use crabby_suite_ui::chrome::{
+    parse_render_size, theme_from_str, DamagePresenter, PresentDecision,
+};
 use crabby_suite_ui::{
     A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, Hits, HoverFades, SuiteA11y, Text,
 };
@@ -1215,6 +1217,12 @@ impl App {
             }
             return;
         }
+        if let Some(name) = id.strip_prefix("theme:") {
+            if let Some(kind) = theme_from_str(name) {
+                self.set_theme(kind);
+            }
+            return;
+        }
         match id {
             "extract-all" => self.extract(false),
             "extract-selected" => self.extract(true),
@@ -1273,9 +1281,6 @@ impl App {
                 self.status = "Create queue cleared.".into();
             }
             "theme" => self.cycle_theme(),
-            "theme:light" => self.set_theme(ThemeKind::Light),
-            "theme:dark" => self.set_theme(ThemeKind::Dark),
-            "theme:glass" => self.set_theme(ThemeKind::Glass),
             "filter" => {
                 self.filter_focused = true;
                 self.status = "Filter entries: type to narrow the listing, Esc clears.".into();
@@ -2203,11 +2208,7 @@ fn parse_args() -> (Theme, Option<PathBuf>, Locale) {
         }
     }
     if let Ok(v) = std::env::var("CRABBY_ARCHIVE_THEME") {
-        theme = match v.as_str() {
-            "dark" => suite::theme_for(ThemeKind::Dark),
-            "glass" => suite::theme_for(ThemeKind::Glass),
-            _ => suite::theme_for(ThemeKind::Light),
-        };
+        theme = suite::theme_for(theme_from_str(&v).unwrap_or(ThemeKind::Light));
     }
     (theme, path, locale)
 }

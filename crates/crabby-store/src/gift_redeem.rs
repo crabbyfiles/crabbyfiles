@@ -68,6 +68,14 @@ pub fn validate_code(code: &str) -> Result<String, String> {
     // ASCII case is the only typed-code leniency: padded or
     // format-spoofed codes are refused, not trim-repaired
     // into a valid-looking code.
+    // Exact-shape length first: a valid code is 19 chars,
+    // so a hostile megabyte of dashes refuses before the
+    // scan/uppercase-copy/split below materialise it.
+    if code.len() != 19 {
+        return Err(
+            "gift code must look like CRAB-XXXX-XXXX-XXXX; refusing (format check only)".into(),
+        );
+    }
     if code
         .chars()
         .any(|c| c.is_whitespace() || c.is_control() || crate::is_format_char(c))
@@ -331,6 +339,14 @@ impl GiftPlans {
     }
 
     pub fn decode(text: &str) -> Result<GiftPlans, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_GIFT_BYTES {
+            return Err("gift plans file is too large".into());
+        }
         // Writer grammar only: LF line endings and a final LF.
         // CRLF / missing-final-LF files were not written by
         // encode() and are refused, not repaired.
@@ -342,6 +358,13 @@ impl GiftPlans {
             return Err("gift plans file has an unknown header".into());
         }
         let mut plans = GiftPlans::default();
+        // Duplicate/planned membership sets: rescanning the
+        // entries per record was quadratic at the plan cap.
+        // The id refusal still precedes the planned-repeat
+        // one, as before.
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut planned_masked: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for line in lines {
             let rest = line
                 .strip_prefix("plan: ")
@@ -383,19 +406,18 @@ impl GiftPlans {
             if plan.id != format!("{}#{}", plan.masked.replace('*', "x"), plan.at_unix) {
                 return Err(format!("gift plan record {line:?} has a spoofed id"));
             }
-            if plans.entries.iter().any(|p| p.id == plan.id) {
+            if seen_ids.contains(&plan.id) {
                 return Err(format!("gift plans file duplicates {:?}", plan.id));
             }
-            if plan.state == RedeemState::Planned
-                && plans
-                    .entries
-                    .iter()
-                    .any(|p| p.masked == plan.masked && p.state == RedeemState::Planned)
-            {
+            if plan.state == RedeemState::Planned && planned_masked.contains(&plan.masked) {
                 return Err(format!(
                     "gift plans file repeats a planned redeem for {}",
                     plan.masked
                 ));
+            }
+            seen_ids.insert(plan.id.clone());
+            if plan.state == RedeemState::Planned {
+                planned_masked.insert(plan.masked.clone());
             }
             plans.entries.push(plan);
         }
@@ -404,10 +426,7 @@ impl GiftPlans {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -562,6 +581,25 @@ mod tests {
     }
 
     #[test]
+    fn chief0541_decode_non_planned_does_not_block_planned() {
+        // Membership-set decode: cancelled/redeemed records
+        // for a masked code do not block a later planned
+        // record, and a duplicate id refuses by name even
+        // when the repeat would also repeat the planned
+        // masked code (id refusal first).
+        let ok = "crabby-store-gift-plans v1\n\
+                  plan: CRAB-xxxx-xxxx-AB12#1|CRAB-****-****-AB12|10 USD|cancelled|1\n\
+                  plan: CRAB-xxxx-xxxx-AB12#2|CRAB-****-****-AB12|10 USD|redeemed-elsewhere|2\n\
+                  plan: CRAB-xxxx-xxxx-AB12#3|CRAB-****-****-AB12|10 USD|planned|3\n";
+        assert_eq!(GiftPlans::decode(ok).unwrap().entries.len(), 3);
+        let dup_id = "crabby-store-gift-plans v1\n\
+                      plan: CRAB-xxxx-xxxx-AB12#1|CRAB-****-****-AB12|10 USD|planned|1\n\
+                      plan: CRAB-xxxx-xxxx-AB12#1|CRAB-****-****-AB12|10 USD|planned|1\n";
+        let err = GiftPlans::decode(dup_id).unwrap_err();
+        assert!(err.contains("duplicates"), "{err}");
+    }
+
+    #[test]
     fn proof51_save_refuses_full_code_instead_of_persisting_it() {
         let home = std::env::temp_dir().join(format!("crabby-store-gift51-{}", std::process::id()));
         let _ = fs::remove_dir_all(&home);
@@ -605,5 +643,28 @@ mod tests {
             assert!(save_gift_plans(&home, &plans).is_err());
         }
         let _ = fs::remove_dir_all(&home);
+    }
+    #[test]
+    fn chief1111_validate_code_length_first() {
+        assert!(validate_code(&"-".repeat(1_000_000)).is_err());
+        assert!(validate_code("CRAB-XXXX-XXXX-XXX").is_err());
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        // One byte over the loader bound: refused by name
+        // before any header/record scanning, however the
+        // payload is framed.
+        let over = "x".repeat(MAX_GIFT_BYTES + 1);
+        assert_eq!(
+            GiftPlans::decode(&over).unwrap_err(),
+            "gift plans file is too large"
+        );
+        // Exactly at the bound is not a size refusal (it
+        // still fails as malformed content).
+        let at = "x".repeat(MAX_GIFT_BYTES);
+        assert_ne!(
+            GiftPlans::decode(&at).unwrap_err(),
+            "gift plans file is too large"
+        );
     }
 }

@@ -376,6 +376,17 @@ pub fn evaluate_offers(
 
 // ---------------------------------------------------------------- rollback
 
+/// Most history records kept for one app: the bound
+/// `record()` enforces and every decoder must refuse past,
+/// however the records are framed on disk.
+pub const MAX_HISTORY_RECORDS: usize = 64;
+
+/// Byte bound for [`VersionHistory::decode`]: 64 records of
+/// a <=64-byte version, an epoch and a flag encode well
+/// under this; anything larger is refused by name before
+/// scanning instead of being line-counted first.
+pub const MAX_HISTORY_BYTES: usize = 16 * 1024;
+
 /// Installed-version history for one app, newest last. This is
 /// what makes "roll back to the version that worked" answerable
 /// without guessing.
@@ -415,9 +426,8 @@ impl VersionHistory {
         // Bounded history: keep the newest 64 records. Rollback
         // targets are recent known-good builds; an unbounded
         // history would grow the state file forever.
-        const MAX_HISTORY: usize = 64;
-        if self.entries.len() > MAX_HISTORY {
-            let excess = self.entries.len() - MAX_HISTORY;
+        if self.entries.len() > MAX_HISTORY_RECORDS {
+            let excess = self.entries.len() - MAX_HISTORY_RECORDS;
             self.entries.drain(..excess);
         }
     }
@@ -452,13 +462,16 @@ impl VersionHistory {
     }
 
     pub fn decode(text: &str) -> Result<VersionHistory, String> {
+        if text.len() > MAX_HISTORY_BYTES {
+            return Err("history: too large".into());
+        }
         // Writer grammar: at most the 64 records record()
         // keeps, LF-terminated, no blank lines, no
         // duplicate versions.
         if !text.is_empty() && !text.ends_with('\n') {
             return Err("history: missing final newline".into());
         }
-        if text.lines().count() > 64 {
+        if text.lines().count() > MAX_HISTORY_RECORDS {
             return Err("history: too many records".into());
         }
         let mut entries = Vec::new();
@@ -1183,5 +1196,14 @@ mod tests {
         assert!(VersionHistory::decode("1.0.0|soon|1\n").is_err());
         assert!(VersionHistory::decode("1.0.0|100|yes\n").is_err());
         assert!(VersionHistory::decode("garbage\n").is_err());
+    }
+    #[test]
+    fn chief1441_history_decode_refuses_oversized_by_name() {
+        let over = "x".repeat(MAX_HISTORY_BYTES + 1);
+        assert_eq!(
+            VersionHistory::decode(&over).unwrap_err(),
+            "history: too large"
+        );
+        assert!(VersionHistory::decode("1.2.3|100|1\n").is_ok());
     }
 }

@@ -278,23 +278,39 @@ impl UsageHistory {
     }
 
     fn prune(&mut self) {
-        while self.apps.len() > MAX_HISTORY_APPS {
-            let victim = self
-                .apps
-                .values()
-                .min_by(|a, b| {
-                    a.cpu_secs
-                        .partial_cmp(&b.cpu_secs)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then(a.last_seen_unix.cmp(&b.last_seen_unix))
-                })
-                .map(|a| a.name.clone());
-            match victim {
-                Some(name) => {
-                    self.apps.remove(&name);
-                    self.pruned_apps = self.pruned_apps.saturating_add(1);
-                }
-                None => break,
+        // One sort, not a full min-scan per victim: ingest can
+        // add up to MAX_PROCESSES distinct names at once, and
+        // rescanning ~16k apps for each of ~16k victims is
+        // quadratic work on one refresh. Victim order is the
+        // old one (smallest cpu_secs, then oldest last_seen;
+        // name breaks remaining ties deterministically).
+        let excess = self.apps.len().saturating_sub(MAX_HISTORY_APPS);
+        if excess == 0 {
+            return;
+        }
+        let mut ranked: Vec<(f64, i64, String)> = self
+            .apps
+            .values()
+            .map(|a| {
+                (
+                    if a.cpu_secs.is_finite() {
+                        a.cpu_secs
+                    } else {
+                        f64::INFINITY
+                    },
+                    a.last_seen_unix,
+                    a.name.clone(),
+                )
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        for (_, _, name) in ranked.into_iter().take(excess) {
+            if self.apps.remove(&name).is_some() {
+                self.pruned_apps = self.pruned_apps.saturating_add(1);
             }
         }
     }
@@ -304,11 +320,20 @@ impl UsageHistory {
     pub fn top(&self, query: &str, limit: usize) -> Vec<AppUsage> {
         let q = crate::bounded::truncate_chars(query.trim(), crate::bounded::MAX_NAME_CHARS)
             .to_lowercase();
-        let mut v: Vec<AppUsage> = self
+        // Sort references and clone only the returned rows:
+        // cloning every matching AppUsage (name included)
+        // before truncating to `limit` is unbounded work for
+        // an injected app map. Name search reads a bounded
+        // prefix, like the process filter.
+        let mut v: Vec<&AppUsage> = self
             .apps
             .values()
-            .filter(|a| q.is_empty() || a.name.to_lowercase().contains(&q))
-            .cloned()
+            .filter(|a| {
+                q.is_empty()
+                    || crate::bounded::truncate_chars(&a.name, 8_192)
+                        .to_lowercase()
+                        .contains(&q)
+            })
             .collect();
         v.sort_by(|a, b| {
             b.cpu_secs
@@ -318,7 +343,7 @@ impl UsageHistory {
                 .then(a.name.cmp(&b.name))
         });
         v.truncate(limit);
-        v
+        v.into_iter().cloned().collect()
     }
 
     pub fn clear(&mut self) {
@@ -354,10 +379,13 @@ impl UsageHistory {
             "meta\t{}\t{}\t{:.3}\t{}\n",
             self.total_samples, self.gap_count, self.gap_secs, self.pruned_apps
         ));
-        for a in self.apps.values() {
+        // Caps mirror parse: an injected oversized map must
+        // not serialise unboundedly before save_history's
+        // byte-cap check ever runs.
+        for a in self.apps.values().take(MAX_HISTORY_APPS) {
             out.push_str(&format!(
                 "app\t{}\t{}\t{:.4}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-                escape(&a.name),
+                escape(&crate::bounded::truncate_chars(&a.name, 256)),
                 a.samples,
                 a.cpu_secs,
                 a.peak_cpu_pct,
@@ -371,14 +399,14 @@ impl UsageHistory {
                 a.last_seen_unix,
             ));
         }
-        for p in &self.points {
+        for p in self.points.iter().take(MAX_HISTORY_POINTS) {
             out.push_str(&format!(
                 "point\t{}\t{:.2}\t{:.2}\t{:.3}\t{}\n",
                 p.at_unix, p.cpu_pct, p.mem_pct, p.load1, p.processes
             ));
         }
-        for line in &self.unknown_lines {
-            if !line.contains(['\n', '\r']) {
+        for line in self.unknown_lines.iter().take(64) {
+            if !line.contains(['\n', '\r']) && line.chars().take(513).count() <= 512 {
                 out.push_str(line);
                 out.push('\n');
             }
@@ -510,10 +538,7 @@ impl UsageHistory {
 }
 
 fn escape(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace('\t', "%09")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_percent_field(s)
 }
 
 fn unescape(s: &str) -> String {
@@ -1275,5 +1300,40 @@ mod tests {
         let small = UsageHistory::default().serialize();
         assert!(UsageHistory::parse(&format!("{small}{extra}")).is_ok());
         assert!(UsageHistory::parse(&format!("{}{extra}", h.serialize())).is_err());
+    }
+
+    #[test]
+    fn chief1141_prune_many_at_once_and_top_limit() {
+        let mut h = UsageHistory::default();
+        // 600 distinct names in one ingest: prune to exactly the
+        // cap in one pass, keeping the largest cpu consumers.
+        let rows: Vec<ProcRow> = (0..600u32)
+            .map(|i| row(1_000 + i, &format!("app{i:03}"), i as f32, 0, None))
+            .collect();
+        assert!(h.ingest(&rows, 0.0, 0.0, 0.0, 100, 1.0));
+        assert_eq!(h.apps.len(), MAX_HISTORY_APPS);
+        assert_eq!(h.pruned_apps, 88);
+        assert!(!h.apps.contains_key("app000"));
+        assert!(h.apps.contains_key("app599"));
+        assert_eq!(h.top("", 3).len(), 3);
+        assert_eq!(h.top("", 0).len(), 0);
+        // Serialize caps an injected oversized history.
+        let mut big = UsageHistory::default();
+        for i in 0..600 {
+            big.apps.insert(
+                format!("a{i}"),
+                AppUsage {
+                    name: "x".repeat(10_000),
+                    ..Default::default()
+                },
+            );
+        }
+        for _ in 0..4_000 {
+            big.points.push_back(SystemPoint::default());
+        }
+        let text = big.serialize();
+        assert_eq!(text.matches("\napp\t").count(), MAX_HISTORY_APPS);
+        assert_eq!(text.matches("\npoint\t").count(), MAX_HISTORY_POINTS);
+        assert!(text.len() < 1_000_000);
     }
 }

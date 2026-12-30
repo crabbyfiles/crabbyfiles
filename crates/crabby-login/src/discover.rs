@@ -20,7 +20,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::model::{DesktopSession, LoginUser, SessionKind};
-use crate::shell::sanitize_display_text;
 
 /// Bounds for hostile or corrupt readout files: a greeter must
 /// never allocate unbounded memory or render unbounded lists
@@ -42,9 +41,57 @@ fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
 
 /// Session files: open no-follow and re-verify trust on the
 /// opened fd, so a swap between metadata check and open
-/// cannot substitute attacker content.
-fn read_session_bounded(path: &Path, dir: &Path) -> std::io::Result<String> {
-    read_bounded_inner(path, MAX_DESKTOP_BYTES, FdTrust::Session(dir))
+/// cannot substitute attacker content. `expected` is the
+/// (dev, ino) the directory scan judged: the fd must be
+/// that same file, not merely another trusted file swapped
+/// into the name between listing and open.
+fn read_session_bounded(
+    path: &Path,
+    dir: &Path,
+    expected: Option<(u64, u64)>,
+) -> std::io::Result<String> {
+    read_bounded_inner(path, MAX_DESKTOP_BYTES, FdTrust::Session { dir, expected })
+}
+
+/// A path rendered for an error/label: secret-redacted
+/// before its cap (a planted path component can spell
+/// `password=...`, URL userinfo, or `/home/<user>/...`),
+/// bounded and stripped of control/format-spoof
+/// characters, so it cannot inject terminal escapes,
+/// bidi text, or a credential prefix into the greeter
+/// label or a log line through an error message.
+fn safe_path_label(path: &Path) -> String {
+    let mut raw = path.display().to_string();
+    let label = capped_redacted(&raw, 160);
+    wipe_string(&mut raw);
+    label
+}
+
+// ---------- secret redaction before any display cap ----------
+//
+// Every display/error sink in this module and `live`
+// (GECOS display names, session names, path/error labels,
+// helper basenames, PAM prompt/description text, cleaned
+// transport errors) routes through `capped_redacted`:
+// sanitise wide, redact secret-shaped substrings, *then*
+// cap. Capping first leaked the prefix of a secret
+// straddling the cap (a password assignment cut at 64
+// chars is still the password's head), and a downstream
+// redactor cannot redact what an upstream cap already
+// cut in half. The redaction grammar itself is
+// foundation-backed (`crabby-redact`, via
+// `shell::sanitize_redacted`); this module no longer
+// carries a local copy of it.
+
+/// Foundation-backed (`crabby-redact` via
+/// `shell::sanitize_redacted`): sanitise wide, redact
+/// secrets, *then* cap — redact-before-cap, so a secret
+/// straddling the cap cannot leak its prefix. The input
+/// is borrowed (`&str`), so there is no owned intermediate
+/// to wipe here; wiping any owned copy stays the caller's
+/// job, as before.
+pub(crate) fn capped_redacted(text: &str, max_chars: usize) -> String {
+    crate::shell::sanitize_redacted(text, max_chars)
 }
 
 /// `/etc/passwd`: no-follow, and on the opened fd root-owned,
@@ -59,7 +106,10 @@ fn read_passwd_bounded(path: &Path) -> std::io::Result<String> {
 enum FdTrust<'a> {
     #[cfg(test)]
     Plain,
-    Session(&'a Path),
+    Session {
+        dir: &'a Path,
+        expected: Option<(u64, u64)>,
+    },
     // `owner` is 0 for the real passwd; a parameter so tests
     // can exercise the same fd checks on a fixture they own.
     Passwd {
@@ -67,7 +117,22 @@ enum FdTrust<'a> {
     },
 }
 
+/// Hard ceiling for any bounded readout, whatever a caller
+/// asks for: the largest legitimate readout is the passwd
+/// cap, and a larger `max_bytes` must not turn the bounded
+/// reader into an unbounded allocation.
+const MAX_READOUT_BYTES: u64 = MAX_PASSWD_BYTES;
+
 fn read_bounded_inner(path: &Path, max_bytes: u64, trust: FdTrust<'_>) -> std::io::Result<String> {
+    if max_bytes > MAX_READOUT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{} readout cap {max_bytes} exceeds the {MAX_READOUT_BYTES}-byte ceiling",
+                safe_path_label(path)
+            ),
+        ));
+    }
     // O_NONBLOCK + fstat: a fifo planted at a session/passwd
     // path must refuse, never block greeter discovery on open.
     // Session and passwd reads are also O_NOFOLLOW: the file
@@ -82,12 +147,19 @@ fn read_bounded_inner(path: &Path, max_bytes: u64, trust: FdTrust<'_>) -> std::i
         let mut flags = 0o4000;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let mut flags = 0x0004;
-        if matches!(trust, FdTrust::Session(_) | FdTrust::Passwd { .. }) {
+        if matches!(trust, FdTrust::Session { .. } | FdTrust::Passwd { .. }) {
+            // O_NOFOLLOW per-OS: Linux/Android 0o400000,
+            // NetBSD 0x0200, macOS/*BSD 0x0100. A wrong flag
+            // bit is some other open option, not no-follow.
             #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 flags |= 0o400000;
             }
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            #[cfg(target_os = "netbsd")]
+            {
+                flags |= 0x0200;
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "netbsd")))]
             {
                 flags |= 0x0100;
             }
@@ -95,15 +167,22 @@ fn read_bounded_inner(path: &Path, max_bytes: u64, trust: FdTrust<'_>) -> std::i
         options.custom_flags(flags);
     }
     let file = options.open(path)?;
+    // Snapshot of the opened fd, re-checked after the read:
+    // a file mutated mid-read yields a torn splice of two
+    // versions (one identity's name, another's shell/Exec),
+    // which must be refused, not parsed.
     #[cfg(unix)]
-    {
+    let before = {
         use std::os::unix::fs::MetadataExt;
         let m = file.metadata()?;
         let trusted = match trust {
             #[cfg(test)]
             FdTrust::Plain => true,
-            FdTrust::Session(dir) => {
-                m.is_file() && m.nlink() == 1 && session_file_trusted(dir, m.mode(), m.uid())
+            FdTrust::Session { dir, expected } => {
+                m.is_file()
+                    && m.nlink() == 1
+                    && session_file_trusted(dir, m.mode(), m.uid())
+                    && expected.is_none_or(|(dev, ino)| m.dev() == dev && m.ino() == ino)
             }
             FdTrust::Passwd { owner } => {
                 m.is_file() && m.nlink() == 1 && m.uid() == owner && m.mode() & 0o7022 == 0
@@ -112,14 +191,24 @@ fn read_bounded_inner(path: &Path, max_bytes: u64, trust: FdTrust<'_>) -> std::i
         if !trusted {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("{} is not a trusted regular file", path.display()),
+                format!("{} is not a trusted regular file", safe_path_label(path)),
             ));
         }
-    }
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mode(),
+            m.uid(),
+            m.nlink(),
+            m.mtime(),
+            m.mtime_nsec(),
+        )
+    };
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("{} is not a regular file", path.display()),
+            format!("{} is not a regular file", safe_path_label(path)),
         ));
     }
     // Read cap+1 bytes so oversize is proven, not truncated
@@ -128,8 +217,14 @@ fn read_bounded_inner(path: &Path, max_bytes: u64, trust: FdTrust<'_>) -> std::i
     // list as the whole truth.
     // Preallocated to the cap: read_to_end growth would
     // leave unwiped reallocation copies of passwd content.
-    let mut buf = Vec::with_capacity((max_bytes as usize).saturating_add(1).min(1 << 20));
-    let read_result = file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf);
+    // Capacity covers the cap+1 proof byte too: sizing to
+    // exactly the cap made read_to_end reallocate (copying
+    // passwd bytes unwiped) on the oversize path. The
+    // ceiling check above bounds this at MAX_READOUT+1.
+    let mut buf = Vec::with_capacity((max_bytes as usize).saturating_add(1));
+    let read_result = (&file)
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf);
     if let Err(e) = read_result {
         wipe(&mut buf);
         return Err(e);
@@ -138,8 +233,34 @@ fn read_bounded_inner(path: &Path, max_bytes: u64, trust: FdTrust<'_>) -> std::i
         wipe(&mut buf);
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("{} exceeds {max_bytes} bytes", path.display()),
+            format!("{} exceeds {max_bytes} bytes", safe_path_label(path)),
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let after = file.metadata().map(|m| {
+            (
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.mode(),
+                m.uid(),
+                m.nlink(),
+                m.mtime(),
+                m.mtime_nsec(),
+            )
+        });
+        // Same file, same size/mode/owner/mtime, and the
+        // bytes read are the whole file: anything else is a
+        // torn or swapped readout.
+        if after.as_ref().ok() != Some(&before) || buf.len() as u64 != before.2 {
+            wipe(&mut buf);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{} changed while being read", safe_path_label(path)),
+            ));
+        }
     }
     String::from_utf8(buf).map_err(|e| {
         // Invalid UTF-8 is named, and the bytes are wiped
@@ -148,7 +269,7 @@ fn read_bounded_inner(path: &Path, max_bytes: u64, trust: FdTrust<'_>) -> std::i
         wipe(&mut bytes);
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("{} is not valid UTF-8", path.display()),
+            format!("{} is not valid UTF-8", safe_path_label(path)),
         )
     })
 }
@@ -165,13 +286,39 @@ pub(crate) fn wipe(buf: &mut [u8]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Wipe a string's bytes in place (length kept, all NUL:
+/// still valid UTF-8) before it is dropped. For internal
+/// copies of readout text — signatures, caches, session
+/// file content — that are not part of the returned model.
+pub(crate) fn wipe_string(text: &mut String) {
+    // SAFETY: wiping bytes in place keeps the String valid
+    // UTF-8 (all NUL) and its length.
+    wipe(unsafe { text.as_mut_vec() });
+}
+
+/// Wipe a readout row that is being dropped (poisoned,
+/// truncated, shell-rejected) instead of dropping its
+/// username/display/shell strings intact.
+fn wipe_login_user(user: &mut LoginUser) {
+    wipe_string(&mut user.username);
+    wipe_string(&mut user.display_name);
+    wipe_string(&mut user.shell);
+    wipe_string(&mut user.hint);
+}
+
+/// Wipe a session row being dropped (ambiguous duplicate,
+/// Exec-rejected): its `Exec` text can embed arguments or
+/// tokens and must not linger intact in freed memory.
+fn wipe_desktop_session(session: &mut DesktopSession) {
+    wipe_string(&mut session.id);
+    wipe_string(&mut session.name);
+    wipe_string(&mut session.exec);
+    wipe_string(&mut session.source);
+}
+
 #[cfg(unix)]
 pub(crate) fn euid() -> u32 {
-    extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: geteuid takes no arguments and cannot fail.
-    unsafe { geteuid() }
+    foundation::fs::effective_uid()
 }
 
 /// Lexically normalise an absolute path (`.` dropped, `..`
@@ -179,20 +326,74 @@ pub(crate) fn euid() -> u32 {
 /// spelling like `/tmp/../usr/share/...` is judged by where
 /// it lands, not how it is spelled.
 fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+    use std::path::Component;
+    // Component stack, rebuilt once at the end: asking the
+    // accumulated PathBuf for its last component per `..`
+    // rescanned every component, quadratic on a deep path
+    // with many parent runs.
+    let mut prefix: Option<std::ffi::OsString> = None;
+    let mut rooted = false;
+    let mut stack: Vec<std::ffi::OsString> = Vec::new();
     for comp in path.components() {
-        use std::path::Component;
         match comp {
-            Component::RootDir => out.push("/"),
+            Component::RootDir => rooted = true,
             Component::CurDir => {}
             Component::ParentDir => {
-                out.pop();
+                // `..` pops a real component; at the root it
+                // stays at the root, and in a relative path
+                // with nothing to pop it is preserved —
+                // dropping it would judge `../usr` as `usr`
+                // and lose where the path actually lands.
+                if stack.last().is_some_and(|last| last != "..") {
+                    stack.pop();
+                } else if !rooted {
+                    stack.push("..".into());
+                }
             }
-            Component::Normal(part) => out.push(part),
-            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::Normal(part) => stack.push(part.to_os_string()),
+            Component::Prefix(p) => prefix = Some(p.as_os_str().to_os_string()),
         }
     }
+    let mut out = PathBuf::new();
+    if let Some(prefix) = prefix {
+        out.push(prefix);
+    }
+    if rooted {
+        out.push("/");
+    }
+    for part in stack {
+        out.push(part);
+    }
     out
+}
+
+/// Canonicalise as much of `path` as exists: the longest
+/// existing ancestor is canonicalised (resolving symlinks)
+/// and the non-existent remainder appended lexically. A
+/// route like `/tmp/link/share/x` where `link -> /usr` and
+/// `x` does not exist yet lands in `/usr`, and must be
+/// judged there — plain `canonicalize` fails on the whole
+/// path and the spelling alone says `/tmp`.
+fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let normalized = lexical_normalize(&absolute);
+    let mut ancestor: &Path = &normalized;
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
+            let rest = normalized.strip_prefix(ancestor).unwrap_or(Path::new(""));
+            return canonical.join(rest);
+        }
+        match ancestor.parent() {
+            Some(parent) => ancestor = parent,
+            None => return normalized,
+        }
+    }
 }
 
 /// Is this path in a system location (`/usr`, `/etc`, `/bin`,
@@ -200,14 +401,27 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 /// on the lexically normalised spelling when it does not?
 /// A symlinked or `..`-spelled route into a system directory
 /// gets system trust rules, never the looser per-user ones.
+/// The root component is compared ASCII-case-insensitively:
+/// on a case-insensitive filesystem `/USR` is `/usr`, and
+/// on a case-sensitive one applying system rules to a
+/// distinct `/USR` directory only fails closed.
 fn is_system_path(path: &Path) -> bool {
-    let judged = std::fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(path));
-    ["/usr", "/etc", "/bin", "/sbin"]
-        .iter()
-        .any(|base| judged.starts_with(base))
-        || ["/usr", "/etc", "/bin", "/sbin"]
-            .iter()
-            .any(|base| lexical_normalize(path).starts_with(base))
+    fn under_system_root(judged: &Path) -> bool {
+        let mut components = judged.components();
+        if !matches!(components.next(), Some(std::path::Component::RootDir)) {
+            return false;
+        }
+        match components.next() {
+            Some(std::path::Component::Normal(first)) => first.to_str().is_some_and(|name| {
+                ["usr", "etc", "bin", "sbin"]
+                    .iter()
+                    .any(|base| name.eq_ignore_ascii_case(base))
+            }),
+            _ => false,
+        }
+    }
+    under_system_root(&canonicalize_existing_prefix(path))
+        || under_system_root(&lexical_normalize(path))
 }
 
 /// Portable login-name shape: 1..=32 chars, starts alphanumeric
@@ -235,6 +449,9 @@ pub fn is_valid_username(name: &str) -> bool {
             .last()
             .map(|c| c.is_ascii_alphanumeric() || c == '_')
             .unwrap_or(false)
+        // At least one alphanumeric: "_" / "_._" are
+        // punctuation, not an identity.
+        && name.chars().any(|c| c.is_ascii_alphanumeric())
 }
 
 /// Session ids come from file stems; keep them to the same
@@ -265,6 +482,36 @@ pub fn is_valid_session_id(id: &str) -> bool {
 pub const UID_MIN: u32 = 1000;
 pub const UID_MAX: u32 = 60000;
 
+/// Non-login program names, judged the way the wrapper
+/// denylist judges: case variants and `.static`/executable
+/// suffixes are the same program, so `NOLOGIN`,
+/// `false.exe` and `git-shell.static` must not evade the
+/// exact-match list a plain `nologin` is refused by.
+fn is_deny_shell_name(name: &str) -> bool {
+    let mut lowered = name.to_ascii_lowercase();
+    loop {
+        let stripped = [".static", ".exe", ".com", ".bat", ".cmd"]
+            .iter()
+            .find_map(|suffix| lowered.strip_suffix(suffix).map(str::to_string));
+        match stripped {
+            Some(s) if !s.is_empty() => lowered = s,
+            _ => break,
+        }
+    }
+    matches!(
+        lowered.as_str(),
+        "nologin"
+            | "false"
+            | "true"
+            | "sync"
+            | "halt"
+            | "shutdown"
+            | "git-shell"
+            | "scponly"
+            | "rssh"
+    )
+}
+
 pub(crate) fn is_login_shell(shell: &str) -> bool {
     // Absolute path, no whitespace/controls/arguments, no `.` or
     // `..` components, and the basename is a plausible shell
@@ -291,19 +538,9 @@ pub(crate) fn is_login_shell(shell: &str) -> bool {
             return false;
         }
         // A deny-name anywhere in the path (`/bin/false/evil`)
-        // is not a login shell either.
-        if matches!(
-            component,
-            "nologin"
-                | "false"
-                | "true"
-                | "sync"
-                | "halt"
-                | "shutdown"
-                | "git-shell"
-                | "scponly"
-                | "rssh"
-        ) {
+        // is not a login shell either, in any case/suffix
+        // spelling (`/bin/FALSE.exe/evil`).
+        if is_deny_shell_name(component) {
             return false;
         }
         // Every component is program-path shaped: shell
@@ -340,6 +577,15 @@ pub(crate) fn is_login_shell(shell: &str) -> bool {
 pub struct PasswdParseStatus {
     pub input_oversize: bool,
     pub truncated: bool,
+    /// An NIS-compat (`+`/`-`) row makes name/uid resolution
+    /// depend on a directory this readout cannot see: the
+    /// affected identities (or all of them, for a bare
+    /// `+`/`+@group` row) are withheld, not guessed.
+    pub identity_ambiguous: bool,
+    /// Non-empty, non-comment rows that were not listed
+    /// (filtered, shadowed, poisoned or malformed). A short
+    /// list must not present as the whole passwd.
+    pub rows_rejected: usize,
 }
 
 /// Parse `/etc/passwd` content into greeter-visible users,
@@ -369,7 +615,7 @@ fn parse_passwd_capped(content: &str, cap: usize) -> (Vec<LoginUser>, PasswdPars
             Vec::new(),
             PasswdParseStatus {
                 input_oversize: true,
-                truncated: false,
+                ..PasswdParseStatus::default()
             },
         );
     }
@@ -387,6 +633,12 @@ fn parse_passwd_capped(content: &str, cap: usize) -> (Vec<LoginUser>, PasswdPars
     // (proof7 shadowing; see below).
     let mut seen_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut seen_uids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    let mut rows_total = 0usize;
+    let mut identity_ambiguous = false;
+    // Bare `+`/`-`/`+@group` NIS-compat row: every identity
+    // may resolve through a directory this readout cannot
+    // see, so no user is listed from this file at all.
+    let mut compat_all = false;
     // split, not lines(): lines() strips a trailing \r, which
     // would launder a CRLF row into passwd shape. No early cap
     // break: the cap is applied after sorting so filler rows
@@ -401,6 +653,7 @@ fn parse_passwd_capped(content: &str, cap: usize) -> (Vec<LoginUser>, PasswdPars
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        rows_total += 1;
         // Claims are taken from the head fields below, before
         // the overlong/field-count/`\r` rejection (proof16
         // claim, main `\r` rejection, mirroring crabby-lock):
@@ -410,18 +663,52 @@ fn parse_passwd_capped(content: &str, cap: usize) -> (Vec<LoginUser>, PasswdPars
         // Bounded field split: a colon-flood line must not
         // allocate a fragment per colon.
         let f: Vec<&str> = line.splitn(9, ':').collect();
-        if f.len() < 3 {
-            continue;
-        }
-        // A three-field row (missing gid) still claims its
-        // name/uid (proof23, mirroring lock parse_passwd_users):
-        // NSS resolves this row, so a later twin must not
-        // become the listed identity. It is filtered below by
-        // the seven-field check.
-        // Canonical fields only: trimming/sign/leading-zero
-        // forms would let a second spelling of an identity
-        // (or a duplicate uid) into the greeter list.
+        // Even a one/two-field row claims its name: a later
+        // well-formed twin must not become the listed
+        // identity for a name an earlier row already used.
+        // Canonical fields only for listing: trimming/sign/
+        // leading-zero forms would let a second spelling of
+        // an identity (or a duplicate uid) into the list.
         let username = f[0];
+        // Every spelling under which another passwd reader
+        // could resolve this row's name claims that name:
+        // the exact field, the prefix a C-based reader sees
+        // before a control/NUL truncates it (`alice\0x` is
+        // `alice` to NSS), and the target of an NIS-compat
+        // `+alice`/`-alice` row, whose real uid/shell live
+        // in a directory this readout cannot see.
+        let mut claim_names: Vec<String> = Vec::new();
+        if username.len() <= 64 {
+            claim_names.push(username.to_string());
+        }
+        let c_name = username
+            .split(|c: char| c.is_control())
+            .next()
+            .unwrap_or("");
+        if c_name != username && !c_name.is_empty() && c_name.len() <= 64 {
+            claim_names.push(c_name.to_string());
+        }
+        if let Some(target) = username
+            .strip_prefix('+')
+            .or_else(|| username.strip_prefix('-'))
+        {
+            identity_ambiguous = true;
+            let target = target.split(|c: char| c.is_control()).next().unwrap_or("");
+            if target.is_empty() || target.starts_with('@') {
+                compat_all = true;
+            } else {
+                if target.len() <= 64 {
+                    claim_names.push(target.to_string());
+                }
+                // A compat row after an accepted row poisons
+                // it: resolution of that name is no longer
+                // provably this row.
+                if let Some(prior) = sig_by_name.get(target) {
+                    poisoned_names.insert(prior.0.clone());
+                    poisoned_uids.insert(prior.2);
+                }
+            }
+        }
         // First row wins name resolution (getpwnam) even when
         // that row is filtered out here (nologin shell, uid out
         // of range): claiming the name only for accepted rows
@@ -435,11 +722,16 @@ fn parse_passwd_capped(content: &str, cap: usize) -> (Vec<LoginUser>, PasswdPars
         // poisoning: if the prior row was accepted (in
         // sig_by_name/sig_by_uid), fall through so a differing
         // duplicate poisons both instead of first-wins.
-        // Canonical uid/gid decimal spellings, mirroring
-        // lock: sign/leading-zero/whitespace forms are not
-        // the identity other passwd readers resolve. A
-        // non-canonical uid claims no uid; a canonical uid
-        // with a bad gid still claims it (proof22).
+        // Canonical uid/gid decimal spellings for listing,
+        // mirroring lock. But the uid *claim* is permissive:
+        // C-based NSS readers parse the field with strtol
+        // semantics, so `+1000`, `01000`, ` 1000` and
+        // `1000junk` all resolve as uid 1000 to them. Such a
+        // row is never listed, yet it still claims the uid
+        // it resolves to, or a later twin would be listed
+        // under an identity getpwuid answers with this row.
+        // A canonical uid with a bad gid still claims it
+        // (proof22).
         let canonical_id = |v: &str| -> Option<u32> {
             if v.is_empty()
                 || v.len() > 10
@@ -450,22 +742,58 @@ fn parse_passwd_capped(content: &str, cap: usize) -> (Vec<LoginUser>, PasswdPars
             }
             v.parse::<u32>().ok().filter(|n| *n != u32::MAX)
         };
-        // The uid claim depends only on the uid spelling
-        // (proof22): NSS resolves this row for the uid
-        // whatever the gid spelling, so a bad gid filters
-        // the row out below but must not let a later twin
-        // steal the uid.
-        let canonical = canonical_id(f[2]);
+        let permissive_uid_claim = |v: &str| -> Option<u32> {
+            let bytes = v.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | 0x0b | 0x0c) {
+                i += 1;
+            }
+            let negative = match bytes.get(i) {
+                Some(b'-') => {
+                    i += 1;
+                    true
+                }
+                Some(b'+') => {
+                    i += 1;
+                    false
+                }
+                _ => false,
+            };
+            let start = i;
+            // Wrapping arithmetic mirrors the C cast to
+            // uid_t: an over-range spelling claims the uid
+            // it truncates to, not no uid at all.
+            let mut acc: u32 = 0;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                acc = acc
+                    .wrapping_mul(10)
+                    .wrapping_add(u32::from(bytes[i] - b'0'));
+                i += 1;
+            }
+            if i == start {
+                return None;
+            }
+            Some(if negative { acc.wrapping_neg() } else { acc })
+        };
+        let canonical = f.get(2).and_then(|v| canonical_id(v));
         let gid = f.get(3).and_then(|g| canonical_id(g));
-        let name_shadowed = seen_names.contains(username) && !sig_by_name.contains_key(username);
-        if username.len() <= 64 {
-            seen_names.insert(username.to_string());
+        let claimed_uid = f.get(2).and_then(|v| permissive_uid_claim(v));
+        let name_shadowed = claim_names
+            .iter()
+            .any(|name| seen_names.contains(name) && !sig_by_name.contains_key(name));
+        for mut name in claim_names {
+            if seen_names.contains(&name) {
+                // Duplicate claim copy: wipe, don't drop intact.
+                wipe_string(&mut name);
+            } else {
+                seen_names.insert(name);
+            }
         }
-        let uid_shadowed = match canonical {
+        let uid_shadowed = match claimed_uid {
             Some(uid) => seen_uids.contains(&uid) && !sig_by_uid.contains_key(&uid),
             None => false,
         };
-        if let Some(uid) = canonical {
+        if let Some(uid) = claimed_uid {
             seen_uids.insert(uid);
         }
         // Exactly seven fields: an extra colon means the shell
@@ -558,37 +886,108 @@ fn parse_passwd_capped(content: &str, cap: usize) -> (Vec<LoginUser>, PasswdPars
         sig_by_name.insert(username.to_string(), signature.clone());
         sig_by_uid.insert(uid, signature);
         // GECOS is display text other people can influence:
-        // sanitise and cap it before it reaches the window.
-        let gecos_name = sanitize_display_text(f[4].split(',').next().unwrap_or(""), 64);
+        // redact secret shapes before the cap, so a planted
+        // `password=...`/userinfo GECOS cannot leak a
+        // cap-cut prefix into the window (or past a
+        // downstream redactor that only sees the capped
+        // label).
+        let gecos_name = capped_redacted(f[4].split(',').next().unwrap_or(""), 64);
+        // GECOS `&` expands to the capitalised username in
+        // finger-style readers: show that name, not a bare
+        // ampersand another desktop would render differently.
+        // Expansion runs on the redacted text and is
+        // re-redacted/re-capped: `&` as a secret value was
+        // already consumed by redaction, never expanded.
+        let gecos_name = if gecos_name.contains('&') {
+            let mut capitalised = username.to_string();
+            if let Some(first) = capitalised.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            let mut expanded = gecos_name.replace('&', &capitalised);
+            wipe_string(&mut capitalised);
+            let out = capped_redacted(&expanded, 64);
+            wipe_string(&mut expanded);
+            out
+        } else {
+            gecos_name
+        };
         let display = if gecos_name.is_empty() {
             username.to_string()
         } else {
             gecos_name
         };
-        users.push(LoginUser::new(
-            username,
-            display,
-            uid,
-            shell,
-            format!("uid {uid} · {shell}"),
-            false,
-        ));
+        // The hint is displayed raw by the window: a shell
+        // under `/home/<user>/...` must not leak the
+        // username through it. Redact before its cap.
+        let mut hint_raw = format!("uid {uid} · {shell}");
+        let hint = capped_redacted(&hint_raw, 160);
+        wipe_string(&mut hint_raw);
+        users.push(LoginUser::new(username, display, uid, shell, hint, false));
     }
-    users.retain(|u| !poisoned_names.contains(&u.username) && !poisoned_uids.contains(&u.uid));
+    if compat_all {
+        // A bare compat row anywhere in the file means any
+        // identity may resolve elsewhere: list nobody from
+        // this readout rather than guessing which rows the
+        // directory would override.
+        for user in &mut users {
+            wipe_login_user(user);
+        }
+        users.clear();
+    }
+    let mut kept: Vec<LoginUser> = Vec::with_capacity(users.len());
+    for mut user in users {
+        if poisoned_names.contains(&user.username) || poisoned_uids.contains(&user.uid) {
+            wipe_login_user(&mut user);
+        } else {
+            kept.push(user);
+        }
+    }
+    let mut users = kept;
     users.sort_by(|a, b| a.uid.cmp(&b.uid).then(a.username.cmp(&b.username)));
+    // Rejected = rows not listed for cause, counted before
+    // the cap drain: cap-cut valid users are truncated,
+    // not rejected, and must not inflate this count.
+    let rows_rejected = rows_total.saturating_sub(users.len());
     let truncated = users.len() > cap;
-    users.truncate(cap);
+    if truncated {
+        for mut user in users.drain(cap..) {
+            wipe_login_user(&mut user);
+        }
+    }
+    // Internal copies of readout text (signatures carry the
+    // home directory; claim sets carry every name seen) are
+    // wiped, not dropped intact.
+    for (mut name, mut sig) in sig_by_name {
+        wipe_string(&mut name);
+        wipe_string(&mut sig.0);
+        wipe_string(&mut sig.1);
+        wipe_string(&mut sig.3);
+        wipe_string(&mut sig.4);
+        wipe_string(&mut sig.5);
+    }
+    for (_, mut sig) in sig_by_uid {
+        wipe_string(&mut sig.0);
+        wipe_string(&mut sig.1);
+        wipe_string(&mut sig.3);
+        wipe_string(&mut sig.4);
+        wipe_string(&mut sig.5);
+    }
+    for mut name in seen_names.into_iter().chain(poisoned_names) {
+        wipe_string(&mut name);
+    }
     (
         users,
         PasswdParseStatus {
             input_oversize: false,
             truncated,
+            identity_ambiguous,
+            rows_rejected,
         },
     )
 }
 
 /// Honest outcome of real user discovery.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum UsersDiscoveryStatus {
     Loaded {
         parse: PasswdParseStatus,
@@ -598,6 +997,32 @@ pub enum UsersDiscoveryStatus {
     },
     Unreadable(String),
     UnsupportedPlatform,
+}
+
+/// Debug never carries the unreadable message: it is
+/// error/path text a caller could construct with a raw
+/// username or secret shape in it, whatever the
+/// constructor redacted. Length only, like `GreetdStep`.
+impl std::fmt::Debug for UsersDiscoveryStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UsersDiscoveryStatus::Loaded {
+                parse,
+                shells_rejected,
+            } => f
+                .debug_struct("Loaded")
+                .field("parse", parse)
+                .field("shells_rejected", shells_rejected)
+                .finish(),
+            UsersDiscoveryStatus::Unreadable(msg) => f
+                .debug_tuple("Unreadable")
+                .field(&format_args!("<redacted {} chars>", msg.chars().count()))
+                .finish(),
+            UsersDiscoveryStatus::UnsupportedPlatform => {
+                write!(f, "UnsupportedPlatform")
+            }
+        }
+    }
 }
 
 /// Read the real `/etc/passwd` (Unix). Returns the users plus an
@@ -619,10 +1044,8 @@ pub fn discover_users_with_status() -> (Vec<LoginUser>, String, UsersDiscoverySt
                 // Parse past the display cap, filter shells,
                 // then cap: 512 missing-shell rows must not
                 // crowd out a valid higher-uid user.
-                let (mut users, mut parse) = parse_passwd_capped(&content, MAX_PASSWD_USERS * 8);
-                // SAFETY: wiping bytes in place keeps the
-                // String valid UTF-8 (all NUL) and length.
-                wipe(unsafe { content.as_mut_vec() });
+                let (users, mut parse) = parse_passwd_capped(&content, MAX_PASSWD_USERS * 8);
+                wipe_string(&mut content);
                 drop(content);
                 // A listed user whose shell is missing, not
                 // executable, writable by others, setuid, or a
@@ -633,27 +1056,73 @@ pub fn discover_users_with_status() -> (Vec<LoginUser>, String, UsersDiscoverySt
                 let before = users.len();
                 // Cache by shell path (login5): re-probing the
                 // same shell per user multiplied canonicalize/
-                // ancestor stats by the user count.
+                // ancestor stats by the user count. Distinct
+                // shell probes are also budgeted: a readout
+                // naming thousands of distinct shell paths
+                // must not stall the greeter stat-ing each
+                // one's ancestors; past the budget the user
+                // is dropped and the list marked truncated
+                // rather than presented as complete.
+                const MAX_SHELL_PROBES: usize = 256;
                 let mut shell_cache: std::collections::HashMap<String, bool> =
                     std::collections::HashMap::new();
-                users.retain(|u| {
-                    *shell_cache
-                        .entry(u.shell.clone())
-                        .or_insert_with(|| login_shell_trusted(&u.shell))
-                });
-                let shells_rejected = before - users.len();
+                let mut kept: Vec<LoginUser> = Vec::with_capacity(users.len());
+                let mut shells_unprobed = 0usize;
+                for mut user in users {
+                    let trusted = match shell_cache.get(&user.shell) {
+                        Some(&trusted) => trusted,
+                        None if shell_cache.len() >= MAX_SHELL_PROBES => {
+                            // Budget-cut, not judged unusable:
+                            // counted apart from shells_rejected
+                            // so the label does not claim a
+                            // verdict never reached.
+                            parse.truncated = true;
+                            shells_unprobed += 1;
+                            false
+                        }
+                        None => {
+                            let trusted = login_shell_trusted(&user.shell);
+                            shell_cache.insert(user.shell.clone(), trusted);
+                            trusted
+                        }
+                    };
+                    if trusted {
+                        kept.push(user);
+                    } else {
+                        wipe_login_user(&mut user);
+                    }
+                }
+                let mut users = kept;
+                for (mut shell, _) in shell_cache {
+                    wipe_string(&mut shell);
+                }
+                let shells_rejected = before - users.len() - shells_unprobed;
                 if users.len() > MAX_PASSWD_USERS {
                     parse.truncated = true;
-                    users.truncate(MAX_PASSWD_USERS);
+                    for mut user in users.drain(MAX_PASSWD_USERS..) {
+                        wipe_login_user(&mut user);
+                    }
                 }
                 let mut label =
                     format!("/etc/passwd: {} login user(s) after filtering", users.len());
                 if parse.truncated {
                     label.push_str(" (list truncated at cap)");
                 }
-                if shells_rejected > 0 {
+                if parse.identity_ambiguous {
+                    label.push_str(" (NIS-compat row: some identities withheld as ambiguous)");
+                }
+                if shells_unprobed > 0 {
                     label.push_str(&format!(
-                        " ({shells_rejected} dropped: unusable login shell)"
+                        " ({shells_unprobed} withheld: login-shell probe budget exhausted)"
+                    ));
+                }
+                if shells_rejected > 0 {
+                    // When the parse was truncated the count
+                    // covers only the rows examined: say so
+                    // instead of presenting it as the total.
+                    let at_least = if parse.truncated { "at least " } else { "" };
+                    label.push_str(&format!(
+                        " ({at_least}{shells_rejected} dropped: unusable login shell)"
                     ));
                 }
                 return (
@@ -666,7 +1135,13 @@ pub fn discover_users_with_status() -> (Vec<LoginUser>, String, UsersDiscoverySt
                 );
             }
             Err(e) => {
-                let msg = e.to_string();
+                // Redacted before the cap, spoof-stripped:
+                // the error reaches the window label and
+                // possibly a log, and its path text can
+                // spell a secret shape.
+                let mut raw = e.to_string();
+                let msg = capped_redacted(&raw, 160);
+                wipe_string(&mut raw);
                 return (
                     Vec::new(),
                     format!("/etc/passwd unreadable: {msg}"),
@@ -699,16 +1174,46 @@ fn executable_trusted(path: &Path, deny_canonical: fn(&str) -> bool) -> bool {
         let Ok(canonical) = std::fs::canonicalize(path) else {
             return false;
         };
-        if canonical
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(deny_canonical)
-        {
-            return false;
+        // The canonical basename must be a judgeable name:
+        // a non-UTF-8 target name cannot be checked against
+        // the deny list, so it does not qualify.
+        match canonical.file_name().and_then(|n| n.to_str()) {
+            Some(base) if !deny_canonical(base) => {}
+            _ => return false,
         }
-        let Ok(meta) = std::fs::metadata(&canonical) else {
+        // Bind the metadata to an opened fd (no-follow,
+        // non-blocking so a fifo swap cannot stall the
+        // check), and require the canonical name to still
+        // be that same inode: `metadata(canonical)` alone
+        // judges whatever a swap put at the name between
+        // canonicalise and stat.
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let flags = 0o4000 | 0o400000;
+            #[cfg(target_os = "netbsd")]
+            let flags = 0x0004 | 0x0200;
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "netbsd")))]
+            let flags = 0x0004 | 0x0100;
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(flags)
+                .open(&canonical)
+            {
+                Ok(file) => file,
+                Err(_) => return false,
+            }
+        };
+        let Ok(meta) = file.metadata() else {
             return false;
         };
+        match std::fs::symlink_metadata(&canonical) {
+            Ok(named)
+                if !named.file_type().is_symlink()
+                    && named.dev() == meta.dev()
+                    && named.ino() == meta.ino() => {}
+            _ => return false,
+        }
         let mode = meta.mode();
         // Other-execute required: the signing-in user is not
         // the owner, so an owner-only exec bit (0100) is not
@@ -746,6 +1251,22 @@ fn executable_trusted(path: &Path, deny_canonical: fn(&str) -> bool) -> bool {
                 ancestor = dir.parent();
             }
         }
+        // The name must still resolve to the judged target
+        // after the ancestor walk, or the check judged a
+        // file the name no longer points at. Re-bind the
+        // canonical name to the opened inode too: a rename
+        // swap during the walk keeps the same canonical
+        // spelling over different content.
+        if std::fs::canonicalize(path).ok().as_deref() != Some(canonical.as_path()) {
+            return false;
+        }
+        match std::fs::symlink_metadata(&canonical) {
+            Ok(named)
+                if !named.file_type().is_symlink()
+                    && named.dev() == meta.dev()
+                    && named.ino() == meta.ino() => {}
+            _ => return false,
+        }
         if is_system_path(path) || is_system_path(&canonical) {
             meta.uid() == 0
         } else {
@@ -776,6 +1297,27 @@ fn program_present_trusted(value: &str) -> bool {
         return false;
     }
     if crate::live::is_session_interpreter(value) {
+        return false;
+    }
+    // Same plain-program shape `parse_exec_argv` enforces
+    // for Exec, applied to TryExec too: `-evil`, `a=b`,
+    // `foo;bar` and `..` are not program names, even if a
+    // file by that name happens to exist and be trusted.
+    let base = value.rsplit('/').next().unwrap_or("");
+    let shape_ok = !value.contains('=')
+        && base
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && base
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/'))
+        && value.split('/').all(|part| part != "." && part != "..");
+    if !shape_ok {
         return false;
     }
     if value.starts_with('/') {
@@ -832,18 +1374,9 @@ fn login_shell_trusted(shell: &str) -> bool {
         return false;
     }
     fn deny(base: &str) -> bool {
-        matches!(
-            base,
-            "nologin"
-                | "false"
-                | "true"
-                | "sync"
-                | "halt"
-                | "shutdown"
-                | "git-shell"
-                | "scponly"
-                | "rssh"
-        ) || crate::live::is_wrapper_program(base)
+        // Normalised deny names: a canonical target named
+        // `NOLOGIN` or `false.exe` is still nologin/false.
+        is_deny_shell_name(base) || crate::live::is_wrapper_program(base)
     }
     executable_trusted(Path::new(shell), deny)
 }
@@ -867,8 +1400,77 @@ pub fn parse_desktop_session(
     kind: SessionKind,
     source: &str,
 ) -> Option<DesktopSession> {
+    parse_desktop_session_inner(id, content, kind, source, &mut tryexec_present)
+}
+
+/// Raw first values of recognized desktop keys, wiped on
+/// drop: they duplicate the file's `Exec`/`Name` text, and
+/// every early `return None` in the parser must not drop
+/// those copies intact.
+struct RecognizedValues<'a>(Vec<(&'a str, String)>);
+
+impl Drop for RecognizedValues<'_> {
+    fn drop(&mut self) {
+        for (_, value) in &mut self.0 {
+            wipe_string(value);
+        }
+    }
+}
+
+/// A readout string wiped on drop unless taken out for the
+/// returned model: parser early-returns must not drop a
+/// parsed `Exec`/`Name` copy intact.
+struct WipedText(String);
+
+impl Drop for WipedText {
+    fn drop(&mut self) {
+        wipe_string(&mut self.0);
+    }
+}
+
+/// Desktop Entry string escapes (`\s`, `\n`, `\t`, `\r`,
+/// `\\`) decoded for display text, so `Name=Foo\sBar` is
+/// shown as the name other desktops show, not with a
+/// literal backslash. An unknown or trailing escape is
+/// not string shape writers emit: refuse.
+fn desktop_string_unescape(value: &str) -> Option<String> {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            's' => out.push(' '),
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            '\\' => out.push('\\'),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// [`parse_desktop_session`] with the TryExec probe
+/// injected, so a directory scan can cache probe results
+/// across files instead of re-stating the same program's
+/// ancestors for every session file that names it.
+fn parse_desktop_session_inner(
+    id: &str,
+    content: &str,
+    kind: SessionKind,
+    source: &str,
+    tryexec: &mut dyn FnMut(&str) -> bool,
+) -> Option<DesktopSession> {
     if !is_valid_session_id(id)
         || content.len() as u64 > MAX_DESKTOP_BYTES
+        // An empty source, or the reserved sample marker,
+        // would mint a session that lies about where it
+        // came from (`is_sample` keys off that marker).
+        || source.is_empty()
+        || source == "sample"
         || source.len() > 1024
         || source
             .chars()
@@ -885,22 +1487,32 @@ pub fn parse_desktop_session(
     let mut in_entry = false;
     let mut seen_entry_group = false;
     let mut seen_any_group = false;
-    let (mut name, mut exec) = (None::<String>, String::new());
+    let (mut name, mut exec) = (None::<WipedText>, WipedText(String::new()));
     let mut seen_exec = false;
     let mut seen_type = false;
     let mut tryexec_count = 0usize;
     // Raw first values of recognized keys: an identical duplicate
     // is one declaration, a differing duplicate is a splice.
     // (Type is stricter: exactly one, enforced below.)
-    let mut seen_recognized: Vec<(&str, String)> = Vec::new();
+    let mut seen_recognized = RecognizedValues(Vec::new());
+    let mut seen_tryexec = RecognizedValues(Vec::new());
     for raw in content.lines() {
         if raw.chars().count() > MAX_LINE_CHARS {
             // An overlong line inside [Desktop Entry] could
             // be a padded NoDisplay/Hidden/Type/Exec line:
             // skipping it would list a hidden session or
             // accept a later duplicate Exec. Fail closed.
+            // The same padding before any group must not
+            // bypass the content-before-group refusal below
+            // (a padded `Hidden=true` above the header).
             if in_entry {
                 return None;
+            }
+            if !seen_any_group {
+                let line = raw.trim_matches(|c| c == ' ' || c == '\t');
+                if !line.is_empty() && !line.starts_with('#') {
+                    return None;
+                }
             }
             continue;
         }
@@ -962,8 +1574,34 @@ pub fn parse_desktop_session(
         {
             return None;
         }
+        // A case-variant of a recognized key (`hidden=true`,
+        // `exec=evil`) is not an unknown key to ignore:
+        // readers that fold case would honour it, so it
+        // poisons the file instead of showing a session
+        // another desktop considers hidden or differently
+        // commanded.
+        const RECOGNIZED_KEYS: [&str; 11] = [
+            "Name",
+            "Exec",
+            "Type",
+            "NoDisplay",
+            "Hidden",
+            "OnlyShowIn",
+            "NotShowIn",
+            "Terminal",
+            "Path",
+            "DBusActivatable",
+            "TryExec",
+        ];
+        if !RECOGNIZED_KEYS.contains(&key)
+            && RECOGNIZED_KEYS
+                .iter()
+                .any(|known| key.eq_ignore_ascii_case(known))
+        {
+            return None;
+        }
         if matches!(key, "Name" | "Exec" | "Type" | "NoDisplay" | "Hidden") {
-            if let Some((_, first)) = seen_recognized.iter().find(|(k, _)| *k == key) {
+            if let Some((_, first)) = seen_recognized.0.iter().find(|(k, _)| *k == key) {
                 // Type is exactly-one (proof11): even an
                 // identical repeat is not a session entry.
                 if first != value || key == "Type" {
@@ -971,10 +1609,20 @@ pub fn parse_desktop_session(
                 }
                 continue;
             }
-            seen_recognized.push((key, value.to_string()));
+            seen_recognized.0.push((key, value.to_string()));
         }
         match key {
-            "Name" if name.is_none() => name = Some(sanitize_display_text(value, 80)),
+            "Name" if name.is_none() => {
+                let Some(mut decoded) = desktop_string_unescape(value) else {
+                    return None;
+                };
+                // Redact before the 80-char cap: a planted
+                // `Name=password=...`/userinfo must not
+                // leak its cap-cut prefix to the window or
+                // past downstream label redactors.
+                name = Some(WipedText(capped_redacted(&decoded, 80)));
+                wipe_string(&mut decoded);
+            }
             "Exec" if !seen_exec => {
                 // First value wins even when empty: a later
                 // duplicate must not supply a command the file
@@ -995,7 +1643,7 @@ pub fn parse_desktop_session(
                 {
                     return None;
                 }
-                exec = value.to_string();
+                exec.0 = value.to_string();
             }
             "Type" => {
                 // Exactly one Type=Application: missing or
@@ -1020,9 +1668,15 @@ pub fn parse_desktop_session(
             // must name a present executable, or the session
             // is not startable and must not be listed.
             "TryExec" => {
-                tryexec_count += 1;
-                if tryexec_count > 4 || !tryexec_present(value) {
-                    return None;
+                // An identical repeat is one declaration,
+                // probed once; distinct values are each
+                // honoured, up to the cap.
+                if !seen_tryexec.0.iter().any(|(_, seen)| seen == value) {
+                    seen_tryexec.0.push(("", value.to_string()));
+                    tryexec_count += 1;
+                    if tryexec_count > 4 || !tryexec(value) {
+                        return None;
+                    }
                 }
             }
             // Fail safe: anything but the exact boolean `false`
@@ -1032,17 +1686,17 @@ pub fn parse_desktop_session(
             _ => {}
         }
     }
-    let name = name.filter(|n| !n.is_empty())?;
-    if !seen_type || !seen_exec || exec.is_empty() {
+    let mut name = name.filter(|n| !n.0.is_empty())?;
+    if !seen_type || !seen_exec || exec.0.is_empty() {
         // A session with no Exec is not startable; listing it
         // would present a false-ready sign-in target.
         return None;
     }
     Some(DesktopSession {
         id: id.to_string(),
-        name,
+        name: std::mem::take(&mut name.0),
         kind,
-        exec,
+        exec: std::mem::take(&mut exec.0),
         source: source.to_string(),
     })
 }
@@ -1113,7 +1767,10 @@ fn desktop_session_is_hidden(content: &str) -> bool {
             // rather than resurrecting the lower-priority
             // copy.
             let word = line.split_whitespace().next().unwrap_or("");
-            if matches!(word, "NoDisplay" | "Hidden" | "OnlyShowIn" | "NotShowIn") {
+            if ["NoDisplay", "Hidden", "OnlyShowIn", "NotShowIn"]
+                .iter()
+                .any(|known| word.eq_ignore_ascii_case(known))
+            {
                 return true;
             }
             continue;
@@ -1130,8 +1787,10 @@ fn desktop_session_is_hidden(content: &str) -> bool {
         let value = value
             .trim_end_matches('\r')
             .trim_matches(|c| c == ' ' || c == '\t');
-        if (matches!(cleaned.as_str(), "NoDisplay" | "Hidden") && value != "false")
-            || matches!(cleaned.as_str(), "OnlyShowIn" | "NotShowIn")
+        if ((cleaned.eq_ignore_ascii_case("NoDisplay") || cleaned.eq_ignore_ascii_case("Hidden"))
+            && value != "false")
+            || cleaned.eq_ignore_ascii_case("OnlyShowIn")
+            || cleaned.eq_ignore_ascii_case("NotShowIn")
         {
             return true;
         }
@@ -1181,17 +1840,61 @@ fn session_dir_trusted(spelled_dir: &Path, canonical_dir: &Path) -> bool {
     {
         use std::os::unix::fs::MetadataExt;
         // Non-system dirs: root/euid-owned, not world-
-        // writable (login7), same reasoning as files.
-        std::fs::metadata(canonical_dir)
+        // writable (login7), same reasoning as files. The
+        // greeter must also be able to read/search the dir:
+        // a mode the euid cannot use is not a scanned dir,
+        // whatever the owner says.
+        let usable = |mode: u32, uid: u32| {
+            euid() == 0
+                || if uid == euid() {
+                    mode & 0o500 == 0o500
+                } else {
+                    mode & 0o005 == 0o005
+                }
+        };
+        let dir_ok = std::fs::metadata(canonical_dir)
             .map(|m| {
                 m.is_dir()
+                    && usable(m.mode(), m.uid())
                     && if system {
                         m.uid() == 0 && m.mode() & 0o022 == 0
                     } else {
                         (m.uid() == 0 || m.uid() == euid()) && m.mode() & 0o002 == 0
                     }
             })
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if !dir_ok {
+            return false;
+        }
+        // Ancestors of the canonical dir: a foreign-owned
+        // or world-writable (non-sticky) ancestor lets
+        // someone else rename the whole session dir between
+        // the trust check and the listing, substituting
+        // their files for the judged directory's.
+        let mut ancestor = canonical_dir.parent();
+        while let Some(dir) = ancestor {
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            let Ok(md) = std::fs::symlink_metadata(dir) else {
+                return false;
+            };
+            if md.file_type().is_symlink() {
+                if md.uid() != 0 && md.uid() != euid() {
+                    return false;
+                }
+            } else if !md.is_dir()
+                || (md.uid() != 0 && md.uid() != euid())
+                || (md.mode() & 0o002 != 0 && md.mode() & 0o1000 == 0)
+            {
+                return false;
+            }
+            if dir == Path::new("/") {
+                break;
+            }
+            ancestor = dir.parent();
+        }
+        true
     }
     #[cfg(not(unix))]
     {
@@ -1224,9 +1927,22 @@ pub struct SessionDiscoveryStatus {
     /// Dirs that exist but are not directories / unreadable.
     pub dirs_not_directory: usize,
     pub dirs_unreadable: usize,
+    /// Dirs skipped because an earlier entry already named
+    /// the same canonical directory (possibly under a
+    /// different kind): one directory, one judgement.
+    pub dirs_duplicate: usize,
+    /// Directory entries the OS refused to yield.
+    pub entries_unreadable: usize,
     /// Session files refused for trust, size, or read errors.
     pub files_untrusted: usize,
     pub files_unreadable: usize,
+    /// Trusted, readable files the parser refused (hidden,
+    /// restricted, malformed, unstartable Exec, ...).
+    pub files_parse_rejected: usize,
+    /// Sessions withheld because another session of the
+    /// same kind carries the identical display name: the
+    /// greeter would offer two indistinguishable targets.
+    pub sessions_ambiguous: usize,
     /// Directory entries examined, across all dirs.
     pub entries_scanned: usize,
     /// `.desktop` candidates found (non-desktop entries do
@@ -1270,8 +1986,29 @@ fn discover_sessions_capped(
     max_scanned: usize,
     max_paths: usize,
 ) -> (Vec<DesktopSession>, SessionDiscoveryStatus) {
+    let (sessions, status, _existing) =
+        discover_sessions_capped_with_existing(dirs, max_scanned, max_paths);
+    (sessions, status)
+}
+
+/// As [`discover_sessions_capped`], plus the spelled names
+/// of directories that existed during the scan, so the
+/// label is built from what the scan actually saw instead
+/// of re-probing the filesystem afterwards (a dir created
+/// or deleted after the scan must not rewrite its label).
+fn discover_sessions_capped_with_existing(
+    dirs: &[(PathBuf, SessionKind)],
+    max_scanned: usize,
+    max_paths: usize,
+) -> (Vec<DesktopSession>, SessionDiscoveryStatus, Vec<String>) {
     let mut sessions: Vec<DesktopSession> = Vec::new();
     let mut seen_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // Case-folded ids: `Foo.desktop` and `foo.desktop` are
+    // one file on a case-insensitive filesystem and two
+    // indistinguishable ids on a case-sensitive one.
+    let mut seen_id_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen_dirs: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    let mut existing: Vec<String> = Vec::new();
     let mut status = SessionDiscoveryStatus::default();
     // Global budgets across all dirs: per-dir budgets let N
     // planted dirs multiply the work (and the stall) by N.
@@ -1282,9 +2019,16 @@ fn discover_sessions_capped(
     // directory count too, honestly truncated.
     let mut byte_budget: u64 = 4 * 1024 * 1024;
     let mut dir_budget = 64usize;
-    // Program-trust cache: repeated TryExec/Exec names must
-    // not each re-probe the filesystem.
+    // Program-trust caches: repeated TryExec/Exec names
+    // must not each re-probe the filesystem, and distinct
+    // probes are budgeted across both — thousands of
+    // planted files naming distinct programs must not
+    // stall the greeter stat-ing ancestors.
     let mut exec_cache: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut tryexec_cache: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
+    let mut probe_budget = 512usize;
+    let mut probe_exhausted = false;
     'dirs: for (dir, kind) in dirs {
         if dir_budget == 0 {
             status.truncated = true;
@@ -1294,6 +2038,13 @@ fn discover_sessions_capped(
         if sessions.len() >= MAX_SESSIONS {
             status.truncated = true;
             break;
+        }
+        if dir.as_os_str().len() > 4096 {
+            // A caller-supplied path of unbounded length
+            // must not be copied into labels/canonicalised
+            // at unbounded cost.
+            status.dirs_unreadable += 1;
+            continue;
         }
         // Canonicalise before any trust decision: the dir
         // judged, listed, and named as source is the real
@@ -1308,18 +2059,38 @@ fn discover_sessions_capped(
                     status.dirs_missing += 1;
                 } else {
                     status.dirs_unreadable += 1;
+                    existing.push(safe_path_label(dir));
                 }
                 continue;
             }
         };
+        let existing_label = safe_path_label(dir);
+        if !existing.contains(&existing_label) {
+            existing.push(existing_label);
+        }
         if !canonical_dir.is_dir() {
             status.dirs_not_directory += 1;
+            continue;
+        }
+        if !seen_dirs.insert(canonical_dir.clone()) {
+            status.dirs_duplicate += 1;
             continue;
         }
         if !session_dir_trusted(dir, &canonical_dir) {
             status.dirs_untrusted += 1;
             continue;
         }
+        // System scope judged once per dir, not per file:
+        // re-canonicalising per file multiplied the work
+        // and widened the swap window between files.
+        let system_scope = is_system_path(dir) || is_system_path(&canonical_dir);
+        #[cfg(unix)]
+        let dir_snapshot = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&canonical_dir)
+                .map(|m| (m.dev(), m.ino(), m.mode(), m.uid()))
+                .ok()
+        };
         let Ok(entries) = std::fs::read_dir(&canonical_dir) else {
             status.dirs_unreadable += 1;
             continue;
@@ -1340,11 +2111,31 @@ fn discover_sessions_capped(
             }
             scanned_budget -= 1;
             status.entries_scanned += 1;
-            let Ok(entry) = entry else { continue };
+            let Ok(entry) = entry else {
+                status.entries_unreadable += 1;
+                continue;
+            };
             let path = entry.path();
             if path.extension().map(|e| e == "desktop").unwrap_or(false) {
                 status.candidates += 1;
                 paths.push(path);
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // The directory listed must still be the
+            // directory judged: a swap during listing
+            // substitutes another dir's files. Stop the
+            // whole scan — unvisited files here mask
+            // lower-priority duplicates.
+            let now = std::fs::metadata(&canonical_dir)
+                .map(|m| (m.dev(), m.ino(), m.mode(), m.uid()))
+                .ok();
+            if now != dir_snapshot {
+                status.dirs_untrusted += 1;
+                status.truncated = true;
+                break 'dirs;
             }
         }
         paths.sort();
@@ -1362,6 +2153,22 @@ fn discover_sessions_capped(
             if seen_ids.contains(id) {
                 continue;
             }
+            // Any higher-priority entry claims its id (XDG
+            // masking) before any further check: a symlink
+            // to /dev/null, an untrusted or invalid file, or
+            // a file deleted between listing and stat must
+            // not resurrect the lower-priority session it
+            // masks.
+            seen_ids.insert(id.to_string());
+            let mut id_key = id.to_ascii_lowercase();
+            if seen_id_keys.contains(&id_key) {
+                // Case-folded duplicate claim copy wiped,
+                // not dropped intact.
+                wipe_string(&mut id_key);
+                status.files_untrusted += 1;
+                continue;
+            }
+            seen_id_keys.insert(id_key);
             // Regular files only, no symlinks, bounded size: a
             // planted link or huge file in a session directory
             // must not redirect or exhaust the greeter.
@@ -1369,23 +2176,18 @@ fn discover_sessions_capped(
                 status.files_unreadable += 1;
                 continue;
             };
-            // Any higher-priority entry claims its id (XDG
-            // masking): a symlink to /dev/null, an untrusted
-            // or invalid file must not resurrect the
-            // lower-priority session it masks.
-            seen_ids.insert(id.to_string());
             if !meta.is_file() {
                 status.files_untrusted += 1;
                 continue;
             }
+            let trust_dir: &Path = if system_scope {
+                Path::new("/usr")
+            } else {
+                &canonical_dir
+            };
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                let trust_dir: &Path = if is_system_path(dir) {
-                    Path::new("/usr")
-                } else {
-                    &canonical_dir
-                };
                 if meta.nlink() != 1 || !session_file_trusted(trust_dir, meta.mode(), meta.uid()) {
                     status.files_untrusted += 1;
                     continue;
@@ -1406,12 +2208,21 @@ fn discover_sessions_capped(
                 status.truncated = true;
                 break 'dirs;
             }
-            let trust_dir: &Path = if is_system_path(dir) {
-                Path::new("/usr")
-            } else {
-                &canonical_dir
+            // The source named in the model must be the
+            // exact path, not a lossy rendering of a
+            // non-UTF-8 one.
+            let Some(source) = path.to_str() else {
+                status.files_untrusted += 1;
+                continue;
             };
-            let Ok(content) = read_session_bounded(&path, trust_dir) else {
+            #[cfg(unix)]
+            let expected = {
+                use std::os::unix::fs::MetadataExt;
+                Some((meta.dev(), meta.ino()))
+            };
+            #[cfg(not(unix))]
+            let expected = None;
+            let Ok(mut content) = read_session_bounded(&path, trust_dir, expected) else {
                 status.files_unreadable += 1;
                 continue;
             };
@@ -1419,37 +2230,143 @@ fn discover_sessions_capped(
             // stat (login5): a file growing between stat and
             // read under-charged the aggregate budget.
             if content.len() as u64 > byte_budget {
+                wipe_string(&mut content);
                 status.truncated = true;
                 break 'dirs;
             }
             byte_budget -= content.len() as u64;
-            if let Some(session) =
-                parse_desktop_session(id, &content, *kind, &path.display().to_string())
-            {
-                // Exec must resolve to a present, trusted
-                // program, as greetd launch would require;
-                // a missing/writable/setuid program is a
-                // false-ready sign-in target.
-                let trusted = *exec_cache
-                    .entry(session.exec.clone())
-                    .or_insert_with(|| exec_program_trusted(&session.exec));
-                if trusted {
-                    sessions.push(session);
-                } else {
-                    status.exec_rejected += 1;
+            let parsed =
+                parse_desktop_session_inner(id, &content, *kind, source, &mut |value: &str| {
+                    match tryexec_cache.get(value) {
+                        Some(&present) => present,
+                        None if probe_budget == 0 => {
+                            probe_exhausted = true;
+                            false
+                        }
+                        None => {
+                            probe_budget -= 1;
+                            let present = tryexec_present(value);
+                            tryexec_cache.insert(value.to_string(), present);
+                            present
+                        }
+                    }
+                });
+            // Session file text (Exec arguments included)
+            // is wiped once parsed, not dropped intact.
+            wipe_string(&mut content);
+            drop(content);
+            if probe_exhausted {
+                // Unprobed higher-priority files mask
+                // lower-priority duplicates: stop whole.
+                // The parsed session is discarded here:
+                // wipe its Exec text, don't drop it intact.
+                if let Some(mut session) = parsed {
+                    wipe_desktop_session(&mut session);
+                }
+                status.truncated = true;
+                break 'dirs;
+            }
+            match parsed {
+                Some(mut session) => {
+                    // Exec must resolve to a present, trusted
+                    // program, as greetd launch would require;
+                    // a missing/writable/setuid program is a
+                    // false-ready sign-in target.
+                    let trusted = match exec_cache.get(&session.exec) {
+                        Some(&trusted) => trusted,
+                        None if probe_budget == 0 => {
+                            status.truncated = true;
+                            wipe_desktop_session(&mut session);
+                            break 'dirs;
+                        }
+                        None => {
+                            probe_budget -= 1;
+                            let trusted = exec_program_trusted(&session.exec);
+                            exec_cache.insert(session.exec.clone(), trusted);
+                            trusted
+                        }
+                    };
+                    if trusted {
+                        sessions.push(session);
+                    } else {
+                        status.exec_rejected += 1;
+                        wipe_desktop_session(&mut session);
+                    }
+                }
+                None => {
+                    status.files_parse_rejected += 1;
                 }
             }
             // Invalid/hidden files already claimed the id
             // above; they mask lower-priority duplicates.
         }
     }
-    sessions.sort_by(|a, b| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then(a.id.cmp(&b.id))
-    });
-    (sessions, status)
+    // Two sessions of the same kind with the identical
+    // display name are indistinguishable sign-in targets:
+    // withhold both rather than let the user pick between
+    // identical labels with different commands behind
+    // them. Same name across kinds (Wayland/X11) stays —
+    // the kind label distinguishes those.
+    let kind_key = |kind: SessionKind| match kind {
+        SessionKind::Wayland => 0u8,
+        SessionKind::X11 => 1,
+        SessionKind::Sample => 2,
+    };
+    // Manual counts (<= MAX_SESSIONS rows): a map entry
+    // call would drop the duplicate lowercase-name key
+    // copy intact; here every copy is wiped.
+    let mut name_counts: Vec<((String, u8), usize)> = Vec::new();
+    for session in &sessions {
+        let mut key = (session.name.to_lowercase(), kind_key(session.kind));
+        match name_counts.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, count)) => {
+                *count += 1;
+                wipe_string(&mut key.0);
+            }
+            None => name_counts.push((key, 1)),
+        }
+    }
+    let mut kept: Vec<DesktopSession> = Vec::with_capacity(sessions.len());
+    for mut session in sessions {
+        let mut key = (session.name.to_lowercase(), kind_key(session.kind));
+        let ambiguous = name_counts
+            .iter()
+            .find(|(k, _)| *k == key)
+            .is_some_and(|(_, count)| *count > 1);
+        wipe_string(&mut key.0);
+        if ambiguous {
+            status.sessions_ambiguous += 1;
+            wipe_desktop_session(&mut session);
+        } else {
+            kept.push(session);
+        }
+    }
+    let sessions = kept;
+    for (mut name, _) in name_counts {
+        wipe_string(&mut name.0);
+    }
+    // Decorated sort with wiped keys: `sort_by_cached_key`
+    // dropped its lowercase-name/id key copies intact.
+    let mut decorated: Vec<((String, String), DesktopSession)> = sessions
+        .into_iter()
+        .map(|session| ((session.name.to_lowercase(), session.id.clone()), session))
+        .collect();
+    decorated.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut sessions: Vec<DesktopSession> = Vec::with_capacity(decorated.len());
+    for (mut key, session) in decorated {
+        wipe_string(&mut key.0);
+        wipe_string(&mut key.1);
+        sessions.push(session);
+    }
+    // Probe caches duplicate Exec/TryExec text; claim sets
+    // duplicate every id seen. Wipe, don't drop intact.
+    for (mut key, _) in exec_cache.into_iter().chain(tryexec_cache) {
+        wipe_string(&mut key);
+    }
+    for mut id in seen_ids.into_iter().chain(seen_id_keys) {
+        wipe_string(&mut id);
+    }
+    (sessions, status, existing)
 }
 
 /// Real discovery over the standard dirs, with a source label.
@@ -1462,12 +2379,13 @@ pub fn discover_sessions() -> (Vec<DesktopSession>, String) {
 /// label also names truncation/untrusted dirs when they occur.
 pub fn discover_sessions_with_status() -> (Vec<DesktopSession>, String, SessionDiscoveryStatus) {
     let dirs = session_dirs();
-    let (sessions, status) = discover_sessions_in_with_status(&dirs);
-    let existing: Vec<String> = dirs
-        .iter()
-        .filter(|(d, _)| Path::new(d).is_dir())
-        .map(|(d, _)| d.display().to_string())
-        .collect();
+    // Existing dirs are what the scan saw, not a re-probe
+    // after it: the label must describe this scan.
+    let (sessions, status, mut existing) = discover_sessions_capped_with_existing(
+        &dirs,
+        MAX_SESSION_ENTRIES_SCANNED,
+        MAX_SESSION_ENTRIES_SCANNED,
+    );
     let mut label = if existing.is_empty()
         && status.dirs_unreadable == 0
         && status.dirs_not_directory == 0
@@ -1480,8 +2398,16 @@ pub fn discover_sessions_with_status() -> (Vec<DesktopSession>, String, SessionD
             sessions.len()
         )
     } else {
-        format!("{}: {} session(s)", existing.join(", "), sessions.len())
+        let mut joined = existing.join(", ");
+        let label = format!("{}: {} session(s)", joined, sessions.len());
+        wipe_string(&mut joined);
+        label
     };
+    // Dir labels are redacted already; wipe the copies
+    // rather than dropping them intact.
+    for dir_label in &mut existing {
+        wipe_string(dir_label);
+    }
     if status.truncated {
         label.push_str(" (scan truncated at budget)");
     }
@@ -1501,6 +2427,18 @@ pub fn discover_sessions_with_status() -> (Vec<DesktopSession>, String, SessionD
         label.push_str(&format!(
             " ({} dropped: Exec program missing/untrusted)",
             status.exec_rejected
+        ));
+    }
+    if status.dirs_unreadable > 0 || status.dirs_not_directory > 0 {
+        label.push_str(&format!(
+            " ({} session dir(s) unreadable/not a directory)",
+            status.dirs_unreadable + status.dirs_not_directory
+        ));
+    }
+    if status.sessions_ambiguous > 0 {
+        label.push_str(&format!(
+            " ({} withheld: identical session name)",
+            status.sessions_ambiguous
         ));
     }
     (sessions, label, status)
@@ -2953,5 +3891,484 @@ mod login5_tests {
             "lower-priority duplicate resurrected: {sessions:?}"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod login8_tests {
+    use super::*;
+
+    #[test]
+    fn login8_permissive_uid_spellings_still_claim_the_uid() {
+        // C-based NSS readers parse these with strtol
+        // semantics: the first row resolves as uid 1000, so
+        // a later canonical twin must not be listed.
+        for spelling in ["+1000", "01000", " 1000", "1000junk", "1000\0junk"] {
+            let content = format!(
+                "alice:x:{spelling}:1000:Alice:/home/alice:/bin/bash\n\
+                 bob:x:1000:1000:Bob:/home/bob:/bin/bash\n"
+            );
+            assert!(
+                parse_passwd(&content).iter().all(|u| u.username != "bob"),
+                "uid spelling {spelling:?} surrendered the uid"
+            );
+        }
+        // Pin: the canonical row itself still lists.
+        let users = parse_passwd("bob:x:1000:1000:Bob:/home/bob:/bin/bash\n");
+        assert_eq!(users.len(), 1);
+    }
+
+    #[test]
+    fn login8_nul_truncated_name_and_short_rows_claim() {
+        // `alice\0x` is `alice` to a C-based reader.
+        let content = "alice\0x:x:1000:1000:A:/home/a:/usr/sbin/nologin\n\
+                       alice:x:1001:1001:Alice:/home/alice:/bin/bash\n";
+        assert!(
+            parse_passwd(content).is_empty(),
+            "{:?}",
+            parse_passwd(content)
+        );
+        // One/two-field rows claim their name too.
+        for first in ["alice\n", "alice:x\n"] {
+            let content = format!("{first}alice:x:1000:1000:Alice:/home/alice:/bin/bash\n");
+            assert!(
+                parse_passwd(&content).is_empty(),
+                "short first row {first:?} surrendered the name"
+            );
+        }
+    }
+
+    #[test]
+    fn login8_nis_compat_rows_withhold_ambiguous_identities() {
+        // +alice: alice's real row lives in NIS.
+        let (users, status) = parse_passwd_with_status(
+            "+alice:x:1000:1000:A:/home/a:/bin/bash\n\
+             alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\
+             bob:x:1001:1001:Bob:/home/bob:/bin/bash\n",
+        );
+        assert_eq!(
+            users
+                .iter()
+                .map(|u| u.username.as_str())
+                .collect::<Vec<_>>(),
+            ["bob"]
+        );
+        assert!(status.identity_ambiguous);
+        assert!(status.rows_rejected >= 2);
+        // Compat row after the accepted row poisons it.
+        let users = parse_passwd(
+            "alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\
+             -alice:x:1000:1000:A:/home/a:/bin/bash\n",
+        );
+        assert!(users.is_empty(), "{users:?}");
+        // Bare compat rows withhold everybody.
+        for compat in ["+::0:0:::\n", "+@staff:x:1000:1000:::/bin/bash\n"] {
+            let content = format!("alice:x:1000:1000:Alice:/home/alice:/bin/bash\n{compat}");
+            let (users, status) = parse_passwd_with_status(&content);
+            assert!(users.is_empty(), "compat {compat:?}: {users:?}");
+            assert!(status.identity_ambiguous);
+        }
+    }
+
+    #[test]
+    fn login8_deny_shell_case_and_suffix_spellings_refused() {
+        for shell in [
+            "/usr/sbin/NOLOGIN",
+            "/bin/false.exe",
+            "/bin/git-shell.static",
+            "/bin/TRUE/evil",
+            "/bin/bash",
+        ] {
+            let expect = shell == "/bin/bash";
+            assert_eq!(is_login_shell(shell), expect, "{shell}");
+        }
+        assert!(!is_valid_username("_"));
+        assert!(!is_valid_username("_._"));
+        assert!(is_valid_username("_alice"));
+    }
+
+    #[test]
+    fn login8_gecos_ampersand_expands() {
+        let users = parse_passwd("alice:x:1000:1000:& Smith:/home/alice:/bin/bash\n");
+        assert_eq!(users[0].display_name, "Alice Smith");
+    }
+
+    #[test]
+    fn login8_case_variant_desktop_keys_poison_and_name_escapes_decode() {
+        for text in [
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x\nhidden=true\n",
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x\nnodisplay=false\n",
+            "[Desktop Entry]\nType=Application\nName=X\nexec=evil\nExec=x\n",
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x\ntryexec=/bin/true\n",
+        ] {
+            assert!(
+                parse_desktop_session("x", text, SessionKind::X11, "/x").is_none(),
+                "{text:?}"
+            );
+            assert!(desktop_session_is_hidden(
+                "[Desktop Entry]\nName=X\nhidden=true\n"
+            ));
+        }
+        let ok = "[Desktop Entry]\nType=Application\nName=Foo\\sBar\nExec=x-session\n";
+        assert_eq!(
+            parse_desktop_session("x", ok, SessionKind::X11, "/x")
+                .unwrap()
+                .name,
+            "Foo Bar"
+        );
+        let bad_escape = "[Desktop Entry]\nType=Application\nName=Foo\\qBar\nExec=x\n";
+        assert!(parse_desktop_session("x", bad_escape, SessionKind::X11, "/x").is_none());
+        // Reserved/empty sources cannot mint a fake sample.
+        let ok = "[Desktop Entry]\nType=Application\nName=X\nExec=x-session\n";
+        assert!(parse_desktop_session("x", ok, SessionKind::X11, "sample").is_none());
+        assert!(parse_desktop_session("x", ok, SessionKind::X11, "").is_none());
+        // TryExec program shape matches Exec shape.
+        for tryexec in ["-evil", "a=b", "foo;bar", ".."] {
+            let text = format!(
+                "[Desktop Entry]\nType=Application\nName=X\nExec=/bin/true\nTryExec={tryexec}\n"
+            );
+            assert!(
+                parse_desktop_session("x", &text, SessionKind::X11, "/x").is_none(),
+                "TryExec={tryexec}"
+            );
+        }
+        // Identical TryExec repeats are one declaration.
+        let dup = "[Desktop Entry]\nType=Application\nName=X\nExec=/bin/true\n\
+                   TryExec=/bin/true\nTryExec=/bin/true\nTryExec=/bin/true\n\
+                   TryExec=/bin/true\nTryExec=/bin/true\n";
+        assert!(parse_desktop_session("x", dup, SessionKind::X11, "/x").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login8_system_scope_through_symlinked_ancestor() {
+        let base = std::env::temp_dir().join(format!("crabby-login8-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink("/usr", &link).unwrap();
+        // Nonexistent remainder under a symlinked ancestor
+        // still lands in /usr.
+        assert!(is_system_path(&link.join("share/no-such-dir-xyz/sessions")));
+        assert!(is_system_path(Path::new("/USR/share/sessions")));
+        assert!(!is_system_path(&base.join("sessions")));
+        assert_eq!(
+            lexical_normalize(Path::new("../usr/share")),
+            PathBuf::from("../usr/share")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn login8_ambiguous_session_names_and_duplicate_dirs() {
+        let base = std::env::temp_dir().join(format!("crabby-login8-ambig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        for id in ["one", "two"] {
+            std::fs::write(
+                dir.join(format!("{id}.desktop")),
+                "[Desktop Entry]\nType=Application\nName=Same\nExec=true\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.join("three.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Distinct\nExec=true\n",
+        )
+        .unwrap();
+        // Same canonical dir twice (second under another
+        // kind) is one judgement, counted as duplicate.
+        let (sessions, status) = discover_sessions_in_with_status(&[
+            (dir.clone(), SessionKind::Wayland),
+            (dir.clone(), SessionKind::X11),
+        ]);
+        assert_eq!(
+            sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["three"],
+            "identical same-kind names withheld: {sessions:?}"
+        );
+        assert_eq!(status.sessions_ambiguous, 2);
+        assert_eq!(status.dirs_duplicate, 1);
+        assert_eq!(status.dirs_scanned, 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn login8_case_folded_session_id_claims() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-login8-caseid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let high = base.join("high");
+        let low = base.join("low");
+        std::fs::create_dir_all(&high).unwrap();
+        std::fs::create_dir_all(&low).unwrap();
+        std::fs::write(
+            high.join("Foo.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Foo\nExec=true\nHidden=true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            low.join("foo.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Foo\nExec=true\n",
+        )
+        .unwrap();
+        let (sessions, status) = discover_sessions_in_with_status(&[
+            (high, SessionKind::Wayland),
+            (low, SessionKind::Wayland),
+        ]);
+        assert!(sessions.is_empty(), "{sessions:?}");
+        assert!(status.files_untrusted >= 1, "{status:?}");
+        assert_eq!(status.files_parse_rejected, 1, "{status:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login8_readout_cap_ceiling_and_error_label_sanitised() {
+        let base = std::env::temp_dir().join(format!("crabby-login8-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("passwd");
+        std::fs::write(&path, "alice:x:1000:1000:A:/home/alice:/bin/bash\n").unwrap();
+        // A cap above the ceiling is refused, not honoured
+        // as an unbounded read.
+        assert!(read_bounded(&path, MAX_PASSWD_BYTES + 1).is_err());
+        assert!(read_bounded(&path, MAX_PASSWD_BYTES).is_ok());
+        // Error labels carry no control/spoof characters.
+        let evil = base.join("evil\u{1b}[31m\u{202e}.desktop");
+        let err = read_session_bounded(&evil, &base, None).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains('\u{1b}') && !msg.contains('\u{202e}'),
+            "{msg:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod login9_tests {
+    use super::*;
+
+    #[test]
+    fn login9_vertical_tab_uid_claim_shadows() {
+        // strtol skips \v/\f as whitespace: a row spelling
+        // its uid that way resolves as that uid to C-based
+        // NSS readers, so it claims the uid even though the
+        // row itself is refused for the control character.
+        let content = "mallory:x:\u{b}1000:1000:M:/home/mallory:/bin/bash\n\
+                       alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\
+                       mallory2:x:\u{c}1001:1001:M:/home/mallory2:/bin/bash\n\
+                       bob:x:1001:1001:Bob:/home/bob:/bin/bash\n";
+        let users = parse_passwd(content);
+        assert!(users.is_empty(), "{users:?}");
+    }
+
+    #[test]
+    fn login9_overlong_pre_group_line_refused() {
+        // Padding a pre-group Hidden declaration past the
+        // line cap must not bypass the content-before-group
+        // refusal and list the session.
+        let pad = " ".repeat(MAX_LINE_CHARS + 16);
+        let hidden =
+            format!("Hidden=true{pad}\n[Desktop Entry]\nType=Application\nName=X\nExec=true\n");
+        assert!(
+            parse_desktop_session("x", &hidden, SessionKind::Wayland, "test").is_none(),
+            "padded pre-group Hidden listed the session"
+        );
+        // An overlong comment before the group is still a
+        // comment, not content.
+        let comment = format!("#{pad}\n[Desktop Entry]\nType=Application\nName=X\nExec=true\n");
+        assert!(
+            parse_desktop_session("x", &comment, SessionKind::Wayland, "test").is_some(),
+            "overlong pre-group comment refused the session"
+        );
+    }
+
+    #[test]
+    fn login9_cap_cut_users_are_truncated_not_rejected() {
+        let content = "alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\
+                       bob:x:1001:1001:Bob:/home/bob:/bin/bash\n\
+                       carol:x:1002:1002:Carol:/home/carol:/bin/bash\n";
+        let (users, status) = parse_passwd_capped(content, 1);
+        assert_eq!(users.len(), 1);
+        assert!(status.truncated, "{status:?}");
+        assert_eq!(status.rows_rejected, 0, "{status:?}");
+    }
+}
+
+#[cfg(test)]
+mod login10_tests {
+    use super::*;
+
+    #[test]
+    fn login10_redact_before_cap_no_partial_secret() {
+        // Secret straddling the cap: no prefix survives.
+        let label = format!("{} password={}", "A".repeat(50), "hunter2".repeat(10));
+        let out = capped_redacted(&label, 64);
+        assert!(!out.contains("hunter"), "{out:?}");
+        assert!(out.chars().count() <= 64, "{out:?}");
+        // Foundation password values consume to a
+        // delimiter, so prose after a long password value
+        // is over-redacted with it (fail closed).
+        let label = format!("password={} Alice", "hunter2".repeat(20));
+        let out = capped_redacted(&label, 64);
+        assert!(out.contains("[redacted]"), "{out:?}");
+        assert!(!out.contains("hunter"), "{out:?}");
+        // Ordinary labels stand.
+        for label in ["Alice", "Token Ring", "Password entry", "GNOME (Wayland)"] {
+            assert_eq!(capped_redacted(label, 64), label);
+        }
+    }
+
+    #[test]
+    fn login10_userinfo_and_key_grammar_redacted() {
+        let cases = [
+            "https://alice:hunter2@example.com/x",
+            "https://alice@example.com/x",
+            "//alice:hunter2@example.com/x",
+            "alice:hunter2@example.com",
+            "alice%3Ahunter2%40example.com",
+            "password=hunter2",
+            "Password: hunter two, retry",
+            "\"password\": \"hunter two\"",
+            "my_password = hunter2",
+            "x-api-key: hunter2",
+            "accessToken=hunter2",
+            "clientSecret=hunter2",
+            "api key = hunter2",
+            "password[0]=hunter2",
+            "--password hunter2",
+            "pass%77ord=hunter2",
+            "pass%2577ord=hunter2",
+            "password%3Dhunter2",
+            "ｐａｓｓｗｏｒｄ＝hunter2",
+            "p\u{0430}ssword=hunter2",
+            "pass\u{200b}word=hunter2",
+            "Authorization: Bearer hunter2",
+            "Bearer hunter2",
+            "Cookie: sessionid=hunter2; theme=dark",
+            "Digest username=\"alice\", response=\"hunter2\"",
+            "alice@example.com",
+            "/home/alice/Documents",
+            "<password>hunter2</password>",
+        ];
+        for case in cases {
+            let out = capped_redacted(case, 160);
+            assert!(!out.contains("hunter"), "{case:?} -> {out:?}");
+            assert!(!out.contains("alice"), "{case:?} -> {out:?}");
+        }
+        // Digit-suffixed keys are classified sensitive.
+        assert!(!capped_redacted("password1=hunter2", 160).contains("hunter2"));
+        assert!(!capped_redacted("token2=hunter2", 160).contains("hunter2"));
+        // A port + path is not userinfo.
+        assert_eq!(
+            capped_redacted("https://example.com:8080/path", 160),
+            "https://example.com:8080/path"
+        );
+    }
+
+    #[test]
+    fn login10_bare_code_value_redacted() {
+        // Unquoted-code residual: a bare `code` label
+        // (space- or `=`-separated) is a secret-bearing
+        // key in the foundation grammar as wired through
+        // `shell`, so its value must not stand in a
+        // greeter label.
+        for case in ["code 123456", "code=123456"] {
+            let out = capped_redacted(case, 160);
+            assert!(!out.contains("123456"), "{case:?} -> {out:?}");
+            assert!(out.contains("[redacted]"), "{case:?} -> {out:?}");
+        }
+    }
+
+    #[test]
+    fn login10_gecos_session_name_and_hint_redacted_before_cap() {
+        let secret = "hunter2".repeat(12);
+        let content =
+            format!("alice:x:1000:1000:password={secret}:/home/alice:/home/alice/bin/bash\n");
+        let users = parse_passwd(&content);
+        assert_eq!(users.len(), 1);
+        assert!(
+            !users[0].display_name.contains("hunter"),
+            "{:?}",
+            users[0].display_name
+        );
+        assert!(!users[0].hint.contains("alice"), "{:?}", users[0].hint);
+        // Foundation redacts the whole home-path shell
+        // instead of rewriting it to `~/...`.
+        assert!(users[0].hint.contains("[redacted]"), "{:?}", users[0].hint);
+
+        let text = format!(
+            "[Desktop Entry]\nType=Application\nName=https://alice:{secret}@example.com\nExec=true\n"
+        );
+        let session = parse_desktop_session("x", &text, SessionKind::Wayland, "/x").unwrap();
+        assert!(!session.name.contains("hunter"), "{:?}", session.name);
+        assert!(!session.name.contains("alice"), "{:?}", session.name);
+        assert!(session.name.chars().count() <= 80);
+    }
+
+    #[test]
+    fn login10_path_label_and_status_debug_redacted() {
+        let label = safe_path_label(Path::new("/home/alice/password=hunter2/wayland-sessions"));
+        assert!(
+            !label.contains("alice") && !label.contains("hunter"),
+            "{label:?}"
+        );
+        // Debug carries no raw message even when a caller
+        // constructs the status with secret-shaped text.
+        let status = UsersDiscoveryStatus::Unreadable("alice password=hunter2".into());
+        let shown = format!("{status:?}");
+        assert!(
+            !shown.contains("alice") && !shown.contains("hunter"),
+            "{shown}"
+        );
+        assert!(shown.contains("redacted"), "{shown}");
+        // Numeric statuses keep their honest Debug.
+        let shown = format!("{:?}", PasswdParseStatus::default());
+        assert!(shown.contains("truncated"), "{shown}");
+    }
+}
+
+#[cfg(test)]
+mod chief1141_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn chief1141_lexical_normalize_deep_parent_runs() {
+        // Many normal components then many `..`: linear stack
+        // walk, exact same result as component popping.
+        let mut deep = PathBuf::from("/usr/share");
+        for i in 0..5_000 {
+            deep.push(format!("d{i}"));
+        }
+        for _ in 0..5_000 {
+            deep.push("..");
+        }
+        assert_eq!(lexical_normalize(&deep), PathBuf::from("/usr/share"));
+        assert_eq!(
+            lexical_normalize(Path::new("/tmp/../usr/share")),
+            PathBuf::from("/usr/share")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("/../../etc")),
+            PathBuf::from("/etc")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("../usr/share")),
+            PathBuf::from("../usr/share")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("a/b/../../c")),
+            PathBuf::from("c")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("a/../../../c")),
+            PathBuf::from("../../c")
+        );
+        assert_eq!(lexical_normalize(Path::new("/")), PathBuf::from("/"));
+        assert_eq!(lexical_normalize(Path::new("a/./b")), PathBuf::from("a/b"));
     }
 }

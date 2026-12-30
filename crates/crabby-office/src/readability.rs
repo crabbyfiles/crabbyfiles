@@ -16,6 +16,7 @@
 //! than clamp. Snapshot text itself is never stored, only
 //! its measured counts.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -341,17 +342,16 @@ impl ReadabilityBook {
         if self.snapshots.len() > MAX_SNAPSHOTS {
             return Err(format!("already {MAX_SNAPSHOTS} snapshots; refusing"));
         }
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for snap in &self.snapshots {
             snap.validate()?;
             let key = snap.label.to_ascii_lowercase();
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(format!(
                     "readability snapshot {:?} repeats; refusing a duplicate",
                     snap.label
                 ));
             }
-            seen.push(key);
         }
         Ok(())
     }
@@ -567,6 +567,14 @@ impl ReadabilityBook {
     }
 
     pub fn decode(text: &str) -> Result<ReadabilityBook, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_READABILITY_BYTES {
+            return Err("readability file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-office-readability v1") {
             return Err("readability file has an unknown header".into());
@@ -616,11 +624,7 @@ impl ReadabilityBook {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace(',', "%2C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_comma_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -727,6 +731,12 @@ pub fn save_readability(dir: &Path, book: &ReadabilityBook) -> Result<PathBuf, S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decode_refuses_oversized_input_before_scanning() {
+        let err = ReadabilityBook::decode(&"x".repeat(MAX_READABILITY_BYTES + 1)).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
     use super::*;
 
     #[test]

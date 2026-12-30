@@ -348,18 +348,22 @@ pub fn preview_import(
         .keys()
         .filter(|id| !after.skipped.contains_key(*id))
         .count();
+    let after_journal: std::collections::HashSet<_> =
+        after.journal.iter().map(journal_key).collect();
     preview.journal_entries_removed = current
         .journal
         .iter()
-        .filter(|e| !after.journal.contains(e))
+        .filter(|e| !after_journal.contains(&journal_key(e)))
         .count();
     preview.history_changed = after.history != current.history;
     preview.clock_raised = after.last_seen_manifest_epoch > current.last_seen_manifest_epoch;
     preview.hold_applied = after.hold_until_unix != current.hold_until_unix;
+    let current_journal: std::collections::HashSet<_> =
+        current.journal.iter().map(journal_key).collect();
     preview.journal_entries_added = after
         .journal
         .iter()
-        .filter(|e| !current.journal.contains(e))
+        .filter(|e| !current_journal.contains(&journal_key(e)))
         .count();
     if !preview.installed_added.is_empty() || !preview.installed_changed.is_empty() {
         preview.warnings.push(
@@ -387,9 +391,50 @@ fn max_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     }
 }
 
+/// Identity key matching `JournalEntry` equality exactly
+/// (Version equality is parts + prerelease, per its `Ord`).
+fn journal_key(
+    e: &crate::state::JournalEntry,
+) -> (
+    i64,
+    &'static str,
+    String,
+    Option<([u64; 3], Vec<String>)>,
+    Option<([u64; 3], Vec<String>)>,
+) {
+    let version = |v: &Option<Version>| v.as_ref().map(|v| (v.parts, v.prerelease.clone()));
+    (
+        e.epoch,
+        e.kind.code(),
+        e.app_id.clone(),
+        version(&e.from_version),
+        version(&e.to_version),
+    )
+}
+
 fn merge_history(local: &mut VersionHistory, incoming: &VersionHistory) {
+    // Seen-set instead of a `contains` rescan per incoming
+    // record; appended order (pre-sort) is unchanged, and
+    // duplicates inside `incoming` still append once.
+    let mut seen: std::collections::HashSet<([u64; 3], Vec<String>, i64, bool)> = local
+        .entries
+        .iter()
+        .map(|r| {
+            (
+                r.version.parts,
+                r.version.prerelease.clone(),
+                r.installed_at_unix,
+                r.known_good,
+            )
+        })
+        .collect();
     for record in &incoming.entries {
-        if !local.entries.contains(record) {
+        if seen.insert((
+            record.version.parts,
+            record.version.prerelease.clone(),
+            record.installed_at_unix,
+            record.known_good,
+        )) {
             local.entries.push(record.clone());
         }
     }
@@ -403,8 +448,13 @@ fn merge_history(local: &mut VersionHistory, incoming: &VersionHistory) {
 }
 
 fn merge_journal(out: &mut StoreState, incoming: &StoreState) {
+    // Seen-set instead of a `contains` rescan per incoming
+    // entry (512-entry journals made this quadratic);
+    // appended order (pre-sort) is unchanged, and
+    // duplicates inside `incoming` still append once.
+    let mut seen: std::collections::HashSet<_> = out.journal.iter().map(journal_key).collect();
     for entry in &incoming.journal {
-        if !out.journal.contains(entry) {
+        if seen.insert(journal_key(entry)) {
             out.journal.push(entry.clone());
         }
     }
@@ -529,5 +579,30 @@ mod tests {
         assert_eq!(after.skipped.len(), 1);
         assert_eq!(ImportPolicy::parse("merge"), Some(ImportPolicy::MergeNewer));
         assert_eq!(ImportPolicy::parse("nope"), None);
+    }
+    #[test]
+    fn chief1441_merge_journal_and_history_dedup() {
+        use crate::state::{JournalEntry, JournalKind};
+        let entry = |epoch: i64, app: &str| JournalEntry {
+            epoch,
+            kind: JournalKind::Installed,
+            app_id: app.into(),
+            from_version: None,
+            to_version: Some(Version::parse("1.0.0").unwrap()),
+        };
+        let mut current = state_with(&[]);
+        current.journal = vec![entry(10, "a.b"), entry(20, "c.d")];
+        let mut incoming = state_with(&[]);
+        // Duplicate of a local entry, a duplicate inside
+        // incoming itself, and one genuinely new entry:
+        // merge appends the new one exactly once.
+        incoming.journal = vec![entry(10, "a.b"), entry(30, "e.f"), entry(30, "e.f")];
+        let bundle = parse_bundle(&export_state(&incoming, 3)).unwrap();
+        let preview = preview_import(&current, &bundle, ImportPolicy::MergeNewer);
+        assert_eq!(preview.journal_entries_added, 1);
+        assert_eq!(preview.journal_entries_removed, 0);
+        let after = apply_import(&current, &bundle, ImportPolicy::MergeNewer);
+        assert_eq!(after.journal.len(), 3);
+        assert_eq!(after.journal[2].app_id, "e.f");
     }
 }

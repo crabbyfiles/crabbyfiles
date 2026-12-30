@@ -28,7 +28,7 @@
 //! diagnostics name the auth *method* only.
 
 use crate::contacts::{normalize_email, AddressBook, Contact};
-use crate::interop::{message_to_eml, messages_to_mbox, parse_mbox};
+use crate::interop::{message_to_eml, messages_to_mbox};
 use crate::productivity::SavedSearch;
 use crate::search_index::parse_query;
 use crate::{parse_json, Address, Json, MailStore, Message, SearchQuery, SyncState};
@@ -39,29 +39,11 @@ pub const MAX_QUARANTINE_ROWS: usize = 200;
 pub const MAX_DIAGNOSTIC_ERRORS: usize = 64;
 
 fn clean(s: &str, max: usize) -> String {
-    s.chars()
-        .filter(|c| !c.is_control())
-        .take(max)
-        .collect::<String>()
-        .trim()
-        .to_string()
+    foundation::text::clean_line(s, max)
 }
 
 fn q(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    foundation::text::json_quote(s)
 }
 
 /// FNV-1a 64 checksum, hex. Integrity manifest checksum
@@ -553,8 +535,22 @@ impl ImportPlan {
 /// Falls back to separator splitting (`parse_mbox`) when no
 /// Content-Length header is present. Returns raw messages.
 pub fn split_mbox_content_length(text: &str) -> Vec<String> {
-    if !text.to_ascii_lowercase().contains("\ncontent-length:") {
-        return parse_mbox(text).into_iter().map(|(raw, _)| raw).collect();
+    // Case-insensitive header search without lowercasing
+    // a copy of the whole import (up to 256 MiB), and the
+    // separator fallback is capped during the split:
+    // materialising every message before the plan cap
+    // let a separator-stuffed file build millions of
+    // messages that were then discarded.
+    let has_content_length = text.match_indices('\n').any(|(i, _)| {
+        text[i + 1..]
+            .get(..15)
+            .is_some_and(|h| h.eq_ignore_ascii_case("content-length:"))
+    });
+    if !has_content_length {
+        return crate::interop::parse_mbox_capped(text, MAX_IMPORT_PLAN_MESSAGES)
+            .into_iter()
+            .map(|(raw, _)| raw)
+            .collect();
     }
     let bytes = text.as_bytes();
     let mut out = Vec::new();
@@ -601,7 +597,17 @@ pub fn split_mbox_content_length(text: &str) -> Vec<String> {
             scan = end;
         }
         let msg_end = match content_length {
-            Some(n) => (body_start + n).min(bytes.len()),
+            // Saturating: a crafted Content-Length near
+            // usize::MAX overflowed the addition, and a
+            // length landing inside a multibyte char
+            // panicked the slice below.
+            Some(n) => {
+                let mut end = body_start.saturating_add(n).min(bytes.len());
+                while end > body_start && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                end
+            }
             None => {
                 // No length: next separator or EOF.
                 let mut next = bytes.len();
@@ -657,7 +663,11 @@ pub fn plan_mailbox_import(
         capped: raws.len() >= MAX_IMPORT_PLAN_MESSAGES,
         ..ImportPlan::default()
     };
-    let mut seen_ids: Vec<String> = store
+    // Message-IDs already in the account (and, as the loop
+    // runs, earlier in the file), indexed once: a linear
+    // scan per imported message was quadratic in
+    // account size x import size.
+    let mut seen_ids: std::collections::HashSet<String> = store
         .messages
         .iter()
         .filter(|m| m.account_id == account_id)
@@ -689,7 +699,7 @@ pub fn plan_mailbox_import(
             continue;
         }
         if let Some(mid) = &parsed.message_id {
-            if seen_ids.iter().any(|s| s == mid) {
+            if seen_ids.contains(mid) {
                 plan.duplicates += 1;
                 plan.rows.push(ImportRow {
                     verdict: "duplicate",
@@ -698,7 +708,7 @@ pub fn plan_mailbox_import(
                 });
                 continue;
             }
-            seen_ids.push(mid.clone());
+            seen_ids.insert(mid.clone());
         }
         let mut detail = String::new();
         if parsed.from.is_none() {
@@ -1461,6 +1471,40 @@ mod tests {
     }
 
     #[test]
+    fn chief1111_mbox_split_capped_and_content_length_hostile() {
+        // Separator-stuffed fallback stops at the plan cap
+        // during the split, not after materialising all.
+        let mut mbox = String::new();
+        for i in 0..(MAX_IMPORT_PLAN_MESSAGES + 500) {
+            mbox.push_str(&format!(
+                "From a@b Mon Jan  1 00:00:00 2024\nSubject: {i}\n\nbody\n"
+            ));
+        }
+        assert_eq!(
+            split_mbox_content_length(&mbox).len(),
+            MAX_IMPORT_PLAN_MESSAGES
+        );
+        // Crafted Content-Length near usize::MAX must not
+        // overflow the end computation.
+        let huge =
+            "From a@b Mon Jan  1 00:00:00 2024\nContent-Length: 18446744073709551615\n\nbody";
+        let out = split_mbox_content_length(huge);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].contains("body"));
+        // Content-Length landing inside a multibyte char
+        // must not panic the slice.
+        let mid = "From a@b Mon Jan  1 00:00:00 2024\nContent-Length: 1\n\n\u{e9}x";
+        let out = split_mbox_content_length(mid);
+        assert!(!out.is_empty());
+        assert!(out[0].contains("Content-Length"));
+        // Header detection is case-insensitive without a
+        // lowercased copy of the whole import.
+        let upper = "From a@b Mon Jan  1 00:00:00 2024\nCONTENT-LENGTH: 4\n\nbodyFrom x\n";
+        let out = split_mbox_content_length(upper);
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
     fn groups_expand_dedupe_and_rename() {
         let mut book = book();
         let summaries = group_summaries(&book);
@@ -1561,6 +1605,25 @@ mod tests {
         let raws = split_mbox_content_length(&mbox);
         assert_eq!(raws.len(), 3);
         assert!(raws[0].contains("From the team"));
+    }
+
+    #[test]
+    fn import_plan_dedupes_within_file_and_scopes_to_account() {
+        // Same Message-ID twice in one file: first imports,
+        // second is a duplicate. A Message-ID held only by
+        // another account is not a duplicate here.
+        let mut store = crate::demo_mailbox(1_700_000_000);
+        let account = store.accounts[0].id.clone();
+        for message in &mut store.messages {
+            message.message_id_header = None;
+        }
+        store.messages[0].account_id = "other-account".into();
+        store.messages[0].message_id_header = Some("shared@example.com".into());
+        let mbox = "From a@example.com Thu Dec 17 13:03:05 2026\nFrom: a@example.com\nSubject: One\nMessage-ID: <shared@example.com>\n\nbody\nFrom b@example.com Thu Dec 17 13:04:05 2026\nFrom: b@example.com\nSubject: Two\nMessage-ID: <shared@example.com>\n\nbody\nFrom c@example.com Thu Dec 17 13:05:05 2026\nFrom: c@example.com\nSubject: Three\nMessage-ID: <new@example.com>\n\nbody\n";
+        let plan = plan_mailbox_import(&store, &account, mbox).unwrap();
+        assert_eq!(plan.importable, 2, "{}", plan.summary());
+        assert_eq!(plan.duplicates, 1);
+        assert_eq!(plan.rows[1].verdict, "duplicate");
     }
 
     #[test]

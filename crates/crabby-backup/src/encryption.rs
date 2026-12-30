@@ -169,7 +169,7 @@ impl EncryptedHeader {
 
 /// Inspect a `.crabenc` header without the password.
 pub fn inspect_encrypted(path: &Path) -> Result<EncryptedHeader> {
-    let mut f = fs::File::open(path)?;
+    let mut f = foundation::fs::open_regular_nonblocking(path, true)?;
     let mut buf = [0u8; HEADER_LEN];
     f.read_exact(&mut buf)
         .map_err(|_| BackupError::Invalid("encrypted backup truncated in header".into()))?;

@@ -62,6 +62,29 @@ pub const MAX_CLIENT_DATA_LEN: usize = 16 * 1024;
 pub const MAX_BASE64URL_LEN: usize = 16 * 1024;
 pub const MAX_NAME_LEN: usize = 256;
 
+/// Best-effort wipe of secret/identity bytes before the
+/// allocation is freed (challenge, user handle, signature).
+/// Volatile writes so the compiler cannot elide them as
+/// dead stores; copies a caller made through the public
+/// fields or `Clone` are the caller's to wipe.
+fn wipe_bytes(bytes: &mut [u8]) {
+    for b in bytes {
+        // SAFETY: uniquely borrowed byte.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+}
+fn wipe_vec(bytes: &mut Vec<u8>) {
+    wipe_bytes(bytes);
+    bytes.clear();
+}
+fn wipe_string(text: &mut String) {
+    // SAFETY: uniquely borrowed bytes; zeroing ASCII/UTF-8
+    // bytes in place keeps the buffer valid (NUL is a scalar)
+    // and the string is cleared immediately after.
+    wipe_bytes(unsafe { text.as_bytes_mut() });
+    text.clear();
+}
+
 // ------------------------------------------------------------ base64url
 
 const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -435,6 +458,16 @@ impl RelyingParty {
             "replit.app",
             "ngrok.io",
             "trycloudflare.com",
+            "wordpress.com",
+            "tumblr.com",
+            "ghost.io",
+            "surge.sh",
+            "r2.dev",
+            "deno.dev",
+            "uk.com",
+            "us.com",
+            "eu.com",
+            "de.com",
         ];
         if PUBLIC_SUFFIXES.contains(&id.as_str()) {
             return Err(PasskeyError::Validation(
@@ -548,10 +581,22 @@ impl RelyingParty {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CredentialDescriptor {
     pub id: Vec<u8>,
     pub transports: Vec<AuthenticatorTransport>,
+}
+
+impl std::fmt::Debug for CredentialDescriptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Credential ids are identifiers, not log material:
+        // a hand-built descriptor may also carry an uncapped
+        // id that must not flood a log line whole.
+        f.debug_struct("CredentialDescriptor")
+            .field("id_len", &self.id.len())
+            .field("transports", &self.transports)
+            .finish()
+    }
 }
 
 impl CredentialDescriptor {
@@ -600,12 +645,15 @@ fn validate_challenge(challenge: &[u8]) -> PasskeyResult<()> {
             "challenge is sparse; it must come from a CSPRNG".into(),
         ));
     }
-    for period in 1..=8usize {
-        if challenge.len() >= period * 4
-            && challenge
-                .iter()
-                .enumerate()
-                .all(|(i, b)| *b == challenge[i % period])
+    // Any exact repetition, not just short periods: a
+    // 16-byte block duplicated to 32 bytes carries 16 bytes
+    // of entropy however the length looks. Bounded by the
+    // 256-byte cap, so the quadratic scan is trivial.
+    for period in 1..=challenge.len() / 2 {
+        if challenge
+            .iter()
+            .enumerate()
+            .all(|(i, b)| *b == challenge[i % period])
         {
             return Err(PasskeyError::Validation(
                 "challenge is periodic; it must come from a CSPRNG".into(),
@@ -733,6 +781,21 @@ impl std::fmt::Debug for CreationOptions {
     }
 }
 
+impl Drop for CreationOptions {
+    fn drop(&mut self) {
+        // The options retain a challenge/user copy after a
+        // ceremony is issued from them; wiping the ceremony
+        // alone would leave this copy in freed heap.
+        wipe_vec(&mut self.challenge);
+        wipe_vec(&mut self.user_id);
+        wipe_string(&mut self.user_name);
+        wipe_string(&mut self.user_display_name);
+        for descriptor in &mut self.exclude_credentials {
+            wipe_vec(&mut descriptor.id);
+        }
+    }
+}
+
 impl CreationOptions {
     pub fn new(
         rp: RelyingParty,
@@ -806,6 +869,15 @@ impl std::fmt::Debug for RequestOptions {
     }
 }
 
+impl Drop for RequestOptions {
+    fn drop(&mut self) {
+        wipe_vec(&mut self.challenge);
+        for descriptor in &mut self.allow_credentials {
+            wipe_vec(&mut descriptor.id);
+        }
+    }
+}
+
 impl RequestOptions {
     pub fn new(rp_id: &str, challenge: Vec<u8>) -> PasskeyResult<Self> {
         if rp_id.len() > 253 {
@@ -840,7 +912,7 @@ impl RequestOptions {
 
 /// A parsed COSE_Key (RFC 9052) for the modeled algorithms.
 /// Coordinates/keys are exact-length; RSA modulus is bounded.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum CosePublicKey {
     /// EC2, curve P-256 (kty 2, crv 1).
     Ec2 { x: [u8; 32], y: [u8; 32] },
@@ -848,6 +920,23 @@ pub enum CosePublicKey {
     Okp { x: [u8; 32] },
     /// RSA (kty 3): modulus and exponent, big-endian.
     Rsa { n: Vec<u8>, e: Vec<u8> },
+}
+
+impl std::fmt::Debug for CosePublicKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Public, but a fingerprint and (RSA) up to 512 bytes
+        // of log flood; the algorithm is the useful part.
+        let (variant, key_len) = match self {
+            CosePublicKey::Ec2 { .. } => ("Ec2", 64),
+            CosePublicKey::Okp { .. } => ("Okp", 32),
+            CosePublicKey::Rsa { n, .. } => ("Rsa", n.len()),
+        };
+        f.debug_struct("CosePublicKey")
+            .field("variant", &variant)
+            .field("algorithm", &self.algorithm())
+            .field("key_len", &key_len)
+            .finish()
+    }
 }
 
 impl CosePublicKey {
@@ -959,6 +1048,19 @@ impl<'a> CborReader<'a> {
         if depth > 8 {
             return Err(PasskeyError::Malformed("CBOR nesting too deep".into()));
         }
+        // Major 7 is only false/true/null here, in their
+        // one-byte forms. `head` alone cannot tell those from
+        // a float whose bit pattern is 20..=23 (0xf9 0x0014 is
+        // a float16, not `false`) or an unassigned simple
+        // value; accepting either is a parser differential.
+        // `undefined` (0xf7) is not authenticator output.
+        if self
+            .bytes
+            .get(self.pos)
+            .is_some_and(|b| b >> 5 == 7 && !(0xf4..=0xf6).contains(b))
+        {
+            return Err(PasskeyError::Malformed("CBOR type not allowed here".into()));
+        }
         let (major, arg) = self.head()?;
         match major {
             0 | 1 => Ok(()),
@@ -1004,6 +1106,15 @@ impl<'a> CborReader<'a> {
                 // bytes identify the key exactly.
                 let mut keys: Vec<&[u8]> = Vec::new();
                 for _ in 0..arg {
+                    // Map keys are scalars (int/byte/text):
+                    // array/map/bool keys are unhashable or
+                    // ambiguous in other CBOR consumers and
+                    // never appear in authenticator extensions.
+                    if self.bytes.get(self.pos).is_none_or(|b| b >> 5 > 3) {
+                        return Err(PasskeyError::Malformed(
+                            "CBOR map key is not a scalar".into(),
+                        ));
+                    }
                     let start = self.pos;
                     self.skip(depth + 1)?;
                     let key = &self.bytes[start..self.pos];
@@ -1015,9 +1126,10 @@ impl<'a> CborReader<'a> {
                 }
                 Ok(())
             }
-            // Only false/true/null/undefined; unassigned simple
-            // values are not authenticator output.
-            7 if (20..=23).contains(&arg) => Ok(()),
+            // Only false/true/null (one-byte forms checked
+            // above); unassigned simple values and floats are
+            // not authenticator output.
+            7 if (20..=22).contains(&arg) => Ok(()),
             _ => Err(PasskeyError::Malformed("CBOR type not allowed here".into())),
         }
     }
@@ -1190,6 +1302,25 @@ fn bigint_gcd(a: &[u8], b: &[u8]) -> foundation::verify::BigUint {
 /// Unknown map entries are skipped strictly; required entries
 /// must appear exactly once with exact shapes.
 pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usize)> {
+    parse_cose_public_key_inner(bytes, true)
+}
+
+/// Structural parse of a key that already passed the full
+/// validation when it entered the registry. Re-running the
+/// Ed25519 subgroup / RSA primality-shape checks for every
+/// registered credential on every registration, and again
+/// on every assertion, would let one hostile ceremony burn
+/// that work 256 times over; the registry has no mutation
+/// path, so the validated-at-entry invariant holds. Never
+/// use this for caller-supplied key material.
+fn parse_cose_public_key_trusted(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usize)> {
+    parse_cose_public_key_inner(bytes, false)
+}
+
+fn parse_cose_public_key_inner(
+    bytes: &[u8],
+    validate_key_strength: bool,
+) -> PasskeyResult<(CosePublicKey, usize)> {
     // Input is capped at the authenticator-data cap:
     // attested data passes key+extensions within that bound,
     // and an unbounded direct input would let the CBOR skip
@@ -1291,7 +1422,9 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
                 0x37, 0xbf, 0x51, 0xf5,
             ];
             if (x == GX && y == GY)
-                || foundation::verify::P256PublicKey::from_uncompressed(&uncompressed).is_none()
+                || (validate_key_strength
+                    && foundation::verify::P256PublicKey::from_uncompressed(&uncompressed)
+                        .is_none())
             {
                 return Err(PasskeyError::Malformed(
                     "COSE EC2 point is not on P-256".into(),
@@ -1316,7 +1449,7 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
             // not a listed subset of the torsion set).
             if x == [0x58; 32]
                 || x[0] == 0x58 && x[1..].iter().all(|b| *b == 0x66)
-                || !ed25519_point_valid(&x)
+                || (validate_key_strength && !ed25519_point_valid(&x))
             {
                 return Err(PasskeyError::Malformed(
                     "COSE OKP key is small-order, off-curve or non-canonical".into(),
@@ -1336,37 +1469,45 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
             // length is the bit length), odd, small odd
             // exponent >= 3, and no small factor: a modulus
             // with a factor <= 1000 is factorable from the
-            // public key alone.
-            let small_factor = (3..=1000u32).step_by(2).any(|prime| {
-                n.iter()
-                    .fold(0u32, |acc, b| (acc * 256 + u32::from(*b)) % prime)
-                    == 0
-            });
-            if !(256..=512).contains(&n.len())
-                || n[0] & 0x80 == 0
-                || n[n.len() - 1] & 1 == 0
-                || small_factor
-                || rsa_modulus_implausible(&n)
-            {
+            // public key alone. Cheap shape checks run before
+            // any big-integer work: the byte-string cap alone
+            // admits a 4096-byte exponent, and folding that
+            // into a u64 overflowed (panic in debug, wrap to
+            // a plausible small exponent in release) while a
+            // gcd against it burned big-int time first.
+            if !(256..=512).contains(&n.len()) || n[0] & 0x80 == 0 || n[n.len() - 1] & 1 == 0 {
                 return Err(PasskeyError::Malformed(
                     "COSE RSA modulus implausible".into(),
                 ));
             }
-            if bigint_gcd(&n, &e) > foundation::verify::BigUint::one() {
-                return Err(PasskeyError::Malformed(
-                    "COSE RSA exponent shares a factor with modulus".into(),
-                ));
-            }
-            let e_value = e.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b));
-            if e.is_empty()
-                || e.len() > 4
-                || e[0] == 0
-                || e[e.len() - 1] & 1 == 0
-                || !(3..=16_777_216).contains(&e_value)
-            {
+            if e.is_empty() || e.len() > 4 || e[0] == 0 || e[e.len() - 1] & 1 == 0 {
                 return Err(PasskeyError::Malformed(
                     "COSE RSA exponent implausible".into(),
                 ));
+            }
+            // e.len() <= 4 here, so the fold cannot overflow.
+            let e_value = e.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b));
+            if !(3..=16_777_216).contains(&e_value) {
+                return Err(PasskeyError::Malformed(
+                    "COSE RSA exponent implausible".into(),
+                ));
+            }
+            if validate_key_strength {
+                let small_factor = (3..=1000u32).step_by(2).any(|prime| {
+                    n.iter()
+                        .fold(0u32, |acc, b| (acc * 256 + u32::from(*b)) % prime)
+                        == 0
+                });
+                if small_factor || rsa_modulus_implausible(&n) {
+                    return Err(PasskeyError::Malformed(
+                        "COSE RSA modulus implausible".into(),
+                    ));
+                }
+                if bigint_gcd(&n, &e) > foundation::verify::BigUint::one() {
+                    return Err(PasskeyError::Malformed(
+                        "COSE RSA exponent shares a factor with modulus".into(),
+                    ));
+                }
             }
             CosePublicKey::Rsa { n, e }
         }
@@ -1394,7 +1535,7 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
 /// during this parse and split from any extension bytes; parsing
 /// is not attestation verification and must not be read as
 /// "authenticator trusted".
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuthenticatorData {
     pub rp_id_hash: [u8; 32],
     pub user_present: bool,
@@ -1410,13 +1551,39 @@ pub struct AuthenticatorData {
     pub extensions: Vec<u8>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl std::fmt::Debug for AuthenticatorData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the raw extension bytes (up to the 64 KiB
+        // cap, and extension values can carry credential
+        // blobs) or the full attested credential id/key.
+        f.debug_struct("AuthenticatorData")
+            .field("user_present", &self.user_present)
+            .field("user_verified", &self.user_verified)
+            .field("backup_eligible", &self.backup_eligible)
+            .field("backed_up", &self.backed_up)
+            .field("sign_count", &self.sign_count)
+            .field("attested", &self.attested.is_some())
+            .field("extensions_len", &self.extensions.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct AttestedCredentialData {
     pub aaguid: [u8; 16],
     pub credential_id: Vec<u8>,
     /// COSE_Key bytes (CBOR), exactly the key map; parse with
     /// [`parse_cose_public_key`].
     pub cose_public_key: Vec<u8>,
+}
+
+impl std::fmt::Debug for AttestedCredentialData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttestedCredentialData")
+            .field("credential_id_len", &self.credential_id.len())
+            .field("cose_public_key_len", &self.cose_public_key.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Extensions must be one non-empty CBOR map with non-empty
@@ -1653,6 +1820,13 @@ impl std::fmt::Debug for ClientData {
     }
 }
 
+impl Drop for ClientData {
+    fn drop(&mut self) {
+        wipe_vec(&mut self.challenge);
+        wipe_string(&mut self.origin);
+    }
+}
+
 fn json_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -1705,11 +1879,7 @@ enum JsonValue {
 
 impl<'a> ClientDataParser<'a> {
     fn ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
-        {
-            self.pos += 1;
-        }
+        self.pos = foundation::text::skip_ws(self.bytes, self.pos);
     }
     fn peek(&mut self) -> PasskeyResult<u8> {
         self.ws();
@@ -2096,6 +2266,18 @@ impl std::fmt::Debug for RegisteredPasskey {
     }
 }
 
+impl Drop for RegisteredPasskey {
+    fn drop(&mut self) {
+        // Revocation/removal and the clones made during
+        // verification must not leave the user handle or
+        // credential id in freed heap.
+        wipe_vec(&mut self.credential_id);
+        wipe_vec(&mut self.user_id);
+        wipe_string(&mut self.user_name);
+        wipe_vec(&mut self.cose_public_key);
+    }
+}
+
 impl RegisteredPasskey {
     pub fn credential_id_base64url(&self) -> String {
         base64url_encode(&self.credential_id)
@@ -2163,6 +2345,25 @@ fn fold_user_name(name: &str) -> String {
             'ṡ' | 'ṣ' | 'ṥ' | 'ṧ' | 'ṩ' => out.push('s'),
             'ṫ' | 'ṭ' | 'ṯ' | 'ṱ' => out.push('t'),
             'ẑ' | 'ẓ' | 'ẕ' => out.push('z'),
+            // Cyrillic/Greek homoglyphs render as Latin:
+            // "\u{430}lice" must fold to the same identity
+            // as "alice", not register as a second account.
+            '\u{430}' | '\u{3b1}' => out.push('a'),
+            '\u{435}' | '\u{3b5}' => out.push('e'),
+            '\u{43e}' | '\u{3bf}' => out.push('o'),
+            '\u{440}' | '\u{3c1}' => out.push('p'),
+            '\u{441}' => out.push('c'),
+            '\u{443}' => out.push('y'),
+            '\u{445}' | '\u{3c7}' => out.push('x'),
+            '\u{456}' | '\u{3b9}' => out.push('i'),
+            '\u{458}' => out.push('j'),
+            '\u{455}' => out.push('s'),
+            '\u{4bb}' => out.push('h'),
+            '\u{43a}' | '\u{3ba}' => out.push('k'),
+            '\u{3bd}' => out.push('v'),
+            '\u{3c4}' => out.push('t'),
+            '\u{3c5}' | '\u{b5}' => out.push('u'),
+            '\u{2113}' => out.push('l'),
             // Fullwidth ASCII renders as ASCII.
             '\u{ff01}'..='\u{ff5e}' => out.push(char::from_u32(c as u32 - 0xfee0).unwrap_or(c)),
             _ => out.push(c),
@@ -2273,7 +2474,9 @@ impl PasskeyRegistry {
         // with two names, a name with two user ids, and a
         // short-id display collision in settings UI.
         for existing in &self.credentials {
-            let (existing_key, _) = parse_cose_public_key(&existing.cose_public_key)?;
+            // Already strength-validated at entry; see
+            // parse_cose_public_key_trusted.
+            let (existing_key, _) = parse_cose_public_key_trusted(&existing.cose_public_key)?;
             if existing_key == key {
                 return Err(PasskeyError::Validation(
                     "public key already registered under another credential".into(),
@@ -2467,6 +2670,31 @@ impl std::fmt::Debug for VerifiedAssertion {
     }
 }
 
+impl Drop for Assertion {
+    fn drop(&mut self) {
+        wipe_vec(&mut self.credential_id);
+        wipe_vec(&mut self.authenticator_data);
+        wipe_string(&mut self.client_data_json);
+        wipe_vec(&mut self.signature);
+        if let Some(handle) = &mut self.user_handle {
+            wipe_vec(handle);
+        }
+    }
+}
+impl Drop for RegistrationResponse {
+    fn drop(&mut self) {
+        wipe_vec(&mut self.authenticator_data);
+        wipe_string(&mut self.client_data_json);
+    }
+}
+impl Drop for VerifiedAssertion {
+    fn drop(&mut self) {
+        wipe_vec(&mut self.credential_id);
+        wipe_vec(&mut self.user_id);
+        wipe_string(&mut self.user_name);
+    }
+}
+
 /// One ceremony's lifecycle, bound at issue time to the exact
 /// options it answers. The challenge is single-use: once the
 /// ceremony completes, fails or expires, the same challenge
@@ -2516,23 +2744,22 @@ impl Drop for Ceremony {
         // An abandoned ceremony must not leave challenge or
         // identity bytes in freed heap.
         self.wipe_challenge();
-        for b in self.user_id.iter_mut() {
-            // SAFETY: uniquely borrowed byte.
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
+        wipe_vec(&mut self.user_id);
         if let Some(id) = &mut self.expected_user_id {
-            for b in id.iter_mut() {
-                // SAFETY: uniquely borrowed byte.
-                unsafe { std::ptr::write_volatile(b, 0) };
-            }
-            id.clear();
+            wipe_vec(id);
         }
-        self.user_id.clear();
-        // SAFETY: uniquely borrowed bytes.
-        for b in unsafe { self.user_name.as_bytes_mut() } {
-            unsafe { std::ptr::write_volatile(b, 0) };
+        wipe_string(&mut self.user_name);
+        wipe_string(&mut self.rp.id);
+        wipe_string(&mut self.rp.name);
+        for origin in &mut self.expected_origins {
+            wipe_string(origin);
         }
-        self.user_name.clear();
+        for descriptor in &mut self.allow_credentials {
+            wipe_vec(&mut descriptor.id);
+        }
+        for descriptor in &mut self.exclude_credentials {
+            wipe_vec(&mut descriptor.id);
+        }
     }
 }
 
@@ -2691,11 +2918,7 @@ impl Ceremony {
         Ok(())
     }
     fn wipe_challenge(&mut self) {
-        for b in self.challenge.iter_mut() {
-            // SAFETY: uniquely borrowed byte.
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
-        self.challenge.clear();
+        wipe_vec(&mut self.challenge);
         self.challenge.shrink_to_fit();
     }
     /// Consume the ceremony on verification failure: the
@@ -2859,12 +3082,16 @@ impl Ceremony {
         if auth_data.backup_eligible != credential.backup_eligible {
             return Err(refused());
         }
-        verify_assertion_signature(
+        // Registered key: strength was validated at entry,
+        // so this does not re-run subgroup/primality checks
+        // on every assertion attempt.
+        verify_assertion_signature_inner(
             credential.algorithm,
             &credential.cose_public_key,
             &assertion.authenticator_data,
             &client_data_hash(&assertion.client_data_json),
             &assertion.signature,
+            true,
         )
         .map_err(|_| refused())?;
         let verdict = registry.record_assertion(
@@ -2885,9 +3112,9 @@ impl Ceremony {
         }
         Ok(VerifiedAssertion {
             rp_id: credential.rp_id.clone(),
-            credential_id: credential.credential_id,
-            user_id: credential.user_id,
-            user_name: credential.user_name,
+            credential_id: credential.credential_id.clone(),
+            user_id: credential.user_id.clone(),
+            user_name: credential.user_name.clone(),
             user_verified: auth_data.user_verified,
             backed_up: auth_data.backed_up,
             sign_count: auth_data.sign_count,
@@ -3106,6 +3333,74 @@ pub fn verify_assertion_signature(
     client_data_hash: &[u8; 32],
     signature: &[u8],
 ) -> PasskeyResult<()> {
+    verify_assertion_signature_inner(
+        algorithm,
+        cose_public_key,
+        authenticator_data,
+        client_data_hash,
+        signature,
+        false,
+    )
+}
+
+/// Strict DER `SEQUENCE { INTEGER r, INTEGER s }` (the ES256
+/// signature form CTAP/WebAuthn defines) to raw `r || s`.
+/// The foundation verifier also accepts raw JOSE form and
+/// treats every 64-byte input as raw, so passing DER through
+/// would both accept a form authenticators never emit and
+/// misread a legitimate 64-byte DER signature. Canonical
+/// INTEGERs only: no negative, no redundant leading zero,
+/// at most 33 content bytes with the sign pad stripped.
+fn es256_der_to_raw(signature: &[u8]) -> Option<[u8; 64]> {
+    if signature.len() < 8
+        || signature.len() > 72
+        || signature[0] != 0x30
+        || usize::from(signature[1]) != signature.len() - 2
+    {
+        return None;
+    }
+    let mut pos = 2usize;
+    let mut raw = [0u8; 64];
+    for half in 0..2 {
+        if signature.get(pos) != Some(&0x02) {
+            return None;
+        }
+        let len = usize::from(*signature.get(pos + 1)?);
+        let start = pos + 2;
+        let end = start.checked_add(len)?;
+        let content = signature.get(start..end)?;
+        if content.is_empty()
+            || content.len() > 33
+            || content[0] & 0x80 != 0
+            || (content.len() > 1 && content[0] == 0 && content[1] & 0x80 == 0)
+        {
+            return None;
+        }
+        let value = if content.len() == 33 {
+            if content[0] != 0 {
+                return None;
+            }
+            &content[1..]
+        } else {
+            content
+        };
+        raw[half * 32 + (32 - value.len())..half * 32 + 32].copy_from_slice(value);
+        pos = end;
+    }
+    if pos != signature.len() {
+        return None;
+    }
+    Some(raw)
+}
+
+fn verify_assertion_signature_inner(
+    algorithm: CoseAlgorithm,
+    cose_public_key: &[u8],
+    authenticator_data: &[u8],
+    client_data_hash: &[u8; 32],
+    signature: &[u8],
+    registered_key: bool,
+) -> PasskeyResult<()> {
     if cose_public_key.is_empty()
         || cose_public_key.len() > 4096
         || authenticator_data.len() < 37
@@ -3122,7 +3417,11 @@ pub fn verify_assertion_signature(
     // split, extensions) before its bytes are trusted as the
     // signed prefix.
     parse_authenticator_data(authenticator_data)?;
-    let (key, consumed) = parse_cose_public_key(cose_public_key)?;
+    let (key, consumed) = if registered_key {
+        parse_cose_public_key_trusted(cose_public_key)?
+    } else {
+        parse_cose_public_key(cose_public_key)?
+    };
     if consumed != cose_public_key.len() {
         return Err(PasskeyError::Malformed(
             "trailing bytes after COSE key".into(),
@@ -3136,19 +3435,33 @@ pub fn verify_assertion_signature(
     let mut message = Vec::with_capacity(authenticator_data.len() + 32);
     message.extend_from_slice(authenticator_data);
     message.extend_from_slice(client_data_hash);
+    // Exact signature shape per algorithm, checked here
+    // rather than left to each verifier's leniency: DER for
+    // ES256, 64 bytes for EdDSA, one modulus for RS256.
     let verified = match &key {
         CosePublicKey::Ec2 { x, y } => {
+            let Some(raw) = es256_der_to_raw(signature) else {
+                return Err(PasskeyError::SignatureInvalid);
+            };
             let mut uncompressed = [0u8; 65];
             uncompressed[0] = 0x04;
             uncompressed[1..33].copy_from_slice(x);
             uncompressed[33..65].copy_from_slice(y);
             // from_uncompressed checks the point is on-curve.
             foundation::verify::P256PublicKey::from_uncompressed(&uncompressed)
-                .is_some_and(|k| k.verify(foundation::verify::HashAlg::Sha256, &message, signature))
+                .is_some_and(|k| k.verify(foundation::verify::HashAlg::Sha256, &message, &raw))
         }
-        CosePublicKey::Okp { x } => foundation::verify::verify_ed25519(x, &message, signature),
-        CosePublicKey::Rsa { n, e } => foundation::verify::RsaPublicKey::new(n, e)
-            .verify_pkcs1_v15(foundation::verify::HashAlg::Sha256, &message, signature),
+        CosePublicKey::Okp { x } => {
+            signature.len() == 64 && foundation::verify::verify_ed25519(x, &message, signature)
+        }
+        CosePublicKey::Rsa { n, e } => {
+            signature.len() == n.len()
+                && foundation::verify::RsaPublicKey::new(n, e).verify_pkcs1_v15(
+                    foundation::verify::HashAlg::Sha256,
+                    &message,
+                    signature,
+                )
+        }
     };
     if verified {
         Ok(())
@@ -3856,8 +4169,10 @@ mod tests {
         )
         .is_err());
         let constant = ClientData {
+            ceremony: CeremonyType::Get,
             challenge: vec![7; 32],
-            ..data.clone()
+            origin: "https://example.com".into(),
+            cross_origin: false,
         };
         assert!(check_client_data(
             &constant,
@@ -4530,12 +4845,7 @@ mod auth5_tests {
 mod auth6_tests {
     use super::*;
 
-    fn unhex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
+    use foundation::text::unhex;
 
     #[test]
     fn auth6_ed25519_torsion_and_off_curve_refused() {
@@ -4618,5 +4928,164 @@ mod auth7_tests {
         let mut bytes = [0x99u8; 32];
         bytes[0] = 0x95;
         assert!(!ed25519_point_valid(&bytes));
+    }
+}
+
+#[cfg(test)]
+mod auth8_tests {
+    use super::*;
+
+    use foundation::text::unhex;
+
+    #[test]
+    fn auth8_rsa_exponent_shape_checked_before_bigint_work() {
+        // Modulus with no small factor and not prime/square,
+        // so only the exponent can refuse this key. The
+        // 10-byte exponent 2^72 + 65537 folded into a u64
+        // wrapped to 65537 (and overflow-panicked in debug).
+        use foundation::verify::BigUint;
+        let p = BigUint::from_u64(3)
+            .shl_bits(1022)
+            .add(&BigUint::from_u64(31));
+        let q = BigUint::from_u64(3)
+            .shl_bits(1022)
+            .add(&BigUint::from_u64(1_000_034));
+        let n = p.mul(&q).to_be_bytes();
+        assert_eq!(n.len(), 256);
+        let mut cose = vec![
+            0xa4, 0x01, 0x03, 0x03, 0x39, 0x01, 0x00, 0x20, 0x59, 0x01, 0x00,
+        ];
+        cose.extend_from_slice(&n);
+        cose.extend_from_slice(&[0x21, 0x4a]);
+        cose.extend_from_slice(&unhex("01000000000000010001"));
+        assert!(
+            parse_cose_public_key(&cose).is_err(),
+            "wrapping RSA exponent"
+        );
+    }
+
+    #[test]
+    fn auth8_cbor_float_and_undefined_are_not_simple_values() {
+        let mut auth = vec![0u8; 32];
+        auth.push(0x81); // UP + ED
+        auth.extend_from_slice(&[0, 0, 0, 1]);
+        for tail in [
+            vec![0xa1, 0x61, b'a', 0xf9, 0x00, 0x14], // float16, not false
+            vec![0xa1, 0x61, b'a', 0xfa, 0, 0, 0, 0x15], // float32, not true
+            vec![0xa1, 0x61, b'a', 0xf7],             // undefined
+            vec![0xa1, 0x61, b'a', 0xa1, 0x81, 0x01, 0x02], // array map key
+            vec![0xa1, 0x61, b'a', 0xa1, 0xf5, 0x02], // bool map key
+        ] {
+            let mut bytes = auth.clone();
+            bytes.extend_from_slice(&tail);
+            assert!(parse_authenticator_data(&bytes).is_err(), "{tail:02x?}");
+        }
+        let mut good = auth;
+        good.extend_from_slice(&[0xa1, 0x61, b'a', 0xf5]);
+        assert!(parse_authenticator_data(&good).is_ok(), "true still parses");
+    }
+
+    #[test]
+    fn auth8_es256_signature_must_be_der() {
+        // Same key/message/signature as the OpenSSL vector in
+        // cose_parse_and_assertion_verification_vectors, but
+        // presented as raw r || s (JOSE form): authenticators
+        // emit DER, and the raw form must not verify here.
+        let xy = unhex(
+            "ff0d59715a7efbb4e54dd4088dd030c34c8fb2e2773cc0ab2ded3b604f7ae39a\
+             d4b5e02ef3442d701f3ca82c184462ac6f2a7466a220de11364a539fd74c8968",
+        );
+        let mut cose = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
+        cose.extend_from_slice(&xy[..32]);
+        cose.extend_from_slice(&[0x22, 0x58, 0x20]);
+        cose.extend_from_slice(&xy[32..]);
+        let mut auth = vec![0xabu8; 32];
+        auth.push(0x05);
+        auth.extend_from_slice(&41u32.to_be_bytes());
+        let cd_hash = client_data_hash("{\"type\":\"webauthn.get\"}");
+        let raw = unhex(
+            "173e9714eceb73fdbe6d72ea93fa2ecf392eb5150f059c75682cc9f734f1801c\
+             3c96a8cb3655518ca19e3888d6db17b091d05ace8d3f623cd0d4f1164ad9ab2b",
+        );
+        assert_eq!(
+            verify_assertion_signature(CoseAlgorithm::Es256, &cose, &auth, &cd_hash, &raw),
+            Err(PasskeyError::SignatureInvalid),
+            "raw ES256 form refused"
+        );
+        // A legitimate 64-byte DER signature (29-byte r and s)
+        // converts instead of being misread as raw form.
+        let mut der = vec![0x30, 62, 0x02, 29];
+        der.extend_from_slice(&[0x11u8; 29]);
+        der.extend_from_slice(&[0x02, 29]);
+        der.extend_from_slice(&[0x22u8; 29]);
+        assert_eq!(der.len(), 64);
+        let converted = es256_der_to_raw(&der).unwrap();
+        assert_eq!(&converted[..4], &[0, 0, 0, 0x11]);
+        assert_eq!(&converted[32..36], &[0, 0, 0, 0x22]);
+        assert!(es256_der_to_raw(&raw).is_none());
+    }
+
+    #[test]
+    fn auth8_debug_never_prints_ids_keys_or_extensions() {
+        let descriptor = CredentialDescriptor {
+            id: vec![0xab; 64],
+            transports: vec![],
+        };
+        assert!(!format!("{descriptor:?}").contains("171"));
+        let key = CosePublicKey::Okp { x: [0xab; 32] };
+        assert!(!format!("{key:?}").contains("171"));
+        let data = AuthenticatorData {
+            rp_id_hash: [0xab; 32],
+            user_present: true,
+            user_verified: false,
+            backup_eligible: false,
+            backed_up: false,
+            sign_count: 1,
+            attested: Some(AttestedCredentialData {
+                aaguid: [0xab; 16],
+                credential_id: vec![0xab; 100],
+                cose_public_key: vec![0xab; 100],
+            }),
+            has_extensions: true,
+            extensions: vec![0xab; 1000],
+        };
+        let rendered = format!("{data:?}");
+        assert!(!rendered.contains("171"), "{rendered}");
+        assert!(rendered.len() < 300, "{rendered}");
+    }
+
+    #[test]
+    fn auth8_duplicated_challenge_block_and_homoglyph_names_refused() {
+        let block: Vec<u8> = vec![
+            0x9e, 0x37, 0x11, 0xc4, 0x5a, 0x02, 0xf1, 0x88, 0x3d, 0x6b, 0xd0, 0x27, 0x94, 0x4e,
+            0xa9, 0x13,
+        ];
+        let duplicated = [block.clone(), block].concat();
+        assert!(validate_challenge(&duplicated).is_err());
+        assert!(RequestOptions::new("example.com", duplicated).is_err());
+        // Cyrillic/Greek homoglyphs fold onto the Latin name.
+        assert_eq!(fold_user_name("\u{430}lice"), "alice");
+        assert_eq!(fold_user_name("\u{3b1}lice"), "alice");
+        assert_eq!(fold_user_name("r\u{43e}shan"), "roshan");
+        // Private-section public suffixes are not RP ids.
+        assert!(RelyingParty {
+            id: "wordpress.com".into(),
+            name: "X".into()
+        }
+        .validate()
+        .is_err());
+    }
+
+    #[test]
+    fn auth8_trusted_parse_is_structural_only() {
+        // Order-8 torsion OKP key: full parse refuses it;
+        // the trusted path (registered keys only, already
+        // strength-validated at entry) parses structure.
+        let mut cose = vec![0xa4, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20];
+        cose.extend_from_slice(&unhex(
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        ));
+        assert!(parse_cose_public_key(&cose).is_err());
+        assert!(parse_cose_public_key_trusted(&cose).is_ok());
     }
 }

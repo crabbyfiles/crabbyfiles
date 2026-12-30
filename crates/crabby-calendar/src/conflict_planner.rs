@@ -38,7 +38,7 @@
 use crate::datetime::{Date, DateTime, Weekday};
 use crate::model::{CalendarStore, EventStatus};
 use crate::tasks::WorkingHours;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Most occurrences one audit/planning call considers.
 pub const MAX_PLANNER_EVENTS: usize = 10_000;
@@ -97,12 +97,23 @@ pub fn planner_events_from_store(
     if to <= from || from.seconds_until(to) > MAX_PLANNER_WINDOW_DAYS * 86_400 {
         return Vec::new();
     }
+    // Index series busy flags once instead of a per-occurrence
+    // linear scan of `store.events` (quadratic on a full
+    // store). First series wins on a duplicate id, matching
+    // the old `iter().find(...)`.
+    let mut busy_by_id: HashMap<&str, bool> = HashMap::with_capacity(store.events.len());
+    for series in &store.events {
+        busy_by_id.entry(series.id.as_str()).or_insert(series.busy);
+    }
     store
         .occurrences_between(from, to)
         .into_iter()
         .take(MAX_PLANNER_EVENTS)
         .map(|occ| {
-            let series = store.events.iter().find(|e| e.id == occ.event_id);
+            let busy = busy_by_id
+                .get(occ.event_id.as_str())
+                .copied()
+                .unwrap_or(true);
             PlannerEvent {
                 event_id: occ.event_id,
                 calendar_id: occ.calendar_id,
@@ -110,7 +121,7 @@ pub fn planner_events_from_store(
                 start: occ.start,
                 end: occ.end,
                 all_day: occ.all_day,
-                busy: series.map(|e| e.busy).unwrap_or(true),
+                busy,
                 status: occ.status,
                 movable: true,
             }
@@ -370,12 +381,8 @@ pub fn audit_conflicts(events: &[PlannerEvent], config: &ConflictPlannerConfig) 
     // starting at/after this one ends.
     let n = blocking.len();
     let mut parent: Vec<usize> = (0..n).collect();
-    fn find(parent: &mut [usize], mut i: usize) -> usize {
-        while parent[i] != i {
-            parent[i] = parent[parent[i]];
-            i = parent[i];
-        }
-        i
+    fn find(parent: &mut [usize], i: usize) -> usize {
+        foundation::checksum::union_find(parent, i)
     }
     let mut conflict_minutes: BTreeMap<String, i64> = BTreeMap::new();
     for i in 0..n {
@@ -438,10 +445,40 @@ pub fn audit_conflicts(events: &[PlannerEvent], config: &ConflictPlannerConfig) 
         let root = find(&mut parent, i);
         groups.entry(root).or_default().push(i);
     }
-    for (_root, members) in groups {
-        if members.len() < 2 {
-            continue;
+    let cluster_groups: Vec<Vec<usize>> = groups.into_values().filter(|m| m.len() >= 2).collect();
+    // Per-cluster pairwise overlap in one pass over the
+    // materialised pairs (the old code rescanned every pair
+    // for every cluster: clusters x up to 100k pairs). A member
+    // key may appear in several clusters when identical
+    // occurrences were listed twice; it then contributes to
+    // each, exactly as the old per-cluster filter did. Only
+    // materialised pairs count, so truncation behaviour is
+    // unchanged.
+    let mut clusters_of_key: HashMap<(&str, DateTime), Vec<usize>> = HashMap::new();
+    for (cluster_idx, members) in cluster_groups.iter().enumerate() {
+        for &i in members {
+            let key = (blocking[i].event_id.as_str(), blocking[i].start);
+            let entry = clusters_of_key.entry(key).or_default();
+            if entry.last() != Some(&cluster_idx) {
+                entry.push(cluster_idx);
+            }
         }
+    }
+    let mut cluster_overlap = vec![0i64; cluster_groups.len()];
+    for pair in &audit.pairs {
+        let (Some(a_clusters), Some(b_clusters)) = (
+            clusters_of_key.get(&(pair.a_event_id.as_str(), pair.a_start)),
+            clusters_of_key.get(&(pair.b_event_id.as_str(), pair.b_start)),
+        ) else {
+            continue;
+        };
+        for &cluster_idx in a_clusters {
+            if b_clusters.contains(&cluster_idx) {
+                cluster_overlap[cluster_idx] += pair.overlap_minutes;
+            }
+        }
+    }
+    for (cluster_idx, members) in cluster_groups.into_iter().enumerate() {
         // Peak concurrency: sweep endpoints, ends before starts
         // at the same instant (touching is not overlapping).
         let mut points: Vec<(DateTime, i64)> = Vec::new();
@@ -455,19 +492,7 @@ pub fn audit_conflicts(events: &[PlannerEvent], config: &ConflictPlannerConfig) 
             current += delta;
             peak = peak.max(current.max(0) as usize);
         }
-        let member_keys: std::collections::BTreeSet<(&str, DateTime)> = members
-            .iter()
-            .map(|&i| (blocking[i].event_id.as_str(), blocking[i].start))
-            .collect();
-        let total_overlap: i64 = audit
-            .pairs
-            .iter()
-            .filter(|pair| {
-                member_keys.contains(&(pair.a_event_id.as_str(), pair.a_start))
-                    && member_keys.contains(&(pair.b_event_id.as_str(), pair.b_start))
-            })
-            .map(|pair| pair.overlap_minutes)
-            .sum();
+        let total_overlap: i64 = cluster_overlap[cluster_idx];
         let any_tentative = members
             .iter()
             .any(|&i| blocking[i].status == EventStatus::Tentative);
@@ -597,6 +622,10 @@ pub fn day_loads(
             .collect(),
     );
     let mut out = Vec::new();
+    // Busy spans are merged/sorted and windows advance by day:
+    // skip spans that ended before this window instead of
+    // rescanning all of them for every day.
+    let mut busy_start = 0usize;
     let mut date = from.date;
     for _ in 0..MAX_PLANNER_WINDOW_DAYS {
         if date > to.date {
@@ -610,7 +639,10 @@ pub fn day_loads(
                 let mut longest_free = 0i64;
                 let mut small_gaps = 0usize;
                 let mut cursor = win_start;
-                for (bs, be) in busy.iter().filter(|(s, e)| *e > win_start && *s < win_end) {
+                while busy_start < busy.len() && busy[busy_start].1 <= win_start {
+                    busy_start += 1;
+                }
+                for (bs, be) in busy[busy_start..].iter().take_while(|(s, _)| *s < win_end) {
                     let gap_end = (*bs).min(win_end);
                     if gap_end > cursor {
                         let gap = cursor.seconds_until(gap_end) / 60;
@@ -842,7 +874,10 @@ pub fn suggest_resolutions(
         // Free gaps in this window.
         let mut gaps: Vec<(DateTime, DateTime)> = Vec::new();
         let mut cursor = floor;
-        for (bs, be) in busy.iter().filter(|(s, e)| *e > floor && *s < win_end) {
+        // `busy` is merged/sorted: start at the first span
+        // that can overlap this window.
+        let first = busy.partition_point(|(_, e)| *e <= floor);
+        for (bs, be) in busy[first..].iter().take_while(|(s, _)| *s < win_end) {
             if *bs > cursor {
                 gaps.push((cursor, (*bs).min(win_end)));
             }
@@ -881,15 +916,22 @@ pub fn suggest_resolutions(
     }
     candidates.sort();
     candidates.dedup();
+    // Merged unbuffered spans of the other events, for the
+    // per-candidate overlap re-check below (was a linear scan
+    // of every other event per candidate).
+    let others_busy = merge_spans(others.iter().map(|e| (e.start, e.end)).collect());
     for start in candidates {
         if start == target.start {
             continue;
         }
         let end = start.add_minutes(duration);
         // Belt and braces: re-check against unbuffered others.
-        if others
-            .iter()
-            .any(|e| overlap_minutes(start, end, e.start, e.end) > 0)
+        // Merged spans are disjoint, so only the first span
+        // ending after `start` can overlap the candidate.
+        let first = others_busy.partition_point(|(_, e)| *e <= start);
+        if others_busy
+            .get(first)
+            .is_some_and(|(s, e)| overlap_minutes(start, end, *s, *e) > 0)
         {
             continue;
         }
@@ -900,18 +942,16 @@ pub fn suggest_resolutions(
         // inside the working window scores worse.
         let mut slivers = 0i64;
         if let Some((win_start, win_end)) = working_window(&config.working_hours, start.date) {
-            let before_gap = busy
-                .iter()
-                .filter(|(_, e)| *e <= start.add_minutes(-buffer))
-                .map(|(_, e)| *e)
-                .max()
-                .unwrap_or(win_start);
-            let after_gap = busy
-                .iter()
-                .filter(|(s, _)| *s >= end.add_minutes(buffer))
-                .map(|(s, _)| *s)
-                .min()
-                .unwrap_or(win_end);
+            // `busy` is merged/sorted: binary-search the
+            // neighbouring spans instead of scanning all.
+            let before_idx = busy.partition_point(|(_, e)| *e <= start.add_minutes(-buffer));
+            let before_gap = if before_idx == 0 {
+                win_start
+            } else {
+                busy[before_idx - 1].1
+            };
+            let after_idx = busy.partition_point(|(s, _)| *s < end.add_minutes(buffer));
+            let after_gap = busy.get(after_idx).map(|(s, _)| *s).unwrap_or(win_end);
             let left = before_gap.seconds_until(start) / 60;
             let right = end.seconds_until(after_gap) / 60;
             if left > 0 && left < 30 {
@@ -1216,6 +1256,32 @@ mod tests {
     }
 
     #[test]
+    fn audit_many_clusters_overlap_totals() {
+        // 200 disjoint overlapping pairs on consecutive days:
+        // every cluster total is its own pair's 30 minutes.
+        let config = ConflictPlannerConfig::default();
+        let mut events = Vec::new();
+        for day in 0..200i64 {
+            let base = dt(21, 9, 0).add_days(day);
+            events.push(ev(&format!("a-{day}"), "work", base, base.add_minutes(60)));
+            events.push(ev(
+                &format!("b-{day}"),
+                "home",
+                base.add_minutes(30),
+                base.add_minutes(90),
+            ));
+        }
+        let audit = audit_conflicts(&events, &config);
+        assert_eq!(audit.pairs.len(), 200);
+        assert_eq!(audit.clusters.len(), 200);
+        assert!(audit
+            .clusters
+            .iter()
+            .all(|c| c.total_overlap_minutes == 30 && c.members.len() == 2));
+        assert_eq!(audit.double_booked_minutes, 200 * 30);
+    }
+
+    #[test]
     fn planner_events_from_store_round_trip() {
         let mut store = CalendarStore::default();
         store
@@ -1234,6 +1300,21 @@ mod tests {
         let audit = audit_conflicts(&events, &ConflictPlannerConfig::default());
         assert_eq!(audit.pairs.len(), 1);
         assert!(audit.pairs[0].cross_calendar);
+        // Duplicate series id: the first series wins, as the
+        // old linear `find` returned it.
+        let mut dup_store = CalendarStore::default();
+        dup_store
+            .calendars
+            .push(Calendar::new("work", "Work", "#2563EB"));
+        let mut first = Event::new("dup", "work", "First", dt(21, 9, 0), dt(21, 10, 0));
+        first.busy = false;
+        let mut second = Event::new("dup", "work", "Second", dt(21, 11, 0), dt(21, 12, 0));
+        second.busy = true;
+        dup_store.events.push(first);
+        dup_store.events.push(second);
+        let dup_events = planner_events_from_store(&dup_store, dt(21, 0, 0), dt(22, 0, 0));
+        assert_eq!(dup_events.len(), 2);
+        assert!(dup_events.iter().all(|e| !e.busy));
         // Hostile window: empty, not a panic or a huge expansion.
         assert!(planner_events_from_store(&store, dt(22, 0, 0), dt(21, 0, 0)).is_empty());
         assert!(

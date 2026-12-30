@@ -34,7 +34,7 @@
 //!   owed and not claimed; tests use a scripted transport
 //!   with hand-built RFC-shaped fixtures.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io::{Read, Write};
 
@@ -726,14 +726,7 @@ pub fn parse_jmap_date(text: &str) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
         return None;
     }
-    // Days since epoch (civil calendar algorithm).
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
+    let days = foundation::time::days_from_civil(year, month as u32, day as u32);
     let mut unix = days * 86400 + hour * 3600 + min * 60 + sec;
     // Offset suffix: Z or +HH:MM / -HH:MM (fractional seconds
     // may precede it).
@@ -822,7 +815,12 @@ fn message_from_jmap(
                         a.get("type")
                             .and_then(Json::as_str)
                             .unwrap_or("application/octet-stream"),
-                        a.get("size").and_then(Json::as_u64).unwrap_or(0),
+                        // Server-claimed size is untrusted
+                        // metadata, capped at ingest; see
+                        // MAX_CLAIMED_ATTACHMENT_BYTES.
+                        crate::cap_claimed_attachment_bytes(
+                            a.get("size").and_then(Json::as_u64).unwrap_or(0),
+                        ),
                     )
                 })
                 .collect()
@@ -1076,7 +1074,10 @@ pub fn sync_jmap_account_with_progress(
     // and the rest are removed with the mailbox. A system
     // folder whose role mailbox vanished keeps its local
     // mail and loses only the stale remote mapping.
-    let server_mailbox_ids: Vec<String> = mailboxes.iter().map(|m| m.id.clone()).collect();
+    // Membership only (duplicate server mailbox ids
+    // collapse, as `Vec::contains` membership meant).
+    let server_mailbox_ids: HashSet<&str> =
+        mailboxes.iter().map(|m| m.id.as_str()).collect();
     let mut pruned_folder_ids: Vec<String> = Vec::new();
     for folder in store
         .folders
@@ -1086,7 +1087,7 @@ pub fn sync_jmap_account_with_progress(
         let Some(remote_id) = folder.remote_id.clone() else {
             continue;
         };
-        if server_mailbox_ids.contains(&remote_id) {
+        if server_mailbox_ids.contains(remote_id.as_str()) {
             continue;
         }
         if folder.kind == FolderKind::Custom {
@@ -1098,16 +1099,17 @@ pub fn sync_jmap_account_with_progress(
     }
     if !pruned_folder_ids.is_empty() {
         report.folders_pruned = pruned_folder_ids.len();
+        let pruned: HashSet<&str> = pruned_folder_ids.iter().map(String::as_str).collect();
         for folder in store.folders.iter_mut() {
             if folder
                 .parent_id
                 .as_ref()
-                .is_some_and(|parent| pruned_folder_ids.contains(parent))
+                .is_some_and(|parent| pruned.contains(parent.as_str()))
             {
                 folder.parent_id = None;
             }
         }
-        store.folders.retain(|f| !pruned_folder_ids.contains(&f.id));
+        store.folders.retain(|f| !pruned.contains(f.id.as_str()));
     }
 
     // --- Leap-24: push local flag/move/delete edits ---
@@ -1297,7 +1299,11 @@ pub fn sync_jmap_account_with_progress(
         // state; an incomplete one reports so and the next
         // cycle continues paging (already-imported mail is
         // de-duplicated by remote id).
+        // First-seen order kept in the Vec (fetch order);
+        // the mirror set makes per-page dedup O(1) instead
+        // of rescanning every id fetched so far.
         let mut seen_ids: Vec<String> = Vec::new();
+        let mut seen_id_set: HashSet<String> = HashSet::new();
         let mut cancelled = false;
         for mb in &mailboxes {
             if cancelled {
@@ -1333,7 +1339,7 @@ pub fn sync_jmap_account_with_progress(
                     .collect();
                 let page_len = page.len() as u64;
                 for id in page {
-                    if !seen_ids.contains(&id) {
+                    if seen_id_set.insert(id.clone()) {
                         seen_ids.push(id);
                     }
                 }
@@ -1392,20 +1398,21 @@ pub fn sync_jmap_account_with_progress(
         let inbox_id = store
             .system_folder(account_id, FolderKind::Inbox)
             .map(|f| f.id.clone());
-        let protected: Vec<String> = store
+        let protected: HashSet<&str> = store
             .pending_jmap_edits
             .iter()
             .filter(|e| e.account_id == account_id)
-            .map(|e| e.email_id.clone())
+            .map(|e| e.email_id.as_str())
             .collect();
+        let pruned: HashSet<&str> = pruned_folder_ids.iter().map(String::as_str).collect();
         let before = store.messages.len();
         let mut kept_visible = 0usize;
         store.messages.retain_mut(|m| {
-            if m.account_id != account_id || !pruned_folder_ids.contains(&m.folder_id) {
+            if m.account_id != account_id || !pruned.contains(m.folder_id.as_str()) {
                 return true;
             }
             let has_pending_edit =
-                email_id_from_labels(&m.labels).is_some_and(|id| protected.iter().any(|p| p == id));
+                email_id_from_labels(&m.labels).is_some_and(|id| protected.contains(id));
             if has_pending_edit {
                 if let Some(inbox) = &inbox_id {
                     m.folder_id = inbox.clone();
@@ -1709,11 +1716,17 @@ fn push_jmap_edits(
                 edit.last_error = Some(reason.clone());
             }
         }
-        store
-            .pending_jmap_edits
-            .retain(|e| !(e.account_id == account_id && settled.contains(&e.email_id)));
+        // Membership sets (duplicate settled/conflicted ids
+        // collapse; retain order unchanged).
+        let settled_set: HashSet<&str> = settled.iter().map(String::as_str).collect();
+        let conflicted_set: HashSet<&str> =
+            conflicted.iter().map(|(id, _)| id.as_str()).collect();
+        store.pending_jmap_edits.retain(|e| {
+            !(e.account_id == account_id && settled_set.contains(e.email_id.as_str()))
+        });
         remaining.retain(|e| {
-            !settled.contains(&e.email_id) && !conflicted.iter().any(|(id, _)| id == &e.email_id)
+            !settled_set.contains(e.email_id.as_str())
+                && !conflicted_set.contains(e.email_id.as_str())
         });
         if updates.is_empty() && destroys.is_empty() {
             return;
@@ -1841,8 +1854,10 @@ fn push_jmap_edits(
     }
     // Second stateMismatch in a row: named conflict, queued.
     let reason = "JMAP Email/set kept hitting stateMismatch (another client is changing this mailbox); edits stay queued".to_string();
+    let remaining_ids: HashSet<&str> =
+        remaining.iter().map(|r| r.email_id.as_str()).collect();
     for edit in store.pending_jmap_edits.iter_mut().filter(|e| {
-        e.account_id == account_id && remaining.iter().any(|r| r.email_id == e.email_id)
+        e.account_id == account_id && remaining_ids.contains(e.email_id.as_str())
     }) {
         edit.attempts += 1;
         edit.last_error = Some(reason.clone());
@@ -3079,6 +3094,23 @@ mod tests {
                     "2":{"value":"<p>hi there</p>","isTruncated":false}}}"#;
 
     #[test]
+    fn hostile_jmap_attachment_size_is_capped_at_ingest() {
+        // A server's claimed attachment `size` is untrusted
+        // metadata: a multi-terabyte claim must not be stored
+        // verbatim, while a normal size passes through.
+        let hostile = EMAIL_1.replace("\"size\":42", "\"size\":9000000000000");
+        let obj = crate::parse_json(&hostile).unwrap();
+        let msg = message_from_jmap("acc", "inbox", &obj, 1_700_000_000).unwrap();
+        assert_eq!(
+            msg.attachments[0].size_bytes,
+            crate::MAX_CLAIMED_ATTACHMENT_BYTES
+        );
+        let obj = crate::parse_json(EMAIL_1).unwrap();
+        let msg = message_from_jmap("acc", "inbox", &obj, 1_700_000_000).unwrap();
+        assert_eq!(msg.attachments[0].size_bytes, 42);
+    }
+
+    #[test]
     fn discovery_redirects_https_only_and_pins_api() {
         let transport = Scripted::new(vec![
             (
@@ -3770,6 +3802,7 @@ mod tests {
         let mailboxes = r#"{"accountId":"A1","state":"mb2","list":[
           {"id":"mb-inbox","name":"Inbox","parentId":null,"role":"inbox","sortOrder":1,"totalEmails":0,"unreadEmails":0,"isSubscribed":true},
           {"id":"mb-sent","name":"Sent","parentId":null,"role":"sent","sortOrder":2,"totalEmails":0,"unreadEmails":0,"isSubscribed":true},
+          {"id":"mb-inbox","name":"Inbox","parentId":null,"role":"inbox","sortOrder":1,"totalEmails":0,"unreadEmails":0,"isSubscribed":true},
           {"id":"mb-drafts","name":"Drafts","parentId":null,"role":"drafts","sortOrder":3,"totalEmails":0,"unreadEmails":0,"isSubscribed":true}
         ],"notFound":[]}"#;
         let transport = Scripted::new(vec![

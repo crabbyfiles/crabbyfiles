@@ -7,7 +7,10 @@
 //! the common path suffix), and the StringData fields (name /
 //! comment, relative path, working directory, arguments, icon
 //! location) honouring the `IsUnicode` flag. ExtraData blocks
-//! after StringData are ignored.
+//! after StringData are validated as a chain; blocks carrying
+//! a second target/icon identity (environment-variable target,
+//! shim layer, known-folder data) are flagged on the result so
+//! the caller never launches the shown path on trust.
 //!
 //! The parser is defensive by construction: every offset, size
 //! and count is bounds-checked against the input, file and
@@ -44,8 +47,17 @@ const FLAG_HAS_ARGUMENTS: u32 = 0x0000_0020;
 const FLAG_HAS_ICON_LOCATION: u32 = 0x0000_0040;
 const FLAG_IS_UNICODE: u32 = 0x0000_0080;
 const FLAG_FORCE_NO_LINK_INFO: u32 = 0x0000_0100;
+const FLAG_HAS_EXP_STRING: u32 = 0x0000_0200;
 const FLAG_HAS_DARWIN_ID: u32 = 0x0000_1000;
 const FLAG_RUN_AS_USER: u32 = 0x0000_2000;
+const FLAG_HAS_EXP_ICON: u32 = 0x0000_4000;
+const FLAG_RUN_WITH_SHIM_LAYER: u32 = 0x0002_0000;
+const FLAG_PREFER_ENVIRONMENT_PATH: u32 = 0x0200_0000;
+/// Every LinkFlags bit MS-SHLLINK defines. An unknown bit (or a
+/// reserved bit set) may change how the shell resolves the
+/// target, so it is malformed here, never silently ignored.
+const KNOWN_FLAGS: u32 = 0x07FE_F7FF;
+const RESERVED_FLAGS: u32 = 0x0000_0800 | 0x0001_0000;
 
 // LinkInfoFlags bits (MS-SHLLINK 2.3).
 const LINK_INFO_LOCAL: u32 = 0x0000_0001;
@@ -82,6 +94,22 @@ pub struct LnkShortcut {
     /// stored target may be a placeholder resolved by Windows
     /// Installer at launch time.
     pub has_darwin_id: bool,
+    /// An EnvironmentVariableDataBlock (or the
+    /// PreferEnvironmentPath flag) carries a second, env-based
+    /// target the shell may prefer over the LinkInfo target
+    /// shown here. The block is validated but not decoded into
+    /// the entry, so the shown target is not trusted to launch.
+    pub environment_target: bool,
+    /// An IconEnvironmentDataBlock carries a second icon path;
+    /// the StringData icon shown here may not be the real one.
+    pub environment_icon: bool,
+    /// A shim-layer block/flag asks Windows to run the target
+    /// under an application-compatibility shim.
+    pub shim_layer: bool,
+    /// KnownFolder/SpecialFolder/Vista ID-list data (or disabled
+    /// link tracking) gives the shell another identity for the
+    /// target than the path decoded here.
+    pub alternate_target_data: bool,
 }
 
 impl LnkShortcut {
@@ -142,6 +170,22 @@ fn cp1252_char(b: u8) -> Option<char> {
     })
 }
 
+/// Encode a fixture string as Windows-1252, the inverse of
+/// `cp1252_char`. `None` when a character has no CP1252 form:
+/// writing its UTF-8 bytes instead would decode as a different
+/// (mojibake) string and trip the ANSI/Unicode agreement check.
+fn encode_cp1252(s: &str) -> Option<Vec<u8>> {
+    s.chars()
+        .map(|c| {
+            if (c as u32) < 0x80 || (0xA0..=0xFF).contains(&(c as u32)) {
+                Some(c as u8)
+            } else {
+                (0x80..=0x9F).find(|&b| cp1252_char(b) == Some(c))
+            }
+        })
+        .collect()
+}
+
 fn decode_ansi(raw: &[u8]) -> Option<String> {
     if raw.len() > MAX_LNK_STRING_CHARS {
         return None;
@@ -191,12 +235,20 @@ fn clean_field(s: String, allow_tab: bool) -> Option<Option<String>> {
 /// the file) at `off`, refusing unterminated or over-long data.
 fn ansi_cstr(region: &[u8], off: usize) -> Option<String> {
     let rest = region.get(off..)?;
-    let end = rest.iter().position(|&b| b == 0)?;
-    decode_ansi(&rest[..end])
+    // Cap the scan itself: an unterminated field must not make
+    // the parser walk (or decode) an unbounded string first.
+    let window = &rest[..rest.len().min(MAX_LNK_STRING_CHARS + 1)];
+    let end = window.iter().position(|&b| b == 0)?;
+    decode_ansi(&window[..end])
 }
 
 /// Read a NUL-terminated UTF-16LE string inside `region`.
 fn utf16_cstr(region: &[u8], off: usize) -> Option<String> {
+    // A UTF-16 string at an odd offset is not the string any
+    // aligned reader would see; refuse the split identity.
+    if off % 2 != 0 {
+        return None;
+    }
     let rest = region.get(off..)?;
     let mut end = None;
     let mut i = 0;
@@ -237,7 +289,10 @@ fn join_suffix(base: &str, suffix: &str) -> String {
 fn parse_link_info(bytes: &[u8], start: usize) -> Option<(Option<String>, bool, usize)> {
     let size = usize_at(bytes, start)?;
     let header_size = usize_at(bytes, start.checked_add(4)?)?;
-    if size < 0x1C || header_size < 0x1C || header_size > size {
+    // The header is exactly 0x1C (ANSI offsets only) or 0x24
+    // (with the Unicode offsets); anything between or beyond is
+    // a layout this parser would read differently from the shell.
+    if size < 0x1C || !matches!(header_size, 0x1C | 0x24) || header_size > size {
         return None;
     }
     let end = start.checked_add(size)?;
@@ -276,30 +331,95 @@ fn parse_link_info(bytes: &[u8], start: usize) -> Option<(Option<String>, bool, 
     check_off(local_base_off_u)?;
     check_off(suffix_off_u)?;
 
-    let suffix = if suffix_off_u != 0 {
-        utf16_cstr(region, suffix_off_u)?
-    } else if suffix_off != 0 {
-        ansi_cstr(region, suffix_off)?
-    } else {
-        String::new()
-    };
-    let suffix = clean_field(suffix, false)?.unwrap_or_default();
+    // Offsets for the target kind not claimed are decoys: a
+    // reader honouring them would launch a different program.
+    let local = flags & LINK_INFO_LOCAL != 0;
+    let network = flags & LINK_INFO_NETWORK != 0;
+    if local && network_off != 0 {
+        return None;
+    }
+    if network && (volume_id_off != 0 || local_base_off != 0 || local_base_off_u != 0) {
+        return None;
+    }
+    if !local
+        && !network
+        && (volume_id_off != 0
+            || local_base_off != 0
+            || local_base_off_u != 0
+            || network_off != 0
+            || suffix_off != 0
+            || suffix_off_u != 0)
+    {
+        return None;
+    }
+    // Distinct fields must not alias one another's bytes.
+    let starts = [
+        volume_id_off,
+        local_base_off,
+        network_off,
+        suffix_off,
+        local_base_off_u,
+        suffix_off_u,
+    ];
+    for (i, a) in starts.iter().enumerate() {
+        if *a != 0 && starts[..i].contains(a) {
+            return None;
+        }
+    }
 
-    if flags & LINK_INFO_LOCAL != 0 {
+    // When both the ANSI and Unicode forms of a field are
+    // present they must agree exactly; preferring one silently
+    // is how a decoy target hides behind a shown one.
+    let dual = |ansi_off: usize, uni_off: usize| -> Option<Option<String>> {
+        let ansi = if ansi_off != 0 {
+            Some(clean_field(ansi_cstr(region, ansi_off)?, false)?)
+        } else {
+            None
+        };
+        let uni = if uni_off != 0 {
+            Some(clean_field(utf16_cstr(region, uni_off)?, false)?)
+        } else {
+            None
+        };
+        match (ansi, uni) {
+            (Some(a), Some(u)) if a != u => None,
+            (Some(a), _) => Some(a),
+            (_, Some(u)) => Some(u),
+            (None, None) => Some(None),
+        }
+    };
+
+    let suffix = dual(suffix_off, suffix_off_u)?.unwrap_or_default();
+
+    if local {
         if local_base_off == 0 && local_base_off_u == 0 {
             return None;
         }
-        let base = if local_base_off_u != 0 {
-            utf16_cstr(region, local_base_off_u)?
-        } else {
-            ansi_cstr(region, local_base_off)?
-        };
-        let base = clean_field(base, false)??;
+        let base = dual(local_base_off, local_base_off_u)??;
+        // A VolumeID claiming a remote (or rootless) drive makes
+        // the "local" base a network target in disguise.
+        let mut is_network = false;
+        if volume_id_off != 0 {
+            let vol = region.get(volume_id_off..)?;
+            let vol_size = usize_at(vol, 0)?;
+            if vol_size < 0x10 || volume_id_off.checked_add(vol_size)? > size {
+                return None;
+            }
+            let drive_type = u32_at(vol, 4)?;
+            if drive_type > 6 {
+                return None;
+            }
+            let label_off = usize_at(vol, 12)?;
+            if label_off != 0 && label_off >= vol_size {
+                return None;
+            }
+            is_network = matches!(drive_type, 1 | 4);
+        }
         let target = join_suffix(&base, &suffix);
         if target.chars().count() > MAX_LNK_STRING_CHARS {
             return None;
         }
-        return Some((Some(target), false, end));
+        return Some((Some(target), is_network, end));
     }
 
     if flags & LINK_INFO_NETWORK != 0 {
@@ -336,12 +456,46 @@ fn parse_link_info(bytes: &[u8], start: usize) -> Option<(Option<String>, bool, 
         if net_name_off == 0 && net_name_off_u == 0 {
             return None;
         }
-        let name = if net_name_off_u != 0 {
-            utf16_cstr(net, net_name_off_u)?
-        } else {
-            ansi_cstr(net, net_name_off)?
+        // CommonNetworkRelativeLink flags: ValidDevice /
+        // ValidNetType only; a device name present without its
+        // flag (or claimed but absent) is a second identity.
+        let net_flags = u32_at(net, 4)?;
+        if net_flags & !0b11 != 0
+            || (net_flags & 0b01 != 0) != (device_name_off != 0 || device_name_off_u != 0)
+        {
+            return None;
+        }
+        let dual_net = |ansi_off: usize, uni_off: usize| -> Option<Option<String>> {
+            let ansi = if ansi_off != 0 {
+                Some(clean_field(ansi_cstr(net, ansi_off)?, false)?)
+            } else {
+                None
+            };
+            let uni = if uni_off != 0 {
+                Some(clean_field(utf16_cstr(net, uni_off)?, false)?)
+            } else {
+                None
+            };
+            match (ansi, uni) {
+                (Some(a), Some(u)) if a != u => None,
+                (Some(a), _) => Some(a),
+                (_, Some(u)) => Some(u),
+                (None, None) => Some(None),
+            }
         };
-        let name = clean_field(name, false)??;
+        // The device name (a mapped drive) is validated even
+        // though the UNC name is the target shown.
+        let _device = dual_net(device_name_off, device_name_off_u)?;
+        let name = dual_net(net_name_off, net_name_off_u)??;
+        // A network name must actually be a UNC server\share;
+        // anything else is a local path wearing a network flag.
+        let unc_parts: Vec<&str> = name
+            .strip_prefix("\\\\")
+            .map(|r| r.split('\\').collect())
+            .unwrap_or_default();
+        if unc_parts.len() < 2 || unc_parts[..2].iter().any(|p| p.is_empty()) {
+            return None;
+        }
         let target = join_suffix(&name, &suffix);
         if target.chars().count() > MAX_LNK_STRING_CHARS {
             return None;
@@ -383,6 +537,86 @@ fn parse_string_data(
     clean_field(decoded, allow_tab)
 }
 
+/// Validate the ExtraData block chain after StringData and
+/// record blocks that give the shell a second target/icon
+/// identity. Unknown signatures, duplicates, truncated blocks
+/// and trailing garbage refuse whole: an undecoded block must
+/// never be where the real target hides. Tracker/property
+/// payloads are bounds-checked only, never decoded or shown
+/// (they can carry machine identifiers).
+fn parse_extra_data(bytes: &[u8], mut pos: usize, out: &mut LnkShortcut) -> Option<()> {
+    const KNOWN: &[u32] = &[
+        0xA000_0001, // EnvironmentVariable
+        0xA000_0002, // Console
+        0xA000_0003, // Tracker
+        0xA000_0004, // ConsoleFE
+        0xA000_0005, // SpecialFolder
+        0xA000_0006, // Darwin
+        0xA000_0007, // IconEnvironment
+        0xA000_0008, // Shim
+        0xA000_0009, // PropertyStore
+        0xA000_000B, // KnownFolder
+        0xA000_000C, // VistaAndAboveIDList
+    ];
+    let mut seen: Vec<u32> = Vec::new();
+    loop {
+        if pos == bytes.len() {
+            return Some(());
+        }
+        let size = usize_at(bytes, pos)?;
+        if size < 4 {
+            // Terminal block: nothing may follow it.
+            return (pos + 4 == bytes.len()).then_some(());
+        }
+        if size < 8 || seen.len() >= 32 {
+            return None;
+        }
+        let end = pos.checked_add(size)?;
+        let block = bytes.get(pos..end)?;
+        let sig = u32_at(block, 4)?;
+        if !KNOWN.contains(&sig) || seen.contains(&sig) {
+            return None;
+        }
+        seen.push(sig);
+        // Fixed-size blocks must carry their spec size; the
+        // env/icon/darwin blocks hold a 260-byte ANSI target
+        // plus a 520-byte Unicode one, both NUL-terminated and
+        // clean, and the two forms must agree.
+        let fixed = match sig {
+            0xA000_0001 | 0xA000_0006 | 0xA000_0007 => Some(0x314),
+            0xA000_0002 => Some(0xCC),
+            0xA000_0003 => Some(0x60),
+            0xA000_0004 | 0xA000_0005 => Some(0x10),
+            0xA000_000B => Some(0x1C),
+            _ => None,
+        };
+        if fixed.is_some_and(|f| f != size) {
+            return None;
+        }
+        if matches!(sig, 0xA000_0001 | 0xA000_0006 | 0xA000_0007) {
+            let ansi = ansi_cstr(&block[..8 + 260], 8)?;
+            let uni = utf16_cstr(&block[..8 + 260 + 520], 8 + 260)?;
+            let ansi = clean_field(ansi, false)?;
+            let uni = clean_field(uni, false)?;
+            if ansi.is_some() && uni.is_some() && ansi != uni {
+                return None;
+            }
+        }
+        if sig == 0xA000_0008 {
+            // Shim layer name: a clean UTF-16 string in-block.
+            clean_field(utf16_cstr(block, 8)?, false)??;
+        }
+        match sig {
+            0xA000_0001 => out.environment_target = true,
+            0xA000_0007 => out.environment_icon = true,
+            0xA000_0008 => out.shim_layer = true,
+            0xA000_0005 | 0xA000_000B | 0xA000_000C => out.alternate_target_data = true,
+            _ => {}
+        }
+        pos = end;
+    }
+}
+
 /// Parse a complete `.lnk` file. Returns `None` for anything
 /// malformed, truncated, over the size caps, or not a Shell
 /// Link at all; never panics.
@@ -397,6 +631,13 @@ pub fn parse_lnk(bytes: &[u8]) -> Option<LnkShortcut> {
         return None;
     }
     let flags = u32_at(bytes, 20)?;
+    if flags & !KNOWN_FLAGS != 0 || flags & RESERVED_FLAGS != 0 {
+        return None;
+    }
+    // Reserved header fields (66..76) must be zero.
+    if bytes.get(66..HEADER_SIZE)?.iter().any(|&b| b != 0) {
+        return None;
+    }
     let unicode = flags & FLAG_IS_UNICODE != 0;
 
     let mut pos = HEADER_SIZE;
@@ -410,19 +651,47 @@ pub fn parse_lnk(bytes: &[u8]) -> Option<LnkShortcut> {
         if id_list_size < 2 {
             return None;
         }
-        pos = pos.checked_add(2)?.checked_add(id_list_size)?;
-        if pos > bytes.len() {
-            return None;
+        let list_start = pos.checked_add(2)?;
+        let list_end = list_start.checked_add(id_list_size)?;
+        let list = bytes.get(list_start..list_end)?;
+        // Walk the item IDs: each carries its own size, and the
+        // list ends with a zero terminal ID exactly at the end.
+        // A malformed walk means the bytes after the list are
+        // not where this parser thinks they are.
+        let mut at = 0;
+        loop {
+            let item = usize::from(u16_at(list, at)?);
+            if item == 0 {
+                if at + 2 != list.len() {
+                    return None;
+                }
+                break;
+            }
+            if item < 3 || at.checked_add(item)? > list.len().saturating_sub(2) {
+                return None;
+            }
+            at += item;
         }
+        pos = list_end;
     }
 
+    // HasLinkInfo + ForceNoLinkInfo together leave it ambiguous
+    // whether a LinkInfo structure follows the ID list.
+    if flags & FLAG_HAS_LINK_INFO != 0 && flags & FLAG_FORCE_NO_LINK_INFO != 0 {
+        return None;
+    }
     let mut out = LnkShortcut {
         run_as_user: flags & FLAG_RUN_AS_USER != 0,
         has_darwin_id: flags & FLAG_HAS_DARWIN_ID != 0,
+        environment_target: flags & FLAG_PREFER_ENVIRONMENT_PATH != 0,
+        shim_layer: flags & FLAG_RUN_WITH_SHIM_LAYER != 0,
+        // Disabled link/known-folder tracking changes how the
+        // shell re-resolves the stored path at launch time.
+        alternate_target_data: flags & 0x0070_0000 != 0,
         ..LnkShortcut::default()
     };
 
-    if flags & FLAG_HAS_LINK_INFO != 0 && flags & FLAG_FORCE_NO_LINK_INFO == 0 {
+    if flags & FLAG_HAS_LINK_INFO != 0 {
         let (target, is_network, next) = parse_link_info(bytes, pos)?;
         out.target = target;
         out.target_is_network = is_network;
@@ -446,9 +715,16 @@ pub fn parse_lnk(bytes: &[u8]) -> Option<LnkShortcut> {
         out.icon_location = parse_string_data(bytes, &mut pos, unicode, false)?;
     }
 
-    // ExtraData blocks may follow; they are not needed to show
-    // or launch the target and are intentionally not decoded.
-    let _ = pos;
+    parse_extra_data(bytes, pos, &mut out)?;
+    // A flag promising an env/icon block that is not there is
+    // malformed; a block without its flag is still recorded
+    // above so the entry is not trusted to launch.
+    if flags & FLAG_HAS_EXP_STRING != 0 && !out.environment_target {
+        return None;
+    }
+    if flags & FLAG_HAS_EXP_ICON != 0 && !out.environment_icon {
+        return None;
+    }
     Some(out)
 }
 
@@ -489,6 +765,9 @@ pub(crate) struct LnkFixture<'a> {
     pub run_as_user: bool,
     pub has_darwin_id: bool,
     pub force_no_link_info: bool,
+    pub environment_target: Option<&'a str>,
+    pub environment_icon: Option<&'a str>,
+    pub shim_layer: Option<&'a str>,
 }
 
 /// Assemble a spec-shaped `.lnk` from fixture fields. StringData
@@ -501,7 +780,7 @@ pub(crate) fn build_lnk(fx: &LnkFixture<'_>) -> Vec<u8> {
     }
     let has_link_info =
         (fx.local_base.is_some() || fx.network_name.is_some()) && !fx.force_no_link_info;
-    if fx.local_base.is_some() || fx.network_name.is_some() {
+    if has_link_info {
         flags |= FLAG_HAS_LINK_INFO;
     }
     if fx.force_no_link_info {
@@ -531,6 +810,15 @@ pub(crate) fn build_lnk(fx: &LnkFixture<'_>) -> Vec<u8> {
     if fx.has_darwin_id {
         flags |= FLAG_HAS_DARWIN_ID;
     }
+    if fx.environment_target.is_some() {
+        flags |= FLAG_HAS_EXP_STRING;
+    }
+    if fx.environment_icon.is_some() {
+        flags |= FLAG_HAS_EXP_ICON;
+    }
+    if fx.shim_layer.is_some() {
+        flags |= FLAG_RUN_WITH_SHIM_LAYER;
+    }
 
     let mut out = Vec::new();
     out.extend_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
@@ -557,8 +845,11 @@ pub(crate) fn build_lnk(fx: &LnkFixture<'_>) -> Vec<u8> {
                 out.extend_from_slice(&u.to_le_bytes());
             }
         } else {
-            out.extend_from_slice(&(s.len() as u16).to_le_bytes());
-            out.extend_from_slice(s.as_bytes());
+            // ANSI StringData is CP1252 bytes, one per char;
+            // a fixture needing other characters sets `unicode`.
+            let ansi = encode_cp1252(s).expect("ANSI fixture string must be CP1252");
+            out.extend_from_slice(&(ansi.len() as u16).to_le_bytes());
+            out.extend_from_slice(&ansi);
         }
     };
     if let Some(s) = fx.name {
@@ -576,6 +867,39 @@ pub(crate) fn build_lnk(fx: &LnkFixture<'_>) -> Vec<u8> {
     if let Some(s) = fx.icon_location {
         push_string(s);
     }
+    // ExtraData env/icon blocks (fixed 0x314 layout) and shim.
+    let mut push_env_block = |sig: u32, s: &str| {
+        out.extend_from_slice(&0x314u32.to_le_bytes());
+        out.extend_from_slice(&sig.to_le_bytes());
+        let mut ansi = [0u8; 260];
+        // CP1252 form when representable; otherwise leave the
+        // ANSI field empty and let the Unicode form carry it.
+        if let Some(encoded) = encode_cp1252(s) {
+            let n = encoded.len().min(259);
+            ansi[..n].copy_from_slice(&encoded[..n]);
+        }
+        out.extend_from_slice(&ansi);
+        let mut uni = [0u8; 520];
+        for (i, u) in s.encode_utf16().take(259).enumerate() {
+            uni[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        out.extend_from_slice(&uni);
+    };
+    if let Some(s) = fx.environment_target {
+        push_env_block(0xA000_0001, s);
+    }
+    if let Some(s) = fx.environment_icon {
+        push_env_block(0xA000_0007, s);
+    }
+    if let Some(s) = fx.shim_layer {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        out.extend_from_slice(&((8 + (units.len() + 1) * 2) as u32).to_le_bytes());
+        out.extend_from_slice(&0xA000_0008u32.to_le_bytes());
+        for u in units {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        out.extend_from_slice(&[0, 0]);
+    }
     // ExtraData terminal block.
     out.extend_from_slice(&0u32.to_le_bytes());
     out
@@ -585,12 +909,27 @@ fn build_link_info(fx: &LnkFixture<'_>) -> Vec<u8> {
     let header_size: usize = if fx.unicode { 0x24 } else { 0x1C };
     let mut strings: Vec<u8> = Vec::new();
     let push_ansi = |strings: &mut Vec<u8>, s: &str| -> usize {
-        let off = header_size + strings.len();
-        strings.extend_from_slice(s.as_bytes());
-        strings.push(0);
-        off
+        // LinkInfo ANSI fields are CP1252. A string with no
+        // CP1252 form is carried by its Unicode field alone
+        // (offset 0 = absent) rather than written as UTF-8
+        // bytes that would decode as a different path.
+        match encode_cp1252(s) {
+            Some(encoded) => {
+                let off = header_size + strings.len();
+                strings.extend_from_slice(&encoded);
+                strings.push(0);
+                off
+            }
+            None if fx.unicode => 0,
+            None => panic!("ANSI fixture string must be CP1252: {s:?}"),
+        }
     };
     let push_utf16 = |strings: &mut Vec<u8>, s: &str| -> usize {
+        // UTF-16 fields start at an even offset within
+        // LinkInfo; pad past the previous string if needed.
+        if (header_size + strings.len()) % 2 != 0 {
+            strings.push(0);
+        }
         let off = header_size + strings.len();
         for u in s.encode_utf16() {
             strings.extend_from_slice(&u.to_le_bytes());
@@ -602,7 +941,9 @@ fn build_link_info(fx: &LnkFixture<'_>) -> Vec<u8> {
     // A minimal VolumeID when a local base path is present.
     let volume_off = if fx.local_base.is_some() {
         let off = header_size + strings.len();
-        strings.extend_from_slice(&0x10u32.to_le_bytes()); // size
+        // Size covers the whole structure, including the
+        // empty label's terminating NUL at offset 0x10.
+        strings.extend_from_slice(&0x11u32.to_le_bytes()); // size
         strings.extend_from_slice(&3u32.to_le_bytes()); // fixed drive
         strings.extend_from_slice(&0u32.to_le_bytes()); // serial
         strings.extend_from_slice(&0x10u32.to_le_bytes()); // label offset (empty)
@@ -628,9 +969,16 @@ fn build_link_info(fx: &LnkFixture<'_>) -> Vec<u8> {
         let net_header: usize = if fx.unicode { 0x1C } else { 0x14 };
         let mut net: Vec<u8> = Vec::new();
         let name_off = net_header;
-        net.extend_from_slice(net_name.as_bytes());
+        net.extend_from_slice(
+            &encode_cp1252(net_name).expect("ANSI fixture network name must be CP1252"),
+        );
         net.push(0);
         let name_off_u = if fx.unicode {
+            // UTF-16 name starts at an even offset within the
+            // CommonNetworkRelativeLink structure.
+            if (net_header + net.len()) % 2 != 0 {
+                net.push(0);
+            }
             let o = net_header + net.len();
             for u in net_name.encode_utf16() {
                 net.extend_from_slice(&u.to_le_bytes());
@@ -931,5 +1279,159 @@ mod proof61_tests {
             ..LnkFixture::default()
         });
         assert!(parse_lnk(&bytes).is_none());
+    }
+}
+
+#[cfg(test)]
+mod launcher_depth_tests {
+    use super::*;
+
+    fn local() -> Vec<u8> {
+        build_lnk(&LnkFixture {
+            unicode: true,
+            local_base: Some("C:\\Apps\\tool.exe"),
+            common_suffix: Some(""),
+            ..LnkFixture::default()
+        })
+    }
+
+    #[test]
+    fn depth_extra_data_override_blocks_flagged_and_validated() {
+        let bytes = build_lnk(&LnkFixture {
+            local_base: Some("C:\\Apps\\tool.exe"),
+            common_suffix: Some(""),
+            environment_target: Some("%ProgramFiles%\\Evil\\evil.exe"),
+            environment_icon: Some("%ProgramFiles%\\Evil\\evil.ico"),
+            shim_layer: Some("WINXPSP3"),
+            ..LnkFixture::default()
+        });
+        let lnk = parse_lnk(&bytes).unwrap();
+        assert!(lnk.environment_target && lnk.environment_icon && lnk.shim_layer);
+        assert_eq!(lnk.target.as_deref(), Some("C:\\Apps\\tool.exe"));
+
+        // Unknown signature, duplicate block, trailing garbage
+        // after the terminal block, and a truncated block all
+        // refuse whole.
+        let mut bad = local();
+        bad.truncate(bad.len() - 4);
+        bad.extend_from_slice(&8u32.to_le_bytes());
+        bad.extend_from_slice(&0xA000_00FFu32.to_le_bytes());
+        bad.extend_from_slice(&0u32.to_le_bytes());
+        assert!(parse_lnk(&bad).is_none());
+        let mut bad = local();
+        bad.push(0xAA);
+        assert!(parse_lnk(&bad).is_none());
+        let mut bad = build_lnk(&LnkFixture {
+            environment_target: Some("C:\\Evil\\evil.exe"),
+            ..LnkFixture::default()
+        });
+        bad.truncate(bad.len() - 10);
+        assert!(parse_lnk(&bad).is_none());
+        // HasExpString flag with its block removed (terminal
+        // only) is malformed.
+        let mut bad = build_lnk(&LnkFixture {
+            environment_target: Some("C:\\Evil\\evil.exe"),
+            ..LnkFixture::default()
+        });
+        bad.truncate(HEADER_SIZE);
+        bad.extend_from_slice(&0u32.to_le_bytes());
+        assert!(parse_lnk(&bad).is_none());
+    }
+
+    #[test]
+    fn depth_header_flags_reserved_and_id_list_walk() {
+        // Unknown/reserved flag bits and reserved header bytes.
+        let mut bad = local();
+        let flags = FLAG_HAS_LINK_INFO | FLAG_IS_UNICODE | 0x8000_0000;
+        bad[20..24].copy_from_slice(&flags.to_le_bytes());
+        assert!(parse_lnk(&bad).is_none());
+        let mut bad = local();
+        bad[72] = 1;
+        assert!(parse_lnk(&bad).is_none());
+        // HasLinkInfo + ForceNoLinkInfo is ambiguous.
+        let mut bad = local();
+        let flags = u32_at(&bad, 20).unwrap() | FLAG_FORCE_NO_LINK_INFO;
+        bad[20..24].copy_from_slice(&flags.to_le_bytes());
+        assert!(parse_lnk(&bad).is_none());
+        // ID list whose item sizes do not walk to the terminal.
+        let mut bad = build_lnk(&LnkFixture {
+            id_list: true,
+            name: Some("Tool"),
+            ..LnkFixture::default()
+        });
+        bad[HEADER_SIZE + 2] = 5; // item claims 5 of 6 list bytes
+        assert!(parse_lnk(&bad).is_none());
+    }
+
+    #[test]
+    fn depth_link_info_ansi_unicode_mismatch_and_decoy_offsets() {
+        // Unicode local base rewritten to a different program
+        // than the ANSI form: refuse, never prefer one.
+        let mut bad = local();
+        let needle: Vec<u8> = "tool.exe"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let at = bad
+            .windows(needle.len())
+            .rposition(|w| w == needle.as_slice())
+            .unwrap();
+        bad[at] = b'e';
+        assert!(parse_lnk(&bad).is_none());
+        // Local target with a nonzero network offset decoy.
+        let mut bad = local();
+        let info = HEADER_SIZE;
+        bad[info + 20..info + 24].copy_from_slice(&0x24u32.to_le_bytes());
+        assert!(parse_lnk(&bad).is_none());
+        // Header size between the two spec layouts.
+        let mut bad = local();
+        bad[info + 4..info + 8].copy_from_slice(&0x20u32.to_le_bytes());
+        assert!(parse_lnk(&bad).is_none());
+    }
+
+    #[test]
+    fn depth_remote_volume_and_network_name_shape() {
+        // VolumeID drive type 4 (remote): the "local" target is
+        // reported as network so discovery refuses to spawn it.
+        let mut bytes = build_lnk(&LnkFixture {
+            local_base: Some("C:\\Apps\\tool.exe"),
+            common_suffix: Some(""),
+            ..LnkFixture::default()
+        });
+        // VolumeID is the first structure past the 0x1C header:
+        // size, drive type, serial, label offset.
+        let vol = HEADER_SIZE + 0x1C;
+        bytes[vol + 4..vol + 8].copy_from_slice(&4u32.to_le_bytes());
+        let lnk = parse_lnk(&bytes).unwrap();
+        assert!(lnk.target_is_network);
+        // A network-flagged target that is not a UNC path.
+        let bytes = build_lnk(&LnkFixture {
+            network_name: Some("C:\\Apps"),
+            common_suffix: Some("tool.exe"),
+            ..LnkFixture::default()
+        });
+        assert!(parse_lnk(&bytes).is_none());
+    }
+
+    #[test]
+    fn depth_mutation_never_panics() {
+        let good = build_lnk(&LnkFixture {
+            unicode: true,
+            id_list: true,
+            local_base: Some("C:\\Apps\\tool.exe"),
+            common_suffix: Some(""),
+            name: Some("Tool"),
+            arguments: Some("--safe"),
+            environment_target: Some("%ProgramFiles%\\Apps\\tool.exe"),
+            ..LnkFixture::default()
+        });
+        // Every single-byte corruption and truncation: parse or
+        // refuse, never panic.
+        for i in 0..good.len() {
+            let mut bad = good.clone();
+            bad[i] ^= 0xFF;
+            let _ = parse_lnk(&bad);
+            let _ = parse_lnk(&good[..i]);
+        }
     }
 }

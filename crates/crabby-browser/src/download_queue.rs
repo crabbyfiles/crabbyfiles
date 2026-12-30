@@ -651,7 +651,10 @@ pub fn allocate_bandwidth(weights: &[u64], cap_bps: u64, min_share_bps: u64) -> 
         return vec![0; n];
     }
     let weights: Vec<u64> = weights.iter().map(|w| (*w).max(1)).collect();
-    let total_weight: u64 = weights.iter().sum();
+    // u128: weights are unvalidated, and the exact total keeps
+    // shares proportional even at u64::MAX (saturating would
+    // skew the split).
+    let total_weight: u128 = weights.iter().map(|w| u128::from(*w)).sum();
     let mut shares = vec![0u64; n];
     let mut remaining = cap_bps;
     let min_total = min_share_bps.saturating_mul(n as u64);
@@ -666,7 +669,7 @@ pub fn allocate_bandwidth(weights: &[u64], cap_bps: u64, min_share_bps: u64) -> 
     // (ties by index) so the total is exact.
     let mut handed_out: u64 = 0;
     for (i, weight) in weights.iter().enumerate() {
-        let extra = (remaining as u128 * u128::from(*weight) / u128::from(total_weight)) as u64;
+        let extra = (remaining as u128 * u128::from(*weight) / total_weight) as u64;
         shares[i] += extra;
         handed_out += extra;
     }
@@ -688,6 +691,7 @@ pub fn allocate_bandwidth(weights: &[u64], cap_bps: u64, min_share_bps: u64) -> 
 /// volumes), the stem/extension split uses the last dot
 /// unless it leads the name (dotfiles keep their name).
 pub fn de_collide_filename(filename: &str, taken: &BTreeSet<String>) -> String {
+    use std::fmt::Write as _;
     let clean = sanitize_filename(filename);
     if !taken.contains(&clean.to_ascii_lowercase()) {
         return clean;
@@ -696,10 +700,18 @@ pub fn de_collide_filename(filename: &str, taken: &BTreeSet<String>) -> String {
         Some(dot) if dot > 0 => (&clean[..dot], &clean[dot..]),
         _ => (clean.as_str(), ""),
     };
+    // Probe with one reused lowercased buffer (the taken set is
+    // keyed by lowercased names); only the winning candidate
+    // is formatted in its original case. The old loop allocated
+    // a candidate plus its lowercase for every collision.
+    let stem_lower = stem.to_ascii_lowercase();
+    let ext_lower = ext.to_ascii_lowercase();
+    let mut probe = String::with_capacity(stem_lower.len() + ext_lower.len() + 8);
     for n in 2..=10_000u32 {
-        let candidate = format!("{stem} ({n}){ext}");
-        if !taken.contains(&candidate.to_ascii_lowercase()) {
-            return candidate;
+        probe.clear();
+        let _ = write!(probe, "{stem_lower} ({n}){ext_lower}");
+        if !taken.contains(&probe) {
+            return format!("{stem} ({n}){ext}");
         }
     }
     // Pathological collision count: fall back to a name
@@ -799,14 +811,26 @@ pub fn plan_download_queue(
     now: i64,
 ) -> QueuePlan {
     let policy = policy.normalized();
+    // Past-cap candidates are accounted as held without
+    // preprocessing: canonicalizing/host-parsing every
+    // input URL before the cap check cloned and parsed
+    // unbounded hostile input the plan would never use.
     let mut work: Vec<Work> = candidates
         .iter()
         .enumerate()
         .map(|(index, candidate)| Work {
             index,
             tier: effective_tier(candidate, &policy, now),
-            host: queue_host(&candidate.url),
-            canonical: canonical_queue_url(&candidate.url, policy.allow_file_urls),
+            host: if index < MAX_QUEUE_CANDIDATES {
+                queue_host(&candidate.url)
+            } else {
+                String::new()
+            },
+            canonical: if index < MAX_QUEUE_CANDIDATES {
+                canonical_queue_url(&candidate.url, policy.allow_file_urls)
+            } else {
+                None
+            },
             kind: None,
             wait_reason: None,
             hold_reason: None,
@@ -1027,7 +1051,10 @@ pub fn plan_download_queue(
     for &i in &order {
         let kind = work[i].kind.expect("decided");
         let clean = sanitize_filename(&candidates[i].filename);
-        if kind == QueueDecisionKind::Terminal {
+        if kind == QueueDecisionKind::Terminal || i >= MAX_QUEUE_CANDIDATES {
+            // Over-limit candidates do not claim a target
+            // name: de-colliding them renamed in-cap
+            // candidates that shared their filename.
             target_of.insert(i, (clean, false));
             continue;
         }
@@ -1138,6 +1165,17 @@ pub fn plan_download_queue(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn de_collide_many_collisions_pin_numbering() {
+        let mut taken = std::collections::BTreeSet::new();
+        taken.insert("report.pdf".to_string());
+        for n in 2..50 {
+            taken.insert(format!("report ({n}).pdf"));
+        }
+        assert_eq!(de_collide_filename("Report.PDF", &taken), "Report (50).PDF");
+        assert_eq!(de_collide_filename("fresh.txt", &taken), "fresh.txt");
+    }
 
     fn cand(id: u64, url: &str) -> QueueCandidate {
         QueueCandidate {
@@ -1338,6 +1376,18 @@ mod tests {
         assert_eq!(allocate_bandwidth(&[], 100, 10), Vec::<u64>::new());
         assert_eq!(allocate_bandwidth(&[1, 2], 0, 10), vec![0, 0]);
         assert_eq!(allocate_bandwidth(&[0, 0], 100, 0).iter().sum::<u64>(), 100);
+    }
+
+    #[test]
+    fn bandwidth_extreme_weights_split_exactly() {
+        // Weights are an unvalidated pub slice: two u64::MAX
+        // weights must split the cap evenly, not panic summing
+        // the total weight.
+        assert_eq!(
+            allocate_bandwidth(&[u64::MAX, u64::MAX], 100, 0),
+            vec![50, 50]
+        );
+        assert_eq!(allocate_bandwidth(&[u64::MAX, 1], 100, 0), vec![100, 0]);
     }
 
     #[test]
@@ -1731,5 +1781,33 @@ mod tests {
         assert_eq!(plan.summary.candidates, 0);
         assert_eq!(plan.summary.next_retry_at, None);
         assert!(plan.start_ids().is_empty());
+    }
+
+    #[test]
+    fn chief1011_over_limit_candidates_not_preprocessed_or_renaming() {
+        // One in-cap candidate sharing a filename with the
+        // over-limit tail: the tail must not claim the name
+        // (renaming the in-cap download) and carries no
+        // parsed host.
+        let mut candidates: Vec<QueueCandidate> = (1..=MAX_QUEUE_CANDIDATES as u64)
+            .map(|id| cand(id, &format!("https://h{id}.example/f.zip")))
+            .collect();
+        candidates[0].filename = "shared.zip".into();
+        candidates[0].state = DownloadState::Paused;
+        let mut over = cand(9_999, "https://over.example/f.zip");
+        over.filename = "shared.zip".into();
+        // Ranked ahead of the in-cap held candidate, so it
+        // would claim the shared name first if de-collided.
+        over.priority = QueuePriority::Boost;
+        candidates.push(over);
+        let plan = plan_download_queue(&candidates, &QueuePolicy::default(), 2_000);
+        let first = plan.decision_for(1).unwrap();
+        assert_eq!(first.target_filename, "shared.zip");
+        assert!(!first.renamed);
+        let over = plan.decision_for(9_999).unwrap();
+        assert_eq!(over.kind, QueueDecisionKind::Hold);
+        assert_eq!(over.hold_reason, Some(HoldReason::OverLimit));
+        assert!(over.host.is_empty());
+        assert!(!over.renamed);
     }
 }

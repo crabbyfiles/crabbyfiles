@@ -3090,7 +3090,7 @@ impl PowerSettings {
         }
         // Duplicate identities are corrupt (proof29), matching
         // add_wake_timer / per-app policy uniqueness.
-        let mut seen_timers: Vec<&str> = Vec::new();
+        let mut seen_timers: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for timer in &self.wake_timers {
             if seen_timers.contains(&timer.id.as_str()) {
                 issues.push(ConfigIssue::error(
@@ -3098,10 +3098,10 @@ impl PowerSettings {
                     &format!("duplicate wake timer id: {}", timer.id),
                 ));
             } else {
-                seen_timers.push(&timer.id);
+                seen_timers.insert(&timer.id);
             }
         }
-        let mut seen_policies: Vec<&str> = Vec::new();
+        let mut seen_policies: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for policy in &self.app_policies {
             if seen_policies.contains(&policy.app_id.as_str()) {
                 issues.push(ConfigIssue::error(
@@ -3109,7 +3109,7 @@ impl PowerSettings {
                     &format!("duplicate app policy: {}", policy.app_id),
                 ));
             } else {
-                seen_policies.push(&policy.app_id);
+                seen_policies.insert(&policy.app_id);
             }
         }
         if self.app_policies.len() > MAX_APP_POLICIES {
@@ -3183,12 +3183,12 @@ impl PowerSettings {
         }
         // Dedupe forged twins (proof29): wake timers keep the
         // first per id; app policies keep the most restrictive.
-        let mut seen_timers: Vec<String> = Vec::new();
+        let mut seen_timers: std::collections::HashSet<String> = std::collections::HashSet::new();
         self.wake_timers.retain(|t| {
             if seen_timers.contains(&t.id) {
                 return false;
             }
-            seen_timers.push(t.id.clone());
+            seen_timers.insert(t.id.clone());
             true
         });
         self.wake_timers.truncate(MAX_WAKE_TIMERS);
@@ -3199,14 +3199,19 @@ impl PowerSettings {
             BackgroundPolicy::Unrestricted => 2,
         };
         let mut policies: Vec<AppBatteryPolicy> = Vec::new();
+        let mut policy_index: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
         for p in self.app_policies.drain(..) {
-            match policies.iter_mut().find(|o| o.app_id == p.app_id) {
-                Some(existing) => {
-                    if rank(p.background) < rank(existing.background) {
-                        existing.background = p.background;
+            match policy_index.get(&p.app_id) {
+                Some(&i) => {
+                    if rank(p.background) < rank(policies[i].background) {
+                        policies[i].background = p.background;
                     }
                 }
-                None => policies.push(p),
+                None => {
+                    policy_index.insert(p.app_id.clone(), policies.len());
+                    policies.push(p);
+                }
             }
         }
         self.app_policies = policies;
@@ -3504,8 +3509,9 @@ impl PowerSettings {
     /// line per id/app wins.
     pub fn parse(text: &str) -> Self {
         let mut s = Self::default();
-        let mut seen_keys: Vec<&str> = Vec::new();
-        let mut seen_policy_apps: Vec<String> = Vec::new();
+        let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut seen_policy_apps: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -3519,7 +3525,7 @@ impl PowerSettings {
                 if seen_keys.contains(&key) {
                     continue;
                 }
-                seen_keys.push(key);
+                seen_keys.insert(key);
             }
             let bool_of = |v: &str| match v {
                 "true" => Some(true),
@@ -3711,8 +3717,8 @@ impl PowerSettings {
                 }
                 "app_policy" => {
                     if let Some((app_id, policy)) = value.split_once('|') {
-                        if valid_app_id(app_id) && !seen_policy_apps.iter().any(|a| a == app_id) {
-                            seen_policy_apps.push(app_id.to_string());
+                        if valid_app_id(app_id) && !seen_policy_apps.contains(app_id) {
+                            seen_policy_apps.insert(app_id.to_string());
                             if let Some(background) = BackgroundPolicy::from_name(policy) {
                                 s.set_app_policy(app_id, background);
                             }
@@ -6597,5 +6603,23 @@ mod proof36_tests {
             "spoof chars kept in audit detail: {detail:?}"
         );
         assert!(!detail.contains("/home"), "path not redacted: {detail:?}");
+    }
+}
+
+#[cfg(test)]
+mod chief0641_tests {
+    use super::*;
+
+    #[test]
+    fn chief0641_parse_many_unknown_keys_first_wins() {
+        let mut text = String::new();
+        for i in 0..20_000 {
+            text.push_str(&format!("unknown.k{i}=1\n"));
+        }
+        text.push_str("app_policy=bank|restricted\napp_policy=bank|unrestricted\n");
+        text.push_str("agent.enabled=true\nagent.enabled=false\n");
+        let s = PowerSettings::parse(&text);
+        assert_eq!(s.app_policy("bank"), BackgroundPolicy::Restricted);
+        assert!(s.agent.enabled);
     }
 }

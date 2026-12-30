@@ -370,6 +370,14 @@ impl Sharing {
     }
 
     pub fn decode(text: &str) -> Result<Sharing, String> {
+        // Refuse oversized input by name before scanning:
+        // the file loader caps reads at the same bound,
+        // and a direct decode of unbounded text must not
+        // build (or quadratically re-scan) a huge book
+        // only to refuse it in validate().
+        if text.len() > MAX_SHARING_BYTES {
+            return Err("sharing file is too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-sharing v1") {
             return Err("sharing file has an unknown header".into());
@@ -416,11 +424,7 @@ impl Sharing {
 }
 
 fn esc(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('|', "%7C")
-        .replace(',', "%2C")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
+    foundation::text::escape_pipe_comma_field(text)
 }
 
 fn unesc(text: &str) -> Result<String, String> {
@@ -648,5 +652,18 @@ mod tests {
             assert!(save_sharing(&dir, &Sharing::demo()).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chief1441_decode_refuses_oversized_input_by_name() {
+        let over = "x".repeat(MAX_SHARING_BYTES + 1);
+        assert_eq!(
+            Sharing::decode(&over).unwrap_err(),
+            "sharing file is too large"
+        );
+        let at = "x".repeat(MAX_SHARING_BYTES);
+        assert_ne!(
+            Sharing::decode(&at).unwrap_err(),
+            "sharing file is too large"
+        );
     }
 }

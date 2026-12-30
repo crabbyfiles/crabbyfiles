@@ -64,7 +64,7 @@ early bugs get fixed before the biggest audiences.
 
 ## Guardrails
 
-- **Drafts are approved by Roshan** before posting until the voice is
+- **Drafts are approved by the owner** before posting until the voice is
   trusted. No post goes out on autopilot.
 - **No fake engagement, ever:** no bought votes, followers, reviews, or
   comments; no sockpuppets; no engagement bait; no spam. Disclose "I

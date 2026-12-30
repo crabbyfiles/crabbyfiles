@@ -1059,18 +1059,18 @@ impl AgentApi {
             );
             return Err("confirmation required for this action".into());
         }
-        let inbox_ids: Vec<String> = self
+        let inbox_ids: std::collections::HashSet<&str> = self
             .store
             .folders
             .iter()
             .filter(|f| f.kind == FolderKind::Inbox)
-            .map(|f| f.id.clone())
+            .map(|f| f.id.as_str())
             .collect();
         let messages: Vec<crate::Message> = self
             .store
             .messages
             .iter()
-            .filter(|m| inbox_ids.contains(&m.folder_id))
+            .filter(|m| inbox_ids.contains(m.folder_id.as_str()))
             .cloned()
             .collect();
         let own: Vec<String> = self
