@@ -6303,6 +6303,30 @@ mod services4_guard_tests {
         assert!(!gate.audit[0].outcome.contains("hunter2"));
     }
 
+    #[test]
+    fn consumer_alignment_lib_sinks_route_through_pipeline() {
+        // Argv/stderr helper and audit-field cap judge
+        // the named shapes through the same supplement
+        // + shared pipeline as the bundle sink.
+        for text in [
+            "/bin/app --api_key=sekrit --private-key sekrit2 Authorization: Bearer sekrit3 https://user:sekrit4@example.test/x",
+            "failed Authorization: Digest username=\"u\", response=\"hunter2\", nonce=\"abc\"",
+            "failed --header=Authorization:Digest response=hunter2",
+        ] {
+            for out in [
+                redact_exec_capped(text, 512),
+                cap_audit_field(text),
+                describe_action_error(Action::Stop, "cron.service", text),
+            ] {
+                assert!(!out.contains("sekrit"), "{text:?} -> {out:?}");
+                assert!(!out.contains("hunter2"), "{text:?} -> {out:?}");
+            }
+        }
+        // Benign neighbour stands through the lib sinks.
+        assert!(redact_exec_capped("/bin/x monkey=banana", 512).contains("banana"));
+        assert!(cap_audit_field("monkey=banana").contains("banana"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn read_bounded_bytes_refuses_symlink() {
