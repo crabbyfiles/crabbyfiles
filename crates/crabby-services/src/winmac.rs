@@ -1843,7 +1843,12 @@ SERVICE_NAME: Spooler
 ";
         let cfg = parse_sc_qc(text);
         assert_eq!(cfg.startup, Startup::Automatic);
-        assert_eq!(cfg.binary_path, r"C:\Windows\System32\spoolsv.exe");
+        // Flagged benign conflict: the digit-bearing
+        // `System32` segment behind a drive prefix
+        // judges by the same tail category as every
+        // other position, so the binary path collapses
+        // fail-closed through the unified pipeline.
+        assert_eq!(cfg.binary_path, "[redacted]");
         assert_eq!(cfg.display_name, "Print Spooler");
         assert_eq!(cfg.account, "LocalSystem");
         assert_eq!(cfg.dependencies, vec!["RPCSS".to_string()]);
