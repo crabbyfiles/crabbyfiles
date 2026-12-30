@@ -15030,6 +15030,12 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
     let supplemented = strip_join_clean(&supplemented);
     let mut out = foundation_redactor().redact(&supplemented);
     out = out.replace(&supplement_placeholder, crabby_redact::REDACTED);
+    // Shared supplement home, routed after the local
+    // supplement and the foundation so a marker either
+    // stage produced cannot shield joined/badge/union
+    // material behind it, and benign tails the local
+    // pipeline preserved keep their standing.
+    out = shared_supplement_tokens(&out);
     if protected.is_empty() {
         return out;
     }
@@ -15063,7 +15069,368 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
         }
     }
     restored.push_str(rest);
-    restored
+    // A protected plain identity restored into chain
+    // head position (`hunter2 \\ menu \\ today`) was a
+    // placeholder during the shared stage; judge the
+    // spaced chain once more on the restored text so
+    // the head segment arms as its glued twin does.
+    // Idempotent for material already judged.
+    spaced_chain_judgement(&restored)
+}
+
+/// Shared supplement token judgement over `text`,
+/// preserving whitespace exactly: the shared home in
+/// `crabby-redact` routed at token level, gated on a
+/// supplement-key segment in key position, badge
+/// material, or a path chain in the folded token.
+/// That is the judgement the firewall-local supplement
+/// lacked (the union supplement key set joined by a
+/// residue delimiter, `bindpw-…&y=2`, and a credential
+/// tail behind a backslash chain,
+/// `colleague\\menu\\hunter2`, stood through the local
+/// supplement and the foundation alone). The shared
+/// phrase/generic judgement is not routed wholesale:
+/// a plain generic assignment (`monkey=banana`) and
+/// ordinary prose carry no gate and stand untouched,
+/// and benign badge/path neighbours
+/// (`colleague#menu`, `theme#dark`, `path/to/file`,
+/// `https://host/theme/dark`) stand exact in the
+/// shared judgement itself. A marker inside a token
+/// does not shield the rest of it: the non-marker
+/// material either side judges on its own, while
+/// benign marker neighbours (`theme=dark&y=[redacted]`)
+/// stand exact. Each token judges once, so floods
+/// stay linear; a gated token past the shared scan
+/// bound collapses to the marker rather than standing
+/// unscanned.
+fn shared_supplement_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let ws_len = rest
+            .char_indices()
+            .find(|(_, c)| !c.is_whitespace())
+            .map_or(rest.len(), |(idx, _)| idx);
+        if ws_len > 0 {
+            out.push_str(&rest[..ws_len]);
+            rest = &rest[ws_len..];
+            continue;
+        }
+        let tok_len = rest
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(rest.len(), |(idx, _)| idx);
+        out.push_str(&shared_supplement_token(&rest[..tok_len]));
+        rest = &rest[tok_len..];
+    }
+    spaced_chain_judgement(&out)
+}
+
+fn shared_supplement_token(token: &str) -> String {
+    if token.contains(crabby_redact::REDACTED) {
+        // Judge either side of every marker and
+        // reassemble: the marker stands, the material
+        // around it does not inherit its standing.
+        // Iterative over the split segments, advancing
+        // once past each: a marker-flood token (thousands
+        // of markers inside the capped scan bound) must
+        // neither overflow the stack by recursing once
+        // per marker nor copy the judged suffix at every
+        // level.
+        let mut judged = String::with_capacity(token.len());
+        for (idx, segment) in token.split(crabby_redact::REDACTED).enumerate() {
+            if idx > 0 {
+                judged.push_str(crabby_redact::REDACTED);
+            }
+            judged.push_str(&shared_supplement_segment(segment));
+        }
+        return judged;
+    }
+    shared_supplement_segment(token)
+}
+
+/// Spaced backslash-chain judgement: routing above is
+/// token-level, so a spaced chain
+/// (`colleague \ menu \ hunter2`) judged token by
+/// token and the tail stood, while the glued twin
+/// armed in the shared judgement. Carry the chain
+/// context across the spaced joiner tokens instead:
+/// a maximal chain of segment tokens joined by spaced
+/// joiner tokens (the joiner judged by folded category,
+/// so literal, repeated, percent-encoded, entity, and
+/// fullwidth spellings are the same joiner) judges
+/// every segment by the shared tail category, head,
+/// intermediate, and final alike, and a bare supplement
+/// key segment arms the segment behind it. Benign
+/// spaced path/prose neighbours (`path \ to \ file`,
+/// `colleague \ menu \ file.txt`) stand exact;
+/// an ordinary digit-bearing or key-carrying segment
+/// in chain position (`report2024`, `secretary`)
+/// collapses fail-closed, a flagged benign conflict.
+/// Each atom is visited once and each segment scan is
+/// bounded, so spaced-chain floods stay linear.
+fn spaced_chain_judgement(text: &str) -> String {
+    // Atoms: maximal whitespace / non-whitespace runs.
+    let mut atoms: Vec<(usize, usize, bool)> = Vec::new();
+    let mut rest = text;
+    let mut offset = 0usize;
+    while !rest.is_empty() {
+        let ws = rest.chars().next().is_some_and(char::is_whitespace);
+        let len = rest
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace() != ws)
+            .map_or(rest.len(), |(idx, _)| idx);
+        atoms.push((offset, offset + len, ws));
+        offset += len;
+        rest = &rest[len..];
+    }
+    let joiner_atom = |idx: usize| -> bool {
+        let (start, end, ws) = atoms[idx];
+        if ws {
+            return false;
+        }
+        let folded = crabby_redact::supplement::folded_text(&text[start..end]);
+        !folded.is_empty() && folded.chars().all(|c| c == '\\')
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i < atoms.len() {
+        if atoms[i].2 || joiner_atom(i) {
+            i += 1;
+            continue;
+        }
+        // Maximal spaced chain starting at atom `i`:
+        // segment (ws joiner ws segment)+.
+        let mut segments = vec![i];
+        let mut j = i;
+        while j + 4 < atoms.len()
+            && atoms[j + 1].2
+            && joiner_atom(j + 2)
+            && atoms[j + 3].2
+            && !atoms[j + 4].2
+            && !joiner_atom(j + 4)
+        {
+            segments.push(j + 4);
+            j += 4;
+        }
+        if segments.len() < 2 {
+            i += 1;
+            continue;
+        }
+        let mut prev_bare_key = false;
+        for &seg_idx in &segments {
+            let (start, end, _) = atoms[seg_idx];
+            let segment = &text[start..end];
+            if segment.contains(crabby_redact::REDACTED) {
+                prev_bare_key = false;
+                continue;
+            }
+            // Core material inside sentence punctuation
+            // affixes; the affixes stand as spelled.
+            let core_start = segment
+                .char_indices()
+                .find(|(_, c)| c.is_alphanumeric())
+                .map_or(segment.len(), |(idx, _)| idx);
+            let core_end = segment
+                .char_indices()
+                .rev()
+                .find(|(_, c)| c.is_alphanumeric())
+                .map_or(0, |(idx, c)| idx + c.len_utf8());
+            if core_start >= core_end {
+                prev_bare_key = false;
+                continue;
+            }
+            let core = &segment[core_start..core_end];
+            // A segment carrying internal structure
+            // (assignment, path, userinfo, badge) was
+            // judged token-wise above; the chain tail
+            // category judges identifier/filename-shaped
+            // segment material.
+            if !core
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                prev_bare_key = false;
+                continue;
+            }
+            let folded = crabby_redact::supplement::folded_text(core);
+            // A bare key segment is an exact supplement
+            // key (`password`, `bindpw`): it arms the
+            // segment behind it. Key-carrying material
+            // (`plainsecret`) is not a bare key; it arms
+            // itself by tail category below.
+            let bare_key = crabby_redact::supplement::SUPPLEMENT_KEYS.contains(&folded.as_str());
+            if prev_bare_key || (!bare_key && !chain_segment_stands(core)) {
+                out.push_str(&text[cursor..start + core_start]);
+                out.push_str(crabby_redact::REDACTED);
+                cursor = start + core_end;
+            }
+            prev_bare_key = bare_key;
+        }
+        i = j + 1;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Does a spaced-chain segment stand by the shared tail
+/// category? The same judgement the services spaced
+/// chain applies: ordinary alphabetic, numeric,
+/// filename (`file.txt`, `spoolsv.exe`), and
+/// identifier-compound (`password-reset`, `token-ring`)
+/// segments stand exact; letter-and-digit material
+/// across identifier joiners (`hunter2`, `hunter-2`),
+/// a supplement key run anywhere in the material
+/// (`plainsecret`, `plain-secret`, `secretary`), a
+/// digit/key-bearing filename stem (`hunter2.txt`),
+/// and a segment past the bounded length arm.
+/// Bounded: the key scan runs over at most the bounded
+/// material.
+fn chain_segment_stands(core: &str) -> bool {
+    let folded = crabby_redact::supplement::folded_text(core);
+    if folded.len() > 64 {
+        return false;
+    }
+    let runs: Vec<&str> = folded
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|run| !run.is_empty())
+        .collect();
+    if runs.is_empty() {
+        return true;
+    }
+    let key_run_anywhere = |run: &str| {
+        (0..run.len()).any(|start| {
+            (start + 3..=run.len())
+                .any(|end| crabby_redact::supplement::supplement_bare_key_word(&run[start..end]))
+        })
+    };
+    // Filename category: alphabetic stem and extension,
+    // no key run in the stem.
+    let filename = folded.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && (2..=8).contains(&ext.len())
+            && ext.chars().all(|c| c.is_ascii_alphabetic())
+            && stem
+                .chars()
+                .all(|c| c.is_ascii_alphabetic() || matches!(c, '-' | '_' | '.'))
+            && !stem
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|run| !run.is_empty())
+                .any(key_run_anywhere)
+    });
+    if filename {
+        return true;
+    }
+    // Identifier-compound category: a key head joined
+    // by identifier joiners to ordinary alphabetic runs
+    // carrying no key run of their own.
+    let identifier_compound = runs.len() > 1
+        && folded
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && crabby_redact::supplement::supplement_bare_key_word(runs[0])
+        && runs[1..]
+            .iter()
+            .all(|run| run.chars().all(|c| c.is_ascii_alphabetic()))
+        && !runs[1..].iter().any(|run| key_run_anywhere(run));
+    if identifier_compound {
+        return true;
+    }
+    let material: String = runs.concat();
+    if material.chars().any(|c| c.is_ascii_alphabetic())
+        && material.chars().any(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    !key_run_anywhere(&material)
+}
+
+fn shared_supplement_segment(token: &str) -> String {
+    // Fast path: a plain ASCII token carrying only
+    // assignment/path/identifier glyphs has no badge,
+    // backslash, delimiter, or encoded material, so no
+    // gate below can fire (`x=hunterx` floods judge in
+    // the local pipeline alone).
+    if token.is_ascii()
+        && token.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'=' | b':' | b'/' | b'@' | b'-' | b'_' | b'.')
+        })
+    {
+        return token.to_string();
+    }
+    let folded = crabby_redact::supplement::folded_text(token);
+    // A key segment gates only in key position:
+    // material follows it in the token. A credential
+    // word standing as an ordinary assignment value
+    // carries no tail to judge here.
+    let key_segment = {
+        let bytes = folded.as_bytes();
+        let mut i = 0;
+        let mut found = false;
+        while i < bytes.len() {
+            if !bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            if crabby_redact::supplement::supplement_bare_key_word(&folded[start..i])
+                && folded[i..].chars().any(|c| c.is_alphanumeric())
+            {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    // Badge material is a punctuation/symbol glyph
+    // joining material segments, judged by category
+    // on the folded view, so literal, percent-encoded,
+    // and entity spellings of the same glyph gate
+    // alike. The ordinary glyph categories are not
+    // badges: assignment separators, path/userinfo,
+    // query/list delimiters, and identifier joiners.
+    // Colon-like separators are assignment-separator
+    // category, like `:` itself: an ordinary segmented
+    // pair behind one (`y\u{2237}abc`, `alice\u{2f8}smith`)
+    // is the local supplement's pinned benign standing,
+    // not badge material.
+    let badge_material = folded.chars().any(|c| {
+        !c.is_alphanumeric()
+            && !c.is_whitespace()
+            && !colon_like_separator(c)
+            && !matches!(
+                c,
+                '=' | ':' | '/' | '@' | '?' | '&' | ';' | ',' | '|' | '-' | '_' | '.'
+            )
+    });
+    // A backslash chain gates on its joiner category:
+    // a credential tail behind one arms in the shared
+    // judgement, benign path segments stand. A slash
+    // chain is the local supplement's own judgement
+    // (`api/foo` arms, `y:zz/w` stands), and a key
+    // segment joined only by an identifier joiner
+    // (`token-ready`) is ordinary status vocabulary:
+    // the key gate fires only with badge, backslash,
+    // or delimiter material in the token, the residue
+    // joiners the local judgement lacked.
+    let path_chain = folded.contains('\\');
+    let delimiter_material = folded.contains(['&', ';', ',', '|', '?']);
+    if !badge_material && !path_chain && !(key_segment && delimiter_material) {
+        return token.to_string();
+    }
+    if token
+        .chars()
+        .take(crabby_redact::MAX_SCAN_CHARS + 1)
+        .count()
+        > crabby_redact::MAX_SCAN_CHARS
+    {
+        return crabby_redact::REDACTED.to_string();
+    }
+    crabby_redact::supplement::supplement_token(token)
 }
 
 /// Whether `text` carries a secret shape, judged by the
@@ -27726,5 +28093,136 @@ mod remy_mustfix_bundle_tests {
             "{}",
             out.chars().count()
         );
+    }
+
+    #[test]
+    fn firewall_supplement_routes_shared_home() {
+        // Union supplement keys joined by a residue
+        // delimiter and a credential tail behind a
+        // backslash chain arm through the shared home;
+        // benign badge/path/prose neighbours and benign
+        // marker neighbours stand exact in every sink.
+        for shape in [
+            "bindpw-plainsecret&y=2",
+            "psk-plainsecret&y=2",
+            "colleague\\menu\\hunter2",
+            "bindpw-plainsecret",
+            "colleague\u{2605}plainsecret",
+        ] {
+            let out = redact_secret_tokens(shape);
+            assert!(
+                !out.contains("plainsecret") && !out.contains("hunter2"),
+                "{shape} -> {out}"
+            );
+            assert!(contains_secret(shape), "{shape}");
+            assert!(
+                !redact_before_cap(shape, 64).contains("plainsecret"),
+                "{shape}"
+            );
+        }
+        for benign in [
+            "colleague#menu",
+            "theme#dark",
+            "monkey=banana",
+            "theme=dark",
+            "menu today",
+            "path/to/file",
+            "https://host/theme/dark",
+            "/home/user/app",
+            "user@example.com",
+            "theme=dark&y=[redacted]",
+            "--verbose",
+        ] {
+            assert_eq!(redact_secret_tokens(benign), benign, "{benign}");
+        }
+        // Bounded: a gated-token flood judges once per
+        // token and stays linear.
+        let flood = "bindpw-plainsecret&y=2 ".repeat(2_000);
+        let start = std::time::Instant::now();
+        let out = redact_secret_tokens(&flood);
+        assert!(!out.contains("plainsecret"));
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+
+        // Marker flood: thousands of markers in one
+        // token at the capped bound judge iteratively
+        // in every sink, no stack overflow, no quadratic
+        // suffix copying; material behind the flood
+        // still judges.
+        let marker_flood = "[redacted]".repeat(6_553);
+        let start = std::time::Instant::now();
+        // The earlier stages collapse the flood to one
+        // marker; the shared stage judges it iteratively
+        // either way.
+        assert_eq!(redact_secret_tokens(&marker_flood), "[redacted]");
+        assert!(redact_before_cap(&marker_flood, 64).chars().count() <= 4 * 64 + 1024);
+        let behind = format!("{}bindpw-plainsecret&y=2", "[redacted]".repeat(2_000));
+        assert!(!redact_secret_tokens(&behind).contains("plainsecret"));
+        assert!(contains_secret(&behind));
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+
+        // Spaced backslash chain: the tail arms as the
+        // glued twin does, head/intermediate/final
+        // alike, whatever joiner spelling; benign
+        // spaced path/prose neighbours stand exact.
+        for shape in [
+            "colleague \\ menu \\ hunter2",
+            "colleague \\ hunter2",
+            "colleague \\ hunter2 \\ menu",
+            "hunter2 \\ menu \\ today",
+            "colleague %5c menu %5c hunter2",
+            "colleague &#92; menu &#92; hunter2",
+            "colleague \u{ff3c} menu \u{ff3c} hunter2",
+            "colleague \\\\ menu \\\\ hunter2",
+            "colleague \\ menu \\ plainsecret",
+            "colleague \\ menu \\ hunter-2",
+            "password \\ menu",
+            "bindpw \\ menu",
+            // Flagged benign conflicts, armed fail-closed.
+            "colleague \\ menu \\ report2024",
+            "colleague \\ menu \\ secretary",
+        ] {
+            let out = redact_secret_tokens(shape);
+            assert!(
+                !out.contains("hunter2")
+                    && !out.contains("hunter-2")
+                    && !out.contains("plainsecret")
+                    && !out.contains("report2024")
+                    && !out.contains("secretary"),
+                "{shape} -> {out}"
+            );
+            assert!(contains_secret(shape), "{shape}");
+            assert!(!redact_before_cap(shape, 64).contains("hunter2"), "{shape}");
+        }
+        for benign in [
+            "path \\ to \\ file",
+            "colleague \\ menu \\ file.txt",
+            "colleague \\ menu \\ today",
+            "menu \\ today \\ badge",
+        ] {
+            assert_eq!(redact_secret_tokens(benign), benign, "{benign}");
+            assert!(!contains_secret(benign), "{benign}");
+        }
+        // Bounded: a spaced-chain flood stays linear.
+        let flood = "colleague \\ menu \\ hunter2 ".repeat(2_000);
+        let start = std::time::Instant::now();
+        assert!(!redact_secret_tokens(&flood).contains("hunter2"));
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+
+        // Gate-divergence classes the local pipeline
+        // arms first, pinned so a future local change
+        // cannot silently reopen them: non-ASCII badge,
+        // encoded/fullwidth identifier joiners, and
+        // dot/underscore union-key joins.
+        for shape in [
+            "colleague\u{2605}plainsecret",
+            "bindpw%2dplainsecret",
+            "bindpw\u{ff0d}plainsecret",
+            "bindpw.plainsecret",
+            "bindpw_plainsecret",
+        ] {
+            let out = redact_secret_tokens(shape);
+            assert!(!out.contains("plainsecret"), "{shape} -> {out}");
+            assert!(contains_secret(shape), "{shape}");
+        }
     }
 }
