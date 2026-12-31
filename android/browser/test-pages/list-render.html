@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Test: List Render</title>
+<style>
+  body { font-family: sans-serif; margin: 16px; background: #ffffff; color: #111111; }
+  h1 { font-size: 36px; }
+  .expected { font-size: 20px; background: #eef3ff; padding: 12px; }
+  ul { font-size: 34px; }
+  li { margin: 12px 0; }
+  .pass { font-size: 40px; font-weight: bold; color: #0a7a1e; text-align: center; min-height: 56px; }
+</style>
+</head>
+<body>
+<h1>Test: List Render</h1>
+<p class="expected">Expected: no tap needed. On page load, script renders the
+five items below from a JavaScript array. If the list is empty, load-time
+script rendering did not run. The green PASS marker appears after rendering.</p>
+<ul id="items"></ul>
+<div class="pass" id="pass"></div>
+<script>
+(function () {
+  var data = ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo'];
+  var list = document.getElementById('items');
+  for (var i = 0; i < data.length; i++) {
+    var li = document.createElement('li');
+    li.textContent = (i + 1) + '. ' + data[i];
+    list.appendChild(li);
+  }
+  document.getElementById('pass').textContent =
+    'PASS-LIST-RENDER items=' + data.length;
+})();
+</script>
+</body>
+</html>
