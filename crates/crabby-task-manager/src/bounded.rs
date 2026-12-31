@@ -24,7 +24,14 @@
 //!   truncated value never looks complete.
 //! - [`redact_cmdline`] masks credential-shaped argv values
 //!   before a command line is displayed, exported, searched
-//!   or handed to an agent. It is a heuristic, not a proof:
+//!   or handed to an agent. Cmdline-specific shapes (curl
+//!   user, cookie pairs, `sshpass`/`mysql -p`, quoted values)
+//!   judge locally; joined/badge/encoded key spellings, the
+//!   union supplement key set, planted-marker residue and
+//!   segment chains route through the shared supplement
+//!   judgement in `crabby-redact`, gated per token so
+//!   ordinary argv (`--author=ada`, `monkey=banana`, paths,
+//!   prose) stands exact. It is a heuristic, not a proof:
 //!   a secret passed positionally with no recognisable key
 //!   name still shows. The grant/audit gating in `agent.rs`
 //!   remains the primary control; redaction is defence in
@@ -312,6 +319,444 @@ fn redact_semicolon_pairs(token: &str, mask_all: bool) -> String {
         .join(";")
 }
 
+/// Shared supplement marker. Local cmdline shapes keep the
+/// local `•••` marker the agent surface pins; material the
+/// shared judgement arms carries the shared marker, and a
+/// planted shared marker stands as planted.
+const SHARED_MARKER: &str = crabby_redact::REDACTED;
+const LOCAL_MARKER: &str = "•••";
+
+fn folded(token: &str) -> String {
+    crabby_redact::supplement::folded_text(token)
+}
+
+/// Alphanumeric runs of the folded view, with the byte end
+/// of each run in that view.
+fn folded_runs(folded: &str) -> Vec<(usize, &str)> {
+    let bytes = folded.as_bytes();
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        runs.push((i, &folded[start..i]));
+    }
+    runs
+}
+
+/// A supplement-key run with material behind it in the
+/// token (`bindpw-…`, `authenticate=…`, `password★…`): the
+/// union key set the local stage lacked. A key word as an
+/// ordinary assignment value (`q=password`) has no tail
+/// and does not gate.
+fn key_run_with_tail(folded: &str) -> bool {
+    folded_runs(folded).iter().any(|(end, run)| {
+        // Prose words whose only key material is the
+        // `pass` suffix (`compass`, `bypass`) stand, like
+        // the shared prose exceptions (`monkey`, `author`);
+        // a compound qualifier (`dbpass=…`) still gates.
+        !matches!(*run, "compass" | "bypass" | "encompass")
+            && crabby_redact::supplement::supplement_bare_key_word(run)
+            && folded[*end..].chars().any(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+/// Badge material: a punctuation/symbol glyph joining
+/// material, judged on the folded view so literal,
+/// percent-encoded and entity spellings gate alike. The
+/// ordinary categories are not badges: assignment
+/// separators, path/userinfo, query/list delimiters and
+/// identifier joiners, so `monkey=banana`, `--author=ada`
+/// and ordinary paths never gate.
+fn badge_material(folded: &str) -> bool {
+    folded.chars().any(|c| {
+        !c.is_alphanumeric()
+            && !c.is_whitespace()
+            && !matches!(
+                c,
+                '=' | ':' | '/' | '@' | '?' | '&' | ';' | ',' | '|' | '-' | '_' | '.'
+            )
+    })
+}
+
+/// Credential tail category for a segment standing behind
+/// a key, marker or chain joiner: digit-bearing generic
+/// material (`hunter2`, `report2024`), a key-carrying word
+/// (`plainsecret`, `secretary` in chain position, flagged
+/// benign conflict), or structured material the shared
+/// token judgement arms. Ordinary alphabetic segments
+/// (`menu`, `today`, `file.txt`, a username in a path)
+/// stand exact.
+fn credential_tail(segment: &str) -> bool {
+    let folded = folded(segment);
+    let runs = folded_runs(&folded);
+    if runs.is_empty() {
+        return false;
+    }
+    let key_carrying = runs.iter().any(|(_, run)| {
+        crabby_redact::supplement::supplement_bare_key_word(run)
+            || crabby_redact::supplement::SUPPLEMENT_KEYS
+                .iter()
+                .any(|key| run.len() > key.len() && run.starts_with(key))
+    });
+    if key_carrying {
+        return true;
+    }
+    let digit_generic = folded.chars().any(|c| c.is_ascii_digit())
+        && crabby_redact::supplement::generic_credential_value(segment);
+    if digit_generic {
+        return true;
+    }
+    // Structured tail (`hunter2&y=2`, `hunter2#x`, quoted or
+    // encoded spellings): the shared judgement arms it
+    // where its glued twin arms.
+    (badge_material(&folded) || folded.contains(['&', ';', ',', '|']))
+        && crabby_redact::supplement::supplement_token(segment) != segment
+}
+
+/// One segment of a backslash chain, judged in chain
+/// position: a bare key segment arms the segment behind
+/// it, and a credential-category segment arms itself,
+/// head/intermediate/final alike. Ordinary path segments
+/// stand exact (`colleague\menu\today`, `path\to\file`).
+fn chain_segment(segment: &str, prev_bare_key: bool) -> String {
+    if segment.is_empty() {
+        return String::new();
+    }
+    if prev_bare_key || credential_tail(segment) {
+        return SHARED_MARKER.to_string();
+    }
+    shared_token(segment)
+}
+
+fn bare_key_segment(segment: &str) -> bool {
+    let folded = folded(segment);
+    let runs = folded_runs(&folded);
+    runs.len() == 1 && crabby_redact::supplement::supplement_bare_key_word(runs[0].1)
+}
+
+/// Residue items behind a marker inside one token
+/// (`sid=[redacted]&hunter2`, `…,[redacted];y=2`): a bare
+/// credential item arms, a benign assignment item stands
+/// exact, a credential-key assignment judges on its own.
+fn marker_residue(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    let mut rest = segment;
+    while !rest.is_empty() {
+        let (item, sep) = match rest.find(['&', ';', ',', '|']) {
+            Some(i) => (&rest[..i], &rest[i..i + 1]),
+            None => (rest, ""),
+        };
+        if item.is_empty() {
+            // Leading delimiter: the item behind it is the
+            // residue.
+        } else if item.contains('=') || item.contains(':') {
+            out.push_str(&shared_token(item));
+        } else if credential_tail(item) {
+            out.push_str(SHARED_MARKER);
+        } else {
+            out.push_str(item);
+        }
+        out.push_str(sep);
+        rest = &rest[item.len() + sep.len()..];
+    }
+    out
+}
+
+/// Shared supplement judgement for one token, gated so
+/// ordinary argv stands exact. Item lists (`&`/`;`) judge
+/// item by item so benign neighbours behind a credential
+/// value are restored by construction
+/// (`bindpw-plainsecret&y=2`, a connection string, a URL
+/// query); a marker does not shield the material around
+/// it; a backslash chain judges segment by segment.
+fn shared_token(token: &str) -> String {
+    if token.is_empty() {
+        return String::new();
+    }
+    for marker in [SHARED_MARKER, LOCAL_MARKER] {
+        if let Some(idx) = token.find(marker) {
+            let (before, after) = token.split_at(idx);
+            let after = &after[marker.len()..];
+            // Non-marker material either side judges on its
+            // own; a bare credential segment glued to the
+            // marker arms (`[redacted]hunter2`,
+            // `hunter2[redacted]`), benign neighbours stand
+            // (`theme=dark&y=[redacted]`).
+            let before_judged = if !before.is_empty()
+                && !before.contains(['=', ':', '&', ';', ',', '|', '/', '\\'])
+                && credential_tail(before)
+            {
+                SHARED_MARKER.to_string()
+            } else {
+                shared_token(before)
+            };
+            let after_judged = if after.starts_with(['&', ';', ',', '|']) {
+                marker_residue(after)
+            } else if !after.is_empty()
+                && !after.contains(['=', ':', '&', ';', ',', '|', '/', '\\'])
+                && credential_tail(after)
+            {
+                SHARED_MARKER.to_string()
+            } else {
+                shared_token(after)
+            };
+            return format!("{before_judged}{marker}{after_judged}");
+        }
+    }
+    if token.contains("://") {
+        // URL: userinfo and authority judge locally; path
+        // segments behind a bare key segment and query /
+        // fragment items judge here, so a union-key query
+        // item arms without consuming benign parameters.
+        let (scheme, rest) = token.split_once("://").unwrap_or(("", token));
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(authority_end);
+        let mut out = format!("{scheme}://{authority}");
+        let mut rest = tail;
+        if let Some(path) = rest.strip_prefix('/') {
+            let path_end = path.find(['?', '#']).unwrap_or(path.len());
+            let (path, after) = path.split_at(path_end);
+            out.push('/');
+            let mut prev_bare_key = false;
+            for (i, segment) in path.split('/').enumerate() {
+                if i > 0 {
+                    out.push('/');
+                }
+                out.push_str(&chain_segment(segment, prev_bare_key));
+                prev_bare_key = bare_key_segment(segment);
+            }
+            out.push_str(&shared_token(after));
+            rest = "";
+        }
+        if !rest.is_empty() {
+            out.push_str(&shared_token(rest));
+        }
+        return out;
+    }
+    for sep in [';', '&'] {
+        if token.contains(sep) {
+            return token
+                .split(sep)
+                .map(shared_token)
+                .collect::<Vec<_>>()
+                .join(&sep.to_string());
+        }
+    }
+    if token.contains('\\') {
+        let mut prev_bare_key = false;
+        let mut parts = Vec::new();
+        for segment in token.split('\\') {
+            parts.push(chain_segment(segment, prev_bare_key));
+            prev_bare_key = bare_key_segment(segment);
+        }
+        return parts.join("\\");
+    }
+    let folded = folded(token);
+    // A token ending in an auth scheme behind a key
+    // (`Authorization:Bearer`, `--header=Authorization:Bearer`)
+    // awaits its credential as the next token; the local
+    // stage owns that shape and keeps the scheme visible.
+    let runs = folded_runs(&folded);
+    if runs.len() >= 2
+        && is_auth_scheme(runs[runs.len() - 1].1)
+        && runs[..runs.len() - 1]
+            .iter()
+            .any(|(_, run)| crabby_redact::supplement::supplement_bare_key_word(run))
+    {
+        return token.to_string();
+    }
+    if key_run_with_tail(&folded) || badge_material(&folded) {
+        // Bounded: the caller truncates the cmdline to the
+        // display cap before this pass, so a gated token is
+        // at most that long and judges once.
+        return crabby_redact::supplement::supplement_token(token);
+    }
+    token.to_string()
+}
+
+/// A token that is a bare supplement key as a label:
+/// optional flag dashes / quotes / a trailing assignment
+/// separator around one key run (`password`, `--bindpw`,
+/// `bindpw:`, `dbpassword`). Program names whose local
+/// `-p` handling owns the next token (`sshpass`) are not
+/// labels here.
+fn bare_key_label(token: &str) -> bool {
+    let base = token.rsplit('/').next().unwrap_or(token);
+    if matches!(
+        base,
+        "sshpass" | "mysql" | "mariadb" | "mysqldump" | "mariadb-dump" | "mysqladmin"
+    ) {
+        return false;
+    }
+    let folded = folded(token);
+    let runs = folded_runs(&folded);
+    if runs.len() != 1
+        || matches!(runs[0].1, "compass" | "bypass" | "encompass")
+        || !crabby_redact::supplement::supplement_bare_key_word(runs[0].1)
+    {
+        return false;
+    }
+    // Only label decoration around the run: dashes, quotes,
+    // brackets, a trailing assignment separator.
+    folded.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '-' | '_' | '.' | '"' | '\'' | '[' | ']' | '(' | ')' | '=' | ':'
+            )
+    })
+}
+
+/// A joiner atom standing alone between spaced segments
+/// (`colleague \ menu`, `colleague # plainsecret`):
+/// judged by folded category, so literal, percent/entity
+/// and fullwidth spellings of the same glyph join alike.
+/// Ordinary punctuation atoms (`fish & chips`) join only
+/// for the tail judgement, which stands benign segments.
+fn joiner_atom(token: &str) -> bool {
+    let folded = folded(token);
+    !folded.is_empty()
+        && folded.chars().count() <= 2
+        && folded
+            .chars()
+            .all(|c| !c.is_alphanumeric() && !c.is_whitespace())
+        && folded.chars().any(|c| {
+            matches!(
+                c,
+                '\\' | '#' | '★' | '☆' | '&' | '|' | '~' | '^' | '*' | '+'
+            )
+        })
+}
+
+/// Gated shared supplement pass over a bounded cmdline,
+/// preserving whitespace exactly. Token judgement plus
+/// the spaced contexts a token alone cannot see: a bare
+/// key label arms a credential tail behind it, a marker
+/// in credential position arms its continuation, and a
+/// spaced joiner chain judges its segments in chain
+/// position. Each token judges once; the input is already
+/// truncated to the display cap, so floods stay bounded.
+fn shared_supplement_cmdline(bounded: &str) -> String {
+    // (is_whitespace, slice) pieces, whitespace preserved.
+    let mut pieces: Vec<(bool, &str)> = Vec::new();
+    let mut rest = bounded;
+    while !rest.is_empty() {
+        let ws = rest.starts_with(|c: char| c.is_whitespace());
+        let len = rest
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace() != ws)
+            .map_or(rest.len(), |(idx, _)| idx);
+        pieces.push((ws, &rest[..len]));
+        rest = &rest[len..];
+    }
+    let tokens: Vec<usize> = pieces
+        .iter()
+        .enumerate()
+        .filter(|(_, (ws, _))| !ws)
+        .map(|(i, _)| i)
+        .collect();
+    let mut judged: Vec<Option<String>> = vec![None; pieces.len()];
+    let mut arm_next = false;
+    let mut quote_arm: Option<char> = None;
+    for (pos, &idx) in tokens.iter().enumerate() {
+        let token = pieces[idx].1;
+        if let Some(q) = quote_arm {
+            judged[idx] = Some(String::new());
+            if token.ends_with(q) {
+                quote_arm = None;
+            }
+            continue;
+        }
+        let prev_token = pos.checked_sub(1).map(|p| pieces[tokens[p]].1);
+        let next_is_joiner = tokens
+            .get(pos + 1)
+            .is_some_and(|&n| joiner_atom(pieces[n].1));
+        let prev_is_joiner = prev_token.is_some_and(joiner_atom);
+        let prev_prev_bare_key = pos
+            .checked_sub(2)
+            .is_some_and(|p| bare_key_label(pieces[tokens[p]].1));
+        if arm_next && is_auth_scheme(token) {
+            // `Authorization: Bearer <token>`: the scheme
+            // word stands, the credential behind it arms.
+            judged[idx] = Some(token.to_string());
+            continue;
+        }
+        if arm_next {
+            // Continuation behind a key label or a marker
+            // in credential position. A benign assignment
+            // or flag stands; a quoted value arms through
+            // its closing token so no tail fragment leaks.
+            arm_next = false;
+            if !token.contains('=') && (credential_tail(token) || !token.starts_with('-')) {
+                judged[idx] = Some(SHARED_MARKER.to_string());
+                quote_arm = unclosed_quote(token);
+                continue;
+            }
+        }
+        if prev_is_joiner {
+            // Segment behind a spaced joiner, in chain
+            // position.
+            judged[idx] = Some(chain_segment(token, prev_prev_bare_key));
+        } else if next_is_joiner && pos > 0 && prev_token.is_some_and(joiner_atom) {
+            judged[idx] = Some(chain_segment(token, false));
+        } else {
+            judged[idx] = Some(shared_token(token));
+        }
+        if bare_key_label(token) {
+            // Arm only a credential-category tail: an
+            // ordinary topic word behind the label stands
+            // (`password rotation`), a credential tail
+            // arms (`password hunter2`, `--bindpw …`).
+            if let Some(&next) = tokens.get(pos + 1) {
+                // An assignment behind the label judges as
+                // an assignment (`Cookie: session=…`), not
+                // as a bare tail.
+                if !pieces[next].1.contains('=') && credential_tail(pieces[next].1) {
+                    arm_next = true;
+                }
+            }
+        } else if crabby_redact::supplement::supplement_marker_credential(token)
+            || (token.contains(LOCAL_MARKER) && key_run_with_tail(&folded(token)))
+        {
+            arm_next = true;
+        }
+    }
+    let mut out = String::with_capacity(bounded.len());
+    for (i, (ws, piece)) in pieces.iter().enumerate() {
+        if *ws {
+            out.push_str(piece);
+        } else if let Some(judged) = &judged[i] {
+            out.push_str(judged);
+        } else {
+            out.push_str(piece);
+        }
+    }
+    out
+}
+
+/// Mask credential-shaped values in a space-joined command
+/// line: the gated shared supplement pass first (joined /
+/// badge / encoded key spellings, the union key set,
+/// planted-marker residue, segment chains), then the
+/// cmdline-local stage for the shapes it owns (curl user,
+/// cookie pairs, `sshpass`/`mysql -p`, quoted values, URL
+/// userinfo). Benign argv stands exact; benign conflicts
+/// the shared judgement arms fail-closed (a digit-bearing
+/// or key-carrying segment in chain position, an ordinary
+/// badge-joined credential-shaped tail, a bare tail behind
+/// a marker) are pinned in the tests, not excepted.
+pub fn redact_cmdline(cmdline: &str) -> String {
+    let bounded = truncate_chars(cmdline, MAX_CMDLINE_CHARS);
+    redact_cmdline_local(&shared_supplement_cmdline(&bounded))
+}
+
 /// Mask credential-shaped values in a space-joined command
 /// line. Handles `--key=value`, `--key value`, `KEY=value`,
 /// `Key: value` headers (`x-api-key: …`, `Cookie: …`),
@@ -320,7 +765,7 @@ fn redact_semicolon_pairs(token: &str, mask_all: bool) -> String {
 /// query parameters (`?token=…`). The key itself is kept so
 /// the shape of the invocation stays recognisable; only the
 /// value becomes `•••`.
-pub fn redact_cmdline(cmdline: &str) -> String {
+fn redact_cmdline_local(cmdline: &str) -> String {
     // Bound first: callers truncate to this cap anyway, and an
     // injected unbounded cmdline must not make redaction itself
     // allocate without limit. A cut mid-token still masks: the
@@ -877,6 +1322,127 @@ mod tests {
             redact_cmdline("app https://host/x?signature=abc123&page=2"),
             "app https://host/x?signature=•••&page=2"
         );
+    }
+
+    #[test]
+    fn supplement_routes_shared_home_gated() {
+        // Union key set and joined/badge/encoded spellings
+        // the local stage leaked now arm through the shared
+        // supplement judgement; benign assignment neighbours
+        // behind the value stand exact.
+        assert_eq!(
+            redact_cmdline("app bindpw-plainsecret&y=2 run"),
+            "app bindpw-[redacted]&y=2 run"
+        );
+        assert_eq!(
+            redact_cmdline("app --bindpw=hunter2 --authenticate=hunter2 run"),
+            "app --bindpw=[redacted] --authenticate=[redacted] run"
+        );
+        assert_eq!(
+            redact_cmdline("app --bindpw hunter2 run"),
+            "app --bindpw [redacted] run"
+        );
+        assert_eq!(
+            redact_cmdline("app password hunter2 run"),
+            "app password [redacted] run"
+        );
+        assert_eq!(
+            redact_cmdline("app password★hunter2 bindpw%2dplainsecret run"),
+            "app password★[redacted] bindpw%2d[redacted] run"
+        );
+        assert_eq!(
+            redact_cmdline("app https://host/x?bindpw=plainsecret&page=2"),
+            "app https://host/x?bindpw=[redacted]&page=2"
+        );
+        // Segment chains, glued and spaced: credential
+        // segment arms, ordinary path segments stand.
+        assert_eq!(
+            redact_cmdline("app colleague\\menu\\hunter2 run"),
+            "app colleague\\menu\\[redacted] run"
+        );
+        assert_eq!(
+            redact_cmdline("app colleague \\ menu \\ hunter2 run"),
+            "app colleague \\ menu \\ [redacted] run"
+        );
+        assert_eq!(
+            redact_cmdline("app colleague\\menu\\today path\\to\\file"),
+            "app colleague\\menu\\today path\\to\\file"
+        );
+        assert_eq!(
+            redact_cmdline("app path \\ to \\ file"),
+            "app path \\ to \\ file"
+        );
+        // Benign argv stands exact: ordinary assignments,
+        // identifier compounds, badge neighbours, prose.
+        assert_eq!(
+            redact_cmdline("app --author=ada --output=/tmp/x monkey=banana theme=dark menu today"),
+            "app --author=ada --output=/tmp/x monkey=banana theme=dark menu today"
+        );
+        assert_eq!(
+            redact_cmdline("app secret-menu password-reset token-ring colleague#menu fish & chips"),
+            "app secret-menu password-reset token-ring colleague#menu fish & chips"
+        );
+        assert_eq!(
+            redact_cmdline("app api/foo/bar api=endpoint /home/user/app"),
+            "app api/foo/bar api=endpoint /home/user/app"
+        );
+        assert_eq!(
+            redact_cmdline("app password rotation --compass=north"),
+            "app password rotation --compass=north"
+        );
+    }
+
+    #[test]
+    fn supplement_marker_residue_and_benign_conflicts() {
+        // A planted marker does not shield its continuation
+        // or glued residue; benign marker neighbours stand.
+        assert_eq!(
+            redact_cmdline("app sid=[redacted] hunter2 run"),
+            "app sid=[redacted] [redacted] run"
+        );
+        assert_eq!(
+            redact_cmdline("app --token=[redacted] hunter2 run"),
+            "app --token=••• [redacted] run"
+        );
+        assert_eq!(
+            redact_cmdline("app sid=[redacted]&hunter2 theme=dark&y=[redacted]"),
+            "app sid=[redacted]&[redacted] theme=dark&y=[redacted]"
+        );
+        assert_eq!(
+            redact_cmdline("app [redacted]hunter2 hunter2[redacted] run"),
+            "app [redacted][redacted] [redacted][redacted] run"
+        );
+        assert_eq!(
+            redact_cmdline("app sid=[redacted] y=2 --verbose"),
+            "app sid=[redacted] y=2 --verbose"
+        );
+        // Flagged benign conflicts, armed fail-closed in
+        // chain/badge position, not excepted: digit-bearing
+        // and key-carrying chain segments, an ordinary
+        // badge-joined credential-shaped tail.
+        assert_eq!(
+            redact_cmdline("app colleague\\menu\\report2024 colleague\\menu\\secretary"),
+            "app colleague\\menu\\[redacted] colleague\\menu\\[redacted]"
+        );
+        assert_eq!(
+            redact_cmdline("app colleague#plainsecret run"),
+            "app colleague#[redacted] run"
+        );
+        // Bounded: a gated-token / marker flood inside the
+        // display cap judges in bounded time, and a huge
+        // cmdline cannot pull a secret tail into the window.
+        let flood = format!("app {}", "bindpw-plainsecret ".repeat(200));
+        let start = std::time::Instant::now();
+        let out = redact_cmdline(&flood);
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        assert!(!out.contains("plainsecret"));
+        let markers = format!("app {}", "sid=[redacted] ".repeat(200));
+        let out = redact_cmdline(&markers);
+        assert!(out.chars().count() <= MAX_CMDLINE_CHARS + 1);
+        let huge = format!("app {} bindpw-plainsecret", "x".repeat(100_000));
+        let out = redact_cmdline(&huge);
+        assert!(out.chars().count() <= MAX_CMDLINE_CHARS + 1);
+        assert!(!out.contains("plainsecret"));
     }
 
     #[cfg(unix)]
