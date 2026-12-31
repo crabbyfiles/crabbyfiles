@@ -163,6 +163,107 @@ impl Balance {
     }
 }
 
+/// Bounds for caller/enumeration-supplied strings and lists.
+/// Existing chief-pinned semantics parse 20,000 per-app entries,
+/// so caps sit above that; floods past them fail closed with
+/// exact counts disclosed, never silently truncated.
+pub const MAX_ID_CHARS: usize = 128;
+pub const MAX_LABEL_CHARS: usize = 128;
+pub const MAX_CONFIG_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_CONFIG_LINES: usize = 131_072;
+pub const MAX_CONFIG_LINE_BYTES: usize = 8192;
+pub const MAX_PER_APP_ENTRIES: usize = 32_768;
+pub const MAX_MIC_GRANTS: usize = 32_768;
+pub const MAX_ENUMERATED_DEVICES: usize = 1024;
+pub const MAX_VALIDATION_ERRORS: usize = 1024;
+pub const MAX_AUDIT_ENTRIES: usize = 100_000;
+pub const MAX_AUDIT_RETENTION_DAYS: u16 = 3650;
+
+/// Complete Unicode general category Cf (format) ranges, plus
+/// line/paragraph separators: invisible characters that spoof
+/// surrounding text in labels, config files and log lines.
+pub fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}'
+        | '\u{070f}' | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{180e}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+
+fn fnv1a(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Render caller/enumeration text bounded to one line: control
+/// and Cf characters neutralise to spaces, benign text renders
+/// exactly, and shortened/neutralised text carries a
+/// distinction hash of the whole original so distinct hostile
+/// strings never render identically.
+pub fn bounded_render(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut neutralised = false;
+    let mut truncated = false;
+    for c in text.chars() {
+        if out.chars().count() >= max_chars {
+            truncated = true;
+            break;
+        }
+        if c == '\t' {
+            out.push(' ');
+        } else if c.is_control() || is_format_char(c) {
+            neutralised = true;
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    if text.chars().count() > max_chars {
+        truncated = true;
+    }
+    if truncated || neutralised {
+        let keep: String = out.chars().take(max_chars.saturating_sub(18)).collect();
+        format!("{}#{:016x}", keep.trim_end(), fnv1a(text))
+    } else {
+        out
+    }
+}
+
+fn bounded_id(sanitised: String) -> String {
+    if sanitised.chars().count() <= MAX_ID_CHARS {
+        sanitised
+    } else {
+        // Distinct long ids stay distinct: prefix + whole hash.
+        let prefix: String = sanitised.chars().take(MAX_ID_CHARS - 17).collect();
+        format!(
+            "{}-{:016x}",
+            prefix.trim_end_matches('-'),
+            fnv1a(&sanitised)
+        )
+    }
+}
+
+/// A stored id is canonical only if sanitising it is a no-op
+/// (forged pub-field ids with spaces/Cf/overlong are refused).
+pub fn is_canonical_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().count() <= MAX_ID_CHARS && sanitize_id(id) == id
+}
+pub fn is_canonical_app_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().count() <= MAX_ID_CHARS && sanitize_app_id(id) == id
+}
+fn text_refused(text: &str) -> bool {
+    text.trim().is_empty()
+        || text.chars().count() > MAX_LABEL_CHARS
+        || text.chars().any(|c| c.is_control() || is_format_char(c))
+}
+
 /// Sanitise an id for use in config keys: lowercase ASCII letters,
 /// digits, `-`, `_`, `.` are kept (dots separate key segments, so
 /// device/app ids themselves must not contain them and get `-`).
@@ -179,7 +280,7 @@ pub fn sanitize_id(raw: &str) -> String {
     if out.is_empty() {
         "unknown".to_string()
     } else {
-        out
+        bounded_id(out)
     }
 }
 
@@ -199,7 +300,7 @@ pub fn sanitize_app_id(raw: &str) -> String {
     if out.is_empty() {
         "unknown".to_string()
     } else {
-        out
+        bounded_id(out)
     }
 }
 
@@ -349,7 +450,7 @@ impl DeviceKind {
 
 /// One enumerated audio device (from a backend snapshot; devices are
 /// discovered state, not persisted preferences).
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq)]
 pub struct AudioDevice {
     /// Stable backend id (sanitised for config keys), e.g.
     /// `alsa-output-pci-0000-00-1f-3-analog-stereo`.
@@ -395,10 +496,10 @@ impl AudioDevice {
         self.sample_rates_hz.is_empty() || self.sample_rates_hz.contains(&hz)
     }
     pub fn label(&self) -> String {
-        let mut s = if self.name.is_empty() {
-            self.id.clone()
+        let mut s = if self.name.trim().is_empty() {
+            bounded_render(&self.id, MAX_LABEL_CHARS)
         } else {
-            self.name.clone()
+            bounded_render(&self.name, MAX_LABEL_CHARS)
         };
         if self.is_default {
             s.push_str(" (default)");
@@ -406,7 +507,7 @@ impl AudioDevice {
         if !self.available {
             s.push_str(" (unavailable)");
         }
-        if let Some(b) = self.battery_percent {
+        if let Some(b) = self.battery_percent.filter(|b| *b <= 100) {
             s.push_str(&format!(" — battery {b}%"));
         }
         s
@@ -927,7 +1028,7 @@ impl MicAccessMode {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MicPrivacy {
     /// Global mic switch. Turning this *on* always needs explicit
     /// confirmation (human or agent); turning it off never does.
@@ -1071,7 +1172,7 @@ impl LevelMeter {
 // Per-app volume, system sounds, Bluetooth
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PerAppVolume {
     pub app_id: String,
     pub display_name: String,
@@ -1095,7 +1196,7 @@ impl PerAppVolume {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SystemSounds {
     pub enabled: bool,
     /// Relative to master volume.
@@ -1286,7 +1387,7 @@ impl BluetoothAudio {
 // Test sound plan (never plays anything)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TestToneStep {
     pub speaker: String,
     pub frequency_hz: u32,
@@ -1295,7 +1396,7 @@ pub struct TestToneStep {
     pub volume_cap: Volume,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TestSoundPlan {
     pub device_id: Option<String>,
     pub layout: ChannelLayout,
@@ -1378,24 +1479,45 @@ impl TestSoundPlan {
 // Errors
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SoundError {
-    InvalidVolume { field: &'static str, percent: u16 },
+    InvalidVolume {
+        field: &'static str,
+        percent: u16,
+    },
     InvalidBalance(i16),
     InvalidSampleRate(u32),
     InvalidBufferMs(u16),
-    InvalidEqualizerBand { band: usize, db: i8 },
+    InvalidEqualizerBand {
+        band: usize,
+        db: i8,
+    },
     InvalidLowBatteryThreshold(u8),
     DuplicateApp(String),
     UnknownApp(String),
     UnknownDevice(String),
-    WrongDirection { device: String },
+    WrongDirection {
+        device: String,
+    },
     EmptyName(&'static str),
+    InvalidId(&'static str),
+    InvalidText(&'static str),
+    TooManyEntries {
+        field: &'static str,
+        count: usize,
+        max: usize,
+    },
+    TooManyErrors {
+        count: usize,
+    },
     TestSoundNeedsExplicitUserAction,
     InvalidTestFrequency(u32),
     InvalidTestDuration(u32),
     TestVolumeTooLoud(u16),
-    ParseError { line: usize, message: String },
+    ParseError {
+        line: usize,
+        message: String,
+    },
 }
 
 impl fmt::Display for SoundError {
@@ -1424,13 +1546,42 @@ impl fmt::Display for SoundError {
             InvalidLowBatteryThreshold(p) => {
                 write!(f, "low-battery threshold {p}% is outside 0..=100")
             }
-            DuplicateApp(id) => write!(f, "duplicate per-app entry for {id}"),
-            UnknownApp(id) => write!(f, "no per-app sound settings for {id}"),
-            UnknownDevice(id) => write!(f, "unknown audio device {id}"),
+            DuplicateApp(id) => write!(
+                f,
+                "duplicate per-app entry for {}",
+                bounded_render(id, MAX_LABEL_CHARS)
+            ),
+            UnknownApp(id) => write!(
+                f,
+                "no per-app sound settings for {}",
+                bounded_render(id, MAX_LABEL_CHARS)
+            ),
+            UnknownDevice(id) => write!(
+                f,
+                "unknown audio device {}",
+                bounded_render(id, MAX_LABEL_CHARS)
+            ),
             WrongDirection { device } => {
-                write!(f, "device {device} is not usable in that direction")
+                write!(
+                    f,
+                    "device {} is not usable in that direction",
+                    bounded_render(device, MAX_LABEL_CHARS)
+                )
             }
             EmptyName(field) => write!(f, "{field} must not be empty"),
+            InvalidId(field) => write!(f, "{field} id is not canonical or is overlong"),
+            InvalidText(field) => {
+                write!(
+                    f,
+                    "{field} text is empty, overlong, or contains control/format characters"
+                )
+            }
+            TooManyEntries { field, count, max } => {
+                write!(f, "{field} has {count} entries, over the {max} bound")
+            }
+            TooManyErrors { count } => {
+                write!(f, "{count} further validation errors omitted")
+            }
             TestSoundNeedsExplicitUserAction => {
                 write!(f, "a test sound requires an explicit user action")
             }
@@ -1450,7 +1601,11 @@ impl fmt::Display for SoundError {
                 "test tone volume cap {p}% exceeds {}%",
                 TestSoundPlan::MAX_VOLUME_CAP_PERCENT
             ),
-            ParseError { line, message } => write!(f, "line {line}: {message}"),
+            ParseError { line, message } => write!(
+                f,
+                "line {line}: {}",
+                bounded_render(message, MAX_LABEL_CHARS)
+            ),
         }
     }
 }
@@ -1544,7 +1699,7 @@ impl Default for AuditConfig {
 // Top-level settings
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq)]
 pub struct SoundSettings {
     /// Selected output device id; `None` = follow backend default.
     pub output_device_id: Option<String>,
@@ -1722,6 +1877,65 @@ impl SoundSettings {
                 errors.push(SoundError::EmptyName("per-app display name"));
             }
         }
+        for (field, id) in [
+            ("output device", &self.output_device_id),
+            ("input device", &self.input_device_id),
+        ] {
+            if let Some(id) = id {
+                if !is_canonical_id(id) {
+                    errors.push(SoundError::InvalidId(field));
+                }
+            }
+        }
+        if text_refused(&self.system_sounds.theme) {
+            errors.push(SoundError::InvalidText("sound theme"));
+        }
+        if self.per_app.len() > MAX_PER_APP_ENTRIES {
+            errors.push(SoundError::TooManyEntries {
+                field: "per-app",
+                count: self.per_app.len(),
+                max: MAX_PER_APP_ENTRIES,
+            });
+        }
+        if self.mic_privacy.per_app_allowed.len() > MAX_MIC_GRANTS {
+            errors.push(SoundError::TooManyEntries {
+                field: "mic grants",
+                count: self.mic_privacy.per_app_allowed.len(),
+                max: MAX_MIC_GRANTS,
+            });
+        }
+        for app in &self.per_app {
+            if !is_canonical_app_id(&app.app_id) {
+                errors.push(SoundError::InvalidId("per-app"));
+            }
+            if text_refused(&app.display_name) {
+                errors.push(SoundError::InvalidText("per-app display name"));
+            }
+            if let Some(id) = &app.output_device_id {
+                if !is_canonical_id(id) {
+                    errors.push(SoundError::InvalidId("per-app output device"));
+                }
+            }
+        }
+        for id in self.mic_privacy.per_app_allowed.keys() {
+            if !is_canonical_app_id(id) {
+                errors.push(SoundError::InvalidId("mic grant"));
+            }
+        }
+        if self.audit.max_entries == 0 || self.audit.max_entries > MAX_AUDIT_ENTRIES {
+            errors.push(SoundError::TooManyEntries {
+                field: "audit max entries",
+                count: self.audit.max_entries,
+                max: MAX_AUDIT_ENTRIES,
+            });
+        }
+        if self.audit.retention_days > MAX_AUDIT_RETENTION_DAYS {
+            errors.push(SoundError::TooManyEntries {
+                field: "audit retention days",
+                count: usize::from(self.audit.retention_days),
+                max: usize::from(MAX_AUDIT_RETENTION_DAYS),
+            });
+        }
         // Only build the device index when some stored id will
         // actually be checked against it.
         let any_device_check = self.output_device_id.is_some()
@@ -1752,6 +1966,11 @@ impl SoundSettings {
             for app in &self.per_app {
                 check(&app.output_device_id, Direction::Output, &mut errors);
             }
+        }
+        if errors.len() > MAX_VALIDATION_ERRORS {
+            let omitted = errors.len() - (MAX_VALIDATION_ERRORS - 1);
+            errors.truncate(MAX_VALIDATION_ERRORS - 1);
+            errors.push(SoundError::TooManyErrors { count: omitted });
         }
         errors
     }
@@ -1788,7 +2007,7 @@ impl SoundSettings {
                         out.push(format!(
                             "Selected {} device {:?} is currently unavailable; the backend default will be used.",
                             dir.name(),
-                            d.name
+                            bounded_render(&d.name, MAX_LABEL_CHARS)
                         ));
                     }
                     let rate = match dir {
@@ -1803,6 +2022,30 @@ impl SoundSettings {
                         ));
                     }
                 }
+            }
+        }
+        // Duplicate enumerated ids: first wins in validate
+        // (chief-pinned), disclosed here so routing ambiguity
+        // is never silent.
+        {
+            let mut seen = std::collections::HashSet::new();
+            let mut dup = 0usize;
+            for d in devices.iter().take(MAX_ENUMERATED_DEVICES) {
+                if !seen.insert((d.id.as_str(), d.direction.name())) {
+                    dup += 1;
+                }
+            }
+            if dup > 0 {
+                out.push(format!(
+                    "{dup} duplicate enumerated device id(s); the first entry wins routing."
+                ));
+            }
+            if devices.len() > MAX_ENUMERATED_DEVICES {
+                out.push(format!(
+                    "{} enumerated devices over the {} bound are not shown.",
+                    devices.len() - MAX_ENUMERATED_DEVICES,
+                    MAX_ENUMERATED_DEVICES
+                ));
             }
         }
         out
@@ -1855,7 +2098,19 @@ impl SoundSettings {
         if self.system_sounds.theme.trim().is_empty() {
             self.system_sounds.theme = "freedesktop".to_string();
         }
-        self.audit.max_entries = self.audit.max_entries.max(1);
+        self.audit.max_entries = self.audit.max_entries.clamp(1, MAX_AUDIT_ENTRIES);
+        self.audit.retention_days = self.audit.retention_days.min(MAX_AUDIT_RETENTION_DAYS);
+        self.per_app.truncate(MAX_PER_APP_ENTRIES);
+        while self.mic_privacy.per_app_allowed.len() > MAX_MIC_GRANTS {
+            let Some(last) = self.mic_privacy.per_app_allowed.keys().next_back().cloned() else {
+                break;
+            };
+            self.mic_privacy.per_app_allowed.remove(&last);
+        }
+        for app in &mut self.per_app {
+            app.display_name = bounded_render(&app.display_name, MAX_LABEL_CHARS);
+        }
+        self.system_sounds.theme = bounded_render(&self.system_sounds.theme, MAX_LABEL_CHARS);
         self
     }
 }
@@ -1872,12 +2127,52 @@ fn parse_bool(text: &str) -> Option<bool> {
     foundation::text::parse_bool_loose(text)
 }
 
-/// Escape a free-text value for one config line.
+/// Escape a free-text value for one config line. Control and
+/// Cf characters escape as `\\u{...}` so a config file never
+/// carries raw bidi/format spoofing; unescape is a single
+/// left-to-right scan (a literal backslash-n round-trips).
 fn escape_value(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('\n', "\\n")
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() || is_format_char(c) => {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 fn unescape_value(text: &str) -> String {
-    text.replace("\\n", "\n").replace("\\\\", "\\")
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some('u') if chars.peek() == Some(&'{') => {
+                chars.next();
+                let hex: String = chars.by_ref().take_while(|c| *c != '}').collect();
+                if let Some(c) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    out.push(c);
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 impl SoundSettings {
@@ -1889,35 +2184,63 @@ impl SoundSettings {
         let mut push = |key: &str, value: String| {
             out.push_str(&format!("{key}={value}\n"));
         };
+        // Forged/out-of-range fields are refused with a
+        // disclosed comment and omitted (parser default), so
+        // emitted config always re-parses.
+        let mut refused: Vec<&'static str> = Vec::new();
         if let Some(id) = &self.output_device_id {
-            push("output_device", id.clone());
+            if is_canonical_id(id) {
+                push("output_device", id.clone());
+            } else {
+                refused.push("output_device");
+            }
         }
         if let Some(id) = &self.input_device_id {
-            push("input_device", id.clone());
+            if is_canonical_id(id) {
+                push("input_device", id.clone());
+            } else {
+                refused.push("input_device");
+            }
         }
-        push(
-            "master_volume_percent",
-            self.master_volume.percent.to_string(),
-        );
+        if self.master_volume.is_valid(self.allow_overamplification) {
+            push(
+                "master_volume_percent",
+                self.master_volume.percent.to_string(),
+            );
+        } else {
+            refused.push("master_volume_percent");
+        }
         push("muted", bool_str(self.muted).to_string());
         push(
             "allow_overamplification",
             bool_str(self.allow_overamplification).to_string(),
         );
-        push("balance", self.balance.value.to_string());
-        push(
-            "input_volume_percent",
-            self.input_volume.percent.to_string(),
-        );
+        if self.balance.is_valid() {
+            push("balance", self.balance.value.to_string());
+        } else {
+            refused.push("balance");
+        }
+        if self.input_volume.is_valid(false) {
+            push(
+                "input_volume_percent",
+                self.input_volume.percent.to_string(),
+            );
+        } else {
+            refused.push("input_volume_percent");
+        }
         push("input_muted", bool_str(self.input_muted).to_string());
         for (prefix, format) in [
             ("output_format", self.output_format),
             ("input_format", self.input_format),
         ] {
-            push(
-                &format!("{prefix}.sample_rate_hz"),
-                format.sample_rate.hz.to_string(),
-            );
+            if format.sample_rate.is_valid() {
+                push(
+                    &format!("{prefix}.sample_rate_hz"),
+                    format.sample_rate.hz.to_string(),
+                );
+            } else {
+                refused.push("format.sample_rate_hz");
+            }
             push(
                 &format!("{prefix}.sample_format"),
                 format.sample_format.name().to_string(),
@@ -1934,7 +2257,12 @@ impl SoundSettings {
                 &format!("{prefix}.exclusive_mode"),
                 bool_str(format.exclusive_mode).to_string(),
             );
-            push(&format!("{prefix}.buffer_ms"), format.buffer_ms.to_string());
+            if (AudioFormat::MIN_BUFFER_MS..=AudioFormat::MAX_BUFFER_MS).contains(&format.buffer_ms)
+            {
+                push(&format!("{prefix}.buffer_ms"), format.buffer_ms.to_string());
+            } else {
+                refused.push("format.buffer_ms");
+            }
         }
         let e = self.enhancements;
         push("enhancements.spatial", e.spatial.name().to_string());
@@ -1966,15 +2294,19 @@ impl SoundSettings {
             "enhancements.equalizer_enabled",
             bool_str(e.equalizer.enabled).to_string(),
         );
-        push(
-            "enhancements.equalizer_bands_db",
-            e.equalizer
-                .bands_db
-                .iter()
-                .map(|b| b.to_string())
-                .collect::<Vec<_>>()
-                .join(","),
-        );
+        if e.equalizer.is_valid() {
+            push(
+                "enhancements.equalizer_bands_db",
+                e.equalizer
+                    .bands_db
+                    .iter()
+                    .map(|b| b.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        } else {
+            refused.push("enhancements.equalizer_bands_db");
+        }
         let mic = &self.mic_privacy;
         push("mic.enabled", bool_str(mic.microphone_enabled).to_string());
         push("mic.access_mode", mic.access_mode.name().to_string());
@@ -1986,35 +2318,82 @@ impl SoundSettings {
             "mic.capture_start_stop_alert",
             bool_str(mic.capture_start_stop_alert).to_string(),
         );
-        for (i, (app_id, allowed)) in mic.per_app_allowed.iter().enumerate() {
-            push(&format!("micapp.{i}.app_id"), app_id.clone());
+        // Bound the serialised count after refusal filtering:
+        // refused entries never consume slots, excess counts
+        // exactly what was dropped for excess.
+        let mut mic_written = 0usize;
+        let mut mic_excess = 0usize;
+        let mut mic_refused = 0usize;
+        for (app_id, allowed) in mic.per_app_allowed.iter() {
+            if !is_canonical_app_id(app_id) {
+                mic_refused += 1;
+                continue;
+            }
+            if mic_written >= MAX_MIC_GRANTS {
+                mic_excess += 1;
+                continue;
+            }
+            push(&format!("micapp.{mic_written}.app_id"), app_id.clone());
             push(
-                &format!("micapp.{i}.allowed"),
+                &format!("micapp.{mic_written}.allowed"),
                 bool_str(*allowed).to_string(),
             );
+            mic_written += 1;
         }
-        for (i, app) in self.per_app.iter().enumerate() {
-            push(&format!("app.{i}.app_id"), app.app_id.clone());
+        let mut app_written = 0usize;
+        let mut app_excess = 0usize;
+        let mut app_refused = 0usize;
+        let mut seen_apps = std::collections::HashSet::new();
+        for app in self.per_app.iter() {
+            if !is_canonical_app_id(&app.app_id)
+                || text_refused(&app.display_name)
+                || !app.volume.is_valid(false)
+                || app
+                    .output_device_id
+                    .as_ref()
+                    .is_some_and(|id| !is_canonical_id(id))
+                || !seen_apps.insert(app.app_id.as_str())
+            {
+                app_refused += 1;
+                continue;
+            }
+            if app_written >= MAX_PER_APP_ENTRIES {
+                app_excess += 1;
+                continue;
+            }
+            push(&format!("app.{app_written}.app_id"), app.app_id.clone());
             push(
-                &format!("app.{i}.display_name"),
+                &format!("app.{app_written}.display_name"),
                 escape_value(&app.display_name),
             );
             push(
-                &format!("app.{i}.volume_percent"),
+                &format!("app.{app_written}.volume_percent"),
                 app.volume.percent.to_string(),
             );
-            push(&format!("app.{i}.muted"), bool_str(app.muted).to_string());
+            push(
+                &format!("app.{app_written}.muted"),
+                bool_str(app.muted).to_string(),
+            );
             if let Some(id) = &app.output_device_id {
-                push(&format!("app.{i}.output_device"), id.clone());
+                push(&format!("app.{app_written}.output_device"), id.clone());
             }
+            app_written += 1;
         }
         let sys = &self.system_sounds;
         push("system_sounds.enabled", bool_str(sys.enabled).to_string());
-        push(
-            "system_sounds.volume_percent",
-            sys.volume.percent.to_string(),
-        );
-        push("system_sounds.theme", escape_value(&sys.theme));
+        if sys.volume.is_valid(false) {
+            push(
+                "system_sounds.volume_percent",
+                sys.volume.percent.to_string(),
+            );
+        } else {
+            refused.push("system_sounds.volume_percent");
+        }
+        if text_refused(&sys.theme) {
+            refused.push("system_sounds.theme");
+        } else {
+            push("system_sounds.theme", escape_value(&sys.theme));
+        }
         push(
             "system_sounds.alert_sound",
             sys.alert_sound.name().to_string(),
@@ -2037,10 +2416,14 @@ impl SoundSettings {
             "bluetooth.auto_switch_on_connect",
             bool_str(bt.auto_switch_on_connect).to_string(),
         );
-        push(
-            "bluetooth.low_battery_alert_percent",
-            bt.low_battery_alert_percent.to_string(),
-        );
+        if bt.low_battery_alert_percent <= 100 {
+            push(
+                "bluetooth.low_battery_alert_percent",
+                bt.low_battery_alert_percent.to_string(),
+            );
+        } else {
+            refused.push("bluetooth.low_battery_alert_percent");
+        }
         push("bluetooth.multipoint", bool_str(bt.multipoint).to_string());
         push("agent.enabled", bool_str(self.agent.enabled).to_string());
         push(
@@ -2060,11 +2443,19 @@ impl SoundSettings {
             bool_str(self.agent.require_confirmation_for_mutations).to_string(),
         );
         push("audit.enabled", bool_str(self.audit.enabled).to_string());
-        push("audit.max_entries", self.audit.max_entries.to_string());
-        push(
-            "audit.retention_days",
-            self.audit.retention_days.to_string(),
-        );
+        if self.audit.max_entries >= 1 && self.audit.max_entries <= MAX_AUDIT_ENTRIES {
+            push("audit.max_entries", self.audit.max_entries.to_string());
+        } else {
+            refused.push("audit.max_entries");
+        }
+        if self.audit.retention_days <= MAX_AUDIT_RETENTION_DAYS {
+            push(
+                "audit.retention_days",
+                self.audit.retention_days.to_string(),
+            );
+        } else {
+            refused.push("audit.retention_days");
+        }
         push(
             "audit.include_denied",
             bool_str(self.audit.include_denied).to_string(),
@@ -2077,6 +2468,23 @@ impl SoundSettings {
             "audit.redact_targets",
             bool_str(self.audit.redact_targets).to_string(),
         );
+        for field in refused {
+            out.push_str(&format!("# refused forged/out-of-range field: {field}\n"));
+        }
+        if mic_refused > 0 {
+            out.push_str(&format!("# refused {mic_refused} mic grant(s)\n"));
+        }
+        if mic_excess > 0 {
+            out.push_str(&format!("# refused {mic_excess} excess mic grant(s)\n"));
+        }
+        if app_refused > 0 {
+            out.push_str(&format!("# refused {app_refused} per-app entrie(s)\n"));
+        }
+        if app_excess > 0 {
+            out.push_str(&format!(
+                "# refused {app_excess} excess per-app entrie(s)\n"
+            ));
+        }
         out
     }
 
@@ -2084,6 +2492,12 @@ impl SoundSettings {
     /// collected and returned; nothing is silently dropped. Result
     /// is validated (without device enumeration) before returning.
     pub fn from_config_text(text: &str) -> Result<SoundSettings, Vec<SoundError>> {
+        if text.len() > MAX_CONFIG_BYTES {
+            return Err(vec![SoundError::ParseError {
+                line: 0,
+                message: format!("config over {MAX_CONFIG_BYTES} byte bound"),
+            }]);
+        }
         let mut s = SoundSettings::default();
         let mut errors: Vec<SoundError> = Vec::new();
         // Seen-set: a 1 MiB state file holds ~50k indexed
@@ -2097,6 +2511,20 @@ impl SoundSettings {
 
         for (idx, raw) in text.lines().enumerate() {
             let line = idx + 1;
+            if idx >= MAX_CONFIG_LINES {
+                errors.push(SoundError::ParseError {
+                    line,
+                    message: format!("config over {MAX_CONFIG_LINES} line bound"),
+                });
+                break;
+            }
+            if raw.len() > MAX_CONFIG_LINE_BYTES {
+                errors.push(SoundError::ParseError {
+                    line,
+                    message: format!("line over {MAX_CONFIG_LINE_BYTES} byte bound"),
+                });
+                continue;
+            }
             let trimmed = raw.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
@@ -2153,8 +2581,8 @@ impl SoundSettings {
                     "app_id" => entry.app_id = sanitize_app_id(&value),
                     "display_name" => entry.display_name = unescape_value(&value),
                     "volume_percent" => match num(&value) {
-                        Some(n) => entry.volume.percent = n.clamp(0, 1000) as u16,
-                        None => err("expected a number"),
+                        Some(n) if n >= 0 => entry.volume.percent = n.clamp(0, 1000) as u16,
+                        _ => err("expected a non-negative number"),
                     },
                     "muted" => match boolean(&value) {
                         Some(b) => entry.muted = b,
@@ -2187,8 +2615,8 @@ impl SoundSettings {
             macro_rules! set_num {
                 ($target:expr, $max:expr) => {
                     match num(&value) {
-                        Some(n) => $target = n.clamp(0, $max) as _,
-                        None => err("expected a number"),
+                        Some(n) if n >= 0 => $target = n.clamp(0, $max) as _,
+                        _ => err("expected a non-negative number"),
                     }
                 };
             }
@@ -2269,11 +2697,12 @@ impl SoundSettings {
                     set_bool!(s.enhancements.equalizer.enabled)
                 }
                 "enhancements.equalizer_bands_db" => {
-                    let bands: Vec<i64> = value
+                    let parsed: Vec<Option<i64>> = value
                         .split(',')
-                        .filter_map(|p| p.trim().parse::<i64>().ok())
+                        .map(|p| p.trim().parse::<i64>().ok())
                         .collect();
-                    if bands.len() != 10 {
+                    let bands: Vec<i64> = parsed.iter().flatten().copied().collect();
+                    if bands.len() != 10 || parsed.iter().any(Option::is_none) {
                         err("expected 10 comma-separated equalizer bands");
                     } else {
                         for (i, b) in bands.iter().enumerate() {
@@ -2370,6 +2799,11 @@ impl SoundSettings {
             }
         }
         errors.extend(s.validate(&[]));
+        if errors.len() > MAX_VALIDATION_ERRORS {
+            let omitted = errors.len() - (MAX_VALIDATION_ERRORS - 1);
+            errors.truncate(MAX_VALIDATION_ERRORS - 1);
+            errors.push(SoundError::TooManyErrors { count: omitted });
+        }
         if errors.is_empty() {
             Ok(s)
         } else {
@@ -2382,7 +2816,7 @@ impl SoundSettings {
 // Linux readout: /proc/asound, /sys/class/sound, tool detection + parsing
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AlsaCard {
     pub index: u32,
     /// Short id from `/proc/asound/cards`, e.g. `PCH`.
@@ -2446,7 +2880,7 @@ pub fn parse_asound_cards(text: &str) -> Vec<AlsaCard> {
     cards
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AlsaPcmDevice {
     pub card: u32,
     pub device: u32,
@@ -2665,7 +3099,7 @@ pub fn recommended_readonly_commands(tools: AudioTools) -> Vec<&'static str> {
 }
 
 /// One parsed sink/source/stream volume reading.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq)]
 pub struct VolumeReading {
     pub name: String,
     pub description: Option<String>,
@@ -2678,7 +3112,7 @@ pub struct VolumeReading {
 }
 
 /// Parse `pactl info` key lines (default sink/source, server name).
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct PactlInfo {
     pub server_name: Option<String>,
     pub default_sink: Option<String>,
@@ -3067,7 +3501,7 @@ pub fn parse_aplay_list(text: &str, direction: Direction) -> Vec<AlsaPcmDevice> 
 }
 
 /// Everything the Linux readout could honestly determine.
-#[derive(Clone, PartialEq, Debug, Default)]
+#[derive(Clone, PartialEq, Default)]
 pub struct SoundSnapshot {
     pub cards: Vec<AlsaCard>,
     pub pcm_devices: Vec<AlsaPcmDevice>,
@@ -3412,7 +3846,7 @@ pub enum RowKind {
     Link,
 }
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq)]
 pub struct Row {
     pub id: String,
     pub page: Page,
@@ -3457,10 +3891,12 @@ impl SoundSettings {
         let mut rows = Vec::new();
         let outputs: Vec<&AudioDevice> = devices
             .iter()
+            .take(MAX_ENUMERATED_DEVICES)
             .filter(|d| d.direction == Direction::Output)
             .collect();
         let inputs: Vec<&AudioDevice> = devices
             .iter()
+            .take(MAX_ENUMERATED_DEVICES)
             .filter(|d| d.direction == Direction::Input)
             .collect();
         let selected_label = |id: &Option<String>, list: &[&AudioDevice]| -> String {
@@ -3469,11 +3905,21 @@ impl SoundSettings {
                     .iter()
                     .find(|d| &d.id == id)
                     .map(|d| d.label())
-                    .unwrap_or_else(|| format!("{id} (not currently enumerated)")),
+                    .unwrap_or_else(|| {
+                        format!(
+                            "{} (not currently enumerated)",
+                            bounded_render(id, MAX_LABEL_CHARS)
+                        )
+                    }),
                 None => list
                     .iter()
                     .find(|d| d.is_default)
-                    .map(|d| format!("{} (system default)", d.name))
+                    .map(|d| {
+                        format!(
+                            "{} (system default)",
+                            bounded_render(&d.name, MAX_LABEL_CHARS)
+                        )
+                    })
                     .unwrap_or_else(|| "System default".to_string()),
             }
         };
@@ -3558,8 +4004,11 @@ impl SoundSettings {
         for device in &outputs {
             rows.push(row(
                 Page::Output,
-                &format!("sound.output_device.{}", device.id),
-                &device.name,
+                &format!(
+                    "sound.output_device.{}",
+                    bounded_render(&device.id, MAX_ID_CHARS)
+                ),
+                &bounded_render(&device.name, MAX_LABEL_CHARS),
                 device.kind.label(),
                 RowKind::Choice,
                 device.label(),
@@ -3944,7 +4393,7 @@ impl Actor {
 /// "play this file", or raw-config escape hatch; the only sound an
 /// action can even *describe* is a capped test-tone plan, and only
 /// with an explicit user action plus confirmation.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq)]
 pub enum AgentAction {
     ListDevices,
     GetSettings,
@@ -3985,6 +4434,11 @@ pub enum AgentAction {
     SetPerAppMuted {
         app_id: String,
         muted: bool,
+    },
+    /// Route one app to an output device (`None` = follow master).
+    SetPerAppOutputDevice {
+        app_id: String,
+        device_id: Option<String>,
     },
     RemovePerApp {
         app_id: String,
@@ -4092,6 +4546,7 @@ impl AgentAction {
             SetInputMuted { .. } => "Mute/unmute microphone input",
             SetPerAppVolume { .. } => "Set per-app volume",
             SetPerAppMuted { .. } => "Mute/unmute an app",
+            SetPerAppOutputDevice { .. } => "Route an app to an output device",
             RemovePerApp { .. } => "Remove per-app volume",
             SetFormat { .. } => "Set sample format",
             SetSpatial { .. } => "Set spatial sound",
@@ -4162,6 +4617,16 @@ impl AgentAction {
             }
             PlanTestSound { .. } | ResetSection { .. } | ResetAll | ImportConfig { .. } => true,
             SetMasterVolume { percent } => *percent > 90,
+            // Step/unmute must not bypass the hearing-risk gate.
+            StepMasterVolume { delta } => {
+                current
+                    .master_volume
+                    .stepped(*delta, current.allow_overamplification)
+                    .percent
+                    > 90
+                    && current.master_volume.percent <= 90
+            }
+            SetMuted { muted: false } => current.muted && current.master_volume.percent > 90,
             SetAllowOveramplification { allowed: true } => true,
             _ => false,
         }
@@ -4172,6 +4637,7 @@ impl AgentAction {
             SetOutputDevice { device_id } | SetInputDevice { device_id } => device_id.clone(),
             SetPerAppVolume { app_id, .. }
             | SetPerAppMuted { app_id, .. }
+            | SetPerAppOutputDevice { app_id, .. }
             | RemovePerApp { app_id }
             | SetAppMicPermission { app_id, .. } => Some(app_id.clone()),
             _ => None,
@@ -4179,7 +4645,7 @@ impl AgentAction {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ActionError {
     AgentsDisabled,
     PermissionDenied {
@@ -4204,18 +4670,20 @@ impl fmt::Display for ActionError {
                 needed.label(),
                 have.label()
             ),
-            ActionError::NotPermitted(m) => write!(f, "not permitted: {m}"),
+            ActionError::NotPermitted(m) => {
+                write!(f, "not permitted: {}", bounded_render(m, MAX_LABEL_CHARS))
+            }
             ActionError::ConfirmationRequired(label) => {
                 write!(f, "{label} requires explicit confirmation")
             }
-            ActionError::NotFound(m) => write!(f, "{m}"),
-            ActionError::Invalid(m) => write!(f, "invalid: {m}"),
+            ActionError::NotFound(m) => write!(f, "{}", bounded_render(m, MAX_LABEL_CHARS)),
+            ActionError::Invalid(m) => write!(f, "invalid: {}", bounded_render(m, MAX_LABEL_CHARS)),
         }
     }
 }
 impl std::error::Error for ActionError {}
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq)]
 pub struct ActionOutcome {
     pub action_label: &'static str,
     pub message: String,
@@ -4248,7 +4716,7 @@ impl AuditOutcome {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuditEntry {
     pub seq: u64,
     pub at_unix: i64,
@@ -4269,16 +4737,18 @@ impl AuditEntry {
             self.actor.label(),
             self.permission.label(),
             self.outcome.label(),
-            self.action_label,
-            self.target,
-            self.detail
+            bounded_render(self.action_label, MAX_LABEL_CHARS),
+            self.target
+                .as_ref()
+                .map(|t| bounded_render(t, MAX_LABEL_CHARS)),
+            bounded_render(&self.detail, MAX_LABEL_CHARS)
         )
     }
 }
 
 /// Append-only audit log bounded by [`AuditConfig`]. There is
 /// deliberately no agent action that clears or edits it.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AuditLog {
     entries: Vec<AuditEntry>,
     next_seq: u64,
@@ -4328,9 +4798,10 @@ impl AuditLog {
             if config.redact_targets {
                 "[redacted]".to_string()
             } else {
-                t
+                bounded_render(&t, MAX_LABEL_CHARS)
             }
         });
+        let detail = bounded_render(&detail, MAX_LABEL_CHARS);
         let seq = self.next_seq;
         self.next_seq += 1;
         self.entries.push(AuditEntry {
@@ -4343,7 +4814,7 @@ impl AuditLog {
             outcome,
             detail,
         });
-        let max = config.max_entries.max(1);
+        let max = config.max_entries.clamp(1, MAX_AUDIT_ENTRIES);
         while self.entries.len() > max {
             self.entries.remove(0);
         }
@@ -4484,13 +4955,26 @@ fn apply(
     use AgentAction::*;
     match action {
         ListDevices => Ok(outcome(format!(
-            "{} device(s): {}",
+            "{} device(s): {}{}",
             devices.len(),
             devices
                 .iter()
-                .map(|d| format!("{} [{}]", d.name, d.direction.name()))
+                .take(MAX_ENUMERATED_DEVICES)
+                .map(|d| format!(
+                    "{} [{}]",
+                    bounded_render(&d.name, MAX_LABEL_CHARS),
+                    d.direction.name()
+                ))
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            if devices.len() > MAX_ENUMERATED_DEVICES {
+                format!(
+                    ", and {} more over the enumeration bound",
+                    devices.len() - MAX_ENUMERATED_DEVICES
+                )
+            } else {
+                String::new()
+            }
         ))),
         GetSettings => Ok(outcome(format!(
             "master {}{}, input {}, balance {}, {} per-app entr(ies), microphone {}",
@@ -4551,12 +5035,23 @@ fn apply(
         }
         SetOutputDevice { device_id } => {
             settings.output_device_id = device_id.as_ref().map(|d| sanitize_id(d));
+            let unavailable = settings.output_device_id.as_ref().is_some_and(|id| {
+                devices
+                    .iter()
+                    .find(|d| &d.id == id && d.direction == Direction::Output)
+                    .is_some_and(|d| !d.available)
+            });
             Ok(outcome(format!(
-                "output device {}",
+                "output device {}{}",
                 settings
                     .output_device_id
                     .as_deref()
-                    .unwrap_or("system default")
+                    .unwrap_or("system default"),
+                if unavailable {
+                    " (stored; unavailable, backend default until it returns)"
+                } else {
+                    ""
+                }
             )))
         }
         SetInputDevice { device_id } => {
@@ -4619,6 +5114,21 @@ fn apply(
                 "{} {}",
                 app.app_id,
                 if *muted { "muted" } else { "unmuted" }
+            )))
+        }
+        SetPerAppOutputDevice { app_id, device_id } => {
+            let route = device_id.as_ref().map(|d| sanitize_id(d));
+            let app = settings.per_app_mut(app_id).ok_or_else(|| {
+                ActionError::NotFound(format!(
+                    "no per-app entry for {}",
+                    bounded_render(app_id, MAX_LABEL_CHARS)
+                ))
+            })?;
+            app.output_device_id = route.clone();
+            Ok(outcome(format!(
+                "{} routed to {}",
+                app.app_id,
+                route.as_deref().unwrap_or("master output")
             )))
         }
         RemovePerApp { app_id } => {
@@ -4792,6 +5302,270 @@ fn apply(
 }
 
 // ---------------------------------------------------------------------------
+// Bounded Debug: no type in this file is an unbounded log/UI sink.
+// Caller/enumeration strings render through bounded_render with
+// distinction hash; lists cap rendered entries with exact length.
+// ---------------------------------------------------------------------------
+
+struct Bounded<'a>(&'a str);
+impl fmt::Debug for Bounded<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", bounded_render(self.0, MAX_LABEL_CHARS))
+    }
+}
+fn bounded_opt(v: &Option<String>) -> Option<String> {
+    v.as_ref().map(|s| bounded_render(s, MAX_LABEL_CHARS))
+}
+
+impl fmt::Debug for AudioDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AudioDevice")
+            .field("id", &Bounded(&self.id))
+            .field("name", &Bounded(&self.name))
+            .field("description", &bounded_opt(&self.description))
+            .field("kind", &self.kind)
+            .field("direction", &self.direction)
+            .field("available", &self.available)
+            .field("is_default", &self.is_default)
+            .field("channels", &self.channels)
+            .field("sample_rates_hz_len", &self.sample_rates_hz.len())
+            .field("battery_percent", &self.battery_percent)
+            .field(
+                "bluetooth_address",
+                &self.bluetooth_address.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+impl fmt::Debug for MicPrivacy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let grants: Vec<(String, bool)> = self
+            .per_app_allowed
+            .iter()
+            .take(16)
+            .map(|(k, v)| (bounded_render(k, MAX_LABEL_CHARS), *v))
+            .collect();
+        f.debug_struct("MicPrivacy")
+            .field("microphone_enabled", &self.microphone_enabled)
+            .field("access_mode", &self.access_mode)
+            .field("show_capture_indicator", &self.show_capture_indicator)
+            .field("capture_start_stop_alert", &self.capture_start_stop_alert)
+            .field("per_app_allowed", &grants)
+            .field("per_app_allowed_len", &self.per_app_allowed.len())
+            .finish()
+    }
+}
+impl fmt::Debug for PerAppVolume {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PerAppVolume")
+            .field("app_id", &Bounded(&self.app_id))
+            .field("display_name", &Bounded(&self.display_name))
+            .field("volume", &self.volume)
+            .field("muted", &self.muted)
+            .field("output_device_id", &bounded_opt(&self.output_device_id))
+            .finish()
+    }
+}
+impl fmt::Debug for SystemSounds {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SystemSounds")
+            .field("enabled", &self.enabled)
+            .field("volume", &self.volume)
+            .field("theme", &Bounded(&self.theme))
+            .field("alert_sound", &self.alert_sound)
+            .field("mono_audio", &self.mono_audio)
+            .field("visual_alerts", &self.visual_alerts)
+            .finish()
+    }
+}
+impl fmt::Debug for TestToneStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestToneStep")
+            .field("speaker", &Bounded(&self.speaker))
+            .field("frequency_hz", &self.frequency_hz)
+            .field("duration_ms", &self.duration_ms)
+            .field("volume_cap", &self.volume_cap)
+            .finish()
+    }
+}
+impl fmt::Debug for TestSoundPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestSoundPlan")
+            .field("device_id", &bounded_opt(&self.device_id))
+            .field("layout", &self.layout)
+            .field("steps", &self.steps.iter().take(16).collect::<Vec<_>>())
+            .field("steps_len", &self.steps.len())
+            .field("total_duration_ms", &self.total_duration_ms)
+            .finish()
+    }
+}
+impl fmt::Debug for SoundError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Display is already bounded; Debug delegates to it.
+        write!(f, "SoundError({self})")
+    }
+}
+impl fmt::Debug for SoundSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SoundSettings")
+            .field("output_device_id", &bounded_opt(&self.output_device_id))
+            .field("input_device_id", &bounded_opt(&self.input_device_id))
+            .field("master_volume", &self.master_volume)
+            .field("muted", &self.muted)
+            .field("allow_overamplification", &self.allow_overamplification)
+            .field("balance", &self.balance)
+            .field("input_volume", &self.input_volume)
+            .field("input_muted", &self.input_muted)
+            .field("output_format", &self.output_format)
+            .field("input_format", &self.input_format)
+            .field("enhancements", &self.enhancements)
+            .field("mic_privacy", &self.mic_privacy)
+            .field("per_app", &self.per_app.iter().take(16).collect::<Vec<_>>())
+            .field("per_app_len", &self.per_app.len())
+            .field("system_sounds", &self.system_sounds)
+            .field("bluetooth", &self.bluetooth)
+            .field("agent", &self.agent)
+            .field("audit", &self.audit)
+            .finish()
+    }
+}
+impl fmt::Debug for AlsaCard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlsaCard")
+            .field("index", &self.index)
+            .field("id", &Bounded(&self.id))
+            .field("driver", &Bounded(&self.driver))
+            .field("long_name", &Bounded(&self.long_name))
+            .finish()
+    }
+}
+impl fmt::Debug for AlsaPcmDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlsaPcmDevice")
+            .field("card", &self.card)
+            .field("device", &self.device)
+            .field("direction", &self.direction)
+            .field("name", &Bounded(&self.name))
+            .finish()
+    }
+}
+impl fmt::Debug for VolumeReading {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VolumeReading")
+            .field("name", &Bounded(&self.name))
+            .field("description", &bounded_opt(&self.description))
+            .field("direction", &self.direction)
+            .field("volume", &self.volume)
+            .field("muted", &self.muted)
+            .field("is_default", &self.is_default)
+            .field("sample_rate_hz", &self.sample_rate_hz)
+            .field("channels", &self.channels)
+            .finish()
+    }
+}
+impl fmt::Debug for PactlInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PactlInfo")
+            .field("server_name", &bounded_opt(&self.server_name))
+            .field("default_sink", &bounded_opt(&self.default_sink))
+            .field("default_source", &bounded_opt(&self.default_source))
+            .finish()
+    }
+}
+impl fmt::Debug for SoundSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SoundSnapshot")
+            .field("cards", &self.cards.iter().take(16).collect::<Vec<_>>())
+            .field("cards_len", &self.cards.len())
+            .field(
+                "pcm_devices",
+                &self.pcm_devices.iter().take(16).collect::<Vec<_>>(),
+            )
+            .field("pcm_devices_len", &self.pcm_devices.len())
+            .field("sys_pcm_entries_len", &self.sys_pcm_entries.len())
+            .field("tools", &self.tools)
+            .field(
+                "unavailable_reasons",
+                &self
+                    .unavailable_reasons
+                    .iter()
+                    .take(16)
+                    .map(|r| bounded_render(r, MAX_LABEL_CHARS))
+                    .collect::<Vec<_>>(),
+            )
+            .field("unavailable_reasons_len", &self.unavailable_reasons.len())
+            .finish()
+    }
+}
+impl fmt::Debug for Row {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Row")
+            .field("id", &Bounded(&self.id))
+            .field("page", &self.page)
+            .field("label", &Bounded(&self.label))
+            .field("desc", &Bounded(&self.desc))
+            .field("kind", &self.kind)
+            .field("value_label", &Bounded(&self.value_label))
+            .field("support", &self.support)
+            .finish()
+    }
+}
+impl fmt::Debug for AgentAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Label plus bounded target; payloads (import text,
+        // display names) never render raw.
+        f.debug_struct("AgentAction")
+            .field("label", &self.label())
+            .field(
+                "target",
+                &self.target().map(|t| bounded_render(&t, MAX_LABEL_CHARS)),
+            )
+            .finish()
+    }
+}
+impl fmt::Debug for ActionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ActionError({self})")
+    }
+}
+impl fmt::Debug for ActionOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActionOutcome")
+            .field("action_label", &self.action_label)
+            .field("message", &Bounded(&self.message))
+            .field(
+                "config_text_len",
+                &self.config_text.as_ref().map(|t| t.len()),
+            )
+            .field("test_plan", &self.test_plan)
+            .finish()
+    }
+}
+impl fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("seq", &self.seq)
+            .field("at_unix", &self.at_unix)
+            .field("actor", &self.actor)
+            .field("permission", &self.permission)
+            .field("action_label", &Bounded(self.action_label))
+            .field("target", &bounded_opt(&self.target))
+            .field("outcome", &self.outcome)
+            .field("detail", &Bounded(&self.detail))
+            .finish()
+    }
+}
+impl fmt::Debug for AuditLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuditLog")
+            .field("entries", &self.entries.iter().take(16).collect::<Vec<_>>())
+            .field("entries_len", &self.entries.len())
+            .field("next_seq", &self.next_seq)
+            .finish()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -4815,7 +5589,7 @@ pub enum ExecStatus {
     Refused,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExecOutcome {
     pub status: ExecStatus,
     pub message: String,
@@ -4832,6 +5606,22 @@ impl ExecOutcome {
     }
     pub fn applied(&self) -> bool {
         self.status == ExecStatus::Applied
+    }
+}
+impl fmt::Debug for ExecOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let attempted: Vec<Vec<String>> = self
+            .attempted
+            .iter()
+            .take(8)
+            .map(|argv| argv.iter().take(8).map(|a| bounded_render(a, 64)).collect())
+            .collect();
+        f.debug_struct("ExecOutcome")
+            .field("status", &self.status)
+            .field("message", &Bounded(&self.message))
+            .field("attempted", &attempted)
+            .field("attempted_len", &self.attempted.len())
+            .finish()
     }
 }
 
@@ -7560,5 +8350,115 @@ mod chief1011_tests {
         // No stored ids: devices are not consulted at all.
         let s = SoundSettings::default();
         assert!(s.validate(&in_first).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod sound_route_bounded_tests {
+    use super::*;
+
+    #[test]
+    fn settings_sound_volume_device_route_bounded_integrity() {
+        // Cf/control labels neutralise bounded with distinction.
+        let hostile = format!("DELL\u{202e}{}EVIL", "x".repeat(100_000));
+        let mut dev = AudioDevice::new("usb-1", &hostile, Direction::Output);
+        dev.battery_percent = Some(250);
+        let label = dev.label();
+        assert!(label.len() < 200 && !label.contains('\u{202e}'), "{label}");
+        assert!(!label.contains("battery"), "forged battery: {label}");
+        assert!(format!("{dev:?}").len() < 1000);
+        assert!(is_format_char('\u{206a}') && is_format_char('\u{e0041}'));
+        assert!(!is_format_char('a'));
+        // Long ids distinct after bounding.
+        assert_ne!(
+            sanitize_id(&format!("{}a", "d".repeat(200))),
+            sanitize_id(&format!("{}b", "d".repeat(200)))
+        );
+        // Escape round-trips literal backslash-n and Cf, no raw Cf.
+        let mut s = SoundSettings::default();
+        s.per_app
+            .push(PerAppVolume::new("org.example.app", "A\\nB"));
+        let text = s.to_config_text();
+        let back = SoundSettings::from_config_text(&text).unwrap();
+        assert_eq!(back.per_app[0].display_name, "A\\nB");
+        // Forged fields refused in serializer, emitted re-parses.
+        let mut forged = SoundSettings::default();
+        forged.master_volume.percent = 999;
+        forged.balance.value = 999;
+        forged.output_device_id = Some("bad id\u{202e}".into());
+        forged.system_sounds.theme = "x\u{202e}y".into();
+        let text = forged.to_config_text();
+        assert!(!text.contains('\u{202e}'), "{text}");
+        assert!(text.contains("# refused"), "{text}");
+        SoundSettings::from_config_text(&text).unwrap();
+        assert!(!forged.validate(&[]).is_empty());
+        // Parser bounds + negative/junk refusal.
+        assert!(SoundSettings::from_config_text(&"x".repeat(MAX_CONFIG_BYTES + 1)).is_err());
+        assert!(SoundSettings::from_config_text("master_volume_percent=-5\n").is_err());
+        assert!(SoundSettings::from_config_text(
+            "enhancements.equalizer_bands_db=1,2,junk,4,5,6,7,8,9,10\n"
+        )
+        .is_err());
+        // Hearing-risk gate: step and unmute cannot bypass.
+        let mut s = SoundSettings::default();
+        s.master_volume.percent = 80;
+        assert!(AgentAction::StepMasterVolume { delta: 20 }.always_needs_confirmation(&s));
+        s.master_volume.percent = 95;
+        s.muted = true;
+        assert!(AgentAction::SetMuted { muted: false }.always_needs_confirmation(&s));
+        // Per-app route transition + wrong-direction rollback.
+        let devices = [
+            AudioDevice::new("speakers-1", "Speakers", Direction::Output),
+            AudioDevice::new("mic-1", "Mic", Direction::Input),
+        ];
+        let mut s = SoundSettings::default();
+        s.per_app.push(PerAppVolume::new("org.example.app", "App"));
+        let mut audit = AuditLog::default();
+        dispatch(
+            &mut s,
+            &mut audit,
+            &devices,
+            Actor::Human,
+            Permission::Admin,
+            &AgentAction::SetPerAppOutputDevice {
+                app_id: "org.example.app".into(),
+                device_id: Some("speakers-1".into()),
+            },
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(s.per_app[0].output_device_id.as_deref(), Some("speakers-1"));
+        assert!(dispatch(
+            &mut s,
+            &mut audit,
+            &devices,
+            Actor::Human,
+            Permission::Admin,
+            &AgentAction::SetPerAppOutputDevice {
+                app_id: "org.example.app".into(),
+                device_id: Some("mic-1".into()),
+            },
+            true,
+            0,
+        )
+        .is_err());
+        assert_eq!(
+            s.per_app[0].output_device_id.as_deref(),
+            Some("speakers-1"),
+            "rollback keeps prior route"
+        );
+        // Bounded Debug/Display sinks.
+        let err = SoundError::ParseError {
+            line: 1,
+            message: hostile.clone(),
+        };
+        assert!(format!("{err}").len() < 300 && format!("{err:?}").len() < 300);
+        let outcome = ExecOutcome {
+            status: ExecStatus::Failed,
+            message: hostile.clone(),
+            attempted: vec![vec![hostile; 100]; 100],
+        };
+        assert!(format!("{outcome:?}").len() < 20_000);
     }
 }
