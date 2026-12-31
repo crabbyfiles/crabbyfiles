@@ -1240,7 +1240,15 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                 }
                 (start, end)
             };
-            if end > start && &field[start..end] != "[redacted]" {
+            // An existing marker value stands as-is: the
+            // value scan stops at `]`, so `[redacted]` reads
+            // as `[redacted` here and re-masking it produced
+            // `[redacted]]`. The shared pass already judged
+            // any follower behind the marker.
+            if end > start
+                && &field[start..end] != "[redacted]"
+                && !field[start..].starts_with("[redacted]")
+            {
                 ranges.push((start, end));
             }
             matched = true;
@@ -1263,7 +1271,7 @@ fn jwt_ranges(field: &str) -> Vec<(usize, usize)> {
             && (i == 0
                 || !(bytes[i - 1].is_ascii_alphanumeric()
                     || matches!(bytes[i - 1], b'_' | b'-' | b'.')));
-        if boundary && &field[i..i + 3] == "eyJ" {
+        if boundary && &bytes[i..i + 3] == b"eyJ" {
             let mut pos = i;
             let mut ok = true;
             for seg in 0..3 {
@@ -1297,6 +1305,4188 @@ fn jwt_ranges(field: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
+/// `key=value`, `key: value`, JSON `"key": "value"` (and single
+/// quotes), `Authorization: Bearer/Basic <cred>`, bare
+/// `Bearer <cred>`, and URL userinfo (`scheme://user:pass@host`).
+
+/// Folded alphanumeric segments of a token, shared-home
+/// spelling (`bindpw&equals;plainsecret` segments as
+/// `bindpw` / `plainsecret`).
+fn folded_segments(token: &str) -> Vec<String> {
+    segments_of_folded(&crabby_redact::supplement::folded_text(token))
+}
+
+fn segments_of_folded(folded: &str) -> Vec<String> {
+    // `?` is a segment boundary (`plainsecret?y=2` judges
+    // the credential segment, the query neighbour stands),
+    // but a folded `?` is also the wildcard spelling of
+    // unknown glyph material inside a word
+    // (`p?ssword` for a non-ASCII key spelling), so the
+    // whole `?`-joined run is judged as a segment too:
+    // either spelling arms, neither shields the other.
+    let mut segs = Vec::new();
+    for run in folded.split(|c: char| !(c.is_ascii_alphanumeric() || c == '?')) {
+        if run.is_empty() {
+            continue;
+        }
+        if run.contains('?') {
+            segs.extend(
+                run.split('?')
+                    .filter(|seg| !seg.is_empty())
+                    .map(str::to_string),
+            );
+        }
+        segs.push(run.to_string());
+    }
+    segs
+}
+
+/// A segment that is credential material by category:
+/// a supplement key (or compound ending in one), a
+/// digit-bearing generic value, or a long opaque run.
+/// Ordinary prose segments (`today`, `signal`,
+/// `keystone`, `banana`) are not.
+fn credential_segment(seg: &str) -> bool {
+    // A compound label whole (`operatorsid`,
+    // `operatornameinfo`, `womeninfo`) is label
+    // material, never credential material buried in
+    // its spelling; its follower judges by label
+    // category, benign twins exact.
+    if identity_compound_label(seg) || metadata_agent_compound(seg) || ordinary_compound_label(seg)
+    {
+        return false;
+    }
+    // Hex blobs (`code=0xdeadbeef`) are local placeholder
+    // material, not a credential tail.
+    if seg.starts_with("0x") || (seg.len() >= 8 && seg.chars().all(|c| c.is_ascii_hexdigit())) {
+        return false;
+    }
+    bare_key_segment(seg)
+        || (seg.chars().any(|c| c.is_ascii_digit())
+            && seg.chars().any(|c| c.is_ascii_alphabetic())
+            && crabby_redact::supplement::generic_credential_value(seg))
+        || (seg.len() >= 16
+            && seg.chars().any(|c| c.is_ascii_digit())
+            && seg.chars().any(|c| c.is_ascii_alphabetic()))
+}
+
+/// An alphabetic credential tail by category: a plain
+/// letters-only segment the shared generic-value
+/// judgement arms (`correcthorse`, `banana`, `alice`),
+/// not a prose topic word (`menu`, `ring`, `rotation`).
+/// In credential position (behind a marker, joined by
+/// `@` with no valid email domain, badge-joined) such a
+/// tail arms exactly like its digit-bearing twin
+/// (`hunter2`); as an ordinary path/email segment it
+/// stands (`/home/user/today`, `user@example.com`).
+fn alphabetic_tail_segment(seg: &str) -> bool {
+    seg.len() >= 5
+        && seg.chars().all(|c| c.is_ascii_alphabetic())
+        && crabby_redact::supplement::generic_credential_value(seg)
+        && !crabby_redact::supplement::PROSE_WORDS.contains(&seg)
+}
+
+/// A spaced alphabetic passphrase follower (`login
+/// correcthorse`, `apikey correct-horse`): alphabetic
+/// segments whose joined spelling is a generic
+/// credential value, long enough that ordinary topic
+/// followers stand by value judgement (`bindpw menu`,
+/// `token ring`, `token count`, `password today`).
+fn alphabetic_passphrase_follower(segs: &[String]) -> bool {
+    !segs.is_empty()
+        && segs
+            .iter()
+            .all(|seg| seg.len() >= 4 && seg.chars().all(|c| c.is_ascii_alphabetic()))
+        && {
+            let joined: String = segs.concat();
+            // A metadata topic follower (`driver version`,
+            // `password version`) stands like the prose
+            // topic followers (`token ring`,
+            // `password rotation`); a passphrase follower
+            // (`correcthorse`, `banana`) arms.
+            joined.len() >= 6
+                && !matches!(joined.as_str(), "version" | "versions")
+                && crabby_redact::supplement::generic_credential_value(&joined)
+                && !crabby_redact::supplement::PROSE_WORDS.contains(&joined.as_str())
+        }
+}
+
+/// An identity label segment (`login`, `username`,
+/// `userid`, `loginname`, `accountname`,
+/// `emailaddress`, `db-login`): the spaced follower is
+/// an identity value, judged like a credential tail
+/// behind a shared key label. Compound spellings judge
+/// by stem category, never a finite label or residue
+/// list: an identity stem carrying any residue
+/// (`logininfo`, `userinfo`, `loginx`, `logindata`)
+/// and the sign-in/log-on/admin synonyms judge exactly
+/// like the bare stem, in spaced, assignment and
+/// property-key sinks alike. Benign topic followers
+/// stand by value judgement (`login page`,
+/// `username field`, `account settings`,
+/// `username=menu`); a stem-prefixed ordinary compound
+/// (`userguide`, `accounting`) arms a passphrase
+/// follower fail-closed, pinned as a conflict.
+const IDENTITY_STEMS: &[&str] = &[
+    "login",
+    "signin",
+    "signon",
+    "logon",
+    "admin",
+    "username",
+    "user",
+    "account",
+    "email",
+    "identity",
+    "principal",
+    "handle",
+    // Key-label stems whose compound spellings judge
+    // like the bare label (`sessionid`, `authinfo`,
+    // `apiinfo`, `codeinfo`, `privateinfo`,
+    // `refreshinfo`, `mfainfo`), never ordinary topic
+    // compounds standing with a passphrase follower.
+    // Recovery/backup are credential stems in the
+    // same category (`recoveryinfo`, `backupinfo`,
+    // `operatorrecovery`, `studentbackup`,
+    // `passwordrecovery` judge like `recoverycode`,
+    // `backupcode`, `loginrecovery` and
+    // `accountbackup`), never prose residue standing
+    // with a passphrase follower.
+    "session",
+    "auth",
+    "api",
+    "code",
+    "private",
+    "refresh",
+    "mfa",
+    "recovery",
+    "backup",
+];
+
+/// Person-role stems carrying any residue
+/// (`mailbox`, `contactinfo`, `personname`,
+/// `guestbook`, `membership`, `spokesperson`): the
+/// follower is a person's identity value, judged
+/// exactly like an account-stem follower in spaced,
+/// assignment and property-key sinks alike. The
+/// secretary stem judges here too, for sink parity:
+/// the property sink already treats the label as
+/// sensitive by its secret material, so the display
+/// sink judges the same label category
+/// (`secretary=correcthorse` arms, `secretary=menu`
+/// stands exact, the standalone label is never
+/// mangled), plural and secretarial spellings alike.
+const PERSON_STEMS: &[&str] = &[
+    "mail",
+    "contact",
+    "person",
+    "guest",
+    "member",
+    "human",
+    "woman",
+    "secretary",
+    "secretari",
+];
+
+/// Device/software-role stems in this crate's domain
+/// (`driver`, `vendor`, `adapter`, `server`,
+/// `computer`, `manager`, `provider`, `browser`,
+/// `editor`, `viewer`, `printer`, `router`,
+/// `monitor`, `controller`, `processor`, `sensor`,
+/// `motor`): agent-suffix spellings that name a
+/// device or program, not a person, so they stay
+/// ordinary metadata labels (`Driver version`,
+/// `Vendor ID`, `Adapter name`, `device
+/// correcthorse`, `colleague correcthorse`) while a
+/// credential-shaped follower still masks by its own
+/// category (`operator=plainsecret` and
+/// `driver=plainsecret` alike).
+const DEVICE_ROLE_STEMS: &[&str] = &[
+    "driver",
+    "vendor",
+    "adapter",
+    "server",
+    "computer",
+    "manager",
+    "provider",
+    "browser",
+    "editor",
+    "viewer",
+    "printer",
+    "scanner",
+    "router",
+    "monitor",
+    "speaker",
+    "charger",
+    "controller",
+    "processor",
+    "connector",
+    "converter",
+    "receiver",
+    "transmitter",
+    "sensor",
+    "motor",
+    "heater",
+    "cooler",
+    "projector",
+    "amplifier",
+    "generator",
+    "inverter",
+    "transformer",
+    "capacitor",
+    "resistor",
+    "transistor",
+    "oscillator",
+    "actuator",
+    "emulator",
+    "simulator",
+    "compiler",
+    "interpreter",
+    "debugger",
+    "reader",
+    "writer",
+    "player",
+    "recorder",
+    "meter",
+    "manufacturer",
+    "master",
+];
+
+/// Ordinary boundary/topic heads: a person noun
+/// outside the agent morphology (`pilot`, `guard`,
+/// `colleague`, `representative`), or a topic head
+/// (`general`, `theme`, `menu`, `host`, `product`,
+/// `today`, `device`), carrying any alphabetic
+/// residue is an ordinary compound label whole
+/// (`generalhobby`, `pilothobby`, `driverhobby`
+/// with a device head): benign twins exact, a
+/// passphrase follower stands like the pinned
+/// identity-label boundary, a credential-shaped
+/// follower masks by its own category, and the
+/// property key is not sensitive. An identity,
+/// person or recovery/backup stem spelled in the
+/// compound overrides the ordinary head
+/// (`driverlogin`, `pilotbackup`, `generalrecovery`
+/// arm like their identity twins). A fragment agent
+/// spelling buried in an ordinary head (`gener` in
+/// `generalhobby`, `represent` in `representative`)
+/// never judges the compound identity.
+const ORDINARY_HEADS: &[&str] = &[
+    "pilot",
+    "guard",
+    "proxy",
+    "delegate",
+    "candidate",
+    "witness",
+    "beneficiary",
+    "citizen",
+    "representative",
+    "colleague",
+    "captain",
+    "nurse",
+    "judge",
+    "clerk",
+    "device",
+    "theme",
+    "menu",
+    "host",
+    "product",
+    "today",
+    "general",
+];
+
+fn ordinary_head_segment(seg: &str) -> bool {
+    ORDINARY_HEADS
+        .iter()
+        .chain(DEVICE_ROLE_STEMS.iter())
+        .any(|head| {
+            seg == *head
+                || seg.strip_prefix(head).is_some_and(|residue| {
+                    !residue.is_empty() && residue.bytes().all(|b| b.is_ascii_lowercase())
+                })
+        })
+}
+
+fn single_metadata_residue(residue: &str) -> bool {
+    // The plural marker of the carrying label
+    // (`operatorsversion`, `operatorsstatus`) and the
+    // `status` morpheme itself both start with `s`;
+    // judge the residue whole and marker-stripped
+    // alike, never stripping the morpheme's own `s`.
+    [residue, residue.strip_prefix('s').unwrap_or(residue)]
+        .iter()
+        .any(|rest| {
+            ["version", "id", "type", "status"].iter().any(|morpheme| {
+                rest.strip_prefix(morpheme).is_some_and(|tail| {
+                    tail.is_empty() || tail == "s" || (morpheme.ends_with('s') && tail == "es")
+                })
+            })
+        })
+}
+
+/// An agent-noun person role by morphology
+/// (`operator`, `owner`, `customer`, `employee`,
+/// `student`, `visitor`, `caller`, `sender`,
+/// `author`, `creator`, `signer`, `approver`,
+/// `reviewer`, `assignee`, and the next neighbour
+/// alike: `supervisor`, `technician`, `librarian`,
+/// `attendant`, `participant`, `resident`,
+/// `assistant`, `consultant`, `specialist`,
+/// `analyst`, `chairman`), exact or carrying an
+/// identity residue (`operatorinfo`, `ownerinfo`,
+/// `customername`, `employeeprofile`). Any other
+/// residue (`operatorversion`, `operatorid`,
+/// `operatortype`, `operatorstatus`) is a metadata
+/// label boundary, pinned: the bare role arms its
+/// passphrase follower, the metadata compound stands
+/// like `Driver version`/`Vendor ID`, and a
+/// credential-shaped follower masks either way by
+/// its own category. Judged by suffix category,
+/// never a finite role list, and never by a suffix
+/// buried inside an ordinary word
+/// (`correcthorse` is a tail, not a role label). The
+/// `ess` spelling is deliberately not an agent suffix
+/// here: in device fields it is abstract/metadata noun
+/// material (`address`, `business`, `process`), so
+/// `PCI address` stays an ordinary label and a
+/// feminine agent noun stands like `colleague`, pinned
+/// as the identity-label boundary. The boundary is
+/// explicit and uniform in every sink: identity stems,
+/// person stems and this agent-noun morphology judge,
+/// and a person noun outside that morphology (`pilot`,
+/// `guard`, `proxy`, `delegate`, `candidate`,
+/// `witness`, `beneficiary`, `citizen`,
+/// `representative`, `colleague`, `captain`, `nurse`,
+/// `judge`, `clerk`, and their `info` compounds) is an
+/// ordinary metadata label exactly like `device` or
+/// `name`: a passphrase follower stands in assignment,
+/// spaced, colon and glued forms, benign topic twins
+/// stand exact, the property key is not sensitive, and
+/// a credential-shaped follower (`plainsecret`,
+/// `hunter2`) still masks by its own category either
+/// way. Spelling variants judge by the same category,
+/// never by locale: British `-our` is the `-or`
+/// suffix (`neighbour` like `neighbor`, and abstract
+/// `-our` nouns arm fail-closed exactly like their
+/// `-or` twins `colour`/`color`, `favour`/`favor`),
+/// consonant-plus-`-re`
+/// (`-tre`/`-bre`/`-gre`/`-vre`/`-dre`) is the `-er` suffix
+/// (`centre`/`center`, `theatre`/`theater`,
+/// `fibre`/`fiber`), `-men` is the plural of `-man`
+/// (`chairmen` like `chairman`), and plural and
+/// identity residue compose by category, never a
+/// finite single-residue list: a plural agent
+/// carrying a residue (`operatorsinfo`,
+/// `neighboursdata`, `employeesinfo`), a singular
+/// agent carrying a plural residue (`operatornames`,
+/// `operatorinfos`), and residue sequences
+/// (`operatorinfoname`, `neighboursnamesdata`) judge
+/// exactly like the singular compound, while the
+/// metadata-residue boundary composes too
+/// (`operatorsversion` stands like
+/// `operatorversion`). Person-stem plurals judge by
+/// the same category as the singular stem, irregular
+/// spelling included (`women` like `woman`, `people`
+/// like `person`, `identities` like `identity`,
+/// `secretaries` like `secretary`).
+/// A topic/metadata field morpheme sequence: the
+/// residue a compound label carries in its topic
+/// spelling (`operatorinfo`, `operatornotes`,
+/// `secretarygeneral`, `operatorssummary` as plural
+/// agent plus summary residue). Compound judgement
+/// itself is by head category, never this finite
+/// vocabulary: an identity, person, agent or
+/// recovery/backup head carrying any alphabetic
+/// residue is an identity compound label whole in
+/// label position (`operatorcitizenship`,
+/// `operatoruniversity`, `operatorschool`,
+/// `operatorposition`, `operatormnemonic`,
+/// `operatorhobby`, `operatorprivacy`,
+/// `operatoreducation`, `operatorexam`,
+/// `operatorquiz`, `operatorxyz` alike), benign
+/// twins exact, property sink agreeing, however
+/// long the residue runs; an ordinary, boundary,
+/// device or topic head carrying any alphabetic
+/// residue is an ordinary compound label whole
+/// (`generalhobby`, `pilothobby`, `driverhobby`),
+/// benign twins exact, a passphrase follower
+/// standing like the pinned identity-label
+/// boundary. The morpheme vocabulary only decides
+/// the topic spelling a standalone glued tail
+/// splits behind (`operatorinfocorrecthorse` keeps
+/// `operatorinfo`, `generalnotescorrecthorse` keeps
+/// `generalnotes`); a standalone segment whose
+/// residue is itself a credential tail still splits
+/// at its label head (`operatorcitizenship` alone
+/// is `operator` glued to a passphrase tail, exactly
+/// like `operatororange` and
+/// `operatorcorrecthorse`), while the same segment
+/// in label position (assignment, colon, spaced
+/// follower, path, property key) is the compound
+/// label whole and arms its follower. A single
+/// metadata morpheme alone (`id`, `version`,
+/// `type`, `status`, plural spellings included) is
+/// the pinned metadata boundary behind an agent
+/// head (`operatorid`, `operatorsversion` stand);
+/// in a sequence with a topic morpheme, or as a
+/// sequence of metadata morphemes, it composes into
+/// the compound label (`operatorinfoid`,
+/// `operatorversioninfo`, `operatoridversion` arm),
+/// and behind an identity, person or
+/// recovery/backup stem it is identity material
+/// whole (`loginid`, `personid`, `recoveryid`,
+/// `backupid`).
+const RESIDUE_MORPHEMES: &[&str] = &[
+    "about",
+    "access",
+    "account",
+    "activity",
+    "address",
+    "admin",
+    "age",
+    "alert",
+    "alias",
+    "amount",
+    "answer",
+    "application",
+    "ation",
+    "author",
+    "avatar",
+    "backup",
+    "balance",
+    "bank",
+    "bio",
+    "biography",
+    "birthday",
+    "billing",
+    "calendar",
+    "card",
+    "case",
+    "category",
+    "certificate",
+    "city",
+    "class",
+    "code",
+    "comment",
+    "company",
+    "config",
+    "contact",
+    "country",
+    "credit",
+    "data",
+    "date",
+    "debit",
+    "department",
+    "description",
+    "detail",
+    "device",
+    "diagnosis",
+    "directory",
+    "disability",
+    "document",
+    "education",
+    "email",
+    "emergency",
+    "employer",
+    "enrollment",
+    "ethnicity",
+    "event",
+    "family",
+    "feedback",
+    "field",
+    "file",
+    "folder",
+    "form",
+    "friend",
+    "gender",
+    "general",
+    "grade",
+    "group",
+    "guest",
+    "handbook",
+    "handle",
+    "health",
+    "history",
+    "homepage",
+    "identity",
+    "image",
+    "income",
+    "info",
+    "information",
+    "insurance",
+    "invoice",
+    "istrator",
+    "issue",
+    "job",
+    "language",
+    "level",
+    "licence",
+    "license",
+    "link",
+    "list",
+    "location",
+    "log",
+    "login",
+    "mail",
+    "mation",
+    "medical",
+    "member",
+    "membership",
+    "message",
+    "name",
+    "nationality",
+    "network",
+    "note",
+    "notes",
+    "notification",
+    "number",
+    "occupation",
+    "office",
+    "operation",
+    "option",
+    "order",
+    "organisation",
+    "organization",
+    "owner",
+    "parent",
+    "partner",
+    "passport",
+    "payment",
+    "permission",
+    "person",
+    "phone",
+    "photo",
+    "picture",
+    "postal",
+    "preference",
+    "profile",
+    "project",
+    "pronoun",
+    "question",
+    "race",
+    "rating",
+    "record",
+    "recovery",
+    "registration",
+    "religion",
+    "reminder",
+    "report",
+    "request",
+    "resource",
+    "response",
+    "review",
+    "role",
+    "salary",
+    "schedule",
+    "score",
+    "secretary",
+    "security",
+    "selection",
+    "session",
+    "settings",
+    "shipping",
+    "signature",
+    "spouse",
+    "state",
+    "street",
+    "subscription",
+    "summary",
+    "support",
+    "survey",
+    "task",
+    "tax",
+    "team",
+    "ticket",
+    "time",
+    "timezone",
+    "title",
+    "treatment",
+    "url",
+    "user",
+    "value",
+    "view",
+    "visa",
+    "website",
+    "zip",
+    // Metadata morphemes: a single one alone behind an
+    // agent head is the pinned metadata boundary, in
+    // sequence it composes (see above).
+    "id",
+    "status",
+    "type",
+    "version",
+];
+
+fn metadata_morpheme(morpheme: &str) -> bool {
+    matches!(morpheme, "id" | "status" | "type" | "version")
+}
+
+/// Residue morphemes by first byte, built once, so a
+/// residue scan judges only morphemes that can spell
+/// at each position and stays linear on a flood.
+fn residue_morphemes_at(first: u8) -> &'static [&'static str] {
+    use std::sync::OnceLock;
+    static GROUPS: OnceLock<std::collections::HashMap<u8, Vec<&'static str>>> = OnceLock::new();
+    let groups = GROUPS.get_or_init(|| {
+        let mut groups: std::collections::HashMap<u8, Vec<&'static str>> =
+            std::collections::HashMap::new();
+        for morpheme in RESIDUE_MORPHEMES {
+            groups
+                .entry(morpheme.as_bytes()[0])
+                .or_default()
+                .push(morpheme);
+        }
+        groups
+    });
+    groups.get(&first).map(Vec::as_slice).unwrap_or(&[])
+}
+
+/// Residue-sequence validity for every suffix of a
+/// segment, computed once in one backward pass, so a
+/// long residue sequence judges in linear time and no
+/// length bound shields its follower or mangles its
+/// benign twin. Each entry records whether the suffix
+/// parses as a morpheme sequence to the segment end,
+/// whether some parse carries a topic morpheme, and
+/// whether some parse carries at least two morphemes.
+#[derive(Clone, Copy, Default)]
+struct ResidueValidity {
+    any: bool,
+    topic: bool,
+    multi: bool,
+}
+
+fn residue_validity(seg: &str) -> Vec<ResidueValidity> {
+    let bytes = seg.as_bytes();
+    let mut valid = vec![ResidueValidity::default(); seg.len() + 1];
+    if !bytes.iter().all(|b| b.is_ascii_lowercase()) {
+        return valid;
+    }
+    for pos in (0..seg.len()).rev() {
+        let mut entry = ResidueValidity::default();
+        for morpheme in residue_morphemes_at(bytes[pos]) {
+            // Morpheme spelling at this position, plus
+            // its `-y` to `-ies` plural spelling
+            // (`summaries`, `categories`).
+            let mut ends = [usize::MAX; 2];
+            if seg[pos..].starts_with(morpheme) {
+                ends[0] = pos + morpheme.len();
+            }
+            if let Some(base) = morpheme.strip_suffix('y') {
+                if seg[pos..].starts_with(base) && seg[pos + base.len()..].starts_with("ies") {
+                    ends[1] = pos + base.len() + 3;
+                }
+            }
+            for end in ends {
+                if end == usize::MAX {
+                    continue;
+                }
+                // Optional plural marker of this
+                // morpheme (`names`, `infos`,
+                // `addresses`), composing with whatever
+                // residue follows; the marker is
+                // optional in the parse, so a following
+                // morpheme starting with `s`
+                // (`summary`, `settings`) still parses.
+                let mut nexts = [end, usize::MAX, usize::MAX];
+                if bytes.get(end) == Some(&b's') {
+                    nexts[1] = end + 1;
+                    if morpheme.ends_with('s') && seg[end..].starts_with("es") {
+                        nexts[2] = end + 2;
+                    }
+                }
+                for next in nexts {
+                    if next == usize::MAX {
+                        continue;
+                    }
+                    if next == seg.len() {
+                        entry.any = true;
+                        entry.topic |= !metadata_morpheme(morpheme);
+                    } else if valid[next].any {
+                        entry.any = true;
+                        entry.multi = true;
+                        entry.topic |= !metadata_morpheme(morpheme) || valid[next].topic;
+                    }
+                }
+            }
+        }
+        valid[pos] = entry;
+    }
+    valid
+}
+
+/// Does the residue starting at `pos` judge as a
+/// compound-label residue sequence, optionally
+/// preceded by the plural marker of the carrying
+/// label (`sinfo` and `snotes` behind `operator`,
+/// `ssummary` behind `operator`)? A single metadata
+/// morpheme alone judges only where the caller allows
+/// it (identity/person stem head, `-ant`/`-ent` agent
+/// head carrying `id`); behind any other agent head
+/// it is the pinned metadata boundary.
+fn residue_sequence_at(
+    seg: &str,
+    valid: &[ResidueValidity],
+    pos: usize,
+    allow_single_metadata: bool,
+) -> bool {
+    let entry = valid.get(pos).copied().unwrap_or_default();
+    if entry.any && (entry.topic || entry.multi || allow_single_metadata) {
+        return true;
+    }
+    // Plural marker of the carrying label.
+    if seg.as_bytes().get(pos) == Some(&b's') {
+        let entry = valid.get(pos + 1).copied().unwrap_or_default();
+        return entry.any && (entry.topic || entry.multi || allow_single_metadata);
+    }
+    false
+}
+
+/// Every end position a residue sequence starting at
+/// any of the given compound-head ends can reach, for
+/// a compound label glued to a credential tail
+/// (`operatorsinfocorrecthorse`, and the same
+/// compound however long its residue sequence runs):
+/// the label prefix ends where the sequence ends, the
+/// tail behind it judges by tail category. One
+/// forward pass over morpheme boundaries, linear in
+/// the segment however many heads start a sequence.
+fn residue_sequence_ends_from(seg: &str, starts: &[(usize, bool)]) -> Vec<usize> {
+    let bytes = seg.as_bytes();
+    if !bytes.iter().all(|b| b.is_ascii_lowercase()) {
+        return Vec::new();
+    }
+    // Reachable boundary flags: topic parse, multi
+    // parse, allow-single-metadata start, reached by
+    // at least one morpheme.
+    #[derive(Clone, Copy, Default)]
+    struct Reach {
+        topic: bool,
+        multi: bool,
+        allow_single: bool,
+        via_morpheme: bool,
+        started: bool,
+    }
+    let mut reach = vec![Reach::default(); seg.len() + 1];
+    for &(pos, allow_single) in starts {
+        if pos > seg.len() {
+            continue;
+        }
+        reach[pos].started = true;
+        reach[pos].allow_single |= allow_single;
+        // Plural marker of the carrying label.
+        if bytes.get(pos) == Some(&b's') && pos + 1 <= seg.len() {
+            reach[pos + 1].started = true;
+            reach[pos + 1].allow_single |= allow_single;
+        }
+    }
+    let mut ends = Vec::new();
+    for cursor in 0..seg.len() {
+        let state = reach[cursor];
+        if !state.started && !state.via_morpheme {
+            continue;
+        }
+        if state.via_morpheme && (state.topic || state.multi || state.allow_single) {
+            ends.push(cursor);
+        }
+        for morpheme in residue_morphemes_at(bytes[cursor]) {
+            let mut spellings = [usize::MAX; 2];
+            if seg[cursor..].starts_with(morpheme) {
+                spellings[0] = cursor + morpheme.len();
+            }
+            if let Some(base) = morpheme.strip_suffix('y') {
+                if seg[cursor..].starts_with(base) && seg[cursor + base.len()..].starts_with("ies")
+                {
+                    spellings[1] = cursor + base.len() + 3;
+                }
+            }
+            for end in spellings {
+                if end == usize::MAX {
+                    continue;
+                }
+                let mut nexts = [end, usize::MAX, usize::MAX];
+                if bytes.get(end) == Some(&b's') {
+                    nexts[1] = end + 1;
+                    if morpheme.ends_with('s') && seg[end..].starts_with("es") {
+                        nexts[2] = end + 2;
+                    }
+                }
+                for next in nexts {
+                    if next == usize::MAX || next > seg.len() {
+                        continue;
+                    }
+                    let slot = &mut reach[next];
+                    slot.topic |= state.topic || !metadata_morpheme(morpheme);
+                    slot.multi |= state.via_morpheme;
+                    slot.allow_single |= state.allow_single;
+                    slot.via_morpheme = true;
+                    if next == seg.len() && (slot.topic || slot.multi || slot.allow_single) {
+                        ends.push(next);
+                    }
+                }
+            }
+        }
+    }
+    ends.sort_unstable();
+    ends.dedup();
+    ends
+}
+
+/// The irregular plural spelling of a stem, where the
+/// plural is not the stem plus a marker (`women`,
+/// `people`); regular plurals already judge by the
+/// stem prefix (`users`, `members`, `operators`).
+fn irregular_plural_stem(stem: &str) -> Option<&'static str> {
+    match stem {
+        "woman" => Some("women"),
+        "person" => Some("people"),
+        _ => None,
+    }
+}
+
+/// A stem spelled at the head or tail of a segment,
+/// singular or plural by category: the stem itself,
+/// its irregular plural (`women`, `people`), or its
+/// `-y` to `-ies` plural (`identities`,
+/// `secretaries`), carrying whatever residue
+/// follows or precedes it.
+fn stem_segment_matches(seg: &str, stem: &str) -> bool {
+    if seg.starts_with(stem) || (seg.len() > stem.len() && seg.ends_with(stem)) {
+        return true;
+    }
+    if let Some(plural) = irregular_plural_stem(stem) {
+        if seg.starts_with(plural) || (seg.len() > plural.len() && seg.ends_with(plural)) {
+            return true;
+        }
+    }
+    if let Some(base) = stem.strip_suffix('y') {
+        // `-ies` plural: `identity`/`identities`,
+        // `secretary`/`secretaries`, residue included
+        // (`identitiesinfo`, `secretariesinfo`).
+        if let Some(rest) = seg.strip_prefix(base) {
+            if rest.starts_with("ies") {
+                return true;
+            }
+        }
+        if seg.len() > base.len() + 3 && seg.ends_with("ies") {
+            let head = &seg[..seg.len() - 3];
+            if head.ends_with(base) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// A stem spelled whole as a label, singular or
+/// plural (`woman`/`women`, `person`/`people`,
+/// `identity`/`identities`, `secretary`/
+/// `secretaries`): the exact label a glued tail
+/// splits behind, never a fragment of it.
+fn exact_stem_label(label: &str, stems: &[&str]) -> bool {
+    stems.iter().any(|stem| {
+        label == *stem
+            || irregular_plural_stem(stem) == Some(label)
+            || stem
+                .strip_suffix('y')
+                .is_some_and(|base| label.strip_prefix(base) == Some("ies"))
+    })
+}
+
+fn agent_suffix(agent: &str) -> bool {
+    const AGENT_SUFFIXES: &[&str] = &[
+        "er", "or", "our", "ant", "ent", "ist", "ian", "yst", "person", "people",
+    ];
+    // `-ee` agent noun stem ends in a consonant
+    // (`employee`, `assignee`, `trustee`, `referee`,
+    // `trainee`, `nominee`, `attendee`); a vowel stem
+    // spelling (`stree` in `streetaddress`,
+    // `guarantee`) is ordinary word material, never
+    // an agent head.
+    let ee_variant = agent.strip_suffix("ee").is_some_and(|stem| {
+        stem.chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphabetic() && !matches!(c, 'a' | 'e' | 'i' | 'o' | 'u'))
+    });
+    // British consonant-plus-`-re` spelling of the
+    // `-er` suffix (`centre`, `theatre`, `fibre`): the
+    // vowel-plus-`-re` ordinary ending (`before`,
+    // `figure`, `nature`) never judges.
+    let re_variant = agent.len() >= 5
+        && ["tre", "bre", "gre", "vre", "dre"]
+            .iter()
+            .any(|ending| agent.ends_with(ending));
+    AGENT_SUFFIXES.iter().any(|suffix| agent.ends_with(suffix))
+        || ee_variant
+        || re_variant
+        || (agent.len() >= 6
+            && (agent.ends_with("man")
+                || agent.ends_with("men")
+                || agent.ends_with("woman")
+                || agent.ends_with("women")))
+}
+
+fn agent_role_topic_segment(seg: &str) -> bool {
+    if seg.len() >= 6
+        && (seg.ends_with("man")
+            || seg.ends_with("men")
+            || seg.ends_with("woman")
+            || seg.ends_with("women"))
+    {
+        return true;
+    }
+    // Residue validity for every suffix in one pass,
+    // so a long residue sequence behind the agent head
+    // judges exactly like the short compound, with no
+    // length bound shielding its follower.
+    let valid = residue_validity(seg);
+    (5..=seg.len()).any(|split| {
+        let (agent, residue) = seg.split_at(split);
+        if !agent_suffix(agent) {
+            return false;
+        }
+        if residue.is_empty() || residue == "s" {
+            return true;
+        }
+        // `-ant`/`-ent` agent carrying `id` is an
+        // identity key compound (`studentid`,
+        // `assistantid`, `presidentid`, `agentid`,
+        // `residentid`, plural spellings `studentsid`,
+        // `studentids`, `agentsid` alike), judged
+        // exactly like `clientid` in every sink; the
+        // other agent spellings carrying a single
+        // metadata residue stay the pinned metadata
+        // boundary (`operatorid`, `employeeid`,
+        // `analystid`, `spokespersonid` stand).
+        let ant_ent_id = (agent.ends_with("ant") || agent.ends_with("ent"))
+            && matches!(residue, "id" | "ids" | "sid" | "sids");
+        ant_ent_id || residue_sequence_at(seg, &valid, split, false)
+    })
+}
+
+/// Agent head carrying any alphabetic residue by
+/// category (`operatorcitizenship`, `operatorhobby`,
+/// `studentbackup`, `teacherhobby`), except a
+/// single metadata residue, which is the pinned
+/// metadata boundary (`operatorversion`,
+/// `operatorid` stand), and except an ordinary,
+/// boundary or device head, whose fragment agent
+/// spelling never judges the compound identity
+/// (`generalhobby`, `representative`, `driverhobby`
+/// stand). The `-ant`/`-ent` agent carrying `id`
+/// is an identity key compound, not metadata.
+fn agent_role_segment(seg: &str) -> bool {
+    if ordinary_head_segment(seg) {
+        return false;
+    }
+    if seg.len() >= 6
+        && (seg.ends_with("man")
+            || seg.ends_with("men")
+            || seg.ends_with("woman")
+            || seg.ends_with("women"))
+    {
+        return true;
+    }
+    (5..=seg.len()).any(|split| {
+        let (agent, residue) = seg.split_at(split);
+        if !agent_suffix(agent) {
+            return false;
+        }
+        if residue.is_empty() || residue == "s" {
+            return true;
+        }
+        if !residue.bytes().all(|b| b.is_ascii_lowercase()) {
+            return false;
+        }
+        let ant_ent_id = (agent.ends_with("ant") || agent.ends_with("ent"))
+            && matches!(residue, "id" | "ids" | "sid" | "sids");
+        // A one/two-letter residue is fragment material
+        // of the agent spelling itself (`befor` + `e`
+        // in `before`, `figur` + `e` in `figure`,
+        // `natur` + `e` in `nature`: vowel-plus-`-re`
+        // ordinary words, never agent labels), except
+        // the `-ant`/`-ent` id compound above.
+        ant_ent_id || (residue.len() >= 3 && !single_metadata_residue(residue))
+    })
+}
+
+fn identity_label_segment_uncached(seg: &str) -> bool {
+    // No bare `name` stem: `name`/`productname`/
+    // `hostname` are ordinary metadata labels, while
+    // `username`/`loginname` judge by their identity
+    // stem plus whatever residue follows it.
+    if IDENTITY_STEMS
+        .iter()
+        .any(|stem| stem_segment_matches(seg, stem))
+    {
+        return true;
+    }
+    if PERSON_STEMS
+        .iter()
+        .any(|stem| stem_segment_matches(seg, stem))
+    {
+        return true;
+    }
+    if ordinary_head_segment(seg) {
+        return false;
+    }
+    agent_role_segment(seg)
+}
+
+/// An identity label compound whole (`employeeprofile`,
+/// `logininfo`, `emailaddress`, `humanresources`,
+/// `operatorsinfo`, `womeninfo`, `secretariesinfo`):
+/// an identity/person stem or agent role carrying an
+/// identity residue composition, never a label glued
+/// to a credential tail (`logincorrecthorse` carries
+/// no identity residue and still splits).
+/// Agent role carrying a metadata residue, plural
+/// spelling included (`operatorversion`,
+/// `operatorsversion`, `neighboursversion`,
+/// `operatorsid`): the pinned metadata boundary
+/// label whole, never an agent glued to a credential
+/// tail, and never an identity label arming its
+/// follower either. The `-ant`/`-ent` agent spellings
+/// are excluded: their `id` compounds are identity
+/// keys (`clientid`, `studentid`), judged by the
+/// foundation category like their spaced twins.
+fn metadata_agent_compound_uncached(
+    seg: &str,
+    identity_label: bool,
+    identity_compound: bool,
+) -> bool {
+    // An identity label or compound whole is never
+    // the metadata boundary (`personid`,
+    // `administratorid`, `studentsid` arm like their
+    // display twins, property sink agreeing).
+    if identity_label || identity_compound {
+        return false;
+    }
+    (5..seg.len()).any(|split| {
+        let (agent, residue) = seg.split_at(split);
+        // Metadata agent spellings: every agent suffix
+        // except `-ant`/`-ent` carrying `id`, which is
+        // an identity key compound above; `-ant`/`-ent`
+        // carrying `version`/`type`/`status` stays the
+        // metadata boundary (`studentversion` stands
+        // like `operatorversion`).
+        let metadata_agent = [
+            "er", "or", "our", "ee", "ist", "ian", "yst", "person", "people",
+        ]
+        .iter()
+        .any(|suffix| agent.ends_with(suffix))
+            || (agent.len() >= 5
+                && ["tre", "bre", "gre", "vre", "dre"]
+                    .iter()
+                    .any(|ending| agent.ends_with(ending)))
+            || (agent.len() >= 6
+                && (agent.ends_with("man")
+                    || agent.ends_with("men")
+                    || agent.ends_with("woman")
+                    || agent.ends_with("women")))
+            || agent.ends_with("ant")
+            || agent.ends_with("ent");
+        // `-ant`/`-ent` carrying `id` is an identity
+        // key compound, never the metadata boundary.
+        let ant_ent_id = (agent.ends_with("ant") || agent.ends_with("ent"))
+            && matches!(residue, "id" | "ids" | "sid" | "sids");
+        metadata_agent && !ant_ent_id && single_metadata_residue(residue)
+    })
+}
+
+/// A supplement bare key segment, compound label
+/// whole excepted: a key spelling buried in a
+/// compound label (`sid` in `operatorsid` and
+/// `studentsid`, `secret` in `secretarygeneral`) is
+/// label material, never a key arming or masking the
+/// label itself, exactly like the singular compound
+/// twin; the follower judges by label category.
+fn bare_key_segment(seg: &str) -> bool {
+    crabby_redact::supplement::supplement_bare_key_word(seg)
+        && !identity_compound_label(seg)
+        && !metadata_agent_compound(seg)
+        && !ordinary_compound_label(seg)
+}
+
+/// Credential or key material in a compound prefix
+/// (`plainsecretary`, `passwordsecretary`,
+/// `hunter2secretary`), judged directly with no
+/// compound recursion, so compound classification
+/// stays linear on a flood.
+fn prefix_material(prefix: &str) -> bool {
+    exact_key_segment(prefix)
+        || crabby_redact::supplement::supplement_bare_key_word(prefix)
+        || (prefix.chars().any(|c| c.is_ascii_digit())
+            && prefix.chars().any(|c| c.is_ascii_alphabetic())
+            && crabby_redact::supplement::generic_credential_value(prefix))
+        || (prefix.len() >= 16
+            && prefix.chars().any(|c| c.is_ascii_digit())
+            && prefix.chars().any(|c| c.is_ascii_alphabetic()))
+}
+
+/// Stem spellings of an identity/person stem: the
+/// stem itself, its irregular plural (`women`,
+/// `people`), and its `-y` to `-ies` plural
+/// (`identities`, `secretaries`).
+fn stem_forms(stem: &str) -> Vec<String> {
+    let mut forms = vec![stem.to_string()];
+    if let Some(plural) = irregular_plural_stem(stem) {
+        forms.push(plural.to_string());
+    }
+    if let Some(base) = stem.strip_suffix('y') {
+        forms.push(format!("{base}ies"));
+    }
+    forms
+}
+
+fn identity_topic_compound_label_uncached(seg: &str) -> bool {
+    // Device-role head compound is an ordinary label
+    // (`driverinfo`, `drivergeneral` stand like
+    // `Driver version`), unless an identity/person
+    // stem itself spells in the compound
+    // (`driverlogin` judges by its identity stem).
+    let device_head = DEVICE_ROLE_STEMS.iter().any(|stem| seg.starts_with(stem));
+    if !device_head && agent_role_topic_segment(seg) {
+        return true;
+    }
+    let valid = residue_validity(seg);
+    IDENTITY_STEMS
+        .iter()
+        .chain(PERSON_STEMS.iter())
+        .any(|stem| {
+            stem_forms(stem).iter().any(|form| {
+                seg.match_indices(form.as_str()).any(|(pos, _)| {
+                    let residue_at = pos + form.len();
+                    // Stem whole, or carrying a residue
+                    // sequence (`secretarygeneral`,
+                    // `undersecretaries`, `womeninfo`,
+                    // `loginnameid`, `personid`): the label
+                    // whole, never a label glued to a
+                    // credential tail
+                    // (`secretarycorrecthorse` carries no
+                    // residue sequence and still splits).
+                    // An agent role noun spelled with a
+                    // person stem (`spokesperson`,
+                    // `chairwoman`) carrying a single
+                    // metadata residue is the metadata
+                    // boundary (`spokespersonid` stands
+                    // like `operatorid`), never identity
+                    // material by the stem buried in its
+                    // spelling; a topic residue arms it
+                    // (`spokespersoninfo`), and the bare
+                    // stem compound arms (`personid`,
+                    // `undersecretaryid`).
+                    let agent_role_noun = pos > 0
+                        && matches!(form.as_str(), "person" | "people" | "woman" | "women")
+                        && agent_suffix(&seg[..residue_at]);
+                    if residue_at != seg.len()
+                        && !residue_sequence_at(seg, &valid, residue_at, !agent_role_noun)
+                    {
+                        return false;
+                    }
+                    let prefix = &seg[..pos];
+                    // Ordinary prefix (`undersecretary`,
+                    // `spokeswoman`, `dbusername`): the
+                    // label whole. A credential or key
+                    // prefix (`plainsecretary`) is not a
+                    // label compound and still judges.
+                    prefix.is_empty()
+                        || (prefix.chars().all(|c| c.is_ascii_alphabetic())
+                            && !prefix_material(prefix))
+                })
+            })
+        })
+}
+
+/// Identity compound label by head category: an
+/// agent head, or an identity, person or
+/// recovery/backup stem spelled in the segment,
+/// carrying any alphabetic residue whole in label
+/// position (`operatorcitizenship`,
+/// `operatorhobby`, `secretaryhobby`,
+/// `recoveryinfo`, `backupinfo`,
+/// `operatorrecoveryinfo`, `passwordrecovery`),
+/// benign twins exact, property sink agreeing.
+/// A standalone segment whose residue is a
+/// credential tail still splits at its head in
+/// the glued judgement; the compound category
+/// decides label position, never shields a glued
+/// tail. An agent role noun spelled with a person
+/// stem carrying a single metadata residue stays
+/// the metadata boundary (`spokespersonid`,
+/// `chairwomanid` stand like `operatorid`).
+fn identity_compound_label_uncached(seg: &str) -> bool {
+    if !seg.bytes().all(|b| b.is_ascii_lowercase()) || seg.is_empty() {
+        return false;
+    }
+    if agent_role_segment(seg) {
+        return true;
+    }
+    IDENTITY_STEMS
+        .iter()
+        .chain(PERSON_STEMS.iter())
+        .any(|stem| {
+            stem_forms(stem).iter().any(|form| {
+                seg.match_indices(form.as_str()).any(|(pos, _)| {
+                    let residue_at = pos + form.len();
+                    let agent_role_noun = pos > 0
+                        && matches!(form.as_str(), "person" | "people" | "woman" | "women")
+                        && agent_suffix(&seg[..residue_at]);
+                    if agent_role_noun
+                        && residue_at != seg.len()
+                        && single_metadata_residue(&seg[residue_at..])
+                    {
+                        return false;
+                    }
+                    let prefix = &seg[..pos];
+                    prefix.is_empty()
+                        || matches!(*stem, "recovery" | "backup")
+                        || !prefix_material(prefix)
+                })
+            })
+        })
+}
+
+/// An ordinary compound label whole: a topic field
+/// head (`generalnotes`, `generalinfo`,
+/// `notesgeneral`, `filenameid`) or a boundary or
+/// device-role head (`pilotgeneral`,
+/// `colleaguegeneral`, `drivergeneral`,
+/// `devicenotes`) carrying a residue sequence. The
+/// label stands exact in every sink, benign twins
+/// exact, a passphrase follower stands like the
+/// pinned identity-label boundary, and a
+/// credential-shaped follower masks by its own
+/// category; the compound is never mangled by a
+/// fragment agent spelling buried in its head
+/// (`gener` in `generalnotes`).
+fn ordinary_topic_compound_label_uncached(seg: &str, identity_compound: bool) -> bool {
+    if identity_compound {
+        return false;
+    }
+    let valid = residue_validity(seg);
+    let head_ends = RESIDUE_MORPHEMES
+        .iter()
+        .filter(|morpheme| seg.starts_with(**morpheme))
+        .map(|morpheme| morpheme.len())
+        .chain(
+            ORDINARY_HEADS
+                .iter()
+                .chain(DEVICE_ROLE_STEMS.iter())
+                .filter(|head| seg.starts_with(**head))
+                .map(|head| head.len()),
+        );
+    head_ends
+        .into_iter()
+        .any(|head_end| head_end < seg.len() && residue_sequence_at(seg, &valid, head_end, true))
+}
+
+/// Ordinary compound label by head category: an
+/// ordinary, boundary, device or topic head
+/// carrying any alphabetic residue whole
+/// (`generalhobby`, `pilothobby`, `driverhobby`,
+/// `colleaguehobby`), or a topic head carrying a
+/// residue sequence (`generalnotes`, `notesinfo`,
+/// `filenameid`). Benign twins exact, a passphrase
+/// follower stands, a credential-shaped follower
+/// masks by its own category, and the property
+/// key is not sensitive. An identity, person or
+/// recovery/backup stem in the compound overrides
+/// the ordinary head (`pilotbackup`,
+/// `generalrecovery` are identity compounds).
+fn ordinary_compound_label_uncached(
+    seg: &str,
+    identity_compound: bool,
+    topic_ordinary: bool,
+    exact_key_head: bool,
+) -> bool {
+    if identity_compound || exact_key_head {
+        return false;
+    }
+    topic_ordinary
+        || (seg.bytes().all(|b| b.is_ascii_lowercase())
+            && (ORDINARY_HEADS
+                .iter()
+                .chain(DEVICE_ROLE_STEMS.iter())
+                .chain(RESIDUE_MORPHEMES.iter())
+                .any(|head| {
+                    seg.strip_prefix(head).is_some_and(|residue| {
+                        !residue.is_empty()
+                            // Credential or identifier material
+                            // behind an ordinary head
+                            // (`productkey`, `licensekey`,
+                            // `deviceinstanceid`) is never an
+                            // ordinary compound standing exact;
+                            // it judges by its credential
+                            // category in every sink, benign
+                            // twins exact.
+                            && !crabby_redact::supplement::supplement_bare_key_word(residue)
+                            && !crabby_redact::supplement::SUPPLEMENT_KEYS
+                                .iter()
+                                .any(|key| residue.starts_with(key))
+                            && !IDENTITY_STEMS
+                                .iter()
+                                .chain(PERSON_STEMS.iter())
+                                .any(|stem| residue.starts_with(stem))
+                            && !["instance", "serial", "signature"]
+                                .iter()
+                                .any(|stem| residue.starts_with(stem))
+                    })
+                })
+                // An address compound whole (`pciaddress`,
+                // `homeaddress`, `streetaddress`) is an
+                // ordinary label; an identity stem
+                // compound (`emailaddress`,
+                // `recoveryaddress`) judged identity
+                // above, and a pattern address identifier
+                // (`macaddress`, `adapteraddress`) stays
+                // sensitive in the property sink by its
+                // pattern, never by this category.
+                || seg
+                    .strip_suffix("address")
+                    .is_some_and(|prefix| !prefix.is_empty())))
+}
+
+/// Compound-label classification of a segment,
+/// memoised per segment: every sink asks the same
+/// segment the same category question, and a flood
+/// repeating one token judges it once. Bounded
+/// cache, cleared whole at the cap, so a
+/// distinct-segment flood stays linear too.
+#[derive(Clone, Copy, Default)]
+struct CompoundClass {
+    identity_compound: bool,
+    metadata: bool,
+    ordinary: bool,
+    identity_label: bool,
+    topic_compound: bool,
+}
+
+fn compound_class(seg: &str) -> CompoundClass {
+    thread_local! {
+        static CLASS_CACHE: std::cell::RefCell<std::collections::HashMap<String, CompoundClass>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(cached) = CLASS_CACHE.with(|cache| cache.borrow().get(seg).copied()) {
+        return cached;
+    }
+    // Metadata boundary candidate first: a fragment
+    // agent spelling inside a metadata compound
+    // (`spokesper` in `spokespersonid`, `operatorver`
+    // in `operatorversion`) never judges the compound
+    // identity. An identity, person or recovery/backup
+    // stem compound (`personid`, `administratorid`,
+    // `secretaryid`, `recoveryid`) and the
+    // `-ant`/`-ent` id compound (`studentid`) override
+    // the metadata candidate in every sink.
+    let metadata_candidate = metadata_agent_compound_uncached(seg, false, false);
+    let stem_identity = IDENTITY_STEMS
+        .iter()
+        .chain(PERSON_STEMS.iter())
+        .any(|stem| stem_segment_matches(seg, stem));
+    let topic_identity =
+        identity_topic_compound_label_uncached(seg) && (!metadata_candidate || stem_identity);
+    // An exact supplement key head carrying a residue
+    // (`passwordcorrecthorse`, `bindpwcorrecthorse`,
+    // `sessioncorrecthorse`, `authcorrecthorse`) is a
+    // completed glued credential compound, never a
+    // compound label preserving its residue in label
+    // position; it splits at the key head in every
+    // sink, benign follower exact behind the mask.
+    // A topic compound (`passwordinfo`, `tokenring`,
+    // `secretmenu`, `sessioninfo`), a recovery/backup
+    // stem spelled behind the key head
+    // (`passwordrecovery`, `passwordbackup`), and a
+    // longer identity/person stem head spelling over
+    // the key fragment (`secretarycorrecthorse` over
+    // `secret`) judge by their compound category
+    // whole, benign twins exact.
+    let exact_key_head = !topic_identity
+        && crabby_redact::supplement::SUPPLEMENT_KEYS
+            .iter()
+            .filter(|key| seg.len() > key.len() && seg.starts_with(**key))
+            .max_by_key(|key| key.len())
+            .is_some_and(|key| {
+                seg[key.len()..].bytes().all(|b| b.is_ascii_lowercase())
+                    && !seg[key.len()..].starts_with("recovery")
+                    && !seg[key.len()..].starts_with("backup")
+                    && !IDENTITY_STEMS
+                        .iter()
+                        .chain(PERSON_STEMS.iter())
+                        .any(|stem| {
+                            stem_forms(stem).iter().any(|form| {
+                                form.len() > key.len() && seg.starts_with(form.as_str())
+                            })
+                        })
+            });
+    let topic_ordinary = ordinary_topic_compound_label_uncached(seg, topic_identity);
+    // An ordinary topic compound whole
+    // (`streetaddress`, `homeaddress`,
+    // `adapteraddress`, `generalnotes`) never judges
+    // identity by a fragment agent spelling buried in
+    // its head (`stree` in `streetaddress`, `gener`
+    // in `generalnotes`); an identity, person or
+    // recovery/backup stem compound
+    // (`emailaddress`, `secretarygeneral`,
+    // `recoveryinfo`) judges identity whole.
+    let ordinary_topic_precedence = topic_ordinary && !stem_identity && {
+        // Only a fragment agent spelling buried
+        // inside the ordinary topic head itself
+        // (`stree` in `streetaddress`, `gener` in
+        // `generalnotes`) is overridden; an agent
+        // spelling spanning head and residue
+        // (`deviceinstan` in `deviceinstanceid`)
+        // judges identity whole.
+        let valid = residue_validity(seg);
+        RESIDUE_MORPHEMES
+            .iter()
+            .filter(|morpheme| seg.starts_with(**morpheme))
+            .map(|morpheme| morpheme.len())
+            .chain(
+                ORDINARY_HEADS
+                    .iter()
+                    .chain(DEVICE_ROLE_STEMS.iter())
+                    .filter(|head| seg.starts_with(**head))
+                    .map(|head| head.len()),
+            )
+            .any(|head_end| {
+                head_end < seg.len()
+                    && residue_sequence_at(seg, &valid, head_end, true)
+                    && (5..head_end).any(|split| {
+                        agent_suffix(&seg[..split])
+                            && seg.len() - split >= 3
+                            && !single_metadata_residue(&seg[split..])
+                    })
+            })
+    };
+    let identity_compound = identity_compound_label_uncached(seg)
+        && (!metadata_candidate || stem_identity)
+        && !exact_key_head
+        && !ordinary_topic_precedence;
+    let identity_label = identity_label_segment_uncached(seg)
+        && (!metadata_candidate || stem_identity)
+        && !exact_key_head
+        && !ordinary_topic_precedence;
+    let metadata = metadata_candidate && !identity_compound && !identity_label;
+    let class = CompoundClass {
+        identity_compound,
+        metadata,
+        ordinary: ordinary_compound_label_uncached(
+            seg,
+            identity_compound,
+            topic_ordinary,
+            exact_key_head,
+        ),
+        identity_label,
+        topic_compound: topic_identity || topic_ordinary || metadata,
+    };
+    CLASS_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 8192 {
+            cache.clear();
+        }
+        cache.insert(seg.to_string(), class);
+    });
+    class
+}
+
+pub(crate) fn identity_label_segment(seg: &str) -> bool {
+    compound_class(seg).identity_label
+}
+
+pub(crate) fn identity_compound_label(seg: &str) -> bool {
+    compound_class(seg).identity_compound
+}
+
+pub(crate) fn metadata_agent_compound(seg: &str) -> bool {
+    compound_class(seg).metadata
+}
+
+pub(crate) fn ordinary_compound_label(seg: &str) -> bool {
+    compound_class(seg).ordinary
+}
+
+/// Topic-spelling compound label whole (`operatorinfo`,
+/// `secretarygeneral`, `generalnotes`, `studentid`):
+/// the standalone label stands exact, never a label
+/// glued to its residue. A category compound whose
+/// residue is a credential tail (`operatorcitizenship`
+/// alone) is not a topic compound and still splits.
+pub(crate) fn topic_compound_label(seg: &str) -> bool {
+    compound_class(seg).topic_compound
+}
+
+/// Compound label category in label position:
+/// identity, metadata or ordinary compound whole,
+/// benign twins exact, the follower judging by
+/// head category in every sink.
+pub(crate) fn compound_label_category(seg: &str) -> bool {
+    let class = compound_class(seg);
+    class.identity_compound || class.metadata || class.ordinary
+}
+
+/// An exact label segment whole (`operator`,
+/// `neighbour`, `customer`, `student`, `client`,
+/// `spokesperson`, `secretary`, `login`, `recovery`,
+/// `backup`, `colleague`, `pilot`, `driver`,
+/// `general`, an exact supplement key): label
+/// material in tail position, never a credential
+/// tail shielding itself. A category compound whose
+/// residue is a credential tail (`correcthorse`
+/// judged by its fragment agent spelling,
+/// `operatorcitizenship` behind a key segment) is
+/// not an exact label; in label position the
+/// compound category above preserves it whole, and
+/// standalone it still splits at its head.
+fn exact_label_segment(seg: &str) -> bool {
+    exact_key_segment(seg)
+        || bare_key_segment(seg)
+        || agent_suffix(seg)
+        || IDENTITY_STEMS
+            .iter()
+            .chain(PERSON_STEMS.iter())
+            .any(|stem| stem_segment_matches(seg, stem))
+        || ORDINARY_HEADS
+            .iter()
+            .chain(DEVICE_ROLE_STEMS.iter())
+            .any(|head| seg == *head)
+}
+
+/// An exact head segment whole (`operator`,
+/// `secretary`, `recovery`, `student`, `login`,
+/// `api`, an exact supplement key, an ordinary
+/// head): the head spelling of a separated compound
+/// label (`operator-citizenship`,
+/// `secretary-general`, `recovery-info`), never a
+/// compound label carrying its residue
+/// (`operatorinfo`, `secretarygeneral`,
+/// `recoveryinfo`).
+fn head_segment(seg: &str) -> bool {
+    exact_key_segment(seg)
+        || exact_stem_label(seg, IDENTITY_STEMS)
+        || exact_stem_label(seg, PERSON_STEMS)
+        || agent_suffix(seg)
+        || ORDINARY_HEADS
+            .iter()
+            .chain(DEVICE_ROLE_STEMS.iter())
+            .any(|head| seg == *head)
+}
+
+/// An ordinary label segment whole (`before`,
+/// `figure`, `nature`, `picture`, `colleague`,
+/// `pciaddress`, `generalhobby`, `operatorversion`):
+/// label material in tail position, never a
+/// credential tail, and never arming its follower
+/// either. A passphrase tail spelling
+/// (`correcthorse`) and an identity compound
+/// (`operatorcitizenship`, `operatorhobby`) are
+/// not ordinary labels.
+fn ordinary_label_segment(seg: &str) -> bool {
+    if ordinary_head_segment(seg) || ordinary_compound_label(seg) || metadata_agent_compound(seg) {
+        return true;
+    }
+    if seg.len() < 3
+        || !seg.bytes().all(|b| b.is_ascii_lowercase())
+        || identity_label_segment(seg)
+        || compound_label_category(seg)
+        || exact_key_segment(seg)
+        || bare_key_segment(seg)
+    {
+        return false;
+    }
+    // Vowel-plus-`-re` ordinary word (`before`,
+    // `figure`, `nature`, `picture`, `future`,
+    // `culture`, `structure`) or an exact topic
+    // field word (`education`, `operation`,
+    // `security`, `notes`, `info`, `file`, `data`,
+    // `profile`): ordinary label material whole,
+    // never a passphrase tail (`correcthorse` is
+    // neither and masks in tail position).
+    let vowel_re = seg.strip_suffix("re").is_some_and(|stem| {
+        stem.chars()
+            .last()
+            .is_some_and(|c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u'))
+    });
+    vowel_re || RESIDUE_MORPHEMES.contains(&seg)
+}
+
+/// Every prefix end of a segment that spells a
+/// compound label whole (identity, metadata or
+/// ordinary), for a compound label glued to a
+/// credential tail however long its residue sequence
+/// runs (`operatorsinfocorrecthorse`,
+/// `studentidcorrecthorse`,
+/// `generalnotescorrecthorse`): the label prefix
+/// stands, the tail behind it masks by tail
+/// category, exactly like the short compound twin.
+pub(crate) fn compound_label_prefix_ends(seg: &str) -> Vec<usize> {
+    compound_label_prefix_ends_class(seg, false)
+}
+
+/// An identity compound label prefix reaching the
+/// end of a truncated property key, however long its
+/// residue sequence runs past the cap: the key fails
+/// closed sensitive exactly like the short compound.
+pub(crate) fn identity_compound_prefix_near(seg: &str) -> bool {
+    identity_compound_label(seg)
+        || identity_label_segment(seg)
+        || compound_label_prefix_ends_class(seg, true)
+            .into_iter()
+            .any(|end| end + 16 >= seg.len())
+}
+
+fn compound_label_prefix_ends_class(seg: &str, identity_only: bool) -> Vec<usize> {
+    let mut starts: Vec<(usize, bool)> = Vec::new();
+    let mut ends = Vec::new();
+    // Agent head carrying a residue sequence, an
+    // `-ant`/`-ent` head carrying `id`, or a metadata
+    // head carrying a single metadata residue.
+    for split in 5..seg.len() {
+        let agent = &seg[..split];
+        if agent_suffix(agent) {
+            starts.push((split, false));
+            if agent.ends_with("ant") || agent.ends_with("ent") {
+                for residue in ["id", "ids", "sid", "sids"] {
+                    if seg[split..].starts_with(residue) {
+                        ends.push(split + residue.len());
+                    }
+                }
+            }
+            if identity_only {
+                continue;
+            }
+            let rest = seg[split..].strip_prefix('s').unwrap_or(&seg[split..]);
+            let rest_at = seg.len() - rest.len();
+            for morpheme in ["version", "id", "type", "status"] {
+                if rest.starts_with(morpheme) {
+                    ends.push(rest_at + morpheme.len());
+                    if rest[morpheme.len()..].starts_with('s') {
+                        ends.push(rest_at + morpheme.len() + 1);
+                    }
+                }
+            }
+        }
+    }
+    // Identity/person stem, with an ordinary prefix,
+    // carrying a residue sequence.
+    for stem in IDENTITY_STEMS.iter().chain(PERSON_STEMS.iter()) {
+        for form in stem_forms(stem) {
+            for (pos, _) in seg.match_indices(form.as_str()) {
+                let prefix = &seg[..pos];
+                if !(prefix.is_empty()
+                    || (prefix.chars().all(|c| c.is_ascii_alphabetic())
+                        && !prefix_material(prefix)))
+                {
+                    continue;
+                }
+                starts.push((pos + form.len(), true));
+            }
+        }
+    }
+    // Ordinary topic/boundary/device head carrying a
+    // residue sequence.
+    if !identity_only {
+        for head in RESIDUE_MORPHEMES
+            .iter()
+            .chain(ORDINARY_HEADS.iter())
+            .chain(DEVICE_ROLE_STEMS.iter())
+        {
+            if seg.starts_with(head) && head.len() < seg.len() {
+                starts.push((head.len(), true));
+            }
+        }
+    }
+    ends.extend(residue_sequence_ends_from(seg, &starts));
+    ends.retain(|&end| end > 0 && end < seg.len());
+    ends.sort_unstable();
+    ends.dedup();
+    ends
+}
+
+/// Shared foundation key category for a spaced label the
+/// supplement key set does not carry (`api`, `private`,
+/// `refresh`, `code`, `clientid`, `mfa`): the foundation
+/// engine itself judges the assignment spelling, so the
+/// spaced spelling arms exactly where its assignment
+/// twin arms and ordinary labels stand (`device
+/// correcthorse`, `colleague correcthorse`). Bounded:
+/// only a short label segment and the passphrase
+/// follower are judged, once per token pair.
+pub(crate) fn foundation_label_category(seg: &str, follower: &str) -> bool {
+    // A metadata or ordinary compound label
+    // (`operatorsid`, `generalhobby`) never arms its
+    // follower, whatever key spelling its plural
+    // form buries, like the singular twin; the
+    // foundation generic assignment judgement must
+    // not override the pinned compound boundary.
+    if seg.len() > 32
+        || follower.len() > 64
+        || metadata_agent_compound(seg)
+        || ordinary_compound_label(seg)
+    {
+        return false;
+    }
+    let judged = crabby_redact::redact(&format!("{seg}={follower}"));
+    !judged.contains(follower) && (judged.contains("[redacted]") || judged.contains("<redacted>"))
+}
+
+/// A label segment in any shared category: supplement
+/// key, identity label, or foundation key. The same
+/// category arms a spaced follower, a joined tail
+/// (`login=correcthorse`, `login%20correcthorse`,
+/// `api:correcthorse` in userinfo), a path segment
+/// behind it (`/login/correcthorse`) and a property
+/// key, whatever joiner spelling carries it; ordinary
+/// labels (`device`, `colleague`, `theme`) never arm.
+fn label_segment_category(seg: &str, tail: &str) -> bool {
+    bare_key_segment(seg) || identity_label_segment(seg) || foundation_label_category(seg, tail)
+}
+
+/// A label segment directly joined to an alphabetic
+/// passphrase tail segment, by category: the segment
+/// before the tail, or the concatenated label segments
+/// before it (`client-id=correcthorse` judges as
+/// `clientid`, `db-login=correcthorse` as `dblogin`),
+/// bounded so a separator flood stays linear. Benign
+/// assignments keep standing (`monkey=banana`,
+/// `theme=dark`, `host=server`, `login=menu`).
+fn label_tail_pair(segs: &[String]) -> bool {
+    // Concatenated compound label judged at the first
+    // and last passphrase tail only, however long its
+    // residue sequence runs
+    // (`operator-info-info-...-correcthorse` judges
+    // exactly like `operatorinfo=correcthorse`), so a
+    // separator flood stays linear.
+    let passphrase: Vec<usize> = segs
+        .iter()
+        .enumerate()
+        .filter(|(idx, tail)| {
+            *idx > 0 && alphabetic_passphrase_follower(std::slice::from_ref(tail))
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    for (order, &idx) in passphrase.iter().enumerate() {
+        let tail = &segs[idx];
+        if label_segment_category(&segs[idx - 1], tail) {
+            return true;
+        }
+        if order == 0 || order + 1 == passphrase.len() {
+            let label: String = segs[..idx].concat();
+            if label_segment_category(&label, tail) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// A glued label-plus-tail segment
+/// (`passwordcorrecthorse`, `logincorrecthorse`,
+/// `apicorrecthorse`, `passwordhunter2`,
+/// `password123456`, `passwordabc123`,
+/// `passwordcorrecthorse2`): the label prefix judges
+/// by the same shared category as its joined/spaced
+/// twin (`password=correcthorse`,
+/// `password hunter2`, `password-hunter2`), so the
+/// display sink is never weaker than the foundation
+/// judgement it routes through, which masks the tail
+/// of the key spellings. The tail judges by the same
+/// category whatever shape it takes: an alphabetic
+/// passphrase, a mixed digit-bearing generic value,
+/// or a long digit-only tail. A short digit suffix
+/// is version/model material, not a tail
+/// (`password2024`, `sha256`, `rsa2048`, `oauth2`
+/// stand exact), and a benign glued compound whose
+/// remainder carries digits arms fail-closed,
+/// pinned as a conflict (`keyboard123`,
+/// `tokenring123`, `loginpage123`). Returns the
+/// label length in characters. The longest exact
+/// label prefix decides (`usernamecorrecthorse`
+/// keeps `username`, not `user`; `passphrase` and
+/// `passwordmenu` are whole label/topic compounds,
+/// never `pass` glued to a generic residue, and
+/// `emailaddress` is an identity label compound,
+/// never `email` glued to a tail): a remainder that
+/// is prose, metadata residue or too short stands
+/// exact (`secretmenu`, `tokenring`, `keyboard`,
+/// `secretary`, `loginpage`, `accountsettings`,
+/// `logininfo`), a credential remainder masks.
+/// Bounded: one alphanumeric segment inside the
+/// callers' scan window, exact label prefixes of at
+/// most 16 characters, a compound label prefix
+/// however long its residue sequence runs, foundation
+/// judgement only when no exact label prefix decides.
+pub(crate) fn glued_label_tail_split(seg: &str) -> Option<usize> {
+    if seg.len() < 8
+        || !seg.chars().all(|c| c.is_ascii_alphanumeric())
+        || !seg.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    // Memoised per segment: a flood repeating one
+    // token judges it once, however many sinks ask.
+    // Bounded cache, cleared whole at the cap, so a
+    // distinct-segment flood stays linear too.
+    thread_local! {
+        static GLUED_CACHE: std::cell::RefCell<std::collections::HashMap<String, Option<usize>>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(cached) = GLUED_CACHE.with(|cache| cache.borrow().get(seg).copied()) {
+        return cached;
+    }
+    let judged = glued_label_tail_split_uncached(seg);
+    GLUED_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 8192 {
+            cache.clear();
+        }
+        cache.insert(seg.to_string(), judged);
+    });
+    judged
+}
+
+fn glued_label_tail_split_uncached(seg: &str) -> Option<usize> {
+    // A topic compound label whole is a label, never
+    // a label glued to its residue
+    // (`employeeprofile correcthorse` arms the
+    // follower, it does not mask `profile`;
+    // `secretarygeneral`, `generalnotes`,
+    // `recoveryinfo` and `studentid` stand exact).
+    // A category compound whose residue is itself a
+    // credential tail (`operatorcitizenship` alone,
+    // `secretarycitizenship` alone) still splits at
+    // its head standalone; in label position the
+    // same segment is the compound label whole and
+    // arms its follower, benign twins exact.
+    if seg.chars().all(|c| c.is_ascii_alphabetic()) && topic_compound_label(seg) {
+        return None;
+    }
+    // Tail category, whatever shape the tail takes:
+    // an alphabetic passphrase (`correcthorse`), a
+    // mixed digit-bearing generic value (`hunter2`,
+    // `abc123`, `correcthorse2`), or a long digit-only
+    // tail (`123456`). A short digit suffix stands as
+    // version/model material (`2024`, `256`, `2048`).
+    let tail_is_credential = |tail: &str| {
+        if tail.chars().all(|c| c.is_ascii_digit()) {
+            return tail.len() >= 6;
+        }
+        if tail.chars().all(|c| c.is_ascii_alphabetic()) {
+            return tail.len() >= 6
+                && crabby_redact::supplement::generic_credential_value(tail)
+                && !crabby_redact::supplement::PROSE_WORDS.contains(&tail)
+                && !matches!(tail, "address" | "handle" | "version" | "versions");
+        }
+        tail.len() >= 2
+            && crabby_redact::supplement::generic_credential_value(tail)
+            && !crabby_redact::supplement::PROSE_WORDS.contains(&tail)
+    };
+    // Longest exact label prefix: supplement key or
+    // identity/person stem spelled whole at the
+    // segment head, singular or plural (`women`,
+    // `people`, `secretaries` split whole, never a
+    // fragment), alphabetic label material only.
+    let compound_ends = compound_label_prefix_ends(seg);
+    // A fragment agent spelling inside a credential
+    // tail (`neighbourcor` in `neighbourcorrecthorse`,
+    // `operatorcor` in `operatorcorrecthorse`,
+    // `operatoror` in `operatororange`,
+    // `operatoruniver` in `operatoruniversity`) never
+    // decides the split or the standing residue where
+    // a shorter exact label head carries the whole
+    // tail (`neighbour`, `operator`); where no shorter
+    // exact head exists (`educationcor` in
+    // `educationcorrecthorse`) the fragment split
+    // stands fail-closed. A generic fragment label
+    // (`pciadd` in `pciaddress`) is never a foundation
+    // label either: discovery labels are exact label,
+    // topic compound or bare key material whole.
+    let shorter_label = |label_len: usize| {
+        (2..label_len).any(|short| {
+            let label = &seg[..short];
+            tail_is_credential(&seg[short..])
+                && (exact_label_segment(label)
+                    || topic_compound_label(label)
+                    || crabby_redact::supplement::supplement_bare_key_word(label)
+                    || compound_ends.contains(&short))
+        })
+    };
+    let fragment_r = |label: &str, tail: &str| {
+        label.ends_with('r') && tail.starts_with('r') && shorter_label(label.len())
+    };
+    let exact_prefix = (2..=seg.len().min(16)).rev().find(|&label_len| {
+        let label = &seg[..label_len];
+        label.chars().all(|c| c.is_ascii_alphabetic())
+            && (exact_key_segment(label)
+                || exact_stem_label(label, IDENTITY_STEMS)
+                || exact_stem_label(label, PERSON_STEMS))
+    });
+    if let Some(label_len) = exact_prefix {
+        let tail = &seg[label_len..];
+        // A compound label prefix longer than the exact
+        // stem decides over the stem fragment
+        // (`secretarygeneralcorrecthorse` keeps
+        // `secretarygeneral`, never `secretary` glued
+        // to `generalcorrecthorse`), however long its
+        // residue sequence runs.
+        if let Some(compound_len) = compound_ends
+            .iter()
+            .copied()
+            .filter(|&end| end > label_len && tail_is_credential(&seg[end..]))
+            .max()
+        {
+            return Some(compound_len);
+        }
+        return (!tail.is_empty() && tail_is_credential(tail)).then_some(label_len);
+    }
+    // Compound label prefix glued to a credential
+    // tail (`operatorsinfocorrecthorse`,
+    // `studentidcorrecthorse`,
+    // `generalnotescorrecthorse`, and the same
+    // compound however long its residue sequence
+    // runs): the longest compound label prefix
+    // decides, the tail masks by tail category.
+    if let Some(compound_len) = compound_ends
+        .iter()
+        .copied()
+        .filter(|&end| tail_is_credential(&seg[end..]))
+        .max()
+    {
+        return Some(compound_len);
+    }
+    // An ordinary compound label whole stands exact
+    // standalone (`generalhobby`, `generalcorrecthorse`,
+    // `pilotcorrecthorse`, `drivercorrecthorse`,
+    // `representativecorrecthorse` like
+    // `colleaguecorrecthorse`); a topic compound
+    // prefix glued to a credential tail above
+    // (`generalnotescorrecthorse`,
+    // `pilotnotescorrecthorse`) still splits at the
+    // topic compound.
+    if seg.chars().all(|c| c.is_ascii_alphabetic()) && ordinary_compound_label(seg) {
+        return None;
+    }
+    // Category compound whose residue is prose, topic
+    // or too short stands exact standalone
+    // (`operatorhobby`, `operatorprivacy`,
+    // `operatoreducation`, `operatorexam`,
+    // `operatorquiz`, `operatorxyz`, `spokespersonhobby`,
+    // `undersecretaryhobby`); only a credential-shaped
+    // residue splits at its head standalone
+    // (`operatorcitizenship`, `operatororange`).
+    if seg.chars().all(|c| c.is_ascii_alphabetic()) && identity_compound_label(seg) {
+        let agent_residue_standing = (5..seg.len()).any(|split| {
+            let (agent, residue) = seg.split_at(split);
+            agent_suffix(agent)
+                && !(agent.ends_with('r') && shorter_label(split))
+                && residue.len() >= 3
+                && !ordinary_head_segment(seg)
+                && !single_metadata_residue(residue)
+                && !tail_is_credential(residue)
+        });
+        let stem_residue_standing = IDENTITY_STEMS
+            .iter()
+            .chain(PERSON_STEMS.iter())
+            .any(|stem| {
+                stem_forms(stem).iter().any(|form| {
+                    seg.match_indices(form.as_str()).any(|(pos, _)| {
+                        let residue = &seg[pos + form.len()..];
+                        residue.len() >= 3
+                            && !tail_is_credential(residue)
+                            && (pos == 0
+                                || matches!(*stem, "recovery" | "backup")
+                                || !prefix_material(&seg[..pos]))
+                    })
+                })
+            });
+        if agent_residue_standing || stem_residue_standing {
+            return None;
+        }
+    }
+    // Discovery prefixes keep a credential-length tail:
+    // a short digit tail (`password123456`,
+    // `passworda1`) is found by the exact label prefix
+    // above, while a discovered label must not be a
+    // fragment of the tail word itself
+    // (`operatorhunter2` splits at `operator`, never
+    // `operato` + `rhunter2`).
+    let max_label = (seg.len() - 6).min(16);
+    // Foundation key label prefix (`api`, `code`,
+    // `private`, `clientid` glued to a tail), judged
+    // by the foundation engine itself per prefix: the
+    // label must judge as a key with a passphrase
+    // follower, not merely carry a credential tail
+    // (the foundation masks a digit tail behind any
+    // generic label, so the tail alone proves nothing
+    // about the label). Memoised above, so a repeated
+    // flood token pays the scan once.
+    if let Some(label_len) = (2..=max_label).rev().find(|&label_len| {
+        let (label, tail) = seg.split_at(label_len);
+        label.chars().all(|c| c.is_ascii_alphabetic())
+            && tail_is_credential(tail)
+            // A fragment compound spelling (`operatorcitiz`
+            // in `operatorcitizenship`, `operatorp` in
+            // `operatorprivacy`) is never the foundation
+            // label; the head category decides the split
+            // (`operator[redacted]`), benign compound
+            // twins exact. A topic compound label
+            // (`information`) still judges by foundation.
+            && !(identity_compound_label(label) && !topic_compound_label(label))
+            && (exact_label_segment(label)
+                || topic_compound_label(label)
+                || crabby_redact::supplement::supplement_bare_key_word(label))
+            && !fragment_r(label, tail)
+            && foundation_label_category(label, "correcthorse")
+    }) {
+        return Some(label_len);
+    }
+    // Compound label prefix (`dbpassword`, `totp`,
+    // `plainsecret`, `operator` glued to a tail),
+    // unless the whole segment is itself the label. An
+    // identity candidate whose final letter repeats as
+    // the tail's first letter is a fragment of the
+    // tail word, not a label (`colleaguecorrecthorse`
+    // never splits `colleaguecor` + `recthorse`); a
+    // genuine role label glued to such a fragment tail
+    // stands, pinned as the fragment boundary.
+    let candidate = (2..=max_label).rev().find(|&label_len| {
+        let (label, tail) = seg.split_at(label_len);
+        label.chars().all(|c| c.is_ascii_alphabetic())
+            && tail_is_credential(tail)
+            && (crabby_redact::supplement::supplement_bare_key_word(label)
+                || (identity_label_segment(label)
+                    && exact_label_segment(label)
+                    && !fragment_r(label, tail)))
+    });
+    if candidate.is_some()
+        && seg.chars().all(|c| c.is_ascii_alphabetic())
+        && (exact_key_segment(seg) || foundation_label_category(seg, "correcthorse"))
+    {
+        return None;
+    }
+    candidate
+}
+
+fn glued_label_tail_segment(seg: &str) -> bool {
+    glued_label_tail_split(seg).is_some()
+}
+
+/// Push a glued segment with its tail masked and its
+/// label spelling preserved, whatever script spells
+/// the label (`password[redacted]`, fullwidth label
+/// twin alike).
+fn push_glued_masked(out: &mut String, part: &str, label_chars: usize) {
+    let label_end = part
+        .char_indices()
+        .nth(label_chars)
+        .map(|(at, _)| at)
+        .unwrap_or(part.len());
+    out.push_str(&part[..label_end]);
+    out.push_str("[redacted]");
+}
+
+fn key_segment(token: &str) -> bool {
+    folded_segments(token)
+        .iter()
+        .any(|seg| bare_key_segment(seg))
+}
+
+/// Identity shapes (UUID, IP, MAC, email, filesystem
+/// path) the local stage either placeholderises or
+/// leaves exact. The shape alone must never shield key
+/// or credential material inside it
+/// (`bindpw@plainsecret`, `/bindpw/plainsecret`): shape
+/// tokens gate whenever they carry such material, and
+/// stand exact only when they are ordinary
+/// (`user@example.com`, `/home/user/today`).
+fn local_shape_token(token: &str) -> bool {
+    local_shape_token_segs(token, &folded_segments(token))
+}
+
+fn local_shape_token_segs(token: &str, segs: &[String]) -> bool {
+    let core = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`'
+        )
+    });
+    if core.starts_with("\\\\")
+        || core.starts_with("~/")
+        || core.starts_with('/')
+        || (core.len() >= 3
+            && core.as_bytes()[1] == b':'
+            && matches!(core.as_bytes()[2], b'\\' | b'/'))
+    {
+        return true;
+    }
+    if core.len() == 36
+        && core.chars().filter(|c| *c == '-').count() == 4
+        && core.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    {
+        return true;
+    }
+    if core.contains('@') && !core.contains("://") {
+        return true;
+    }
+    // IP / MAC: every segment short hex/numeric.
+    segs.len() >= 3
+        && segs
+            .iter()
+            .all(|seg| seg.len() <= 4 && seg.chars().all(|c| c.is_ascii_hexdigit()))
+        && core
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '-'))
+}
+
+fn exact_key_segment(seg: &str) -> bool {
+    crabby_redact::supplement::SUPPLEMENT_KEYS.contains(&seg)
+}
+
+/// A label piece whose last segment is an exact supplement
+/// key and whose earlier segments are ordinary
+/// (`bindpw`, `db-bindpw`): it arms the segment behind a
+/// path separator. A completed credential compound
+/// (`plainsecret`, `menu-plainsecret`) and a topic compound
+/// (`secret-menu`) do not.
+fn label_piece(piece: &str) -> bool {
+    let segs = folded_segments(piece);
+    segs.last().is_some_and(|seg| exact_key_segment(seg))
+        && segs[..segs.len() - 1]
+            .iter()
+            .all(|seg| exact_key_segment(seg) || !credential_segment(seg))
+}
+
+/// Valid email domain run in a token: `(at, domain
+/// start, domain end)` byte spans. The domain run ends
+/// at a query/fragment/path/list neighbour, so a benign
+/// neighbour behind a valid domain stands with it
+/// (`user@example.com?y=2`, `user@example.com/today`)
+/// exactly like the bare email, while a tail with no
+/// valid domain (`colleague@correcthorse?y=2`) still
+/// masks and restores its neighbour.
+fn email_domain_run(token: &str) -> Option<(usize, usize, usize)> {
+    let at = token.find('@')?;
+    let local = token[..at].trim_start_matches(|c: char| {
+        matches!(
+            c,
+            ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`'
+        )
+    });
+    if local.is_empty() || local.contains('@') {
+        return None;
+    }
+    let start = at + 1;
+    let end = token[start..]
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '.')))
+        .map(|rel| start + rel)
+        .unwrap_or(token.len());
+    let domain = &token[start..end];
+    if domain.contains('.')
+        && !domain.starts_with(['.', '-'])
+        && !domain.ends_with(['.', '-'])
+        && !domain.contains("..")
+        && domain
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+    {
+        Some((at, start, end))
+    } else {
+        None
+    }
+}
+
+fn valid_email_domain(token: &str) -> bool {
+    email_domain_run(token).is_some()
+}
+
+/// Key or credential material inside a shape token, by
+/// category: a supplement key segment anywhere
+/// (`bindpw@...`, `/bindpw/...`, `.../plainsecret`), or a
+/// credential tail joined by `@` with no valid email
+/// domain behind it (`colleague@hunter2`). A generic
+/// digit-bearing segment alone is ordinary filename /
+/// username material in a path or valid email
+/// (`/var/log/app2024.log`, `user2024@example.com`) and
+/// does not gate the shape on its own.
+/// Byte spans of planted/local `[redacted]` markers in
+/// a token: the marker segment itself is never masked
+/// again (`bindpw@[redacted]` stands, never
+/// `bindpw@[[redacted]]`), while a tail behind the
+/// marker arms by category.
+fn marker_spans(token: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = token[from..].find("[redacted]") {
+        let start = from + rel;
+        spans.push((start, start + "[redacted]".len()));
+        from = start + "[redacted]".len();
+    }
+    spans
+}
+
+fn shape_material_segs(token: &str, segs: &[String]) -> bool {
+    if segs.iter().any(|seg| bare_key_segment(seg)) {
+        return true;
+    }
+    // Identity/foundation label joined to a passphrase
+    // tail inside a shape (`/login/correcthorse`):
+    // material like its key-label twin, while an
+    // ordinary path segment behind an identity word
+    // stands (`/home/user/today`).
+    if label_tail_pair(segs) {
+        return true;
+    }
+    // Glued label-plus-tail segment inside a shape
+    // (`/passwordcorrecthorse`,
+    // `passwordcorrecthorse@example.com`): material
+    // like its joined twin, benign domain/path
+    // neighbours exact.
+    if segs.iter().any(|seg| glued_label_tail_segment(seg)) {
+        return true;
+    }
+    token.contains('@')
+        && !valid_email_domain(token)
+        && segs.iter().any(|seg| {
+            (credential_segment(seg) && !seg.chars().all(|c| c.is_ascii_hexdigit()))
+                || alphabetic_tail_segment(seg)
+        })
+}
+
+/// Judge a shape token segment by segment: credential
+/// segments mask, an exact key segment arms the segment
+/// behind a path separator (`/bindpw/today`), and every
+/// ordinary segment and delimiter stands exact, so
+/// every sink (display, export, audit, search) agrees
+/// that no credential survives while benign emails and
+/// paths are byte-exact.
+fn shape_token_judged(token: &str) -> String {
+    let segs = folded_segments(token);
+    let has_exact_key = segs.iter().any(|seg| exact_key_segment(seg));
+    let has_identity = segs.iter().any(|seg| identity_label_segment(seg));
+    let spans = marker_spans(token);
+    let domain_run = email_domain_run(token);
+    let valid_email = domain_run.is_some();
+    let at_joined = token.contains('@') && !valid_email;
+    let at_pos = token.find('@');
+    let mut out = String::with_capacity(token.len());
+    let mut rest = token;
+    let mut pos = 0usize;
+    let mut arm_next = false;
+    // An identity/foundation label arming a passphrase
+    // path component (`/login/correct-horse`) masks the
+    // whole component, not only its first segment.
+    let mut arm_component = false;
+    let mut prev_folded: Option<String> = None;
+    let mut prev_joiner: Option<char> = None;
+    while !rest.is_empty() {
+        let seg_len = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '?'))
+            .unwrap_or(rest.len());
+        let seg = &rest[..seg_len];
+        // A valid email domain segment stands exact
+        // (`password@example.com`); an alphabetic tail
+        // in the local part behind a key segment, or
+        // joined by `@` with no valid domain
+        // (`colleague@correcthorse`), arms like its
+        // digit-bearing twin.
+        let in_domain = domain_run.is_some_and(|(at, _, end)| pos > at && pos < end);
+        let after_at = at_pos.is_some_and(|at| pos > at);
+        let in_marker = spans.iter().any(|&(start, end)| pos >= start && pos < end);
+        // `?` is a segment boundary inside the run
+        // (`bindpw@plainsecret?y=2` masks the credential
+        // segment, the query neighbour stands exact),
+        // while the whole run still judges as one segment
+        // when no part does (`hunter?2`).
+        let part_mask = |part: &str, armed: bool| {
+            let part_folded = crabby_redact::supplement::folded_text(part);
+            // Compound label segment in label position
+            // (`/operatorcitizenship/correcthorse`,
+            // `operatorcitizenship@example.com`,
+            // `/generalhobby/menu`): the label whole
+            // stands exact, the following segment
+            // judges by head category; a final compound
+            // segment standalone still splits at its
+            // head (`/operatorcitizenship`).
+            let label_position = compound_label_category(&part_folded)
+                && (token[pos + seg_len..].chars().any(|c| c.is_alphanumeric())
+                    || (seg.len() > part.len() && seg.contains('?')))
+                && match (&prev_folded, prev_joiner) {
+                    (None, _) => true,
+                    (Some(prev), Some(joiner)) => {
+                        matches!(joiner, '-' | '_' | '.')
+                            && (ordinary_compound_label(prev)
+                                || metadata_agent_compound(prev)
+                                || (exact_label_segment(prev)
+                                    && !identity_label_segment(prev)
+                                    && !exact_key_segment(prev)))
+                    }
+                    _ => false,
+                };
+            // Label material stands exact only in label
+            // position (first segment, or a segment
+            // before a following segment); the same
+            // spelling in final tail position behind a
+            // key/badge/@ joiner masks like its
+            // passphrase twin (`colleague@today`,
+            // `bindpw-today`), benign short neighbours
+            // exact either way.
+            let label_material =
+                pos == 0 || token[pos + seg_len..].chars().any(|c| c.is_alphanumeric());
+            !part.is_empty()
+                && !in_marker
+                && !label_position
+                && (armed
+                    || (!in_domain
+                        && credential_segment(&part_folded)
+                        // A wildcard-only segment is foreign
+                        // prose material (a Japanese device
+                        // name folds to `?????`), not a
+                        // credential segment, unless armed
+                        // above by a key path segment.
+                        && !part_folded.chars().all(|c| c == '?')
+                        && !exact_key_segment(&part_folded)
+                        && !part_folded.chars().all(|c| c.is_ascii_hexdigit())
+                        && (bare_key_segment(&part_folded)
+                            || has_exact_key
+                            || at_joined))
+                    || (!in_domain
+                        && alphabetic_tail_segment(&part_folded)
+                        && !exact_key_segment(&part_folded)
+                        && !(label_material
+                            && (exact_label_segment(&part_folded)
+                                || ordinary_label_segment(&part_folded)
+                                || topic_compound_label(&part_folded)
+                                || metadata_agent_compound(&part_folded)
+                                || ordinary_compound_label(&part_folded)))
+                        && (has_exact_key
+                            || (at_joined && after_at)
+                            || arm_component
+                            || (has_identity
+                                && alphabetic_passphrase_follower(std::slice::from_ref(
+                                    &part_folded,
+                                )))))
+                    || (!in_domain && glued_label_tail_segment(&part_folded)))
+        };
+        let parts: Vec<&str> = seg.split('?').collect();
+        let masks: Vec<bool> = parts
+            .iter()
+            .enumerate()
+            .map(|(idx, part)| part_mask(part, arm_next && idx == 0))
+            .collect();
+        if !seg.is_empty() && !masks.iter().any(|mask| *mask) && part_mask(seg, false) {
+            out.push_str("[redacted]");
+        } else {
+            for (idx, part) in parts.iter().enumerate() {
+                if idx > 0 {
+                    out.push('?');
+                }
+                if masks[idx] {
+                    // A glued label-plus-tail segment
+                    // keeps its label, masks its tail
+                    // (`/password[redacted]`).
+                    let part_folded = crabby_redact::supplement::folded_text(part);
+                    match glued_label_tail_split(&part_folded) {
+                        Some(label_chars) if !in_domain => {
+                            push_glued_masked(&mut out, part, label_chars)
+                        }
+                        _ => out.push_str("[redacted]"),
+                    }
+                } else {
+                    out.push_str(part);
+                }
+            }
+        }
+        rest = &rest[seg_len..];
+        pos += seg_len;
+        if let Some(delim) = rest.chars().next() {
+            pos += delim.len_utf8();
+            // Only a path separator behind an exact key
+            // segment arms the next segment outright; an
+            // identity/foundation label arms a passphrase
+            // component behind it (`/login/correcthorse`),
+            // while `@`, `-` and other joiners keep
+            // topic/identity neighbours exact
+            // (`password@example.com`, `/secret-menu`,
+            // `/home/user/today`).
+            let last = parts.last().copied().unwrap_or("");
+            let last_folded = crabby_redact::supplement::folded_text(last);
+            let path_delim = matches!(delim, '/' | '\\');
+            let next_run = &rest[delim.len_utf8()..];
+            let next_len = next_run
+                .find(|c: char| !(c.is_alphanumeric() || c == '?'))
+                .unwrap_or(next_run.len());
+            let next_folded = crabby_redact::supplement::folded_text(&next_run[..next_len]);
+            let identity_arm = path_delim
+                && alphabetic_passphrase_follower(std::slice::from_ref(&next_folded))
+                && label_segment_category(&last_folded, &next_folded);
+            arm_next = path_delim && (exact_key_segment(&last_folded) || identity_arm);
+            if path_delim {
+                arm_component = identity_arm && !exact_key_segment(&last_folded);
+            }
+            if !last_folded.is_empty() {
+                prev_folded = Some(last_folded);
+            }
+            prev_joiner = Some(delim);
+            out.push(delim);
+            rest = &rest[delim.len_utf8()..];
+        }
+    }
+    out
+}
+
+/// Does this single token carry material the shared
+/// supplement judgement must see? Ordinary prose,
+/// assignments and paths stand exact through the local
+/// stage alone; only key-carrying, marker-carrying,
+/// auth, URL and joined-credential tokens gate.
+fn gated_token(token: &str) -> bool {
+    let folded = crabby_redact::supplement::folded_text(token);
+    let segs = segments_of_folded(&folded);
+    gated_folded(token, &folded, &segs)
+}
+
+/// Gate judgement on an already-folded token, so the
+/// shared pass folds each token exactly once.
+fn gated_folded(token: &str, folded: &str, segs: &[String]) -> bool {
+    let alignment = alignment_judged(token, folded);
+    gated_aligned(token, folded, segs, alignment.as_ref())
+}
+
+/// Gate judgement with the token's alignment judgement
+/// already computed once by the caller, so an encoded
+/// flood token is aligned a single time per sink pass.
+fn gated_aligned(token: &str, folded: &str, segs: &[String], alignment: Option<&String>) -> bool {
+    // Encoded/compat joiner spelling (`colleague%40...`,
+    // fullwidth `@`, `colleague&#64;...`): the folded
+    // spelling alone cannot judge it, because the plain
+    // joiner twin may be a benign identifier/assignment
+    // joiner (`colleague-correcthorse`,
+    // `monkey=banana`) while the obfuscated spelling is
+    // badge material. Alignment gates it, benign encoded
+    // neighbours included, so the shared judgement
+    // returns them byte-exact instead of mangling them
+    // (`user%40example.com`); a nested spelling the
+    // alignment cannot reproduce gates on its folded
+    // tail segment, fail-closed.
+    if alignment.is_some() {
+        return true;
+    }
+    if obfuscated_fallback_tail(segs) && obfuscation_material(token) {
+        return true;
+    }
+    // Device-id tokens (`win:USB\\VID_05AC\\[redacted]`,
+    // serial already needle-masked) are owned by the local
+    // win/needle stage; the shared pass must not collapse
+    // the id structure. A key segment inside still gates.
+    if folded.starts_with("win:") && !segs.iter().any(|seg| bare_key_segment(seg)) {
+        return false;
+    }
+    if folded.contains("[redacted]") {
+        return true;
+    }
+    if folded.contains("://") {
+        return true;
+    }
+    if local_shape_token_segs(token, segs) {
+        return shape_material_segs(token, segs);
+    }
+    if segs.iter().any(|seg| bare_key_segment(seg)) {
+        return true;
+    }
+    // Glued label-plus-passphrase-tail segment
+    // (`passwordcorrecthorse`, `logincorrecthorse`):
+    // gates like its joined/spaced twin, benign glued
+    // compounds standing by tail value judgement.
+    if segs.iter().any(|seg| glued_label_tail_segment(seg)) {
+        return true;
+    }
+    // Joined credential tail: a joiner between segments
+    // and a credential segment among them
+    // (`colleague#plainsecret`, `colleague\menu\hunter2`,
+    // `menu=hunter2`). A bare prose word never gates.
+    if segs.len() >= 2 && segs.iter().any(|seg| credential_segment(seg)) {
+        return true;
+    }
+    // Label joined to an alphabetic passphrase tail by
+    // any joiner spelling (`login=correcthorse`,
+    // `login:correcthorse`, `login%20correcthorse`,
+    // `api=correcthorse`): the assignment/encoded twin
+    // of the spaced form arms exactly where the spaced
+    // form arms, and ordinary assignments stand
+    // (`monkey=banana`, `theme=dark`, `login=menu`).
+    if segs.len() >= 2 && label_tail_pair(segs) {
+        return true;
+    }
+    // Badge-joined alphabetic tail (`colleague#correcthorse`):
+    // a badge joiner (not an identifier, path, assignment,
+    // query or list joiner, so `monkey=banana`,
+    // `colleague-correcthorse` and `/home/user/today`
+    // never gate) joining an alphabetic credential tail
+    // gates for the shared judgement, exactly like its
+    // digit-bearing twin.
+    segs.len() >= 2 && segs.iter().any(|seg| alphabetic_tail_segment(seg)) && badge_joiner(folded)
+}
+
+/// A badge joiner glyph in folded spelling: any
+/// non-alphanumeric material that is not an identifier,
+/// path, assignment, query, list or userinfo joiner.
+/// An alphabetic tail behind badge material arms like
+/// its digit-bearing twin (`colleague+correcthorse`
+/// like `colleague+hunter2`), whatever glyph spells it.
+fn badge_joiner(folded: &str) -> bool {
+    folded.chars().any(badge_char)
+}
+
+fn badge_char(c: char) -> bool {
+    !c.is_alphanumeric()
+        && !c.is_whitespace()
+        && !matches!(
+            c,
+            '=' | ':' | '/' | '@' | '?' | '&' | ';' | ',' | '|' | '-' | '_' | '.'
+        )
+}
+
+/// Encoded-spelling judgement, span-aware.
+///
+/// The folded spelling of a token loses *how* a joiner
+/// was spelled: `colleague@correcthorse` and
+/// `colleague%40correcthorse` fold alike, but the plain
+/// `@` token is a shape token judged segment by segment
+/// while the encoded spelling is not, so the alphabetic
+/// tail stood whole behind every encoded, entity,
+/// escape, fullwidth or Unicode-dash joiner spelling
+/// (`%40`, `&#64;`, `&commat;`, `\u0040`, fullwidth
+/// `@`, `%2D`, fullwidth/U+2010 hyphen) even though its
+/// plain, digit-bearing and `plainsecret` twins mask.
+/// An obfuscated joiner spelling is badge material by
+/// category, whatever glyph it spells: the segment
+/// behind it judges exactly like a badge-joined tail,
+/// and a benign segment behind it (`user%40example.com`
+/// valid domain, `secret%2Dmenu`, `theme%3Ddark`,
+/// `api%2Ffoo%2Fbar`) stands byte-exact, joiner spelling
+/// preserved. The same alignment judges an encoded
+/// letter inside a segment (`colleague%63orrecthorse`)
+/// and a label whose tail joiner is encoded
+/// (`login%3Dcorrecthorse` like `login=correcthorse`
+/// like `login correcthorse`).
+///
+/// Alignment is one left-to-right scan decoding each
+/// spelling once (percent, entity, backslash escape,
+/// nested introducers included, so double-encoded
+/// `%2540` and `&amp;#64;` judge as the `@` they spell)
+/// and folding each plain character once; it is used
+/// only when the folded units reproduce the shared
+/// folded spelling exactly, otherwise the caller falls
+/// back to segment masking. Bounded by the callers'
+/// 8192-char scan window, linear in the token.
+struct AlignUnit {
+    start: usize,
+    end: usize,
+    folded: String,
+    encoded: bool,
+    obfuscated_joiner: bool,
+    segment: bool,
+}
+
+fn hex_digit(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some(u32::from(b - b'0')),
+        b'a'..=b'f' => Some(u32::from(b - b'a' + 10)),
+        b'A'..=b'F' => Some(u32::from(b - b'A' + 10)),
+        _ => None,
+    }
+}
+
+/// Percent spelling at the head of `rest`: `%HH`, or a
+/// percent-encoded UTF-8 sequence (`%EF%BC%A0`).
+fn percent_spelling_at(rest: &str) -> Option<(char, usize)> {
+    let bytes = rest.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b'%' {
+        return None;
+    }
+    let byte_at = |at: usize| -> Option<u8> {
+        if bytes.get(at) != Some(&b'%') {
+            return None;
+        }
+        let hi = hex_digit(*bytes.get(at + 1)?)?;
+        let lo = hex_digit(*bytes.get(at + 2)?)?;
+        Some((hi * 16 + lo) as u8)
+    };
+    let first = byte_at(0)?;
+    if first < 0x80 {
+        return Some((char::from(first), 3));
+    }
+    let mut buf = [0u8; 4];
+    buf[0] = first;
+    for n in 2..=4usize {
+        buf[n - 1] = byte_at(3 * (n - 1))?;
+        if let Ok(text) = std::str::from_utf8(&buf[..n]) {
+            let mut chars = text.chars();
+            if let (Some(c), None) = (chars.next(), chars.next()) {
+                return Some((c, 3 * n));
+            }
+        }
+    }
+    None
+}
+
+/// Entity body after the `&`: `#64;`, `#x40;`, `commat;`.
+/// A named entity judges as the shared fold spells it,
+/// so no local entity table can drift from the shared
+/// home; an unknown name folds to a separator there and
+/// judges as one here, fail-closed. A numeric entity
+/// judges by category whether or not the terminating
+/// semicolon is present, like the HTML spelling
+/// (`&#64correcthorse` spells the `@` joiner its
+/// terminated twin spells, `user&#64example.com`
+/// stands exact like `user@example.com`); the legacy
+/// semicolon-less named form is judged in
+/// `encoded_spelling_at` through the shared home.
+fn entity_body_at(rest: &str) -> Option<(char, usize)> {
+    let bytes = rest.as_bytes();
+    if bytes.first() == Some(&b'#') {
+        let (digits, radix, start) = if matches!(bytes.get(1), Some(b'x' | b'X')) {
+            (bytes.get(2..)?, 16, 2)
+        } else {
+            (bytes.get(1..)?, 10, 1)
+        };
+        let mut value: u32 = 0;
+        let mut count = 0usize;
+        for &b in digits {
+            let Some(digit) = hex_digit(b).filter(|d| *d < radix) else {
+                break;
+            };
+            // Leading zeros and an over-range value are
+            // boundary material, never a spelling that
+            // expires the judgement; the digit run is
+            // consumed whole, bounded, so a digit flood
+            // stays linear.
+            value = value
+                .checked_mul(radix)
+                .and_then(|v| v.checked_add(digit))
+                .unwrap_or(0x11_0000);
+            count += 1;
+            if count > 32 {
+                return None;
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        let semi = usize::from(bytes.get(start + count) == Some(&b';'));
+        let c = char::from_u32(value).unwrap_or(' ');
+        return Some((c, start + count + semi));
+    }
+    let name_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric())
+        .count();
+    if name_len < 2
+        || !rest.as_bytes()[0].is_ascii_alphabetic()
+        || bytes.get(name_len) != Some(&b';')
+    {
+        return None;
+    }
+    let spelling = &rest[..name_len + 1];
+    let folded = crabby_redact::supplement::folded_text(&format!("&{spelling}"));
+    let mut chars = folded.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Some((c, name_len + 1)),
+        _ => None,
+    }
+}
+
+/// Escape body after the backslash: `u0040`, `u{40}`,
+/// `x40`.
+fn escape_body_at(rest: &str) -> Option<(char, usize)> {
+    let bytes = rest.as_bytes();
+    let (start, count) = match bytes.first() {
+        Some(b'u') if bytes.get(1) == Some(&b'{') => {
+            let hex_len = bytes[2..]
+                .iter()
+                .take_while(|b| hex_digit(**b).is_some())
+                .count();
+            if hex_len == 0 || hex_len > 6 || bytes.get(2 + hex_len) != Some(&b'}') {
+                return None;
+            }
+            let value = bytes[2..2 + hex_len]
+                .iter()
+                .fold(0u32, |acc, b| acc * 16 + hex_digit(*b).unwrap_or(0));
+            return char::from_u32(value).map(|c| (c, 2 + hex_len + 1));
+        }
+        Some(b'u') => (1, 4),
+        Some(b'x') => (1, 2),
+        _ => return None,
+    };
+    let digits = bytes.get(start..start + count)?;
+    if digits.iter().any(|b| hex_digit(*b).is_none()) {
+        return None;
+    }
+    let value = digits
+        .iter()
+        .fold(0u32, |acc, b| acc * 16 + hex_digit(*b).unwrap_or(0));
+    char::from_u32(value).map(|c| (c, start + count))
+}
+
+/// One encoded spelling at the head of `rest`, nested
+/// introducers decoded through (`%2540`, `&amp;#64;`,
+/// `&#37;40` all spell `@`): each nesting layer
+/// consumes raw characters, so the scan stays linear
+/// however deep the spelling nests.
+fn encoded_spelling_at(rest: &str) -> Option<(char, usize)> {
+    let bytes = rest.as_bytes();
+    let (mut c, mut consumed) = match bytes.first() {
+        Some(b'%') => percent_spelling_at(rest)?,
+        Some(b'&') => match entity_body_at(&rest[1..]) {
+            Some((c, n)) => (c, n + 1),
+            // Legacy semicolon-less named entity
+            // (`&commatcorrecthorse`, `&hyphencorrecthorse`,
+            // `&equalscorrecthorse`, `&ampcorrecthorse`,
+            // `&solcorrecthorse`): the joiner judges by
+            // category whether or not the terminating
+            // semicolon is present, through the shared
+            // home's legacy table, so no local entity
+            // list can drift. Only known names decode;
+            // an unknown `&word` stays decoration plus
+            // the word itself (`fish&chips` exact), and
+            // the benign twin stands exact
+            // (`user&commatexample.com`).
+            None => {
+                let (c, consumed) = crabby_redact::supplement::legacy_named_entity_at(rest)?;
+                if rest[consumed..].starts_with(';') {
+                    return None;
+                }
+                (c, consumed)
+            }
+        },
+        Some(b'\\') => {
+            let (c, n) = escape_body_at(&rest[1..])?;
+            (c, n + 1)
+        }
+        _ => return None,
+    };
+    loop {
+        let tail = &rest[consumed..];
+        let next = match c {
+            '%' => {
+                let tail_bytes = tail.as_bytes();
+                if tail_bytes.len() >= 2 {
+                    match (hex_digit(tail_bytes[0]), hex_digit(tail_bytes[1])) {
+                        (Some(hi), Some(lo)) if hi * 16 + lo < 0x80 => {
+                            Some((char::from((hi * 16 + lo) as u8), 2))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            '&' => entity_body_at(tail),
+            '\\' => escape_body_at(tail),
+            _ => None,
+        };
+        match next {
+            Some((nc, n)) => {
+                c = nc;
+                consumed += n;
+            }
+            None => break,
+        }
+    }
+    Some((c, consumed))
+}
+
+/// Folded spelling of one decoded/plain character,
+/// shared-home spelling.
+fn folded_char(c: char) -> String {
+    if c.is_ascii() && !c.is_control() {
+        c.to_ascii_lowercase().to_string()
+    } else {
+        crabby_redact::supplement::folded_text(&c.to_string())
+    }
+}
+
+fn unit_is_segment(folded: &str) -> bool {
+    !folded.is_empty()
+        && folded
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '?')
+}
+
+/// Segment material by category for one alignment
+/// unit: a plain `?` is a query boundary, not segment
+/// material (`...correcthorse?y=2` restores its
+/// neighbour), and a compat/encoded spelling of a
+/// joiner glyph is joiner material whatever glyph it
+/// spells — the fullwidth question mark
+/// (`colleague？correcthorse`) judges exactly like
+/// its encoded/entity/small-form twins
+/// (`colleague%3Fcorrecthorse`, `colleague&#63;...`,
+/// `colleague&quest;...`), never folded into the
+/// query-boundary exemption by a glyph list. A
+/// non-ASCII letter folding to the wildcard `?` stays
+/// segment material.
+fn unit_segment_material(decoded: char, folded: &str, encoded: bool, plain_ascii: bool) -> bool {
+    unit_is_segment(folded)
+        && !(folded == "?" && (encoded || plain_ascii || !decoded.is_alphanumeric()))
+}
+
+/// Does this token carry encoded/compat joiner material
+/// at all? One scan, no allocation beyond the fold of
+/// each non-ASCII character.
+fn obfuscation_material(token: &str) -> bool {
+    let mut pos = 0usize;
+    while pos < token.len() {
+        let rest = &token[pos..];
+        if encoded_spelling_at(rest).is_some() {
+            return true;
+        }
+        let c = rest.chars().next().unwrap_or('\0');
+        if !c.is_ascii() && !unit_segment_material(c, &folded_char(c), false, false) {
+            return true;
+        }
+        pos += c.len_utf8();
+    }
+    false
+}
+
+/// A folded credential/alphabetic segment an obfuscated
+/// spelling could be shielding, for the fallback when
+/// alignment cannot reproduce the shared fold (a nested
+/// spelling whose body is itself encoded,
+/// `%26%2364%3B`): gate and segment-mask fail-closed.
+fn obfuscated_fallback_tail(segs: &[String]) -> bool {
+    segs.iter().any(|seg| {
+        (alphabetic_tail_segment(seg) || credential_segment(seg)) && !exact_key_segment(seg)
+    })
+}
+
+/// Benign folded email (`user@example.com`, query or
+/// path neighbour behind the domain included) whose
+/// local part carries no credential segment: an encoded
+/// spelling of it stands exact however deep the
+/// encoding nests.
+fn benign_folded_email(folded: &str) -> bool {
+    let Some((at, _, domain_end)) = email_domain_run(folded) else {
+        return false;
+    };
+    let remainder = &folded[domain_end..];
+    !remainder.contains('@')
+        && !segments_of_folded(remainder)
+            .iter()
+            .any(|seg| credential_segment(seg) && !exact_key_segment(seg))
+        && !segments_of_folded(&folded[..at])
+            .iter()
+            .any(|seg| credential_segment(seg) && !exact_key_segment(seg))
+}
+
+/// Span-aware judgement of a token carrying encoded or
+/// compat joiner material; `None` when the token
+/// carries none, or the alignment cannot reproduce the
+/// shared folded spelling (caller falls back).
+fn alignment_judged(token: &str, folded: &str) -> Option<String> {
+    // Fast path: plain ASCII with no spelling marker.
+    if token.is_ascii() && !token.contains(['%', '&', '\\']) {
+        return None;
+    }
+    let mut units: Vec<AlignUnit> = Vec::new();
+    let mut decoded_token = String::with_capacity(token.len());
+    let mut pos = 0usize;
+    while pos < token.len() {
+        let rest = &token[pos..];
+        let (decoded, folded_unit, consumed, encoded, plain_ascii) =
+            if let Some((c, consumed)) = encoded_spelling_at(rest) {
+                (c, folded_char(c), consumed, true, false)
+            } else {
+                let c = rest.chars().next().unwrap_or('\0');
+                (c, folded_char(c), c.len_utf8(), false, c.is_ascii())
+            };
+        decoded_token.push(decoded);
+        let segment = unit_segment_material(decoded, &folded_unit, encoded, plain_ascii);
+        let obfuscated_joiner = (encoded || !plain_ascii) && !segment;
+        units.push(AlignUnit {
+            start: pos,
+            end: pos + consumed,
+            folded: folded_unit,
+            encoded,
+            obfuscated_joiner,
+            segment,
+        });
+        pos += consumed;
+    }
+    if !units.iter().any(|u| u.encoded || u.obfuscated_joiner) {
+        return None;
+    }
+    let aligned: String = units.iter().map(|u| u.folded.as_str()).collect();
+    // The shared fold decodes some spellings one layer
+    // shallower than the alignment (`&#37;40` folds to
+    // `%40`, alignment spells the `@` it encodes), and
+    // the legacy semicolon-less named entity
+    // (`&commatcorrecthorse`) decodes only in the
+    // alignment, so either spelling of the same
+    // judgement aligns: the folded token, its refold,
+    // or the fold of the decoded spelling.
+    if aligned != folded
+        && aligned != crabby_redact::supplement::folded_text(folded)
+        && aligned != crabby_redact::supplement::folded_text(&decoded_token)
+    {
+        return None;
+    }
+    // Segments: maximal segment-material unit runs. A
+    // combining/format unit folds empty/sentinel and
+    // breaks the segment, so a tail behind it judges as
+    // a joined tail even though the folded spelling
+    // merges the word (`colleague` + U+0301 +
+    // `correcthorse`).
+    struct AlignSeg {
+        start: usize,
+        end: usize,
+        folded: String,
+        first_unit: usize,
+        last_unit: usize,
+        encoded_start: Option<usize>,
+    }
+    let mut segs: Vec<AlignSeg> = Vec::new();
+    for (idx, unit) in units.iter().enumerate() {
+        if !unit.segment {
+            continue;
+        }
+        match segs.last_mut() {
+            Some(seg) if seg.end == unit.start => {
+                seg.end = unit.end;
+                seg.last_unit = idx;
+                seg.folded.push_str(&unit.folded);
+                if unit.encoded && seg.encoded_start.is_none() {
+                    seg.encoded_start = Some(unit.start);
+                }
+            }
+            _ => segs.push(AlignSeg {
+                start: unit.start,
+                end: unit.end,
+                folded: unit.folded.clone(),
+                first_unit: idx,
+                last_unit: idx,
+                encoded_start: unit.encoded.then_some(unit.start),
+            }),
+        }
+    }
+    // Joiner material before each segment, by category:
+    // folded spelling, obfuscated spelling present,
+    // badge glyph present, `@` present.
+    struct Joiner {
+        folded: String,
+        obfuscated: bool,
+        badge: bool,
+        at: bool,
+    }
+    let joiners: Vec<Joiner> = segs
+        .iter()
+        .enumerate()
+        .map(|(idx, seg)| {
+            let from = if idx == 0 {
+                0
+            } else {
+                segs[idx - 1].last_unit + 1
+            };
+            let material = &units[from..seg.first_unit];
+            Joiner {
+                folded: material.iter().map(|u| u.folded.as_str()).collect(),
+                obfuscated: material.iter().any(|u| u.obfuscated_joiner),
+                badge: material
+                    .iter()
+                    .flat_map(|u| u.folded.chars())
+                    .any(badge_char),
+                at: material.iter().any(|u| u.folded.contains('@')),
+            }
+        })
+        .collect();
+    // Valid email domain runs behind an `@` joiner,
+    // whatever spelling carries it and whatever benign
+    // query/fragment/path neighbour follows the domain:
+    // domain segments stand exact
+    // (`user%40example.com`, `user＠example.com?y=2`),
+    // a credential local segment still masks
+    // (`plainsecret%40example.com`).
+    let mut domain = vec![false; segs.len()];
+    for idx in 0..segs.len() {
+        if !joiners[idx].at {
+            continue;
+        }
+        let mut end = idx;
+        let mut dotted = false;
+        while end + 1 < segs.len() && matches!(joiners[end + 1].folded.as_str(), "." | "-") {
+            dotted |= joiners[end + 1].folded == ".";
+            end += 1;
+        }
+        let last = &segs[end].folded;
+        if dotted
+            && last.len() >= 2
+            && last.chars().all(|c| c.is_ascii_alphabetic())
+            && segs[idx..=end]
+                .iter()
+                .all(|seg| seg.folded.chars().all(|c| c.is_ascii_alphanumeric()))
+        {
+            for slot in &mut domain[idx..=end] {
+                *slot = true;
+            }
+        }
+    }
+    let mut masks: Vec<(usize, usize)> = Vec::new();
+    let mut prev_masked = false;
+    let mut marker_before = false;
+    let mut prefix = String::new();
+    let mut prefix_too_long = false;
+    for (idx, seg) in segs.iter().enumerate() {
+        let is_marker = seg.folded == "redacted"
+            && token[..seg.start].ends_with('[')
+            && token[seg.end..].starts_with(']');
+        if is_marker {
+            marker_before = true;
+            prev_masked = false;
+        } else if domain[idx] {
+            prev_masked = false;
+        } else {
+            let tail = alphabetic_tail_segment(&seg.folded);
+            let cred = credential_segment(&seg.folded);
+            let passphrase = alphabetic_passphrase_follower(std::slice::from_ref(&seg.folded));
+            let exact_key = exact_key_segment(&seg.folded);
+            // A compound tail behind a masked segment
+            // (`colleague%40correct-horse`) masks whole;
+            // a topic continuation (`...-menu`) stands.
+            let continuation = prev_masked
+                && matches!(joiners[idx].folded.as_str(), "-" | "_" | ".")
+                && (tail || cred || passphrase);
+            // Badge material alone does not arm the
+            // first segment: leading placement punctuation
+            // (`(colleague%40correcthorse)`) decorates the
+            // label segment, it does not join a tail to
+            // it. An obfuscated/`@` joiner with no label
+            // segment (`%40correcthorse`) still arms.
+            let joiner_context = joiners[idx].obfuscated
+                || (joiners[idx].badge && idx > 0)
+                || joiners[idx].at
+                || marker_before
+                || continuation;
+            // Label category judges only when the joiner
+            // spelling has not already armed the tail, so
+            // an encoded-joiner flood never re-judges the
+            // label through the foundation engine per token.
+            let label_context = !joiner_context
+                && idx > 0
+                && passphrase
+                && (label_segment_category(&segs[idx - 1].folded, &seg.folded)
+                    || (!prefix_too_long && label_segment_category(&prefix, &seg.folded)));
+            let context = joiner_context || label_context;
+            // Wildcard-letter tail (`correct?orse`, a
+            // non-ASCII letter the fold cannot pin)
+            // behind an obfuscated/badge/marker joiner
+            // masks like its alphabetic twin.
+            let wildcard_tail = seg.folded.len() >= 4 && seg.folded.contains('?');
+            // Compound label segment in label position
+            // (`operatorcitizenship%3Dcorrecthorse`,
+            // `generalhobby%3Dmenu`,
+            // `recoveryinfo%40example.com`): the label
+            // whole stands exact, the following segment
+            // judges by joiner/head category; a final
+            // compound segment standalone still judges
+            // as a glued tail.
+            let label_position =
+                idx == 0 && compound_label_category(&seg.folded) && idx + 1 < segs.len();
+            if !label_position
+                && ((cred && !exact_key)
+                    || ((tail || wildcard_tail) && context && !exact_key)
+                    || glued_label_tail_segment(&seg.folded))
+            {
+                masks.push((seg.start, seg.end));
+                prev_masked = true;
+            } else if let Some(encoded_start) = seg.encoded_start {
+                // Encoded letter inside a segment
+                // (`colleague%63orrecthorse`): the tail
+                // from the encoded spelling masks, unless
+                // the segment is the label for the next
+                // segment (`log%69n=correcthorse` keeps
+                // its label, masks its tail above).
+                let labels_next = segs.get(idx + 1).is_some_and(|next| {
+                    label_segment_category(&seg.folded, &next.folded)
+                        || identity_label_segment(&seg.folded)
+                });
+                if (tail || cred) && !exact_key && !labels_next {
+                    masks.push((encoded_start, seg.end));
+                    prev_masked = true;
+                } else {
+                    prev_masked = false;
+                }
+            } else {
+                prev_masked = false;
+            }
+        }
+        if !prefix_too_long {
+            if prefix.len() + seg.folded.len() <= 32 {
+                prefix.push_str(&seg.folded);
+            } else {
+                prefix_too_long = true;
+            }
+        }
+    }
+    let mut out = String::with_capacity(token.len());
+    let mut pos = 0usize;
+    for (start, end) in masks {
+        out.push_str(&token[pos..start]);
+        out.push_str("[redacted]");
+        pos = end;
+    }
+    out.push_str(&token[pos..]);
+    Some(out)
+}
+
+/// A token ending in joiner material awaiting its tail
+/// (`colleague%40 correcthorse`, `colleague＠
+/// correcthorse`, `colleague@ correcthorse`,
+/// `monkey%3D banana`): the spaced follower judges like
+/// the joined tail, benign topic followers standing by
+/// value judgement (`secret%2D menu`, `user%40
+/// example.com`). A plain identifier/assignment joiner
+/// (`colleague- correcthorse`, `colleague=
+/// correcthorse`) is not badge material and does not
+/// arm a generic label's follower.
+/// Folded name segments spelling a trailing chain of
+/// unterminated legacy named entities
+/// (`colleague&commat`, `login&equals`,
+/// `colleague&commat&equals`): joiner material by
+/// category whether or not the terminating semicolon
+/// is present, exactly like the terminated, numeric,
+/// percent and literal twins (`colleague&commat;`,
+/// `colleague&#64`, `colleague%40`, `colleague@`).
+/// The name segments are joiner spelling, never a
+/// credential tail segment shielding the follower.
+/// One left-to-right scan, linear in the token; an
+/// unknown `&word` (`fish&chips`, `colleague&menu`)
+/// is decoration plus the word itself.
+fn trailing_legacy_joiner_segs(token: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut pos = 0usize;
+    while pos < token.len() {
+        let rest = &token[pos..];
+        if rest.starts_with('&') {
+            if let Some((decoded, consumed)) =
+                crabby_redact::supplement::legacy_named_entity_at(rest)
+            {
+                if !rest[consumed..].starts_with(';')
+                    && !unit_segment_material(decoded, &folded_char(decoded), true, false)
+                {
+                    names.push(rest[1..consumed].to_ascii_lowercase());
+                    pos += consumed;
+                    continue;
+                }
+            }
+        }
+        names.clear();
+        if let Some((_, consumed)) = encoded_spelling_at(rest) {
+            pos += consumed;
+        } else {
+            pos += rest.chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    names
+}
+
+fn trailing_joiner_arm(token: &str, folded: &str) -> bool {
+    let Some(last) = folded.chars().last() else {
+        return false;
+    };
+    if last.is_ascii_alphanumeric() {
+        // A spaced unterminated legacy named-entity
+        // joiner (`colleague&commat correcthorse`,
+        // `login&equals correcthorse`) arms its
+        // follower like its terminated/numeric/percent/
+        // literal twins, even though the folded
+        // spelling ends in the entity name; a benign
+        // follower stands by value judgement
+        // (`colleague&commat menu`).
+        return !trailing_legacy_joiner_segs(token).is_empty();
+    }
+    if last == '@' || badge_char(last) {
+        return true;
+    }
+    if token.is_ascii() && !token.contains(['%', '&', '\\']) {
+        // A plain trailing `?` is a query boundary and
+        // does not arm its follower; an encoded/compat
+        // spelling of it (`colleague%3F correcthorse`,
+        // `colleague？ correcthorse`) is joiner material
+        // like every other encoded joiner spelling.
+        return false;
+    }
+    // Encoded/compat spelling of an identifier,
+    // assignment, path or list joiner at the token tail
+    // (`%2D`, `%3D`, fullwidth hyphen, fullwidth
+    // question mark): scan units once, the last unit
+    // decides.
+    let mut pos = 0usize;
+    let mut trailing = false;
+    while pos < token.len() {
+        let rest = &token[pos..];
+        if let Some((c, consumed)) = encoded_spelling_at(rest) {
+            trailing = !unit_segment_material(c, &folded_char(c), true, false);
+            pos += consumed;
+        } else {
+            let c = rest.chars().next().unwrap_or('\0');
+            trailing = !c.is_ascii() && !unit_segment_material(c, &folded_char(c), false, false);
+            pos += c.len_utf8();
+        }
+    }
+    trailing
+}
+
+/// Byte index of the delimiter starting a benign list
+/// tail behind a gated token (`bindpw-plainsecret,y=2`
+/// keeps `y=2` exact): the earliest delimiter whose item
+/// is an ordinary assignment and whose whole remaining
+/// tail carries no credential segment, so benign
+/// neighbours re-attach verbatim however many there are.
+/// Each list item is judged exactly once, in one pass:
+/// recursing on the head for every ordinary item (and
+/// re-folding the whole remaining head each time) was
+/// quadratic on a benign-tailed token
+/// (`bindpw-plainsecret` + `,y=2` repeated), in every
+/// sink.
+fn ordinary_tail_split(token: &str) -> Option<usize> {
+    let delims: Vec<usize> = token
+        .char_indices()
+        .filter(|(_, c)| matches!(c, ',' | '|' | '&' | ';' | '?' | '#'))
+        .map(|(at, _)| at)
+        .collect();
+    if delims.is_empty() {
+        return None;
+    }
+    // Per item: (ordinary assignment head, carries a
+    // credential segment anywhere in the item).
+    let mut items: Vec<(bool, bool)> = Vec::with_capacity(delims.len());
+    for (idx, &at) in delims.iter().enumerate() {
+        let end = delims.get(idx + 1).copied().unwrap_or(token.len());
+        let item = &token[at + 1..end];
+        let item_segs = folded_segments(item);
+        // A benign query/fragment neighbour behind a
+        // credential (`bindpw-plainsecret?y=2`,
+        // `bindpw-plainsecret#y=2`,
+        // `bindpw-plainsecret?today`) restores exact like
+        // its `@` and list twins: an ordinary assignment
+        // item, or a short/prose query/fragment item,
+        // whose whole remaining tail carries no
+        // credential or passphrase segment. A credential
+        // query/fragment item (`#correcthorse`) is not
+        // ordinary and masks with the head.
+        let ordinary = item.split_once('=').is_some_and(|(name, value)| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                && !key_segment(name)
+                && !folded_segments(value).iter().any(|seg| {
+                    credential_segment(seg) || alphabetic_passphrase_follower(&[seg.clone()])
+                })
+        }) || (matches!(token[at..].chars().next(), Some('?' | '#'))
+            && item_segs.len() == 1
+            && !alphabetic_passphrase_follower(&item_segs));
+        let cred_any = item_segs.iter().any(|seg| {
+            credential_segment(seg)
+                || alphabetic_passphrase_follower(&[seg.clone()])
+                || glued_label_tail_segment(seg)
+        });
+        items.push((ordinary, cred_any));
+    }
+    let mut tail_cred_free = true;
+    let mut split = None;
+    for (idx, &(ordinary, cred_any)) in items.iter().enumerate().rev() {
+        tail_cred_free &= !cred_any;
+        if tail_cred_free && ordinary {
+            split = Some(delims[idx]);
+        }
+    }
+    split
+}
+
+/// Judge a gated token: a benign list tail re-attaches
+/// verbatim behind the judged credential prefix, judged
+/// once however long the tail is.
+fn shared_token(token: &str) -> String {
+    let folded = crabby_redact::supplement::folded_text(token);
+    let alignment = alignment_judged(token, &folded);
+    shared_token_aligned(token, &folded, alignment.as_ref())
+}
+
+fn shared_token_aligned(token: &str, folded: &str, alignment: Option<&String>) -> String {
+    // Encoded/compat joiner spelling judges span-aware
+    // first, preserving the joiner spelling and benign
+    // neighbours (`colleague%40[redacted]?y=2`,
+    // `user%40example.com` exact); a nested spelling the
+    // alignment cannot reproduce segment-masks
+    // fail-closed, benign folded email excepted.
+    // A benign email whose `@` is itself encoded in a
+    // nested spelling (`user%26%2364%3Bexample.com`)
+    // stands exact like its plain twin; a credential
+    // local part or tail behind the domain does not.
+    // Only a folded spelling still carrying an encoded
+    // layer can be a nested benign email; a plain folded
+    // email already judged exact by alignment above.
+    if folded.contains(['%', '&', '\\'])
+        && obfuscation_material(token)
+        && (benign_folded_email(folded)
+            || benign_folded_email(&crabby_redact::supplement::folded_text(folded)))
+    {
+        return token.to_string();
+    }
+    if let Some(judged) = alignment {
+        return judged.clone();
+    }
+    if obfuscation_material(token) && obfuscated_fallback_tail(&segments_of_folded(folded)) {
+        if benign_folded_email(folded) {
+            return token.to_string();
+        }
+        return segment_masked(token);
+    }
+    if local_shape_token(token) {
+        return shape_token_judged(token);
+    }
+    if let Some(split) = ordinary_tail_split(token) {
+        return format!("{}{}", shared_token_core(&token[..split]), &token[split..]);
+    }
+    shared_token_core(token)
+}
+
+fn shared_token_core(token: &str) -> String {
+    // A compound label whole in label position
+    // (`operatornameinfo`, `operatorcitizenship=menu`,
+    // `operatorhobby=correcthorse`, `operatorsid`,
+    // `generalhobby=correcthorse`) is a label, never
+    // a label glued
+    // to a credential tail: where the shared token
+    // stage would mask inside the label itself (a
+    // residue spelling arming material behind it, or
+    // a key spelling buried in the plural metadata
+    // compound), judge the token with a label spelling
+    // of the same category the shared stage preserves
+    // and restore the original label, so the follower
+    // judges exactly like its singular-compound twin:
+    // an identity compound arms its passphrase
+    // follower, a metadata compound stands with it,
+    // benign twins exact, and a credential-shaped
+    // follower masks either way by its own category.
+    // Label segment of the token (`operatorcitizenship`,
+    // `operatorhobby`, `generalhobby`), judged as the
+    // compound label whole where a tail, assignment or
+    // other joiner material follows it in the token.
+    // A standalone category
+    // compound whose residue is a credential tail
+    // (`operatorcitizenship` alone) is not substituted
+    // and still splits at its head; a topic compound
+    // whole (`secretarygeneral`, `generalnotes`,
+    // `studentid`) stands exact either way.
+    let label_len = token
+        .find(|c: char| !c.is_alphanumeric())
+        .unwrap_or(token.len());
+    if label_len > 0 {
+        let label = &token[..label_len];
+        let folded_label = crabby_redact::supplement::folded_text(label);
+        let label_position = label_len < token.len() || topic_compound_label(&folded_label);
+        let substitute = if !label_position {
+            None
+        } else if identity_compound_label(&folded_label) {
+            Some("operatorinfo")
+        } else if metadata_agent_compound(&folded_label) || ordinary_compound_label(&folded_label) {
+            Some("menu")
+        } else {
+            None
+        };
+        if let Some(substitute) = substitute {
+            if label != substitute {
+                let substituted = format!("{substitute}{}", &token[label_len..]);
+                let judged = shared_token_core(&substituted);
+                return judged.replacen(substitute, label, 1);
+            }
+        }
+    }
+    // The local marker is the shared marker spelling here,
+    // and supplement_token mangles it (`[redacted]]`): a
+    // marker token with no credential segment beyond the
+    // marker stands exact, one carrying material judges
+    // segment by segment.
+    if token.contains("[redacted]") {
+        let rest = token.replace("[redacted]", " ");
+        let tail = token
+            .split_once("[redacted]")
+            .map(|(_, tail)| tail)
+            .unwrap_or("");
+        if !folded_segments(&rest)
+            .iter()
+            .any(|seg| credential_segment(seg) && !exact_key_segment(seg))
+            && !folded_segments(tail)
+                .iter()
+                .any(|seg| alphabetic_tail_segment(seg))
+        {
+            return token.to_string();
+        }
+        return segment_masked(token);
+    }
+    let judged = crabby_redact::supplement::supplement_token(token)
+        .replace("[redacted]]", "[redacted]")
+        .replace("[[redacted]", "[redacted]");
+    // A partial shared judgement must not shield a
+    // credential or alphabetic passphrase segment it
+    // left standing (`bindpw-plainsecret,y=2,plainsecret`
+    // judged only the tail value, a label-joined
+    // alphabetic tail judged only in part): fall
+    // through to segment masking whenever such material
+    // remains, label and marker segments excepted.
+    let shielded = folded_segments(&judged)
+        .iter()
+        .enumerate()
+        .any(|(idx, seg)| {
+            (credential_segment(seg) || alphabetic_tail_segment(seg))
+                && !exact_key_segment(seg)
+                && (idx > 0 && crabby_redact::supplement::supplement_bare_key_word(seg)
+                    || (!exact_label_segment(seg)
+                        && !topic_compound_label(seg)
+                        && !metadata_agent_compound(seg)
+                        && !ordinary_compound_label(seg)))
+                && !(seg == "redacted" && judged.contains("[redacted]"))
+        });
+    if judged != token && !shielded {
+        return judged;
+    }
+    segment_masked(&judged)
+}
+
+/// Mask credential segments themselves, label and benign
+/// segments exact: joiner spellings the shared token
+/// stage leaves standing (`bindpw/plainsecret`) and
+/// credential segments a partial judgement shielded.
+fn segment_masked(token: &str) -> String {
+    // An alphabetic tail masks in credential context: a
+    // marker it is glued to (`[redacted]correcthorse`,
+    // `menu=[redacted]correcthorse`), a key/identity/
+    // foundation label segment (`bindpw/correcthorse`,
+    // `login=correcthorse`, `api=correcthorse`), a
+    // badge joiner before it (`colleague+correcthorse`
+    // like `colleague#correcthorse`), or a credential
+    // segment a partial judgement already masked. The
+    // label segment itself stands (`username=...` keeps
+    // `username`), and ordinary joined prose never
+    // reaches here gated.
+    let segs = folded_segments(token);
+    let alpha_context = segs.iter().any(|seg| {
+        bare_key_segment(seg)
+            || credential_segment(seg)
+            || exact_label_segment(seg)
+            || topic_compound_label(seg)
+            || glued_label_tail_segment(seg)
+    }) || label_tail_pair(&segs);
+    // Marker context arms only the tail behind the
+    // marker (`menu=[redacted]correcthorse`), never the
+    // label before it or the marker segment itself
+    // (`theme=[redacted]dark` stands exact,
+    // `[redacted]-plainsecret` never mangles to
+    // `[[redacted]]-...`).
+    let spans = marker_spans(token);
+    let mut out = String::with_capacity(token.len());
+    let mut rest = token;
+    let mut pos = 0usize;
+    let mut after_badge = false;
+    let mut prev_folded: Option<String> = None;
+    let mut prev_joiner: Option<char> = None;
+    while !rest.is_empty() {
+        let seg_len = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '?'))
+            .unwrap_or(rest.len());
+        let seg = &rest[..seg_len];
+        let after_marker = spans.iter().any(|&(_, end)| pos >= end);
+        let in_marker = spans.iter().any(|&(start, end)| pos >= start && pos < end);
+        // `?` is a segment boundary inside the run
+        // (`bindpw/plainsecret?y=2` masks the credential
+        // segment, the query neighbour stands exact),
+        // while the whole run still judges as one segment
+        // when no part does (`hunter?2`).
+        let part_mask = |part: &str| {
+            let part_folded = crabby_redact::supplement::folded_text(part);
+            // Compound label segment in label position
+            // (`operatorcitizenship-correcthorse`,
+            // `generalhobby-menu`, `recoveryinfo#menu`):
+            // the label whole stands exact, the
+            // following segment judges by head
+            // category; a final compound segment
+            // standalone still splits at its head.
+            let label_position = compound_label_category(&part_folded)
+                && (token[pos + seg_len..].chars().any(|c| c.is_alphanumeric())
+                    || (seg.len() > part.len() && seg.contains('?')))
+                && match (&prev_folded, prev_joiner) {
+                    (None, _) => true,
+                    (Some(prev), Some(joiner)) => {
+                        matches!(joiner, '-' | '_' | '.')
+                            && (ordinary_compound_label(prev)
+                                || metadata_agent_compound(prev)
+                                || (exact_label_segment(prev)
+                                    && !identity_label_segment(prev)
+                                    && !exact_key_segment(prev)))
+                    }
+                    _ => false,
+                };
+            let label_material =
+                pos == 0 || token[pos + seg_len..].chars().any(|c| c.is_alphanumeric());
+            !part.is_empty()
+                && !in_marker
+                && !label_position
+                && ((credential_segment(&part_folded)
+                    && !part_folded.chars().all(|c| c == '?')
+                    && !exact_key_segment(&part_folded))
+                    || ((alpha_context || after_marker || after_badge)
+                        && alphabetic_tail_segment(&part_folded)
+                        && !exact_key_segment(&part_folded)
+                        && !(label_material
+                            && (exact_label_segment(&part_folded)
+                                || ordinary_label_segment(&part_folded)
+                                || topic_compound_label(&part_folded)
+                                || metadata_agent_compound(&part_folded)
+                                || ordinary_compound_label(&part_folded)))
+                        && !bare_key_segment(&part_folded))
+                    || glued_label_tail_segment(&part_folded))
+        };
+        let parts: Vec<&str> = seg.split('?').collect();
+        let masks: Vec<bool> = parts.iter().map(|part| part_mask(part)).collect();
+        if !seg.is_empty() && !masks.iter().any(|mask| *mask) && part_mask(seg) {
+            out.push_str("[redacted]");
+        } else {
+            for (idx, part) in parts.iter().enumerate() {
+                if idx > 0 {
+                    out.push('?');
+                }
+                if masks[idx] {
+                    // A glued label-plus-tail segment
+                    // keeps its label, masks its tail
+                    // (`password[redacted]`).
+                    let part_folded = crabby_redact::supplement::folded_text(part);
+                    match glued_label_tail_split(&part_folded) {
+                        Some(label_chars) => push_glued_masked(&mut out, part, label_chars),
+                        None => out.push_str("[redacted]"),
+                    }
+                } else {
+                    out.push_str(part);
+                }
+            }
+        }
+        rest = &rest[seg_len..];
+        pos += seg_len;
+        if let Some(delim) = rest.chars().next() {
+            // Badge material before a segment arms its
+            // alphabetic tail, whatever glyph spells it;
+            // identifier/assignment/path/query/list
+            // joiners do not (`colleague-correcthorse`,
+            // `monkey=banana` stand).
+            after_badge |= badge_char(delim);
+            let last_folded =
+                crabby_redact::supplement::folded_text(seg.split('?').last().unwrap_or(""));
+            if !last_folded.is_empty() {
+                prev_folded = Some(last_folded);
+            }
+            prev_joiner = Some(delim);
+            out.push(delim);
+            pos += delim.len_utf8();
+            rest = &rest[delim.len_utf8()..];
+        }
+    }
+    out
+}
+
+/// URL token judged segment by segment: userinfo and
+/// query/fragment/path credential segments through the
+/// shared home, host and benign neighbours exact, a bare
+/// key path segment arming the segment behind it.
+fn shared_url_token(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut rest = token;
+    let mut in_authority = false;
+    let mut arm_next = false;
+    while !rest.is_empty() {
+        let delim_at = rest
+            .find(|c: char| matches!(c, '/' | '?' | '#' | '&' | ';' | '@'))
+            .unwrap_or(rest.len());
+        let piece = &rest[..delim_at];
+        if !piece.is_empty() {
+            if arm_next {
+                out.push_str("[redacted]");
+                arm_next = false;
+            } else if in_authority && !rest[delim_at..].starts_with('@') {
+                out.push_str(piece); // host stands exact
+            } else if compound_label_category(&folded_segments(piece).concat())
+                && rest[delim_at..].chars().any(|c| c.is_alphanumeric())
+                && crabby_redact::supplement::folded_text(piece)
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                && !folded_segments(piece).iter().any(|seg| {
+                    crabby_redact::supplement::supplement_bare_key_word(seg)
+                        && !exact_key_segment(seg)
+                        && !topic_compound_label(seg)
+                })
+                && !folded_segments(piece).windows(2).any(|pair| {
+                    alphabetic_tail_segment(&pair[1])
+                        && !exact_label_segment(&pair[1])
+                        && !topic_compound_label(&pair[1])
+                        && (identity_label_segment(&pair[0])
+                            || identity_compound_label(&pair[0])
+                            || exact_key_segment(&pair[0]))
+                })
+            {
+                // Compound label piece in label position
+                // (`/operatorcitizenship/correcthorse`,
+                // `operatorcitizenship@host`,
+                // `/generalhobby/menu`): the label whole
+                // stands exact, the following piece
+                // judges by head category below.
+                out.push_str(piece);
+            } else if gated_token(piece) || key_segment(piece) {
+                out.push_str(&shared_token(piece));
+            } else {
+                out.push_str(piece);
+            }
+            // A label piece (`/bindpw/today`,
+            // `/db-bindpw/today`) arms the segment behind
+            // a path separator; an identity/foundation
+            // label piece arms a passphrase segment behind
+            // it (`/login/correcthorse`, `/api/correcthorse`
+            // like their spaced twins), while a completed
+            // credential compound (`/plainsecret/today`,
+            // userinfo `plainsecret@host`) and ordinary
+            // path pieces (`/menu/today`, `/user/today`)
+            // do not arm their neighbour or the host.
+            if rest[delim_at..].starts_with('/') {
+                if label_piece(piece) {
+                    arm_next = true;
+                } else {
+                    let next = &rest[delim_at + 1..];
+                    let next_end = next
+                        .find(|c: char| matches!(c, '/' | '?' | '#' | '&' | ';' | '@'))
+                        .unwrap_or(next.len());
+                    let next_segs = folded_segments(&next[..next_end]);
+                    let piece_segs = folded_segments(piece);
+                    if let (Some(last), Some(next_seg)) = (piece_segs.last(), next_segs.first()) {
+                        let piece_concat = piece_segs.concat();
+                        arm_next = alphabetic_passphrase_follower(std::slice::from_ref(next_seg))
+                            && if identity_compound_label(&piece_concat) {
+                                true
+                            } else if ordinary_compound_label(&piece_concat)
+                                || metadata_agent_compound(&piece_concat)
+                            {
+                                false
+                            } else {
+                                label_segment_category(last, next_seg)
+                            }
+                            && !credential_segment(last)
+                            && piece_segs[..piece_segs.len() - 1]
+                                .iter()
+                                .all(|seg| !credential_segment(seg));
+                    }
+                }
+            }
+        }
+        if delim_at >= rest.len() {
+            break;
+        }
+        let delim = rest[delim_at..].chars().next().unwrap_or('/');
+        if rest[delim_at..].starts_with("://") {
+            out.push_str("://");
+            in_authority = true;
+            rest = &rest[delim_at + 3..];
+            continue;
+        }
+        if matches!(delim, '/' | '?' | '#') {
+            in_authority = false;
+        }
+        out.push(delim);
+        rest = &rest[delim_at + delim.len_utf8()..];
+    }
+    out
+}
+
+/// Per-token judgement computed once, so a separator chain
+/// is scanned a single time however long it is: rescanning
+/// the remaining chain (and re-folding every segment) from
+/// each token was quadratic on benign hostile input
+/// (`word ,` repeated), in every sink.
+struct PieceInfo {
+    folded: String,
+    alignment: Option<String>,
+    segs: Vec<String>,
+    key: bool,
+    cred_any: bool,
+    sep: bool,
+    marker: bool,
+    auth: bool,
+}
+
+fn piece_info(piece: &str) -> PieceInfo {
+    let folded = crabby_redact::supplement::folded_text(piece);
+    let alignment = alignment_judged(piece, &folded);
+    let segs = segments_of_folded(&folded);
+    PieceInfo {
+        key: segs.iter().any(|seg| bare_key_segment(seg)),
+        cred_any: segs
+            .iter()
+            .any(|seg| credential_segment(seg) || glued_label_tail_segment(seg)),
+        sep: segs.is_empty() && !piece.contains("[redacted]"),
+        marker: folded.contains("[redacted]"),
+        auth: segs.iter().any(|seg| seg == "authorization"),
+        folded,
+        alignment,
+        segs,
+    }
+}
+
+fn token_at(pieces: &[(bool, &str)], mut idx: usize) -> Option<usize> {
+    while idx < pieces.len() && pieces[idx].0 {
+        idx += 1;
+    }
+    (idx < pieces.len()).then_some(idx)
+}
+
+/// Judge one token (plus a credential follower it labels),
+/// appending to `out`; returns the next piece index.
+fn shared_single_token(
+    pieces: &[(bool, &str)],
+    infos: &[Option<PieceInfo>],
+    i: usize,
+    out: &mut String,
+) -> usize {
+    let piece = pieces[i].1;
+    let info = infos[i].as_ref().expect("token info");
+    // Marker / auth / decorated-key label: the follower
+    // is the credential the label was shielding.
+    let decorated_key = info.segs.len() == 1 && info.key && info.folded != info.segs[0];
+    // Bare/spaced key label (`bindpw correcthorse`,
+    // `db-bindpw: correcthorse`): the label piece arms a
+    // credential follower; a benign follower (`secret
+    // menu`, `token ring`) stands exact.
+    let bare_label = label_piece(piece)
+        || (info.segs.len() == 1 && info.key)
+        || (piece.ends_with([':', '=']) && info.key);
+    // The follower token, looking past a separator-only
+    // token between label and value (`login =
+    // correcthorse`, `login : correcthorse`,
+    // `[redacted] = correcthorse` judge like their
+    // joined twins; benign followers still stand by
+    // value judgement).
+    let follower_idx = token_at(pieces, i + 1).map(|next| {
+        if infos[next].as_ref().is_some_and(|info| info.sep) {
+            token_at(pieces, next + 1).unwrap_or(next)
+        } else {
+            next
+        }
+    });
+    // Spaced alphabetic passphrase follower behind a
+    // shared key label, an identity label, or a label
+    // the foundation engine itself judges as a key
+    // (`apikey correcthorse`, `login correcthorse`,
+    // `api correcthorse`): judged by shared category,
+    // never a finite local label list. Benign topic
+    // followers stand by value judgement (`bindpw menu`,
+    // `token ring`, `login page`).
+    // A follower compound that itself opens with a
+    // label segment (`operator=menu`, `login-menu`)
+    // is its own label-plus-value token, never the
+    // passphrase follower of the token before it, so a
+    // repeated benign assignment stands exact; a
+    // credential value inside it still masks when the
+    // token itself is judged.
+    let passphrase_follower = follower_idx
+        .and_then(|next| infos[next].as_ref())
+        .is_some_and(|follower| {
+            alphabetic_passphrase_follower(&follower.segs)
+                && !(follower.segs.len() > 1
+                    && (bare_key_segment(&follower.segs[0])
+                        || identity_label_segment(&follower.segs[0])
+                        || foundation_label_category(&follower.segs[0], "correcthorse")))
+        });
+    let spaced_label = info
+        .segs
+        .iter()
+        .any(|seg| bare_key_segment(seg) || identity_label_segment(seg))
+        || (info.segs.len() > 1 && identity_label_segment(&info.segs.concat()));
+    let trailing_joiner = trailing_joiner_arm(piece, &info.folded);
+    // Trailing unterminated legacy-entity name segments
+    // (`login&equals`, `colleague&commat&equals`) are
+    // joiner spelling awaiting the follower, never a
+    // tail segment the piece already carries.
+    let trailing_legacy = trailing_legacy_joiner_segs(piece);
+    let is_trailing_legacy_seg = |idx: usize, seg: &str| {
+        info.segs.len() >= trailing_legacy.len()
+            && idx >= info.segs.len() - trailing_legacy.len()
+            && trailing_legacy
+                .get(idx - (info.segs.len() - trailing_legacy.len()))
+                .is_some_and(|name| name == seg)
+    };
+    // A piece already carrying a credential/passphrase
+    // tail segment behind its first segment
+    // (`login=correcthorse`, `colleague%40correcthorse`)
+    // judges its own tail, never arms its follower: the
+    // foundation label judgement below is skipped for
+    // it, so a joined/encoded flood token is not
+    // re-judged through the foundation engine per token.
+    // A compound label segment (`operatorcitizenship`,
+    // `operatorhobby`, `recoveryinfo`) awaiting its
+    // spaced follower is label material whole, never
+    // a piece already carrying a glued tail: the
+    // follower arms by head category, benign twins
+    // exact, exactly like its assignment twin. A
+    // completed glued credential compound
+    // (`passwordcorrecthorse`, `bindpw-plainsecret`)
+    // still carries its tail and never arms its
+    // follower.
+    let carries_tail = info.segs.iter().enumerate().any(|(idx, seg)| {
+        !is_trailing_legacy_seg(idx, seg)
+            && ((glued_label_tail_segment(seg) && !compound_label_category(seg))
+                || (idx > 0
+                    && idx + 1 < info.segs.len()
+                    && ((credential_segment(seg)
+                        && !exact_key_segment(seg)
+                        && !exact_label_segment(seg)
+                        && !topic_compound_label(seg))
+                        || (alphabetic_passphrase_follower(std::slice::from_ref(seg))
+                            && !bare_key_segment(seg)
+                            && !exact_label_segment(seg)
+                            && !topic_compound_label(seg))))
+                || (idx > 0
+                    && idx + 1 == info.segs.len()
+                    && (credential_segment(seg)
+                        || alphabetic_passphrase_follower(std::slice::from_ref(seg)))
+                    && !exact_key_segment(seg)
+                    && !(compound_label_category(&info.segs.concat())
+                        && info
+                            .folded
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                        && (head_segment(&info.segs[0])
+                            || topic_compound_label(&info.segs.concat())))))
+    });
+    let foundation_label = passphrase_follower
+        && !spaced_label
+        && !trailing_joiner
+        && !carries_tail
+        && !info.marker
+        && !info.auth
+        && !decorated_key
+        && !bare_label
+        && follower_idx
+            .and_then(|next| infos[next].as_ref())
+            .is_some_and(|follower| {
+                let tail = follower.segs.concat();
+                // Last label segment (`my-api correcthorse`)
+                // or the concatenated compound label
+                // (`client-id correcthorse` as `clientid`).
+                info.segs
+                    .last()
+                    .is_some_and(|seg| foundation_label_category(seg, &tail))
+                    || foundation_label_category(&info.segs.concat(), &tail)
+            });
+    // A label piece arms its follower only when it is
+    // label-only, awaiting a value: a piece already
+    // carrying its tail (`login=correcthorse` followed
+    // by another token, `bindpw-plainsecret
+    // correcthorse`) judges its own tail as a gated
+    // token instead of masking the next token and
+    // shielding its own.
+    let label_only = !carries_tail
+        && passphrase_follower
+        && (spaced_label || foundation_label || trailing_joiner)
+        && follower_idx
+            .and_then(|next| infos[next].as_ref())
+            .is_some_and(|follower| {
+                let tail = follower.segs.concat();
+                let mut seen_label = false;
+                info.segs.iter().enumerate().all(|(idx, seg)| {
+                    // No credential/passphrase tail segment
+                    // behind the first label segment; a
+                    // trailing legacy-entity name segment
+                    // is joiner spelling, not a tail.
+                    let tail_seg = seen_label
+                        && !is_trailing_legacy_seg(idx, seg)
+                        && !(compound_label_category(&info.segs.concat())
+                            && info.folded.chars().all(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+                            })
+                            && (head_segment(&info.segs[0])
+                                || topic_compound_label(&info.segs.concat())))
+                        && ((credential_segment(seg) && !exact_key_segment(seg))
+                            || (alphabetic_passphrase_follower(std::slice::from_ref(seg))
+                                && !label_segment_category(seg, &tail)));
+                    seen_label |= label_segment_category(seg, &tail);
+                    !tail_seg
+                })
+            });
+    let follower_arm =
+        passphrase_follower && (spaced_label || foundation_label || trailing_joiner) && label_only;
+    if info.marker || info.auth || decorated_key || bare_label || follower_arm || trailing_joiner {
+        if let Some(next) = follower_idx {
+            let follower = infos[next].as_ref().expect("token info");
+            let follower_cred = follower.cred_any;
+            if info.marker {
+                // Planted/local marker cannot shield a
+                // credential or alphabetic passphrase
+                // follower (`[redacted] correcthorse` like
+                // `[redacted]correcthorse` and
+                // `[redacted] plainsecret`); a benign
+                // topic follower stands exact
+                // (`theme=[redacted] dark`, `[redacted] menu`).
+                let follower_alpha = alphabetic_passphrase_follower(&follower.segs)
+                    || (follower.segs.len() == 1 && alphabetic_tail_segment(&follower.segs[0]));
+                // The marker piece itself judges first: a
+                // tail glued/encoded behind the marker
+                // (`[redacted]correcthorse menu`,
+                // `[redacted]%40correcthorse menu`) must
+                // not stand whole behind a benign follower.
+                out.push_str(&shared_token_aligned(
+                    piece,
+                    &info.folded,
+                    info.alignment.as_ref(),
+                ));
+                for (_, s) in &pieces[i + 1..next] {
+                    out.push_str(s);
+                }
+                if follower_cred || follower_alpha {
+                    out.push_str("[redacted]");
+                } else {
+                    out.push_str(pieces[next].1);
+                }
+                return next + 1;
+            }
+            // Auth scheme follower (`Authorization: Bearer
+            // <cred>`): scheme stands, credential behind it
+            // masks; masking the scheme alone would leave
+            // the credential whole and shield it from the
+            // local assignment stage.
+            let scheme_follower = follower.segs.len() == 1
+                && matches!(
+                    follower.segs[0].as_str(),
+                    "basic"
+                        | "bearer"
+                        | "digest"
+                        | "negotiate"
+                        | "ntlm"
+                        | "token"
+                        | "apikey"
+                        | "hoba"
+                        | "mutual"
+                        | "oauth"
+                );
+            if info.auth && scheme_follower {
+                if let Some(after) = token_at(pieces, next + 1) {
+                    if infos[after].as_ref().is_some_and(|info| info.cred_any) {
+                        out.push_str(piece);
+                        for (_, s) in &pieces[i + 1..after] {
+                            out.push_str(s);
+                        }
+                        out.push_str("[redacted]");
+                        return after + 1;
+                    }
+                }
+                // Benign scheme follower: local stage owns
+                // the whole authorization value.
+            } else if follower_cred
+                || (info.auth
+                    && info.segs.len() >= 2
+                    && info.segs.iter().any(|seg| seg == "authorization"))
+                || follower_arm
+            {
+                // Label stands, credential follower masks.
+                // A shared key, identity or foundation key
+                // label arms a plain alphabetic passphrase
+                // follower; a prose topic follower
+                // (`bindpw menu`, `token ring`) stands.
+                out.push_str(piece);
+                for (_, s) in &pieces[i + 1..next] {
+                    out.push_str(s);
+                }
+                out.push_str("[redacted]");
+                return next + 1;
+            }
+        }
+    }
+    // Compound label piece awaiting a benign follower
+    // (`operatorcitizenship page`, `generalhobby page`,
+    // `menu-operatorcitizenship page`,
+    // `operatorcitizenship-menu page`): the label
+    // whole stands exact and the follower judges on
+    // its own, never mangled as a glued tail. A piece
+    // already carrying an assignment, badge, path or
+    // credential tail judges as a gated token above.
+    let compound_label_piece = follower_idx.is_some()
+        && !info.segs.is_empty()
+        && (info.segs.iter().any(|seg| compound_label_category(seg))
+            || ordinary_compound_label(&info.segs.concat()))
+        && info.segs.iter().all(|seg| {
+            compound_label_category(seg)
+                || ordinary_compound_label(&info.segs.concat())
+                || (!credential_segment(seg)
+                    && !exact_key_segment(seg)
+                    && !alphabetic_passphrase_follower(std::slice::from_ref(seg)))
+        })
+        && !info
+            .segs
+            .iter()
+            .any(|seg| credential_segment(seg) || exact_key_segment(seg))
+        && !info.folded.chars().any(|c| {
+            matches!(
+                c,
+                '=' | ':' | '@' | '#' | '/' | '\\' | '?' | '&' | ';' | '|' | '+'
+            )
+        });
+    if compound_label_piece {
+        out.push_str(piece);
+        return i + 1;
+    }
+    if gated_aligned(piece, &info.folded, &info.segs, info.alignment.as_ref()) {
+        if info.folded.contains("://") {
+            out.push_str(&shared_url_token(piece));
+        } else {
+            out.push_str(&shared_token_aligned(
+                piece,
+                &info.folded,
+                info.alignment.as_ref(),
+            ));
+        }
+    } else {
+        out.push_str(piece);
+    }
+    i + 1
+}
+
+/// Gated shared supplement pass over free text, token by
+/// token, preserving whitespace and benign neighbours
+/// exact. Spaced label / marker / scheme / separator
+/// chains judge as one span; everything else is left to
+/// the local stage. Bounded by the callers' scan windows
+/// (the 8192-char shape scan bound).
+/// Each token is folded once and each separator chain is
+/// scanned once, so benign and credential-tailed chain
+/// floods are linear in the window.
+fn shared_supplement_pass(input: &str) -> String {
+    // Pieces: (is_whitespace, slice).
+    let mut pieces: Vec<(bool, &str)> = Vec::new();
+    let mut rest = input;
+    while !rest.is_empty() {
+        let ws = rest.len() - rest.trim_start_matches(|c: char| c.is_whitespace()).len();
+        if ws > 0 {
+            pieces.push((true, &rest[..ws]));
+            rest = &rest[ws..];
+            continue;
+        }
+        let tok = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+        pieces.push((false, &rest[..tok]));
+        rest = &rest[tok..];
+    }
+    let infos: Vec<Option<PieceInfo>> = pieces
+        .iter()
+        .map(|(is_ws, piece)| (!is_ws).then(|| piece_info(piece)))
+        .collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < pieces.len() {
+        let (is_ws, piece) = pieces[i];
+        if is_ws {
+            out.push_str(piece);
+            i += 1;
+            continue;
+        }
+        // Separator chain: seg (sep seg)+ with a key or
+        // credential segment (`colleague , plainsecret`,
+        // `colleague \ menu \ hunter2`, `password # x`).
+        // The maximal chain is scanned exactly once; a
+        // gated chain judges as one span, an ungated or
+        // auth-led chain is then processed token by token
+        // inside the same single pass, never rescanned
+        // from the next token.
+        if let Some(sep_idx) = token_at(&pieces, i + 1) {
+            if infos[sep_idx].as_ref().is_some_and(|info| info.sep) {
+                let first = infos[i].as_ref().expect("token info");
+                let mut end = i;
+                let mut gated = first.key || first.cred_any;
+                let mut chain_tokens = 1usize;
+                let mut cursor = sep_idx;
+                loop {
+                    let Some(next) = token_at(&pieces, cursor + 1) else {
+                        break;
+                    };
+                    if infos[next].as_ref().is_some_and(|info| info.sep) {
+                        cursor = next;
+                        continue;
+                    }
+                    let info = infos[next].as_ref().expect("token info");
+                    gated |= info.key || info.cred_any;
+                    end = next;
+                    chain_tokens += 1;
+                    match token_at(&pieces, next + 1) {
+                        Some(after) if infos[after].as_ref().is_some_and(|info| info.sep) => {
+                            cursor = after;
+                        }
+                        _ => break,
+                    }
+                }
+                if end > i && chain_tokens >= 2 {
+                    // A chain piece carrying an encoded/
+                    // compat joiner tail judges token by
+                    // token: the shared span judgement
+                    // cannot see the joiner spelling and
+                    // would shield the tail behind the
+                    // chain credential it does mask.
+                    let chain_obfuscated = (i..=end).any(|idx| {
+                        !pieces[idx].0
+                            && infos[idx].as_ref().is_some_and(|info| {
+                                info.alignment
+                                    .as_ref()
+                                    .is_some_and(|judged| judged != pieces[idx].1)
+                                    || (obfuscation_material(pieces[idx].1)
+                                        && obfuscated_fallback_tail(&info.segs))
+                            })
+                    });
+                    if gated && !first.auth && !chain_obfuscated {
+                        // A label at the chain tail
+                        // (`colleague , password! hunter2`)
+                        // arms its follower: include a
+                        // credential follower in the span.
+                        let last = infos[end].as_ref().expect("token info");
+                        let decorated_key =
+                            last.segs.len() == 1 && last.key && last.folded != last.segs[0];
+                        if last.marker || last.auth || decorated_key {
+                            if let Some(next) = token_at(&pieces, end + 1) {
+                                if infos[next]
+                                    .as_ref()
+                                    .is_some_and(|follower| follower.cred_any)
+                                {
+                                    end = next;
+                                }
+                            }
+                        }
+                        let span: String = pieces[i..=end].iter().map(|(_, s)| *s).collect();
+                        out.push_str(&crabby_redact::supplement::supplement_redact(&span));
+                        i = end + 1;
+                        continue;
+                    }
+                    let mut idx = i;
+                    while idx <= end {
+                        if pieces[idx].0 {
+                            out.push_str(pieces[idx].1);
+                            idx += 1;
+                        } else {
+                            idx = shared_single_token(&pieces, &infos, idx, &mut out);
+                        }
+                    }
+                    i = idx;
+                    continue;
+                }
+            }
+        }
+        i = shared_single_token(&pieces, &infos, i, &mut out);
+    }
+    out
+}
+
 /// Mask secret-shaped tokens (MAC/UUID/long-hex/known token
 /// prefixes/long mixed tokens/JWTs/secret assignments) wherever
 /// they appear, even under a benign property key or in a peer
@@ -1308,6 +5498,18 @@ pub(crate) fn redact_secret_shapes(field: &str) -> String {
     if field.chars().take(8193).count() > 8192 {
         return "[redacted]".into();
     }
+    // Shared supplement judgement first (gated, benign
+    // neighbours exact), then the local shape stage, so a
+    // local marker can never shield a tail the shared home
+    // would have armed. This is the single choke point:
+    // FieldRedactor::redact ends here and bare-text sinks
+    // call here directly, so display, export, audit and
+    // search sinks all judge alike.
+    let shared = shared_supplement_pass(field);
+    redact_secret_shapes_local(&shared)
+}
+
+fn redact_secret_shapes_local(field: &str) -> String {
     let bytes = field.as_bytes();
     let mut ranges: Vec<(usize, usize)> = secret_assignment_ranges(field);
     ranges.extend(jwt_ranges(field));
@@ -2621,5 +6823,2360 @@ mod reapply_tests {
         assert!(!r.redact("456 hub").contains("456"));
         // Split respelling still folds.
         assert!(!r.redact("hub SEC RET-123 456 here").contains("RET"));
+    }
+}
+
+#[cfg(test)]
+mod supplement_tests {
+    use super::*;
+
+    #[test]
+    fn supplement_union_joined_marker_auth_url_arm() {
+        for (input, leaked) in [
+            ("bindpw=plainsecret", "plainsecret"),
+            ("bindpw: plainsecret", "plainsecret"),
+            ("bindpw correcthorse", "correcthorse"),
+            ("db-bindpw: correcthorse", "correcthorse"),
+            ("oauthcode=plainsecret", "plainsecret"),
+            ("colleague#plainsecret", "plainsecret"),
+            ("colleague/plainsecret", "plainsecret"),
+            ("bindpw/plainsecret", "plainsecret"),
+            ("bindpw@plainsecret", "plainsecret"),
+            ("colleague@plainsecret", "plainsecret"),
+            ("/bindpw/plainsecret", "plainsecret"),
+            ("/bindpw/today", "today"),
+            ("menu=[redacted] plainsecret", "plainsecret"),
+            ("[redacted] plainsecret", "plainsecret"),
+            ("colleague , plainsecret", "plainsecret"),
+            ("colleague \\ menu \\ hunter2", "hunter2"),
+            ("password! hunter2", "hunter2"),
+            ("{password} hunter2", "hunter2"),
+            ("--authorization=Custom-123 plainsecret", "plainsecret"),
+            ("Authorization:Custom-123 plainsecret", "plainsecret"),
+            ("Authorization: Bearer bearervalue1 end", "bearervalue1"),
+            ("https://menu-plainsecret@host/x", "plainsecret"),
+            ("https://host/x?bindpw=plainsecret&page=2", "plainsecret"),
+            ("bindpw-plainsecret,y=2", "plainsecret"),
+            ("bindpw&equals;plainsecret", "plainsecret"),
+        ] {
+            let out = redact_secret_shapes(input);
+            assert!(!out.contains(leaked), "{input} -> {out}");
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
+            assert!(!out.contains("[redacted]]"), "{input} -> {out}");
+        }
+        // Benign list/query neighbours restore exact.
+        assert!(redact_secret_shapes("bindpw-plainsecret,y=2").ends_with(",y=2"));
+        assert!(
+            redact_secret_shapes("https://host/x?bindpw=plainsecret&page=2").ends_with("&page=2")
+        );
+        assert_eq!(
+            redact_secret_shapes("Authorization: Bearer bearervalue1 end"),
+            "Authorization: Bearer [redacted] end"
+        );
+    }
+
+    #[test]
+    fn supplement_benign_neighbours_exact() {
+        for input in [
+            "monkey=banana",
+            "secret-menu",
+            "password-reset",
+            "token-ring",
+            "api/foo/bar",
+            "fish & chips",
+            "/home/user/today",
+            "/var/log/app2024.log",
+            "user@example.com",
+            "user2024@example.com",
+            "password@example.com",
+            "theme=[redacted] dark",
+            "[redacted] menu",
+            "bindpw menu",
+            "token count is secret",
+            "colleague , today",
+            "https://host/menu/today",
+            "win:USB\\VID_05AC\\[redacted]",
+            "Hub",
+            "Port 1",
+        ] {
+            assert_eq!(redact_secret_shapes(input), input, "{input}");
+        }
+    }
+
+    #[test]
+    fn supplement_benign_conflicts_flagged_armed() {
+        // Documented fail-closed conflicts: digit-bearing
+        // chain segment and generic assignment carrying a
+        // credential tail arm; bare-key path segment arms
+        // its neighbour (pinned above).
+        for input in ["colleague\\menu\\report2024", "menu=hunter2"] {
+            let out = redact_secret_shapes(input);
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
+        }
+    }
+
+    #[test]
+    fn supplement2_shared_category_benign_pinned() {
+        // Spaced alphabetic passphrase follower arms behind
+        // every shared key, identity and foundation key
+        // label category, not a finite local label list.
+        for label in [
+            "bindpw",
+            "session",
+            "apikey",
+            "passphrase",
+            "privatekey",
+            "credential",
+            "auth",
+            "login",
+            "username",
+            "totp",
+            "password",
+            "token",
+            "secret",
+            "user",
+            "account",
+            "email",
+            "userid",
+            "loginname",
+            "accountname",
+            "emailaddress",
+            "db-login",
+            "user-name",
+            "api",
+            "private",
+            "refresh",
+            "code",
+            "clientid",
+            "mfa",
+            "twofactor",
+        ] {
+            let input = format!("{label} correcthorse");
+            let out = redact_secret_shapes(&input);
+            assert!(!out.contains("correcthorse"), "{input} -> {out}");
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
+            assert!(out.starts_with(label), "{input} -> {out}");
+        }
+        // Compound passphrase follower, same category.
+        for input in [
+            "login correct-horse",
+            "bindpw correct-horse",
+            "apikey correct-horse",
+            "login banana",
+        ] {
+            let out = redact_secret_shapes(input);
+            assert!(
+                !out.contains("correct") && !out.contains("banana"),
+                "{input} -> {out}"
+            );
+        }
+        // Alphabetic tail in @-joined and marker-glued
+        // forms arms like its digit/plainsecret twins.
+        for (input, leaked) in [
+            ("colleague@correcthorse", "correcthorse"),
+            ("bindpw@correcthorse", "correcthorse"),
+            ("menu@correcthorse", "correcthorse"),
+            ("colleague@banana", "banana"),
+            ("colleague@correct-horse", "correct"),
+            ("bindpw/correcthorse", "correcthorse"),
+            ("colleague#correcthorse", "correcthorse"),
+            ("[redacted]correcthorse", "correcthorse"),
+            ("menu=[redacted]correcthorse", "correcthorse"),
+            ("[redacted]banana", "banana"),
+        ] {
+            let out = redact_secret_shapes(input);
+            assert!(!out.contains(leaked), "{input} -> {out}");
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
+        }
+        assert_eq!(
+            redact_secret_shapes("menu=[redacted]correcthorse"),
+            "menu=[redacted][redacted]"
+        );
+        assert_eq!(
+            redact_secret_shapes("colleague@correcthorse"),
+            "colleague@[redacted]"
+        );
+        assert_eq!(
+            redact_secret_shapes("login correcthorse"),
+            "login [redacted]"
+        );
+        // Joined, encoded and spaced-separator spellings
+        // of the same label category arm like the spaced
+        // form, whatever joiner carries the tail.
+        for input in [
+            "login=correcthorse",
+            "username=correcthorse",
+            "login:correcthorse",
+            "user=correcthorse",
+            "account=correcthorse",
+            "email=correcthorse",
+            "api=correcthorse",
+            "code=correcthorse",
+            "mfa=correcthorse",
+            "clientid=correcthorse",
+            "client-id=correcthorse",
+            "client-id correcthorse",
+            "private=correcthorse",
+            "refresh=correcthorse",
+            "login%20correcthorse",
+            "login&#32;correcthorse",
+            "login&equals;correcthorse",
+            "login\\u0020correcthorse",
+            "login = correcthorse",
+            "login : correcthorse",
+            "login= correcthorse",
+            "ｌｏｇｉｎ correcthorse",
+            "login ｃｏｒｒｅｃｔｈｏｒｓｅ",
+            "api-key correcthorse",
+            "db-login correcthorse",
+            "login CorrectHorse",
+            "login CORRECTHORSE",
+            "colleague@CorrectHorse",
+            "[redacted]CorrectHorse",
+        ] {
+            let out = redact_secret_shapes(input);
+            assert!(
+                !out.to_ascii_lowercase().contains("correcthorse"),
+                "{input} -> {out}"
+            );
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
+        }
+        assert_eq!(
+            redact_secret_shapes("username=correcthorse"),
+            "username=[redacted]"
+        );
+        // A piece already carrying its tail judges its
+        // own tail, never masks the next token instead
+        // and shields its own.
+        for input in [
+            "login=correcthorse banana",
+            "login=correcthorse login=correcthorse",
+            "bindpw-plainsecret correcthorse",
+        ] {
+            let out = redact_secret_shapes(input);
+            assert!(
+                !out.contains("plainsecret")
+                    && out.matches("[redacted]").count() >= 1
+                    && !out.starts_with("login=correcthorse")
+                    && !out.starts_with("bindpw-plainsecret"),
+                "{input} -> {out}"
+            );
+        }
+        // Marker-spaced and badge-joined alphabetic tails
+        // arm like their glued/digit twins; the marker
+        // itself is never re-masked or mangled.
+        for input in [
+            "[redacted] correcthorse",
+            "[redacted] banana",
+            "[redacted] alice",
+            "menu=[redacted] correcthorse",
+            "[redacted] correct-horse",
+            "colleague+correcthorse",
+            "colleague~correcthorse",
+            "colleague!correcthorse",
+            "colleague%correcthorse",
+            "colleague(correcthorse)",
+        ] {
+            let out = redact_secret_shapes(input);
+            assert!(
+                !out.contains("correcthorse") && !out.contains("banana") && !out.contains("alice"),
+                "{input} -> {out}"
+            );
+        }
+        for (input, expected) in [
+            ("[redacted]-plainsecret", "[redacted]-[redacted]"),
+            ("menu=[redacted]-plainsecret", "menu=[redacted]-[redacted]"),
+            ("bindpw@[redacted]", "bindpw@[redacted]"),
+            ("/bindpw/[redacted]", "/bindpw/[redacted]"),
+            (
+                "https://login:correcthorse@host/x",
+                "https://login:[redacted]@host/x",
+            ),
+            (
+                "https://host/login/correcthorse",
+                "https://host/login/[redacted]",
+            ),
+            (
+                "https://host/x?login=correcthorse&page=2",
+                "https://host/x?login=[redacted]&page=2",
+            ),
+            ("/login/correcthorse", "/login/[redacted]"),
+            ("bindpw-plainsecret#y=2", "bindpw-[redacted]#y=2"),
+            ("bindpw-plainsecret#today", "bindpw-[redacted]#today"),
+            (
+                "bindpw-plainsecret#correcthorse",
+                "bindpw-[redacted]#[redacted]",
+            ),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+        // Benign query neighbour restores exact, like its
+        // @ and list twins.
+        assert_eq!(
+            redact_secret_shapes("bindpw-plainsecret?y=2"),
+            "bindpw-[redacted]?y=2"
+        );
+        assert_eq!(
+            redact_secret_shapes("bindpw@plainsecret?y=2"),
+            "bindpw@[redacted]?y=2"
+        );
+        assert!(
+            redact_secret_shapes("bindpw-plainsecret?today").ends_with("?today"),
+            "query neighbour lost"
+        );
+        assert!(
+            redact_secret_shapes("colleague-plainsecret?y=2").ends_with("?y=2"),
+            "query neighbour lost"
+        );
+        // Benign neighbours exact: prose topic followers,
+        // valid emails, ordinary labels and paths.
+        for input in [
+            "bindpw menu",
+            "token ring",
+            "token count is secret",
+            "password today",
+            "login menu",
+            "username menu",
+            "login page",
+            "username field",
+            "account settings",
+            "auth failed",
+            "device correcthorse",
+            "colleague correcthorse",
+            "user@example.com",
+            "password@example.com",
+            "colleague@correcthorse.com",
+            "menu@today.com",
+            "[redacted]menu",
+            "theme=[redacted]dark",
+            "monkey=banana",
+            "secret-menu",
+            "/home/user/today",
+            "https://host/menu/today",
+            "https://host/user/today",
+            "https://host/x?menu=correcthorse&page=2",
+            "login=menu",
+            "login = menu",
+            "theme=dark",
+            "host=server",
+            "name=correcthorse",
+            "colleague-correcthorse",
+            "colleague=correcthorse",
+            "colleague/correcthorse",
+            "login alice",
+            "[redacted] menu",
+        ] {
+            assert_eq!(redact_secret_shapes(input), input, "{input}");
+        }
+        // Documented fail-closed conflicts: an identity
+        // label's ordinary noun follower, an alphabetic
+        // tail in @/marker position, and a badge-joined
+        // alphabetic segment arm.
+        for input in [
+            "email address",
+            "colleague@today",
+            "[redacted]today",
+            "fish+chips",
+        ] {
+            let out = redact_secret_shapes(input);
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
+        }
+    }
+
+    #[test]
+    fn supplement3_encoded_joiner_identity_category_benign_pinned() {
+        // Encoded/fullwidth/entity/escape joiner spelling
+        // is badge material by category: an alphabetic
+        // tail behind it masks exactly like its plain,
+        // digit-bearing and plainsecret twins, whatever
+        // joiner glyph the spelling encodes, and the
+        // joiner spelling itself is preserved.
+        for (input, expected) in [
+            ("colleague%40correcthorse", "colleague%40[redacted]"),
+            ("colleague＠correcthorse", "colleague＠[redacted]"),
+            ("colleague&#64;correcthorse", "colleague&#64;[redacted]"),
+            (
+                "colleague&commat;correcthorse",
+                "colleague&commat;[redacted]",
+            ),
+            ("colleague%2Dcorrecthorse", "colleague%2D[redacted]"),
+            ("colleague－correcthorse", "colleague－[redacted]"),
+            (
+                "colleague\u{2010}correcthorse",
+                "colleague\u{2010}[redacted]",
+            ),
+            ("colleague%40plainsecret", "colleague%40[redacted]"),
+            ("colleague%40hunter2", "colleague%40[redacted]"),
+            ("colleague@correcthorse", "colleague@[redacted]"),
+            // Other joiner spellings, same category:
+            // percent-encoded identifier/assignment/path/
+            // list joiners, double-encoded and nested
+            // spellings, entity hex, backslash escapes,
+            // Unicode dashes and compat joiners,
+            // combining/zero-width joiners.
+            ("colleague%5Fcorrecthorse", "colleague%5F[redacted]"),
+            ("colleague%2Fcorrecthorse", "colleague%2F[redacted]"),
+            ("colleague%3Dcorrecthorse", "colleague%3D[redacted]"),
+            ("colleague%3Acorrecthorse", "colleague%3A[redacted]"),
+            ("colleague%7Ccorrecthorse", "colleague%7C[redacted]"),
+            ("colleague%26correcthorse", "colleague%26[redacted]"),
+            ("colleague%3Bcorrecthorse", "colleague%3B[redacted]"),
+            ("colleague%2Ccorrecthorse", "colleague%2C[redacted]"),
+            ("colleague%2Ecorrecthorse", "colleague%2E[redacted]"),
+            ("colleague%2540correcthorse", "colleague%2540[redacted]"),
+            ("colleague%252Dcorrecthorse", "colleague%252D[redacted]"),
+            ("colleague&#x40;correcthorse", "colleague&#x40;[redacted]"),
+            (
+                "colleague&amp;#64;correcthorse",
+                "colleague&amp;#64;[redacted]",
+            ),
+            ("colleague&#37;40correcthorse", "colleague&#37;40[redacted]"),
+            (
+                "colleague%26%2364%3Bcorrecthorse",
+                "colleague%26%2364%3B[redacted]",
+            ),
+            ("colleague\\u0040correcthorse", "colleague\\u0040[redacted]"),
+            ("colleague\\u{40}correcthorse", "colleague\\u{40}[redacted]"),
+            ("colleague\\x40correcthorse", "colleague\\x40[redacted]"),
+            (
+                "colleague\u{2011}correcthorse",
+                "colleague\u{2011}[redacted]",
+            ),
+            (
+                "colleague\u{2013}correcthorse",
+                "colleague\u{2013}[redacted]",
+            ),
+            (
+                "colleague\u{2014}correcthorse",
+                "colleague\u{2014}[redacted]",
+            ),
+            (
+                "colleague\u{2212}correcthorse",
+                "colleague\u{2212}[redacted]",
+            ),
+            (
+                "colleague\u{ff0e}correcthorse",
+                "colleague\u{ff0e}[redacted]",
+            ),
+            (
+                "colleague\u{ff3f}correcthorse",
+                "colleague\u{ff3f}[redacted]",
+            ),
+            (
+                "colleague\u{200b}correcthorse",
+                "colleague\u{200b}[redacted]",
+            ),
+            ("colleague\u{301}correcthorse", "colleague\u{301}[redacted]"),
+            ("colleague%40banana", "colleague%40[redacted]"),
+            ("colleague%40alice", "colleague%40[redacted]"),
+            ("colleague%40today", "colleague%40[redacted]"),
+            (
+                "colleague%40correct-horse",
+                "colleague%40[redacted]-[redacted]",
+            ),
+            (
+                "colleague%40correcthorse-menu",
+                "colleague%40[redacted]-menu",
+            ),
+            // Marker-glued encoded joiners, and a marker
+            // piece carrying its tail behind a benign
+            // spaced follower.
+            ("[redacted]%40correcthorse", "[redacted]%40[redacted]"),
+            ("[redacted]＠correcthorse", "[redacted]＠[redacted]"),
+            ("[redacted]&#64;correcthorse", "[redacted]&#64;[redacted]"),
+            (
+                "[redacted]%40correcthorse menu",
+                "[redacted]%40[redacted] menu",
+            ),
+            ("[redacted]correcthorse menu", "[redacted][redacted] menu"),
+            // Query/fragment neighbours behind an encoded
+            // joiner restore exact; a credential fragment
+            // masks with the tail.
+            ("colleague%40correcthorse?y=2", "colleague%40[redacted]?y=2"),
+            ("colleague%40correcthorse#y=2", "colleague%40[redacted]#y=2"),
+            (
+                "colleague%40correcthorse?today",
+                "colleague%40[redacted]?today",
+            ),
+            (
+                "colleague%40correcthorse#correcthorse",
+                "colleague%40[redacted]#[redacted]",
+            ),
+            ("bindpw%2Dplainsecret?y=2", "bindpw%2D[redacted]?y=2"),
+            // Encoded letter inside the tail segment, and
+            // a fullwidth tail behind a plain/encoded
+            // joiner (the latter once panicked in the
+            // local JWT scan).
+            ("colleague%63orrecthorse", "colleague[redacted]"),
+            ("colleague@%63orrecthorse", "colleague@[redacted]"),
+            ("colleague@ｃｏｒｒｅｃｔｈｏｒｓｅ", "colleague@[redacted]"),
+            ("colleague%40ｃorrecthorse", "colleague%40[redacted]"),
+            // Path/URL/query pieces carrying an encoded
+            // joiner judge like the bare token, host and
+            // benign neighbours exact.
+            (
+                "https://host/colleague%40correcthorse",
+                "https://host/colleague%40[redacted]",
+            ),
+            (
+                "https://host/x?colleague%40correcthorse&page=2",
+                "https://host/x?colleague%40[redacted]&page=2",
+            ),
+            ("/colleague%40correcthorse", "/colleague%40[redacted]"),
+            (
+                "colleague%40correcthorse/today",
+                "colleague%40[redacted]/today",
+            ),
+            (
+                "colleague%40correcthorse , plainsecret",
+                "colleague%40[redacted] , [redacted]",
+            ),
+            (
+                "colleague%40menu#correcthorse",
+                "colleague%40menu#[redacted]",
+            ),
+            ("plainsecret%40example.com", "[redacted]%40example.com"),
+            // Trailing joiner awaiting a spaced tail, and
+            // placement punctuation around the token.
+            ("colleague%40 correcthorse", "colleague%40 [redacted]"),
+            ("colleague＠ correcthorse", "colleague＠ [redacted]"),
+            ("colleague&#64; correcthorse", "colleague&#64; [redacted]"),
+            ("colleague@ correcthorse", "colleague@ [redacted]"),
+            ("%40 correcthorse", "%40 [redacted]"),
+            ("monkey%3D banana", "monkey%3D [redacted]"),
+            ("(colleague%40correcthorse)", "(colleague%40[redacted])"),
+            ("\"colleague%40correcthorse\"", "\"colleague%40[redacted]\""),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+        // Identity label category judges consistently
+        // across spaced, assignment, colon, encoded-
+        // separator and fullwidth label/tail spellings,
+        // like the shared key assignment twins.
+        for (input, expected) in [
+            ("login correcthorse", "login [redacted]"),
+            ("username correcthorse", "username [redacted]"),
+            ("login=correcthorse", "login=[redacted]"),
+            ("login = correcthorse", "login = [redacted]"),
+            ("login:correcthorse", "login:[redacted]"),
+            ("username=correcthorse", "username=[redacted]"),
+            ("username = correcthorse", "username = [redacted]"),
+            ("username:correcthorse", "username:[redacted]"),
+            ("bindpw=correcthorse", "bindpw=[redacted]"),
+            ("session=correcthorse", "session=[redacted]"),
+            ("auth=correcthorse", "auth=[redacted]"),
+            ("login=plainsecret", "login=[redacted]"),
+            ("user=correcthorse", "user=[redacted]"),
+            ("account=correcthorse", "account=[redacted]"),
+            ("email=correcthorse", "email=[redacted]"),
+            ("userid=correcthorse", "userid=[redacted]"),
+            ("user-id=correcthorse", "user-id=[redacted]"),
+            ("loginname=correcthorse", "loginname=[redacted]"),
+            ("accountname=correcthorse", "accountname=[redacted]"),
+            ("emailaddress=correcthorse", "emailaddress=[redacted]"),
+            ("login%3Dcorrecthorse", "login%3D[redacted]"),
+            ("login%3Acorrecthorse", "login%3A[redacted]"),
+            ("login&#61;correcthorse", "login&#61;[redacted]"),
+            ("login&equals;correcthorse", "login&equals;[redacted]"),
+            ("login&colon;correcthorse", "login&colon;[redacted]"),
+            ("login＝correcthorse", "login＝[redacted]"),
+            ("login：correcthorse", "login：[redacted]"),
+            ("ｌｏｇｉｎ=correcthorse", "ｌｏｇｉｎ=[redacted]"),
+            ("login=ｃｏｒｒｅｃｔｈｏｒｓｅ", "login=[redacted]"),
+            ("username%20correcthorse", "username%20[redacted]"),
+            ("login%20correcthorse", "login%20[redacted]"),
+            ("log%69n=correcthorse", "log%69n=[redacted]"),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+        let apikey = redact_secret_shapes("apikey=correcthorse");
+        assert!(!apikey.contains("correcthorse"), "{apikey}");
+        // Benign neighbours exact, encoded spellings
+        // included: valid email domain behind any `@`
+        // spelling, topic tail behind an encoded joiner,
+        // ordinary assignment/path neighbours.
+        for input in [
+            "user%40example.com",
+            "user＠example.com",
+            "password%40example.com",
+            "bindpw%40example.com",
+            "colleague%40correcthorse.com",
+            "colleague&#64;example.com",
+            "user&#64;example.com",
+            "user%26%2364%3Bexample.com",
+            "user%40example.com?y=2",
+            "user@example.com?y=2",
+            "user@example.com#today",
+            "user@example.com/today",
+            "colleague%40menu",
+            "colleague%2Dmenu",
+            "secret%2Dmenu",
+            "theme%3Ddark",
+            "host%3Dserver",
+            "api%2Ffoo%2Fbar",
+            "[redacted]%40menu",
+            "theme=[redacted]%40dark",
+            "username=menu",
+            "login=menu",
+            "user=menu",
+            "monkey=banana",
+            "secret-menu",
+            "api/foo/bar",
+            "/home/user/today",
+            "theme=[redacted] dark",
+            "https://host/menu/today",
+            "user@example.com",
+            "password@example.com",
+            "bindpw menu",
+            "token ring",
+            "colleague-correcthorse",
+            "colleague=correcthorse",
+            "colleague/correcthorse",
+            "login alice",
+            "secret%2D menu",
+            "user%40 example.com",
+            "colleague%40 menu",
+            "colleague- correcthorse",
+            "colleague= correcthorse",
+            "café",
+            "\u{30ad}\u{30fc}\u{30dc}\u{30fc}\u{30c9}",
+        ] {
+            assert_eq!(redact_secret_shapes(input), input, "{input}");
+        }
+        // Documented fail-closed pins: an encoded
+        // assignment/space joiner arms its alphabetic
+        // tail even where the plain twin stands
+        // (`monkey=banana`, `login alice`), and a
+        // compound key label (`totp`, like `dbpassword`
+        // and `plainsecret`) collapses before a benign
+        // follower while exact key labels (`otp`, `pin`,
+        // `psk`, `apikey`) stand with theirs. Aligning
+        // `totp` alone would exempt the compound
+        // credential segment category it shares, so the
+        // collapse is pinned, not silent.
+        for (input, expected) in [
+            ("monkey%3Dbanana", "monkey%3D[redacted]"),
+            ("login%20alice", "login%20[redacted]"),
+            ("totp menu", "[redacted] menu"),
+            ("totp today", "[redacted] today"),
+            ("dbpassword menu", "[redacted] menu"),
+            ("plainsecret menu", "[redacted] menu"),
+            ("otp menu", "otp menu"),
+            ("pin menu", "pin menu"),
+            ("psk menu", "psk menu"),
+            ("apikey menu", "apikey menu"),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn supplement4_entity_identity_glued_category_benign_pinned() {
+        // Compat/encoded question-mark joiner judges by
+        // category like every other joiner spelling; a
+        // plain question mark stays a query boundary.
+        for (input, expected) in [
+            ("colleague？correcthorse", "colleague？[redacted]"),
+            ("colleague%3Fcorrecthorse", "colleague%3F[redacted]"),
+            ("colleague&#63;correcthorse", "colleague&#63;[redacted]"),
+            ("colleague&quest;correcthorse", "colleague&quest;[redacted]"),
+            (
+                "colleague\u{fe56}correcthorse",
+                "colleague\u{fe56}[redacted]",
+            ),
+            ("colleague？menu", "colleague？menu"),
+            ("colleague？ correcthorse", "colleague？ [redacted]"),
+            ("colleague%3F correcthorse", "colleague%3F [redacted]"),
+            ("colleague?correcthorse", "colleague?correcthorse"),
+            ("colleague? correcthorse", "colleague? correcthorse"),
+            ("https://host/x?correcthorse", "https://host/x?correcthorse"),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+        // Unterminated entity joiner judges by category
+        // whether or not the semicolon is present,
+        // numeric and legacy named alike; benign
+        // encoded-email twins stand exact.
+        for (input, expected) in [
+            ("colleague&#64correcthorse", "colleague&#64[redacted]"),
+            ("colleague&commatcorrecthorse", "colleague&commat[redacted]"),
+            // Hex digits consume greedily like the HTML
+            // spelling (`&#x40c` is the joiner, the tail
+            // behind it masks whole).
+            ("colleague&#x40correcthorse", "colleague&#x40c[redacted]"),
+            ("colleague&hyphencorrecthorse", "colleague&hyphen[redacted]"),
+            ("colleague&#45correcthorse", "colleague&#45[redacted]"),
+            ("colleague&equalscorrecthorse", "colleague&equals[redacted]"),
+            ("colleague&ampcorrecthorse", "colleague&amp[redacted]"),
+            ("colleague&solcorrecthorse", "colleague&sol[redacted]"),
+            ("colleague&#47correcthorse", "colleague&#47[redacted]"),
+            ("login&equalscorrecthorse", "login&equals[redacted]"),
+            ("login&#61correcthorse", "login&#61[redacted]"),
+            ("colleague&#64menu", "colleague&#64menu"),
+            ("user&#64example.com", "user&#64example.com"),
+            ("user&#x40today.com", "user&#x40today.com"),
+            ("user&commatexample.com", "user&commatexample.com"),
+            ("user@example.com", "user@example.com"),
+            ("fish&chips", "fish&chips"),
+            ("colleague&menu", "colleague&menu"),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+        // Identity judgement is stem-generative, never a
+        // finite residue/synonym list, across spaced,
+        // assignment and colon forms; benign topic
+        // followers stand by value judgement. A
+        // stem-prefixed ordinary compound arms a
+        // passphrase follower fail-closed, pinned.
+        for (input, expected) in [
+            ("signin=correcthorse", "signin=[redacted]"),
+            ("signon=correcthorse", "signon=[redacted]"),
+            ("logon=correcthorse", "logon=[redacted]"),
+            ("admin=correcthorse", "admin=[redacted]"),
+            ("signin correcthorse", "signin [redacted]"),
+            ("logon correcthorse", "logon [redacted]"),
+            ("admin correcthorse", "admin [redacted]"),
+            ("sign-in correcthorse", "sign-in [redacted]"),
+            ("sign-on=correcthorse", "sign-on=[redacted]"),
+            ("log-on correcthorse", "log-on [redacted]"),
+            ("logininfo=correcthorse", "logininfo=[redacted]"),
+            ("userinfo=correcthorse", "userinfo=[redacted]"),
+            ("accountinfo=correcthorse", "accountinfo=[redacted]"),
+            ("loginx=correcthorse", "loginx=[redacted]"),
+            ("logindata=correcthorse", "logindata=[redacted]"),
+            ("loginvalue=correcthorse", "loginvalue=[redacted]"),
+            ("loginfield=correcthorse", "loginfield=[redacted]"),
+            ("usernameinfo=correcthorse", "usernameinfo=[redacted]"),
+            ("accountdata=correcthorse", "accountdata=[redacted]"),
+            ("emailinfo=correcthorse", "emailinfo=[redacted]"),
+            ("logininfo correcthorse", "logininfo [redacted]"),
+            ("userinfo:correcthorse", "userinfo:[redacted]"),
+            ("signin=menu", "signin=menu"),
+            ("admin menu", "admin menu"),
+            ("logininfo=menu", "logininfo=menu"),
+            ("username=menu", "username=menu"),
+            ("login page", "login page"),
+            ("username field", "username field"),
+            ("account settings", "account settings"),
+            ("product name", "product name"),
+            ("driver version", "driver version"),
+            ("vendor id", "vendor id"),
+            ("manufacturer correcthorse", "manufacturer correcthorse"),
+            ("master volume", "master volume"),
+            ("pci address", "pci address"),
+            ("userguide correcthorse", "userguide [redacted]"),
+            ("accounting correcthorse", "accounting [redacted]"),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+        // Glued label-plus-tail judges like its joined/
+        // spaced twin in the shared home, label kept,
+        // tail masked; benign glued compounds stand by
+        // tail value judgement.
+        for (input, expected) in [
+            ("passwordcorrecthorse", "password[redacted]"),
+            ("secretcorrecthorse", "secret[redacted]"),
+            ("tokencorrecthorse", "token[redacted]"),
+            ("apikeycorrecthorse", "apikey[redacted]"),
+            ("sessioncorrecthorse", "session[redacted]"),
+            ("authcorrecthorse", "auth[redacted]"),
+            ("bindpwcorrecthorse", "bindpw[redacted]"),
+            ("logincorrecthorse", "login[redacted]"),
+            ("usernamecorrecthorse", "username[redacted]"),
+            ("signincorrecthorse", "signin[redacted]"),
+            ("admincorrecthorse", "admin[redacted]"),
+            ("apicorrecthorse", "api[redacted]"),
+            ("passphrasecorrecthorse", "passphrase[redacted]"),
+            ("passphrase correcthorse", "passphrase [redacted]"),
+            ("passwordcorrecthorse menu", "password[redacted] menu"),
+            ("/passwordcorrecthorse", "/password[redacted]"),
+            (
+                "passwordcorrecthorse@example.com",
+                "password[redacted]@example.com",
+            ),
+            ("passwordmenu", "passwordmenu"),
+            ("secretmenu", "secretmenu"),
+            ("tokenring", "tokenring"),
+            ("keyboard", "keyboard"),
+            ("secretary", "secretary"),
+            ("loginpage", "loginpage"),
+            ("accountsettings", "accountsettings"),
+            ("monkeybanana", "monkeybanana"),
+            ("colleaguecorrecthorse", "colleaguecorrecthorse"),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn supplement5_spaced_glued_identity_category_benign_pinned() {
+        // Spaced unterminated legacy named-entity joiner
+        // arms its follower by category, like its
+        // terminated/numeric/percent/literal twins;
+        // benign spaced twins stand exact.
+        for (input, expected) in [
+            (
+                "colleague&commat correcthorse",
+                "colleague&commat [redacted]",
+            ),
+            (
+                "colleague&hyphen correcthorse",
+                "colleague&hyphen [redacted]",
+            ),
+            (
+                "colleague&equals correcthorse",
+                "colleague&equals [redacted]",
+            ),
+            ("login&equals correcthorse", "login&equals [redacted]"),
+            (
+                "colleague&commat&equals correcthorse",
+                "colleague&commat&equals [redacted]",
+            ),
+            (
+                "login&commat&equals correcthorse",
+                "login&commat&equals [redacted]",
+            ),
+            ("colleague&amp correcthorse", "colleague&amp [redacted]"),
+            ("colleague&sol correcthorse", "colleague&sol [redacted]"),
+            (
+                "colleague&commat; correcthorse",
+                "colleague&commat; [redacted]",
+            ),
+            ("colleague&#64 correcthorse", "colleague&#64 [redacted]"),
+            ("colleague%40 correcthorse", "colleague%40 [redacted]"),
+            ("colleague@ correcthorse", "colleague@ [redacted]"),
+            ("colleague&commat menu", "colleague&commat menu"),
+            ("login&equals menu", "login&equals menu"),
+            ("colleague&hyphen menu", "colleague&hyphen menu"),
+            ("user&commat example.com", "user&commat example.com"),
+            ("fish&chips correcthorse", "fish&chips correcthorse"),
+            ("colleague&menu correcthorse", "colleague&menu correcthorse"),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+        // Glued digit-bearing tail judges like its
+        // joined/spaced twin, label kept, tail masked;
+        // short digit suffixes and benign glued
+        // compounds stand exact, digit-carrying benign
+        // compounds arm fail-closed, pinned.
+        for (input, expected) in [
+            ("passwordhunter2", "password[redacted]"),
+            ("secrethunter2", "secret[redacted]"),
+            ("tokenhunter2", "token[redacted]"),
+            ("bindpwhunter2", "bindpw[redacted]"),
+            ("password123456", "password[redacted]"),
+            ("passwordabc123", "password[redacted]"),
+            ("passwordcorrecthorse2", "password[redacted]"),
+            ("sessionhunter2", "session[redacted]"),
+            ("authhunter2", "auth[redacted]"),
+            ("loginhunter2", "login[redacted]"),
+            ("usernamehunter2", "username[redacted]"),
+            ("operatorhunter2", "operator[redacted]"),
+            ("apihunter2", "api[redacted]"),
+            ("api123456", "api[redacted]"),
+            ("totphunter2", "totp[redacted]"),
+            ("dbpasswordhunter2", "dbpassword[redacted]"),
+            ("passwordhunter2 menu", "password[redacted] menu"),
+            ("/passwordhunter2", "/password[redacted]"),
+            (
+                "passwordhunter2@example.com",
+                "password[redacted]@example.com",
+            ),
+            ("password2024", "password2024"),
+            ("sha256", "sha256"),
+            ("rsa2048", "rsa2048"),
+            ("oauth2", "oauth2"),
+            ("passwordmenu", "passwordmenu"),
+            ("secretmenu", "secretmenu"),
+            ("tokenring", "tokenring"),
+            ("keyboard", "keyboard"),
+            ("secretary", "secretary"),
+            ("loginpage", "loginpage"),
+            ("accountsettings", "accountsettings"),
+            ("monkeybanana", "monkeybanana"),
+            ("colleaguecorrecthorse", "colleaguecorrecthorse"),
+            ("passwordversion", "passwordversion"),
+            ("operatorversion", "operatorversion"),
+            ("employeeprofile", "employeeprofile"),
+            ("device2024", "device2024"),
+            ("keyboard123", "key[redacted]"),
+            ("tokenring123", "token[redacted]"),
+            ("loginpage123", "login[redacted]"),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+        // Identity judgement is person-role category,
+        // never a finite synonym list: account stems,
+        // person stems and agent-noun morphology arm a
+        // passphrase follower in assignment and spaced
+        // forms alike, like the plainsecret follower;
+        // benign topic twins and device-role labels
+        // stand exact, metadata-residue compounds are
+        // the pinned boundary.
+        for label in [
+            "operator",
+            "owner",
+            "mailbox",
+            "contact",
+            "person",
+            "member",
+            "customer",
+            "employee",
+            "student",
+            "guest",
+            "visitor",
+            "caller",
+            "sender",
+            "author",
+            "creator",
+            "signer",
+            "approver",
+            "reviewer",
+            "assignee",
+            "operatorinfo",
+            "ownerinfo",
+            "supervisor",
+            "technician",
+            "librarian",
+            "attendant",
+            "participant",
+            "resident",
+            "assistant",
+            "consultant",
+            "specialist",
+            "analyst",
+            "chairman",
+            "spokesperson",
+            "customername",
+            "employeeprofile",
+            "employeehandbook",
+            "humanresources",
+            "loginprofile",
+            "operatorprofile",
+        ] {
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+            ] {
+                let out = redact_secret_shapes(&input);
+                assert!(!out.contains("correcthorse"), "{input} -> {out}");
+                assert!(out.contains("[redacted]"), "{input} -> {out}");
+                assert!(out.starts_with(label), "{input} -> {out}");
+            }
+            let plain = format!("{label}=plainsecret");
+            assert!(
+                !redact_secret_shapes(&plain).contains("plainsecret"),
+                "{plain}"
+            );
+        }
+        for (input, expected) in [
+            ("operator=menu", "operator=menu"),
+            ("owner menu", "owner menu"),
+            ("contact=menu", "contact=menu"),
+            ("person name", "person name"),
+            ("member login", "member login"),
+            ("customer service", "customer service"),
+            ("employee handbook", "employee [redacted]"),
+            ("driver version", "driver version"),
+            ("vendor id", "vendor id"),
+            ("manufacturer correcthorse", "manufacturer correcthorse"),
+            ("master volume", "master volume"),
+            ("product name", "product name"),
+            ("pci address", "pci address"),
+            ("device correcthorse", "device correcthorse"),
+            ("colleague correcthorse", "colleague correcthorse"),
+            ("colleague=correcthorse", "colleague=correcthorse"),
+            ("driver=correcthorse", "driver=correcthorse"),
+            ("vendor correcthorse", "vendor correcthorse"),
+            ("manager correcthorse", "manager correcthorse"),
+            (
+                "operatorversion=correcthorse",
+                "operatorversion=correcthorse",
+            ),
+            ("operatorid=correcthorse", "operatorid=correcthorse"),
+            ("monkey=banana", "monkey=banana"),
+            ("host=server", "host=server"),
+            ("name=correcthorse", "name=correcthorse"),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn supplement6_identity_boundary_uniform_benign_pinned() {
+        // Explicit identity-label boundary, uniform in
+        // every sink: a person noun outside identity
+        // stems, person stems and agent-noun morphology
+        // is an ordinary metadata label like `device`
+        // or `name`. A passphrase follower stands in
+        // assignment, spaced, colon, glued and `info`
+        // compound forms, benign topic twins stand
+        // exact, the property key is not sensitive, and
+        // a credential-shaped follower still masks by
+        // its own category either way.
+        for label in [
+            "pilot",
+            "guard",
+            "proxy",
+            "delegate",
+            "candidate",
+            "witness",
+            "beneficiary",
+            "citizen",
+            "representative",
+            "pilotinfo",
+            "guardinfo",
+            "proxyinfo",
+            "delegateinfo",
+            "citizeninfo",
+            "colleague",
+            "captain",
+            "nurse",
+            "judge",
+            "clerk",
+            "device",
+            "name",
+            "driver",
+            "vendor",
+            "manager",
+            "editor",
+        ] {
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+                format!("{label}=menu"),
+                format!("{label} page"),
+                format!("{label} menu"),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            for input in [
+                format!("{label}=plainsecret"),
+                format!("{label} plainsecret"),
+                format!("{label}:plainsecret"),
+                format!("{label}=hunter2"),
+            ] {
+                let out = redact_secret_shapes(&input);
+                assert!(!out.contains("plainsecret"), "{input} -> {out}");
+                assert!(!out.contains("hunter2"), "{input} -> {out}");
+                assert!(out.contains("[redacted]"), "{input} -> {out}");
+            }
+            assert!(
+                !crate::is_sensitive_property(label),
+                "{label} property sink disagrees with boundary"
+            );
+        }
+        for (input, expected) in [
+            ("pilotcorrecthorse", "pilotcorrecthorse"),
+            ("guardcorrecthorse", "guardcorrecthorse"),
+            ("proxycorrecthorse", "proxycorrecthorse"),
+            ("pilotinfo=correcthorse", "pilotinfo=correcthorse"),
+            ("guardinfo correcthorse", "guardinfo correcthorse"),
+            ("proxyinfo:correcthorse", "proxyinfo:correcthorse"),
+            ("pilot=menu", "pilot=menu"),
+            ("guard page", "guard page"),
+            ("proxy=menu", "proxy=menu"),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+        // Spelling variants judge by the same category,
+        // never by locale: British `-our` like `-or`,
+        // consonant-plus-`-re` like `-er`, `-men` like
+        // `-man`, plural `-s` like the singular, in
+        // assignment, spaced, colon, glued, compound
+        // and property-key sinks alike. Benign topic
+        // twins stand exact; abstract `-our`/`-or`
+        // nouns arm fail-closed in both spellings,
+        // pinned as the conflict.
+        for label in [
+            "neighbour",
+            "neighbor",
+            "neighbourinfo",
+            "neighborinfo",
+            "neighbours",
+            "neighbors",
+            "operators",
+            "employees",
+            "chairman",
+            "chairmen",
+            "centre",
+            "center",
+            "theatre",
+            "theater",
+            "fibre",
+            "fiber",
+            "colour",
+            "color",
+            "favour",
+            "favor",
+            "honour",
+            "honor",
+            "behaviour",
+            "behavior",
+        ] {
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+            ] {
+                let out = redact_secret_shapes(&input);
+                assert!(!out.contains("correcthorse"), "{input} -> {out}");
+                assert!(out.contains("[redacted]"), "{input} -> {out}");
+                assert!(out.starts_with(label), "{input} -> {out}");
+            }
+            for input in [format!("{label}=menu"), format!("{label} page")] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            assert!(
+                crate::is_sensitive_property(label),
+                "{label} property sink disagrees with spelling category"
+            );
+        }
+        for (input, expected) in [
+            ("neighbourcorrecthorse", "neighbour[redacted]"),
+            ("neighborcorrecthorse", "neighbor[redacted]"),
+            ("neighbour=menu", "neighbour=menu"),
+            ("neighbor page", "neighbor page"),
+            // Metadata-residue compound boundary holds in
+            // both spellings, like `operatorversion`.
+            (
+                "neighbourversion=correcthorse",
+                "neighbourversion=correcthorse",
+            ),
+            (
+                "neighborversion=correcthorse",
+                "neighborversion=correcthorse",
+            ),
+            // Vowel-plus-`-re` ordinary ending never
+            // judges, in either locale.
+            ("before=correcthorse", "before=correcthorse"),
+            ("figure correcthorse", "figure correcthorse"),
+            ("nature=correcthorse", "nature=correcthorse"),
+            ("pci address", "pci address"),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+        assert!(!crate::is_sensitive_property("neighbourversion"));
+        assert!(!crate::is_sensitive_property("neighborversion"));
+    }
+
+    #[test]
+    fn supplement7_plural_residue_secretary_parity_benign_pinned() {
+        // Plural and identity residue compose by
+        // category, never a finite single-residue list:
+        // a plural agent carrying a residue, a singular
+        // agent carrying a plural residue, and residue
+        // sequences judge exactly like the singular
+        // compound, in assignment, spaced, colon and
+        // property-key sinks alike. Benign topic twins
+        // stand exact and the metadata-residue boundary
+        // still stands in plural spelling too.
+        for label in [
+            "operatorsinfo",
+            "neighboursinfo",
+            "employeesinfo",
+            "operatorsdata",
+            "neighboursdata",
+            "employeesdata",
+            "operatorsname",
+            "operatornames",
+            "operatorinfos",
+            "neighbourinfos",
+            "operatorsnames",
+            "operatorsinfos",
+            "employeesprofiles",
+            "neighboursnamesdata",
+            "operatorinfoname",
+            "operatornameinfo",
+            "chairmeninfo",
+            "chairwomeninfo",
+            "loginsinfo",
+            "identitiesinfo",
+        ] {
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+            ] {
+                let out = redact_secret_shapes(&input);
+                assert!(!out.contains("correcthorse"), "{input} -> {out}");
+                assert!(out.contains("[redacted]"), "{input} -> {out}");
+                assert!(out.starts_with(label), "{input} -> {out}");
+            }
+            for input in [format!("{label}=menu"), format!("{label} page")] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            assert!(
+                crate::is_sensitive_property(label),
+                "{label} property sink disagrees with plural residue category"
+            );
+        }
+        // Person-stem plurals judge by the same category
+        // as the singular stem, irregular spelling
+        // included (`women` like `woman`, `people` like
+        // `person`, `identities` like `identity`), with
+        // residue compounds and benign twins exact.
+        for label in [
+            "woman",
+            "women",
+            "womeninfo",
+            "womeninfos",
+            "person",
+            "people",
+            "peopleinfo",
+            "identity",
+            "identities",
+            "chairwoman",
+            "chairwomen",
+        ] {
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+            ] {
+                let out = redact_secret_shapes(&input);
+                assert!(!out.contains("correcthorse"), "{input} -> {out}");
+                assert!(out.contains("[redacted]"), "{input} -> {out}");
+            }
+            for input in [format!("{label}=menu"), format!("{label} page")] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            assert!(
+                crate::is_sensitive_property(label),
+                "{label} property sink disagrees with person-stem plural"
+            );
+        }
+        // Secretary parity across sinks: the property
+        // sink already judges the label sensitive by its
+        // secret material, so the display sink judges
+        // the same label category in assignment, spaced,
+        // colon, glued, plural and compound forms.
+        // Benign topic twins stand exact; the standalone
+        // label itself is never mangled.
+        for label in [
+            "secretary",
+            "secretaries",
+            "secretaryinfo",
+            "secretariesinfo",
+            "secretarial",
+            "undersecretary",
+        ] {
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+            ] {
+                let out = redact_secret_shapes(&input);
+                assert!(!out.contains("correcthorse"), "{input} -> {out}");
+                assert!(out.contains("[redacted]"), "{input} -> {out}");
+            }
+            for input in [format!("{label}=menu"), format!("{label} page")] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            assert!(
+                crate::is_sensitive_property(label),
+                "{label} property sink disagrees with secretary parity"
+            );
+        }
+        for (input, expected) in [
+            ("secretary", "secretary"),
+            ("secretaries", "secretaries"),
+            ("secretarycorrecthorse", "secretary[redacted]"),
+            ("secretariescorrecthorse", "secretaries[redacted]"),
+            ("womencorrecthorse", "women[redacted]"),
+            ("peoplecorrecthorse", "people[redacted]"),
+            ("operatorsinfocorrecthorse", "operatorsinfo[redacted]"),
+            ("operatorsinfo=menu", "operatorsinfo=menu"),
+            ("women=menu", "women=menu"),
+            ("secretary=menu", "secretary=menu"),
+            // Metadata-residue boundary composes too:
+            // plural spelling of a metadata compound
+            // still stands, like the singular.
+            (
+                "operatorsversion=correcthorse",
+                "operatorsversion=correcthorse",
+            ),
+            (
+                "neighboursversion=correcthorse",
+                "neighboursversion=correcthorse",
+            ),
+            ("operatorid=correcthorse", "operatorid=correcthorse"),
+            ("operatorsid=correcthorse", "operatorsid=correcthorse"),
+            ("operatorsid=plainsecret", "operatorsid=[redacted]"),
+            (
+                "operatorsversion=plainsecret",
+                "operatorsversion=[redacted]",
+            ),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+        assert!(!crate::is_sensitive_property("operatorsversion"));
+        assert!(!crate::is_sensitive_property("neighboursversion"));
+        assert!(!crate::is_sensitive_property("operatorsid"));
+    }
+
+    #[test]
+    fn supplement8_compound_residue_agent_id_benign_pinned() {
+        // Compound label whole in every form: a spaced
+        // follower behind a compound label judges
+        // exactly like its assignment and colon twins,
+        // benign twins stand exact, the standalone
+        // label is never mangled, and the property sink
+        // agrees (`undersecretaries`,
+        // `secretarygeneral`, `operatorsnotes`,
+        // `operatorssummary`, `information`).
+        for label in [
+            "undersecretaries",
+            "secretarygeneral",
+            "operatorsnotes",
+            "operatorssummary",
+            "information",
+            "undersecretarygeneral",
+            "undersecretariesinfo",
+            "secretariesgeneral",
+            "operatorgeneral",
+            "operatorgeneralinfo",
+            "informationinfo",
+            "informationnotes",
+            "residentnotes",
+            "assistantnotes",
+            "presidentnotes",
+            "spokespersonnotes",
+            "assigneenotes",
+            "studentsnotes",
+            "agentsnotes",
+            "clientsnotes",
+            "spokespeopleinfo",
+            "spokespeoplenotes",
+            "spokespeoplegeneral",
+            "loginnameid",
+            "administratorid",
+            "personid",
+        ] {
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+            ] {
+                let out = redact_secret_shapes(&input);
+                assert!(!out.contains("correcthorse"), "{input} -> {out}");
+                assert!(out.contains("[redacted]"), "{input} -> {out}");
+                assert!(out.starts_with(label), "{input} -> {out}");
+            }
+            for input in [
+                format!("{label}=menu"),
+                format!("{label} page"),
+                label.to_string(),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            assert!(
+                crate::is_sensitive_property(label),
+                "{label} property sink disagrees with compound label"
+            );
+        }
+        // Residue judgement by head category, pinned
+        // uniform in every sink: an agent head
+        // carrying any alphabetic residue arms its
+        // follower whole in label position
+        // (`operatorbio`, `operatorcard`,
+        // `operatorfile`, `operatornotes`,
+        // `operatorxyz` and the next residue neighbour
+        // alike), however long the residue runs, with
+        // benign twins exact and the property sink
+        // agreeing. A standalone segment whose residue
+        // is itself a credential tail still splits at
+        // its head (`operatororange` masks its
+        // residue, pinned like
+        // `operatorcorrecthorse`), while a short,
+        // prose or topic residue stands exact
+        // standalone (`operatorxyz`, `operatorapple`,
+        // `operatorreview`, `operatorrequest`).
+        for label in [
+            "operatorbio",
+            "operatorcard",
+            "operatorfile",
+            "operatornotes",
+            "operatorphoto",
+            "operatorphone",
+            "operatoravatar",
+            "operatorwebsite",
+            "operatorbirthday",
+            "operatordocument",
+            "operatornumber",
+            "operatorproject",
+            "operatorevent",
+            "operatordevice",
+            "operatornetwork",
+            "operatorquestion",
+            "operatormembership",
+            "operatorhealth",
+            "operatorfamily",
+            "operatorfriend",
+            "studentnotes",
+            "agentnotes",
+            "clientnotes",
+            "tenantnotes",
+            "applicantnotes",
+            "participantnotes",
+            "consultantnotes",
+            "specialistnotes",
+            "analystnotes",
+            "librariannotes",
+            "chairmannotes",
+            "employeenotes",
+            "operatorinfoid",
+            "studentinfoid",
+            "operatornotesid",
+            "operatorversioninfo",
+            "operatorinfoversion",
+        ] {
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+            ] {
+                let out = redact_secret_shapes(&input);
+                assert!(!out.contains("correcthorse"), "{input} -> {out}");
+                assert!(out.starts_with(label), "{input} -> {out}");
+            }
+            for input in [
+                format!("{label}=menu"),
+                format!("{label} page"),
+                label.to_string(),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            assert!(
+                crate::is_sensitive_property(label),
+                "{label} property sink disagrees with residue category"
+            );
+        }
+        for label in [
+            "operatorxyz",
+            "operatorapple",
+            "operatortitle",
+            "operatorrole",
+            "operatorgroup",
+            "operatorimage",
+            "operatortask",
+            "operatorlevel",
+            "operatorscore",
+            "operatorreview",
+            "operatorrequest",
+        ] {
+            // Compound category neighbours: the label
+            // whole arms its follower in assignment,
+            // spaced and colon forms, benign twins
+            // exact, property sink agreeing; standalone
+            // a credential-shaped residue splits at the
+            // head and a short residue stands exact.
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+            ] {
+                let out = redact_secret_shapes(&input);
+                assert!(!out.contains("correcthorse"), "{input} -> {out}");
+                assert!(out.starts_with(label), "{input} -> {out}");
+            }
+            for input in [format!("{label}=menu"), format!("{label} page")] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            assert!(
+                crate::is_sensitive_property(label),
+                "{label} property sink disagrees with compound category"
+            );
+        }
+        for (input, expected) in [
+            ("operatorxyz=correcthorse", "operatorxyz=[redacted]"),
+            ("operatorxyz correcthorse", "operatorxyz [redacted]"),
+            ("operatorxyz", "operatorxyz"),
+            ("operatorapple", "operatorapple"),
+            ("operatorreview", "operatorreview"),
+            ("operatorrequest", "operatorrequest"),
+            ("operatorxyz=menu", "operatorxyz=menu"),
+            ("operatorxyz=plainsecret", "operatorxyz=[redacted]"),
+            ("operatororange", "operator[redacted]"),
+            ("generalinfo=correcthorse", "generalinfo=correcthorse"),
+            ("generalinfo correcthorse", "generalinfo correcthorse"),
+            ("generalinfo=menu", "generalinfo=menu"),
+            ("generalinfo=plainsecret", "generalinfo=[redacted]"),
+            ("generalnotes=correcthorse", "generalnotes=correcthorse"),
+            ("generalnotes correcthorse", "generalnotes correcthorse"),
+            ("generalnotes=menu", "generalnotes=menu"),
+            ("notesinfo=correcthorse", "notesinfo=correcthorse"),
+            ("education=correcthorse", "education=correcthorse"),
+            ("operation=correcthorse", "operation=correcthorse"),
+            ("pilotgeneral=correcthorse", "pilotgeneral=correcthorse"),
+            (
+                "colleaguegeneral correcthorse",
+                "colleaguegeneral correcthorse",
+            ),
+            ("drivergeneral=correcthorse", "drivergeneral=correcthorse"),
+            ("devicenotes correcthorse", "devicenotes correcthorse"),
+            ("filenameid=correcthorse", "filenameid=correcthorse"),
+            ("hostnameid=correcthorse", "hostnameid=correcthorse"),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+        for label in [
+            "generalinfo",
+            "generalnotes",
+            "notesinfo",
+            "education",
+            "operation",
+            "pilotgeneral",
+            "filenameid",
+            "hostnameid",
+        ] {
+            assert!(
+                !crate::is_sensitive_property(label),
+                "{label} property sink disagrees with ordinary compound"
+            );
+        }
+        // Long residue sequences judge exactly like
+        // the short compound, with no length bound
+        // shielding the follower or mangling the
+        // benign twin, in assignment, spaced, glued,
+        // separated and property-key sinks alike.
+        for label in [
+            format!("operator{}", "info".repeat(15)),
+            format!("operator{}", "info".repeat(17)),
+            format!("operator{}", "info".repeat(30)),
+            format!("operator{}", "namesdata".repeat(15)),
+            format!("operator{}", "namesdata".repeat(30)),
+        ] {
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+            ] {
+                let out = redact_secret_shapes(&input);
+                assert!(!out.contains("correcthorse"), "{input} -> {out}");
+                assert!(out.starts_with(&label), "{input} -> {out}");
+            }
+            for input in [
+                format!("{label}=menu"),
+                format!("{label} page"),
+                label.clone(),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            assert!(
+                crate::is_sensitive_property(&label),
+                "{label} property sink disagrees with long residue"
+            );
+            let glued = format!("{label}correcthorse");
+            assert_eq!(
+                redact_secret_shapes(&glued),
+                format!("{label}[redacted]"),
+                "{glued}"
+            );
+        }
+        let separated = format!("operator{}", "-info".repeat(30));
+        for input in [
+            format!("{separated}=correcthorse"),
+            format!("{separated} correcthorse"),
+        ] {
+            let out = redact_secret_shapes(&input);
+            assert!(!out.contains("correcthorse"), "{input} -> {out}");
+            assert!(out.starts_with(&separated), "{input} -> {out}");
+        }
+        assert_eq!(
+            redact_secret_shapes(&format!("{separated}=menu")),
+            format!("{separated}=menu")
+        );
+        // `-ant`/`-ent` agent carrying `id` is an
+        // identity key compound in every sink, plural
+        // spellings included, benign twins exact; the
+        // other agent spellings carrying a single
+        // metadata residue stay the pinned metadata
+        // boundary, and `-ant`/`-ent` carrying
+        // `version` stands with them.
+        for label in [
+            "studentid",
+            "assistantid",
+            "presidentid",
+            "agentid",
+            "residentid",
+            "clientid",
+            "tenantid",
+            "applicantid",
+            "participantid",
+            "consultantid",
+            "attendantid",
+            "patientid",
+            "studentsid",
+            "studentids",
+            "studentsids",
+            "agentsid",
+            "agentids",
+            "clientsid",
+            "residentsid",
+            "assistantsid",
+            "presidentsid",
+            "tenantsid",
+            "applicantsid",
+            "participantsid",
+            "consultantsid",
+        ] {
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+            ] {
+                let out = redact_secret_shapes(&input);
+                assert!(!out.contains("correcthorse"), "{input} -> {out}");
+                assert!(out.starts_with(label), "{input} -> {out}");
+            }
+            for input in [
+                format!("{label}=menu"),
+                format!("{label} page"),
+                label.to_string(),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            assert!(
+                crate::is_sensitive_property(label),
+                "{label} property sink disagrees with agent-id category"
+            );
+        }
+        for label in [
+            "operatorid",
+            "operatorsid",
+            "employeeid",
+            "employeesid",
+            "analystid",
+            "librarianid",
+            "chairmanid",
+            "spokespersonid",
+            "spokespeoplesid",
+            "neighbourid",
+            "neighboursid",
+            "ownerid",
+            "customerid",
+            "assigneeid",
+            "technicianid",
+            "specialistid",
+            "trusteeid",
+            "subscriberid",
+            "pilotid",
+            "driverid",
+            "vendorid",
+            "managerid",
+            "editorid",
+            "colleagueid",
+            "deviceid",
+            "studentversion",
+            "operatorversion",
+            "operatorsversion",
+            "centreid",
+            "centreversion",
+        ] {
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+                format!("{label}=menu"),
+                format!("{label} page"),
+                label.to_string(),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            let plain = format!("{label}=plainsecret");
+            assert_eq!(
+                redact_secret_shapes(&plain),
+                format!("{label}=[redacted]"),
+                "{plain}"
+            );
+            assert!(
+                !crate::is_sensitive_property(label),
+                "{label} property sink disagrees with metadata boundary"
+            );
+        }
+        // Glued, encoded, fullwidth and path twins of
+        // the compound and agent-id labels judge like
+        // their spaced twins, benign neighbours exact.
+        for (input, expected) in [
+            ("operatorinfocorrecthorse", "operatorinfo[redacted]"),
+            ("operatorsinfocorrecthorse", "operatorsinfo[redacted]"),
+            ("studentidcorrecthorse", "studentid[redacted]"),
+            ("generalnotescorrecthorse", "generalnotes[redacted]"),
+            ("secretarygeneralcorrecthorse", "secretarygeneral[redacted]"),
+            ("informationcorrecthorse", "information[redacted]"),
+            ("undersecretariescorrecthorse", "undersecretaries[redacted]"),
+            ("operatorversioncorrecthorse", "operatorversion[redacted]"),
+            ("generalinfocorrecthorse", "generalinfo[redacted]"),
+            ("operatornotescorrecthorse", "operatornotes[redacted]"),
+            ("loginnameidcorrecthorse", "loginnameid[redacted]"),
+            ("/operatorinfo/correcthorse", "/operatorinfo/[redacted]"),
+            ("/studentid/correcthorse", "/studentid/[redacted]"),
+            ("/generalnotes/correcthorse", "/generalnotes/correcthorse"),
+            ("operatorbio%3Dcorrecthorse", "operatorbio%3D[redacted]"),
+            ("studentid%3Dcorrecthorse", "studentid%3D[redacted]"),
+            ("information%3Dcorrecthorse", "information%3D[redacted]"),
+            (
+                "undersecretaries%3Dcorrecthorse",
+                "undersecretaries%3D[redacted]",
+            ),
+            ("generalinfo%3Dmenu", "generalinfo%3Dmenu"),
+            (
+                "operatorbio&equals;correcthorse",
+                "operatorbio&equals;[redacted]",
+            ),
+            (
+                "studentid&equals;correcthorse",
+                "studentid&equals;[redacted]",
+            ),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn supplement9_compound_category_recovery_backup_benign_pinned() {
+        // Compound judgement by head category, never a
+        // finite residue vocabulary: an identity,
+        // person, agent or recovery/backup head
+        // carrying any alphabetic residue is the
+        // compound label whole in label position
+        // (assignment, spaced, colon), benign twins
+        // exact, property sink agreeing, however the
+        // residue is spelled. A standalone segment
+        // whose residue is itself a credential tail
+        // still splits at its head; a short, prose or
+        // topic residue stands exact standalone.
+        for label in [
+            "operatorcitizenship",
+            "operatoruniversity",
+            "operatorschool",
+            "operatorposition",
+            "operatormnemonic",
+            "operatorcitizenshipinfo",
+            "operatoruniversityinfo",
+            "operatorschoolinfo",
+            "operatorpositioninfo",
+            "operatormnemonicinfo",
+            "operatorhobby",
+            "operatorprivacy",
+            "operatoreducation",
+            "operatorexam",
+            "operatorquiz",
+            "operatorxyz",
+            "operatorapple",
+            "operatorzebra",
+            "operatormango",
+            "operatorwindow",
+            "operatororange",
+            "operatorbanana",
+            "operatorcollege",
+            "operatorlibrary",
+            "operatorhospital",
+            "operatorairport",
+            "operatorstation",
+            "operatormarket",
+            "operatorrecovery",
+            "operatorbackup",
+            "recoveryinfo",
+            "backupinfo",
+            "operatorrecoveryinfo",
+            "operatorbackupinfo",
+            "studentbackup",
+            "studentrecovery",
+            "passwordrecovery",
+            "passwordbackup",
+            "passwordrecoveryinfo",
+            "recovery",
+            "backup",
+            "recoverycode",
+            "backupcode",
+            "loginrecovery",
+            "loginbackup",
+            "accountrecovery",
+            "accountbackup",
+            "generalrecovery",
+            "generalbackup",
+            "pilotbackup",
+            "pilotrecovery",
+            "driverbackup",
+            "driverrecovery",
+            "colleaguebackup",
+            "colleaguerecovery",
+            "secretaryhobby",
+            "secretarycitizenship",
+            "loginhobby",
+            "logincitizenship",
+            "womenhobby",
+            "peoplehobby",
+            "contacthobby",
+            "guesthobby",
+            "memberhobby",
+            "mailhobby",
+            "spokespersonhobby",
+            "chairwomanhobby",
+            "operatorgeneral",
+            "operatorstatusinfo",
+            "operatorversionhobby",
+            "recoveryversion",
+            "backupid",
+            "recoveryid",
+            "personid",
+            "administratorid",
+            "secretaryid",
+            "loginid",
+            "studentid",
+            "assistantid",
+            "presidentid",
+            "agentid",
+            "residentid",
+            "clientid",
+            "tenantid",
+            "applicantid",
+            "participantid",
+            "consultantid",
+            "patientid",
+        ] {
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+                format!("{label}=plainsecret"),
+            ] {
+                let out = redact_secret_shapes(&input);
+                assert!(!out.contains("correcthorse"), "{input} -> {out}");
+                assert!(!out.contains("plainsecret"), "{input} -> {out}");
+                assert!(out.starts_with(label), "{input} -> {out}");
+            }
+            for input in [format!("{label}=menu"), format!("{label} page")] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            assert!(
+                crate::is_sensitive_property(label),
+                "{label} property sink disagrees with compound category"
+            );
+        }
+        // Ordinary, boundary, device and topic heads
+        // carrying any alphabetic residue are the
+        // ordinary compound label whole: a passphrase
+        // follower stands like the pinned identity
+        // boundary, benign twins exact, property key
+        // not sensitive, and a credential-shaped
+        // follower masks by its own category. A
+        // recovery/backup stem in the compound
+        // overrides the ordinary head above.
+        for label in [
+            "generalhobby",
+            "pilothobby",
+            "driverhobby",
+            "colleaguehobby",
+            "representativehobby",
+            "candidatehobby",
+            "generalcorrecthorse",
+            "pilotcorrecthorse",
+            "drivercorrecthorse",
+            "colleaguecorrecthorse",
+            "representativecorrecthorse",
+            "generaloperator",
+            "themeoperator",
+            "generalnotes",
+            "notesinfo",
+            "education",
+            "operation",
+            "securityhobby",
+            "noteshobby",
+            "infohobby",
+            "filehobby",
+            "datahobby",
+            "profilehobby",
+            "pciaddress",
+            "homeaddress",
+            "generalinfo",
+            "pilotgeneral",
+            "colleaguegeneral",
+            "drivergeneral",
+            "devicenotes",
+            "filenameid",
+            "hostnameid",
+        ] {
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+                format!("{label}=menu"),
+                format!("{label} page"),
+                label.to_string(),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            let out = redact_secret_shapes(&format!("{label}=plainsecret"));
+            assert_eq!(out, format!("{label}=[redacted]"), "{label}");
+            assert!(
+                !crate::is_sensitive_property(label),
+                "{label} property sink disagrees with ordinary compound"
+            );
+        }
+        // Single metadata residue behind an agent head
+        // is the pinned metadata boundary in every
+        // sink; an identity, person or recovery/backup
+        // stem compound and the `-ant`/`-ent` id
+        // compound above override it.
+        for label in [
+            "operatorversion",
+            "operatorid",
+            "operatorstatus",
+            "operatortype",
+            "studentversion",
+            "spokespersonid",
+            "chairwomanid",
+            "centreid",
+            "neighbourid",
+            "employeeid",
+            "analystid",
+            "operatorsid",
+            "operatorsversion",
+            "neighbourversion",
+            "centreversion",
+            "studenttype",
+            "studentstatus",
+            "operatorversions",
+            "operatorids",
+        ] {
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+                format!("{label}=menu"),
+                format!("{label} page"),
+                label.to_string(),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            let out = redact_secret_shapes(&format!("{label}=plainsecret"));
+            assert_eq!(out, format!("{label}=[redacted]"), "{label}");
+            assert!(
+                !crate::is_sensitive_property(label),
+                "{label} property sink disagrees with metadata boundary"
+            );
+        }
+        // Standalone glued judgement: topic, short and
+        // prose residue compounds stand exact; a
+        // credential-shaped residue splits at its
+        // head; a compound label glued to a credential
+        // tail keeps the compound label whole. An
+        // exact supplement key head carrying a residue
+        // is a completed glued credential compound and
+        // splits at the key head in every position,
+        // benign follower exact behind the mask.
+        for (input, expected) in [
+            ("operatorinfo", "operatorinfo"),
+            ("secretarygeneral", "secretarygeneral"),
+            ("generalnotes", "generalnotes"),
+            ("studentid", "studentid"),
+            ("recoveryinfo", "recoveryinfo"),
+            ("backupinfo", "backupinfo"),
+            ("information", "information"),
+            ("undersecretaries", "undersecretaries"),
+            ("operatorhobby", "operatorhobby"),
+            ("operatorexam", "operatorexam"),
+            ("operatorquiz", "operatorquiz"),
+            ("operatorxyz", "operatorxyz"),
+            ("operatorapple", "operatorapple"),
+            ("operatorzebra", "operatorzebra"),
+            ("operatormango", "operatormango"),
+            ("spokespersonhobby", "spokespersonhobby"),
+            ("undersecretaryhobby", "undersecretaryhobby"),
+            ("operatorreview", "operatorreview"),
+            ("operatorrequest", "operatorrequest"),
+            ("operatoreducation", "operatoreducation"),
+            ("generalhobby", "generalhobby"),
+            ("generalcorrecthorse", "generalcorrecthorse"),
+            ("pilotcorrecthorse", "pilotcorrecthorse"),
+            ("drivercorrecthorse", "drivercorrecthorse"),
+            ("representativecorrecthorse", "representativecorrecthorse"),
+            ("colleaguecorrecthorse", "colleaguecorrecthorse"),
+            ("securityhobby", "securityhobby"),
+            ("noteshobby", "noteshobby"),
+            ("infohobby", "infohobby"),
+            ("filehobby", "filehobby"),
+            ("datahobby", "datahobby"),
+            ("profilehobby", "profilehobby"),
+            ("pciaddress", "pciaddress"),
+            ("passwordrecovery", "passwordrecovery"),
+            ("passwordbackup", "passwordbackup"),
+            ("recovery", "recovery"),
+            ("backup", "backup"),
+            ("before", "before"),
+            ("figure", "figure"),
+            ("nature", "nature"),
+            ("education", "education"),
+            ("operation", "operation"),
+            ("operatorcitizenship", "operator[redacted]"),
+            ("operatoruniversity", "operator[redacted]"),
+            ("operatorschool", "operator[redacted]"),
+            ("operatorposition", "operator[redacted]"),
+            ("operatormnemonic", "operator[redacted]"),
+            ("operatorprivacy", "operatorprivacy"),
+            ("operatororange", "operator[redacted]"),
+            ("operatorbanana", "operator[redacted]"),
+            ("operatorwindow", "operatorwindow"),
+            ("operatorcollege", "operator[redacted]"),
+            ("operatorlibrary", "operator[redacted]"),
+            ("operatorhospital", "operator[redacted]"),
+            ("operatorairport", "operator[redacted]"),
+            ("operatorstation", "operator[redacted]"),
+            ("operatormarket", "operator[redacted]"),
+            ("secretarycitizenship", "secretary[redacted]"),
+            ("logincitizenship", "login[redacted]"),
+            ("recoverycitizenship", "recovery[redacted]"),
+            ("backupcitizenship", "backup[redacted]"),
+            ("neighbourcitizenship", "neighbour[redacted]"),
+            ("passwordcorrecthorse", "password[redacted]"),
+            ("passwordcorrecthorse menu", "password[redacted] menu"),
+            ("bindpwcorrecthorse", "bindpw[redacted]"),
+            ("secretcorrecthorse", "secret[redacted]"),
+            ("tokencorrecthorse", "token[redacted]"),
+            ("apikeycorrecthorse", "apikey[redacted]"),
+            ("sessioncorrecthorse", "session[redacted]"),
+            ("authcorrecthorse", "auth[redacted]"),
+            ("operatorinfocorrecthorse", "operatorinfo[redacted]"),
+            ("generalnotescorrecthorse", "generalnotes[redacted]"),
+            ("secretarygeneralcorrecthorse", "secretarygeneral[redacted]"),
+            ("operatorrecoverycorrecthorse", "operatorrecovery[redacted]"),
+            ("recoveryinfocorrecthorse", "recoveryinfo[redacted]"),
+            ("backupinfocorrecthorse", "backupinfo[redacted]"),
+            ("informationcorrecthorse", "information[redacted]"),
+            ("undersecretariescorrecthorse", "undersecretaries[redacted]"),
+            ("operatorversioncorrecthorse", "operatorversion[redacted]"),
+            ("generalinfocorrecthorse", "generalinfo[redacted]"),
+            ("operatornotescorrecthorse", "operatornotes[redacted]"),
+            ("loginnameidcorrecthorse", "loginnameid[redacted]"),
+            ("neighbourcorrecthorse", "neighbour[redacted]"),
+            ("operatorhunter2", "operator[redacted]"),
+            ("dbpasswordhunter2", "dbpassword[redacted]"),
+            ("plainsecrethunter2", "plainsecret[redacted]"),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+        // Encoded, entity, path, email, badge, joined,
+        // list and URL twins judge by the same head
+        // category, benign neighbours exact. An encoded
+        // assignment joiner arms its tail where the
+        // plain ordinary spelling stands, pinned as a
+        // fail-closed conflict.
+        for (input, expected) in [
+            (
+                "operatorcitizenship%3Dcorrecthorse",
+                "operatorcitizenship%3D[redacted]",
+            ),
+            ("operatorcitizenship%3Dmenu", "operatorcitizenship%3Dmenu"),
+            ("operatorhobby%3Dcorrecthorse", "operatorhobby%3D[redacted]"),
+            ("generalhobby%3Dcorrecthorse", "generalhobby%3D[redacted]"),
+            ("generalhobby%3Dmenu", "generalhobby%3Dmenu"),
+            ("recoveryinfo%3Dcorrecthorse", "recoveryinfo%3D[redacted]"),
+            (
+                "operatorcitizenship&equals;correcthorse",
+                "operatorcitizenship&equals;[redacted]",
+            ),
+            (
+                "operatorcitizenship&equals;menu",
+                "operatorcitizenship&equals;menu",
+            ),
+            (
+                "generalhobby&equals;correcthorse",
+                "generalhobby&equals;[redacted]",
+            ),
+            (
+                "recoveryinfo&equals;correcthorse",
+                "recoveryinfo&equals;[redacted]",
+            ),
+            (
+                "/operatorcitizenship/correcthorse",
+                "/operatorcitizenship/[redacted]",
+            ),
+            ("/operatorcitizenship/menu", "/operatorcitizenship/menu"),
+            ("/operatorhobby/correcthorse", "/operatorhobby/[redacted]"),
+            ("/generalhobby/correcthorse", "/generalhobby/correcthorse"),
+            ("/generalhobby/menu", "/generalhobby/menu"),
+            ("/recoveryinfo/correcthorse", "/recoveryinfo/[redacted]"),
+            (
+                "operatorcitizenship@example.com",
+                "operatorcitizenship@example.com",
+            ),
+            ("generalhobby@example.com", "generalhobby@example.com"),
+            ("recoveryinfo@example.com", "recoveryinfo@example.com"),
+            (
+                "operatorcitizenship@correcthorse",
+                "operatorcitizenship@[redacted]",
+            ),
+            ("generalhobby@correcthorse", "generalhobby@[redacted]"),
+            ("recoveryinfo@correcthorse", "recoveryinfo@[redacted]"),
+            ("colleague@correcthorse", "colleague@[redacted]"),
+            ("colleague@today", "colleague@[redacted]"),
+            ("before@correcthorse", "before@[redacted]"),
+            (
+                "operatorcitizenship-correcthorse",
+                "operatorcitizenship-[redacted]",
+            ),
+            ("operatorcitizenship-menu", "operatorcitizenship-menu"),
+            ("generalhobby-correcthorse", "generalhobby-correcthorse"),
+            ("generalhobby-menu", "generalhobby-menu"),
+            ("recoveryinfo-correcthorse", "recoveryinfo-[redacted]"),
+            (
+                "operatorcitizenship#correcthorse",
+                "operatorcitizenship#[redacted]",
+            ),
+            (
+                "operatorcitizenship,correcthorse",
+                "operatorcitizenship,[redacted]",
+            ),
+            ("operatorcitizenship,menu", "operatorcitizenship,menu"),
+            ("generalhobby,correcthorse", "generalhobby,correcthorse"),
+            ("recoveryinfo,correcthorse", "recoveryinfo,[redacted]"),
+            (
+                "https://host/operatorcitizenship/correcthorse",
+                "https://host/operatorcitizenship/[redacted]",
+            ),
+            (
+                "https://host/operatorcitizenship/menu",
+                "https://host/operatorcitizenship/menu",
+            ),
+            (
+                "https://host/generalhobby/correcthorse",
+                "https://host/generalhobby/correcthorse",
+            ),
+            (
+                "https://host/generalhobby/menu",
+                "https://host/generalhobby/menu",
+            ),
+            (
+                "https://host/recoveryinfo/correcthorse",
+                "https://host/recoveryinfo/[redacted]",
+            ),
+            (
+                "https://operatorcitizenship@host/x",
+                "https://operatorcitizenship@host/x",
+            ),
+            ("https://generalhobby@host/x", "https://generalhobby@host/x"),
+            ("https://recoveryinfo@host/x", "https://recoveryinfo@host/x"),
+            (
+                "https://menu-plainsecret@host/x",
+                "https://menu-[redacted]@host/x",
+            ),
+            (
+                "https://login:correcthorse@host/x",
+                "https://login:[redacted]@host/x",
+            ),
+            (
+                "https://host/x?colleague%40correcthorse&page=2",
+                "https://host/x?colleague%40[redacted]&page=2",
+            ),
+            (
+                "operatorcitizenship=correcthorse,page=2",
+                "operatorcitizenship=[redacted],page=2",
+            ),
+            (
+                "generalhobby=plainsecret,page=2",
+                "generalhobby=[redacted],page=2",
+            ),
+            (
+                "recoveryinfo=correcthorse,page=2",
+                "recoveryinfo=[redacted],page=2",
+            ),
+            // Separated compound spellings judge by the
+            // concatenated head category: an identity
+            // separated label arms its follower, an
+            // ordinary separated label stands with it,
+            // benign twins exact.
+            (
+                "operator-citizenship correcthorse",
+                "operator-citizenship [redacted]",
+            ),
+            ("operator-citizenship page", "operator-citizenship page"),
+            (
+                "secretary-general correcthorse",
+                "secretary-general [redacted]",
+            ),
+            ("recovery-info correcthorse", "recovery-info [redacted]"),
+            ("recovery-info page", "recovery-info page"),
+            ("general-hobby correcthorse", "general-hobby correcthorse"),
+            ("general-hobby page", "general-hobby page"),
+            ("security-hobby correcthorse", "security-hobby correcthorse"),
+            ("security-hobby page", "security-hobby page"),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn supplement_floods_linear_bounded() {
+        let start = std::time::Instant::now();
+        let benign = "word , ".repeat(1100);
+        let out = redact_secret_shapes(&benign);
+        assert_eq!(out, benign);
+        let tailed = format!("{}plainsecret", "word , ".repeat(800));
+        let out = redact_secret_shapes(&tailed);
+        assert!(!out.contains("plainsecret"), "tail leaked");
+        let list = format!("bindpw-plainsecret{}", ",y=2".repeat(1600));
+        let out = redact_secret_shapes(&list);
+        assert!(!out.contains("plainsecret"), "list tail leaked");
+        assert!(out.ends_with(",y=2"), "benign neighbour lost");
+        let marker = "[redacted] ".repeat(700);
+        let out = redact_secret_shapes(&marker);
+        assert!(!out.contains("[redacted]]"), "marker mangled");
+        let spaced = "login correcthorse ".repeat(400);
+        let out = redact_secret_shapes(&spaced);
+        assert!(!out.contains("correcthorse"), "spaced tail leaked");
+        let at_tail = "colleague@correcthorse ".repeat(400);
+        let out = redact_secret_shapes(&at_tail);
+        assert!(!out.contains("correcthorse"), "@ tail leaked");
+        let query = format!("bindpw-plainsecret?y=2{}", "&y=2".repeat(1600));
+        let out = redact_secret_shapes(&query);
+        assert!(!out.contains("plainsecret"), "query tail leaked");
+        assert!(out.ends_with("&y=2"), "query neighbour lost");
+        let joined = "login=correcthorse ".repeat(400);
+        let out = redact_secret_shapes(&joined);
+        assert!(!out.contains("correcthorse"), "joined tail leaked");
+        let marker_spaced = "[redacted] correcthorse ".repeat(300);
+        let out = redact_secret_shapes(&marker_spaced);
+        assert!(!out.contains("correcthorse"), "marker tail leaked");
+        let fragment = format!("bindpw-plainsecret#y=2{}", "&y=2".repeat(1600));
+        let out = redact_secret_shapes(&fragment);
+        assert!(!out.contains("plainsecret"), "fragment tail leaked");
+        assert!(out.ends_with("&y=2"), "fragment neighbour lost");
+        // Encoded-joiner floods judge in the same single
+        // pass, benign encoded neighbours exact.
+        let encoded = "colleague%40correcthorse ".repeat(150);
+        let out = redact_secret_shapes(&encoded);
+        assert!(!out.contains("correcthorse"), "encoded tail leaked");
+        let double_encoded = "colleague%2540correcthorse ".repeat(125);
+        let out = redact_secret_shapes(&double_encoded);
+        assert!(!out.contains("correcthorse"), "double-encoded tail leaked");
+        let entity = "colleague&#64;correcthorse ".repeat(125);
+        let out = redact_secret_shapes(&entity);
+        assert!(!out.contains("correcthorse"), "entity tail leaked");
+        let benign_encoded = "user%40example.com ".repeat(150);
+        let out = redact_secret_shapes(&benign_encoded);
+        assert_eq!(out, benign_encoded, "benign encoded neighbour lost");
+        let segment_flood = format!("{}correcthorse", "a%40".repeat(750));
+        let out = redact_secret_shapes(&segment_flood);
+        assert!(!out.contains("correcthorse"), "segment flood tail leaked");
+        let identity_encoded = "login%3Dcorrecthorse ".repeat(150);
+        let out = redact_secret_shapes(&identity_encoded);
+        assert!(!out.contains("correcthorse"), "identity tail leaked");
+        // Compat-joiner, unterminated-entity, identity
+        // stem and glued-tail floods judge in the same
+        // single pass, benign twins exact.
+        let compat = "colleague？correcthorse ".repeat(150);
+        let out = redact_secret_shapes(&compat);
+        assert!(!out.contains("correcthorse"), "compat tail leaked");
+        let unterminated = "colleague&#64correcthorse ".repeat(125);
+        let out = redact_secret_shapes(&unterminated);
+        assert!(!out.contains("correcthorse"), "unterminated tail leaked");
+        let legacy = "colleague&commatcorrecthorse ".repeat(125);
+        let out = redact_secret_shapes(&legacy);
+        assert!(!out.contains("correcthorse"), "legacy tail leaked");
+        let benign_legacy = "user&commatexample.com ".repeat(125);
+        let out = redact_secret_shapes(&benign_legacy);
+        assert_eq!(out, benign_legacy, "benign legacy neighbour lost");
+        let identity_stem = "logininfo=correcthorse ".repeat(150);
+        let out = redact_secret_shapes(&identity_stem);
+        assert!(!out.contains("correcthorse"), "identity stem tail leaked");
+        let glued = "passwordcorrecthorse ".repeat(200);
+        let out = redact_secret_shapes(&glued);
+        assert!(!out.contains("correcthorse"), "glued tail leaked");
+        let benign_glued = "passwordmenu ".repeat(200);
+        let out = redact_secret_shapes(&benign_glued);
+        assert_eq!(out, benign_glued, "benign glued neighbour lost");
+        // Spaced legacy-entity, glued digit-tail and
+        // person-role identity floods judge in the same
+        // single pass, benign twins exact.
+        let spaced_legacy = "colleague&commat correcthorse ".repeat(125);
+        let out = redact_secret_shapes(&spaced_legacy);
+        assert!(!out.contains("correcthorse"), "spaced legacy tail leaked");
+        let benign_spaced_legacy = "colleague&commat menu ".repeat(125);
+        let out = redact_secret_shapes(&benign_spaced_legacy);
+        assert_eq!(out, benign_spaced_legacy, "benign spaced legacy lost");
+        let glued_digit = "passwordhunter2 ".repeat(200);
+        let out = redact_secret_shapes(&glued_digit);
+        assert!(!out.contains("hunter2"), "glued digit tail leaked");
+        let identity_role = "operator=correcthorse ".repeat(150);
+        let out = redact_secret_shapes(&identity_role);
+        assert!(!out.contains("correcthorse"), "identity role tail leaked");
+        let benign_role = "operator=menu ".repeat(150);
+        let out = redact_secret_shapes(&benign_role);
+        assert_eq!(out, benign_role, "benign identity role lost");
+        // Identity-boundary floods judge in the same
+        // single pass: outside-morphology labels stand
+        // exact, spelling-variant labels arm, benign
+        // twins exact.
+        let boundary = "pilot=correcthorse ".repeat(150);
+        let out = redact_secret_shapes(&boundary);
+        assert_eq!(out, boundary, "boundary label lost");
+        let spelling = "neighbour=correcthorse ".repeat(150);
+        let out = redact_secret_shapes(&spelling);
+        assert!(!out.contains("correcthorse"), "spelling tail leaked");
+        let benign_spelling = "neighbour=menu ".repeat(150);
+        let out = redact_secret_shapes(&benign_spelling);
+        assert_eq!(out, benign_spelling, "benign spelling twin lost");
+        // Plural-residue, person-stem plural and
+        // secretary floods judge in the same single
+        // pass, benign twins exact.
+        for (flood, benign) in [
+            ("operatorsinfo=correcthorse ", "operatorsinfo=menu "),
+            ("women=correcthorse ", "women=menu "),
+            ("secretary=correcthorse ", "secretary=menu "),
+        ] {
+            let armed = flood.repeat(60);
+            let out = redact_secret_shapes(&armed);
+            assert!(!out.contains("correcthorse"), "plural tail leaked");
+            let benign = benign.repeat(60);
+            let out = redact_secret_shapes(&benign);
+            assert_eq!(out, benign, "benign plural twin lost");
+        }
+        // Compound residue, agent-id and long residue
+        // floods judge in the same single pass, benign
+        // twins exact.
+        for (flood, benign) in [
+            ("undersecretaries=correcthorse ", "undersecretaries=menu "),
+            ("information correcthorse ", "information page "),
+            ("operatorbio=correcthorse ", "operatorbio=menu "),
+            ("studentid=correcthorse ", "studentid=menu "),
+            ("studentsid correcthorse ", "studentsid page "),
+            ("generalnotes=plainsecret ", "generalnotes=menu "),
+            (
+                "operatorcitizenship=correcthorse ",
+                "operatorcitizenship=menu ",
+            ),
+            ("operatorhobby correcthorse ", "operatorhobby page "),
+            ("recoveryinfo=correcthorse ", "recoveryinfo=menu "),
+            ("operatorrecovery correcthorse ", "operatorrecovery page "),
+            ("generalhobby=plainsecret ", "generalhobby=menu "),
+            ("securityhobby=plainsecret ", "securityhobby=menu "),
+        ] {
+            let armed = flood.repeat(60);
+            let out = redact_secret_shapes(&armed);
+            assert!(
+                !out.contains("correcthorse") && !out.contains("plainsecret"),
+                "compound tail leaked"
+            );
+            let benign = benign.repeat(60);
+            let out = redact_secret_shapes(&benign);
+            assert_eq!(out, benign, "benign compound twin lost");
+        }
+        let long_label = format!("operator{}=correcthorse ", "info".repeat(30));
+        let long_flood = long_label.repeat(20);
+        let out = redact_secret_shapes(&long_flood);
+        assert!(!out.contains("correcthorse"), "long residue tail leaked");
+        let long_benign = format!("operator{}=menu ", "info".repeat(30)).repeat(20);
+        let out = redact_secret_shapes(&long_benign);
+        assert_eq!(out, long_benign, "benign long residue twin lost");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "floods not linear: {:?}",
+            start.elapsed()
+        );
     }
 }
