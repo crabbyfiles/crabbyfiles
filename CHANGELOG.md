@@ -35,7 +35,14 @@ AI-assisted. No new dependencies, no WebView/Servo/Boa.
 - Fixture tests: example/HN/Wikipedia-like pages, CSS
   selector/cascade subset, JS DOM mutation, data: images,
   controls, dark mode + media queries, caps/hostile input.
-  Device proof on the Razr is still owed.
+  Razr proof (0.4.0, versionCode 7): home, example.com,
+  Wikipedia Rust, Hacker News (scroll + link tap to
+  /newest), GitHub repo, crabbyfiles.com and a local
+  colors/boxes test page all paint in rendered mode, no
+  crashes/ANRs in logcat. Partial: JS-heavy apps, nav
+  layout/spacing overlaps, controls painted not
+  interactive, fixed positioning and image intrinsic
+  size approximated (RENDERING.md).
 
 - New Android shell rendering surface: custom `PageView`
   paints a display list on Canvas (rects, real-font text
