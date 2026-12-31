@@ -540,6 +540,7 @@ name = "crabby-devmgr"
 version = "0.2.0"
 dependencies = [
  "crabby-agent-types",
+ "crabby-redact",
  "crabby-suite-ui",
  "crabby-text",
  "foundation",
