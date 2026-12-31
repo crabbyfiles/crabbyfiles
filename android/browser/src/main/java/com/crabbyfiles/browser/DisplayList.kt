@@ -22,11 +22,10 @@ import java.io.DataOutputStream
  * Version 2 adds tag 8, ControlRegion (form controls: button,
  * text/password/email/tel/number/search/url/textarea input,
  * checkbox, radio, select). Version 1 lists must not contain
- * tag 8; a v1 shell rejects v2 lists whole and falls back to
- * reader mode, per the versioning rule in DISPLAY_LIST.md.
- * The engine still paints the control itself (rect + label /
- * value text runs); the region only carries hit geometry and
- * the state the shell needs for focus, echo and dispatch.
+ * tag 8. The engine emits v1 lists only — session
+ * interactivity is click-by-coordinates plus CBSS1 hit/focus
+ * fields (DISPLAY_LIST.md) — so v2 regions today come only
+ * from the local fixture; the parser stays tolerant of them.
  *
  * Parsing is fail-closed: any truncation, unknown tag, cap
  * breach, non-finite or out-of-range coordinate rejects the
@@ -88,11 +87,9 @@ sealed class DisplayOp {
     object ClipPop : DisplayOp()
 
     /**
-     * Hit region + state for one form control (v2, tag 8).
-     * [nodeId] is the engine's stable identity for the element
-     * within the page session: click / set-value dispatch and
-     * shell-side value overrides key on it, so the engine must
-     * keep it stable across repaints of the same element.
+     * Hit region + state for one form control (v2, tag 8;
+     * fixture-produced today). [nodeId] keys shell-side
+     * value overrides within the fixture.
      * [value] is the control's current value (button: its
      * label text; select: the selected option; checkbox/radio:
      * the value attribute). [label] is the placeholder for

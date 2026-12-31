@@ -12,7 +12,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -42,14 +41,16 @@ import kotlin.concurrent.thread
  * own pure-Rust engine underneath (JNI reader extraction).
  * Rendered mode paints an engine display list on Canvas
  * (PageView, DISPLAY_LIST.md) with reader view as fallback
- * and menu toggle. Form controls hit-test against v2 control
- * regions: text focus shows the keyboard with typed echo,
- * buttons dispatch click, checkbox/radio/select report their
- * new value, and a timer loop asks the engine for due-timer
- * repaints while the page is visible — all through the live
- * page session when the native slice provides one, falling
- * back to one-shot rendering (locally interactive controls,
- * no dispatch) when it does not. See SessionProtocol.
+ * and menu toggle. With a live page session every tap is
+ * sent to the engine by document coordinates and it
+ * hit-tests/dispatches (click, focus, checkbox/radio
+ * toggle, link default unless preventDefault-ed); text
+ * focus from the CBSS1 header opens the keyboard, typing
+ * syncs via debounced set-input and the repaint paints the
+ * value, and a timer loop ticks due timers while the page
+ * is visible. Without a session the shell falls back to
+ * one-shot rendering, then reader; the local fixture keeps
+ * its v2 control-region interactivity. See SessionProtocol.
  * A bounded slice of Crabby's own JavaScript runs before
  * extraction (inline + shell-fetched external classic scripts;
  * no script network/storage/cookies/navigation, no modules).
@@ -93,10 +94,13 @@ class MainActivity : Activity() {
     // shot rendering, controls stay locally interactive but
     // nothing dispatches). All session calls run on one
     // background thread, in submission order, so a debounced
-    // set-value always lands before a following click.
+    // set-input always lands before a following click.
     private val formState = FormState()
     private var session: NativeEngine.PageSession? = null
-    private var sessionOpenedAtMs = 0L
+    // Focused text control in the live session, from CBSS1
+    // focus_path/focus_kind. Null = no session text focus;
+    // the hidden editor then belongs to the fixture path.
+    private var sessionFocusPath: String? = null
     // Last engine-reported timer delay; -1 = no timers, the
     // loop stays stopped across pause/resume until an update
     // reports a delay again.
@@ -226,6 +230,7 @@ class MainActivity : Activity() {
                 onControlTap(control, cssX, cssY)
             }
             onBackgroundTap = { blurEditor() }
+            onAnyTap = { cssX, cssY -> onPageTap(cssX, cssY) }
             onLinkTap = { url -> openPageLink(url) }
             onLinkLongPress = { url ->
                 AlertDialog.Builder(this@MainActivity)
@@ -245,7 +250,7 @@ class MainActivity : Activity() {
                     when {
                         showingFixture -> showFixture(keepGeneration = true)
                         session != null -> dispatchSession { s ->
-                            s.resize(cssWidth, devicePixelRatio, dark)
+                            s.render(cssWidth, devicePixelRatio, dark)
                         }
                         // One-shot page: painted at the width it
                         // was laid out for until next navigation.
@@ -287,6 +292,14 @@ class MainActivity : Activity() {
 
                 override fun afterTextChanged(s: Editable?) {
                     if (editorGuard) return
+                    if (sessionFocusPath != null) {
+                        // Live session: debounced set-input;
+                        // the repaint paints the value (no
+                        // control rect is known shell-side for
+                        // a local echo overlay).
+                        scheduleSessionSetInput()
+                        return
+                    }
                     val nodeId = formState.focusedNodeId ?: return
                     formState.setText(nodeId, s?.toString().orEmpty())
                     pageView.invalidate()
@@ -473,7 +486,7 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         // First back dismisses the page keyboard/focus.
-        if (formState.focusedNodeId != null) {
+        if (formState.focusedNodeId != null || sessionFocusPath != null) {
             blurEditor()
         } else if (backStack.isNotEmpty()) {
             goBack()
@@ -570,6 +583,31 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------ interactivity
 
+    /**
+     * Tap on a rendered page. With a live session the engine
+     * hit-tests by coordinates (links, buttons, fields,
+     * checkboxes all go through nativeSessionClick) and the
+     * CBSS1 reply drives repaint/focus/navigation. Without
+     * one, return false so PageView's local link/control
+     * handling runs (fixture / one-shot pages).
+     */
+    private fun onPageTap(cssX: Float, cssY: Float): Boolean {
+        if (session == null) return false
+        if (sessionFocusPath != null) {
+            // Commit typed text before the click lands, in
+            // session-thread order.
+            pendingSetValue?.let { mainHandler.removeCallbacks(it) }
+            pendingSetValue = null
+            val value = editor.text.toString()
+            dispatchSession { s ->
+                s.setInput("", value, SessionProtocol.CHANGE_EVENT)
+            }
+        }
+        dispatchSession { s -> s.click(cssX, cssY) }
+        return true
+    }
+
+    /** Fixture / v2-list control tap (no live session). */
     private fun onControlTap(
         control: DisplayOp.ControlRegion, cssX: Float, cssY: Float
     ) {
@@ -579,26 +617,9 @@ class MainActivity : Activity() {
             is TapEffect.FocusText -> focusEditor(effect.control)
             is TapEffect.DispatchClick -> {
                 blurEditor(flush = true)
-                if (session != null) {
-                    dispatchSession { s ->
-                        s.click(effect.control.nodeId, cssX, cssY)
-                    }
-                } else {
-                    noteNoSession()
-                }
+                noteNoSession()
             }
-            is TapEffect.Toggled -> {
-                pageView.invalidate()
-                val c = effect.control
-                if (session != null) {
-                    dispatchSession { s ->
-                        s.setValue(
-                            c.nodeId, formState.effectiveValue(c),
-                            effect.checked
-                        )
-                    }
-                }
-            }
+            is TapEffect.Toggled -> pageView.invalidate()
             is TapEffect.OpenSelect -> showSelectPicker(effect.control)
         }
     }
@@ -613,14 +634,6 @@ class MainActivity : Activity() {
             .setItems(control.options.toTypedArray()) { _, which ->
                 formState.chooseSelect(control, control.options[which])
                 pageView.invalidate()
-                if (session != null) {
-                    dispatchSession { s ->
-                        s.setValue(
-                            control.nodeId,
-                            formState.effectiveValue(control), null
-                        )
-                    }
-                }
             }
             .show()
     }
@@ -670,41 +683,93 @@ class MainActivity : Activity() {
         }, 300)
     }
 
-    /** Hide keyboard, drop focus; optionally flush typed value. */
-    private fun blurEditor(flush: Boolean = true) {
-        val nodeId = formState.focusedNodeId
-        if (nodeId != null && flush) flushSetValue(nodeId)
-        formState.blur()
+    /**
+     * Open the keyboard for a session text field. The CBSS1
+     * focus_kind does not distinguish password/email/tel/
+     * number yet, so those get a plain text keyboard (known
+     * gap); textarea gets multiline.
+     */
+    private fun openSessionEditor(update: SessionProtocol.Update) {
+        editorGuard = true
+        val textarea = update.focusKind == "textarea"
+        editor.inputType = InputType.TYPE_CLASS_TEXT or
+            if (textarea) InputType.TYPE_TEXT_FLAG_MULTI_LINE else 0
+        editor.isSingleLine = !textarea
+        editor.imeOptions = if (textarea) {
+            EditorInfo.IME_ACTION_NONE
+        } else {
+            EditorInfo.IME_ACTION_DONE
+        }
+        editor.setText(update.focusValue)
+        editor.setSelection(editor.text.length)
+        editorGuard = false
+        editor.requestFocus()
+        val imm = getSystemService(INPUT_METHOD_SERVICE)
+            as? InputMethodManager
+        imm?.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    private fun hideKeyboard() {
         if (::editor.isInitialized) {
             val imm = getSystemService(INPUT_METHOD_SERVICE)
                 as? InputMethodManager
             imm?.hideSoftInputFromWindow(editor.windowToken, 0)
             editor.clearFocus()
         }
+    }
+
+    /** Hide keyboard, drop focus; optionally flush typed value. */
+    private fun blurEditor(flush: Boolean = true) {
+        if (sessionFocusPath != null) {
+            pendingSetValue?.let { mainHandler.removeCallbacks(it) }
+            pendingSetValue = null
+            if (flush && session != null) {
+                val value = editor.text.toString()
+                dispatchSession { s ->
+                    s.setInput("", value, SessionProtocol.CHANGE_EVENT)
+                }
+            }
+            sessionFocusPath = null
+        }
+        formState.blur()
+        hideKeyboard()
         if (::pageView.isInitialized) pageView.focusChanged()
     }
 
     /**
-     * Enter/Done in a page field: flush the value, then
-     * dispatch click on the field itself — the engine decides
-     * submit semantics (form submit, search, nothing).
+     * Enter/Done in a page field. Session: keydown Enter at
+     * the focused path, then set-input input+change; the
+     * engine decides submit semantics. Fixture: local only.
      */
     private fun onEditorEnter() {
-        val nodeId = formState.focusedNodeId ?: return
-        val control = pageView.currentList()?.controlByNode(nodeId)
-        flushSetValue(nodeId)
-        blurEditor(flush = false)
-        if (control != null && session != null) {
+        val path = sessionFocusPath
+        if (path != null && session != null) {
+            pendingSetValue?.let { mainHandler.removeCallbacks(it) }
+            pendingSetValue = null
+            val value = editor.text.toString()
+            dispatchSession { s -> s.dispatch("keydown", path, "Enter", null) }
             dispatchSession { s ->
-                s.click(
-                    nodeId,
-                    control.x + control.w / 2f,
-                    control.y + control.h / 2f
-                )
+                s.setInput("", value, SessionProtocol.INPUT_AND_CHANGE)
             }
-        } else if (control != null) {
-            noteNoSession()
+            return
         }
+        if (formState.focusedNodeId != null) noteNoSession()
+        blurEditor(flush = false)
+    }
+
+    /** Debounced typing sync to the live session (input event). */
+    private fun scheduleSessionSetInput() {
+        pendingSetValue?.let { mainHandler.removeCallbacks(it) }
+        val runnable = Runnable {
+            pendingSetValue = null
+            if (sessionFocusPath == null || session == null) return@Runnable
+            val value = editor.text.toString()
+            dispatchSession { s ->
+                s.setInput("", value, SessionProtocol.INPUT_EVENT)
+            }
+        }
+        pendingSetValue = runnable
+        mainHandler.postDelayed(runnable, SET_VALUE_DEBOUNCE_MS)
     }
 
     private fun scheduleSetValue(nodeId: Int) {
@@ -717,11 +782,8 @@ class MainActivity : Activity() {
     private fun flushSetValue(nodeId: Int) {
         pendingSetValue?.let { mainHandler.removeCallbacks(it) }
         pendingSetValue = null
-        val control = pageView.currentList()?.controlByNode(nodeId)
-            ?: return
-        if (session == null) return
-        val value = formState.effectiveValue(control)
-        dispatchSession { s -> s.setValue(nodeId, value, null) }
+        // Fixture/one-shot only: value stays in FormState.
+        pageView.currentList()?.controlByNode(nodeId) ?: return
     }
 
     private fun noteNoSession() {
@@ -765,39 +827,50 @@ class MainActivity : Activity() {
     }
 
     private fun applySessionUpdate(update: SessionProtocol.Update) {
-        val navigate = update.navigateUrl
+        val navigate = update.hitHref
         if (navigate != null) {
-            // Engine-requested navigation goes through the
-            // same link policy (LAN/cleartext confirmation).
+            // Link click not preventDefault-ed: navigate
+            // through the same link policy as any page link
+            // (LAN/cleartext confirmation included).
             closeSession()
             openPageLink(navigate)
             return
         }
         val list = update.displayList
         if (list != null) {
-            formState.reconcile(list)
-            if (formState.focusedNodeId == null) {
-                // Engine removed/disabled the focused field.
-                blurEditor(flush = false)
-            }
             pageView.setDisplayList(list, keepScroll = true)
-            if (list.title.isNotBlank()) tabs[current].title = list.title
-            if (list.finalUrl.startsWith("http") &&
-                list.finalUrl != tabs[current].url
+        }
+        if (update.title.isNotBlank()) tabs[current].title = update.title
+        if (update.url.startsWith("http") &&
+            update.url != tabs[current].url
+        ) {
+            tabs[current].url = update.url
+            omnibox.setText(update.url)
+        }
+        // Focus follows the engine. Open the keyboard when
+        // focus lands on a new text field or a tap hits one;
+        // never reset the editor on typing-echo repaints.
+        if (update.focusIsText) {
+            val newFocus = update.focusPath != sessionFocusPath
+            sessionFocusPath = update.focusPath
+            if (newFocus || update.hitKind == "text" ||
+                update.hitKind == "textarea"
             ) {
-                tabs[current].url = list.finalUrl
-                omnibox.setText(list.finalUrl)
+                openSessionEditor(update)
             }
+        } else if (sessionFocusPath != null) {
+            sessionFocusPath = null
+            hideKeyboard()
         }
         lastTimerDelayMs = update.nextTimerDelayMs
         scheduleTimer(update.nextTimerDelayMs)
     }
 
     /**
-     * Timer loop: ask the engine for due timers only while a
-     * session page is visible. -1 = no timers pending, loop
-     * stops until a later update reports a delay. A tick that
-     * returns null (nothing due yet) re-asks after a poll.
+     * Timer loop: tick due timers only while a session page
+     * is visible, at the engine-reported next_timer_ms.
+     * -1 = no timers pending, loop stops until a later
+     * update reports a delay.
      */
     private fun scheduleTimer(delayMs: Long) {
         mainHandler.removeCallbacks(timerRunnable)
@@ -818,18 +891,7 @@ class MainActivity : Activity() {
         ) {
             return
         }
-        val elapsed = SystemClock.uptimeMillis() - sessionOpenedAtMs
-        // Non-null updates are applied by dispatchSession;
-        // null (nothing due) keeps the poll going.
-        dispatchSession { s ->
-            val update = s.tick(elapsed)
-            if (update == null) {
-                runOnUiThread {
-                    if (session === s) scheduleTimer(TIMER_POLL_MS)
-                }
-            }
-            update
-        }
+        dispatchSession { s -> s.tick() }
     }
 
     private fun closeSession() {
@@ -838,6 +900,7 @@ class MainActivity : Activity() {
         pendingSetValue = null
         val target = session
         session = null
+        sessionFocusPath = null
         lastTimerDelayMs = -1L
         if (target != null) {
             sessionExecutor.execute { target.close() }
@@ -1065,7 +1128,7 @@ class MainActivity : Activity() {
                     ) ?: emptyList()
                     val external = fetchScripts(plan, result, deadlineNanos, generation)
                     if (wantRendered) {
-                        // Prefer a live session (click/set-value/
+                        // Prefer a live session (click/set-input/
                         // timers). Absent symbols or refusal ->
                         // one-shot display list -> reader, in
                         // that order; never a crash.
@@ -1159,7 +1222,6 @@ class MainActivity : Activity() {
                                 // native slice provided one) and
                                 // start its timer loop.
                                 session = openedSession
-                                sessionOpenedAtMs = SystemClock.uptimeMillis()
                                 showRendered(dl)
                                 openedSession?.let {
                                     lastTimerDelayMs =
@@ -1676,7 +1738,7 @@ class MainActivity : Activity() {
         private const val MAX_TOTAL_SCRIPT_BYTES = 1024 * 1024
         private const val PER_READ_TIMEOUT_MS = 15_000L
         private const val TOTAL_DEADLINE_MS = 30_000L
-        private const val SET_VALUE_DEBOUNCE_MS = 300L
+        private const val SET_VALUE_DEBOUNCE_MS = 200L
         private const val TIMER_MIN_MS = 16L
         private const val TIMER_MAX_MS = 60_000L
         private const val TIMER_POLL_MS = 500L

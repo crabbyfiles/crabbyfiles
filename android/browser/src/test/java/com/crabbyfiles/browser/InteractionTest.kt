@@ -179,70 +179,137 @@ fun main() {
     state.reconcile(empty)
     check(state.focusedNodeId == null, "focus dropped when node vanishes")
 
-    // Session protocol round-trip + fail-closed parsing.
+    // Session protocol (CBSS1 header + CBDL1 tail, the
+    // engine's actual format) round-trip + fail-closed parsing.
     val listBytes = DisplayListFixture.build(390f, dark = false)
-    val update = SessionProtocol.parse(
-        SessionProtocol.encode(42L, 250L, listBytes, null)
+    fun frame(
+        vararg header: Pair<String, String>,
+        tail: ByteArray? = null
+    ): ByteArray = SessionProtocol.encode(header.toList(), tail)
+    val baseHeader = arrayOf(
+        "session" to "42", "repaint" to "1", "title" to "T",
+        "url" to "https://x.example/", "next_timer_ms" to "250",
+        "pending_timers" to "1", "listeners" to "3",
+        "default_prevented" to "0", "scripts" to "2,0,1",
+        "hit_kind" to "button", "hit_path" to "0,1,2",
+        "hit_href" to "", "hit_value" to "", "hit_checked" to "0",
+        "hit_disabled" to "0", "hit_tag" to "button", "hit_id" to "go",
+        "focus_path" to "", "focus_kind" to "none", "focus_value" to "",
+        "console" to "hello", "error" to "boom"
     )
+    val update = SessionProtocol.parse(frame(*baseHeader, tail = listBytes))
     check(update != null, "session update parses")
     check(update!!.sessionId == 42L, "session id round-trips")
+    check(update.repaint, "repaint flag round-trips")
     check(update.nextTimerDelayMs == 250L, "timer delay round-trips")
     check(update.displayList?.controls?.size == 7, "session list carries controls")
-    check(update.navigateUrl == null, "empty navigate is null")
-    val nav = SessionProtocol.parse(
-        SessionProtocol.encode(42L, SessionProtocol.NO_TIMER, null, "https://x.example/")
-    )
-    check(nav?.navigateUrl == "https://x.example/", "navigate round-trips")
-    check(nav?.displayList == null, "empty list bytes = no repaint")
+    check(update.hitHref == null, "empty hit_href is null")
+    check(update.hitKind == "button" && update.hitId == "go", "hit fields round-trip")
+    check(update.scripts == Triple(2, 0, 1), "scripts counts round-trip")
+    check(update.console == listOf("hello"), "console lines collected")
+    check(update.errors == listOf("boom"), "error lines collected")
+    check(!update.focusIsText, "no focus is not text focus")
+
+    val navHeader = baseHeader.map {
+        when (it.first) {
+            "repaint" -> "repaint" to "0"
+            "hit_kind" -> "hit_kind" to "link"
+            "hit_href" -> "hit_href" to "https://x.example/next"
+            "next_timer_ms" -> "next_timer_ms" to "-1"
+            else -> it
+        }
+    }.toTypedArray()
+    val nav = SessionProtocol.parse(frame(*navHeader))
+    check(nav?.hitHref == "https://x.example/next", "hit_href round-trips")
+    check(nav?.displayList == null, "repaint=0 keeps previous list")
+    check(nav?.nextTimerDelayMs == SessionProtocol.NO_TIMER, "no-timer sentinel")
+
+    val focusHeader = baseHeader.map {
+        when (it.first) {
+            "focus_path" -> "focus_path" to "0,1,4"
+            "focus_kind" -> "focus_kind" to "text"
+            "focus_value" -> "focus_value" to "typed"
+            else -> it
+        }
+    }.toTypedArray()
+    val focused = SessionProtocol.parse(frame(*focusHeader, tail = listBytes))
+    check(focused?.focusIsText == true, "text focus detected")
+    check(focused?.focusValue == "typed", "focus value round-trips")
+
     check(
         SessionProtocol.parse(
-            SessionProtocol.encode(0L, 0L, null, null)
+            frame("session" to "0", "repaint" to "0", "next_timer_ms" to "-1")
         ) == null,
         "zero session id rejected"
     )
     check(
         SessionProtocol.parse(
-            SessionProtocol.encode(42L, -2L, null, null)
+            frame("session" to "42", "repaint" to "0", "next_timer_ms" to "-2")
         ) == null,
         "bad timer delay rejected"
     )
     check(
         SessionProtocol.parse(
-            SessionProtocol.encode(42L, 0L, byteArrayOf(1, 2, 3), null)
+            frame(
+                "session" to "42", "repaint" to "1",
+                "next_timer_ms" to "-1", tail = byteArrayOf(1, 2, 3)
+            )
         ) == null,
         "garbage display list rejected whole"
     )
-    val good = SessionProtocol.encode(42L, 0L, null, null)
     check(
-        SessionProtocol.parse(good + byteArrayOf(0)) == null,
-        "trailing bytes rejected"
+        SessionProtocol.parse(
+            frame(
+                "session" to "42", "repaint" to "0",
+                "next_timer_ms" to "-1", tail = listBytes
+            )
+        ) == null,
+        "repaint=0 with tail rejected"
+    )
+    check(
+        SessionProtocol.parse(
+            frame("session" to "42", "repaint" to "1", "next_timer_ms" to "-1")
+        ) == null,
+        "repaint=1 without tail rejected"
+    )
+    val good = frame(
+        "session" to "42", "repaint" to "0", "next_timer_ms" to "-1"
     )
     check(
         SessionProtocol.parse(good.copyOf(good.size - 2)) == null,
-        "truncated response rejected"
+        "truncated frame rejected"
+    )
+    check(
+        SessionProtocol.parse(byteArrayOf(1, 2, 3)) == null,
+        "short frame rejected"
     )
 
-    // Request encoders: exact sizes / checked tri-state.
+    // Request encoders: exact wire sizes.
     check(
-        SessionProtocol.clickRequest(1L, 2, 3f, 4f).size == 8 + 4 + 4 + 4,
+        SessionProtocol.clickRequest(1L, 3f, 4f).size == 8 + 4 + 4,
         "click request size"
     )
-    val setValue = SessionProtocol.setValueRequest(1L, 2, "hi", null)
-    check(setValue.size == 8 + 4 + 4 + 2 + 1, "set-value request size")
-    check(setValue.last() == 255.toByte(), "checked n/a encodes 255")
-    check(
-        SessionProtocol.setValueRequest(1L, 2, "hi", true).last() ==
-            1.toByte(),
-        "checked true encodes 1"
+    val setInput = SessionProtocol.setInputRequest(
+        1L, "", "hi", SessionProtocol.INPUT_EVENT
     )
     check(
-        SessionProtocol.tickRequest(1L, -5L).size == 16,
-        "tick request size"
+        setInput.size == 8 + 4 + 4 + 2 + 1,
+        "set-input request size"
     )
     check(
-        SessionProtocol.resizeRequest(1L, 390f, 2.625f, true).size ==
+        setInput.last() == SessionProtocol.INPUT_EVENT.toByte(),
+        "set-input mode encodes"
+    )
+    check(
+        SessionProtocol.dispatchRequest(1L, "keydown", "0,1", "Enter", null)
+            .size == 8 + (4 + 7) + (4 + 3) + (4 + 5) + 1,
+        "dispatch request size"
+    )
+    check(SessionProtocol.tickRequest(1L).size == 8, "tick request size")
+    check(
+        SessionProtocol.renderRequest(1L, 390f, 2.625f, true).size ==
             8 + 4 + 4 + 1,
-        "resize request size"
+        "render request size"
     )
     check(SessionProtocol.closeRequest(1L).size == 8, "close request size")
 

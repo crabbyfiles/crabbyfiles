@@ -82,9 +82,9 @@ Ops, in paint order (later = on top), each `u8 tag` + fields:
   viewport height of 1.9×width, since the request carries no
   height) and scroll with the document. A pinned layer
   requires a version bump with a new op.
-- On viewport-width change (rotation) the shell currently
-  repaints the existing list (fixture re-lays-out itself);
-  engine re-layout on rotation is owed with the layout slice.
+- On viewport-width change (rotation) a live session
+  re-lays-out via `nativeSessionRender`; one-shot pages
+  keep the list they were laid out for until navigation.
 
 ## Image policy (shell-enforced, engine cannot widen it)
 
@@ -117,3 +117,53 @@ null; partial lists are never painted.
 `version` must be 1. New op tags require a version bump:
 v1 shells reject unknown tags by design. Additive fields go
 in new ops, not appended to existing ones.
+
+## Page session (CBSS1) — interactive rendered mode
+
+The engine can keep a loaded page alive (DOM, JS globals,
+listeners, timers) so taps and timers repaint. JNI entry
+points on `NativeEngine`, all `ByteArray -> ByteArray?`
+(null = refused/absent; absent symbols in an older `.so`
+are caught shell-side and fall back session -> one-shot
+`nativeDisplayList` -> reader). Integers big-endian,
+`lp` = u32 length + UTF-8, ids u64:
+
+| entry | input |
+|---|---|
+| `nativeSessionLoad` | CBJS1 envelope + f32 cssWidth + f32 dpr + u8 dark (same bytes as `nativeDisplayList`) |
+| `nativeSessionRender` | u64 id + 9-byte viewport trailer |
+| `nativeSessionClick` | u64 id + f32 x + f32 y (document CSS px) |
+| `nativeSessionDispatch` | u64 id + lp event + lp pathCsv + lp key + u8 hasValue [+ lp value] |
+| `nativeSessionSetInput` | u64 id + lp pathCsv (empty = focused) + lp value + u8 mode (0 none, 1 input, 2 input+change, 3 change) |
+| `nativeSessionTick` | u64 id |
+| `nativeSessionClose` | u64 id, returns `"ok"` |
+
+Every non-close response is a CBSS1 frame:
+`"CBSS1" | u32 header_len | header | CBDL1 tail`. The
+header is sanitized `key\tvalue\n` lines: `session`,
+`repaint` (0 = tail empty, shell keeps the previous
+list), `title`, `url`, `next_timer_ms` (-1 = none;
+otherwise tick in that many ms), `pending_timers`,
+`listeners`, `default_prevented`, `scripts`
+(`ran,failed,skipped`, load frame only), `hit_kind`,
+`hit_path` (comma-joined child-index DOM path),
+`hit_href` (set only for a link click that was not
+`preventDefault`-ed — the shell navigates it through its
+normal link policy), `hit_value`, `hit_checked`,
+`hit_disabled`, `hit_tag`, `hit_id`, `focus_path`,
+`focus_kind`, `focus_value`, and repeated `console` /
+`error` lines from this interaction.
+
+Session tails are CBDL1 **v1** lists: the engine emits
+no tag-8 control regions. Interactivity is driven by
+click-by-coordinates plus the hit/focus header fields
+(tap -> click -> repaint tail; text focus -> keyboard
+with `focus_value`, debounced set-input mode 1 while
+typing, mode 2 on Enter, mode 3 on blur; timer loop
+from `next_timer_ms`). The shell parser also accepts
+v2 tag-8 `ControlRegion` ops, which only the local
+fixture produces today. Known session gaps:
+`focus_kind` does not distinguish password/email/tel/
+number, no select option picker, no fixed/sticky layer
+(see above), inline-element clicks target the nearest
+laid-out block ancestor.

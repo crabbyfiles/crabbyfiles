@@ -48,6 +48,15 @@ class PageView(context: Context) : View(context) {
     /** Clean tap on neither link nor control (blur hook). */
     var onBackgroundTap: (() -> Unit)? = null
     /**
+     * Clean tap anywhere, document CSS px, offered before
+     * local link/control handling. Return true to consume
+     * (live page session: engine hit-tests by coordinates,
+     * including links/buttons/fields); false falls through
+     * to local link/control/background handling (fixture /
+     * one-shot pages).
+     */
+    var onAnyTap: ((cssX: Float, cssY: Float) -> Boolean)? = null
+    /**
      * Pending interaction state (focus, typed echo, toggles)
      * painted as overlays over the engine's control paint.
      * Owned by the shell; set once.
@@ -532,6 +541,7 @@ class PageView(context: Context) : View(context) {
                     val upHit = dl.hitAt(cssX, cssY)
                     invalidate()
                     when {
+                        onAnyTap?.invoke(cssX, cssY) == true -> Unit
                         link != null &&
                             (upHit as? HitTarget.Link)?.region === link ->
                             onLinkTap?.invoke(link.href)

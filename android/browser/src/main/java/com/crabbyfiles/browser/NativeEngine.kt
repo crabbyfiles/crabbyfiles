@@ -35,17 +35,18 @@ object NativeEngine {
     private external fun nativeDisplayList(input: ByteArray): ByteArray?
     private external fun nativeVersion(): ByteArray?
 
-    // Page-session slice (see SessionProtocol for the assumed
-    // wire format). These symbols may be absent in an older
+    // Page-session slice (see SessionProtocol for the wire
+    // format). These symbols may be absent in an older
     // .so: declaring them is harmless, calling one throws
     // UnsatisfiedLinkError, and every wrapper below catches
     // Throwable and returns null, so the shell falls back to
     // one-shot rendering instead of crashing.
-    private external fun nativeSessionOpen(input: ByteArray): ByteArray?
+    private external fun nativeSessionLoad(input: ByteArray): ByteArray?
+    private external fun nativeSessionRender(input: ByteArray): ByteArray?
     private external fun nativeSessionClick(input: ByteArray): ByteArray?
-    private external fun nativeSessionSetValue(input: ByteArray): ByteArray?
+    private external fun nativeSessionDispatch(input: ByteArray): ByteArray?
+    private external fun nativeSessionSetInput(input: ByteArray): ByteArray?
     private external fun nativeSessionTick(input: ByteArray): ByteArray?
-    private external fun nativeSessionResize(input: ByteArray): ByteArray?
     private external fun nativeSessionClose(input: ByteArray): ByteArray?
 
     data class ScriptPlanEntry(val index: Int, val url: String)
@@ -157,7 +158,7 @@ object NativeEngine {
     /**
      * Open a live page session: same envelope + viewport tail
      * as [displayList], but the engine keeps the DOM and JS
-     * state alive for click / set-value / timer dispatch.
+     * state alive for click / set-input / timer dispatch.
      * Null when the session symbols are absent, the engine
      * refuses, or the first response carries no display list —
      * the caller then uses one-shot [displayList] / reader.
@@ -182,7 +183,7 @@ object NativeEngine {
             out.writeFloat(devicePixelRatio)
             out.writeByte(if (dark) 1 else 0)
             out.flush()
-            val update = nativeSessionOpen(bytes.toByteArray())
+            val update = nativeSessionLoad(bytes.toByteArray())
                 ?.let { SessionProtocol.parse(it) } ?: return null
             if (update.displayList == null) {
                 // A session with nothing to paint is useless;
@@ -205,8 +206,8 @@ object NativeEngine {
     /**
      * One live page session. All methods are synchronized,
      * never throw, and return null on refusal / absent symbol
-     * / after [close]; [tick] also returns null when no timer
-     * is due. Call off the UI thread: dispatch may run script.
+     * / after [close]. Call off the UI thread: dispatch may
+     * run script.
      */
     class PageSession internal constructor(
         val initial: SessionProtocol.Update
@@ -214,43 +215,57 @@ object NativeEngine {
         val sessionId: Long = initial.sessionId
         private var closed = false
 
+        /** Tap at document CSS px; engine hit-tests. */
         @Synchronized
-        fun click(nodeId: Int, cssX: Float, cssY: Float):
+        fun click(cssX: Float, cssY: Float):
             SessionProtocol.Update? = call {
             nativeSessionClick(
-                SessionProtocol.clickRequest(sessionId, nodeId, cssX, cssY)
+                SessionProtocol.clickRequest(sessionId, cssX, cssY)
             )
         }
 
+        /** Re-layout at a new viewport (rotation/resize). */
         @Synchronized
-        fun setValue(nodeId: Int, value: String, checked: Boolean?):
-            SessionProtocol.Update? = call {
-            nativeSessionSetValue(
-                SessionProtocol.setValueRequest(
-                    sessionId, nodeId, value, checked
-                )
-            )
-        }
-
-        @Synchronized
-        fun tick(elapsedMsSinceOpen: Long): SessionProtocol.Update? =
-            call {
-                nativeSessionTick(
-                    SessionProtocol.tickRequest(
-                        sessionId, elapsedMsSinceOpen
-                    )
-                )
-            }
-
-        @Synchronized
-        fun resize(
+        fun render(
             viewportCssWidth: Float, devicePixelRatio: Float, dark: Boolean
         ): SessionProtocol.Update? = call {
-            nativeSessionResize(
-                SessionProtocol.resizeRequest(
+            nativeSessionRender(
+                SessionProtocol.renderRequest(
                     sessionId, viewportCssWidth, devicePixelRatio, dark
                 )
             )
+        }
+
+        /**
+         * Sync a control value into the DOM. Empty [pathCsv]
+         * targets the focused control. [mode] is one of
+         * SessionProtocol.INPUT_* / CHANGE_EVENT.
+         */
+        @Synchronized
+        fun setInput(pathCsv: String, value: String, mode: Int):
+            SessionProtocol.Update? = call {
+            nativeSessionSetInput(
+                SessionProtocol.setInputRequest(
+                    sessionId, pathCsv, value, mode
+                )
+            )
+        }
+
+        /** Dispatch a named event at a DOM path (empty = focused). */
+        @Synchronized
+        fun dispatch(
+            event: String, pathCsv: String, key: String, value: String?
+        ): SessionProtocol.Update? = call {
+            nativeSessionDispatch(
+                SessionProtocol.dispatchRequest(
+                    sessionId, event, pathCsv, key, value
+                )
+            )
+        }
+
+        @Synchronized
+        fun tick(): SessionProtocol.Update? = call {
+            nativeSessionTick(SessionProtocol.tickRequest(sessionId))
         }
 
         @Synchronized

@@ -42,14 +42,14 @@ done
 
 # Manifest: repo manifest + package/version/sdk injected for
 # aapt2 (Gradle normally supplies these from build.gradle.kts:
-# versionCode 7, versionName 0.4.0, minSdk 26, targetSdk 34).
+# versionCode 8, versionName 0.5.0, minSdk 26, targetSdk 34).
 python3 - "$SRC/AndroidManifest.xml" "$WORK/AndroidManifest.xml" <<'PY'
 import sys
 src = open(sys.argv[1]).read()
 src = src.replace(
     '<manifest xmlns:android="http://schemas.android.com/apk/res/android">',
     '<manifest package="com.crabbyfiles.browser" '
-    'android:versionCode="7" android:versionName="0.4.0" '
+    'android:versionCode="8" android:versionName="0.5.0" '
     'xmlns:android="http://schemas.android.com/apk/res/android">\n'
     '    <uses-sdk android:minSdkVersion="26" '
     'android:targetSdkVersion="34" />',

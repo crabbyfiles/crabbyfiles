@@ -30,57 +30,62 @@ priority). Kotlin shell, pure-Rust engine, no WebView.
   fallback and a menu toggle. Menu → "Rendering demo
   (fixture)" proves paint/scroll/tap/controls without the
   engine.
-- **Interactivity (shell side):** display-list **v2** adds
-  op tag 8, `ControlRegion` — hit geometry + state for form
-  controls (`u32 nodeId`, `u8 kind` button/text/password/
-  email/tel/number/search/url/textarea/checkbox/radio/select,
-  `u8 flags` disabled/checked, lp-text value/label/name,
-  `u16` option count + lp-text options for select; caps:
-  2,000 controls, 4,096-char value/label, 128 options of
-  512 chars; duplicate nodeIds and tag 8 in a v1 list are
-  rejected whole). Later regions win hit-testing across
-  links and controls. Tapping a text field focuses it (focus
-  ring, blinking caret, keyboard via a hidden 1dp editor,
-  typed echo painted over the field, password masked);
-  buttons show a pressed flash and dispatch click;
-  checkbox/radio toggle locally with radio-group exclusivity;
-  select opens an option picker. Pending state lives in
-  `FormState` as nodeId-keyed overrides, reconciled against
-  every repaint (engine paint is authoritative).
-- **Page session (assumed native interface):** the shell
+- **Interactivity (live page session, 0.5.0):** the shell
   tries a live engine session first and falls back to
   one-shot rendering, then reader, when the symbols are
-  absent or refuse — never a crash. All JNI calls are
-  `ByteArray -> ByteArray?` on `NativeEngine` (null =
-  refused/absent/nothing-due): `nativeSessionOpen` (same
-  CBJS1 envelope + f32 viewport + f32 DPR + u8 dark as
-  `nativeDisplayList`), `nativeSessionClick` (u64 sessionId,
-  u32 nodeId, f32 cssX, f32 cssY), `nativeSessionSetValue`
-  (u64, u32, lp-text value, u8 checked 0/1/255=n/a;
-  debounced 300 ms while typing, flushed before click/
-  Enter/blur), `nativeSessionTick` (u64, i64 elapsedMs;
-  null = nothing due), `nativeSessionResize` (u64, f32
-  viewport, f32 DPR, u8 dark), `nativeSessionClose` (u64).
-  Every response is `CBSS1`: magic, u32 version=1, u64
-  sessionId, i64 nextTimerDelayMs (-1 = no timers), lp-bytes
-  display list (empty = no repaint), lp-text navigateUrl
-  (empty = stay; otherwise the shell navigates through its
-  normal link policy, LAN/cleartext confirmation included).
+  absent (`UnsatisfiedLinkError` caught) or refuse — never
+  a crash. All JNI calls are `ByteArray -> ByteArray?` on
+  `NativeEngine` (null = refused/absent), integers
+  big-endian, `lp` = u32 length + UTF-8: `nativeSessionLoad`
+  (same CBJS1 envelope + f32 cssWidth + f32 DPR + u8 dark
+  as `nativeDisplayList`), `nativeSessionRender` (u64 id +
+  viewport trailer), `nativeSessionClick` (u64 id + f32 x +
+  f32 y, document CSS px — the engine hit-tests),
+  `nativeSessionDispatch` (u64 + lp event + lp pathCsv +
+  lp key + u8 hasValue [+ lp value]), `nativeSessionSetInput`
+  (u64 + lp pathCsv, empty = focused, + lp value + u8 mode
+  0 none / 1 input / 2 input+change / 3 change),
+  `nativeSessionTick` (u64), `nativeSessionClose` (u64 ->
+  "ok"). Every non-close response is a CBSS1 frame:
+  `"CBSS1" | u32 header_len | header | CBDL1 tail`, header =
+  sanitized `key\tvalue\n` lines (session, repaint —
+  0 = tail empty, keep previous list — title, url,
+  next_timer_ms, pending_timers, listeners,
+  default_prevented, scripts on load, hit_kind/hit_path/
+  hit_href/hit_value/hit_checked/hit_disabled/hit_tag/
+  hit_id, focus_path/focus_kind/focus_value, repeated
+  console/error). The engine emits CBDL1 v1 lists (no
+  tag-8 control regions): taps dispatch click by
+  coordinates and repaint when `repaint=1`; a link click
+  that was not `preventDefault`-ed returns `hit_href` and
+  the shell navigates it through its normal link policy
+  (LAN/cleartext confirmation included); text focus opens
+  the keyboard with `focus_value`, typing syncs via
+  debounced (200 ms) set-input mode 1 and the repaint
+  paints the value, Enter sends keydown + set-input
+  mode 2, blur/tap-away sends mode 3; checkbox/radio/
+  button/select taps are engine click dispatch + repaint;
+  the timer loop ticks at `next_timer_ms` while visible.
   Session calls run on one background thread in order;
-  repaints keep scroll position; the timer loop asks for
-  due timers only while the page is visible. Without a
-  session, controls still focus/type/toggle/pick locally and
-  button taps say so once instead of pretending to run
-  script. `DISPLAY_LIST.md` still needs the v2/session
-  sections when this integrates.
+  repaints keep scroll position. Known gaps: `focus_kind`
+  does not distinguish password/email/tel/number (plain
+  text keyboard), no select option picker in session mode
+  (tap dispatches click only), no local typed-echo overlay
+  (echo is the debounced repaint), caret is end-of-text.
+- **Fixture interactivity:** display-list **v2** adds op
+  tag 8, `ControlRegion` (hit geometry + state for form
+  controls), used by the local rendering-demo fixture:
+  text focus with typed echo (password masked), pressed
+  flash, checkbox/radio toggles with radio-group
+  exclusivity, select picker, state in `FormState`
+  nodeId-keyed overrides reconciled on repaint. The
+  parser stays tolerant of v2; engine lists are v1.
 - **Honest limits:** scripts get no JS-initiated network
   (`fetch`/dynamic `import()` reject), no storage, cookies,
   service worker, dialogs, history or navigation; module
   scripts are skipped and counted. Sites that need modules
   or fetch-driven rendering will still show partial/no
-  readable text. Caret is end-of-text only (no tap-to-place
-  or selection in page fields yet); textarea echo is
-  single-line painted.
+  readable text.
 - **Features in this slice:** omnibox (URL or search), tabs,
   back/forward, bookmarks, history (on-device only), share,
   open http/https links and shared text from other apps,
