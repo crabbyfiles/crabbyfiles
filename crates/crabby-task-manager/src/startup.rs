@@ -476,7 +476,10 @@ fn finish_command(
             && crate::bounded::redact_cmdline(&format!("{prev} probe")) != format!("{prev} probe");
         let masked = if prev_is_secret_flag {
             "\u{2022}\u{2022}\u{2022}".to_string()
-        } else if arg.contains('=') && crate::bounded::redact_cmdline(&arg).contains('\u{2022}') {
+        } else if arg.contains('=')
+            && (crate::bounded::redact_cmdline(&arg).contains('\u{2022}')
+                || crate::bounded::redact_cmdline(&arg).contains("[redacted]"))
+        {
             let key = arg.split('=').next().unwrap_or_default();
             format!("{key}=\u{2022}\u{2022}\u{2022}")
         } else {
@@ -492,16 +495,26 @@ fn finish_command(
             crate::bounded::MAX_ARG_CHARS,
         ));
     }
-    // Redact a credential-shaped program token (`--token=x`
-    // in program position) without letting the cmdline
+    // Redact a credential-shaped program token in program
+    // position by the same category as argument position,
+    // whatever joined spelling carries it (`bindpw=...`,
+    // `bindpw-...`, `bindpw:...`, `bindpw&equals;...`,
+    // `bindpw%3d...`), without letting the cmdline
     // redactor's whitespace handling eat a quoted/escaped
-    // space that is part of the program path.
+    // space that is part of the program path: only a
+    // redaction that introduces a marker replaces the
+    // raw token, so a benign program path stands exact.
+    let redacted_program = crate::bounded::redact_cmdline(&raw_program);
+    let marker_count =
+        |text: &str| text.matches("[redacted]").count() + text.matches('\u{2022}').count();
     let program = crate::bounded::truncate_chars(
         &if raw_program.contains('=')
-            && crate::bounded::redact_cmdline(&raw_program).contains('\u{2022}')
+            && marker_count(&redacted_program) > marker_count(&raw_program)
         {
             let key = raw_program.split('=').next().unwrap_or_default();
             format!("{key}=\u{2022}\u{2022}\u{2022}")
+        } else if marker_count(&redacted_program) > marker_count(&raw_program) {
+            redacted_program
         } else {
             raw_program.clone()
         },
@@ -5292,6 +5305,18 @@ mod tests {
             ("/opt/\"my app\"/run", "/opt/my app/run", &[]),
             ("prog \"a\"b\"c\"", "prog", &["abc"]),
             ("prog --token secret123", "prog", &["--token", "•••"]),
+            // Shared-marker parity: a union-key assignment
+            // masks in program and argument position alike.
+            ("bindpw=hunter2", "bindpw=•••", &[]),
+            ("prog bindpw=hunter2", "prog", &["bindpw=•••"]),
+            // Program position judges by the same
+            // category as argument position, whatever
+            // joined spelling carries the credential.
+            ("bindpw-plainsecret", "bindpw-[redacted]", &[]),
+            ("bindpw:plainsecret", "bindpw:[redacted]", &[]),
+            ("bindpw&equals;plainsecret", "bindpw&equals;[redacted]", &[]),
+            ("bindpw%3dplainsecret", "bindpw%3d[redacted]", &[]),
+            ("prog bindpw-plainsecret", "prog", &["bindpw-[redacted]"]),
             ("prog --token \"a b\"", "prog", &["--token", "•••"]),
             ("prog --token=secret123", "prog", &["--token=•••"]),
             (
