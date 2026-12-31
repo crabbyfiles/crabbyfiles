@@ -2746,6 +2746,17 @@ pub fn is_sensitive_property(key: &str) -> bool {
         "pin",
         "psk",
         "otp",
+        // Shared supplement union keys: a property naming
+        // one of these carries credential material whole,
+        // like the joined/spaced forms the shared pass arms.
+        "bindpw",
+        "oauthcode",
+        "authenticate",
+        "mnemonic",
+        "sessionid",
+        "cookie",
+        "csrf",
+        "jwt",
     ];
     let mut norm = String::new(); // capped; exact-match forms only
     let mut flat_tail = String::new();
@@ -2804,6 +2815,10 @@ pub fn is_sensitive_property(key: &str) -> bool {
                 | "pin"
                 | "psk"
                 | "iqn"
+                | "cred"
+                | "seed"
+                | "sid"
+                | "oauth code"
         )
 }
 pub fn device_to_json(d: &Device) -> String {
@@ -5630,5 +5645,50 @@ mod reapply_tests {
         std::os::unix::fs::symlink(&not_driver, devdir.join("driver")).unwrap();
         assert_eq!(driver_of(&sys, &devdir), None);
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod supplement_tests {
+    use super::*;
+
+    #[test]
+    fn supplement_union_property_keys_sensitive_benign_pinned() {
+        for key in [
+            "bindpw",
+            "Bind PW",
+            "oauthcode",
+            "OAuth Code",
+            "authenticate",
+            "mnemonic phrase",
+            "sessionid",
+            "cookie",
+            "csrf",
+            "jwt",
+            "cred",
+            "seed",
+            "sid",
+        ] {
+            assert!(is_sensitive_property(key), "{key:?}");
+        }
+        for key in ["PCI address", "Driver version", "Link state", "Vendor"] {
+            assert!(!is_sensitive_property(key), "{key:?}");
+        }
+        // Union-key property value masks whole in JSON export.
+        let mut d = Device {
+            id: "usb:1".into(),
+            name: "Hub".into(),
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: Some("Acme".into()),
+            driver: None,
+            bus: "usb".into(),
+            location: "Port 1".into(),
+            sysfs_path: None,
+            properties: vec![],
+        };
+        d.properties = vec![("bindpw".into(), "plainsecret".into())];
+        let json = device_to_json(&d);
+        assert!(!json.contains("plainsecret"), "{json}");
     }
 }

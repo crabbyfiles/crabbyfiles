@@ -1240,7 +1240,15 @@ fn secret_assignment_ranges(field: &str) -> Vec<(usize, usize)> {
                 }
                 (start, end)
             };
-            if end > start && &field[start..end] != "[redacted]" {
+            // An existing marker value stands as-is: the
+            // value scan stops at `]`, so `[redacted]` reads
+            // as `[redacted` here and re-masking it produced
+            // `[redacted]]`. The shared pass already judged
+            // any follower behind the marker.
+            if end > start
+                && &field[start..end] != "[redacted]"
+                && !field[start..].starts_with("[redacted]")
+            {
                 ranges.push((start, end));
             }
             matched = true;
@@ -1297,6 +1305,935 @@ fn jwt_ranges(field: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
+/// `key=value`, `key: value`, JSON `"key": "value"` (and single
+/// quotes), `Authorization: Bearer/Basic <cred>`, bare
+/// `Bearer <cred>`, and URL userinfo (`scheme://user:pass@host`).
+
+/// Folded alphanumeric segments of a token, shared-home
+/// spelling (`bindpw&equals;plainsecret` segments as
+/// `bindpw` / `plainsecret`).
+fn folded_segments(token: &str) -> Vec<String> {
+    segments_of_folded(&crabby_redact::supplement::folded_text(token))
+}
+
+fn segments_of_folded(folded: &str) -> Vec<String> {
+    // `?` is a segment boundary (`plainsecret?y=2` judges
+    // the credential segment, the query neighbour stands),
+    // but a folded `?` is also the wildcard spelling of
+    // unknown glyph material inside a word
+    // (`p?ssword` for a non-ASCII key spelling), so the
+    // whole `?`-joined run is judged as a segment too:
+    // either spelling arms, neither shields the other.
+    let mut segs = Vec::new();
+    for run in folded.split(|c: char| !(c.is_ascii_alphanumeric() || c == '?')) {
+        if run.is_empty() {
+            continue;
+        }
+        if run.contains('?') {
+            segs.extend(
+                run.split('?')
+                    .filter(|seg| !seg.is_empty())
+                    .map(str::to_string),
+            );
+        }
+        segs.push(run.to_string());
+    }
+    segs
+}
+
+/// A segment that is credential material by category:
+/// a supplement key (or compound ending in one), a
+/// digit-bearing generic value, or a long opaque run.
+/// Ordinary prose segments (`today`, `signal`,
+/// `keystone`, `banana`) are not.
+fn credential_segment(seg: &str) -> bool {
+    // Hex blobs (`code=0xdeadbeef`) are local placeholder
+    // material, not a credential tail.
+    if seg.starts_with("0x") || (seg.len() >= 8 && seg.chars().all(|c| c.is_ascii_hexdigit())) {
+        return false;
+    }
+    crabby_redact::supplement::supplement_bare_key_word(seg)
+        || (seg.chars().any(|c| c.is_ascii_digit())
+            && seg.chars().any(|c| c.is_ascii_alphabetic())
+            && crabby_redact::supplement::generic_credential_value(seg))
+        || (seg.len() >= 16
+            && seg.chars().any(|c| c.is_ascii_digit())
+            && seg.chars().any(|c| c.is_ascii_alphabetic()))
+}
+
+/// An alphabetic credential tail by category: a plain
+/// letters-only segment the shared generic-value
+/// judgement arms (`correcthorse`, `banana`, `alice`),
+/// not a prose topic word (`menu`, `ring`, `rotation`).
+/// In credential position (behind a marker, joined by
+/// `@` with no valid email domain, badge-joined) such a
+/// tail arms exactly like its digit-bearing twin
+/// (`hunter2`); as an ordinary path/email segment it
+/// stands (`/home/user/today`, `user@example.com`).
+fn alphabetic_tail_segment(seg: &str) -> bool {
+    seg.len() >= 5
+        && seg.chars().all(|c| c.is_ascii_alphabetic())
+        && crabby_redact::supplement::generic_credential_value(seg)
+        && !crabby_redact::supplement::PROSE_WORDS.contains(&seg)
+}
+
+/// A spaced alphabetic passphrase follower (`login
+/// correcthorse`, `apikey correct-horse`): alphabetic
+/// segments whose joined spelling is a generic
+/// credential value, long enough that ordinary topic
+/// followers stand by value judgement (`bindpw menu`,
+/// `token ring`, `token count`, `password today`).
+fn alphabetic_passphrase_follower(segs: &[String]) -> bool {
+    !segs.is_empty()
+        && segs
+            .iter()
+            .all(|seg| seg.len() >= 4 && seg.chars().all(|c| c.is_ascii_alphabetic()))
+        && {
+            let joined: String = segs.concat();
+            joined.len() >= 6
+                && crabby_redact::supplement::generic_credential_value(&joined)
+                && !crabby_redact::supplement::PROSE_WORDS.contains(&joined.as_str())
+        }
+}
+
+/// An identity label segment (`login`, `username`,
+/// `userid`, `loginname`, `accountname`,
+/// `emailaddress`, `db-login`): the spaced follower is
+/// an identity value, judged like a credential tail
+/// behind a shared key label. Compound spellings judge
+/// by stem category, never a finite label list; benign
+/// topic followers stand by value judgement
+/// (`login page`, `username field`, `account settings`).
+fn identity_label_segment(seg: &str) -> bool {
+    const STEMS: &[&str] = &[
+        "login",
+        "username",
+        "user",
+        "account",
+        "email",
+        "identity",
+        "principal",
+        "handle",
+        "name",
+    ];
+    STEMS.iter().any(|stem| {
+        seg == *stem
+            || seg
+                .strip_prefix(stem)
+                .is_some_and(|rest| matches!(rest, "id" | "name" | "address" | "handle"))
+            || (seg.len() > stem.len() && seg.ends_with(stem))
+    })
+}
+
+/// Shared foundation key category for a spaced label the
+/// supplement key set does not carry (`api`, `private`,
+/// `refresh`, `code`, `clientid`, `mfa`): the foundation
+/// engine itself judges the assignment spelling, so the
+/// spaced spelling arms exactly where its assignment
+/// twin arms and ordinary labels stand (`device
+/// correcthorse`, `colleague correcthorse`). Bounded:
+/// only a short label segment and the passphrase
+/// follower are judged, once per token pair.
+fn foundation_label_category(seg: &str, follower: &str) -> bool {
+    if seg.len() > 32 || follower.len() > 64 {
+        return false;
+    }
+    let judged = crabby_redact::redact(&format!("{seg}={follower}"));
+    !judged.contains(follower) && (judged.contains("[redacted]") || judged.contains("<redacted>"))
+}
+
+fn key_segment(token: &str) -> bool {
+    folded_segments(token)
+        .iter()
+        .any(|seg| crabby_redact::supplement::supplement_bare_key_word(seg))
+}
+
+/// Identity shapes (UUID, IP, MAC, email, filesystem
+/// path) the local stage either placeholderises or
+/// leaves exact. The shape alone must never shield key
+/// or credential material inside it
+/// (`bindpw@plainsecret`, `/bindpw/plainsecret`): shape
+/// tokens gate whenever they carry such material, and
+/// stand exact only when they are ordinary
+/// (`user@example.com`, `/home/user/today`).
+fn local_shape_token(token: &str) -> bool {
+    local_shape_token_segs(token, &folded_segments(token))
+}
+
+fn local_shape_token_segs(token: &str, segs: &[String]) -> bool {
+    let core = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`'
+        )
+    });
+    if core.starts_with("\\\\")
+        || core.starts_with("~/")
+        || core.starts_with('/')
+        || (core.len() >= 3
+            && core.as_bytes()[1] == b':'
+            && matches!(core.as_bytes()[2], b'\\' | b'/'))
+    {
+        return true;
+    }
+    if core.len() == 36
+        && core.chars().filter(|c| *c == '-').count() == 4
+        && core.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    {
+        return true;
+    }
+    if core.contains('@') && !core.contains("://") {
+        return true;
+    }
+    // IP / MAC: every segment short hex/numeric.
+    segs.len() >= 3
+        && segs
+            .iter()
+            .all(|seg| seg.len() <= 4 && seg.chars().all(|c| c.is_ascii_hexdigit()))
+        && core
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '-'))
+}
+
+fn exact_key_segment(seg: &str) -> bool {
+    crabby_redact::supplement::SUPPLEMENT_KEYS.contains(&seg)
+}
+
+/// A label piece whose last segment is an exact supplement
+/// key and whose earlier segments are ordinary
+/// (`bindpw`, `db-bindpw`): it arms the segment behind a
+/// path separator. A completed credential compound
+/// (`plainsecret`, `menu-plainsecret`) and a topic compound
+/// (`secret-menu`) do not.
+fn label_piece(piece: &str) -> bool {
+    let segs = folded_segments(piece);
+    segs.last().is_some_and(|seg| exact_key_segment(seg))
+        && segs[..segs.len() - 1]
+            .iter()
+            .all(|seg| exact_key_segment(seg) || !credential_segment(seg))
+}
+
+fn valid_email_domain(token: &str) -> bool {
+    let core = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`'
+        )
+    });
+    let Some((local, domain)) = core.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.contains('@')
+        && domain.contains('.')
+        && domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+        && domain
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+}
+
+/// Key or credential material inside a shape token, by
+/// category: a supplement key segment anywhere
+/// (`bindpw@...`, `/bindpw/...`, `.../plainsecret`), or a
+/// credential tail joined by `@` with no valid email
+/// domain behind it (`colleague@hunter2`). A generic
+/// digit-bearing segment alone is ordinary filename /
+/// username material in a path or valid email
+/// (`/var/log/app2024.log`, `user2024@example.com`) and
+/// does not gate the shape on its own.
+fn shape_material_segs(token: &str, segs: &[String]) -> bool {
+    if segs
+        .iter()
+        .any(|seg| crabby_redact::supplement::supplement_bare_key_word(seg))
+    {
+        return true;
+    }
+    token.contains('@')
+        && !valid_email_domain(token)
+        && segs.iter().any(|seg| {
+            (credential_segment(seg) && !seg.chars().all(|c| c.is_ascii_hexdigit()))
+                || alphabetic_tail_segment(seg)
+        })
+}
+
+/// Judge a shape token segment by segment: credential
+/// segments mask, an exact key segment arms the segment
+/// behind a path separator (`/bindpw/today`), and every
+/// ordinary segment and delimiter stands exact, so
+/// every sink (display, export, audit, search) agrees
+/// that no credential survives while benign emails and
+/// paths are byte-exact.
+fn shape_token_judged(token: &str) -> String {
+    let segs = folded_segments(token);
+    let has_exact_key = segs.iter().any(|seg| exact_key_segment(seg));
+    let valid_email = valid_email_domain(token);
+    let at_joined = token.contains('@') && !valid_email;
+    let at_pos = token.find('@');
+    let mut out = String::with_capacity(token.len());
+    let mut rest = token;
+    let mut pos = 0usize;
+    let mut arm_next = false;
+    while !rest.is_empty() {
+        let seg_len = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '?'))
+            .unwrap_or(rest.len());
+        let seg = &rest[..seg_len];
+        // A valid email domain segment stands exact
+        // (`password@example.com`); an alphabetic tail
+        // in the local part behind a key segment, or
+        // joined by `@` with no valid domain
+        // (`colleague@correcthorse`), arms like its
+        // digit-bearing twin.
+        let in_domain = valid_email && at_pos.is_some_and(|at| pos > at);
+        let after_at = at_pos.is_some_and(|at| pos > at);
+        // `?` is a segment boundary inside the run
+        // (`bindpw@plainsecret?y=2` masks the credential
+        // segment, the query neighbour stands exact),
+        // while the whole run still judges as one segment
+        // when no part does (`hunter?2`).
+        let part_mask = |part: &str, armed: bool| {
+            let part_folded = crabby_redact::supplement::folded_text(part);
+            !part.is_empty()
+                && (armed
+                    || (credential_segment(&part_folded)
+                        && !exact_key_segment(&part_folded)
+                        && !part_folded.chars().all(|c| c.is_ascii_hexdigit())
+                        && (crabby_redact::supplement::supplement_bare_key_word(&part_folded)
+                            || has_exact_key
+                            || at_joined))
+                    || (!in_domain
+                        && alphabetic_tail_segment(&part_folded)
+                        && !exact_key_segment(&part_folded)
+                        && (has_exact_key || (at_joined && after_at))))
+        };
+        let parts: Vec<&str> = seg.split('?').collect();
+        let masks: Vec<bool> = parts
+            .iter()
+            .enumerate()
+            .map(|(idx, part)| part_mask(part, arm_next && idx == 0))
+            .collect();
+        if !seg.is_empty() && !masks.iter().any(|mask| *mask) && part_mask(seg, false) {
+            out.push_str("[redacted]");
+        } else {
+            for (idx, part) in parts.iter().enumerate() {
+                if idx > 0 {
+                    out.push('?');
+                }
+                if masks[idx] {
+                    out.push_str("[redacted]");
+                } else {
+                    out.push_str(part);
+                }
+            }
+        }
+        rest = &rest[seg_len..];
+        pos += seg_len;
+        if let Some(delim) = rest.chars().next() {
+            pos += delim.len_utf8();
+            // Only a path separator behind an exact key
+            // segment arms the next segment; `@`, `-` and
+            // other joiners keep topic/identity neighbours
+            // exact (`password@example.com`, `/secret-menu`).
+            let last = parts.last().copied().unwrap_or("");
+            arm_next = matches!(delim, '/' | '\\')
+                && exact_key_segment(&crabby_redact::supplement::folded_text(last));
+            out.push(delim);
+            rest = &rest[delim.len_utf8()..];
+        }
+    }
+    out
+}
+
+/// Does this single token carry material the shared
+/// supplement judgement must see? Ordinary prose,
+/// assignments and paths stand exact through the local
+/// stage alone; only key-carrying, marker-carrying,
+/// auth, URL and joined-credential tokens gate.
+fn gated_token(token: &str) -> bool {
+    let folded = crabby_redact::supplement::folded_text(token);
+    let segs = segments_of_folded(&folded);
+    gated_folded(token, &folded, &segs)
+}
+
+/// Gate judgement on an already-folded token, so the
+/// shared pass folds each token exactly once.
+fn gated_folded(token: &str, folded: &str, segs: &[String]) -> bool {
+    // Device-id tokens (`win:USB\\VID_05AC\\[redacted]`,
+    // serial already needle-masked) are owned by the local
+    // win/needle stage; the shared pass must not collapse
+    // the id structure. A key segment inside still gates.
+    if folded.starts_with("win:")
+        && !segs
+            .iter()
+            .any(|seg| crabby_redact::supplement::supplement_bare_key_word(seg))
+    {
+        return false;
+    }
+    if folded.contains("[redacted]") {
+        return true;
+    }
+    if folded.contains("://") {
+        return true;
+    }
+    if local_shape_token_segs(token, segs) {
+        return shape_material_segs(token, segs);
+    }
+    if segs
+        .iter()
+        .any(|seg| crabby_redact::supplement::supplement_bare_key_word(seg))
+    {
+        return true;
+    }
+    // Joined credential tail: a joiner between segments
+    // and a credential segment among them
+    // (`colleague#plainsecret`, `colleague\menu\hunter2`,
+    // `menu=hunter2`). A bare prose word never gates.
+    if segs.len() >= 2 && segs.iter().any(|seg| credential_segment(seg)) {
+        return true;
+    }
+    // Badge-joined alphabetic tail (`colleague#correcthorse`):
+    // a badge joiner (not an identifier, path, assignment,
+    // query or list joiner, so `monkey=banana`,
+    // `colleague-correcthorse` and `/home/user/today`
+    // never gate) joining an alphabetic credential tail
+    // gates for the shared judgement, exactly like its
+    // digit-bearing twin.
+    segs.len() >= 2
+        && segs.iter().any(|seg| alphabetic_tail_segment(seg))
+        && folded.chars().any(|c| {
+            !c.is_alphanumeric()
+                && !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '=' | ':' | '/' | '@' | '?' | '&' | ';' | ',' | '|' | '-' | '_' | '.'
+                )
+        })
+}
+
+/// Byte index of the delimiter starting a benign list
+/// tail behind a gated token (`bindpw-plainsecret,y=2`
+/// keeps `y=2` exact): the earliest delimiter whose item
+/// is an ordinary assignment and whose whole remaining
+/// tail carries no credential segment, so benign
+/// neighbours re-attach verbatim however many there are.
+/// Each list item is judged exactly once, in one pass:
+/// recursing on the head for every ordinary item (and
+/// re-folding the whole remaining head each time) was
+/// quadratic on a benign-tailed token
+/// (`bindpw-plainsecret` + `,y=2` repeated), in every
+/// sink.
+fn ordinary_tail_split(token: &str) -> Option<usize> {
+    let delims: Vec<usize> = token
+        .char_indices()
+        .filter(|(_, c)| matches!(c, ',' | '|' | '&' | ';' | '?'))
+        .map(|(at, _)| at)
+        .collect();
+    if delims.is_empty() {
+        return None;
+    }
+    // Per item: (ordinary assignment head, carries a
+    // credential segment anywhere in the item).
+    let mut items: Vec<(bool, bool)> = Vec::with_capacity(delims.len());
+    for (idx, &at) in delims.iter().enumerate() {
+        let end = delims.get(idx + 1).copied().unwrap_or(token.len());
+        let item = &token[at + 1..end];
+        let item_segs = folded_segments(item);
+        // A benign query neighbour behind a credential
+        // (`bindpw-plainsecret?y=2`, `bindpw-plainsecret?today`)
+        // restores exact like its `@` and list twins: an
+        // ordinary assignment item, or a short/prose query
+        // item, whose whole remaining tail carries no
+        // credential or passphrase segment.
+        let ordinary = item.split_once('=').is_some_and(|(name, value)| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                && !key_segment(name)
+                && !folded_segments(value).iter().any(|seg| {
+                    credential_segment(seg) || alphabetic_passphrase_follower(&[seg.clone()])
+                })
+        }) || (token[at..].starts_with('?')
+            && item_segs.len() == 1
+            && !alphabetic_passphrase_follower(&item_segs));
+        let cred_any = item_segs
+            .iter()
+            .any(|seg| credential_segment(seg) || alphabetic_passphrase_follower(&[seg.clone()]));
+        items.push((ordinary, cred_any));
+    }
+    let mut tail_cred_free = true;
+    let mut split = None;
+    for (idx, &(ordinary, cred_any)) in items.iter().enumerate().rev() {
+        tail_cred_free &= !cred_any;
+        if tail_cred_free && ordinary {
+            split = Some(delims[idx]);
+        }
+    }
+    split
+}
+
+/// Judge a gated token: a benign list tail re-attaches
+/// verbatim behind the judged credential prefix, judged
+/// once however long the tail is.
+fn shared_token(token: &str) -> String {
+    if local_shape_token(token) {
+        return shape_token_judged(token);
+    }
+    if let Some(split) = ordinary_tail_split(token) {
+        return format!("{}{}", shared_token_core(&token[..split]), &token[split..]);
+    }
+    shared_token_core(token)
+}
+
+fn shared_token_core(token: &str) -> String {
+    // The local marker is the shared marker spelling here,
+    // and supplement_token mangles it (`[redacted]]`): a
+    // marker token with no credential segment beyond the
+    // marker stands exact, one carrying material judges
+    // segment by segment.
+    if token.contains("[redacted]") {
+        let rest = token.replace("[redacted]", " ");
+        let tail = token
+            .split_once("[redacted]")
+            .map(|(_, tail)| tail)
+            .unwrap_or("");
+        if !folded_segments(&rest)
+            .iter()
+            .any(|seg| credential_segment(seg) && !exact_key_segment(seg))
+            && !folded_segments(tail)
+                .iter()
+                .any(|seg| alphabetic_tail_segment(seg))
+        {
+            return token.to_string();
+        }
+        return segment_masked(token);
+    }
+    let judged = crabby_redact::supplement::supplement_token(token)
+        .replace("[redacted]]", "[redacted]")
+        .replace("[[redacted]", "[redacted]");
+    // A partial shared judgement must not shield a
+    // credential segment it left standing
+    // (`bindpw-plainsecret,y=2,plainsecret` judged only
+    // the tail value): fall through to segment masking
+    // whenever credential material remains.
+    if judged != token
+        && !folded_segments(&judged)
+            .iter()
+            .any(|seg| credential_segment(seg) && !exact_key_segment(seg))
+    {
+        return judged;
+    }
+    segment_masked(&judged)
+}
+
+/// Mask credential segments themselves, label and benign
+/// segments exact: joiner spellings the shared token
+/// stage leaves standing (`bindpw/plainsecret`) and
+/// credential segments a partial judgement shielded.
+fn segment_masked(token: &str) -> String {
+    // An alphabetic tail masks in credential context: a
+    // marker it is glued to (`[redacted]correcthorse`,
+    // `menu=[redacted]correcthorse`), a key segment
+    // (`bindpw/correcthorse`), or a credential segment a
+    // partial judgement already masked. Ordinary joined
+    // prose never reaches here gated.
+    let alpha_context = folded_segments(token).iter().any(|seg| {
+        crabby_redact::supplement::supplement_bare_key_word(seg) || credential_segment(seg)
+    });
+    // Marker context arms only the tail behind the
+    // marker (`menu=[redacted]correcthorse`), never the
+    // label before it or the marker segment itself
+    // (`theme=[redacted]dark` stands exact).
+    let marker_at = token.find("[redacted]").map(|at| at + "[redacted]".len());
+    let mut out = String::with_capacity(token.len());
+    let mut rest = token;
+    let mut pos = 0usize;
+    while !rest.is_empty() {
+        let seg_len = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '?'))
+            .unwrap_or(rest.len());
+        let seg = &rest[..seg_len];
+        let after_marker = marker_at.is_some_and(|at| pos >= at);
+        // `?` is a segment boundary inside the run
+        // (`bindpw/plainsecret?y=2` masks the credential
+        // segment, the query neighbour stands exact),
+        // while the whole run still judges as one segment
+        // when no part does (`hunter?2`).
+        let part_mask = |part: &str| {
+            let part_folded = crabby_redact::supplement::folded_text(part);
+            !part.is_empty()
+                && ((credential_segment(&part_folded) && !exact_key_segment(&part_folded))
+                    || ((alpha_context || after_marker)
+                        && alphabetic_tail_segment(&part_folded)
+                        && !exact_key_segment(&part_folded)))
+        };
+        let parts: Vec<&str> = seg.split('?').collect();
+        let masks: Vec<bool> = parts.iter().map(|part| part_mask(part)).collect();
+        if !seg.is_empty() && !masks.iter().any(|mask| *mask) && part_mask(seg) {
+            out.push_str("[redacted]");
+        } else {
+            for (idx, part) in parts.iter().enumerate() {
+                if idx > 0 {
+                    out.push('?');
+                }
+                if masks[idx] {
+                    out.push_str("[redacted]");
+                } else {
+                    out.push_str(part);
+                }
+            }
+        }
+        rest = &rest[seg_len..];
+        pos += seg_len;
+        if let Some(delim) = rest.chars().next() {
+            out.push(delim);
+            pos += delim.len_utf8();
+            rest = &rest[delim.len_utf8()..];
+        }
+    }
+    out
+}
+
+/// URL token judged segment by segment: userinfo and
+/// query/fragment/path credential segments through the
+/// shared home, host and benign neighbours exact, a bare
+/// key path segment arming the segment behind it.
+fn shared_url_token(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut rest = token;
+    let mut in_authority = false;
+    let mut arm_next = false;
+    while !rest.is_empty() {
+        let delim_at = rest
+            .find(|c: char| matches!(c, '/' | '?' | '#' | '&' | ';' | '@'))
+            .unwrap_or(rest.len());
+        let piece = &rest[..delim_at];
+        if !piece.is_empty() {
+            if arm_next {
+                out.push_str("[redacted]");
+                arm_next = false;
+            } else if in_authority && !rest[delim_at..].starts_with('@') {
+                out.push_str(piece); // host stands exact
+            } else if gated_token(piece) || key_segment(piece) {
+                out.push_str(&shared_token(piece));
+                // A label piece (`/bindpw/today`,
+                // `/db-bindpw/today`) arms the segment
+                // behind a path separator; a completed
+                // credential compound (`/plainsecret/today`,
+                // userinfo `plainsecret@host`) does not arm
+                // its neighbour or the host.
+                if label_piece(piece) && rest[delim_at..].starts_with('/') {
+                    arm_next = true;
+                }
+            } else {
+                out.push_str(piece);
+            }
+        }
+        if delim_at >= rest.len() {
+            break;
+        }
+        let delim = rest[delim_at..].chars().next().unwrap_or('/');
+        if rest[delim_at..].starts_with("://") {
+            out.push_str("://");
+            in_authority = true;
+            rest = &rest[delim_at + 3..];
+            continue;
+        }
+        if matches!(delim, '/' | '?' | '#') {
+            in_authority = false;
+        }
+        out.push(delim);
+        rest = &rest[delim_at + delim.len_utf8()..];
+    }
+    out
+}
+
+/// Per-token judgement computed once, so a separator chain
+/// is scanned a single time however long it is: rescanning
+/// the remaining chain (and re-folding every segment) from
+/// each token was quadratic on benign hostile input
+/// (`word ,` repeated), in every sink.
+struct PieceInfo {
+    folded: String,
+    segs: Vec<String>,
+    key: bool,
+    cred_any: bool,
+    sep: bool,
+    marker: bool,
+    auth: bool,
+}
+
+fn piece_info(piece: &str) -> PieceInfo {
+    let folded = crabby_redact::supplement::folded_text(piece);
+    let segs = segments_of_folded(&folded);
+    PieceInfo {
+        key: segs
+            .iter()
+            .any(|seg| crabby_redact::supplement::supplement_bare_key_word(seg)),
+        cred_any: segs.iter().any(|seg| credential_segment(seg)),
+        sep: segs.is_empty() && !piece.contains("[redacted]"),
+        marker: folded.contains("[redacted]"),
+        auth: segs.iter().any(|seg| seg == "authorization"),
+        folded,
+        segs,
+    }
+}
+
+fn token_at(pieces: &[(bool, &str)], mut idx: usize) -> Option<usize> {
+    while idx < pieces.len() && pieces[idx].0 {
+        idx += 1;
+    }
+    (idx < pieces.len()).then_some(idx)
+}
+
+/// Judge one token (plus a credential follower it labels),
+/// appending to `out`; returns the next piece index.
+fn shared_single_token(
+    pieces: &[(bool, &str)],
+    infos: &[Option<PieceInfo>],
+    i: usize,
+    out: &mut String,
+) -> usize {
+    let piece = pieces[i].1;
+    let info = infos[i].as_ref().expect("token info");
+    // Marker / auth / decorated-key label: the follower
+    // is the credential the label was shielding.
+    let decorated_key = info.segs.len() == 1 && info.key && info.folded != info.segs[0];
+    // Bare/spaced key label (`bindpw correcthorse`,
+    // `db-bindpw: correcthorse`): the label piece arms a
+    // credential follower; a benign follower (`secret
+    // menu`, `token ring`) stands exact.
+    let bare_label = label_piece(piece)
+        || (info.segs.len() == 1 && info.key)
+        || (piece.ends_with([':', '=']) && info.key);
+    // Spaced alphabetic passphrase follower behind a
+    // shared key label, an identity label, or a label
+    // the foundation engine itself judges as a key
+    // (`apikey correcthorse`, `login correcthorse`,
+    // `api correcthorse`): judged by shared category,
+    // never a finite local label list. Benign topic
+    // followers stand by value judgement (`bindpw menu`,
+    // `token ring`, `login page`).
+    let passphrase_follower = token_at(pieces, i + 1)
+        .and_then(|next| infos[next].as_ref())
+        .is_some_and(|follower| alphabetic_passphrase_follower(&follower.segs));
+    let spaced_label = info.segs.iter().any(|seg| {
+        crabby_redact::supplement::supplement_bare_key_word(seg) || identity_label_segment(seg)
+    });
+    let foundation_label = passphrase_follower
+        && !spaced_label
+        && token_at(pieces, i + 1)
+            .and_then(|next| infos[next].as_ref())
+            .is_some_and(|follower| {
+                info.segs
+                    .last()
+                    .is_some_and(|seg| foundation_label_category(seg, &follower.segs.concat()))
+            });
+    if info.marker
+        || info.auth
+        || decorated_key
+        || bare_label
+        || (passphrase_follower && (spaced_label || foundation_label))
+    {
+        if let Some(next) = token_at(pieces, i + 1) {
+            let follower = infos[next].as_ref().expect("token info");
+            let follower_cred = follower.cred_any;
+            if info.marker {
+                // Planted/local marker cannot shield a
+                // credential follower; a benign follower
+                // stands exact (`theme=[redacted] dark`).
+                out.push_str(piece);
+                for (_, s) in &pieces[i + 1..next] {
+                    out.push_str(s);
+                }
+                if follower_cred {
+                    out.push_str("[redacted]");
+                } else {
+                    out.push_str(pieces[next].1);
+                }
+                return next + 1;
+            }
+            // Auth scheme follower (`Authorization: Bearer
+            // <cred>`): scheme stands, credential behind it
+            // masks; masking the scheme alone would leave
+            // the credential whole and shield it from the
+            // local assignment stage.
+            let scheme_follower = follower.segs.len() == 1
+                && matches!(
+                    follower.segs[0].as_str(),
+                    "basic"
+                        | "bearer"
+                        | "digest"
+                        | "negotiate"
+                        | "ntlm"
+                        | "token"
+                        | "apikey"
+                        | "hoba"
+                        | "mutual"
+                        | "oauth"
+                );
+            if info.auth && scheme_follower {
+                if let Some(after) = token_at(pieces, next + 1) {
+                    if infos[after].as_ref().is_some_and(|info| info.cred_any) {
+                        out.push_str(piece);
+                        for (_, s) in &pieces[i + 1..after] {
+                            out.push_str(s);
+                        }
+                        out.push_str("[redacted]");
+                        return after + 1;
+                    }
+                }
+                // Benign scheme follower: local stage owns
+                // the whole authorization value.
+            } else if follower_cred
+                || (info.auth
+                    && info.segs.len() >= 2
+                    && info.segs.iter().any(|seg| seg == "authorization"))
+                || (passphrase_follower && (spaced_label || foundation_label))
+            {
+                // Label stands, credential follower masks.
+                // A shared key, identity or foundation key
+                // label arms a plain alphabetic passphrase
+                // follower; a prose topic follower
+                // (`bindpw menu`, `token ring`) stands.
+                out.push_str(piece);
+                for (_, s) in &pieces[i + 1..next] {
+                    out.push_str(s);
+                }
+                out.push_str("[redacted]");
+                return next + 1;
+            }
+        }
+    }
+    if gated_folded(piece, &info.folded, &info.segs) {
+        if info.folded.contains("://") {
+            out.push_str(&shared_url_token(piece));
+        } else {
+            out.push_str(&shared_token(piece));
+        }
+    } else {
+        out.push_str(piece);
+    }
+    i + 1
+}
+
+/// Gated shared supplement pass over free text, token by
+/// token, preserving whitespace and benign neighbours
+/// exact. Spaced label / marker / scheme / separator
+/// chains judge as one span; everything else is left to
+/// the local stage. Bounded by the callers' scan windows
+/// (the 8192-char shape scan bound).
+/// Each token is folded once and each separator chain is
+/// scanned once, so benign and credential-tailed chain
+/// floods are linear in the window.
+fn shared_supplement_pass(input: &str) -> String {
+    // Pieces: (is_whitespace, slice).
+    let mut pieces: Vec<(bool, &str)> = Vec::new();
+    let mut rest = input;
+    while !rest.is_empty() {
+        let ws = rest.len() - rest.trim_start_matches(|c: char| c.is_whitespace()).len();
+        if ws > 0 {
+            pieces.push((true, &rest[..ws]));
+            rest = &rest[ws..];
+            continue;
+        }
+        let tok = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+        pieces.push((false, &rest[..tok]));
+        rest = &rest[tok..];
+    }
+    let infos: Vec<Option<PieceInfo>> = pieces
+        .iter()
+        .map(|(is_ws, piece)| (!is_ws).then(|| piece_info(piece)))
+        .collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < pieces.len() {
+        let (is_ws, piece) = pieces[i];
+        if is_ws {
+            out.push_str(piece);
+            i += 1;
+            continue;
+        }
+        // Separator chain: seg (sep seg)+ with a key or
+        // credential segment (`colleague , plainsecret`,
+        // `colleague \ menu \ hunter2`, `password # x`).
+        // The maximal chain is scanned exactly once; a
+        // gated chain judges as one span, an ungated or
+        // auth-led chain is then processed token by token
+        // inside the same single pass, never rescanned
+        // from the next token.
+        if let Some(sep_idx) = token_at(&pieces, i + 1) {
+            if infos[sep_idx].as_ref().is_some_and(|info| info.sep) {
+                let first = infos[i].as_ref().expect("token info");
+                let mut end = i;
+                let mut gated = first.key || first.cred_any;
+                let mut chain_tokens = 1usize;
+                let mut cursor = sep_idx;
+                loop {
+                    let Some(next) = token_at(&pieces, cursor + 1) else {
+                        break;
+                    };
+                    if infos[next].as_ref().is_some_and(|info| info.sep) {
+                        cursor = next;
+                        continue;
+                    }
+                    let info = infos[next].as_ref().expect("token info");
+                    gated |= info.key || info.cred_any;
+                    end = next;
+                    chain_tokens += 1;
+                    match token_at(&pieces, next + 1) {
+                        Some(after) if infos[after].as_ref().is_some_and(|info| info.sep) => {
+                            cursor = after;
+                        }
+                        _ => break,
+                    }
+                }
+                if end > i && chain_tokens >= 2 {
+                    if gated && !first.auth {
+                        // A label at the chain tail
+                        // (`colleague , password! hunter2`)
+                        // arms its follower: include a
+                        // credential follower in the span.
+                        let last = infos[end].as_ref().expect("token info");
+                        let decorated_key =
+                            last.segs.len() == 1 && last.key && last.folded != last.segs[0];
+                        if last.marker || last.auth || decorated_key {
+                            if let Some(next) = token_at(&pieces, end + 1) {
+                                if infos[next]
+                                    .as_ref()
+                                    .is_some_and(|follower| follower.cred_any)
+                                {
+                                    end = next;
+                                }
+                            }
+                        }
+                        let span: String = pieces[i..=end].iter().map(|(_, s)| *s).collect();
+                        out.push_str(&crabby_redact::supplement::supplement_redact(&span));
+                        i = end + 1;
+                        continue;
+                    }
+                    let mut idx = i;
+                    while idx <= end {
+                        if pieces[idx].0 {
+                            out.push_str(pieces[idx].1);
+                            idx += 1;
+                        } else {
+                            idx = shared_single_token(&pieces, &infos, idx, &mut out);
+                        }
+                    }
+                    i = idx;
+                    continue;
+                }
+            }
+        }
+        i = shared_single_token(&pieces, &infos, i, &mut out);
+    }
+    out
+}
+
 /// Mask secret-shaped tokens (MAC/UUID/long-hex/known token
 /// prefixes/long mixed tokens/JWTs/secret assignments) wherever
 /// they appear, even under a benign property key or in a peer
@@ -1308,6 +2245,18 @@ pub(crate) fn redact_secret_shapes(field: &str) -> String {
     if field.chars().take(8193).count() > 8192 {
         return "[redacted]".into();
     }
+    // Shared supplement judgement first (gated, benign
+    // neighbours exact), then the local shape stage, so a
+    // local marker can never shield a tail the shared home
+    // would have armed. This is the single choke point:
+    // FieldRedactor::redact ends here and bare-text sinks
+    // call here directly, so display, export, audit and
+    // search sinks all judge alike.
+    let shared = shared_supplement_pass(field);
+    redact_secret_shapes_local(&shared)
+}
+
+fn redact_secret_shapes_local(field: &str) -> String {
     let bytes = field.as_bytes();
     let mut ranges: Vec<(usize, usize)> = secret_assignment_ranges(field);
     ranges.extend(jwt_ranges(field));
@@ -2621,5 +3570,268 @@ mod reapply_tests {
         assert!(!r.redact("456 hub").contains("456"));
         // Split respelling still folds.
         assert!(!r.redact("hub SEC RET-123 456 here").contains("RET"));
+    }
+}
+
+#[cfg(test)]
+mod supplement_tests {
+    use super::*;
+
+    #[test]
+    fn supplement_union_joined_marker_auth_url_arm() {
+        for (input, leaked) in [
+            ("bindpw=plainsecret", "plainsecret"),
+            ("bindpw: plainsecret", "plainsecret"),
+            ("bindpw correcthorse", "correcthorse"),
+            ("db-bindpw: correcthorse", "correcthorse"),
+            ("oauthcode=plainsecret", "plainsecret"),
+            ("colleague#plainsecret", "plainsecret"),
+            ("colleague/plainsecret", "plainsecret"),
+            ("bindpw/plainsecret", "plainsecret"),
+            ("bindpw@plainsecret", "plainsecret"),
+            ("colleague@plainsecret", "plainsecret"),
+            ("/bindpw/plainsecret", "plainsecret"),
+            ("/bindpw/today", "today"),
+            ("menu=[redacted] plainsecret", "plainsecret"),
+            ("[redacted] plainsecret", "plainsecret"),
+            ("colleague , plainsecret", "plainsecret"),
+            ("colleague \\ menu \\ hunter2", "hunter2"),
+            ("password! hunter2", "hunter2"),
+            ("{password} hunter2", "hunter2"),
+            ("--authorization=Custom-123 plainsecret", "plainsecret"),
+            ("Authorization:Custom-123 plainsecret", "plainsecret"),
+            ("Authorization: Bearer bearervalue1 end", "bearervalue1"),
+            ("https://menu-plainsecret@host/x", "plainsecret"),
+            ("https://host/x?bindpw=plainsecret&page=2", "plainsecret"),
+            ("bindpw-plainsecret,y=2", "plainsecret"),
+            ("bindpw&equals;plainsecret", "plainsecret"),
+        ] {
+            let out = redact_secret_shapes(input);
+            assert!(!out.contains(leaked), "{input} -> {out}");
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
+            assert!(!out.contains("[redacted]]"), "{input} -> {out}");
+        }
+        // Benign list/query neighbours restore exact.
+        assert!(redact_secret_shapes("bindpw-plainsecret,y=2").ends_with(",y=2"));
+        assert!(
+            redact_secret_shapes("https://host/x?bindpw=plainsecret&page=2").ends_with("&page=2")
+        );
+        assert_eq!(
+            redact_secret_shapes("Authorization: Bearer bearervalue1 end"),
+            "Authorization: Bearer [redacted] end"
+        );
+    }
+
+    #[test]
+    fn supplement_benign_neighbours_exact() {
+        for input in [
+            "monkey=banana",
+            "secret-menu",
+            "password-reset",
+            "token-ring",
+            "api/foo/bar",
+            "fish & chips",
+            "/home/user/today",
+            "/var/log/app2024.log",
+            "user@example.com",
+            "user2024@example.com",
+            "password@example.com",
+            "theme=[redacted] dark",
+            "[redacted] menu",
+            "bindpw menu",
+            "token count is secret",
+            "colleague , today",
+            "https://host/menu/today",
+            "win:USB\\VID_05AC\\[redacted]",
+            "Hub",
+            "Port 1",
+        ] {
+            assert_eq!(redact_secret_shapes(input), input, "{input}");
+        }
+    }
+
+    #[test]
+    fn supplement_benign_conflicts_flagged_armed() {
+        // Documented fail-closed conflicts: digit-bearing
+        // chain segment and generic assignment carrying a
+        // credential tail arm; bare-key path segment arms
+        // its neighbour (pinned above).
+        for input in ["colleague\\menu\\report2024", "menu=hunter2"] {
+            let out = redact_secret_shapes(input);
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
+        }
+    }
+
+    #[test]
+    fn supplement2_shared_category_benign_pinned() {
+        // Spaced alphabetic passphrase follower arms behind
+        // every shared key, identity and foundation key
+        // label category, not a finite local label list.
+        for label in [
+            "bindpw",
+            "session",
+            "apikey",
+            "passphrase",
+            "privatekey",
+            "credential",
+            "auth",
+            "login",
+            "username",
+            "totp",
+            "password",
+            "token",
+            "secret",
+            "user",
+            "account",
+            "email",
+            "userid",
+            "loginname",
+            "accountname",
+            "emailaddress",
+            "db-login",
+            "user-name",
+            "api",
+            "private",
+            "refresh",
+            "code",
+            "clientid",
+            "mfa",
+            "twofactor",
+        ] {
+            let input = format!("{label} correcthorse");
+            let out = redact_secret_shapes(&input);
+            assert!(!out.contains("correcthorse"), "{input} -> {out}");
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
+            assert!(out.starts_with(label), "{input} -> {out}");
+        }
+        // Compound passphrase follower, same category.
+        for input in [
+            "login correct-horse",
+            "bindpw correct-horse",
+            "apikey correct-horse",
+            "login banana",
+        ] {
+            let out = redact_secret_shapes(input);
+            assert!(
+                !out.contains("correct") && !out.contains("banana"),
+                "{input} -> {out}"
+            );
+        }
+        // Alphabetic tail in @-joined and marker-glued
+        // forms arms like its digit/plainsecret twins.
+        for (input, leaked) in [
+            ("colleague@correcthorse", "correcthorse"),
+            ("bindpw@correcthorse", "correcthorse"),
+            ("menu@correcthorse", "correcthorse"),
+            ("colleague@banana", "banana"),
+            ("colleague@correct-horse", "correct"),
+            ("bindpw/correcthorse", "correcthorse"),
+            ("colleague#correcthorse", "correcthorse"),
+            ("[redacted]correcthorse", "correcthorse"),
+            ("menu=[redacted]correcthorse", "correcthorse"),
+            ("[redacted]banana", "banana"),
+        ] {
+            let out = redact_secret_shapes(input);
+            assert!(!out.contains(leaked), "{input} -> {out}");
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
+        }
+        assert_eq!(
+            redact_secret_shapes("menu=[redacted]correcthorse"),
+            "menu=[redacted][redacted]"
+        );
+        assert_eq!(
+            redact_secret_shapes("colleague@correcthorse"),
+            "colleague@[redacted]"
+        );
+        assert_eq!(
+            redact_secret_shapes("login correcthorse"),
+            "login [redacted]"
+        );
+        // Benign query neighbour restores exact, like its
+        // @ and list twins.
+        assert_eq!(
+            redact_secret_shapes("bindpw-plainsecret?y=2"),
+            "bindpw-[redacted]?y=2"
+        );
+        assert_eq!(
+            redact_secret_shapes("bindpw@plainsecret?y=2"),
+            "bindpw@[redacted]?y=2"
+        );
+        assert!(
+            redact_secret_shapes("bindpw-plainsecret?today").ends_with("?today"),
+            "query neighbour lost"
+        );
+        assert!(
+            redact_secret_shapes("colleague-plainsecret?y=2").ends_with("?y=2"),
+            "query neighbour lost"
+        );
+        // Benign neighbours exact: prose topic followers,
+        // valid emails, ordinary labels and paths.
+        for input in [
+            "bindpw menu",
+            "token ring",
+            "token count is secret",
+            "password today",
+            "login menu",
+            "username menu",
+            "login page",
+            "username field",
+            "account settings",
+            "auth failed",
+            "device correcthorse",
+            "colleague correcthorse",
+            "user@example.com",
+            "password@example.com",
+            "colleague@correcthorse.com",
+            "menu@today.com",
+            "[redacted]menu",
+            "theme=[redacted]dark",
+            "monkey=banana",
+            "secret-menu",
+            "/home/user/today",
+            "https://host/menu/today",
+        ] {
+            assert_eq!(redact_secret_shapes(input), input, "{input}");
+        }
+        // Documented fail-closed conflicts: an identity
+        // label's ordinary noun follower and an alphabetic
+        // tail in @/marker position arm.
+        for input in ["email address", "colleague@today", "[redacted]today"] {
+            let out = redact_secret_shapes(input);
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
+        }
+    }
+
+    #[test]
+    fn supplement_floods_linear_bounded() {
+        let start = std::time::Instant::now();
+        let benign = "word , ".repeat(1100);
+        let out = redact_secret_shapes(&benign);
+        assert_eq!(out, benign);
+        let tailed = format!("{}plainsecret", "word , ".repeat(800));
+        let out = redact_secret_shapes(&tailed);
+        assert!(!out.contains("plainsecret"), "tail leaked");
+        let list = format!("bindpw-plainsecret{}", ",y=2".repeat(1600));
+        let out = redact_secret_shapes(&list);
+        assert!(!out.contains("plainsecret"), "list tail leaked");
+        assert!(out.ends_with(",y=2"), "benign neighbour lost");
+        let marker = "[redacted] ".repeat(700);
+        let out = redact_secret_shapes(&marker);
+        assert!(!out.contains("[redacted]]"), "marker mangled");
+        let spaced = "login correcthorse ".repeat(400);
+        let out = redact_secret_shapes(&spaced);
+        assert!(!out.contains("correcthorse"), "spaced tail leaked");
+        let at_tail = "colleague@correcthorse ".repeat(400);
+        let out = redact_secret_shapes(&at_tail);
+        assert!(!out.contains("correcthorse"), "@ tail leaked");
+        let query = format!("bindpw-plainsecret?y=2{}", "&y=2".repeat(1600));
+        let out = redact_secret_shapes(&query);
+        assert!(!out.contains("plainsecret"), "query tail leaked");
+        assert!(out.ends_with("&y=2"), "query neighbour lost");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "floods not linear: {:?}",
+            start.elapsed()
+        );
     }
 }

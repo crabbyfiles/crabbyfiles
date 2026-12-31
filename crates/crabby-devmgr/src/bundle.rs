@@ -1107,3 +1107,61 @@ mod depth_audit_tests {
         assert_eq!(Locale::parse(&"f".repeat(100)), None);
     }
 }
+
+#[cfg(test)]
+mod supplement_tests {
+    use super::*;
+
+    #[test]
+    fn supplement_sink_parity_export_a11y_display() {
+        let mut d = Device {
+            id: "usb:1".into(),
+            name: "Hub".into(),
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: Some("Acme".into()),
+            driver: None,
+            bus: "usb".into(),
+            location: "Port 1".into(),
+            sysfs_path: None,
+            properties: vec![],
+        };
+        d.name = "bindpw=plainsecret".into();
+        d.manufacturer = Some("Acme".into());
+        d.location = "Port 1".into();
+        for out in [
+            export_csv(std::slice::from_ref(&d)),
+            export_text(std::slice::from_ref(&d)),
+            redacted_display_field(&d, &d.name),
+            announcement(&d, Locale::En),
+        ] {
+            assert!(!out.contains("plainsecret"), "{out}");
+            assert!(out.contains("[redacted]"), "{out}");
+        }
+        let tree = accessibility_tree(std::slice::from_ref(&d), None, None, Locale::En);
+        assert!(
+            tree.iter().all(|n| !n.label.contains("plainsecret")),
+            "{tree:?}"
+        );
+        // Benign device fields stand exact in every sink.
+        let mut benign = Device {
+            id: "usb:1".into(),
+            name: "Hub".into(),
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: Some("Acme".into()),
+            driver: None,
+            bus: "usb".into(),
+            location: "Port 1".into(),
+            sysfs_path: None,
+            properties: vec![],
+        };
+        benign.name = "secret-menu hub".into();
+        benign.location = "Port 1".into();
+        assert!(export_csv(std::slice::from_ref(&benign)).contains("secret-menu hub"));
+        assert_eq!(
+            redacted_display_field(&benign, &benign.name),
+            "secret-menu hub"
+        );
+    }
+}
