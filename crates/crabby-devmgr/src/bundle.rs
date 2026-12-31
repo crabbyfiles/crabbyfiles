@@ -1107,3 +1107,188 @@ mod depth_audit_tests {
         assert_eq!(Locale::parse(&"f".repeat(100)), None);
     }
 }
+
+#[cfg(test)]
+mod supplement_tests {
+    use super::*;
+
+    #[test]
+    fn supplement_sink_parity_export_a11y_display() {
+        let mut d = Device {
+            id: "usb:1".into(),
+            name: "Hub".into(),
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: Some("Acme".into()),
+            driver: None,
+            bus: "usb".into(),
+            location: "Port 1".into(),
+            sysfs_path: None,
+            properties: vec![],
+        };
+        d.name = "bindpw=plainsecret".into();
+        d.manufacturer = Some("Acme".into());
+        d.location = "Port 1".into();
+        for out in [
+            export_csv(std::slice::from_ref(&d)),
+            export_text(std::slice::from_ref(&d)),
+            redacted_display_field(&d, &d.name),
+            announcement(&d, Locale::En),
+        ] {
+            assert!(!out.contains("plainsecret"), "{out}");
+            assert!(out.contains("[redacted]"), "{out}");
+        }
+        let tree = accessibility_tree(std::slice::from_ref(&d), None, None, Locale::En);
+        assert!(
+            tree.iter().all(|n| !n.label.contains("plainsecret")),
+            "{tree:?}"
+        );
+        // Benign device fields stand exact in every sink.
+        let mut benign = Device {
+            id: "usb:1".into(),
+            name: "Hub".into(),
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: Some("Acme".into()),
+            driver: None,
+            bus: "usb".into(),
+            location: "Port 1".into(),
+            sysfs_path: None,
+            properties: vec![],
+        };
+        benign.name = "secret-menu hub".into();
+        benign.location = "Port 1".into();
+        assert!(export_csv(std::slice::from_ref(&benign)).contains("secret-menu hub"));
+        assert_eq!(
+            redacted_display_field(&benign, &benign.name),
+            "secret-menu hub"
+        );
+        // Supplement2 classes judge alike in every sink:
+        // spaced identity label, @-joined and marker-glued
+        // alphabetic tails, query neighbour restored.
+        for (name, leaked) in [
+            ("login correcthorse", "correcthorse"),
+            ("colleague@correcthorse", "correcthorse"),
+            ("[redacted]correcthorse", "correcthorse"),
+            ("bindpw-plainsecret?y=2", "plainsecret"),
+        ] {
+            d.name = name.into();
+            for out in [
+                export_csv(std::slice::from_ref(&d)),
+                export_text(std::slice::from_ref(&d)),
+                redacted_display_field(&d, &d.name),
+                announcement(&d, Locale::En),
+            ] {
+                assert!(!out.contains(leaked), "{name} -> {out}");
+                assert!(out.contains("[redacted]"), "{name} -> {out}");
+            }
+            let tree = accessibility_tree(std::slice::from_ref(&d), None, None, Locale::En);
+            assert!(
+                tree.iter().all(|n| !n.label.contains(leaked)),
+                "{name} -> {tree:?}"
+            );
+        }
+        d.name = "bindpw-plainsecret?y=2".into();
+        assert!(redacted_display_field(&d, &d.name).ends_with("?y=2"));
+        // Benign neighbours exact in display/export.
+        for name in ["bindpw menu", "token ring", "user@example.com"] {
+            benign.name = name.into();
+            assert_eq!(redacted_display_field(&benign, &benign.name), name);
+            assert!(export_csv(std::slice::from_ref(&benign)).contains(name));
+        }
+        // Supplement3 classes judge alike in every sink:
+        // encoded/fullwidth/entity joiner alphabetic
+        // tails and identity assignment/colon forms mask
+        // in display, display_name, bundle CSV+text,
+        // device JSON, announcement, accessibility and
+        // inventory CSV+JSON; benign encoded email and
+        // identity topic neighbours stand exact.
+        for name in [
+            "colleague%40correcthorse",
+            "colleague＠correcthorse",
+            "colleague&#64;correcthorse",
+            "colleague&commat;correcthorse",
+            "colleague%2Dcorrecthorse",
+            "colleague－correcthorse",
+            "login=correcthorse",
+            "login = correcthorse",
+            "login:correcthorse",
+            "username=correcthorse",
+            "username = correcthorse",
+            "username:correcthorse",
+        ] {
+            d.name = name.into();
+            for out in [
+                export_csv(std::slice::from_ref(&d)),
+                export_text(std::slice::from_ref(&d)),
+                redacted_display_field(&d, &d.name),
+                d.display_name(),
+                crate::device_to_json(&d),
+                announcement(&d, Locale::En),
+                crate::inventory::export_inventory_csv(std::slice::from_ref(&d)),
+                crate::inventory::export_inventory_json(std::slice::from_ref(&d)),
+            ] {
+                assert!(!out.contains("correcthorse"), "{name} -> {out}");
+                assert!(out.contains("[redacted]"), "{name} -> {out}");
+            }
+            let tree = accessibility_tree(std::slice::from_ref(&d), None, None, Locale::En);
+            assert!(
+                tree.iter().all(|n| !n.label.contains("correcthorse")),
+                "{name} -> {tree:?}"
+            );
+        }
+        // Supplement5 classes judge alike in every
+        // sink: spaced unterminated legacy-entity
+        // joiner, glued digit-bearing tail and
+        // person-role identity label mask in display,
+        // export, announcement and accessibility;
+        // benign twins stand exact.
+        for (name, leaked) in [
+            ("colleague&commat correcthorse", "correcthorse"),
+            ("login&equals correcthorse", "correcthorse"),
+            ("passwordhunter2", "hunter2"),
+            ("password123456", "123456"),
+            ("operator=correcthorse", "correcthorse"),
+            ("owner correcthorse", "correcthorse"),
+        ] {
+            d.name = name.into();
+            for out in [
+                export_csv(std::slice::from_ref(&d)),
+                export_text(std::slice::from_ref(&d)),
+                redacted_display_field(&d, &d.name),
+                announcement(&d, Locale::En),
+            ] {
+                assert!(!out.contains(leaked), "{name} -> {out}");
+                assert!(out.contains("[redacted]"), "{name} -> {out}");
+            }
+            let tree = accessibility_tree(std::slice::from_ref(&d), None, None, Locale::En);
+            assert!(
+                tree.iter().all(|n| !n.label.contains(leaked)),
+                "{name} -> {tree:?}"
+            );
+        }
+        for name in [
+            "user%40example.com",
+            "user＠example.com",
+            "username=menu",
+            "secret%2Dmenu",
+            "colleague&commat menu",
+            "operator=menu",
+            "password2024",
+        ] {
+            benign.name = name.into();
+            assert_eq!(redacted_display_field(&benign, &benign.name), name);
+            assert_eq!(benign.display_name(), name);
+            assert!(export_csv(std::slice::from_ref(&benign)).contains(name));
+            assert!(crate::device_to_json(&benign).contains(name));
+            assert!(
+                crate::inventory::export_inventory_csv(std::slice::from_ref(&benign))
+                    .contains(name)
+            );
+            assert!(
+                crate::inventory::export_inventory_json(std::slice::from_ref(&benign))
+                    .contains(name)
+            );
+        }
+    }
+}
