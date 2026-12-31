@@ -2746,6 +2746,17 @@ pub fn is_sensitive_property(key: &str) -> bool {
         "pin",
         "psk",
         "otp",
+        // Shared supplement union keys: a property naming
+        // one of these carries credential material whole,
+        // like the joined/spaced forms the shared pass arms.
+        "bindpw",
+        "oauthcode",
+        "authenticate",
+        "mnemonic",
+        "sessionid",
+        "cookie",
+        "csrf",
+        "jwt",
     ];
     let mut norm = String::new(); // capped; exact-match forms only
     let mut flat_tail = String::new();
@@ -2777,7 +2788,7 @@ pub fn is_sensitive_property(key: &str) -> bool {
     }
     let norm = norm.trim();
     // Exact forms only when the whole key fit the norm cap.
-    flat_len <= 64
+    if flat_len <= 64
         && matches!(
             norm,
             "address"
@@ -2804,7 +2815,34 @@ pub fn is_sensitive_property(key: &str) -> bool {
                 | "pin"
                 | "psk"
                 | "iqn"
+                | "cred"
+                | "seed"
+                | "sid"
+                | "oauth code"
         )
+    {
+        return true;
+    }
+    // Shared label category, judged on the whole
+    // concatenated key (`login`, `user name`, `auth`,
+    // `api`, `code`, `mfa`, `client id`, `session`):
+    // a property key in supplement-key, identity or
+    // foundation-key category carries its value whole,
+    // exactly where the spaced/joined free-text form
+    // arms its follower, so every sink agrees. Ordinary
+    // metadata keys stand (`PCI address`, `Product
+    // name`, `Driver version`, `Vendor ID`).
+    if flat_len <= 32 {
+        let flat: String = norm.chars().filter(|c| *c != ' ').collect();
+        if !flat.is_empty()
+            && (crabby_redact::supplement::supplement_bare_key_word(&flat)
+                || crate::inventory::identity_label_segment(&flat)
+                || crate::inventory::foundation_label_category(&flat, "correcthorse"))
+        {
+            return true;
+        }
+    }
+    false
 }
 pub fn device_to_json(d: &Device) -> String {
     device_to_json_redacted(d, &device_redactor(d))
@@ -5630,5 +5668,86 @@ mod reapply_tests {
         std::os::unix::fs::symlink(&not_driver, devdir.join("driver")).unwrap();
         assert_eq!(driver_of(&sys, &devdir), None);
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod supplement_tests {
+    use super::*;
+
+    #[test]
+    fn supplement_union_property_keys_sensitive_benign_pinned() {
+        for key in [
+            "bindpw",
+            "Bind PW",
+            "oauthcode",
+            "OAuth Code",
+            "authenticate",
+            "mnemonic phrase",
+            "sessionid",
+            "cookie",
+            "csrf",
+            "jwt",
+            "cred",
+            "seed",
+            "sid",
+        ] {
+            assert!(is_sensitive_property(key), "{key:?}");
+        }
+        // Shared label category property keys: identity
+        // and foundation-key labels carry their value
+        // whole, like their spaced/joined free-text
+        // forms arm a passphrase follower.
+        for key in [
+            "login",
+            "username",
+            "user name",
+            "user",
+            "account",
+            "email",
+            "auth",
+            "api",
+            "code",
+            "mfa",
+            "clientid",
+            "client id",
+            "private",
+            "refresh",
+            "session",
+            "totp",
+            "apikey",
+        ] {
+            assert!(is_sensitive_property(key), "{key:?}");
+        }
+        for key in [
+            "PCI address",
+            "Driver version",
+            "Link state",
+            "Vendor",
+            "Vendor ID",
+            "Product name",
+            "Adapter name",
+            "name",
+            "host",
+            "theme",
+        ] {
+            assert!(!is_sensitive_property(key), "{key:?}");
+        }
+        // Union-key property value masks whole in JSON export.
+        let mut d = Device {
+            id: "usb:1".into(),
+            name: "Hub".into(),
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: Some("Acme".into()),
+            driver: None,
+            bus: "usb".into(),
+            location: "Port 1".into(),
+            sysfs_path: None,
+            properties: vec![],
+        };
+        d.properties = vec![("bindpw".into(), "plainsecret".into())];
+        let json = device_to_json(&d);
+        assert!(!json.contains("plainsecret"), "{json}");
     }
 }
