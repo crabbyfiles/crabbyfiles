@@ -50,6 +50,7 @@ members = [
     "crates/crabby-redact",
     "crates/crabby-widgets",
     "crates/crabby-nearby-jni",
+    "crates/crabby-browser-jni",
     "crates/crabby-compat",
     "crates/crabby-office",
 ]
@@ -72,3 +73,13 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Android JNI engine: panic must unwind so the catch_unwind
+# boundary in crabby-browser-jni can turn a parser panic on
+# hostile/real-world HTML into a null return instead of
+# aborting the whole app process ("keeps stopping" on device).
+# Desktop release keeps panic=abort; only the JNI .so build
+# (android/browser/build-rust.sh) uses this profile.
+[profile.android-jni]
+inherits = "release"
+panic = "unwind"

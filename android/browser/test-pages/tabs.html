@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Test: Tabs (SPA)</title>
+<style>
+  body { font-family: sans-serif; margin: 16px; background: #ffffff; color: #111111; }
+  h1 { font-size: 36px; }
+  .expected { font-size: 20px; background: #eef3ff; padding: 12px; }
+  .tabbar button { width: 32%; min-height: 100px; font-size: 28px; margin: 16px 0;
+                   background: #dddddd; color: #111111; border: 0; }
+  .tabbar button.active { background: #1450c8; color: #ffffff; font-weight: bold; }
+  .panel { display: none; font-size: 44px; font-weight: bold; text-align: center;
+           padding: 48px 8px; margin: 16px 0; }
+  .panel.active { display: block; }
+  #panel-1 { background: #ffe9a8; }
+  #panel-2 { background: #b8e6c3; }
+  #panel-3 { background: #f3c2d8; }
+  .pass { font-size: 40px; font-weight: bold; color: #0a7a1e; text-align: center; min-height: 56px; }
+</style>
+</head>
+<body>
+<h1>Test: Tabs (SPA)</h1>
+<p class="expected">Expected: tap TAB 2 or TAB 3. Only that panel shows, the
+tapped tab turns blue, and the page does not navigate or reload. The green
+PASS marker appears once a non-first tab is selected.</p>
+<div class="tabbar">
+  <button id="tab-btn-1" class="active" type="button">TAB 1</button>
+  <button id="tab-btn-2" type="button">TAB 2</button>
+  <button id="tab-btn-3" type="button">TAB 3</button>
+</div>
+<div class="panel active" id="panel-1">PANEL ONE</div>
+<div class="panel" id="panel-2">PANEL TWO</div>
+<div class="panel" id="panel-3">PANEL THREE</div>
+<div class="pass" id="pass"></div>
+<script>
+(function () {
+  var passEl = document.getElementById('pass');
+  function select(n) {
+    for (var i = 1; i <= 3; i++) {
+      var btn = document.getElementById('tab-btn-' + i);
+      var panel = document.getElementById('panel-' + i);
+      if (i === n) {
+        btn.classList.add('active');
+        panel.classList.add('active');
+      } else {
+        btn.classList.remove('active');
+        panel.classList.remove('active');
+      }
+    }
+    if (n !== 1) {
+      passEl.textContent = 'PASS-TABS panel=' + n;
+    }
+  }
+  document.getElementById('tab-btn-1').addEventListener('click', function () { select(1); });
+  document.getElementById('tab-btn-2').addEventListener('click', function () { select(2); });
+  document.getElementById('tab-btn-3').addEventListener('click', function () { select(3); });
+})();
+</script>
+</body>
+</html>

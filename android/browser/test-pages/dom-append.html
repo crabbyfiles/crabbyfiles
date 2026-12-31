@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Test: DOM Append</title>
+<style>
+  body { font-family: sans-serif; margin: 16px; background: #ffffff; color: #111111; }
+  h1 { font-size: 36px; }
+  .expected { font-size: 20px; background: #eef3ff; padding: 12px; }
+  button { display: block; width: 100%; min-height: 110px; font-size: 32px;
+           margin: 20px 0; background: #1450c8; color: #ffffff; border: 0; }
+  ul { font-size: 34px; }
+  li { margin: 10px 0; }
+  .pass { font-size: 40px; font-weight: bold; color: #0a7a1e; text-align: center; min-height: 56px; }
+</style>
+</head>
+<body>
+<h1>Test: DOM Append</h1>
+<p class="expected">Expected: tap the big button. Each tap appends one new
+numbered item to the list below (createElement + appendChild). After 3 items
+the green PASS marker appears.</p>
+<button id="tap-btn" type="button">TAP TO APPEND ITEM</button>
+<ul id="items"></ul>
+<div class="pass" id="pass"></div>
+<script>
+(function () {
+  var n = 0;
+  var list = document.getElementById('items');
+  var passEl = document.getElementById('pass');
+  document.getElementById('tap-btn').addEventListener('click', function () {
+    n = n + 1;
+    var li = document.createElement('li');
+    li.textContent = 'Appended item ' + n;
+    list.appendChild(li);
+    if (n >= 3) {
+      passEl.textContent = 'PASS-DOM-APPEND items=' + n;
+    }
+  });
+})();
+</script>
+</body>
+</html>

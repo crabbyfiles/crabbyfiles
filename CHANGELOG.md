@@ -6,6 +6,131 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Browser Android: rendered mode (CBDL1 engine + Canvas shell)
+
+AI-assisted. No new dependencies, no WebView/Servo/Boa.
+
+- New JNI entry `nativeDisplayList`: CBJS1 envelope (same
+  page/script inputs as the reader) plus viewport width /
+  DPR / dark trailer returns a CBDL1 display list
+  (Rect/Text/ImageUrl/ImageBytes/LinkRegion/Clip ops) for
+  the Kotlin shell to paint on Canvas, or null to fall back
+  to reader mode. Pipeline: response security headers,
+  external stylesheets through the engine's guarded
+  subresource fetch (8 s deadline), bounded mobile JS,
+  then desktop-engine layout (CSS cascade incl.
+  external/inline/inline-style, block/inline/flex/grid/
+  table, wrapping, link regions) converted to ops inside
+  the shell parser's caps. Survey, approximations (font
+  metrics, image intrinsic size, fixed positioning,
+  controls painted not interactive) and gaps:
+  `crates/crabby-browser-jni/RENDERING.md`.
+- `Paint::Image` now carries the resolved image URL so
+  shells that fetch/decode images themselves can; desktop
+  paint is unchanged.
+- `<center>`/`<caption>` are block boxes in the UA style
+  (center also centers), so legacy table layouts wrapped
+  in `<center>` (Hacker News) lay out as tables instead of
+  flattening into inline text.
+- Fixture tests: example/HN/Wikipedia-like pages, CSS
+  selector/cascade subset, JS DOM mutation, data: images,
+  controls, dark mode + media queries, caps/hostile input.
+  Razr proof (0.4.0, versionCode 7): home, example.com,
+  Wikipedia Rust, Hacker News (scroll + link tap to
+  /newest), GitHub repo, crabbyfiles.com and a local
+  colors/boxes test page all paint in rendered mode, no
+  crashes/ANRs in logcat. Partial: JS-heavy apps, nav
+  layout/spacing overlaps, controls painted not
+  interactive, fixed positioning and image intrinsic
+  size approximated (RENDERING.md).
+- Layout fidelity pass (Rust only, CBDL1 format unchanged):
+  Roboto-accurate text measurement (+1.5% safety, exact
+  0.6em monospace, serif 1.03×) and text-run coalescing
+  that keeps wide gaps at exact layout positions; auto
+  table layout (content-sized columns, colspan/rowspan,
+  cellpadding/cellspacing, presentational widths, legacy
+  centering) instead of equal columns; flex/grid items
+  forced to their allocation with min-content shrink
+  floors and `display:none` excluded from intrinsic
+  sizing; percentage image widths with attribute aspect
+  ratio; overlong words break instead of overlapping;
+  fixed positioning resolved against the nominal viewport
+  height; `font-size` em/% resolve against the parent size
+  (author `h1{font-size:1.5em}` was compounding on the UA
+  heading size). Fixture tests per gap (HN table, Wikipedia nav,
+  example.com heading/link, image sizing, long-word/mono,
+  coalescing, fixed bars).
+- Live page session (Android 0.5.0, versionCode 8): the
+  engine keeps the DOM/JS runtime alive between
+  interactions (`nativeSessionLoad/Render/Click/Dispatch/
+  SetInput/Tick/Close`, CBSS1 header + CBDL1 v1 tail).
+  Taps dispatch click by document coordinates and repaint;
+  link clicks not `preventDefault`-ed return `hit_href`
+  for shell navigation through link policy; text focus
+  opens the keyboard, typing syncs via debounced
+  set-input, Enter/blur commit; timers tick while the
+  page is visible. Fallback session -> one-shot display
+  list -> reader, absent symbols caught. Local JS/UI
+  test pages + device proof harness under
+  `android/browser/test-pages/` and `android/browser/proof/`.
+  Gaps: no fixed/sticky layer, no select picker in
+  session mode, `focus_kind` does not distinguish
+  password/email/tel/number, JS-heavy apps still partial.
+  Device proof for 0.5.0 is still owed (test device was
+  unreachable during integration; host tests + APK build
+  are recorded on the PR).
+
+- New Android shell rendering surface: custom `PageView`
+  paints a display list on Canvas (rects, real-font text
+  runs, inline + URL images, link hit regions), touch
+  scrolling with fling, link tap/long-press hit-testing,
+  viewport-width/DPR handling, image fetch/decode/memory
+  cache under the existing redirect/LAN/cleartext policy
+  (mixed-content images refused). Reader mode stays as the
+  fallback and a menu toggle.
+- CBDL1 display-list protocol documented in
+  `android/browser/DISPLAY_LIST.md`; shell parser is
+  fail-closed with caps. A labelled in-app fixture
+  (menu → Rendering demo) also exercises paint/scroll/tap.
+- `android/browser/build-debug-apk.sh`: manual APK assembly
+  that dexes kotlin-stdlib and verifies
+  `kotlin/jvm/internal/Intrinsics` is in the dex (missing
+  stdlib previously crashed the app at startup).
+
+### Browser Android 0.3.0: bounded mobile JavaScript slice
+
+AI-assisted. No new dependencies, no WebView, no third-party
+JS engine.
+
+- Crabby's own JS subset now runs on Android through JNI
+  (`js::run_document_scripts_mobile`): inline classic scripts
+  plus external classic scripts the Kotlin shell fetches
+  under its existing redirect/LAN/cleartext policy, in
+  document order with shared globals, before reader
+  extraction — script-driven title/text/link changes are
+  reflected in the reader. DOMContentLoaded/load and a
+  bounded microtask/timer drain run; console output is
+  captured and shown.
+- Strict caps, fail-closed: 24 scripts, 256 KiB per script,
+  1 MiB total script bytes, 1M interpreter steps per script, 1.5 s
+  script deadline, shared 30 s load deadline. One script
+  failing never stops later scripts. CSP (meta + response
+  header) and SRI are enforced, including CSP re-check
+  against the post-redirect script URL and nosniff/embedding
+  gates on supplied script responses.
+- Sandbox: no JS-initiated network (`fetch` and dynamic
+  `import()` reject), no local/session storage, Cache
+  Storage, cookies, service worker, BroadcastChannel/
+  MessageChannel/postMessage, dialogs (alert/confirm/prompt
+  are console-captured), history mutation or navigation.
+  Module scripts are skipped and counted, not executed.
+- Honest limit: reader view only, no full CSS layout yet;
+  module/fetch-driven/layout-dependent sites can still show
+  partial or no readable text. Android version 0.3.0
+  (versionCode 6). Device verification on the Razr is still
+  owed before this is called proven on hardware.
+
+
 ### Browser: modern-site matrix + subresource time budget
 
 AI-assisted. No new dependencies.
@@ -4204,6 +4329,48 @@ plus the existing suite.
   status. Caps, fallbacks, and error vocabulary preserved;
   symlinks to regular files still load everywhere they did.
 
+### Android Browser 0.2.3: crash fixes (reader slice, gated)
+
+AI-assisted. No new dependencies.
+
+- Rust JNI engine now builds with `panic=unwind`
+  (`[profile.android-jni]`) so the `catch_unwind` boundary
+  returns null on a parser panic instead of aborting the app
+  process; desktop release keeps `panic=abort`.
+- `.so` linked with 16 KB max page size for Android 15+
+  16 KB-page devices.
+- Reader extraction moved off the UI thread (fetch + parse on
+  the fetch thread); fetch/reader/native-load failures are
+  caught as `Throwable` and shown as error pages, never
+  crashes.
+- Manifest now declares `ACCESS_NETWORK_STATE` as documented.
+- Version 0.2.3 (code 5). Device retest still owed.
+
+
+### Android Crabby Browser first shell 2026-12-26
+
+- New `android/browser/` app (Browser is the Android priority):
+  Kotlin framework-Material shell, Material You dynamic colors,
+  regular black dark surfaces, no AndroidX/third-party deps,
+  no WebView. Omnibox, tabs, back/forward, bookmarks, history,
+  share, VIEW/SEND intents, bounded fetch (2 MiB, timeouts).
+- New `crates/crabby-browser-jni`: pure-Rust engine over JNI —
+  the desktop `engine::parse_html` returns a reader extraction
+  (title/blocks/links) plus omnibox normalization. Honest
+  limit stated in-app: reader slice, no JavaScript on Android
+  yet. Distribution F-Droid + direct APK; release keystore
+  maintainer-held, never in repo.
+- Cross-review fixes (Remy): http/https allowlist on initial
+  URL and every redirect, public-to-private redirect and
+  https-to-http downgrade blocked, intent-initiated LAN/
+  cleartext and shared-text search confirm first, http pages
+  bannered not-secure, load-generation race guard + 30 s total
+  fetch deadline, JNI `catch_unwind` panic boundary, reader
+  protocol control-char sanitization + hard body cap,
+  `build-rust.sh` computed-linker/host detection fixed,
+  Gradle fails loudly without the Rust engine, history/
+  bookmarks excluded from Android backup, unused
+  ACCESS_NETWORK_STATE dropped.
 ### Shared `ink_on` promoted to crabby-suite-ui 2026-12-26
 
 - `crabby_suite_ui::ink_on(accent, surface)` (in

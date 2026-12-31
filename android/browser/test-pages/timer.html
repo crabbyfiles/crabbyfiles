@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Test: Timer</title>
+<style>
+  body { font-family: sans-serif; margin: 16px; background: #ffffff; color: #111111; }
+  h1 { font-size: 36px; }
+  .expected { font-size: 20px; background: #eef3ff; padding: 12px; }
+  .state { font-size: 64px; font-weight: bold; text-align: center; margin: 24px 0; }
+  .clock { font-size: 44px; text-align: center; margin: 16px 0; }
+  .pass { font-size: 40px; font-weight: bold; color: #0a7a1e; text-align: center; min-height: 56px; }
+</style>
+</head>
+<body>
+<h1>Test: Timer</h1>
+<p class="expected">Expected: no tap needed. The tick counter below increases
+by 1 every second (setInterval) and the clock line updates with it. Take two
+screenshots a few seconds apart: the numbers must differ. The green PASS
+marker appears after 2 ticks.</p>
+<div class="state" id="ticks">ticks: 0</div>
+<div class="clock" id="clock">clock: --:--:--</div>
+<div class="pass" id="pass"></div>
+<script>
+(function () {
+  var ticks = 0;
+  var ticksEl = document.getElementById('ticks');
+  var clockEl = document.getElementById('clock');
+  var passEl = document.getElementById('pass');
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  setInterval(function () {
+    ticks = ticks + 1;
+    ticksEl.textContent = 'ticks: ' + ticks;
+    var now = new Date();
+    clockEl.textContent = 'clock: ' + pad(now.getHours()) + ':' +
+      pad(now.getMinutes()) + ':' + pad(now.getSeconds());
+    if (ticks >= 2) {
+      passEl.textContent = 'PASS-TIMER ticks=' + ticks;
+    }
+  }, 1000);
+})();
+</script>
+</body>
+</html>

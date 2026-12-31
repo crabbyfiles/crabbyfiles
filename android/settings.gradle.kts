@@ -14,3 +14,4 @@ dependencyResolutionManagement {
 }
 rootProject.name = "crabbyfiles-android"
 include(":app")
+include(":browser")

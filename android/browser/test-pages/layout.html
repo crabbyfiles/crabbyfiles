@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Test: Layout</title>
+<style>
+  body { font-family: sans-serif; margin: 0; background: #ffffff; color: #111111; }
+  header { position: fixed; top: 0; left: 0; right: 0; background: #1450c8;
+           color: #ffffff; font-size: 28px; font-weight: bold; padding: 18px 16px; }
+  main { margin: 110px 16px 16px 16px; }
+  h1 { font-size: 40px; }
+  h2 { font-size: 32px; }
+  h3 { font-size: 26px; }
+  p { font-size: 20px; line-height: 1.5; }
+  .expected { background: #eef3ff; padding: 12px; }
+  a { font-size: 26px; }
+  table { border-collapse: collapse; width: 100%; font-size: 20px; margin: 16px 0; }
+  th, td { border: 2px solid #888888; padding: 10px; text-align: left; }
+  th { background: #eef3ff; }
+  img.fixed { width: 200px; height: 100px; display: block; margin: 12px 0; }
+  img.wide { width: 100%; height: auto; display: block; margin: 12px 0; }
+  button { display: block; width: 100%; min-height: 110px; font-size: 32px;
+           margin: 20px 0; background: #1450c8; color: #ffffff; border: 0; }
+  .pass { font-size: 40px; font-weight: bold; color: #0a7a1e; text-align: center; min-height: 56px; }
+</style>
+</head>
+<body>
+<header>FIXED HEADER BAR</header>
+<main>
+<h1>Layout Heading One</h1>
+<p class="expected">Expected: blue header stays fixed at the top while the
+page scrolls (content starts below it, not under it). Headings step down in
+size, links are large and tappable, the table shows four aligned columns, the
+first image is 200x100 and the second spans the full width. Tap the button at
+the bottom for the green PASS marker.</p>
+<h2>Heading Two</h2>
+<p>A paragraph of body text that should wrap within the viewport width
+without horizontal scrolling or clipped words at the right edge.</p>
+<h3>Heading Three</h3>
+<p><a href="counter.html">Link to counter test</a></p>
+<p><a href="tabs.html">Link to tabs test</a></p>
+<p><a href="#bottom">Anchor link to bottom</a></p>
+<table>
+  <tr><th>Name</th><th>Role</th><th>Score</th><th>Note</th></tr>
+  <tr><td>Ada</td><td>Engineer</td><td>98</td><td>First</td></tr>
+  <tr><td>Ben</td><td>Designer</td><td>87</td><td>Second</td></tr>
+  <tr><td>Cid</td><td>Tester</td><td>76</td><td>Third</td></tr>
+</table>
+<p>Fixed-size image (200x100):</p>
+<img class="fixed" alt="Fixed size test image 200 by 100"
+     src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='%23c80050'/%3E%3C/svg%3E">
+<p>Full-width image:</p>
+<img class="wide" alt="Full width test image"
+     src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='600' height='150'%3E%3Crect width='600' height='150' fill='%230a7a1e'/%3E%3C/svg%3E">
+<p id="bottom">Bottom anchor target.</p>
+<button id="tap-btn" type="button">TAP TO CONFIRM LAYOUT</button>
+<div class="pass" id="pass"></div>
+</main>
+<script>
+(function () {
+  document.getElementById('tap-btn').addEventListener('click', function () {
+    document.getElementById('pass').textContent = 'PASS-LAYOUT-CLICKED';
+  });
+})();
+</script>
+</body>
+</html>

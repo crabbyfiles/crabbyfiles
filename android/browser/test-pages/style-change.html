@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Test: Style Change</title>
+<style>
+  body { font-family: sans-serif; margin: 16px; background: #ffffff; color: #111111; }
+  h1 { font-size: 36px; }
+  .expected { font-size: 20px; background: #eef3ff; padding: 12px; }
+  button { display: block; width: 100%; min-height: 110px; font-size: 32px;
+           margin: 20px 0; background: #1450c8; color: #ffffff; border: 0; }
+  #box { font-size: 28px; text-align: center; padding: 28px 8px; margin: 20px 0;
+         background: #dddddd; color: #111111; }
+  #box.on { background: #c80050; color: #ffffff; font-size: 48px; font-weight: bold; }
+  .state { font-size: 44px; font-weight: bold; text-align: center; margin: 16px 0; }
+  .pass { font-size: 40px; font-weight: bold; color: #0a7a1e; text-align: center; min-height: 56px; }
+</style>
+</head>
+<body>
+<h1>Test: Style Change</h1>
+<p class="expected">Expected: tap the big button. The box below switches
+between grey/small (OFF) and pink/large/bold (ON) via classList.toggle, and
+the button border color changes via element.style. The green PASS marker
+appears the first time the box turns ON.</p>
+<button id="tap-btn" type="button">TAP TO TOGGLE STYLE</button>
+<div id="box">STYLE BOX</div>
+<div class="state" id="state">STATE: OFF</div>
+<div class="pass" id="pass"></div>
+<script>
+(function () {
+  var box = document.getElementById('box');
+  var stateEl = document.getElementById('state');
+  var passEl = document.getElementById('pass');
+  var btn = document.getElementById('tap-btn');
+  btn.addEventListener('click', function () {
+    var on = box.classList.toggle('on');
+    btn.style.border = on ? '10px solid #c80050' : '0px solid #1450c8';
+    stateEl.textContent = on ? 'STATE: ON' : 'STATE: OFF';
+    if (on) {
+      passEl.textContent = 'PASS-STYLE-CHANGE';
+    }
+  });
+})();
+</script>
+</body>
+</html>
