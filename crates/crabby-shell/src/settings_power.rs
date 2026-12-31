@@ -31,6 +31,13 @@
 //! Invalid values fall back or clamp, so a hand-edited file can never
 //! produce an unsafe configuration; [`PowerSettings::validate`]
 //! reports every out-of-range or inconsistent value instead.
+//!
+//! Testing backlog owed (not claimed done): real-hardware power
+//! smoke on Windows/macOS/Linux (battery/AC readout, profile and
+//! timeout apply/read-back, lid/button and sleep/hibernate,
+//! charge-limit firmware, wake timers, screen-reader announcement),
+//! owner chief/hardware; see [`TESTING_BACKLOG_OWED`]. Offline
+//! model tests only in this bundle.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -58,6 +65,76 @@ pub const MAX_SESSION_DELAY_SECS: u32 = 3600;
 pub const MAX_WAKE_TIMERS: usize = 32;
 pub const MAX_APP_POLICIES: usize = 128;
 pub const MAX_ENERGY_SAMPLES: usize = 10_080; // one week, per minute
+pub const MAX_SUPPLIES: usize = 64;
+pub const MAX_SUPPLY_FILES: usize = 256;
+pub const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_CONFIG_LINES: usize = 32_768;
+pub const MAX_CONFIG_LINE_BYTES: usize = 4096;
+pub const MAX_PLAN_STEPS: usize = 32;
+pub const MAX_ARGV: usize = 16;
+pub const MAX_USAGE_ENTRIES: usize = 1024;
+pub const MAX_VALIDATION_ISSUES: usize = 128;
+pub const TESTING_BACKLOG_OWED: &str = "owner chief/hardware: real-hardware power smoke on Windows/macOS/Linux (battery/AC readout, profile and timeout apply/read-back, lid/button and sleep/hibernate, charge-limit firmware, wake timers, screen-reader announcement)";
+
+/// Complete Unicode format (Cf) class plus line/paragraph
+/// separators, matching the Display/Sound applets: bidi, zero-width,
+/// tag, and other format characters never render raw.
+pub fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}'
+        | '\u{070f}' | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{180e}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+fn fnv1a(text: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for b in text.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+/// Bounded, control/format-neutralised rendering; truncation or
+/// neutralisation appends a whole-input hash so distinct long
+/// identities stay distinct without leaking their tails.
+pub fn bounded_render(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut n = 0usize;
+    let mut changed = false;
+    for c in text.chars() {
+        if n >= max_chars {
+            changed = true;
+            break;
+        }
+        if c == '\t' || c.is_control() || is_format_char(c) {
+            changed = true;
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+        n += 1;
+    }
+    if changed {
+        let keep: String = out.chars().take(max_chars.saturating_sub(18)).collect();
+        format!("{}#{:016x}", keep.trim_end(), fnv1a(text))
+    } else {
+        out
+    }
+}
+fn clean_readout_text(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(bounded_render(text, 128))
+    }
+}
+fn has_identity(text: &str) -> bool {
+    text.bytes().any(|b| b.is_ascii_alphanumeric())
+}
 
 // ------------------------------------------------------------------
 // Battery / AC readout (Linux sysfs, read-only)
@@ -218,7 +295,7 @@ impl CapacityLevel {
 /// One battery as read from sysfs. Every measured field is `Option`:
 /// kernels, firmware, VMs, and desktops omit different subsets, and
 /// `None` must render as "not reported", never as zero.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct BatteryInfo {
     /// Sysfs directory name, e.g. `BAT0`. Validated, path-safe.
     pub name: String,
@@ -323,21 +400,18 @@ impl BatteryInfo {
     }
 
     pub fn summary(&self) -> String {
+        let name = bounded_render(&self.name, 64);
         if !self.present {
-            return format!("{}: not present", self.name);
+            return format!("{name}: not present");
         }
-        match self.capacity_pct {
-            Some(pct) => format!("{}: {}%, {}", self.name, pct, self.status.label()),
-            None => format!(
-                "{}: charge not reported, {}",
-                self.name,
-                self.status.label()
-            ),
+        match self.capacity_pct.filter(|pct| *pct <= 100) {
+            Some(pct) => format!("{name}: {pct}%, {}", self.status.label()),
+            None => format!("{name}: charge not reported, {}", self.status.label()),
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AcAdapter {
     pub name: String,
     /// `online` file: `None` when the kernel does not report it.
@@ -365,7 +439,7 @@ impl SupplyKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SnapshotSource {
     LinuxSysfs,
     /// Parsed from caller-supplied fixture data (tests, previews).
@@ -376,7 +450,7 @@ pub enum SnapshotSource {
 
 /// A point-in-time power readout. Empty `batteries` is a normal,
 /// honest result on desktops and VMs.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct PowerSnapshot {
     pub batteries: Vec<BatteryInfo>,
     pub ac_adapters: Vec<AcAdapter>,
@@ -389,7 +463,7 @@ impl PowerSnapshot {
         Self {
             batteries: Vec::new(),
             ac_adapters: Vec::new(),
-            source: SnapshotSource::Unavailable(reason.to_string()),
+            source: SnapshotSource::Unavailable(bounded_render(reason.trim(), 128)),
             read_at_unix: None,
         }
     }
@@ -418,7 +492,7 @@ impl PowerSnapshot {
     /// One honest line for a header/tray tooltip.
     pub fn summary(&self) -> String {
         if let SnapshotSource::Unavailable(reason) = &self.source {
-            return format!("Power status unavailable: {reason}");
+            return format!("Power status unavailable: {}", bounded_render(reason, 128));
         }
         match self.primary_battery() {
             None => match self.on_ac() {
@@ -454,12 +528,14 @@ pub fn fmt_minutes(min: u32) -> String {
 /// Reject anything path-like before it reaches a file path or a
 /// planned command argument.
 pub fn valid_supply_name(name: &str) -> bool {
-    !name.is_empty()
+    has_identity(name)
         && name.len() <= 64
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        && !name.starts_with('.')
+        && !name.starts_with(['.', '-'])
+        && !name.ends_with('.')
+        && !name.contains("..")
 }
 
 fn parse_u64(text: &str) -> Option<u64> {
@@ -542,7 +618,7 @@ pub fn parse_supply_files(
     name: &str,
     files: &[(&str, &str)],
 ) -> Option<(SupplyKind, Option<BatteryInfo>, Option<AcAdapter>)> {
-    if !valid_supply_name(name) {
+    if !valid_supply_name(name) || files.len() > MAX_SUPPLY_FILES {
         return None;
     }
     // Duplicate keys are ambiguous: a duplicated field reads
@@ -566,8 +642,8 @@ pub fn parse_supply_files(
                 Some(v) => v.strip_suffix('\n').unwrap_or(v) == "1",
                 None => true,
             };
-            b.manufacturer = get("manufacturer").map(|v| v.trim().to_string());
-            b.model = get("model_name").map(|v| v.trim().to_string());
+            b.manufacturer = get("manufacturer").and_then(clean_readout_text);
+            b.model = get("model_name").and_then(clean_readout_text);
             b.has_serial = get("serial_number").is_some_and(|v| !v.trim().is_empty());
             if let Some(v) = get("technology") {
                 b.technology = BatteryTechnology::from_sysfs(v);
@@ -673,7 +749,13 @@ pub fn parse_uevent(
             "charge_control_end_threshold",
         ),
     ];
+    if text.len() > 256 * 1024 {
+        return None;
+    }
     for line in text.lines().take(4096) {
+        if line.len() > 4096 {
+            continue;
+        }
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
@@ -700,13 +782,16 @@ pub fn read_power_supplies_from(root: &Path, read_at_unix: Option<i64>) -> Power
     let Ok(entries) = std::fs::read_dir(root) else {
         snap.source = SnapshotSource::Unavailable(format!(
             "{} is not readable on this system",
-            root.display()
+            bounded_render(&root.display().to_string(), 128)
         ));
         return snap;
     };
-    let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    let mut dirs: Vec<PathBuf> = entries.take(4096).flatten().map(|e| e.path()).collect();
     dirs.sort();
     for dir in dirs {
+        if snap.batteries.len() + snap.ac_adapters.len() >= MAX_SUPPLIES {
+            break;
+        }
         let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -776,7 +861,7 @@ impl Privilege {
 /// A command a backend *would* run. Argv form only (no shell string),
 /// so nothing here can smuggle shell syntax. This module contains no
 /// code path that spawns it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PlannedCommand {
     pub argv: Vec<String>,
     pub privilege: Privilege,
@@ -793,7 +878,16 @@ impl PlannedCommand {
     }
     /// Display form for a confirmation dialog / audit detail.
     pub fn display(&self) -> String {
-        self.argv.join(" ")
+        let mut out: Vec<String> = self
+            .argv
+            .iter()
+            .take(MAX_ARGV)
+            .map(|a| bounded_render(a, 128))
+            .collect();
+        if self.argv.len() > MAX_ARGV {
+            out.push(format!("[+{} more]", self.argv.len() - MAX_ARGV));
+        }
+        out.join(" ")
     }
     /// Always false in this module; see [`EXECUTION_ENABLED`].
     pub fn is_executable_here(&self) -> bool {
@@ -812,7 +906,9 @@ pub enum StubError {
 impl StubError {
     pub fn message(self) -> String {
         match self {
-            Self::NotImplemented(what) => format!("not implemented yet: {what}"),
+            Self::NotImplemented(what) => {
+                format!("not implemented yet: {}", bounded_render(what, 128))
+            }
             Self::ExecutionDisabled => {
                 "execution is disabled in the settings model; a reviewed backend must run plans"
                     .into()
@@ -1101,7 +1197,8 @@ pub fn cycle_timeout(current: Option<u32>, dir: i32) -> Option<u32> {
                 .unwrap_or(0)
         });
     let len = TIMEOUT_CHOICES_MIN.len() as i32;
-    TIMEOUT_CHOICES_MIN[((idx as i32 + dir).rem_euclid(len)) as usize]
+    TIMEOUT_CHOICES_MIN
+        [((idx as i64 + i64::from(dir.signum())).rem_euclid(i64::from(len))) as usize]
 }
 
 // ------------------------------------------------------------------
@@ -1395,7 +1492,7 @@ impl BackgroundPolicy {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AppBatteryPolicy {
     pub app_id: String,
     pub background: BackgroundPolicy,
@@ -1403,7 +1500,7 @@ pub struct AppBatteryPolicy {
 
 /// Measured/estimated usage for one app over a report period. The
 /// accounting backend fills this in; the model only ranks/shares it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AppBatteryUsage {
     pub app_id: String,
     pub display_name: String,
@@ -1423,21 +1520,28 @@ impl AppBatteryUsage {
 
 /// Usage sorted heaviest-first (ties by app id, stable for tests/UI).
 pub fn rank_app_usage(usage: &[AppBatteryUsage]) -> Vec<AppBatteryUsage> {
-    let mut ranked = usage.to_vec();
+    // Bounded consideration: at most MAX_USAGE_ENTRIES heaviest of
+    // the first 10_080 entries; forged floods cannot force an
+    // unbounded clone/sort.
+    let mut ranked: Vec<AppBatteryUsage> = usage.iter().take(10_080).cloned().collect();
     ranked.sort_by(|a, b| {
         b.energy_mwh
             .cmp(&a.energy_mwh)
             .then_with(|| a.app_id.cmp(&b.app_id))
     });
+    ranked.truncate(MAX_USAGE_ENTRIES);
     ranked
 }
 
 pub fn valid_app_id(id: &str) -> bool {
-    !id.is_empty()
+    has_identity(id)
         && id.len() <= 128
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !id.starts_with(['.', '-'])
+        && !id.ends_with('.')
+        && !id.contains("..")
 }
 
 // ------------------------------------------------------------------
@@ -1473,7 +1577,13 @@ impl ChargeLimitSettings {
     /// appear in a path. Empty when the limit is disabled (the plan
     /// to *clear* a limit is `plan_clear_charge_limit`).
     pub fn plan_commands(&self, battery_name: &str) -> Vec<PlannedCommand> {
-        if !self.enabled || !valid_supply_name(battery_name) {
+        if !self.enabled
+            || !valid_supply_name(battery_name)
+            || !(MIN_CHARGE_LIMIT_PCT..=MAX_CHARGE_LIMIT_PCT).contains(&self.limit_pct)
+            || self
+                .start_threshold_pct
+                .is_some_and(|start| start >= self.limit_pct)
+        {
             return Vec::new();
         }
         let base = format!("/sys/class/power_supply/{battery_name}");
@@ -1581,19 +1691,23 @@ impl WakeSchedule {
     }
     fn decode(text: &str) -> Option<Self> {
         let mut parts = text.split(':');
-        match parts.next()? {
+        let out = match parts.next()? {
             "once" => Some(Self::Once {
-                unix_secs: parts.next()?.parse().ok()?,
+                unix_secs: parse_i64(parts.next()?)?,
             }),
             "daily" => Some(Self::Daily {
-                minute_of_day: parts.next()?.parse().ok()?,
+                minute_of_day: u16::try_from(canonical_u64(parts.next()?)?).ok()?,
             }),
             "weekly" => Some(Self::Weekly {
-                weekday_mask: parts.next()?.parse().ok()?,
-                minute_of_day: parts.next()?.parse().ok()?,
+                weekday_mask: u8::try_from(canonical_u64(parts.next()?)?).ok()?,
+                minute_of_day: u16::try_from(canonical_u64(parts.next()?)?).ok()?,
             }),
             _ => None,
+        }?;
+        if parts.next().is_some() {
+            return None;
         }
+        Some(out)
     }
 }
 
@@ -1645,7 +1759,7 @@ impl WakeFrom {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WakeTimer {
     pub id: String,
     pub label: String,
@@ -1662,7 +1776,7 @@ impl WakeTimer {
     /// a real RTC alarm; recurring timers need a scheduler to arm
     /// each occurrence, so only the arming command is planned).
     pub fn plan_commands(&self) -> Vec<PlannedCommand> {
-        if !self.enabled {
+        if !self.enabled || !validate_wake_timer(self).is_empty() {
             return Vec::new();
         }
         match self.schedule {
@@ -1760,7 +1874,7 @@ pub enum ConfirmationRequirement {
 
 /// A fully described session action awaiting confirmation. Building
 /// or confirming a plan never executes it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SessionActionPlan {
     pub action: SessionAction,
     /// Countdown before acting (0..=3600); cancellable by the UI.
@@ -1799,7 +1913,7 @@ pub fn plan_session_action(
         action,
         delay_secs: delay_secs.min(MAX_SESSION_DELAY_SECS),
         save_session,
-        inhibitors,
+        inhibitors: inhibitors.into_iter().take(32).collect(),
         force,
         commands: vec![PlannedCommand {
             argv,
@@ -1810,7 +1924,7 @@ pub fn plan_session_action(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ConfirmError {
     /// Typed phrase missing or not an exact match.
     PhraseMismatch { expected: &'static str },
@@ -1831,7 +1945,17 @@ impl ConfirmError {
             }
             Self::NotConfirmed => "confirmation required".into(),
             Self::Inhibited { inhibitors } => {
-                format!("blocked by: {}", inhibitors.join(", "))
+                let shown: Vec<String> = inhibitors
+                    .iter()
+                    .take(8)
+                    .map(|i| bounded_render(i, 128))
+                    .collect();
+                let excess = inhibitors.len().saturating_sub(shown.len());
+                if excess > 0 {
+                    format!("blocked by: {} (+{excess} more)", shown.join(", "))
+                } else {
+                    format!("blocked by: {}", shown.join(", "))
+                }
             }
             Self::IncoherentPlan => "session plan does not match its action; refusing".into(),
         }
@@ -1840,7 +1964,7 @@ impl ConfirmError {
 
 /// A confirmed plan. Still inert: `execute` always refuses here; a
 /// reviewed backend consumes `plan` after its own checks.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConfirmedPlan {
     pub plan: SessionActionPlan,
     pub confirmed_at_unix: Option<i64>,
@@ -1865,11 +1989,7 @@ fn plan_coherent(plan: &SessionActionPlan) -> bool {
         i.is_empty()
             || i.len() > 128
             || i.trim() != i.as_str()
-            || i.chars().any(|c| {
-                c.is_control()
-                    || crate::settings_bundle::is_bidi_or_zero_width(c)
-                    || matches!(c, '\u{2028}' | '\u{2029}')
-            })
+            || i.chars().any(|c| c.is_control() || is_format_char(c))
     }) {
         return false;
     }
@@ -1945,7 +2065,7 @@ pub struct EnergySample {
 
 /// Aggregated energy use over a period. Estimates are labelled;
 /// nothing here pretends to be a calibrated power meter.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct EnergyReport {
     pub period_days: u32,
     pub consumed_mwh: u64,
@@ -1998,9 +2118,8 @@ pub fn build_energy_report(
 ) -> EnergyReport {
     let mut consumed: u64 = 0;
     let mut charged: u64 = 0;
-    let mut sorted: Vec<EnergySample> = samples.to_vec();
+    let mut sorted: Vec<EnergySample> = samples.iter().take(MAX_ENERGY_SAMPLES).copied().collect();
     sorted.sort_by_key(|s| s.unix_secs);
-    sorted.truncate(MAX_ENERGY_SAMPLES);
     for pair in sorted.windows(2) {
         let (a, b) = (pair[0], pair[1]);
         let dt = b.unix_secs - a.unix_secs;
@@ -2335,7 +2454,7 @@ impl AgentSettings {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuditEntry {
     pub unix_secs: i64,
     pub action: AgentAction,
@@ -2345,7 +2464,7 @@ pub struct AuditEntry {
 
 /// In-memory audit ring buffer; persistence/retention enforcement
 /// belongs to a future backend honoring this contract.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AuditLog {
     entries: Vec<AuditEntry>,
     pub max_entries: usize,
@@ -2367,38 +2486,43 @@ impl AuditLog {
         decision: Decision,
         detail: &str,
     ) {
-        // Spoof/control chars never enter the audit detail
-        // (proof36), and a forged cap stays bounded.
-        let cleaned: String = detail
-            .chars()
-            .filter(|c| {
-                !c.is_control()
-                    && !crate::settings_bundle::is_bidi_or_zero_width(*c)
-                    && !matches!(c, '\u{2028}' | '\u{2029}')
-            })
-            .collect();
-        let detail: String = cleaned
-            .split_whitespace()
-            .map(|tok| {
-                if self.redact_paths && (tok.contains('/') || tok.contains('\\')) {
-                    "[path]"
-                } else {
-                    tok
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(200)
-            .collect();
+        // Bounded streaming clean: spoof/control chars never enter,
+        // paths redact per token, detail caps at 200 chars, and the
+        // ring drains in one range (no quadratic remove(0)).
+        let mut out = String::new();
+        for tok in detail.split_whitespace().take(64) {
+            let tok: String = tok
+                .chars()
+                .take(256)
+                .filter(|c| !c.is_control() && !is_format_char(*c))
+                .collect();
+            if tok.is_empty() {
+                continue;
+            }
+            let piece = if self.redact_paths && (tok.contains('/') || tok.contains('\\')) {
+                "[path]".to_string()
+            } else {
+                tok
+            };
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&piece);
+            if out.chars().count() >= 200 {
+                break;
+            }
+        }
+        let detail: String = out.chars().take(200).collect();
         self.entries.push(AuditEntry {
             unix_secs,
             action,
             decision,
             detail,
         });
-        while self.entries.len() > self.max_entries.clamp(1, 10_000) {
-            self.entries.remove(0);
+        let cap = self.max_entries.clamp(1, 10_000);
+        if self.entries.len() > cap {
+            let excess = self.entries.len() - cap;
+            self.entries.drain(..excess);
         }
     }
     pub fn entries(&self) -> &[AuditEntry] {
@@ -2408,7 +2532,7 @@ impl AuditLog {
 
 /// Typed agent mutation. Values are range-checked again on apply, so
 /// constructing one directly cannot bypass validation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AgentMutation {
     SetProfile {
         source: PowerSource,
@@ -2490,7 +2614,7 @@ impl AgentMutation {
             } => format!(
                 "timeout {}.{}={}",
                 source.name(),
-                field,
+                bounded_render(field, 32),
                 fmt_timeout(*minutes)
             ),
             Self::SetSaverThreshold { pct } => format!("saver threshold={pct}%"),
@@ -2505,10 +2629,18 @@ impl AgentMutation {
                 format!("power button={}", action.name())
             }
             Self::SetAppPolicy { app_id, background } => {
-                format!("app policy {app_id}={}", background.name())
+                format!(
+                    "app policy {}={}",
+                    bounded_render(app_id, 128),
+                    background.name()
+                )
             }
-            Self::AddWakeTimer { timer } => format!("add wake timer {}", timer.id),
-            Self::RemoveWakeTimer { id } => format!("remove wake timer {id}"),
+            Self::AddWakeTimer { timer } => {
+                format!("add wake timer {}", bounded_render(&timer.id, 128))
+            }
+            Self::RemoveWakeTimer { id } => {
+                format!("remove wake timer {}", bounded_render(id, 128))
+            }
             Self::RequestSession { action, delay_secs } => {
                 format!("request {} delay={}s", action.name(), delay_secs)
             }
@@ -2516,7 +2648,7 @@ impl AgentMutation {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AgentError {
     Denied(String),
     /// Permission is `Ask` and the user has not confirmed yet.
@@ -2530,21 +2662,21 @@ pub enum AgentError {
 impl AgentError {
     pub fn message(&self) -> String {
         match self {
-            Self::Denied(why) => why.clone(),
+            Self::Denied(why) => bounded_render(why, 256),
             Self::NeedsConfirmation(action) => {
                 format!("confirmation required: {}", action.label())
             }
             Self::NeedsTypedConfirmation(phrase) => {
                 format!("type {phrase} exactly to confirm")
             }
-            Self::InvalidValue(why) => why.clone(),
-            Self::UnknownKey(key) => format!("unknown power key: {key}"),
+            Self::InvalidValue(why) => bounded_render(why, 256),
+            Self::UnknownKey(key) => format!("unknown power key: {}", bounded_render(key, 128)),
         }
     }
 }
 
 /// Per-request agent context supplied by the shell.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct AgentContext {
     pub actions_used: u32,
     /// User approved an `Ask` prompt for this request.
@@ -2637,14 +2769,14 @@ pub fn agent_get(
         "lid.ac" => settings.buttons.lid_close_ac.name().into(),
         "lid.battery" => settings.buttons.lid_close_battery.name().into(),
         "wake_timers.count" => settings.wake_timers.len().to_string(),
-        other => return Err(AgentError::UnknownKey(other.to_string())),
+        other => return Err(AgentError::UnknownKey(bounded_render(other, 128))),
     };
     Ok(value)
 }
 
 /// Outcome of an accepted agent mutation. Session requests return a
 /// confirmed-but-inert plan; they are never executed here.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AgentOutcome {
     Stored(String),
     SessionPlan(ConfirmedPlan),
@@ -2839,7 +2971,7 @@ pub fn agent_apply(
 // Root settings, validation, sanitizing
 // ------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct PowerSettings {
     pub profile: ProfileSettings,
     pub timeouts: TimeoutSettings,
@@ -2876,7 +3008,7 @@ pub enum IssueSeverity {
     Warning,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConfigIssue {
     pub field: &'static str,
     pub severity: IssueSeverity,
@@ -2925,6 +3057,9 @@ impl PowerSettings {
     }
 
     pub fn set_app_policy(&mut self, app_id: &str, background: BackgroundPolicy) {
+        if !valid_app_id(app_id) {
+            return;
+        }
         if let Some(existing) = self.app_policies.iter_mut().find(|p| p.app_id == app_id) {
             existing.background = background;
             // Drop stale twins so they cannot resurface (proof29).
@@ -2952,7 +3087,10 @@ impl PowerSettings {
             return Err(format!("at most {MAX_WAKE_TIMERS} wake timers"));
         }
         if self.wake_timers.iter().any(|t| t.id == timer.id) {
-            return Err(format!("duplicate wake timer id: {}", timer.id));
+            return Err(format!(
+                "duplicate wake timer id: {}",
+                bounded_render(&timer.id, 128)
+            ));
         }
         let issues = validate_wake_timer(&timer);
         if let Some(first) = issues.first() {
@@ -3085,28 +3223,34 @@ impl PowerSettings {
                 "too many wake timers (max 32)",
             ));
         }
-        for timer in &self.wake_timers {
+        for timer in self.wake_timers.iter().take(256) {
             issues.extend(validate_wake_timer(timer));
         }
         // Duplicate identities are corrupt (proof29), matching
         // add_wake_timer / per-app policy uniqueness.
         let mut seen_timers: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for timer in &self.wake_timers {
+        for timer in self.wake_timers.iter().take(256) {
             if seen_timers.contains(&timer.id.as_str()) {
                 issues.push(ConfigIssue::error(
                     "wake_timers",
-                    &format!("duplicate wake timer id: {}", timer.id),
+                    &format!(
+                        "duplicate wake timer id: {}",
+                        bounded_render(&timer.id, 128)
+                    ),
                 ));
             } else {
                 seen_timers.insert(&timer.id);
             }
         }
         let mut seen_policies: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for policy in &self.app_policies {
+        for policy in self.app_policies.iter().take(512) {
             if seen_policies.contains(&policy.app_id.as_str()) {
                 issues.push(ConfigIssue::error(
                     "app_policies",
-                    &format!("duplicate app policy: {}", policy.app_id),
+                    &format!(
+                        "duplicate app policy: {}",
+                        bounded_render(&policy.app_id, 128)
+                    ),
                 ));
             } else {
                 seen_policies.insert(&policy.app_id);
@@ -3118,11 +3262,11 @@ impl PowerSettings {
                 "too many per-app policies (max 128)",
             ));
         }
-        for policy in &self.app_policies {
+        for policy in self.app_policies.iter().take(512) {
             if !valid_app_id(&policy.app_id) {
                 issues.push(ConfigIssue::error(
                     "app_policies",
-                    &format!("invalid app id: {}", policy.app_id),
+                    &format!("invalid app id: {}", bounded_render(&policy.app_id, 128)),
                 ));
             }
         }
@@ -3130,6 +3274,14 @@ impl PowerSettings {
             issues.push(ConfigIssue::error(
                 "agent.audit.max_entries",
                 "must be 1..=10000",
+            ));
+        }
+        if issues.len() > MAX_VALIDATION_ISSUES {
+            let omitted = issues.len() - (MAX_VALIDATION_ISSUES - 1);
+            issues.truncate(MAX_VALIDATION_ISSUES - 1);
+            issues.push(ConfigIssue::error(
+                "validation",
+                &format!("{omitted} further issue(s) omitted"),
             ));
         }
         issues
@@ -3183,6 +3335,9 @@ impl PowerSettings {
         }
         // Dedupe forged twins (proof29): wake timers keep the
         // first per id; app policies keep the most restrictive.
+        self.wake_timers.truncate(256);
+        self.wake_timers
+            .retain(|t| validate_wake_timer(t).is_empty());
         let mut seen_timers: std::collections::HashSet<String> = std::collections::HashSet::new();
         self.wake_timers.retain(|t| {
             if seen_timers.contains(&t.id) {
@@ -3192,6 +3347,7 @@ impl PowerSettings {
             true
         });
         self.wake_timers.truncate(MAX_WAKE_TIMERS);
+        self.app_policies.truncate(512);
         self.app_policies.retain(|p| valid_app_id(&p.app_id));
         let rank = |p: BackgroundPolicy| match p {
             BackgroundPolicy::Restricted => 0,
@@ -3242,10 +3398,27 @@ pub fn validate_wake_timer(timer: &WakeTimer) -> Vec<ConfigIssue> {
             "id must be 1..=128 chars of [A-Za-z0-9._-]",
         ));
     }
-    if timer.label.trim().is_empty() || timer.label.len() > 80 {
+    if timer.label.trim().is_empty()
+        || timer.label.len() > 80
+        || timer
+            .label
+            .chars()
+            .any(|c| c.is_control() || is_format_char(c))
+    {
         issues.push(ConfigIssue::error(
             "wake_timers.label",
-            "label must be 1..=80 chars",
+            "label must be 1..=80 chars without control/format characters",
+        ));
+    }
+    if timer.action_label.len() > 80
+        || timer
+            .action_label
+            .chars()
+            .any(|c| c.is_control() || is_format_char(c))
+    {
+        issues.push(ConfigIssue::error(
+            "wake_timers.action_label",
+            "action label must be at most 80 chars without control/format characters",
         ));
     }
     match timer.schedule {
@@ -3291,14 +3464,18 @@ pub fn validate_wake_timer(timer: &WakeTimer) -> Vec<ConfigIssue> {
 // ------------------------------------------------------------------
 
 fn clean_field(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            '|' | '\n' | '\r' => ' ',
-            other => other,
-        })
-        .collect::<String>()
+    bounded_render(&text.replace('|', " "), 80)
         .trim()
         .to_string()
+}
+fn canonical_u64(text: &str) -> Option<u64> {
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return None;
+    }
+    text.parse().ok()
 }
 
 fn fmt_opt_timeout(v: Option<u32>) -> String {
@@ -3309,29 +3486,33 @@ fn fmt_opt_timeout(v: Option<u32>) -> String {
 }
 
 fn parse_opt_timeout(text: &str) -> Option<Option<u32>> {
-    match text.trim() {
+    match text {
         "never" => Some(None),
-        other => other.parse::<u32>().ok().map(Some),
+        other => canonical_u64(other)
+            .and_then(|v| u32::try_from(v).ok())
+            .map(Some),
     }
 }
 
 impl PowerSettings {
     pub fn to_text(&self) -> String {
+        let owned = self.clone().sanitized();
+        let this = &owned;
         let mut out = String::from("# Crabby Settings: power\n");
         let mut kv = |k: &str, v: String| out.push_str(&format!("{k}={v}\n"));
-        kv("profile.ac", self.profile.on_ac.name().into());
-        kv("profile.battery", self.profile.on_battery.name().into());
+        kv("profile.ac", this.profile.on_ac.name().into());
+        kv("profile.battery", this.profile.on_battery.name().into());
         kv(
             "profile.auto_switch",
-            self.profile.auto_switch_on_ac_change.to_string(),
+            this.profile.auto_switch_on_ac_change.to_string(),
         );
         kv(
             "profile.saver_overrides",
-            self.profile.saver_overrides_profile.to_string(),
+            this.profile.saver_overrides_profile.to_string(),
         );
         for (source, t) in [
-            ("ac", &self.timeouts.on_ac),
-            ("battery", &self.timeouts.on_battery),
+            ("ac", &this.timeouts.on_ac),
+            ("battery", &this.timeouts.on_battery),
         ] {
             kv(
                 &format!("timeouts.{source}.dim"),
@@ -3356,97 +3537,97 @@ impl PowerSettings {
         }
         kv(
             "timeouts.require_sign_in_on_wake",
-            self.timeouts.require_sign_in_on_wake.to_string(),
+            this.timeouts.require_sign_in_on_wake.to_string(),
         );
         kv(
             "timeouts.dynamic_lock",
-            self.timeouts.dynamic_lock.to_string(),
+            this.timeouts.dynamic_lock.to_string(),
         );
-        kv("buttons.lid_ac", self.buttons.lid_close_ac.name().into());
+        kv("buttons.lid_ac", this.buttons.lid_close_ac.name().into());
         kv(
             "buttons.lid_battery",
-            self.buttons.lid_close_battery.name().into(),
+            this.buttons.lid_close_battery.name().into(),
         );
         kv(
             "buttons.ignore_lid_when_docked",
-            self.buttons.ignore_lid_when_docked.to_string(),
+            this.buttons.ignore_lid_when_docked.to_string(),
         );
-        kv("buttons.power", self.buttons.power_button.name().into());
-        kv("buttons.sleep", self.buttons.sleep_button.name().into());
-        kv("saver.auto_enable", self.saver.auto_enable.to_string());
-        kv("saver.threshold_pct", self.saver.threshold_pct.to_string());
+        kv("buttons.power", this.buttons.power_button.name().into());
+        kv("buttons.sleep", this.buttons.sleep_button.name().into());
+        kv("saver.auto_enable", this.saver.auto_enable.to_string());
+        kv("saver.threshold_pct", this.saver.threshold_pct.to_string());
         kv(
             "saver.disable_when_charging",
-            self.saver.disable_when_charging.to_string(),
+            this.saver.disable_when_charging.to_string(),
         );
-        kv("saver.override", self.saver.manual_override.name().into());
+        kv("saver.override", this.saver.manual_override.name().into());
         kv(
             "saver.reduce_brightness",
-            self.saver.reduce_brightness.to_string(),
+            this.saver.reduce_brightness.to_string(),
         );
         kv(
             "saver.brightness_cap_pct",
-            self.saver.brightness_cap_pct.to_string(),
+            this.saver.brightness_cap_pct.to_string(),
         );
         kv(
             "saver.limit_background",
-            self.saver.limit_background_apps.to_string(),
+            this.saver.limit_background_apps.to_string(),
         );
-        kv("saver.defer_updates", self.saver.defer_updates.to_string());
+        kv("saver.defer_updates", this.saver.defer_updates.to_string());
         kv(
             "saver.reduce_visual_effects",
-            self.saver.reduce_visual_effects.to_string(),
+            this.saver.reduce_visual_effects.to_string(),
         );
-        kv("critical.low_pct", self.critical.low_pct.to_string());
+        kv("critical.low_pct", this.critical.low_pct.to_string());
         kv(
             "critical.critical_pct",
-            self.critical.critical_pct.to_string(),
+            this.critical.critical_pct.to_string(),
         );
         kv(
             "critical.action",
-            self.critical.critical_action.name().into(),
+            this.critical.critical_action.name().into(),
         );
         kv(
             "critical.low_notification",
-            self.critical.low_battery_notification.to_string(),
+            this.critical.low_battery_notification.to_string(),
         );
         kv(
             "critical.charging_notification",
-            self.critical.charging_notification.to_string(),
+            this.critical.charging_notification.to_string(),
         );
         kv(
             "critical.full_notification",
-            self.critical.full_charge_notification.to_string(),
+            this.critical.full_charge_notification.to_string(),
         );
         kv(
             "charge_limit.enabled",
-            self.charge_limit.enabled.to_string(),
+            this.charge_limit.enabled.to_string(),
         );
         kv(
             "charge_limit.limit_pct",
-            self.charge_limit.limit_pct.to_string(),
+            this.charge_limit.limit_pct.to_string(),
         );
         kv(
             "charge_limit.start_pct",
-            match self.charge_limit.start_threshold_pct {
+            match this.charge_limit.start_threshold_pct {
                 Some(v) => v.to_string(),
                 None => "none".into(),
             },
         );
         kv(
             "charge_limit.full_once",
-            self.charge_limit.charge_to_full_once.to_string(),
+            this.charge_limit.charge_to_full_once.to_string(),
         );
         kv(
             "indicator.show_in_tray",
-            self.indicator.show_in_tray.to_string(),
+            this.indicator.show_in_tray.to_string(),
         );
-        kv("indicator.style", self.indicator.style.name().into());
+        kv("indicator.style", this.indicator.style.name().into());
         kv(
             "indicator.show_on_lock_screen",
-            self.indicator.show_on_lock_screen.to_string(),
+            this.indicator.show_on_lock_screen.to_string(),
         );
-        for timer in &self.wake_timers {
+        for timer in &this.wake_timers {
             kv(
                 "wake_timer",
                 format!(
@@ -3460,42 +3641,42 @@ impl PowerSettings {
                 ),
             );
         }
-        for policy in &self.app_policies {
+        for policy in &this.app_policies {
             kv(
                 "app_policy",
                 format!("{}|{}", policy.app_id, policy.background.name()),
             );
         }
-        kv("agent.enabled", self.agent.enabled.to_string());
+        kv("agent.enabled", this.agent.enabled.to_string());
         kv(
             "agent.require_confirmation_for_sensitive",
-            self.agent.require_confirmation_for_sensitive.to_string(),
+            this.agent.require_confirmation_for_sensitive.to_string(),
         );
         kv(
             "agent.max_actions_per_session",
-            self.agent.max_actions_per_session.to_string(),
+            this.agent.max_actions_per_session.to_string(),
         );
-        kv("agent.audit.enabled", self.agent.audit.enabled.to_string());
+        kv("agent.audit.enabled", this.agent.audit.enabled.to_string());
         kv(
             "agent.audit.max_entries",
-            self.agent.audit.max_entries.to_string(),
+            this.agent.audit.max_entries.to_string(),
         );
         kv(
             "agent.audit.retention_days",
-            self.agent.audit.retention_days.to_string(),
+            this.agent.audit.retention_days.to_string(),
         );
         kv(
             "agent.audit.redact_paths",
-            self.agent.audit.redact_paths.to_string(),
+            this.agent.audit.redact_paths.to_string(),
         );
         kv(
             "agent.audit.require_for_mutations",
-            self.agent.audit.require_audit_for_mutations.to_string(),
+            this.agent.audit.require_audit_for_mutations.to_string(),
         );
         for action in AgentAction::ALL {
             kv(
                 &format!("agent.permission.{}", action.as_str()),
-                self.agent.permission(action).as_str().into(),
+                this.agent.permission(action).as_str().into(),
             );
         }
         out
@@ -3508,11 +3689,17 @@ impl PowerSettings {
     /// `wake_timer` / `app_policy` repeat per identity, first
     /// line per id/app wins.
     pub fn parse(text: &str) -> Self {
+        if text.len() > MAX_CONFIG_BYTES {
+            return Self::default();
+        }
         let mut s = Self::default();
         let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut seen_policy_apps: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        for line in text.lines() {
+        for line in text.lines().take(MAX_CONFIG_LINES) {
+            if line.len() > MAX_CONFIG_LINE_BYTES {
+                continue;
+            }
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -3521,7 +3708,55 @@ impl PowerSettings {
                 continue;
             };
             let (key, value) = (key.trim(), value.trim());
-            if !matches!(key, "wake_timer" | "app_policy") {
+            // Only known scalar keys are remembered (first wins);
+            // unknown-key floods cannot grow the seen set.
+            const KNOWN: &[&str] = &[
+                "profile.ac",
+                "profile.battery",
+                "profile.auto_switch",
+                "profile.saver_overrides",
+                "timeouts.require_sign_in_on_wake",
+                "timeouts.dynamic_lock",
+                "buttons.lid_ac",
+                "buttons.lid_battery",
+                "buttons.ignore_lid_when_docked",
+                "buttons.power",
+                "buttons.sleep",
+                "saver.auto_enable",
+                "saver.threshold_pct",
+                "saver.disable_when_charging",
+                "saver.override",
+                "saver.reduce_brightness",
+                "saver.brightness_cap_pct",
+                "saver.limit_background",
+                "saver.defer_updates",
+                "saver.reduce_visual_effects",
+                "critical.low_pct",
+                "critical.critical_pct",
+                "critical.action",
+                "critical.low_notification",
+                "critical.charging_notification",
+                "critical.full_notification",
+                "charge_limit.enabled",
+                "charge_limit.limit_pct",
+                "charge_limit.start_pct",
+                "charge_limit.full_once",
+                "indicator.show_in_tray",
+                "indicator.style",
+                "indicator.show_on_lock_screen",
+                "agent.enabled",
+                "agent.require_confirmation_for_sensitive",
+                "agent.max_actions_per_session",
+                "agent.audit.enabled",
+                "agent.audit.max_entries",
+                "agent.audit.retention_days",
+                "agent.audit.redact_paths",
+                "agent.audit.require_for_mutations",
+            ];
+            if KNOWN.contains(&key)
+                || key.starts_with("timeouts.")
+                || key.starts_with("agent.permission.")
+            {
                 if seen_keys.contains(&key) {
                     continue;
                 }
@@ -3594,7 +3829,7 @@ impl PowerSettings {
                     }
                 }
                 "saver.threshold_pct" => {
-                    if let Ok(v) = value.parse() {
+                    if let Some(v) = canonical_u64(value).and_then(|v| u8::try_from(v).ok()) {
                         s.saver.threshold_pct = v;
                     }
                 }
@@ -3614,7 +3849,7 @@ impl PowerSettings {
                     }
                 }
                 "saver.brightness_cap_pct" => {
-                    if let Ok(v) = value.parse() {
+                    if let Some(v) = canonical_u64(value).and_then(|v| u8::try_from(v).ok()) {
                         s.saver.brightness_cap_pct = v;
                     }
                 }
@@ -3634,12 +3869,12 @@ impl PowerSettings {
                     }
                 }
                 "critical.low_pct" => {
-                    if let Ok(v) = value.parse() {
+                    if let Some(v) = canonical_u64(value).and_then(|v| u8::try_from(v).ok()) {
                         s.critical.low_pct = v;
                     }
                 }
                 "critical.critical_pct" => {
-                    if let Ok(v) = value.parse() {
+                    if let Some(v) = canonical_u64(value).and_then(|v| u8::try_from(v).ok()) {
                         s.critical.critical_pct = v;
                     }
                 }
@@ -3669,12 +3904,13 @@ impl PowerSettings {
                     }
                 }
                 "charge_limit.limit_pct" => {
-                    if let Ok(v) = value.parse() {
+                    if let Some(v) = canonical_u64(value).and_then(|v| u8::try_from(v).ok()) {
                         s.charge_limit.limit_pct = v;
                     }
                 }
                 "charge_limit.start_pct" => {
-                    s.charge_limit.start_threshold_pct = value.parse().ok();
+                    s.charge_limit.start_threshold_pct =
+                        canonical_u64(value).and_then(|v| u8::try_from(v).ok());
                 }
                 "charge_limit.full_once" => {
                     if let Some(v) = bool_of(value) {
@@ -3707,7 +3943,11 @@ impl PowerSettings {
                                 id: parts[0].to_string(),
                                 label: parts[1].to_string(),
                                 schedule,
-                                enabled: parts[3] == "true",
+                                enabled: match parts[3] {
+                                    "true" => true,
+                                    "false" => false,
+                                    _ => continue,
+                                },
                                 wake_from,
                                 action_label: parts[5].to_string(),
                             };
@@ -3736,7 +3976,7 @@ impl PowerSettings {
                     }
                 }
                 "agent.max_actions_per_session" => {
-                    if let Ok(v) = value.parse() {
+                    if let Some(v) = canonical_u64(value).and_then(|v| u32::try_from(v).ok()) {
                         s.agent.max_actions_per_session = v;
                     }
                 }
@@ -3746,12 +3986,12 @@ impl PowerSettings {
                     }
                 }
                 "agent.audit.max_entries" => {
-                    if let Ok(v) = value.parse() {
+                    if let Some(v) = canonical_u64(value).and_then(|v| u32::try_from(v).ok()) {
                         s.agent.audit.max_entries = v;
                     }
                 }
                 "agent.audit.retention_days" => {
-                    if let Ok(v) = value.parse() {
+                    if let Some(v) = canonical_u64(value).and_then(|v| u16::try_from(v).ok()) {
                         s.agent.audit.retention_days = v;
                     }
                 }
@@ -3837,7 +4077,7 @@ impl Section {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum RowKind {
     Info(String),
     Toggle {
@@ -3856,7 +4096,7 @@ pub enum RowKind {
     SessionAction(SessionAction),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Row {
     pub id: &'static str,
     pub label: String,
@@ -3868,16 +4108,16 @@ pub struct Row {
 fn info(id: &'static str, label: &str, desc: &str, value: String) -> Row {
     Row {
         id,
-        label: label.into(),
-        desc: desc.into(),
-        kind: RowKind::Info(value),
+        label: bounded_render(label, 128),
+        desc: bounded_render(desc, 256),
+        kind: RowKind::Info(bounded_render(&value, 256)),
     }
 }
 fn toggle(id: &'static str, label: &str, desc: &str, on: bool) -> Row {
     Row {
         id,
-        label: label.into(),
-        desc: desc.into(),
+        label: bounded_render(label, 128),
+        desc: bounded_render(desc, 256),
         kind: RowKind::Toggle { on },
     }
 }
@@ -3891,8 +4131,8 @@ fn choice<T: Copy + PartialEq>(
 ) -> Row {
     Row {
         id,
-        label: label.into(),
-        desc: desc.into(),
+        label: bounded_render(label, 128),
+        desc: bounded_render(desc, 256),
         kind: RowKind::Choice {
             options: all.iter().map(|v| label_of(*v).to_string()).collect(),
             selected: all.iter().position(|v| *v == current).unwrap_or(0),
@@ -3902,10 +4142,10 @@ fn choice<T: Copy + PartialEq>(
 fn stepper(id: &'static str, label: &str, desc: &str, text: String, frac: f32) -> Row {
     Row {
         id,
-        label: label.into(),
-        desc: desc.into(),
+        label: bounded_render(label, 128),
+        desc: bounded_render(desc, 256),
         kind: RowKind::Stepper {
-            label: text,
+            label: bounded_render(&text, 128),
             frac: frac.clamp(0.0, 1.0),
         },
     }
@@ -4149,7 +4389,7 @@ pub fn rows(section: Section, s: &PowerSettings, snapshot: &PowerSnapshot) -> Ve
                 "Firmware threshold now",
                 LIVE,
                 match snapshot.primary_battery() {
-                    Some(b) => match b.charge_end_threshold_pct {
+                    Some(b) => match b.charge_end_threshold_pct.filter(|v| *v <= 100) {
                         Some(pct) => format!("{pct}%"),
                         None => "Not reported by firmware".into(),
                     },
@@ -4172,8 +4412,10 @@ pub fn rows(section: Section, s: &PowerSettings, snapshot: &PowerSnapshot) -> Ve
                     "None".into(),
                 )]
             } else {
-                s.wake_timers
+                let mut rows: Vec<Row> = s
+                    .wake_timers
                     .iter()
+                    .take(MAX_WAKE_TIMERS)
                     .map(|t| {
                         info(
                             "power.wake_timers.item",
@@ -4187,7 +4429,19 @@ pub fn rows(section: Section, s: &PowerSettings, snapshot: &PowerSnapshot) -> Ve
                             ),
                         )
                     })
-                    .collect()
+                    .collect();
+                if s.wake_timers.len() > MAX_WAKE_TIMERS {
+                    rows.push(info(
+                        "power.wake_timers.excess",
+                        "Wake timers",
+                        PLAN,
+                        format!(
+                            "{} further timer(s) not shown",
+                            s.wake_timers.len() - MAX_WAKE_TIMERS
+                        ),
+                    ));
+                }
+                rows
             }
         }
         Section::Energy => vec![
@@ -4291,7 +4545,10 @@ fn battery_rows(s: &PowerSettings, snapshot: &PowerSnapshot) -> Vec<Row> {
                 "power.battery.capacity",
                 "Charge",
                 LIVE,
-                opt(b.capacity_pct.map(|v| format!("{v}%"))),
+                opt(b
+                    .capacity_pct
+                    .filter(|v| *v <= 100)
+                    .map(|v| format!("{v}%"))),
             ));
             rows.push(info(
                 "power.battery.status",
@@ -4357,7 +4614,7 @@ pub enum RowAction {
     Activate,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Effect {
     None,
     /// Model changed; caller persists `to_text()`.
@@ -4369,15 +4626,15 @@ pub enum Effect {
 }
 
 fn cycle<T: Copy + PartialEq>(all: &[T], current: T, dir: i32) -> T {
-    let idx = all.iter().position(|v| *v == current).unwrap_or(0) as i32;
-    all[(idx + dir).rem_euclid(all.len() as i32) as usize]
+    let idx = all.iter().position(|v| *v == current).unwrap_or(0) as i64;
+    all[(idx + i64::from(dir.signum())).rem_euclid(all.len() as i64) as usize]
 }
 
 /// Apply a row interaction to the model. Session rows only ever
 /// return a plan needing confirmation; nothing executes.
 pub fn apply(s: &mut PowerSettings, id: &str, action: RowAction) -> (Effect, String) {
     let dir = match action {
-        RowAction::Cycle { dir } | RowAction::Step { dir } => dir,
+        RowAction::Cycle { dir } | RowAction::Step { dir } => dir.signum(),
         _ => 1,
     };
     let stored = |msg: String| (Effect::StoredOnly, msg);
@@ -4551,7 +4808,10 @@ pub fn apply(s: &mut PowerSettings, id: &str, action: RowAction) -> (Effect, Str
         "power.session.shutdown" => session_effect(SessionAction::Shutdown),
         "power.session.lock" => session_effect(SessionAction::Lock),
         "power.session.logout" => session_effect(SessionAction::LogOut),
-        _ => (Effect::None, format!("unknown power row: {id}")),
+        _ => (
+            Effect::None,
+            format!("unknown power row: {}", bounded_render(id, 128)),
+        ),
     }
 }
 
@@ -4608,7 +4868,7 @@ pub enum ExecStatus {
     Refused,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExecOutcome {
     pub status: ExecStatus,
     pub message: String,
@@ -4641,12 +4901,20 @@ pub const POWER_BACKEND_PROGRAMS: &[&str] = &[
 /// (shell strings, governor writes, RTC alarms, arbitrary
 /// systemctl units) from ever reaching a runner.
 pub fn validate_power_argv(argv: &[String]) -> Result<(), String> {
+    if argv.len() > MAX_ARGV
+        || argv
+            .iter()
+            .any(|a| a.len() > 256 || a.chars().any(|c| c.is_control() || is_format_char(c)))
+    {
+        return Err("argv exceeds bounded allowlisted form".into());
+    }
     let Some((program, args)) = argv.split_first() else {
         return Err("empty argv".into());
     };
     if !POWER_BACKEND_PROGRAMS.contains(&program.as_str()) {
         return Err(format!(
-            "{program} is not an allowlisted power backend (no shell, no sudo, no direct sysfs/governor writes)"
+            "{} is not an allowlisted power backend (no shell, no sudo, no direct sysfs/governor writes)",
+            bounded_render(program, 64)
         ));
     }
     let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
@@ -4683,7 +4951,7 @@ pub fn validate_power_argv(argv: &[String]) -> Result<(), String> {
     } else {
         Err(format!(
             "argv {:?} is not an allowlisted power command",
-            argv.join(" ")
+            bounded_render(&argv.join(" "), 256)
         ))
     }
 }
@@ -4711,10 +4979,10 @@ pub fn execute_plan_with(
     confirmed: bool,
 ) -> ExecOutcome {
     let mut attempted: Vec<Vec<String>> = Vec::new();
-    if plan.is_empty() {
+    if plan.is_empty() || plan.len() > MAX_PLAN_STEPS {
         return ExecOutcome::new(
             ExecStatus::Refused,
-            "empty power plan; nothing to execute".into(),
+            "empty or over-cap power plan; nothing to execute".into(),
             attempted,
         );
     }
@@ -4746,7 +5014,7 @@ pub fn execute_plan_with(
     for step in plan {
         match run_argv(runner, &mut attempted, &step.argv) {
             Ok(out) if out.success => {
-                messages.push(step.description.clone());
+                messages.push(bounded_render(&step.description, 256));
                 // Read back a profile set.
                 if step.argv.first().map(|s| s.as_str()) == Some("powerprofilesctl")
                     && step.argv.get(1).map(|s| s.as_str()) == Some("set")
@@ -4759,7 +5027,7 @@ pub fn execute_plan_with(
                                 ExecStatus::Failed,
                                 format!(
                                     "power profile set to {want} but read back as {:?}; not claiming success",
-                                    rb.stdout.trim()
+                                    bounded_render(rb.stdout.trim(), 128)
                                 ),
                                 attempted,
                             );
@@ -4776,13 +5044,16 @@ pub fn execute_plan_with(
                     format!(
                         "{} failed: {}",
                         step.display(),
-                        out.stderr
-                            .trim()
-                            .lines()
-                            .last()
-                            .filter(|l| !l.is_empty())
-                            .or_else(|| out.stdout.trim().lines().last())
-                            .unwrap_or("no output (polkit may have been declined)")
+                        bounded_render(
+                            out.stderr
+                                .trim()
+                                .lines()
+                                .last()
+                                .filter(|l| !l.is_empty())
+                                .or_else(|| out.stdout.trim().lines().last())
+                                .unwrap_or("no output (polkit may have been declined)"),
+                            256
+                        )
                     ),
                     attempted,
                 )
@@ -4790,7 +5061,11 @@ pub fn execute_plan_with(
             Err(e) => {
                 return ExecOutcome::new(
                     ExecStatus::Unavailable,
-                    format!("{} unavailable: {e}; nothing changed", step.argv[0]),
+                    format!(
+                        "{} unavailable: {}; nothing changed",
+                        bounded_render(&step.argv[0], 64),
+                        bounded_render(&e, 256)
+                    ),
                     attempted,
                 )
             }
@@ -4853,7 +5128,7 @@ pub fn set_brightness_with(pct: u8, runner: Runner<'_>) -> ExecOutcome {
                 m.stdout.trim().parse::<u64>(),
             ) {
                 if mv > 0 {
-                    let read_pct = (gv * 100 / mv) as i64;
+                    let read_pct = (gv.saturating_mul(100) / mv).min(10_000) as i64;
                     if (read_pct - i64::from(pct.min(100))).abs() > 2 {
                         out.status = ExecStatus::Failed;
                         out.message = format!(
@@ -4878,6 +5153,8 @@ pub fn set_brightness_with(pct: u8, runner: Runner<'_>) -> ExecOutcome {
 pub fn parse_inhibitors(stdout: &str) -> Vec<String> {
     stdout
         .lines()
+        .take(4096)
+        .filter(|l| l.len() <= 1024)
         .map(|l| l.trim())
         .filter(|l| !l.is_empty() && !l.starts_with("WHO") && !l.contains("inhibitors listed"))
         .filter_map(|l| {
@@ -4896,11 +5173,14 @@ pub fn parse_inhibitors(stdout: &str) -> Vec<String> {
                 .map(|(why, _mode)| why.trim())
                 .filter(|w| !w.is_empty())
                 .unwrap_or(why_mode);
-            Some(if why.is_empty() {
-                format!("{who} ({what})")
-            } else {
-                format!("{who}: {why} ({what})")
-            })
+            Some(bounded_render(
+                &if why.is_empty() {
+                    format!("{who} ({what})")
+                } else {
+                    format!("{who}: {why} ({what})")
+                },
+                128,
+            ))
         })
         .take(16)
         .collect()
@@ -5013,6 +5293,8 @@ pub fn apply_power_host_with(
     os: OsKind,
     s: &PowerSettings,
 ) -> HostOutcome {
+    let owned = s.clone().sanitized();
+    let s = &owned;
     let mut a = HostApply::new();
     match os {
         OsKind::Linux => {
@@ -5270,6 +5552,358 @@ pub fn apply_power_host_with(
         }
     }
     a.finish("Power")
+}
+
+// Bounded Debug: forged string/list fields never render unbounded
+// or with raw control/format characters; lists show exact excess.
+fn dbg_str(text: &str) -> String {
+    bounded_render(text, 128)
+}
+fn dbg_opt(text: &Option<String>) -> Option<String> {
+    text.as_deref().map(dbg_str)
+}
+macro_rules! bounded_debug {
+    ($t:ty, $name:literal, $($field:ident),+ $(,)?) => {
+        impl std::fmt::Debug for $t {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct($name) $(.field(stringify!($field), &self.$field))+ .finish()
+            }
+        }
+    };
+}
+impl std::fmt::Debug for BatteryInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatteryInfo")
+            .field("name", &dbg_str(&self.name))
+            .field("present", &self.present)
+            .field("manufacturer", &dbg_opt(&self.manufacturer))
+            .field("model", &dbg_opt(&self.model))
+            .field("has_serial", &self.has_serial)
+            .field("technology", &self.technology)
+            .field("status", &self.status)
+            .field("health", &self.health)
+            .field("capacity_level", &self.capacity_level)
+            .field("capacity_pct", &self.capacity_pct)
+            .field("cycle_count", &self.cycle_count)
+            .field("voltage_mv", &self.voltage_mv)
+            .field("energy_now_mwh", &self.energy_now_mwh)
+            .field("energy_full_mwh", &self.energy_full_mwh)
+            .field("power_now_mw", &self.power_now_mw)
+            .field("temp_deci_c", &self.temp_deci_c)
+            .finish_non_exhaustive()
+    }
+}
+impl std::fmt::Debug for AcAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcAdapter")
+            .field("name", &dbg_str(&self.name))
+            .field("online", &self.online)
+            .finish()
+    }
+}
+impl std::fmt::Debug for SnapshotSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LinuxSysfs => write!(f, "LinuxSysfs"),
+            Self::Fixture => write!(f, "Fixture"),
+            Self::Unavailable(r) => f.debug_tuple("Unavailable").field(&dbg_str(r)).finish(),
+        }
+    }
+}
+impl std::fmt::Debug for PowerSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PowerSnapshot")
+            .field("batteries_len", &self.batteries.len())
+            .field(
+                "batteries",
+                &self.batteries.iter().take(4).collect::<Vec<_>>(),
+            )
+            .field("ac_adapters_len", &self.ac_adapters.len())
+            .field(
+                "ac_adapters",
+                &self.ac_adapters.iter().take(4).collect::<Vec<_>>(),
+            )
+            .field("source", &self.source)
+            .field("read_at_unix", &self.read_at_unix)
+            .finish()
+    }
+}
+impl std::fmt::Debug for PlannedCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlannedCommand")
+            .field("argv_len", &self.argv.len())
+            .field(
+                "argv",
+                &self
+                    .argv
+                    .iter()
+                    .take(MAX_ARGV)
+                    .map(|a| dbg_str(a))
+                    .collect::<Vec<_>>(),
+            )
+            .field("privilege", &self.privilege)
+            .field("description", &dbg_str(&self.description))
+            .finish()
+    }
+}
+impl std::fmt::Debug for AppBatteryPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppBatteryPolicy")
+            .field("app_id", &dbg_str(&self.app_id))
+            .field("background", &self.background)
+            .finish()
+    }
+}
+impl std::fmt::Debug for AppBatteryUsage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppBatteryUsage")
+            .field("app_id", &dbg_str(&self.app_id))
+            .field("display_name", &dbg_str(&self.display_name))
+            .field("energy_mwh", &self.energy_mwh)
+            .field("foreground_min", &self.foreground_min)
+            .field("background_min", &self.background_min)
+            .finish()
+    }
+}
+impl std::fmt::Debug for WakeTimer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WakeTimer")
+            .field("id", &dbg_str(&self.id))
+            .field("label", &dbg_str(&self.label))
+            .field("schedule", &self.schedule)
+            .field("enabled", &self.enabled)
+            .field("wake_from", &self.wake_from)
+            .field("action_label", &dbg_str(&self.action_label))
+            .finish()
+    }
+}
+impl std::fmt::Debug for SessionActionPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionActionPlan")
+            .field("action", &self.action)
+            .field("delay_secs", &self.delay_secs)
+            .field("save_session", &self.save_session)
+            .field("inhibitors_len", &self.inhibitors.len())
+            .field(
+                "inhibitors",
+                &self
+                    .inhibitors
+                    .iter()
+                    .take(4)
+                    .map(|i| dbg_str(i))
+                    .collect::<Vec<_>>(),
+            )
+            .field("force", &self.force)
+            .field("commands_len", &self.commands.len())
+            .field(
+                "commands",
+                &self.commands.iter().take(4).collect::<Vec<_>>(),
+            )
+            .field("confirmation", &self.confirmation)
+            .finish()
+    }
+}
+impl std::fmt::Debug for ConfirmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PhraseMismatch { expected } => f
+                .debug_struct("PhraseMismatch")
+                .field("expected", expected)
+                .finish(),
+            Self::NotConfirmed => write!(f, "NotConfirmed"),
+            Self::Inhibited { inhibitors } => f
+                .debug_struct("Inhibited")
+                .field("inhibitors_len", &inhibitors.len())
+                .field(
+                    "inhibitors",
+                    &inhibitors
+                        .iter()
+                        .take(4)
+                        .map(|i| dbg_str(i))
+                        .collect::<Vec<_>>(),
+                )
+                .finish(),
+            Self::IncoherentPlan => write!(f, "IncoherentPlan"),
+        }
+    }
+}
+bounded_debug!(ConfirmedPlan, "ConfirmedPlan", plan, confirmed_at_unix);
+impl std::fmt::Debug for EnergyReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnergyReport")
+            .field("period_days", &self.period_days)
+            .field("consumed_mwh", &self.consumed_mwh)
+            .field("charged_mwh", &self.charged_mwh)
+            .field("screen_on_min", &self.screen_on_min)
+            .field("sleep_min", &self.sleep_min)
+            .field("per_app_len", &self.per_app.len())
+            .field("per_app", &self.per_app.iter().take(4).collect::<Vec<_>>())
+            .field("battery_full_mwh", &self.battery_full_mwh)
+            .finish()
+    }
+}
+impl std::fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("unix_secs", &self.unix_secs)
+            .field("action", &self.action)
+            .field("decision", &self.decision)
+            .field("detail", &dbg_str(&self.detail))
+            .finish()
+    }
+}
+impl std::fmt::Debug for AuditLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditLog")
+            .field("entries_len", &self.entries.len())
+            .field("entries", &self.entries.iter().take(4).collect::<Vec<_>>())
+            .field("max_entries", &self.max_entries)
+            .field("redact_paths", &self.redact_paths)
+            .finish()
+    }
+}
+impl std::fmt::Debug for AgentMutation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "AgentMutation({})",
+            bounded_render(&self.describe(), 256)
+        )
+    }
+}
+impl std::fmt::Debug for AgentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AgentError({})", bounded_render(&self.message(), 256))
+    }
+}
+impl std::fmt::Debug for AgentContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Typed confirmation is a credential-like phrase: never render it.
+        f.debug_struct("AgentContext")
+            .field("actions_used", &self.actions_used)
+            .field("confirmed", &self.confirmed)
+            .field(
+                "typed_confirmation",
+                &self.typed_confirmation.as_ref().map(|_| "[redacted]"),
+            )
+            .field("unix_secs", &self.unix_secs)
+            .finish()
+    }
+}
+impl std::fmt::Debug for AgentOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stored(m) => f.debug_tuple("Stored").field(&dbg_str(m)).finish(),
+            Self::SessionPlan(p) => f.debug_tuple("SessionPlan").field(p).finish(),
+        }
+    }
+}
+impl std::fmt::Debug for PowerSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PowerSettings")
+            .field("profile", &self.profile)
+            .field("timeouts", &self.timeouts)
+            .field("buttons", &self.buttons)
+            .field("saver", &self.saver)
+            .field("critical", &self.critical)
+            .field("charge_limit", &self.charge_limit)
+            .field("wake_timers_len", &self.wake_timers.len())
+            .field(
+                "wake_timers",
+                &self.wake_timers.iter().take(4).collect::<Vec<_>>(),
+            )
+            .field("app_policies_len", &self.app_policies.len())
+            .field(
+                "app_policies",
+                &self.app_policies.iter().take(4).collect::<Vec<_>>(),
+            )
+            .field("indicator", &self.indicator)
+            .field("agent", &self.agent)
+            .finish()
+    }
+}
+impl std::fmt::Debug for ConfigIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigIssue")
+            .field("field", &self.field)
+            .field("severity", &self.severity)
+            .field("message", &dbg_str(&self.message))
+            .finish()
+    }
+}
+impl std::fmt::Debug for RowKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Info(v) => f.debug_tuple("Info").field(&dbg_str(v)).finish(),
+            Self::Toggle { on } => f.debug_struct("Toggle").field("on", on).finish(),
+            Self::Choice { options, selected } => f
+                .debug_struct("Choice")
+                .field("options_len", &options.len())
+                .field(
+                    "options",
+                    &options
+                        .iter()
+                        .take(8)
+                        .map(|o| dbg_str(o))
+                        .collect::<Vec<_>>(),
+                )
+                .field("selected", selected)
+                .finish(),
+            Self::Stepper { label, frac } => f
+                .debug_struct("Stepper")
+                .field("label", &dbg_str(label))
+                .field("frac", frac)
+                .finish(),
+            Self::SessionAction(a) => f.debug_tuple("SessionAction").field(a).finish(),
+        }
+    }
+}
+impl std::fmt::Debug for Row {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Row")
+            .field("id", &self.id)
+            .field("label", &dbg_str(&self.label))
+            .field("desc", &dbg_str(&self.desc))
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+impl std::fmt::Debug for Effect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => write!(f, "None"),
+            Self::StoredOnly => write!(f, "StoredOnly"),
+            Self::NeedsConfirmation(p) => f.debug_tuple("NeedsConfirmation").field(p).finish(),
+            Self::PlanOnly(plan) => f
+                .debug_struct("PlanOnly")
+                .field("plan_len", &plan.len())
+                .field("plan", &plan.iter().take(4).collect::<Vec<_>>())
+                .finish(),
+        }
+    }
+}
+impl std::fmt::Debug for ExecOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecOutcome")
+            .field("status", &self.status)
+            .field("message", &dbg_str(&self.message))
+            .field("attempted_len", &self.attempted.len())
+            .field(
+                "attempted",
+                &self
+                    .attempted
+                    .iter()
+                    .take(4)
+                    .map(|a| {
+                        a.iter()
+                            .take(MAX_ARGV)
+                            .map(|x| dbg_str(x))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 #[cfg(test)]
@@ -6621,5 +7255,144 @@ mod chief0641_tests {
         let s = PowerSettings::parse(&text);
         assert_eq!(s.app_policy("bank"), BackgroundPolicy::Restricted);
         assert!(s.agent.enabled);
+    }
+}
+
+#[cfg(test)]
+mod settings_power_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn settings_power_bounded_cf_identity_caps_pins() {
+        assert!(TESTING_BACKLOG_OWED.contains("owner chief/hardware"));
+        assert!(TESTING_BACKLOG_OWED.contains("real-hardware"));
+        // Identity refusal: punctuation-only / dot forms are not ids.
+        for bad in [
+            "",
+            ".",
+            "..",
+            "...",
+            "-",
+            "-x",
+            ".x",
+            "x.",
+            "a..b",
+            "a b",
+            "a\u{202e}b",
+        ] {
+            assert!(!valid_app_id(bad), "{bad:?}");
+            assert!(!valid_supply_name(bad), "{bad:?}");
+        }
+        assert!(valid_app_id("org.example.app"));
+        assert!(valid_supply_name("BAT0"));
+        // Hostile readout text is bounded/neutralised, serial absent.
+        let long = format!("Maker\u{202e}{}", "x".repeat(100_000));
+        let (_, b, _) = parse_supply_files(
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("manufacturer", &long),
+                ("capacity", "73"),
+            ],
+        )
+        .unwrap();
+        let b = b.unwrap();
+        assert!(b.manufacturer.as_ref().unwrap().chars().count() <= 128);
+        assert!(!format!("{b:?}").contains('\u{202e}'));
+        assert!(format!("{b:?}").len() < 2048);
+        // Forged snapshot/settings Debug and rows stay bounded.
+        let mut s = PowerSettings::default();
+        s.wake_timers = (0..500)
+            .map(|i| WakeTimer {
+                id: format!("t{i}"),
+                label: format!("L\u{202e}{}", "y".repeat(1000)),
+                schedule: WakeSchedule::Daily { minute_of_day: 60 },
+                enabled: true,
+                wake_from: WakeFrom::Both,
+                action_label: "z".repeat(1000),
+            })
+            .collect();
+        assert!(format!("{s:?}").len() < 8192);
+        let rows = rows(
+            Section::WakeTimers,
+            &s,
+            &PowerSnapshot::unavailable(&"r".repeat(100_000)),
+        );
+        assert_eq!(rows.len(), MAX_WAKE_TIMERS + 1);
+        assert!(rows
+            .iter()
+            .all(|r| r.label.chars().count() <= 128 && !r.label.contains('\u{202e}')));
+        assert!(s.validate().len() <= MAX_VALIDATION_ISSUES);
+        // Extreme directions saturate to one step, never overflow.
+        assert_eq!(cycle_timeout(Some(5), i32::MAX), Some(10));
+        assert_eq!(cycle_timeout(Some(5), i32::MIN), Some(3));
+        let mut s2 = PowerSettings::default();
+        apply(
+            &mut s2,
+            "power.saver.threshold",
+            RowAction::Step { dir: i32::MAX },
+        );
+        assert_eq!(s2.saver.threshold_pct, 25);
+        // Canonical config numbers; forged serializer reparses sanitized.
+        let parsed = PowerSettings::parse("saver.threshold_pct=+35\ncharge_limit.limit_pct=085\n");
+        assert_eq!(parsed.saver.threshold_pct, 20);
+        assert_eq!(parsed.charge_limit.limit_pct, 80);
+        let mut forged = PowerSettings::default();
+        forged.saver.threshold_pct = 250;
+        forged.app_policies.push(AppBatteryPolicy {
+            app_id: "...".into(),
+            background: BackgroundPolicy::Unrestricted,
+        });
+        let text = forged.to_text();
+        assert!(!text.contains("...|"));
+        assert_eq!(
+            PowerSettings::parse(&text).saver.threshold_pct,
+            MAX_SAVER_THRESHOLD_PCT
+        );
+        assert!(
+            PowerSettings::parse(&"x".repeat(MAX_CONFIG_BYTES + 1))
+                .agent
+                .enabled
+                == false
+        );
+        // Charge/wake plans refuse forged values.
+        let mut charge = ChargeLimitSettings {
+            enabled: true,
+            limit_pct: 250,
+            start_threshold_pct: Some(249),
+            charge_to_full_once: false,
+        };
+        assert!(charge.plan_commands("BAT0").is_empty());
+        charge.limit_pct = 80;
+        charge.start_threshold_pct = Some(85);
+        assert!(charge.plan_commands("BAT0").is_empty());
+        // Audit detail bounded, Cf-free, path-redacted; typed phrase redacted in Debug.
+        let mut log = AuditLog::from_config(&AuditConfig::default());
+        log.record(
+            1,
+            AgentAction::ViewPower,
+            Decision::Allow,
+            &format!("ok\u{202e} /home/u/secret {}", "q".repeat(100_000)),
+        );
+        assert!(log.entries()[0].detail.chars().count() <= 200);
+        assert!(
+            !log.entries()[0].detail.contains('\u{202e}')
+                && !log.entries()[0].detail.contains("/home")
+        );
+        let ctx = AgentContext {
+            typed_confirmation: Some("SHUTDOWN".into()),
+            ..Default::default()
+        };
+        assert!(!format!("{ctx:?}").contains("SHUTDOWN"));
+        // Executor argv/plan bounds.
+        assert!(validate_power_argv(&vec!["systemctl".into(), "suspend\u{202e}".into()]).is_err());
+        assert!(validate_power_argv(&vec!["x".repeat(100_000)]).is_err());
+        let inhibitors = parse_inhibitors(&format!(
+            "WHO UID USER PID COMM WHAT WHY MODE\nEvil\u{202e} 1 u 2 c sleep {} block\n",
+            "w".repeat(5000)
+        ));
+        assert!(inhibitors
+            .iter()
+            .all(|i| i.chars().count() <= 128 && !i.contains('\u{202e}')));
     }
 }
