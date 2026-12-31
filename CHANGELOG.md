@@ -59,7 +59,26 @@ AI-assisted. No new dependencies, no WebView/Servo/Boa.
   (author `h1{font-size:1.5em}` was compounding on the UA
   heading size). Fixture tests per gap (HN table, Wikipedia nav,
   example.com heading/link, image sizing, long-word/mono,
-  coalescing, fixed bars). Device re-proof owed.
+  coalescing, fixed bars).
+- Live page session (Android 0.5.0, versionCode 8): the
+  engine keeps the DOM/JS runtime alive between
+  interactions (`nativeSessionLoad/Render/Click/Dispatch/
+  SetInput/Tick/Close`, CBSS1 header + CBDL1 v1 tail).
+  Taps dispatch click by document coordinates and repaint;
+  link clicks not `preventDefault`-ed return `hit_href`
+  for shell navigation through link policy; text focus
+  opens the keyboard, typing syncs via debounced
+  set-input, Enter/blur commit; timers tick while the
+  page is visible. Fallback session -> one-shot display
+  list -> reader, absent symbols caught. Local JS/UI
+  test pages + device proof harness under
+  `android/browser/test-pages/` and `android/browser/proof/`.
+  Gaps: no fixed/sticky layer, no select picker in
+  session mode, `focus_kind` does not distinguish
+  password/email/tel/number, JS-heavy apps still partial.
+  Device proof for 0.5.0 is still owed (test device was
+  unreachable during integration; host tests + APK build
+  are recorded on the PR).
 
 - New Android shell rendering surface: custom `PageView`
   paints a display list on Canvas (rects, real-font text
