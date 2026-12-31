@@ -30,6 +30,19 @@
 //!   — rendered mode: external CSS + mobile JS + desktop
 //!   engine layout converted to the shell's display list
 //!   (see `display_list` module and RENDERING.md).
+//! - Persistent page session (see `session` module for the
+//!   `CBSS1` frame protocol): `nativeSessionLoad(envelope +
+//!   viewport trailer)`, `nativeSessionRender(id + trailer)`,
+//!   `nativeSessionClick(id + f32 x + f32 y)`,
+//!   `nativeSessionDispatch(id + lp event + lp pathCsv +
+//!   lp key + u8 hasValue [+ lp value])`,
+//!   `nativeSessionSetInput(id + lp pathCsv + lp value +
+//!   u8 mode)`, `nativeSessionTick(id)`,
+//!   `nativeSessionClose(id)`. All integers big-endian, `lp`
+//!   is u32 length-prefixed UTF-8, ids are u64. Each returns
+//!   a `CBSS1` frame whose tail is a fresh CBDL1 list when
+//!   `repaint=1`. The DOM/JS runtime stays alive between
+//!   calls, so click/input/timer mutations repaint.
 //! - `nativeVersion()`
 //!
 //! The envelope is length-prefixed binary (`CBJS1` magic, u32
@@ -48,6 +61,7 @@
 //! dependencies.
 
 pub mod display_list;
+pub mod session;
 
 use crabby_browser::engine::{parse_html, Document, Node};
 use crabby_browser::js::{
@@ -55,6 +69,7 @@ use crabby_browser::js::{
     MobileScriptPlanEntry, ScriptReport,
 };
 pub use display_list::{display_list_from_html, Viewport};
+pub use session::{HitInfo, HitKind, InputMode, PageSession, SessionFrame, SessionHost};
 use std::ffi::c_void;
 
 /// Hard cap on HTML accepted from the shell (bytes). The shell
@@ -409,7 +424,7 @@ fn truncate(s: &str, max: usize) -> String {
 
 pub fn version_string() -> String {
     format!(
-        "crabby-browser-jni {} (pure-Rust engine, reader + bounded mobile JS + CBDL1 rendering)",
+        "crabby-browser-jni {} (pure-Rust engine, reader + bounded mobile JS + CBDL1 rendering + persistent page session)",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -579,6 +594,185 @@ fn display_list_envelope(bytes: &[u8]) -> Option<Vec<u8>> {
         viewport,
         true,
     )
+}
+
+// ---------------------------------------------------------- page session
+
+/// Concurrent persistent sessions. The shell is single-tab
+/// today; the cap bounds retained DOM/JS state if it grows
+/// tabs and forgets to close.
+const MAX_SESSIONS: usize = 4;
+
+fn session_registry() -> &'static std::sync::Mutex<std::collections::HashMap<u64, SessionHost>> {
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u64, SessionHost>>,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn next_session_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Load a persistent session from the same bytes as
+/// `nativeDisplayList` (CBJS1 envelope + viewport trailer).
+/// Returns the encoded CBSS1 load frame (header carries the
+/// new session id), or None to refuse.
+fn session_load_envelope(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 9 || bytes.len() > MAX_ENVELOPE_BYTES + 9 {
+        return None;
+    }
+    {
+        let registry = session_registry().lock().ok()?;
+        if registry.len() >= MAX_SESSIONS {
+            return None;
+        }
+    }
+    let (envelope, trailer) = bytes.split_at(bytes.len() - 9);
+    let viewport = parse_viewport_trailer(trailer)?;
+    let env = parse_envelope(envelope, true)?;
+    let (host, frame) =
+        SessionHost::load(env.html, env.url, env.headers, env.external, viewport, true)?;
+    let id = next_session_id();
+    {
+        let mut registry = session_registry().lock().ok()?;
+        if registry.len() >= MAX_SESSIONS {
+            return None; // host drops: thread closes
+        }
+        registry.insert(id, host);
+    }
+    Some(frame.encode(id))
+}
+
+fn parse_viewport_trailer(trailer: &[u8]) -> Option<Viewport> {
+    if trailer.len() != 9 {
+        return None;
+    }
+    let css_width = f32::from_be_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+    let dpr = f32::from_be_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+    let dark = match trailer[8] {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    Viewport::new(css_width, dpr, dark)
+}
+
+fn split_session_id(bytes: &[u8]) -> Option<(u64, &[u8])> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let id = u64::from_be_bytes(bytes[..8].try_into().ok()?);
+    Some((id, &bytes[8..]))
+}
+
+/// Run one interaction against a registered session and
+/// encode its frame. Calls serialize on the registry lock;
+/// the session thread itself never calls back into JNI.
+fn with_session(id: u64, f: impl FnOnce(&SessionHost) -> Option<SessionFrame>) -> Option<Vec<u8>> {
+    let registry = session_registry().lock().ok()?;
+    let host = registry.get(&id)?;
+    let frame = f(host)?;
+    Some(frame.encode(id))
+}
+
+fn session_render_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (id, trailer) = split_session_id(bytes)?;
+    let viewport = parse_viewport_trailer(trailer)?;
+    with_session(id, |host| host.render(viewport))
+}
+
+fn session_click_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (id, rest) = split_session_id(bytes)?;
+    if rest.len() != 8 {
+        return None;
+    }
+    let x = f32::from_be_bytes(rest[..4].try_into().ok()?);
+    let y = f32::from_be_bytes(rest[4..].try_into().ok()?);
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    with_session(id, |host| host.click_at(x, y))
+}
+
+fn session_dispatch_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (id, rest) = split_session_id(bytes)?;
+    let mut cur = Cursor {
+        bytes: rest,
+        pos: 0,
+    };
+    let event = cur.text(64)?;
+    // Event names are shell-chosen identifiers, never page
+    // data; refuse anything outside the identifier shape.
+    if event.is_empty()
+        || !event
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    let path = session::parse_path_csv(&cur.text(4096)?)?;
+    let key = cur.text(64)?;
+    let has_value = cur.take(1)?[0];
+    let value = match has_value {
+        0 => None,
+        1 => Some(cur.text(session::MAX_INPUT_VALUE_BYTES)?),
+        _ => return None,
+    };
+    if cur.pos != rest.len() {
+        return None;
+    }
+    with_session(id, |host| {
+        host.dispatch(
+            path,
+            event,
+            if key.is_empty() { None } else { Some(key) },
+            value,
+        )
+    })
+}
+
+fn session_set_input_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (id, rest) = split_session_id(bytes)?;
+    let mut cur = Cursor {
+        bytes: rest,
+        pos: 0,
+    };
+    let path = session::parse_path_csv(&cur.text(4096)?)?;
+    let value = cur.text(session::MAX_INPUT_VALUE_BYTES)?;
+    let mode = match cur.take(1)?[0] {
+        0 => InputMode::None,
+        1 => InputMode::Input,
+        2 => InputMode::InputChange,
+        3 => InputMode::Change,
+        _ => return None,
+    };
+    if cur.pos != rest.len() {
+        return None;
+    }
+    with_session(id, |host| host.set_input(path, value, mode))
+}
+
+fn session_tick_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (id, rest) = split_session_id(bytes)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    with_session(id, |host| host.tick())
+}
+
+fn session_close_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (id, rest) = split_session_id(bytes)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let host = {
+        let mut registry = session_registry().lock().ok()?;
+        registry.remove(&id)?
+    };
+    host.close();
+    Some(b"ok".to_vec())
 }
 
 // ------------------------------------------------------------------ JNI
@@ -786,6 +980,98 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_browser_NativeEngine_nativeDi
         Ok(Some(list)) if !list.is_empty() => write_bytes(env, &list),
         _ => std::ptr::null_mut(),
     }
+}
+
+/// Shared session-entrypoint body: read bytes, run the
+/// byte-protocol handler behind a panic boundary, write the
+/// encoded CBSS1 frame (or null on refusal/failure).
+unsafe fn session_jni(
+    env: JNIEnv,
+    input: JByteArray,
+    cap: usize,
+    handler: fn(&[u8]) -> Option<Vec<u8>>,
+) -> JByteArray {
+    let Some(bytes) = read_bytes(env, input, cap) else {
+        return std::ptr::null_mut();
+    };
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(&bytes)));
+    match out {
+        Ok(Some(frame)) if !frame.is_empty() => write_bytes(env, &frame),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_crabbyfiles_browser_NativeEngine_nativeSessionLoad(
+    env: JNIEnv,
+    _this: JObject,
+    input: JByteArray,
+) -> JByteArray {
+    session_jni(env, input, MAX_ENVELOPE_BYTES + 9, session_load_envelope)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_crabbyfiles_browser_NativeEngine_nativeSessionRender(
+    env: JNIEnv,
+    _this: JObject,
+    input: JByteArray,
+) -> JByteArray {
+    session_jni(env, input, 64, session_render_bytes)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_crabbyfiles_browser_NativeEngine_nativeSessionClick(
+    env: JNIEnv,
+    _this: JObject,
+    input: JByteArray,
+) -> JByteArray {
+    session_jni(env, input, 64, session_click_bytes)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_crabbyfiles_browser_NativeEngine_nativeSessionDispatch(
+    env: JNIEnv,
+    _this: JObject,
+    input: JByteArray,
+) -> JByteArray {
+    session_jni(
+        env,
+        input,
+        session::MAX_INPUT_VALUE_BYTES + 8192,
+        session_dispatch_bytes,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_crabbyfiles_browser_NativeEngine_nativeSessionSetInput(
+    env: JNIEnv,
+    _this: JObject,
+    input: JByteArray,
+) -> JByteArray {
+    session_jni(
+        env,
+        input,
+        session::MAX_INPUT_VALUE_BYTES + 8192,
+        session_set_input_bytes,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_crabbyfiles_browser_NativeEngine_nativeSessionTick(
+    env: JNIEnv,
+    _this: JObject,
+    input: JByteArray,
+) -> JByteArray {
+    session_jni(env, input, 64, session_tick_bytes)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_crabbyfiles_browser_NativeEngine_nativeSessionClose(
+    env: JNIEnv,
+    _this: JObject,
+    input: JByteArray,
+) -> JByteArray {
+    session_jni(env, input, 64, session_close_bytes)
 }
 
 #[no_mangle]
@@ -1010,6 +1296,75 @@ mod tests {
         bad.push(1);
         assert!(display_list_envelope(&bad).is_none());
         assert!(display_list_envelope(b"CBJS1").is_none());
+    }
+
+    fn frame_header(frame: &[u8]) -> (String, &[u8]) {
+        assert_eq!(&frame[..5], b"CBSS1");
+        let len = u32::from_be_bytes([frame[5], frame[6], frame[7], frame[8]]) as usize;
+        (
+            String::from_utf8(frame[9..9 + len].to_vec()).unwrap(),
+            &frame[9 + len..],
+        )
+    }
+
+    fn header_value<'a>(header: &'a str, key: &str) -> &'a str {
+        header
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| panic!("no {key} in {header}"))
+    }
+
+    #[test]
+    fn session_protocol_load_tick_close() {
+        let html = "<title>Session</title><p id=\"out\">waiting</p>\
+            <script>setTimeout(() => {\
+              document.getElementById('out').textContent = 'ticked';\
+            }, 30);</script>";
+        let mut bytes = envelope("https://example.com/", &[], html, Some(&[]));
+        bytes.extend_from_slice(&390.0f32.to_be_bytes());
+        bytes.extend_from_slice(&2.0f32.to_be_bytes());
+        bytes.push(0);
+        let frame = session_load_envelope(&bytes).expect("session load");
+        let (header, tail) = frame_header(&frame);
+        assert_eq!(header_value(&header, "repaint"), "1");
+        assert_eq!(header_value(&header, "scripts"), "1,0,0");
+        assert_eq!(header_value(&header, "pending_timers"), "1");
+        assert_eq!(&tail[..5], b"CBDL1");
+        let id: u64 = header_value(&header, "session").parse().unwrap();
+        let id_bytes = id.to_be_bytes();
+
+        // Tick before due: no repaint, empty tail.
+        let frame = session_tick_bytes(&id_bytes).expect("tick");
+        let (header, tail) = frame_header(&frame);
+        assert_eq!(header_value(&header, "repaint"), "0");
+        assert!(tail.is_empty());
+
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let frame = session_tick_bytes(&id_bytes).expect("tick due");
+        let (header, tail) = frame_header(&frame);
+        assert_eq!(header_value(&header, "repaint"), "1");
+        assert_eq!(header_value(&header, "pending_timers"), "0");
+        assert_eq!(header_value(&header, "next_timer_ms"), "-1");
+        assert!(tail.windows(6).any(|w| w == b"ticked"));
+
+        // Resize re-renders; malformed calls refuse.
+        let mut render = id_bytes.to_vec();
+        render.extend_from_slice(&360.0f32.to_be_bytes());
+        render.extend_from_slice(&2.0f32.to_be_bytes());
+        render.push(1);
+        assert!(session_render_bytes(&render).is_some());
+        assert!(session_click_bytes(&id_bytes).is_none());
+        assert!(session_tick_bytes(&[0u8; 4]).is_none());
+        assert!(session_dispatch_bytes(&id_bytes).is_none());
+
+        assert_eq!(session_close_bytes(&id_bytes).unwrap(), b"ok");
+        assert!(
+            session_tick_bytes(&id_bytes).is_none(),
+            "closed session gone"
+        );
+        assert!(session_close_bytes(&id_bytes).is_none());
     }
 
     #[test]
