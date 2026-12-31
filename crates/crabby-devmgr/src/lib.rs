@@ -2746,16 +2746,34 @@ pub fn is_sensitive_property(key: &str) -> bool {
         "pin",
         "psk",
         "otp",
+        // Shared supplement union keys: a property naming
+        // one of these carries credential material whole,
+        // like the joined/spaced forms the shared pass arms.
+        "bindpw",
+        "oauthcode",
+        "authenticate",
+        "mnemonic",
+        "sessionid",
+        "cookie",
+        "csrf",
+        "jwt",
     ];
-    let mut norm = String::new(); // capped; exact-match forms only
+    // Norm capped at the scan bound, so a compound
+    // label however long its residue sequence runs
+    // judges whole in the property sink exactly like
+    // the display sink, with no length bound shielding
+    // it; past the cap an identity compound prefix
+    // reaching the cap fails closed below.
+    let mut norm = String::new();
     let mut flat_tail = String::new();
     let mut flat_len = 0usize;
+    let mut pattern_match = false;
     for c in key.chars() {
         if is_untrusted_format_char(c) {
             continue;
         }
         if let Some(lc) = crate::inventory::fold_alnum(c) {
-            if norm.len() < 64 {
+            if norm.len() < 8192 {
                 norm.push(lc);
             }
             flat_tail.push(lc);
@@ -2769,15 +2787,66 @@ pub fn is_sensitive_property(key: &str) -> bool {
                 .filter(|p| p.ends_with(lc))
                 .any(|p| flat_tail.ends_with(p))
             {
-                return true;
+                pattern_match = true;
             }
-        } else if norm.len() < 64 && !norm.ends_with(' ') && !norm.is_empty() {
+        } else if norm.len() < 8192 && !norm.ends_with(' ') && !norm.is_empty() {
             norm.push(' ');
         }
     }
     let norm = norm.trim();
+    // Compound label category decides before the
+    // pattern scan, so every sink agrees: an identity
+    // compound key (`studentid`, `information`,
+    // `operator` plus a residue sequence however long)
+    // is sensitive whole, a metadata or ordinary
+    // compound key (`operatorid`, `generalinfo`,
+    // `filenameid`) stands exact even where a pattern
+    // spelling is buried in its compound spelling.
+    let flat: String = norm.chars().filter(|c| *c != ' ').collect();
+    if flat_len > 8192 {
+        if crate::inventory::identity_compound_prefix_near(&flat) {
+            return true;
+        }
+    } else if !flat.is_empty() {
+        if crate::inventory::identity_compound_label(&flat)
+            || crate::inventory::identity_label_segment(&flat)
+        {
+            return true;
+        }
+        // An address identifier compound (`Adapter
+        // address`, `Network address`) stays sensitive
+        // by its pattern, never an ordinary compound
+        // standing exact.
+        if pattern_match && flat.ends_with("address") {
+            return true;
+        }
+        // An exact identifier form (`Device ID`) stays
+        // sensitive whole, never an ordinary compound
+        // standing exact.
+        if flat_len <= 64 && matches!(norm, "device id" | "address" | "physical path") {
+            return true;
+        }
+        // An exact identifier pattern key (`machineid`,
+        // `hardwareid`, `macaddress`) stays sensitive
+        // whole by its pattern, never an ordinary
+        // topic compound standing exact (`machinexyz`,
+        // `hardwareinfo` stand by the pinned topic
+        // boundary, `filenameid`/`hostnameid` stand
+        // exact with no pattern spelling).
+        if PATTERNS.contains(&flat.as_str()) {
+            return true;
+        }
+        if crate::inventory::metadata_agent_compound(&flat)
+            || crate::inventory::ordinary_compound_label(&flat)
+        {
+            return false;
+        }
+    }
+    if pattern_match {
+        return true;
+    }
     // Exact forms only when the whole key fit the norm cap.
-    flat_len <= 64
+    if flat_len <= 64
         && matches!(
             norm,
             "address"
@@ -2804,7 +2873,34 @@ pub fn is_sensitive_property(key: &str) -> bool {
                 | "pin"
                 | "psk"
                 | "iqn"
+                | "cred"
+                | "seed"
+                | "sid"
+                | "oauth code"
         )
+    {
+        return true;
+    }
+    // Shared label category, judged on the whole
+    // concatenated key (`login`, `user name`, `auth`,
+    // `api`, `code`, `mfa`, `client id`, `session`):
+    // a property key in supplement-key, identity or
+    // foundation-key category carries its value whole,
+    // exactly where the spaced/joined free-text form
+    // arms its follower, so every sink agrees. Ordinary
+    // metadata keys stand (`PCI address`, `Product
+    // name`, `Driver version`, `Vendor ID`).
+    if flat_len <= 8192 {
+        if !flat.is_empty()
+            && (crabby_redact::supplement::supplement_bare_key_word(&flat)
+                || crate::inventory::identity_label_segment(&flat)
+                || crate::inventory::glued_label_tail_split(&flat).is_some()
+                || crate::inventory::foundation_label_category(&flat, "correcthorse"))
+        {
+            return true;
+        }
+    }
+    false
 }
 pub fn device_to_json(d: &Device) -> String {
     device_to_json_redacted(d, &device_redactor(d))
@@ -5630,5 +5726,123 @@ mod reapply_tests {
         std::os::unix::fs::symlink(&not_driver, devdir.join("driver")).unwrap();
         assert_eq!(driver_of(&sys, &devdir), None);
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod supplement_tests {
+    use super::*;
+
+    #[test]
+    fn supplement_union_property_keys_sensitive_benign_pinned() {
+        for key in [
+            "bindpw",
+            "Bind PW",
+            "oauthcode",
+            "OAuth Code",
+            "authenticate",
+            "mnemonic phrase",
+            "sessionid",
+            "cookie",
+            "csrf",
+            "jwt",
+            "cred",
+            "seed",
+            "sid",
+        ] {
+            assert!(is_sensitive_property(key), "{key:?}");
+        }
+        // Shared label category property keys: identity
+        // and foundation-key labels carry their value
+        // whole, like their spaced/joined free-text
+        // forms arm a passphrase follower.
+        for key in [
+            "login",
+            "username",
+            "user name",
+            "user",
+            "account",
+            "email",
+            "auth",
+            "api",
+            "code",
+            "mfa",
+            "clientid",
+            "client id",
+            "private",
+            "refresh",
+            "session",
+            "totp",
+            "apikey",
+            // Identity stem category, residue-independent,
+            // and glued label-plus-tail keys: the property
+            // sink agrees with the display sink.
+            "logininfo",
+            "userinfo",
+            "accountinfo",
+            "signin",
+            "sign in",
+            "signon",
+            "logon",
+            "log on",
+            "admin",
+            "sessioncorrecthorse",
+            "apicorrecthorse",
+            "logincorrecthorse",
+            // Person-role identity category, agent-noun
+            // morphology and identity residue included,
+            // and glued digit-bearing tail keys: the
+            // property sink agrees with the display sink.
+            "operator",
+            "owner",
+            "mailbox",
+            "contact",
+            "person",
+            "member",
+            "customer",
+            "employee",
+            "guest",
+            "visitor",
+            "author",
+            "creator",
+            "assignee",
+            "operatorinfo",
+            "ownerinfo",
+            "supervisor",
+            "passwordhunter2",
+            "operatorhunter2",
+        ] {
+            assert!(is_sensitive_property(key), "{key:?}");
+        }
+        for key in [
+            "PCI address",
+            "Driver version",
+            "Link state",
+            "Vendor",
+            "Vendor ID",
+            "Product name",
+            "Adapter name",
+            "name",
+            "host",
+            "theme",
+        ] {
+            assert!(!is_sensitive_property(key), "{key:?}");
+        }
+        // Union-key property value masks whole in JSON export.
+        let mut d = Device {
+            id: "usb:1".into(),
+            name: "Hub".into(),
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: Some("Acme".into()),
+            driver: None,
+            bus: "usb".into(),
+            location: "Port 1".into(),
+            sysfs_path: None,
+            properties: vec![],
+        };
+        d.properties = vec![("bindpw".into(), "plainsecret".into())];
+        let json = device_to_json(&d);
+        assert!(!json.contains("plainsecret"), "{json}");
     }
 }
