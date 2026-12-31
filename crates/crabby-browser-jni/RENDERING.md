@@ -67,7 +67,8 @@ verbatim). One constructor site; desktop paint unchanged.
    CSS fetch (8 s total deadline; http/https pages only)
    → bounded mobile JS → refresh inline sheets → media
    env (width, nominal height = 1.9×width, dark, DPR as
-   resolution) → `layout_document` at zoom 1 → CBDL1.
+   resolution) → `layout_document_viewport` (same nominal
+   height) at zoom 1 → CBDL1.
 3. Conversion: Fill→Rect, Border→stroked Rect,
    Text→Text (family sans/serif/mono from authored stack,
    weight 400/700, italic/underline flags, linkIndex into
@@ -89,15 +90,36 @@ verbatim). One constructor site; desktop paint unchanged.
    with the same catch_unwind panic boundary as every
    other entry point.
 
-Font metrics: layout measures with `measure_text`, a
-per-character advance approximation of a Roboto-like sans
-(narrow 0.30em, default 0.52em, caps 0.68em, m/w 0.86em,
-digits 0.56em, CJK 1em, bold +4%). The shell paints real
-platform fonts at the same size, so runs can paint a few
-percent off their laid-out width; the generous default
-biases wrapping early instead of overlapping. Monospace
-text measures as sans (measure callback carries no family)
-and paints mono — code blocks may wrap late.
+Font metrics: layout measures with `measure_text`, Roboto's
+per-character advances (rounded to 0.01em) plus a 1.5%
+safety factor, bold +2%, combining marks zero, CJK/emoji
+1em — matching the shell's `Typeface.SANS_SERIF` paint.
+The measure callback carries no family, so the engine
+special-cases what it knows from style: monospace measures
+at its exact 0.6em advance, serif-category stacks scale
+1.03×. Runs can still paint a percent or two off their
+laid-out width (serif/custom faces, kerning, ligatures);
+the safety factor biases wrapping early instead of
+overlapping the next run. Text-run coalescing in the
+converter only joins words across a plausible single-space
+gap (≤0.55em) and never inserts a space before closing
+punctuation, so wide gaps (cell padding, flex gaps,
+justification) keep each word at its exact layout x.
+
+Layout fidelity notes: tables use auto layout (column
+min/max-content, `<col>`/cell width hints, colspan/rowspan
+grid placement, cellpadding/cellspacing, presentational
+table width, `<center>` centering) instead of equal
+columns; flex/grid items are forced to their allocation
+and flex shrink floors at min-content, with `display:none`
+subtrees excluded from intrinsic sizing; images resolve
+percentage CSS/attribute widths against the containing
+block and keep aspect from the attribute pair (16:9
+default ratio) before the shell decodes; words wider than
+the line break at character boundaries (preferring URL
+punctuation) instead of painting over neighbours; layout
+uses the same nominal viewport height (1.9×width) as the
+media env, so `vh` and fixed-bottom offsets agree.
 
 ## Honest gaps
 
@@ -111,14 +133,18 @@ and paints mono — code blocks may wrap late.
   render recognizably at all.
 - Images: no intrinsic size until the shell decodes, so
   images without CSS/attribute dimensions lay out in a
-  240×135 box and may reflow-wrong (painted into the box).
-  No background-image ops (engine paints backgrounds as
-  fills only), no SVG rasterization in the shell path
-  beyond what Android decodes.
+  240×135 box and may reflow-wrong (painted into the box);
+  CSS/attribute-sized images keep their attribute aspect
+  ratio. No background-image ops (engine paints
+  backgrounds as fills only), no SVG rasterization in the
+  shell path beyond what Android decodes.
 - Form controls are painted, not interactive, in rendered
   mode v1. No text input, no submit.
-- `position: fixed` scrolls with the document (engine
-  display-list limit); sticky likewise static.
+- `position: fixed` paints at its scroll-0 viewport
+  position (resolved against the nominal 1.9×width height)
+  and scrolls with the document — CBDL1 has no fixed
+  layer; sticky likewise static. A fixed layer needs a
+  protocol version bump.
 - No 980px legacy viewport scaling or text autosizing:
   non-responsive desktop pages reflow at device width and
   may clip horizontally (shell clips overflow).

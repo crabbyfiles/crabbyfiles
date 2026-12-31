@@ -22,13 +22,15 @@
 //! CSS px, convert paint to ops.
 //!
 //! Known approximations (honest limits, see RENDERING.md):
-//! - Font metrics: layout measures text with a per-character
-//!   advance approximation of a typical Android sans
-//!   (`measure_text`); the shell paints with real platform
-//!   fonts, so a run can paint a few percent wider/narrower
-//!   than its laid-out box. Wrapping is therefore close but
-//!   not pixel-exact; generous advances bias toward wrapping
-//!   early rather than overlapping the next run.
+//! - Font metrics: layout measures text with Roboto's
+//!   per-character advances plus a small safety factor
+//!   (`measure_text`), matching the shell's sans paint font;
+//!   serif runs share that table (the measure callback
+//!   carries no family) and monospace measures at its exact
+//!   0.6em advance in the engine. Wrapping is close but not
+//!   pixel-exact for serif/custom fonts; the safety factor
+//!   biases toward wrapping early rather than overlapping
+//!   the next run.
 //! - Images are not decoded in Rust: `ImageUrl` ops carry the
 //!   resolved URL and the laid-out box (CSS/attribute size,
 //!   else a 240x135 default box because intrinsic size is
@@ -50,7 +52,8 @@
 //!   at all returns `None` so the shell shows reader mode.
 
 use crabby_browser::engine::{
-    base64_decode, layout_document, parse_html, ControlKind, CssColor, Document, Layout, Paint,
+    base64_decode, layout_document_viewport, parse_html, ControlKind, CssColor, Document,
+    FormState, Layout, Paint,
 };
 use crabby_browser::js::{run_document_scripts_mobile, MobileExternalScript, MobileScriptLimits};
 use std::time::{Duration, Instant};
@@ -92,33 +95,98 @@ impl Viewport {
     }
 }
 
-/// Per-character advance approximation (em fractions) for a
-/// typical Android sans (Roboto-like), used as the engine's
-/// measure callback. Bold runs measure 4% wider. Monospace
-/// detection is not available through the measure callback,
-/// so code text measures as sans here and paints mono in the
-/// shell — a documented mismatch, bounded by the generous
-/// default advance. Wide (CJK) codepoints measure 1em.
+/// Per-character advance approximation (em fractions) for
+/// the shell's paint fonts, used as the engine's measure
+/// callback. The shell paints `Typeface.SANS_SERIF` (Roboto
+/// on stock Android), `SERIF` (Noto Serif) and `MONOSPACE`;
+/// the measure callback carries no family, so this table is
+/// Roboto's advance widths (rounded to 0.01em) with a 1.5%
+/// safety factor: layout then wraps a hair early instead of
+/// painting past the laid-out box, and the factor also
+/// covers most of Noto Serif's extra width. Bold Roboto is
+/// ~2% wider than regular. Monospace is handled in the
+/// engine's `measure_str` (exact 0.6em advance), which knows
+/// the style. Combining marks measure zero; wide (CJK /
+/// emoji) codepoints measure 1em.
 pub fn measure_text(text: &str, size: f32, bold: bool) -> f32 {
     let mut em = 0.0f32;
     for c in text.chars() {
         em += char_advance_em(c);
     }
-    em * size * if bold { 1.04 } else { 1.0 }
+    em * size * 1.015 * if bold { 1.02 } else { 1.0 }
 }
 
 fn char_advance_em(c: char) -> f32 {
     match c {
-        ' ' => 0.26,
-        'i' | 'l' | 'j' | 't' | 'f' | 'r' | '.' | ',' | ':' | ';' | '\'' | '!' | '|' | '('
-        | ')' | '[' | ']' | '{' | '}' => 0.30,
-        '-' => 0.34,
-        'm' | 'w' => 0.86,
-        'M' | 'W' => 0.92,
+        ' ' | '\u{00a0}' => 0.25,
+        // Roboto lowercase advances.
+        'a' => 0.53,
+        'b' | 'd' | 'h' | 'n' | 'o' | 'p' | 'q' | 'u' => 0.56,
+        'c' | 'v' | 'x' | 'y' => 0.50,
+        'e' => 0.54,
+        'f' => 0.30,
+        'g' => 0.55,
+        'i' | 'j' | 'l' => 0.26,
+        'k' => 0.52,
+        'm' => 0.86,
+        'r' | 't' => 0.36,
+        's' | 'z' => 0.48,
+        'w' => 0.72,
+        // Roboto uppercase advances (I/J are narrow; the old
+        // flat 0.68em cap width badly over-measured them).
+        'A' => 0.67,
+        'B' => 0.65,
+        'C' => 0.71,
+        'D' | 'H' | 'N' => 0.72,
+        'E' | 'T' => 0.61,
+        'F' => 0.57,
+        'G' => 0.74,
+        'I' => 0.28,
+        'J' => 0.53,
+        'K' => 0.67,
+        'L' => 0.55,
+        'M' => 0.86,
+        'O' | 'Q' => 0.78,
+        'P' => 0.65,
+        'R' => 0.68,
+        'S' => 0.62,
+        'U' => 0.72,
+        'V' => 0.67,
+        'W' => 0.94,
+        'X' => 0.65,
+        'Y' => 0.63,
+        'Z' => 0.62,
         '0'..='9' => 0.56,
-        'A'..='Z' => 0.68,
+        '.' | ',' | ':' | ';' | '!' | '|' => 0.28,
+        '\'' | '`' => 0.24,
+        '"' => 0.36,
+        '?' => 0.53,
+        '-' | '/' | '\\' | '{' | '}' => 0.36,
+        '(' | ')' | '[' | ']' => 0.33,
+        '<' | '>' | '=' | '+' | '#' | '~' => 0.56,
+        '*' => 0.39,
+        '%' => 0.89,
+        '@' => 0.92,
+        '&' => 0.78,
+        '$' | '€' | '£' | '¥' => 0.56,
+        '_' => 0.50,
+        '–' => 0.50,
+        '—' => 1.0,
+        '‘' | '’' => 0.24,
+        '“' | '”' => 0.36,
+        '…' => 0.75,
+        '•' | '·' => 0.35,
+        // Combining marks and joiners add no advance.
+        c if (0x0300..=0x036f).contains(&(c as u32))
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}') =>
+        {
+            0.0
+        }
+        // Wide scripts and emoji.
         c if (c as u32) >= 0x1100 => 1.0,
-        _ => 0.52,
+        // Accented Latin / Greek / Cyrillic and the rest:
+        // close to the lowercase average.
+        _ => 0.55,
     }
 }
 
@@ -531,6 +599,18 @@ pub fn layout_to_cbdl1(
                     let weight = if *bold { 700 } else { 400 };
                     let color = argb(*color);
                     let word = text.trim();
+                    // Coalesce only across a plausible single
+                    // space gap. The old bound (up to 1.6em)
+                    // joined words across cell padding, flex
+                    // gaps and justified spacing into one run
+                    // painted from the first word's x, so every
+                    // later word painted left of its laid-out
+                    // position and could overlap the next
+                    // column. A real inter-word gap is one
+                    // space advance (~0.25em) plus measure
+                    // drift; anything wider keeps its own run
+                    // at its exact layout x.
+                    let gap = pending.as_ref().map(|t| *x - t.end_x);
                     let merged = match pending.as_mut() {
                         Some(t)
                             if t.y == *y
@@ -540,12 +620,39 @@ pub fn layout_to_cbdl1(
                                 && t.weight == weight
                                 && t.flags == flags
                                 && t.link == idx
-                                && *x >= t.end_x - 2.0
-                                && *x - t.end_x < size * 1.6
+                                && gap.is_some_and(|g| (-2.0..=size * 0.55).contains(&g))
                                 && t.text.chars().count() + word.chars().count()
                                     < MAX_TEXT_CHARS =>
                         {
-                            t.text.push(' ');
+                            // No space before closing
+                            // punctuation or after opening
+                            // punctuation: the engine splits
+                            // inline elements into words, so
+                            // `<a>crabs</a>.` arrives as two
+                            // words that paint as "crabs ." if
+                            // joined naively.
+                            let no_space = word.starts_with(|c: char| {
+                                matches!(
+                                    c,
+                                    '.' | ','
+                                        | ';'
+                                        | ':'
+                                        | '!'
+                                        | '?'
+                                        | '%'
+                                        | ')'
+                                        | ']'
+                                        | '}'
+                                        | '…'
+                                        | '’'
+                                        | '”'
+                                )
+                            }) || t
+                                .text
+                                .ends_with(|c: char| matches!(c, '(' | '[' | '{' | '‘' | '“'));
+                            if !no_space {
+                                t.text.push(' ');
+                            }
                             t.text.push_str(word);
                             t.end_x = *x + measure_text(word, *size, *bold);
                             true
@@ -943,11 +1050,20 @@ pub fn render_document(doc: &mut Document, url: &str, viewport: Viewport) -> Opt
     // phone aspect. Documented gap in RENDERING.md.
     doc.set_media_env(viewport.css_width, viewport.css_width * 1.9, viewport.dark);
     doc.set_media_resolution(viewport.dpr);
-    let layout = layout_document(
+    // Same nominal height for layout as for the media env,
+    // so `vh` units and `position: fixed` bottom offsets
+    // resolve against one consistent viewport instead of
+    // the engine's 800px default. Fixed boxes still paint
+    // at their scroll-0 viewport position and scroll with
+    // the document (CBDL1 has no fixed layer; see
+    // DISPLAY_LIST.md).
+    let layout = layout_document_viewport(
         doc,
         viewport.css_width,
+        viewport.css_width * 1.9,
         1.0,
         &|text: &str, size: f32, bold: bool, _webfont| measure_text(text, size, bold),
+        &FormState::default(),
     );
     let title = if doc.title.trim().is_empty() {
         url
@@ -1520,7 +1636,6 @@ mod tests {
         assert!(fills.contains(&0xFFFF_6600), "{fills:08x?}");
     }
 
-
     #[test]
     fn dark_device_light_page_keeps_white_canvas() {
         // No author background + default black text on a dark
@@ -1541,12 +1656,291 @@ mod tests {
         assert_eq!(parse(&bytes).bg, 0xFFF0_F0F2);
     }
 
+    fn text_pos(p: &Parsed, needle: &str) -> Option<(f32, f32, String)> {
+        p.ops.iter().find_map(|op| match op {
+            Op::Text { x, y, text, .. } if text.contains(needle) => Some((*x, *y, text.clone())),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn hn_table_columns_content_sized() {
+        // Rank column must stay narrow and the title column
+        // take the rest; equal columns squeezed titles to
+        // half the table. cellpadding=0 removes UA padding.
+        let html = r##"<html><head><title>Hacker News</title>
+        <style>body{margin:0;font-family:Verdana,sans-serif;font-size:10pt}
+        .subtext{font-size:7pt}</style></head>
+        <body><center><table bgcolor="#f6f6ef" width="85%" cellpadding="0" cellspacing="0">
+        <tr><td bgcolor="#ff6600" colspan="2"><b>Hacker News</b></td></tr>
+        <tr><td align="right">1.</td><td><a href="https://example.org/a">A reasonably long story headline for testing</a></td></tr>
+        <tr><td></td><td class="subtext">42 points by alice 2 hours ago</td></tr>
+        </table></center></body></html>"##;
+        let p = render(html, "https://news.ycombinator.com/");
+        let (rank_x, _, _) = text_pos(&p, "1.").expect("rank");
+        let (title_x, title_y, _) = text_pos(&p, "reasonably").expect("title");
+        // Table is 85% of 390 = 331.5, centered: left ~29.
+        // Rank sits at the left edge, title starts just after
+        // the narrow rank column, far left of mid-table.
+        assert!(rank_x < 70.0, "rank x {rank_x}");
+        assert!(title_x > rank_x, "title after rank {rank_x} -> {title_x}");
+        assert!(title_x < 110.0, "title column not squeezed: x {title_x}");
+        // Headline fits on at most two lines: subtext follows
+        // within ~45px.
+        let (_, sub_y, _) = text_pos(&p, "points by").expect("subtext");
+        assert!(sub_y - title_y < 50.0, "title lines {title_y} -> {sub_y}");
+        // Orange header spans both columns.
+        let header = p.ops.iter().find_map(|op| match op {
+            Op::Rect { w, fill, .. } if *fill == 0xFFFF_6600 => Some(*w),
+            _ => None,
+        });
+        assert!(header.unwrap() > 300.0, "colspan header width {header:?}");
+    }
+
+    #[test]
+    fn wikipedia_nav_flex_and_hidden_drawer() {
+        // Header flex row with a hidden drawer full of links:
+        // hidden content must not inflate flex bases and stack
+        // the visible nav one item per line.
+        let html = r#"<html><head><title>Crab - Wikipedia</title><style>
+        body{margin:0;font-size:16px}
+        header{display:flex;gap:12px;align-items:center}
+        .drawer{display:none}
+        nav{display:flex;gap:10px}
+        </style></head><body>
+        <header><div class="logo">Wikipedia</div>
+        <nav><a href="/wiki/Main">Main</a><a href="/wiki/Talk">Talk</a><a href="/wiki/Read">Read</a><a href="/wiki/Edit">Edit</a></nav>
+        <div class="drawer"><a href="/x">Hidden menu item one</a><a href="/y">Hidden menu item two with a very long label</a><a href="/z">Hidden three</a></div>
+        </header>
+        <h1>Crab</h1><p>Article body text here.</p>
+        </body></html>"#;
+        let p = render(html, "https://en.wikipedia.org/wiki/Crab");
+        let t = texts(&p);
+        assert!(!t.iter().any(|s| s.contains("Hidden")), "{t:?}");
+        let logo = text_pos(&p, "Wikipedia").expect("logo");
+        let main = text_pos(&p, "Main").expect("main link");
+        let edit = text_pos(&p, "Edit").expect("edit link");
+        assert!(
+            (main.1 - logo.1).abs() < 24.0,
+            "nav on header line: logo y {} main y {}",
+            logo.1,
+            main.1
+        );
+        assert!(
+            edit.0 > main.0 + 60.0,
+            "nav spreads: {} -> {}",
+            main.0,
+            edit.0
+        );
+        assert!(edit.0 < 390.0, "edit inside viewport: {}", edit.0);
+    }
+
+    #[test]
+    fn example_domain_heading_and_link_paint() {
+        // The real page shape incl. the max-width media query
+        // that makes the 600px column fluid on phones.
+        let html = r#"<!doctype html><html><head><title>Example Domain</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <style>body{background:#f0f0f2;margin:0;padding:0;font-family:system-ui,sans-serif}
+        div{width:600px;margin:5em auto;padding:2em;background:#fdfdff;border-radius:.5em}
+        h1{font-size:1.5em;margin:0 0 .5em}
+        a:link,a:visited{color:#348;text-decoration:none}
+        @media (max-width:700px){div{margin:0 auto;width:auto}}</style></head>
+        <body><div><h1>Example Domain</h1>
+        <p>This domain is for use in illustrative examples in documents.</p>
+        <p><a href="https://www.iana.org/domains/example">More information...</a></p>
+        </div></body></html>"#;
+        let p = render(html, "https://example.com/");
+        let (hx, hy, _) = text_pos(&p, "Example Domain")
+            .unwrap_or_else(|| panic!("heading paints: {:?}", texts(&p)));
+        assert!(hx >= 0.0 && hx < 120.0, "heading x {hx}");
+        assert!(hy > 0.0 && hy < 200.0, "heading y {hy}");
+        // h1{font-size:1.5em} is 24px against the 16px
+        // parent, not 1.5x the UA 32px heading size (48px
+        // wrapped the heading one word per line).
+        let hsize = p.ops.iter().find_map(|op| match op {
+            Op::Text { size, text, .. } if text.contains("Example Domain") => Some(*size),
+            _ => None,
+        });
+        assert_eq!(hsize, Some(24.0), "heading size {hsize:?}");
+        let link = p.ops.iter().find_map(|op| match op {
+            Op::Text {
+                x,
+                y,
+                color,
+                link,
+                text,
+                ..
+            } if text.contains("More information") => Some((*x, *y, *color, *link)),
+            _ => None,
+        });
+        let (lx, ly, color, link_idx) = link.expect("link text paints");
+        assert!(lx >= 0.0 && lx < 120.0 && ly > hy, "link at {lx},{ly}");
+        assert_eq!(color, 0xFF33_4488, "link color #348");
+        assert!(link_idx >= 0, "link text carries linkIndex");
+        // No text run starts off-viewport to the right.
+        for op in &p.ops {
+            if let Op::Text { x, text, .. } = op {
+                assert!(*x < 390.0, "run {text:?} starts at {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn image_sizing_css_percent_and_attr_ratio() {
+        let html = r#"<html><head><title>t</title><style>
+        body{margin:0} .full{width:100%} .half{width:50%}
+        </style></head><body>
+        <img class="full" src="https://example.com/a.jpg" width="800" height="400" alt="a">
+        <img class="half" src="https://example.com/b.jpg" width="400" height="100" alt="b">
+        <img src="https://example.com/c.jpg" width="200" alt="c">
+        </body></html>"#;
+        let p = render(html, "https://example.com/");
+        let img = |alt: &str| {
+            p.ops.iter().find_map(|op| match op {
+                Op::ImageUrl { w, h, alt: a, .. } if a == alt => Some((*w, *h)),
+                _ => None,
+            })
+        };
+        let a = img("a").expect("full image");
+        assert!(
+            a.0 > 380.0 && (a.1 - a.0 / 2.0).abs() < 3.0,
+            "100% + ratio {a:?}"
+        );
+        let b = img("b").expect("half image");
+        assert!(
+            (b.0 - 195.0).abs() < 4.0 && (b.1 - b.0 / 4.0).abs() < 3.0,
+            "50% + ratio {b:?}"
+        );
+        let c = img("c").expect("attr image");
+        assert!(
+            (c.0 - 200.0).abs() < 2.0 && (c.1 - 112.5).abs() < 3.0,
+            "width attr only, 16:9 default {c:?}"
+        );
+    }
+
+    #[test]
+    fn long_word_and_monospace_do_not_overlap() {
+        let token = "https://example.com/some/very/long/path/segment/without/spaces/at/all/here";
+        let html = format!(
+            r#"<html><head><title>t</title><style>body{{margin:0;font-size:16px}}</style></head>
+            <body><p>Link {token} end.</p>
+            <p><code>abcdefghijklmnopqrst</code> after</p></body></html>"#
+        );
+        let p = render(&html, "https://example.com/");
+        // Every run fits the viewport width by the measure
+        // the layout used (paint font is close to it).
+        for op in &p.ops {
+            if let Op::Text {
+                x,
+                size,
+                weight,
+                text,
+                ..
+            } = op
+            {
+                let end = x + measure_text(text, *size, *weight >= 600);
+                assert!(end <= 392.0, "run {text:?} ends at {end}");
+            }
+        }
+        // The token survives in chunks across lines.
+        let joined: String = texts(&p).concat();
+        assert!(joined.contains("very/long/path"), "{joined}");
+        // Monospace run: following word starts after the exact
+        // 0.6em advance, not the proportional estimate.
+        let (code_x, _, code_text) = text_pos(&p, "abcdefghij").expect("code");
+        let (after_x, _, _) = text_pos(&p, "after").expect("after");
+        assert!(code_text.contains("abcdefghijklmnopqrst"), "{code_text}");
+        assert!(
+            after_x - code_x > 165.0,
+            "mono advance respected: {code_x} -> {after_x}"
+        );
+    }
+
     #[test]
     fn measure_approximation_sane() {
-        // ~0.52em average: 10 chars at 16px ≈ 83px.
+        // Roboto advances: "abcdefghij" sums to 4.66em, so
+        // ~76px at 16px with the safety factor.
         let w = measure_text("abcdefghij", 16.0, false);
-        assert!((70.0..95.0).contains(&w), "{w}");
+        assert!((70.0..82.0).contains(&w), "{w}");
         assert!(measure_text("iiii", 16.0, false) < measure_text("mmmm", 16.0, false));
         assert!(measure_text("bold", 16.0, true) > measure_text("bold", 16.0, false));
+        // Narrow caps measure narrow (flat cap width was a
+        // major over-measure: "III" painted far left of its
+        // laid-out box and following runs drifted).
+        assert!(measure_text("III", 16.0, false) < measure_text("WWW", 16.0, false) / 2.0);
+        // Space is a quarter em, not a full character.
+        let space = measure_text("a b", 16.0, false) - measure_text("ab", 16.0, false);
+        assert!((3.5..4.5).contains(&space), "space {space}");
+        // Combining marks add no advance.
+        assert_eq!(
+            measure_text("e\u{301}", 16.0, false),
+            measure_text("e", 16.0, false)
+        );
+    }
+
+    #[test]
+    fn coalescing_keeps_wide_gaps_and_punctuation() {
+        // Words separated by a wide gap (cell padding / flex
+        // gap / justification) must keep their layout x
+        // instead of joining into one run painted from the
+        // first word. Closing punctuation joins its word.
+        let html = r#"<html><head><title>t</title><style>
+        body{margin:0;font-size:16px} .row{display:flex;gap:60px}
+        </style></head><body>
+        <div class="row"><span>Alpha</span><span>Beta</span></div>
+        <p>See <a href="https://example.com/x">crabs</a>. Next sentence here.</p>
+        </body></html>"#;
+        let p = render(html, "https://example.com/");
+        let pos = |needle: &str| {
+            p.ops.iter().find_map(|op| match op {
+                Op::Text { x, text, .. } if text.contains(needle) => Some((*x, text.clone())),
+                _ => None,
+            })
+        };
+        let (ax, _) = pos("Alpha").expect("alpha");
+        let (bx, btext) = pos("Beta").expect("beta");
+        assert_eq!(
+            btext.trim(),
+            "Beta",
+            "beta not coalesced across gap: {btext:?}"
+        );
+        assert!(bx - ax > 90.0, "beta keeps gap: {ax} -> {bx}");
+        let t = texts(&p);
+        assert!(
+            !t.iter().any(|s| s.contains("crabs .")),
+            "no space before period: {t:?}"
+        );
+    }
+
+    #[test]
+    fn fixed_bottom_uses_nominal_viewport_height() {
+        // position:fixed bottom:0 resolves against the same
+        // nominal viewport height (1.9 x width) as vh/media,
+        // not the engine's 800px default.
+        let html = r#"<html><head><title>t</title><style>
+        body{margin:0} .bar{position:fixed;left:0;right:0;bottom:0;height:50px;background:#123456}
+        .top{position:fixed;left:0;top:0;width:120px;height:40px;background:#654321}
+        </style></head><body><p>content</p><div class="bar"></div><div class="top"></div></body></html>"#;
+        let p = render(html, "https://example.com/");
+        let rect = |fill: u32| {
+            p.ops.iter().find_map(|op| match op {
+                Op::Rect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    fill: f,
+                    ..
+                } if *f == fill => Some((*x, *y, *w, *h)),
+                _ => None,
+            })
+        };
+        let bar = rect(0xFF12_3456).expect("fixed bottom bar");
+        // 390 * 1.9 = 741 viewport; bar top at 741-50=691.
+        assert!((bar.1 - 691.0).abs() < 2.0, "bar y {}", bar.1);
+        assert!(bar.2 >= 388.0, "bar stretches left+right: {}", bar.2);
+        let top = rect(0xFF65_4321).expect("fixed top bar");
+        assert!(top.0.abs() < 1.0 && top.1.abs() < 1.0, "top bar at {top:?}");
     }
 }

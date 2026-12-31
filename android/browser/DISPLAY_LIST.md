@@ -76,6 +76,12 @@ Ops, in paint order (later = on top), each `u8 tag` + fields:
 - Font scale (accessibility) is **not** applied to rendered
   text in v1, matching browser behavior; reader mode remains
   the large-text path. Known gap.
+- There is no fixed/sticky layer in v1: `position: fixed`
+  boxes are emitted as ordinary ops at their scroll-0
+  viewport position (engine resolves them against a nominal
+  viewport height of 1.9×width, since the request carries no
+  height) and scroll with the document. A pinned layer
+  requires a version bump with a new op.
 - On viewport-width change (rotation) the shell currently
   repaints the existing list (fixture re-lays-out itself);
   engine re-layout on rotation is owed with the layout slice.

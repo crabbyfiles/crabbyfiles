@@ -7591,6 +7591,12 @@ pub struct ComputedStyle {
     pub content: Option<String>,
     pub background: Option<CssColor>,
     pub font_size: f32,
+    /// Parent element's computed font size. `em`/`%` in a
+    /// `font-size` declaration resolve against this, not
+    /// against the UA/inherited size already in `font_size`
+    /// (an author `h1{font-size:1.5em}` is 24px at a 16px
+    /// parent, not 1.5x the UA 32px heading size).
+    pub parent_font_size: f32,
     /// `font-family` stack (inherited); empty = default UI font.
     pub font_family: Vec<String>,
     pub bold: bool,
@@ -7771,6 +7777,7 @@ impl Default for ComputedStyle {
             content: None,
             background: None,
             font_size: 16.0,
+            parent_font_size: 16.0,
             font_family: Vec::new(),
             bold: false,
             italic: false,
@@ -7903,6 +7910,7 @@ fn ua_style(el: &Element, parent: &ComputedStyle) -> ComputedStyle {
         opacity: parent.opacity,
         text_transform: parent.text_transform,
         font_size: parent.font_size,
+        parent_font_size: parent.font_size,
         font_family: parent.font_family.clone(),
         bold: parent.bold,
         italic: parent.italic,
@@ -9248,13 +9256,13 @@ fn apply_declarations(
                     "large" => Some(18.0),
                     "x-large" => Some(24.0),
                     "xx-large" => Some(32.0),
-                    // Percentages (plain or inside calc())
-                    // resolve against the inherited font size,
-                    // which style.font_size still holds here
-                    // unless an earlier font-size declaration
-                    // in this cascade already replaced it.
-                    other => parse_length_pct(other, style.font_size)
-                        .map(|(px, pct)| px + pct / 100.0 * style.font_size),
+                    // `em` and percentages (plain or inside
+                    // calc()) resolve against the parent font
+                    // size, never the UA size or an earlier
+                    // font-size declaration in this cascade:
+                    // the winning declaration alone decides.
+                    other => parse_length_pct(other, style.parent_font_size)
+                        .map(|(px, pct)| px + pct / 100.0 * style.parent_font_size),
                 };
                 if let Some(size) = size {
                     style.font_size = size.clamp(8.0, 96.0);
@@ -11227,6 +11235,7 @@ fn pseudo_style(
         opacity: element_style.opacity,
         text_transform: element_style.text_transform,
         font_size: element_style.font_size,
+        parent_font_size: element_style.font_size,
         font_family: element_style.font_family.clone(),
         bold: element_style.bold,
         italic: element_style.italic,
@@ -12423,6 +12432,12 @@ struct Ctx<'a> {
     /// caller that just laid a box out reads its own size).
     /// Inline-block collection uses it for the atomic width.
     last_block_box: (f32, f32),
+    /// `cellpadding` of the table whose cells are being laid
+    /// out, when the attribute is present. Applies to cells
+    /// whose padding is still the UA default (author CSS
+    /// padding wins over the presentational attribute).
+    /// Saved/restored around nested tables.
+    cell_padding: Option<f32>,
 }
 
 /// Lay the document out at `viewport_width` CSS px. Coordinates in
@@ -12804,6 +12819,7 @@ fn layout_document_inner(
         overflow_override: HashMap::new(),
         anim,
         last_block_box: (0.0, 0.0),
+        cell_padding: None,
     };
     let body = doc.body();
     let root_style = ComputedStyle::default();
@@ -13159,6 +13175,25 @@ impl Ctx<'_> {
     /// per-codepoint -- the same split paint rasterizes.
     fn measure_str(&self, text: &str, style: &ComputedStyle) -> f32 {
         let size = style.font_size * self.zoom;
+        // Monospace faces have a uniform advance (0.6em for
+        // Roboto Mono / Droid Sans Mono / Courier) whatever
+        // the shell's proportional measure callback reports.
+        // Measuring code as proportional text under-measures
+        // it by ~15%, so lines wrap late and paint over the
+        // next box; the exact advance needs no callback.
+        if style.monospace
+            && self
+                .doc
+                .loaded_face_for(
+                    &style.font_family,
+                    style.bold,
+                    style.italic,
+                    text.chars().find(|c| !c.is_whitespace()).unwrap_or('x'),
+                )
+                .is_none()
+        {
+            return text.chars().count() as f32 * size * 0.6 / self.zoom;
+        }
         let first = text.chars().find(|c| !c.is_whitespace()).unwrap_or('x');
         let face = self
             .doc
@@ -13180,7 +13215,35 @@ impl Ctx<'_> {
             }
             None => (self.measure)(text, size, style.bold, None),
         };
-        width / self.zoom
+        // The measure callback carries no family, so shells
+        // report a sans-like advance. Serif faces (Noto
+        // Serif / Georgia / Times) run ~3% wider at the same
+        // size; scale serif-category stacks so headings wrap
+        // where they paint instead of overflowing their box.
+        // The first recognizable family in the stack decides,
+        // mirroring how shells pick the paint face.
+        let serif = face.is_none()
+            && style.font_family.iter().find_map(|name| {
+                let n = name.to_ascii_lowercase();
+                if n.contains("sans")
+                    || n.contains("roboto")
+                    || n.contains("arial")
+                    || n.contains("helvetica")
+                    || n.contains("system-ui")
+                {
+                    Some(false)
+                } else if n.contains("serif")
+                    || n.contains("georgia")
+                    || n.contains("times")
+                    || n.contains("garamond")
+                    || n.contains("charter")
+                {
+                    Some(true)
+                } else {
+                    None
+                }
+            }) == Some(true);
+        width * if serif { 1.03 } else { 1.0 } / self.zoom
     }
 
     /// Unzoomed width in the UI font (form-control labels,
@@ -13495,8 +13558,15 @@ impl Ctx<'_> {
         forced_h: Option<f32>,
         forced_w: Option<f32>,
     ) -> f32 {
-        let style = style.clone();
+        let mut style = style.clone();
         let _ = parent;
+        // Presentational cellpadding: only where author CSS
+        // left the UA cell padding untouched.
+        if matches!(el.tag.as_str(), "td" | "th") && style.padding == [5.0, 8.0, 5.0, 8.0] {
+            if let Some(pad) = self.cell_padding {
+                style.padding = [pad; 4];
+            }
+        }
         if el.tag == "hr" {
             self.record_anchor(el, y + style.margin[0]);
             let line_y = y + style.margin[0] + 1.0;
@@ -13518,6 +13588,24 @@ impl Ctx<'_> {
         // float/abspos sizing still imposes `forced_w` below.
         if let Some(w) = style.used_width(avail_w) {
             content_w = w;
+        } else if el.tag == "table" {
+            // Presentational width attribute (`width="85%"` /
+            // `width="600"`), the pre-CSS table sizing every
+            // legacy layout depends on.
+            if let Some(attr) = el.attr("width") {
+                let attr = attr.trim();
+                if let Some(pct) = attr.strip_suffix('%') {
+                    if let Ok(pct) = pct.trim().parse::<f32>() {
+                        if pct > 0.0 {
+                            content_w = avail_w * pct / 100.0;
+                        }
+                    }
+                } else if let Ok(px) = attr.trim_end_matches("px").parse::<f32>() {
+                    if px > 0.0 {
+                        content_w = px;
+                    }
+                }
+            }
         }
         if let Some(max) = style.max_width {
             content_w = content_w.min(max);
@@ -13536,7 +13624,13 @@ impl Ctx<'_> {
         }
         content_w = content_w.max(20.0);
         let box_w = content_w + style.padding[1] + style.padding[3] + style.border_width * 2.0;
-        let box_x = if style.margin_auto_lr
+        // Legacy centering: a table/image narrower than its
+        // container inside `<center>` / `align="center"` /
+        // text-align:center ancestry centers as a box (the
+        // inherited align already reflects that ancestry).
+        let legacy_center =
+            matches!(el.tag.as_str(), "table" | "img") && style.align == Align::Center;
+        let box_x = if (style.margin_auto_lr || legacy_center)
             && box_w < avail_w
             && forced_w.is_none()
             && style.float == FloatSide::None
@@ -13608,7 +13702,7 @@ impl Ctx<'_> {
             };
             match img_el {
                 Some(img_el) => {
-                    let atomic = self.image_atomic(img_el, &style);
+                    let atomic = self.image_atomic(img_el, &style, avail_w);
                     let aw = atomic.w.min(content_w.max(24.0));
                     let ah = if atomic.w > 0.0 {
                         atomic.h * aw / atomic.w
@@ -13999,7 +14093,7 @@ impl Ctx<'_> {
                         let content_w = if let Some(cw) = child_style.used_width(w) {
                             cw
                         } else if child_el.tag == "img" {
-                            self.image_atomic(child_el, &child_style).w
+                            self.image_atomic(child_el, &child_style, w).w
                         } else {
                             (self.intrinsic_width(child_el, &child_path, style, w) - padding_lr)
                                 .max(20.0)
@@ -14431,6 +14525,66 @@ impl Ctx<'_> {
         }
     }
 
+    /// Text of the visible subtree only: `display: none`
+    /// descendants (drawers, dropdowns, templates, script /
+    /// style) contribute nothing. Intrinsic sizing that used
+    /// raw `text_content` counted hidden menu labels and
+    /// inflated flex/float widths to the container cap.
+    fn visible_text(&self, el: &Element, path: &[&Element], style: &ComputedStyle) -> String {
+        let mut out = String::new();
+        for child in &el.children {
+            match child {
+                Node::Text(t) => {
+                    out.push_str(t);
+                    out.push(' ');
+                }
+                Node::Element(child_el) => {
+                    let mut child_path: Vec<&Element> = path.to_vec();
+                    child_path.push(child_el);
+                    let child_style = self.style_for(&child_path, style);
+                    if child_style.display == Display::None {
+                        continue;
+                    }
+                    out.push_str(&self.visible_text(child_el, &child_path, &child_style));
+                    out.push(' ');
+                }
+            }
+        }
+        out
+    }
+
+    /// Min-content width estimate: the longest visible word
+    /// (plus padding/border), or the atomic size for replaced
+    /// / control boxes. This is the flex shrink floor
+    /// (`min-width: auto`): items shrink by wrapping text,
+    /// not by squeezing below their longest word into a
+    /// one-word-per-line stack.
+    fn min_content_width(
+        &self,
+        el: &Element,
+        path: &[&Element],
+        parent: &ComputedStyle,
+        avail: f32,
+    ) -> f32 {
+        let style = self.style_for(path, parent);
+        if style.display == Display::None {
+            return 0.0;
+        }
+        if el.tag == "img" {
+            return self.image_atomic(el, &style, avail).w;
+        }
+        if Self::is_control_tag(&el.tag) {
+            return self.control_atomic(el, &style).map(|a| a.w).unwrap_or(0.0);
+        }
+        let text = self.visible_text(el, path, &style);
+        let longest = text
+            .split_whitespace()
+            .map(|word| self.measure_str(word, &style))
+            .fold(0.0f32, f32::max);
+        (longest + style.padding[1] + style.padding[3] + style.border_width * 2.0)
+            .clamp(0.0, avail.max(24.0))
+    }
+
     /// Estimated shrink-to-fit width for a flex/grid item.
     fn intrinsic_width(
         &self,
@@ -14440,6 +14594,13 @@ impl Ctx<'_> {
         avail: f32,
     ) -> f32 {
         let style = self.style_for(path, parent);
+        if style.display == Display::None {
+            // Hidden subtrees (nav drawers, dropdown menus,
+            // templates) contribute no intrinsic size. Counting
+            // them inflated flex bases to the full container
+            // width, so visible nav items wrapped/stacked.
+            return 0.0;
+        }
         if let Some(w) = style.used_width(avail) {
             // A px component carries its padding with it (the
             // pre-calc plain-length behavior); a pure
@@ -14467,7 +14628,7 @@ impl Ctx<'_> {
                 .clamp(24.0, avail.max(24.0));
         }
         if el.tag == "img" {
-            return self.image_atomic(el, &style).w.min(avail.max(24.0));
+            return self.image_atomic(el, &style, avail).w.min(avail.max(24.0));
         }
         if Self::is_control_tag(&el.tag) {
             return self
@@ -14476,8 +14637,9 @@ impl Ctx<'_> {
                 .unwrap_or(0.0)
                 .min(avail.max(24.0));
         }
-        // Text estimate: longest line of own text, capped.
-        let text = collapse_ws(&el.text_content());
+        // Text estimate: longest line of own *visible* text
+        // (display:none descendants excluded), capped.
+        let text = collapse_ws(&self.visible_text(el, path, &style));
         let mut est = if text.is_empty() {
             0.0
         } else {
@@ -14660,7 +14822,31 @@ impl Ctx<'_> {
                 let marks = self.marks();
                 let h = match (&item.el, &item.text) {
                     (Some(child_el), _) => {
-                        self.layout_block(child_el, &item.path, style, ix, cursor, iw, None)
+                        // Force the cross-axis allocation (see
+                        // row direction): stretch fills it, an
+                        // authored width keeps its size.
+                        let forced = match item.style.used_width(w) {
+                            Some(cw) => cw.min(iw),
+                            None => {
+                                iw - item.style.padding[1]
+                                    - item.style.padding[3]
+                                    - item.style.border_width * 2.0
+                                    - item.style.margin[1]
+                                    - item.style.margin[3]
+                            }
+                        }
+                        .max(8.0);
+                        self.layout_block_forced(
+                            child_el,
+                            &item.path,
+                            style,
+                            ix,
+                            cursor,
+                            iw,
+                            None,
+                            None,
+                            Some(forced),
+                        )
                     }
                     (None, Some(text)) => {
                         let mut words = Vec::new();
@@ -14740,36 +14926,41 @@ impl Ctx<'_> {
             let _ = total_gap;
             return natural;
         }
-        // Row direction.
-        let mut bases: Vec<f32> = items
-            .iter()
-            .map(|item| {
-                let base = if let Some(b) = item.style.used_flex_basis(w) {
-                    b
-                } else if let Some(cw) = item.style.used_width(w) {
-                    cw
-                } else {
-                    match item.el {
-                        Some(child_el) => self.intrinsic_width(child_el, &item.path, style, w),
-                        None => {
-                            let text = item.text.as_deref().unwrap_or("");
-                            self.measure_str(text, style).clamp(24.0, w.max(24.0))
-                        }
+        // Row direction. `base_content[i]` records whether
+        // the base is a content-box size (flex-basis / CSS
+        // width) or a border-box estimate (intrinsic width,
+        // which includes padding); the forced content width
+        // at layout time depends on it.
+        let mut bases: Vec<f32> = Vec::with_capacity(items.len());
+        let mut base_content: Vec<bool> = Vec::with_capacity(items.len());
+        for item in &items {
+            let (base, content) = if let Some(b) = item.style.used_flex_basis(w) {
+                (b, true)
+            } else if let Some(cw) = item.style.used_width(w) {
+                (cw, true)
+            } else {
+                match item.el {
+                    Some(child_el) => (self.intrinsic_width(child_el, &item.path, style, w), false),
+                    None => {
+                        let text = item.text.as_deref().unwrap_or("");
+                        (self.measure_str(text, style).clamp(24.0, w.max(24.0)), true)
                     }
-                };
-                let mut base = base.max(24.0);
-                if let Some(max) = item.style.max_width {
-                    base = base.min(max);
                 }
-                if let Some(min) = item.style.min_width {
-                    base = base.max(min);
-                }
-                base
-            })
-            .collect();
+            };
+            let mut base = base.max(24.0);
+            if let Some(max) = item.style.max_width {
+                base = base.min(max);
+            }
+            if let Some(min) = item.style.min_width {
+                base = base.max(min);
+            }
+            bases.push(base);
+            base_content.push(content);
+        }
         if reverse {
             items.reverse();
             bases.reverse();
+            base_content.reverse();
         }
         // Split into lines.
         let mut lines: Vec<Vec<usize>> = Vec::new();
@@ -14824,12 +15015,22 @@ impl Ctx<'_> {
             } else if free < 0.0 {
                 // Iterative shrink: items at their floor stop
                 // shrinking and the deficit redistributes.
+                // Shrink floor is min-content (`min-width:
+                // auto`), not a flat 40px: nav labels squeezed
+                // to 40px wrapped one word per line and
+                // stacked down the screen. Items that cannot
+                // shrink enough overflow the line instead, as
+                // in browsers.
                 let floors: Vec<f32> = line
                     .iter()
                     .map(|&i| {
                         let floor = match items[i].el {
                             Some(e) if e.tag == "img" || Self::is_control_tag(&e.tag) => bases[i],
-                            _ => items[i].style.min_width.unwrap_or(40.0),
+                            Some(e) => items[i].style.min_width.unwrap_or_else(|| {
+                                self.min_content_width(e, &items[i].path, style, w)
+                                    .max(24.0)
+                            }),
+                            None => items[i].style.min_width.unwrap_or(24.0),
                         };
                         floor.min(bases[i])
                     })
@@ -14901,9 +15102,35 @@ impl Ctx<'_> {
                 let item = &items[i];
                 let marks = self.marks();
                 let h = match (&item.el, &item.text) {
-                    (Some(child_el), _) => self.layout_block(
-                        child_el, &item.path, style, cursor_x, cursor_y, widths[k], None,
-                    ),
+                    (Some(child_el), _) => {
+                        // Force the flexed width: an authored
+                        // CSS width is the flex base, not the
+                        // final size, and letting it override
+                        // the allocation painted items over
+                        // their neighbours after shrink/grow.
+                        let forced = if base_content[i] {
+                            widths[k]
+                        } else {
+                            widths[k]
+                                - item.style.padding[1]
+                                - item.style.padding[3]
+                                - item.style.border_width * 2.0
+                                - item.style.margin[1]
+                                - item.style.margin[3]
+                        }
+                        .max(8.0);
+                        self.layout_block_forced(
+                            child_el,
+                            &item.path,
+                            style,
+                            cursor_x,
+                            cursor_y,
+                            widths[k],
+                            None,
+                            None,
+                            Some(forced),
+                        )
+                    }
                     (None, Some(text)) => {
                         let mut words = Vec::new();
                         self.collect_inline_text(text, style, None, &mut words);
@@ -15411,12 +15638,11 @@ impl Ctx<'_> {
             // justify-items/self: shrink-to-fit + offset unless
             // stretch with no definite width.
             let justify = item.style.justify_self.unwrap_or(style.justify_items);
-            let (iw, dx) = if justify == AlignItems::Stretch && item.style.width.is_none() {
+            let authored_w = item.style.used_width(cell_w);
+            let (iw, dx) = if justify == AlignItems::Stretch && authored_w.is_none() {
                 (cell_w, 0.0)
             } else {
-                let iw = item
-                    .style
-                    .width
+                let iw = authored_w
                     .unwrap_or_else(|| self.intrinsic_width(item.el, &item.path, style, cell_w))
                     .min(cell_w)
                     .max(1.0);
@@ -15428,7 +15654,22 @@ impl Ctx<'_> {
                 (iw, dx)
             };
             let marks = self.marks();
-            let h = self.layout_block(
+            // Force the track allocation so an authored width
+            // wider than the track cannot paint over the next
+            // column (authored width itself is the content
+            // size when it fits).
+            let forced = match authored_w {
+                Some(cw) => cw.min(iw),
+                None => {
+                    iw - item.style.padding[1]
+                        - item.style.padding[3]
+                        - item.style.border_width * 2.0
+                        - item.style.margin[1]
+                        - item.style.margin[3]
+                }
+            }
+            .max(8.0);
+            let h = self.layout_block_forced(
                 item.el,
                 &item.path,
                 style,
@@ -15436,6 +15677,8 @@ impl Ctx<'_> {
                 y,
                 iw,
                 None,
+                None,
+                Some(forced),
             );
             if item.row_span <= 1 {
                 row_h[item.row] = row_h[item.row].max(h);
@@ -15537,6 +15780,17 @@ impl Ctx<'_> {
         total_h
     }
 
+    /// Auto table layout: columns sized by content, not by
+    /// splitting the width equally (equal columns squeezed
+    /// the title column of rank/title tables to half the
+    /// table and wrapped every headline). Column min/max
+    /// come from cell min-content / max-content estimates,
+    /// width hints from `<col>`, cell CSS width and the
+    /// presentational width attribute; `colspan`/`rowspan`
+    /// place cells on the grid, `cellpadding`/`cellspacing`
+    /// are honored, and each cell is laid out at exactly its
+    /// column width (a cell CSS width is a hint, not an
+    /// override that paints over the next column).
     fn layout_table(
         &mut self,
         el: &Element,
@@ -15551,24 +15805,43 @@ impl Ctx<'_> {
         if rows.is_empty() {
             return self.layout_children(el, path, style, x, y, w, style.height);
         }
-        let cols = rows
-            .iter()
-            .map(|r| {
-                r.children
-                    .iter()
-                    .filter(|c| matches!(c, Node::Element(e) if e.tag == "td" || e.tag == "th"))
-                    .count()
-            })
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let col_w = w / cols as f32;
-        let mut cursor = y;
-        for row in rows {
+        let attr_px = |name: &str| {
+            el.attr(name)
+                .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 64.0))
+        };
+        let cellspacing = attr_px("cellspacing").unwrap_or(0.0);
+        let cellpadding = attr_px("cellpadding");
+
+        // Place cells on the grid, honoring spans. Occupancy
+        // tracks rowspan cells so later rows skip their slots.
+        struct PlacedCell<'a> {
+            cell: &'a Element,
+            path: Vec<&'a Element>,
+            row_style: ComputedStyle,
+            col: usize,
+            span: usize,
+            row_span: usize,
+        }
+        let span_of = |cell: &Element, name: &str| {
+            cell.attr(name)
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, 64)
+        };
+        let mut placed_rows: Vec<Vec<PlacedCell>> = Vec::new();
+        let mut occupied: Vec<Vec<bool>> = Vec::new();
+        let mut cols = 1usize;
+        for (r, row) in rows.iter().enumerate() {
             let mut row_path: Vec<&Element> = path.to_vec();
             row_path.push(row);
-            let mut cell_x = x;
-            let mut row_h = 0.0f32;
+            let row_style = self.style_for(&row_path, style);
+            while occupied.len() <= r {
+                occupied.push(Vec::new());
+            }
+            let mut placed: Vec<PlacedCell> = Vec::new();
+            let mut col = 0usize;
             for child in &row.children {
                 let Node::Element(cell) = child else { continue };
                 if cell.tag != "td" && cell.tag != "th" {
@@ -15576,21 +15849,263 @@ impl Ctx<'_> {
                 }
                 let mut cell_path = row_path.clone();
                 cell_path.push(cell);
-                let h = self.layout_block(cell, &cell_path, style, cell_x, cursor, col_w, None);
-                row_h = row_h.max(h);
-                cell_x += col_w;
+                if self.style_for(&cell_path, &row_style).display == Display::None {
+                    continue;
+                }
+                while occupied[r].get(col).copied().unwrap_or(false) {
+                    col += 1;
+                }
+                let span = span_of(cell, "colspan");
+                let row_span = span_of(cell, "rowspan").min(64);
+                for rr in r..r + row_span {
+                    while occupied.len() <= rr {
+                        occupied.push(Vec::new());
+                    }
+                    if occupied[rr].len() < col + span {
+                        occupied[rr].resize(col + span, false);
+                    }
+                    for cc in col..col + span {
+                        occupied[rr][cc] = true;
+                    }
+                }
+                cols = cols.max(col + span);
+                placed.push(PlacedCell {
+                    cell,
+                    path: cell_path,
+                    row_style: row_style.clone(),
+                    col,
+                    span,
+                    row_span,
+                });
+                col += span;
             }
-            // Row separator.
-            self.fill(
-                x,
-                cursor + row_h - 1.0,
-                w,
-                1.0,
-                CssColor::rgb(0xdd, 0xdd, 0xdd),
-            );
-            cursor += row_h.max(4.0);
+            placed_rows.push(placed);
         }
-        cursor - y
+
+        // Column width hints from <col> elements.
+        let mut hint: Vec<Option<f32>> = vec![None; cols];
+        fn collect_cols<'a>(
+            el: &'a Element,
+            path: &[&'a Element],
+            out: &mut Vec<(&'a Element, Vec<&'a Element>)>,
+        ) {
+            for child in &el.children {
+                if let Node::Element(e) = child {
+                    let mut p: Vec<&Element> = path.to_vec();
+                    p.push(e);
+                    match e.tag.as_str() {
+                        "col" => out.push((e, p)),
+                        "colgroup" => collect_cols(e, &p, out),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut col_els: Vec<(&Element, Vec<&Element>)> = Vec::new();
+        collect_cols(el, path, &mut col_els);
+        let width_hint = |el: &Element, style: &ComputedStyle| -> Option<f32> {
+            if let Some(v) = style.used_width(w) {
+                return Some(v);
+            }
+            let attr = el.attr("width")?.trim();
+            if let Some(pct) = attr.strip_suffix('%') {
+                pct.trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| *v > 0.0)
+                    .map(|pct| w * pct / 100.0)
+            } else {
+                attr.trim_end_matches("px")
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| *v > 0.0)
+            }
+        };
+        for (i, (col_el, col_path)) in col_els.iter().enumerate() {
+            if i >= cols {
+                break;
+            }
+            let span = span_of(col_el, "span");
+            let col_style = self.style_for(col_path, style);
+            if let Some(v) = width_hint(col_el, &col_style) {
+                for slot in hint.iter_mut().skip(i).take(span) {
+                    *slot = Some(v / span as f32);
+                }
+            }
+        }
+
+        // Per-column min/max content widths.
+        let avail = (w - cellspacing * (cols + 1) as f32).max(24.0);
+        let mut min_c = vec![0.0f32; cols];
+        let mut max_c = vec![0.0f32; cols];
+        // (col, span, min, max) for spanning cells, applied
+        // after single-column cells size the columns.
+        let mut spanning: Vec<(usize, usize, f32, f32)> = Vec::new();
+        for placed in placed_rows.iter().flatten() {
+            let cell_style = self.style_for(&placed.path, &placed.row_style);
+            // Padding the cell will actually paint with:
+            // cellpadding replaces the UA default only.
+            let pad_delta = match cellpadding {
+                Some(pad) if cell_style.padding == [5.0, 8.0, 5.0, 8.0] => {
+                    pad * 2.0 - (cell_style.padding[1] + cell_style.padding[3])
+                }
+                _ => 0.0,
+            };
+            let cell_max = (self.intrinsic_width(placed.cell, &placed.path, &placed.row_style, w)
+                + pad_delta)
+                .clamp(0.0, avail);
+            let cell_min =
+                (self.min_content_width(placed.cell, &placed.path, &placed.row_style, w)
+                    + pad_delta)
+                    .clamp(0.0, cell_max.max(0.0));
+            if placed.span == 1 {
+                let c = placed.col;
+                min_c[c] = min_c[c].max(cell_min);
+                max_c[c] = max_c[c].max(cell_max);
+                if hint[c].is_none() {
+                    hint[c] = width_hint(placed.cell, &cell_style);
+                }
+            } else {
+                spanning.push((placed.col, placed.span, cell_min, cell_max));
+            }
+        }
+        for (col, span, cell_min, cell_max) in spanning {
+            let end = (col + span).min(cols);
+            if end <= col {
+                continue;
+            }
+            let have_max: f32 = max_c[col..end].iter().sum();
+            if cell_max > have_max {
+                let each = (cell_max - have_max) / (end - col) as f32;
+                for slot in &mut max_c[col..end] {
+                    *slot += each;
+                }
+            }
+            let have_min: f32 = min_c[col..end].iter().sum();
+            if cell_min > have_min {
+                let each = (cell_min - have_min) / (end - col) as f32;
+                for slot in &mut min_c[col..end] {
+                    *slot += each;
+                }
+            }
+        }
+        // Hints pin their column (min = max = hint), clamped
+        // to the table so one hint cannot starve the rest.
+        for c in 0..cols {
+            if let Some(v) = hint[c] {
+                let v = v.clamp(8.0, avail);
+                min_c[c] = v;
+                max_c[c] = v;
+            }
+            max_c[c] = max_c[c].max(min_c[c]).max(8.0);
+            min_c[c] = min_c[c].min(max_c[c]);
+        }
+        // Distribute the available width: max-content if it
+        // fits (extra space proportional to max), min-content
+        // scaled down if even that overflows, else interpolate
+        // between min and max by headroom.
+        let sum_min: f32 = min_c.iter().sum();
+        let sum_max: f32 = max_c.iter().sum();
+        let col_w: Vec<f32> = if sum_max <= avail {
+            let extra = avail - sum_max;
+            max_c
+                .iter()
+                .map(|m| m + extra * m / sum_max.max(1.0))
+                .collect()
+        } else if sum_min >= avail {
+            min_c.iter().map(|m| m * avail / sum_min.max(1.0)).collect()
+        } else {
+            let headroom: f32 = max_c.iter().zip(&min_c).map(|(a, b)| a - b).sum();
+            min_c
+                .iter()
+                .zip(&max_c)
+                .map(|(mn, mx)| mn + (avail - sum_min) * (mx - mn) / headroom.max(1.0))
+                .collect()
+        };
+        let col_x: Vec<f32> = {
+            let mut xs = Vec::with_capacity(cols);
+            let mut cx = x + cellspacing;
+            for width in &col_w {
+                xs.push(cx);
+                cx += width + cellspacing;
+            }
+            xs
+        };
+
+        let mut cursor = y;
+        // Caption paints as a block above the rows.
+        for child in &el.children {
+            if let Node::Element(cap) = child {
+                if cap.tag == "caption" {
+                    let mut cap_path: Vec<&Element> = path.to_vec();
+                    cap_path.push(cap);
+                    cursor += self.layout_block(cap, &cap_path, style, x, cursor, w, None);
+                }
+            }
+        }
+        cursor += cellspacing;
+        let saved_cell_padding = self.cell_padding;
+        self.cell_padding = cellpadding;
+        for (r, placed) in placed_rows.iter().enumerate() {
+            let row_start = self.items.len();
+            let mut row_h = 0.0f32;
+            for p in placed {
+                let cell_style = self.style_for(&p.path, &p.row_style);
+                let span_w: f32 = col_w[p.col..(p.col + p.span).min(cols)].iter().sum::<f32>()
+                    + cellspacing * (p.span - 1) as f32;
+                let pad_lr = if cellpadding.is_some() && cell_style.padding == [5.0, 8.0, 5.0, 8.0]
+                {
+                    cellpadding.unwrap() * 2.0
+                } else {
+                    cell_style.padding[1] + cell_style.padding[3]
+                };
+                let forced = (span_w
+                    - pad_lr
+                    - cell_style.border_width * 2.0
+                    - cell_style.margin[1]
+                    - cell_style.margin[3])
+                    .max(8.0);
+                let h = self.layout_block_forced(
+                    p.cell,
+                    &p.path,
+                    &p.row_style,
+                    col_x[p.col],
+                    cursor,
+                    span_w,
+                    None,
+                    None,
+                    Some(forced),
+                );
+                // A rowspan cell contributes its height spread
+                // over the spanned rows (exact distribution
+                // would need a second pass).
+                row_h = row_h.max(h / p.row_span as f32);
+            }
+            // Row background behind the cells.
+            if let Some(row) = rows.get(r) {
+                let mut row_path: Vec<&Element> = path.to_vec();
+                row_path.push(row);
+                let row_style = self.style_for(&row_path, style);
+                if let Some(bg) = row_style.background {
+                    self.items.insert(
+                        row_start,
+                        Paint::Fill {
+                            x: x * self.zoom,
+                            y: cursor * self.zoom,
+                            w: w * self.zoom,
+                            h: row_h.max(4.0) * self.zoom,
+                            color: bg,
+                            radii: CornerRadii::ZERO,
+                            z: self.z_key(0),
+                            clip: None,
+                        },
+                    );
+                }
+            }
+            cursor += row_h.max(4.0) + cellspacing;
+        }
+        self.cell_padding = saved_cell_padding;
+        cursor - cellspacing - y
     }
 
     fn layout_pre(&mut self, el: &Element, style: &ComputedStyle, x: f32, y: f32, w: f32) -> f32 {
@@ -15623,19 +16138,55 @@ impl Ctx<'_> {
 
     /// Preferred image size: CSS > attributes > intrinsic,
     /// preserving aspect when only one dimension is specified.
-    fn image_atomic(&self, el: &Element, style: &ComputedStyle) -> Atomic {
+    /// `basis` is the containing-block width percentage CSS
+    /// widths (the common responsive `width: 100%`) and
+    /// percentage width attributes resolve against; without
+    /// it those images fell back to the 240px default box.
+    /// Aspect ratio comes from the decoded image when loaded,
+    /// else from the width/height attribute pair (which
+    /// browsers use as the default aspect ratio before load),
+    /// so a CSS-sized image keeps its shape on shells that
+    /// decode later. With no ratio at all, a lone specified
+    /// dimension gets the 16:9 default ratio rather than a
+    /// fixed 135px height.
+    fn image_atomic(&self, el: &Element, style: &ComputedStyle, basis: f32) -> Atomic {
         let image = self.doc.image_for(el);
         let attr_dim = |name: &str| {
             el.attr(name)
                 .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
                 .filter(|v| *v > 0.0)
         };
+        let attr_width = attr_dim("width").or_else(|| {
+            el.attr("width")
+                .and_then(|v| v.trim().strip_suffix('%'))
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| *v > 0.0)
+                .map(|pct| basis * pct / 100.0)
+        });
         let intrinsic = image
             .as_ref()
             .map(|img| (img.width as f32, img.height as f32));
-        let mut w = style
-            .width
-            .or_else(|| attr_dim("width"))
+        let ratio = intrinsic
+            .filter(|(iw, ih)| *iw > 0.0 && *ih > 0.0)
+            .map(|(iw, ih)| ih / iw)
+            .or_else(|| match (attr_dim("width"), attr_dim("height")) {
+                (Some(aw), Some(ah)) => Some(ah / aw),
+                _ => None,
+            });
+        let css_w = style.used_width(basis);
+        // A CSS dimension on one axis makes the other axis
+        // auto: the attribute pair then contributes only the
+        // aspect ratio (browsers map width/height attributes
+        // to `aspect-ratio: auto w/h` plus presentational
+        // hints that author CSS overrides), so
+        // `width:100%` + width/height attributes scales the
+        // height instead of keeping the attribute height.
+        // With no CSS, a lone attribute dimension likewise
+        // leaves the other axis to the ratio.
+        let w_set = css_w.is_some() || (style.height.is_none() && attr_width.is_some());
+        let h_set = style.height.is_some() || (css_w.is_none() && attr_dim("height").is_some());
+        let mut w = css_w
+            .or(attr_width)
             .or_else(|| intrinsic.map(|(iw, _)| iw))
             .unwrap_or(240.0);
         let mut h = style
@@ -15643,21 +16194,24 @@ impl Ctx<'_> {
             .or_else(|| attr_dim("height"))
             .or_else(|| intrinsic.map(|(_, ih)| ih))
             .unwrap_or(135.0);
-        if let Some((iw, ih)) = intrinsic {
-            if iw > 0.0 && ih > 0.0 {
-                let w_set = style.width.is_some() || attr_dim("width").is_some();
-                let h_set = style.height.is_some() || attr_dim("height").is_some();
-                if w_set && !h_set {
-                    h = w * ih / iw;
-                } else if h_set && !w_set {
-                    w = h * iw / ih;
-                }
-            }
+        if w_set && !h_set {
+            h = w * ratio.unwrap_or(9.0 / 16.0);
+        } else if h_set && !w_set {
+            w = match ratio {
+                Some(r) if r > 0.0 => h / r,
+                _ => h * 16.0 / 9.0,
+            };
         }
         if let Some(max) = style.max_width {
             if w > max && w > 0.0 {
                 h *= max / w;
                 w = max;
+            }
+        }
+        if let Some(min) = style.min_width {
+            if w < min && w > 0.0 {
+                h *= min / w;
+                w = min;
             }
         }
         Atomic {
@@ -16240,7 +16794,7 @@ impl Ctx<'_> {
                 inline_block: None,
             }),
             "img" => {
-                let atomic = self.image_atomic(el, &style);
+                let atomic = self.image_atomic(el, &style, self.viewport_w);
                 let label = match &atomic.kind {
                     AtomicKind::Image { alt, .. } if !alt.is_empty() => {
                         format!("[Image: {alt}]")
@@ -16362,6 +16916,9 @@ impl Ctx<'_> {
             idx: usize,
             dx: f32,
             width: f32,
+            /// Chunk text when a long word was split across
+            /// lines; None paints the whole word.
+            text: Option<String>,
         }
         if words.is_empty() {
             return block_style.font_size * block_style.line_height * 0.6;
@@ -16369,8 +16926,18 @@ impl Ctx<'_> {
         let empty_h = block_style.font_size * block_style.line_height * 0.6;
         let mut cursor = y;
         let mut i = 0usize;
+        // Unplaced remainder of words[i] after a long-word
+        // split (URLs / tokens wider than the line). Without
+        // splitting, such a word paints over the next column
+        // or off the viewport; browsers with the default
+        // overflow-wrap overflow too, but on a phone-width
+        // line the overlap destroys neighbouring content, so
+        // this engine breaks the word (overflow-wrap:
+        // anywhere behavior) at a character boundary,
+        // preferring a break after URL punctuation.
+        let mut remainder: Option<String> = None;
         while i < words.len() {
-            if words[i].text == "\n" {
+            if remainder.is_none() && words[i].text == "\n" {
                 cursor += empty_h;
                 i += 1;
                 continue;
@@ -16391,8 +16958,9 @@ impl Ctx<'_> {
             let avail = (w - li - ri).max(24.0);
             let mut line: Vec<Placed> = Vec::new();
             let mut line_w = 0.0f32;
-            while i < words.len() && words[i].text != "\n" {
+            while i < words.len() && (remainder.is_some() || words[i].text != "\n") {
                 let word = &words[i];
+                let effective: &str = remainder.as_deref().unwrap_or(&word.text);
                 let width = if let Some(block) = &word.inline_block {
                     // Atomic: the box keeps its width even when
                     // wider than the line (it then sits alone
@@ -16403,7 +16971,7 @@ impl Ctx<'_> {
                 } else {
                     match &word.atomic {
                         Some(atomic) => atomic.w.min(avail.max(24.0)),
-                        None => self.measure_str(&word.text, &word.style),
+                        None => self.measure_str(effective, &word.style),
                     }
                 };
                 let gap = if line.is_empty() {
@@ -16414,12 +16982,65 @@ impl Ctx<'_> {
                 if !line.is_empty() && line_w + gap + width > avail {
                     break;
                 }
+                if line.is_empty()
+                    && width > avail
+                    && word.atomic.is_none()
+                    && word.inline_block.is_none()
+                    && effective.chars().count() > 1
+                {
+                    // Split the long word: longest prefix that
+                    // fits, preferring a break after URL
+                    // punctuation in the latter part.
+                    let mut cut = 0usize;
+                    let mut acc = String::new();
+                    for (byte_idx, ch) in effective.char_indices() {
+                        acc.push(ch);
+                        if self.measure_str(&acc, &word.style) > avail {
+                            break;
+                        }
+                        cut = byte_idx + ch.len_utf8();
+                    }
+                    if cut == 0 {
+                        cut = effective.chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                    }
+                    if cut < effective.len() {
+                        let prefix = &effective[..cut];
+                        if let Some(pos) = prefix
+                            .char_indices()
+                            .filter(|(idx, c)| {
+                                *idx >= cut * 3 / 5
+                                    && matches!(c, '/' | '-' | '_' | '.' | '?' | '&' | '=' | ':')
+                            })
+                            .last()
+                            .map(|(idx, c)| idx + c.len_utf8())
+                        {
+                            if pos > 0 && pos < cut {
+                                cut = pos;
+                            }
+                        }
+                        let chunk = effective[..cut].to_string();
+                        let chunk_w = self.measure_str(&chunk, &word.style);
+                        remainder = Some(effective[cut..].to_string());
+                        line.push(Placed {
+                            idx: i,
+                            dx: 0.0,
+                            width: chunk_w,
+                            text: Some(chunk),
+                        });
+                        break;
+                    }
+                }
                 let dx = if line.is_empty() { 0.0 } else { line_w + gap };
                 line_w = dx + width;
-                line.push(Placed { idx: i, dx, width });
+                line.push(Placed {
+                    idx: i,
+                    dx,
+                    width,
+                    text: remainder.take(),
+                });
                 i += 1;
             }
-            if i < words.len() && words[i].text == "\n" {
+            if remainder.is_none() && i < words.len() && words[i].text == "\n" {
                 i += 1;
             }
             if line.is_empty() {
@@ -16486,7 +17107,7 @@ impl Ctx<'_> {
                     self.text(
                         wx,
                         baseline,
-                        word.text.clone(),
+                        placed.text.clone().unwrap_or_else(|| word.text.clone()),
                         &word.style,
                         word.link.as_ref().map(|l| l.url.clone()),
                     );

@@ -43,6 +43,23 @@ AI-assisted. No new dependencies, no WebView/Servo/Boa.
   layout/spacing overlaps, controls painted not
   interactive, fixed positioning and image intrinsic
   size approximated (RENDERING.md).
+- Layout fidelity pass (Rust only, CBDL1 format unchanged):
+  Roboto-accurate text measurement (+1.5% safety, exact
+  0.6em monospace, serif 1.03×) and text-run coalescing
+  that keeps wide gaps at exact layout positions; auto
+  table layout (content-sized columns, colspan/rowspan,
+  cellpadding/cellspacing, presentational widths, legacy
+  centering) instead of equal columns; flex/grid items
+  forced to their allocation with min-content shrink
+  floors and `display:none` excluded from intrinsic
+  sizing; percentage image widths with attribute aspect
+  ratio; overlong words break instead of overlapping;
+  fixed positioning resolved against the nominal viewport
+  height; `font-size` em/% resolve against the parent size
+  (author `h1{font-size:1.5em}` was compounding on the UA
+  heading size). Fixture tests per gap (HN table, Wikipedia nav,
+  example.com heading/link, image sizing, long-word/mono,
+  coalescing, fixed bars). Device re-proof owed.
 
 - New Android shell rendering surface: custom `PageView`
   paints a display list on Canvas (rects, real-font text
