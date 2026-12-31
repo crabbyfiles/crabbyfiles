@@ -10,11 +10,17 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -25,6 +31,7 @@ import android.widget.Toast
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URL
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
 /**
@@ -35,13 +42,17 @@ import kotlin.concurrent.thread
  * own pure-Rust engine underneath (JNI reader extraction).
  * Rendered mode paints an engine display list on Canvas
  * (PageView, DISPLAY_LIST.md) with reader view as fallback
- * and menu toggle. Honest limit, shown in-app: engine layout
- * is not on Android yet, so real pages use reader view and
- * only the labelled fixture renders.
+ * and menu toggle. Form controls hit-test against v2 control
+ * regions: text focus shows the keyboard with typed echo,
+ * buttons dispatch click, checkbox/radio/select report their
+ * new value, and a timer loop asks the engine for due-timer
+ * repaints while the page is visible — all through the live
+ * page session when the native slice provides one, falling
+ * back to one-shot rendering (locally interactive controls,
+ * no dispatch) when it does not. See SessionProtocol.
  * A bounded slice of Crabby's own JavaScript runs before
  * extraction (inline + shell-fetched external classic scripts;
- * no script network/storage/cookies/navigation, no modules);
- * full CSS layout is not on Android yet.
+ * no script network/storage/cookies/navigation, no modules).
  * No WebView, no telemetry, no account.
  */
 class MainActivity : Activity() {
@@ -75,6 +86,31 @@ class MainActivity : Activity() {
         set(v) = prefs().edit().putBoolean(KEY_RENDERED, v).apply()
     private var lastViewportCss = 0f
     private var showingFixture = false
+
+    // Rendered-page interactivity. formState holds pending
+    // focus/echo/toggles; session is the live engine page
+    // session when the native slice is present (null = one-
+    // shot rendering, controls stay locally interactive but
+    // nothing dispatches). All session calls run on one
+    // background thread, in submission order, so a debounced
+    // set-value always lands before a following click.
+    private val formState = FormState()
+    private var session: NativeEngine.PageSession? = null
+    private var sessionOpenedAtMs = 0L
+    // Last engine-reported timer delay; -1 = no timers, the
+    // loop stays stopped across pause/resume until an update
+    // reports a delay again.
+    private var lastTimerDelayMs = -1L
+    private var pageVisible = false
+    private var noSessionToastShown = false
+    private val sessionExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "crabby-session").apply { isDaemon = true }
+    }
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private lateinit var editor: EditText
+    private var editorGuard = false
+    private var pendingSetValue: Runnable? = null
+    private val timerRunnable = Runnable { onTimerTick() }
 
     private val dark: Boolean
         get() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
@@ -185,6 +221,11 @@ class MainActivity : Activity() {
         )
         pageView = PageView(this).apply {
             visibility = View.GONE
+            formState = this@MainActivity.formState
+            onControlTap = { control, cssX, cssY ->
+                onControlTap(control, cssX, cssY)
+            }
+            onBackgroundTap = { blurEditor() }
             onLinkTap = { url -> openPageLink(url) }
             onLinkLongPress = { url ->
                 AlertDialog.Builder(this@MainActivity)
@@ -200,15 +241,58 @@ class MainActivity : Activity() {
             onViewportWidthChanged = { cssWidth ->
                 val changed = kotlin.math.abs(cssWidth - lastViewportCss) > 1f
                 lastViewportCss = cssWidth
-                if (changed && showingFixture &&
-                    pageView.visibility == View.VISIBLE
-                ) {
-                    showFixture(keepGeneration = true)
+                if (changed && pageView.visibility == View.VISIBLE) {
+                    when {
+                        showingFixture -> showFixture(keepGeneration = true)
+                        session != null -> dispatchSession { s ->
+                            s.resize(cssWidth, devicePixelRatio, dark)
+                        }
+                        // One-shot page: painted at the width it
+                        // was laid out for until next navigation.
+                        else -> Unit
+                    }
                 }
-                // Real pages: re-layout on rotation is owed by
-                // the engine slice; until then the list is
-                // painted at the width it was laid out for.
             }
+        }
+        // Hidden 1dp editor: the real IME target for page text
+        // inputs. PageView paints the value/caret echo; this
+        // view only owns keyboard input (composition,
+        // suggestions, hardware keys) so typing behaves like
+        // any Android text field. Never visible, never in the
+        // accessibility tree (the canvas describes the page).
+        editor = EditText(this).apply {
+            alpha = 0f
+            isSingleLine = true
+            importantForAccessibility =
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            setOnEditorActionListener { _, actionId, event ->
+                if (actionId == EditorInfo.IME_ACTION_DONE ||
+                    actionId == EditorInfo.IME_ACTION_GO ||
+                    (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER &&
+                        event.action == KeyEvent.ACTION_DOWN)
+                ) {
+                    onEditorEnter()
+                    true
+                } else false
+            }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(
+                    s: CharSequence?, start: Int, count: Int, after: Int
+                ) = Unit
+
+                override fun onTextChanged(
+                    s: CharSequence?, start: Int, before: Int, count: Int
+                ) = Unit
+
+                override fun afterTextChanged(s: Editable?) {
+                    if (editorGuard) return
+                    val nodeId = formState.focusedNodeId ?: return
+                    formState.setText(nodeId, s?.toString().orEmpty())
+                    pageView.invalidate()
+                    scheduleSetValue(nodeId)
+                }
+            })
         }
         val contentArea = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -222,6 +306,7 @@ class MainActivity : Activity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             ))
+            addView(editor, FrameLayout.LayoutParams(dp(1), dp(1)))
         }
         root.addView(contentArea)
 
@@ -245,7 +330,29 @@ class MainActivity : Activity() {
         if (!handleIntent(intent, pushHistory = false)) showHome()
     }
 
+    override fun onResume() {
+        super.onResume()
+        pageVisible = true
+        // Timer loop runs only while the page is visible, and
+        // only if the engine has timers pending.
+        if (session != null && lastTimerDelayMs >= 0 &&
+            pageView.visibility == View.VISIBLE
+        ) {
+            scheduleTimer(TIMER_POLL_MS)
+        }
+    }
+
+    override fun onPause() {
+        pageVisible = false
+        mainHandler.removeCallbacks(timerRunnable)
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        mainHandler.removeCallbacks(timerRunnable)
+        pendingSetValue?.let { mainHandler.removeCallbacks(it) }
+        closeSession()
+        sessionExecutor.shutdown()
         if (::pageImages.isInitialized) pageImages.shutdown()
         super.onDestroy()
     }
@@ -365,7 +472,14 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (backStack.isNotEmpty()) goBack() else super.onBackPressed()
+        // First back dismisses the page keyboard/focus.
+        if (formState.focusedNodeId != null) {
+            blurEditor()
+        } else if (backStack.isNotEmpty()) {
+            goBack()
+        } else {
+            super.onBackPressed()
+        }
     }
 
     // ------------------------------------------------------------ pages
@@ -454,17 +568,299 @@ class MainActivity : Activity() {
             .show()
     }
 
+    // ------------------------------------------------------------ interactivity
+
+    private fun onControlTap(
+        control: DisplayOp.ControlRegion, cssX: Float, cssY: Float
+    ) {
+        val list = pageView.currentList() ?: return
+        when (val effect = formState.onTap(control, list.controls)) {
+            is TapEffect.None -> Unit // disabled: tap swallowed
+            is TapEffect.FocusText -> focusEditor(effect.control)
+            is TapEffect.DispatchClick -> {
+                blurEditor(flush = true)
+                if (session != null) {
+                    dispatchSession { s ->
+                        s.click(effect.control.nodeId, cssX, cssY)
+                    }
+                } else {
+                    noteNoSession()
+                }
+            }
+            is TapEffect.Toggled -> {
+                pageView.invalidate()
+                val c = effect.control
+                if (session != null) {
+                    dispatchSession { s ->
+                        s.setValue(
+                            c.nodeId, formState.effectiveValue(c),
+                            effect.checked
+                        )
+                    }
+                }
+            }
+            is TapEffect.OpenSelect -> showSelectPicker(effect.control)
+        }
+    }
+
+    private fun showSelectPicker(control: DisplayOp.ControlRegion) {
+        if (control.options.isEmpty()) {
+            Toast.makeText(this, "No options", Toast.LENGTH_SHORT).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle(control.label.ifEmpty { "Select" })
+            .setItems(control.options.toTypedArray()) { _, which ->
+                formState.chooseSelect(control, control.options[which])
+                pageView.invalidate()
+                if (session != null) {
+                    dispatchSession { s ->
+                        s.setValue(
+                            control.nodeId,
+                            formState.effectiveValue(control), null
+                        )
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun focusEditor(control: DisplayOp.ControlRegion) {
+        editorGuard = true
+        editor.inputType = when (control.kind) {
+            ControlKind.PASSWORD ->
+                InputType.TYPE_CLASS_TEXT or
+                    InputType.TYPE_TEXT_VARIATION_PASSWORD
+            ControlKind.EMAIL ->
+                InputType.TYPE_CLASS_TEXT or
+                    InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+            ControlKind.TEL -> InputType.TYPE_CLASS_PHONE
+            ControlKind.NUMBER ->
+                InputType.TYPE_CLASS_NUMBER or
+                    InputType.TYPE_NUMBER_FLAG_DECIMAL or
+                    InputType.TYPE_NUMBER_FLAG_SIGNED
+            ControlKind.URL, ControlKind.SEARCH ->
+                InputType.TYPE_CLASS_TEXT or
+                    InputType.TYPE_TEXT_VARIATION_URI
+            ControlKind.TEXTAREA ->
+                InputType.TYPE_CLASS_TEXT or
+                    InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            else -> InputType.TYPE_CLASS_TEXT
+        }
+        editor.isSingleLine = control.kind != ControlKind.TEXTAREA
+        editor.imeOptions = if (control.kind == ControlKind.TEXTAREA) {
+            EditorInfo.IME_ACTION_NONE
+        } else {
+            EditorInfo.IME_ACTION_DONE
+        }
+        editor.setText(formState.effectiveValue(control))
+        editor.setSelection(editor.text.length)
+        editorGuard = false
+        editor.requestFocus()
+        val imm = getSystemService(INPUT_METHOD_SERVICE)
+            as? InputMethodManager
+        imm?.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
+        pageView.focusChanged()
+        pageView.scrollToControl(control)
+        // Again once the keyboard has resized the view.
+        mainHandler.postDelayed({
+            if (formState.focusedNodeId == control.nodeId) {
+                pageView.scrollToControl(control)
+            }
+        }, 300)
+    }
+
+    /** Hide keyboard, drop focus; optionally flush typed value. */
+    private fun blurEditor(flush: Boolean = true) {
+        val nodeId = formState.focusedNodeId
+        if (nodeId != null && flush) flushSetValue(nodeId)
+        formState.blur()
+        if (::editor.isInitialized) {
+            val imm = getSystemService(INPUT_METHOD_SERVICE)
+                as? InputMethodManager
+            imm?.hideSoftInputFromWindow(editor.windowToken, 0)
+            editor.clearFocus()
+        }
+        if (::pageView.isInitialized) pageView.focusChanged()
+    }
+
+    /**
+     * Enter/Done in a page field: flush the value, then
+     * dispatch click on the field itself — the engine decides
+     * submit semantics (form submit, search, nothing).
+     */
+    private fun onEditorEnter() {
+        val nodeId = formState.focusedNodeId ?: return
+        val control = pageView.currentList()?.controlByNode(nodeId)
+        flushSetValue(nodeId)
+        blurEditor(flush = false)
+        if (control != null && session != null) {
+            dispatchSession { s ->
+                s.click(
+                    nodeId,
+                    control.x + control.w / 2f,
+                    control.y + control.h / 2f
+                )
+            }
+        } else if (control != null) {
+            noteNoSession()
+        }
+    }
+
+    private fun scheduleSetValue(nodeId: Int) {
+        pendingSetValue?.let { mainHandler.removeCallbacks(it) }
+        val runnable = Runnable { flushSetValue(nodeId) }
+        pendingSetValue = runnable
+        mainHandler.postDelayed(runnable, SET_VALUE_DEBOUNCE_MS)
+    }
+
+    private fun flushSetValue(nodeId: Int) {
+        pendingSetValue?.let { mainHandler.removeCallbacks(it) }
+        pendingSetValue = null
+        val control = pageView.currentList()?.controlByNode(nodeId)
+            ?: return
+        if (session == null) return
+        val value = formState.effectiveValue(control)
+        dispatchSession { s -> s.setValue(nodeId, value, null) }
+    }
+
+    private fun noteNoSession() {
+        if (noSessionToastShown) return
+        noSessionToastShown = true
+        Toast.makeText(
+            this,
+            if (showingFixture) {
+                "Fixture button tapped (no engine session)"
+            } else {
+                "This build has no live page session yet, " +
+                    "so buttons cannot run page script."
+            },
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
+    /**
+     * Run one session call on the session thread and apply its
+     * update on the UI thread. Results for a session that has
+     * since been replaced/closed are dropped.
+     */
+    private fun dispatchSession(
+        call: (NativeEngine.PageSession) -> SessionProtocol.Update?
+    ) {
+        val target = session ?: return
+        sessionExecutor.execute {
+            val update = try {
+                call(target)
+            } catch (_: Throwable) {
+                null
+            }
+            if (update != null) {
+                runOnUiThread {
+                    if (session === target && !isFinishing && !isDestroyed) {
+                        applySessionUpdate(update)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applySessionUpdate(update: SessionProtocol.Update) {
+        val navigate = update.navigateUrl
+        if (navigate != null) {
+            // Engine-requested navigation goes through the
+            // same link policy (LAN/cleartext confirmation).
+            closeSession()
+            openPageLink(navigate)
+            return
+        }
+        val list = update.displayList
+        if (list != null) {
+            formState.reconcile(list)
+            if (formState.focusedNodeId == null) {
+                // Engine removed/disabled the focused field.
+                blurEditor(flush = false)
+            }
+            pageView.setDisplayList(list, keepScroll = true)
+            if (list.title.isNotBlank()) tabs[current].title = list.title
+            if (list.finalUrl.startsWith("http") &&
+                list.finalUrl != tabs[current].url
+            ) {
+                tabs[current].url = list.finalUrl
+                omnibox.setText(list.finalUrl)
+            }
+        }
+        lastTimerDelayMs = update.nextTimerDelayMs
+        scheduleTimer(update.nextTimerDelayMs)
+    }
+
+    /**
+     * Timer loop: ask the engine for due timers only while a
+     * session page is visible. -1 = no timers pending, loop
+     * stops until a later update reports a delay. A tick that
+     * returns null (nothing due yet) re-asks after a poll.
+     */
+    private fun scheduleTimer(delayMs: Long) {
+        mainHandler.removeCallbacks(timerRunnable)
+        if (delayMs < 0 || session == null || !pageVisible ||
+            pageView.visibility != View.VISIBLE
+        ) {
+            return
+        }
+        mainHandler.postDelayed(
+            timerRunnable,
+            delayMs.coerceIn(TIMER_MIN_MS, TIMER_MAX_MS)
+        )
+    }
+
+    private fun onTimerTick() {
+        if (session == null || !pageVisible ||
+            pageView.visibility != View.VISIBLE
+        ) {
+            return
+        }
+        val elapsed = SystemClock.uptimeMillis() - sessionOpenedAtMs
+        // Non-null updates are applied by dispatchSession;
+        // null (nothing due) keeps the poll going.
+        dispatchSession { s ->
+            val update = s.tick(elapsed)
+            if (update == null) {
+                runOnUiThread {
+                    if (session === s) scheduleTimer(TIMER_POLL_MS)
+                }
+            }
+            update
+        }
+    }
+
+    private fun closeSession() {
+        mainHandler.removeCallbacks(timerRunnable)
+        pendingSetValue?.let { mainHandler.removeCallbacks(it) }
+        pendingSetValue = null
+        val target = session
+        session = null
+        lastTimerDelayMs = -1L
+        if (target != null) {
+            sessionExecutor.execute { target.close() }
+        }
+    }
+
     private fun showReaderSurface() {
         showingFixture = false
+        mainHandler.removeCallbacks(timerRunnable)
+        blurEditor(flush = false)
         pageView.visibility = View.GONE
         scroll.visibility = View.VISIBLE
     }
 
-    private fun showRendered(list: DisplayList) {
+    private fun showRendered(list: DisplayList, resetForm: Boolean = true) {
         showingFixture = false
         scroll.visibility = View.GONE
         pageView.visibility = View.VISIBLE
-        pageView.setDisplayList(list)
+        if (resetForm) {
+            formState.reset()
+            noSessionToastShown = false
+        }
+        pageView.setDisplayList(list, keepScroll = !resetForm)
     }
 
     /** Labelled fixture proving paint/scroll/tap without the
@@ -473,6 +869,7 @@ class MainActivity : Activity() {
         if (!keepGeneration) {
             loadGeneration++
             pushBack()
+            closeSession()
         }
         progress.visibility = View.GONE
         tabs[current] = Tab("about:fixture", "Rendering demo (fixture)")
@@ -486,13 +883,15 @@ class MainActivity : Activity() {
         if (list == null) {
             showMessage("Fixture failed", "The fixture display list did not parse.")
         } else {
-            showRendered(list)
+            showRendered(list, resetForm = !keepGeneration)
             showingFixture = true
         }
     }
 
     private fun showHome() {
         loadGeneration++
+        closeSession()
+        formState.reset()
         showReaderSurface()
         progress.visibility = View.GONE
         tabs[current] = Tab(HOME, "Home")
@@ -631,6 +1030,8 @@ class MainActivity : Activity() {
 
     private fun load(url: String, allowPrivate: Boolean = true) {
         val generation = ++loadGeneration
+        closeSession()
+        formState.reset()
         val tabIndex = current
         tabs[current].url = url
         omnibox.setText(url)
@@ -656,6 +1057,7 @@ class MainActivity : Activity() {
                 FetchResult.Err("${e.javaClass.simpleName}: ${e.message}")
             }
             var displayList: DisplayList? = null
+            var openedSession: NativeEngine.PageSession? = null
             val extracted = if (result is FetchResult.Ok) {
                 try {
                     val plan = NativeEngine.scriptPlan(
@@ -663,16 +1065,30 @@ class MainActivity : Activity() {
                     ) ?: emptyList()
                     val external = fetchScripts(plan, result, deadlineNanos, generation)
                     if (wantRendered) {
-                        // Null until the engine layout slice lands
-                        // (or if it refuses): reader fallback below.
-                        displayList = NativeEngine.displayList(
+                        // Prefer a live session (click/set-value/
+                        // timers). Absent symbols or refusal ->
+                        // one-shot display list -> reader, in
+                        // that order; never a crash.
+                        openedSession = NativeEngine.openSession(
                             result.finalUrl, result.headers, result.html,
                             external, viewportCss, dpr, darkNow
                         )
+                        displayList = openedSession?.initial?.displayList
+                            ?: NativeEngine.displayList(
+                                result.finalUrl, result.headers, result.html,
+                                external, viewportCss, dpr, darkNow
+                            )
                     }
-                    NativeEngine.readerWithScripts(
-                        result.finalUrl, result.headers, result.html, external
-                    ) ?: NativeEngine.reader(result.finalUrl, result.html)
+                    if (displayList != null && wantRendered) {
+                        // Rendered page in hand: skip the second
+                        // script run reader extraction would do.
+                        // Toggling to reader reloads the page.
+                        null
+                    } else {
+                        NativeEngine.readerWithScripts(
+                            result.finalUrl, result.headers, result.html, external
+                        ) ?: NativeEngine.reader(result.finalUrl, result.html)
+                    }
                 } catch (_: Throwable) {
                     null
                 }
@@ -681,6 +1097,10 @@ class MainActivity : Activity() {
                 // Drop stale completions: a newer navigation, tab
                 // switch, home, or a finishing activity owns the UI.
                 if (generation != loadGeneration || isFinishing || isDestroyed) {
+                    // Never leak a session nobody will show.
+                    openedSession?.let { orphan ->
+                        sessionExecutor.execute { orphan.close() }
+                    }
                     return@runOnUiThread
                 }
                 progress.visibility = View.GONE
@@ -689,14 +1109,15 @@ class MainActivity : Activity() {
                         tabs[tabIndex].url = result.finalUrl
                         omnibox.setText(result.finalUrl)
                         recordHistory(result.finalUrl)
-                        if (extracted == null) {
+                        if (extracted == null && displayList == null) {
                             showMessage(
                                 "Engine unavailable",
                                 "The Rust engine library did not load, so this page " +
                                     "cannot be parsed. This build is incomplete."
                             )
                         } else {
-                            val parts = extracted.split("\n\u0001LINKS\u0001\n", limit = 2)
+                            val parts = (extracted ?: "")
+                                .split("\n\u0001LINKS\u0001\n", limit = 2)
                             val head = parts[0]
                             val title = head.substringBefore("\n")
                             val body = head.substringAfter("\n", "")
@@ -719,9 +1140,11 @@ class MainActivity : Activity() {
                             val consoleLines = reportLines.drop(1)
                                 .filter { it.startsWith("console\t") }
                                 .map { it.substringAfter('\t') }
-                            tabs[tabIndex].title = title
+                            if (title.isNotBlank()) tabs[tabIndex].title = title
                             val dl = displayList
-                            if (dl != null && preferRendered) {
+                            if (dl != null &&
+                                (preferRendered || extracted == null)
+                            ) {
                                 val host = try {
                                     URL(result.finalUrl).host
                                 } catch (_: Exception) { "" }
@@ -732,8 +1155,21 @@ class MainActivity : Activity() {
                                 if (dl.title.isNotBlank()) {
                                     tabs[tabIndex].title = dl.title
                                 }
+                                // Adopt the live session (if the
+                                // native slice provided one) and
+                                // start its timer loop.
+                                session = openedSession
+                                sessionOpenedAtMs = SystemClock.uptimeMillis()
                                 showRendered(dl)
+                                openedSession?.let {
+                                    lastTimerDelayMs =
+                                        it.initial.nextTimerDelayMs
+                                    scheduleTimer(it.initial.nextTimerDelayMs)
+                                }
                             } else if (body.isBlank()) {
+                                openedSession?.let { orphan ->
+                                    sessionExecutor.execute { orphan.close() }
+                                }
                                 showMessage(
                                     title,
                                     "This page gave the reader engine no readable text, " +
@@ -742,12 +1178,17 @@ class MainActivity : Activity() {
                                         "layout than Android has yet." +
                                         if (scriptNote != null) "\n\n$scriptNote" else ""
                                 )
-                            } else showReader(
-                                title, body, links,
-                                insecure = result.finalUrl.startsWith("http://"),
-                                scriptNote = scriptNote,
-                                consoleLines = consoleLines
-                            )
+                            } else {
+                                openedSession?.let { orphan ->
+                                    sessionExecutor.execute { orphan.close() }
+                                }
+                                showReader(
+                                    title, body, links,
+                                    insecure = result.finalUrl.startsWith("http://"),
+                                    scriptNote = scriptNote,
+                                    consoleLines = consoleLines
+                                )
+                            }
                         }
                     }
                     is FetchResult.Err -> showMessage("Could not load page", result.message)
@@ -1235,5 +1676,9 @@ class MainActivity : Activity() {
         private const val MAX_TOTAL_SCRIPT_BYTES = 1024 * 1024
         private const val PER_READ_TIMEOUT_MS = 15_000L
         private const val TOTAL_DEADLINE_MS = 30_000L
+        private const val SET_VALUE_DEBOUNCE_MS = 300L
+        private const val TIMER_MIN_MS = 16L
+        private const val TIMER_MAX_MS = 60_000L
+        private const val TIMER_POLL_MS = 500L
     }
 }

@@ -27,16 +27,60 @@ priority). Kotlin shell, pure-Rust engine, no WebView.
   touch scroll + fling, viewport-width/DPR handling, image
   fetch/decode/cache under the same redirect/LAN/cleartext
   policy (mixed-content images refused). Reader mode is the
-  fallback and a menu toggle. Engine layout is not wired yet,
-  so real pages use reader mode; menu → "Rendering demo
-  (fixture)" proves paint/scroll/tap without the engine.
+  fallback and a menu toggle. Menu → "Rendering demo
+  (fixture)" proves paint/scroll/tap/controls without the
+  engine.
+- **Interactivity (shell side):** display-list **v2** adds
+  op tag 8, `ControlRegion` — hit geometry + state for form
+  controls (`u32 nodeId`, `u8 kind` button/text/password/
+  email/tel/number/search/url/textarea/checkbox/radio/select,
+  `u8 flags` disabled/checked, lp-text value/label/name,
+  `u16` option count + lp-text options for select; caps:
+  2,000 controls, 4,096-char value/label, 128 options of
+  512 chars; duplicate nodeIds and tag 8 in a v1 list are
+  rejected whole). Later regions win hit-testing across
+  links and controls. Tapping a text field focuses it (focus
+  ring, blinking caret, keyboard via a hidden 1dp editor,
+  typed echo painted over the field, password masked);
+  buttons show a pressed flash and dispatch click;
+  checkbox/radio toggle locally with radio-group exclusivity;
+  select opens an option picker. Pending state lives in
+  `FormState` as nodeId-keyed overrides, reconciled against
+  every repaint (engine paint is authoritative).
+- **Page session (assumed native interface):** the shell
+  tries a live engine session first and falls back to
+  one-shot rendering, then reader, when the symbols are
+  absent or refuse — never a crash. All JNI calls are
+  `ByteArray -> ByteArray?` on `NativeEngine` (null =
+  refused/absent/nothing-due): `nativeSessionOpen` (same
+  CBJS1 envelope + f32 viewport + f32 DPR + u8 dark as
+  `nativeDisplayList`), `nativeSessionClick` (u64 sessionId,
+  u32 nodeId, f32 cssX, f32 cssY), `nativeSessionSetValue`
+  (u64, u32, lp-text value, u8 checked 0/1/255=n/a;
+  debounced 300 ms while typing, flushed before click/
+  Enter/blur), `nativeSessionTick` (u64, i64 elapsedMs;
+  null = nothing due), `nativeSessionResize` (u64, f32
+  viewport, f32 DPR, u8 dark), `nativeSessionClose` (u64).
+  Every response is `CBSS1`: magic, u32 version=1, u64
+  sessionId, i64 nextTimerDelayMs (-1 = no timers), lp-bytes
+  display list (empty = no repaint), lp-text navigateUrl
+  (empty = stay; otherwise the shell navigates through its
+  normal link policy, LAN/cleartext confirmation included).
+  Session calls run on one background thread in order;
+  repaints keep scroll position; the timer loop asks for
+  due timers only while the page is visible. Without a
+  session, controls still focus/type/toggle/pick locally and
+  button taps say so once instead of pretending to run
+  script. `DISPLAY_LIST.md` still needs the v2/session
+  sections when this integrates.
 - **Honest limits:** scripts get no JS-initiated network
   (`fetch`/dynamic `import()` reject), no storage, cookies,
   service worker, dialogs, history or navigation; module
-  scripts are skipped and counted. Full CSS layout is not on Android yet (rendering
-  surface + protocol are; engine layout is the next slice); the app says so in its UI.
-  Sites that need modules, fetch-driven rendering, or layout
-  will still show partial/no readable text.
+  scripts are skipped and counted. Sites that need modules
+  or fetch-driven rendering will still show partial/no
+  readable text. Caret is end-of-text only (no tap-to-place
+  or selection in page fields yet); textarea echo is
+  single-line painted.
 - **Features in this slice:** omnibox (URL or search), tabs,
   back/forward, bookmarks, history (on-device only), share,
   open http/https links and shared text from other apps,

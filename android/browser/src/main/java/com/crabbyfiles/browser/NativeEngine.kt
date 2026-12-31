@@ -35,6 +35,19 @@ object NativeEngine {
     private external fun nativeDisplayList(input: ByteArray): ByteArray?
     private external fun nativeVersion(): ByteArray?
 
+    // Page-session slice (see SessionProtocol for the assumed
+    // wire format). These symbols may be absent in an older
+    // .so: declaring them is harmless, calling one throws
+    // UnsatisfiedLinkError, and every wrapper below catches
+    // Throwable and returns null, so the shell falls back to
+    // one-shot rendering instead of crashing.
+    private external fun nativeSessionOpen(input: ByteArray): ByteArray?
+    private external fun nativeSessionClick(input: ByteArray): ByteArray?
+    private external fun nativeSessionSetValue(input: ByteArray): ByteArray?
+    private external fun nativeSessionTick(input: ByteArray): ByteArray?
+    private external fun nativeSessionResize(input: ByteArray): ByteArray?
+    private external fun nativeSessionClose(input: ByteArray): ByteArray?
+
     data class ScriptPlanEntry(val index: Int, val url: String)
 
     data class ExternalScript(
@@ -140,6 +153,132 @@ object NativeEngine {
         } catch (_: Throwable) {
             null
         }
+
+    /**
+     * Open a live page session: same envelope + viewport tail
+     * as [displayList], but the engine keeps the DOM and JS
+     * state alive for click / set-value / timer dispatch.
+     * Null when the session symbols are absent, the engine
+     * refuses, or the first response carries no display list —
+     * the caller then uses one-shot [displayList] / reader.
+     * Never throws.
+     */
+    fun openSession(
+        url: String,
+        headers: List<Pair<String, String>>,
+        html: String,
+        external: List<ExternalScript>,
+        viewportCssWidth: Float,
+        devicePixelRatio: Float,
+        dark: Boolean
+    ): PageSession? {
+        if (!available) return null
+        return try {
+            val base = envelope(url, headers, html, external)
+            val bytes = ByteArrayOutputStream()
+            val out = DataOutputStream(bytes)
+            out.write(base)
+            out.writeFloat(viewportCssWidth)
+            out.writeFloat(devicePixelRatio)
+            out.writeByte(if (dark) 1 else 0)
+            out.flush()
+            val update = nativeSessionOpen(bytes.toByteArray())
+                ?.let { SessionProtocol.parse(it) } ?: return null
+            if (update.displayList == null) {
+                // A session with nothing to paint is useless;
+                // close it rather than leak engine state.
+                try {
+                    nativeSessionClose(
+                        SessionProtocol.closeRequest(update.sessionId)
+                    )
+                } catch (_: Throwable) {
+                    // Best effort only.
+                }
+                return null
+            }
+            PageSession(update)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * One live page session. All methods are synchronized,
+     * never throw, and return null on refusal / absent symbol
+     * / after [close]; [tick] also returns null when no timer
+     * is due. Call off the UI thread: dispatch may run script.
+     */
+    class PageSession internal constructor(
+        val initial: SessionProtocol.Update
+    ) {
+        val sessionId: Long = initial.sessionId
+        private var closed = false
+
+        @Synchronized
+        fun click(nodeId: Int, cssX: Float, cssY: Float):
+            SessionProtocol.Update? = call {
+            nativeSessionClick(
+                SessionProtocol.clickRequest(sessionId, nodeId, cssX, cssY)
+            )
+        }
+
+        @Synchronized
+        fun setValue(nodeId: Int, value: String, checked: Boolean?):
+            SessionProtocol.Update? = call {
+            nativeSessionSetValue(
+                SessionProtocol.setValueRequest(
+                    sessionId, nodeId, value, checked
+                )
+            )
+        }
+
+        @Synchronized
+        fun tick(elapsedMsSinceOpen: Long): SessionProtocol.Update? =
+            call {
+                nativeSessionTick(
+                    SessionProtocol.tickRequest(
+                        sessionId, elapsedMsSinceOpen
+                    )
+                )
+            }
+
+        @Synchronized
+        fun resize(
+            viewportCssWidth: Float, devicePixelRatio: Float, dark: Boolean
+        ): SessionProtocol.Update? = call {
+            nativeSessionResize(
+                SessionProtocol.resizeRequest(
+                    sessionId, viewportCssWidth, devicePixelRatio, dark
+                )
+            )
+        }
+
+        @Synchronized
+        fun close() {
+            if (closed) return
+            closed = true
+            try {
+                nativeSessionClose(SessionProtocol.closeRequest(sessionId))
+            } catch (_: Throwable) {
+                // Absent symbol / already gone: nothing to do.
+            }
+        }
+
+        // A response for a different session id is a protocol
+        // violation: refuse it rather than paint another page.
+        private fun call(
+            invoke: () -> ByteArray?
+        ): SessionProtocol.Update? {
+            if (closed || !available) return null
+            return try {
+                val update = invoke()?.let { SessionProtocol.parse(it) }
+                    ?: return null
+                if (update.sessionId != sessionId) null else update
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
 
     fun version(): String =
         if (!available) "Rust engine unavailable (native library missing)"

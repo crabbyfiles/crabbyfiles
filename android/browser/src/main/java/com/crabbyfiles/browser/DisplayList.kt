@@ -13,11 +13,20 @@ import java.io.DataOutputStream
  * scaled by the device density (DPR). No WebView anywhere.
  *
  * Wire format: all integers big-endian, floats IEEE-754 f32.
- *   header: "CBDL1" | u32 version(=1) | f32 docWidthCss |
+ *   header: "CBDL1" | u32 version(1 or 2) | f32 docWidthCss |
  *           f32 docHeightCss | u32 backgroundArgb |
  *           u32 opCount | lp-string title | lp-string finalUrl
  *   op:     u8 tag, then tag fields (see tags below)
  *   lp-string / lp-bytes: u32 length + raw bytes (UTF-8 text)
+ *
+ * Version 2 adds tag 8, ControlRegion (form controls: button,
+ * text/password/email/tel/number/search/url/textarea input,
+ * checkbox, radio, select). Version 1 lists must not contain
+ * tag 8; a v1 shell rejects v2 lists whole and falls back to
+ * reader mode, per the versioning rule in DISPLAY_LIST.md.
+ * The engine still paints the control itself (rect + label /
+ * value text runs); the region only carries hit geometry and
+ * the state the shell needs for focus, echo and dispatch.
  *
  * Parsing is fail-closed: any truncation, unknown tag, cap
  * breach, non-finite or out-of-range coordinate rejects the
@@ -77,6 +86,51 @@ sealed class DisplayOp {
     ) : DisplayOp()
 
     object ClipPop : DisplayOp()
+
+    /**
+     * Hit region + state for one form control (v2, tag 8).
+     * [nodeId] is the engine's stable identity for the element
+     * within the page session: click / set-value dispatch and
+     * shell-side value overrides key on it, so the engine must
+     * keep it stable across repaints of the same element.
+     * [value] is the control's current value (button: its
+     * label text; select: the selected option; checkbox/radio:
+     * the value attribute). [label] is the placeholder for
+     * text-like inputs, else the accessible name. [name] is
+     * the form field name (radio-group identity). [options]
+     * is select-only, empty otherwise.
+     */
+    data class ControlRegion(
+        val x: Float, val y: Float, val w: Float, val h: Float,
+        val nodeId: Int, val kind: ControlKind,
+        val disabled: Boolean, val checked: Boolean,
+        val value: String, val label: String, val name: String,
+        val options: List<String>
+    ) : DisplayOp() {
+        val isTextLike: Boolean get() = kind.isTextLike
+    }
+}
+
+enum class ControlKind(val code: Int) {
+    BUTTON(0), TEXT(1), PASSWORD(2), EMAIL(3), TEL(4),
+    NUMBER(5), SEARCH(6), URL(7), TEXTAREA(8),
+    CHECKBOX(9), RADIO(10), SELECT(11);
+
+    val isTextLike: Boolean
+        get() = this == TEXT || this == PASSWORD || this == EMAIL ||
+            this == TEL || this == NUMBER || this == SEARCH ||
+            this == URL || this == TEXTAREA
+
+    companion object {
+        fun fromCode(code: Int): ControlKind? =
+            values().firstOrNull { it.code == code }
+    }
+}
+
+/** Topmost interactive region at a point: link or control. */
+sealed class HitTarget {
+    data class Link(val region: DisplayOp.LinkRegion) : HitTarget()
+    data class Control(val region: DisplayOp.ControlRegion) : HitTarget()
 }
 
 class DisplayList(
@@ -90,14 +144,41 @@ class DisplayList(
     val links: List<DisplayOp.LinkRegion> =
         ops.filterIsInstance<DisplayOp.LinkRegion>()
 
+    val controls: List<DisplayOp.ControlRegion> =
+        ops.filterIsInstance<DisplayOp.ControlRegion>()
+
+    fun controlByNode(nodeId: Int): DisplayOp.ControlRegion? =
+        controls.firstOrNull { it.nodeId == nodeId }
+
     /** Topmost link containing CSS point, or null. */
-    fun linkAt(cssX: Float, cssY: Float): DisplayOp.LinkRegion? {
+    fun linkAt(cssX: Float, cssY: Float): DisplayOp.LinkRegion? =
+        (hitAt(cssX, cssY) as? HitTarget.Link)?.region
+
+    /** Topmost control containing CSS point, or null. */
+    fun controlAt(cssX: Float, cssY: Float): DisplayOp.ControlRegion? =
+        (hitAt(cssX, cssY) as? HitTarget.Control)?.region
+
+    /**
+     * Topmost interactive region containing the CSS point.
+     * Paint order decides across kinds too: a control painted
+     * after a link wins the overlap, and vice versa. Disabled
+     * controls still hit (they swallow the tap; the shell
+     * gives no action), matching browser behavior.
+     */
+    fun hitAt(cssX: Float, cssY: Float): HitTarget? {
         for (i in ops.indices.reversed()) {
-            val op = ops[i]
-            if (op is DisplayOp.LinkRegion &&
-                cssX >= op.x && cssX < op.x + op.w &&
-                cssY >= op.y && cssY < op.y + op.h
-            ) return op
+            when (val op = ops[i]) {
+                is DisplayOp.LinkRegion ->
+                    if (cssX >= op.x && cssX < op.x + op.w &&
+                        cssY >= op.y && cssY < op.y + op.h
+                    ) return HitTarget.Link(op)
+                is DisplayOp.ControlRegion ->
+                    if (op.w > 0f && op.h > 0f &&
+                        cssX >= op.x && cssX < op.x + op.w &&
+                        cssY >= op.y && cssY < op.y + op.h
+                    ) return HitTarget.Control(op)
+                else -> Unit
+            }
         }
         return null
     }
@@ -111,6 +192,10 @@ class DisplayList(
         const val MAX_BYTES = 8 * 1024 * 1024
         const val MAX_OPS = 20_000
         const val MAX_LINKS = 2_000
+        const val MAX_CONTROLS = 2_000
+        const val MAX_CONTROL_VALUE_CHARS = 4_096
+        const val MAX_SELECT_OPTIONS = 128
+        const val MAX_OPTION_CHARS = 512
         const val MAX_TEXT_CHARS = 4_096
         const val MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024
         const val MAX_TOTAL_INLINE_IMAGE_BYTES = 8 * 1024 * 1024
@@ -123,7 +208,8 @@ class DisplayList(
             val r = Reader(bytes)
             return try {
                 if (r.magic() != "CBDL1") return null
-                if (r.u32() != 1) return null
+                val version = r.u32()
+                if (version != 1 && version != 2) return null
                 val docW = r.coord()
                 val docH = r.coord()
                 if (docW <= 0f || docH < 0f ||
@@ -136,6 +222,8 @@ class DisplayList(
                 val finalUrl = r.text(8192) ?: return null
                 val ops = ArrayList<DisplayOp>(opCount)
                 var links = 0
+                var controls = 0
+                val controlNodeIds = HashSet<Int>()
                 var inlineTotal = 0
                 var clipDepth = 0
                 repeat(opCount) {
@@ -210,6 +298,52 @@ class DisplayList(
                             if (--clipDepth < 0) return null
                             ops.add(DisplayOp.ClipPop)
                         }
+                        8 -> {
+                            // ControlRegion, v2 only: a v1 list
+                            // carrying it is malformed, not
+                            // forward-compatible.
+                            if (version < 2) return null
+                            if (++controls > MAX_CONTROLS) return null
+                            val x = r.coord(); val y = r.coord()
+                            val w = r.size(); val h = r.size()
+                            val nodeId = r.u32()
+                            if (nodeId < 0 || !controlNodeIds.add(nodeId)) {
+                                return null
+                            }
+                            val kind = ControlKind.fromCode(r.u8())
+                                ?: return null
+                            val flags = r.u8()
+                            if (flags and 0xFC != 0) return null
+                            val value = r.text(MAX_CONTROL_VALUE_CHARS * 4)
+                                ?: return null
+                            val label = r.text(MAX_CONTROL_VALUE_CHARS * 4)
+                                ?: return null
+                            val name = r.text(1024) ?: return null
+                            if (value.length > MAX_CONTROL_VALUE_CHARS ||
+                                label.length > MAX_CONTROL_VALUE_CHARS
+                            ) return null
+                            val optionCount = r.u16()
+                            if (optionCount > MAX_SELECT_OPTIONS) return null
+                            if (optionCount > 0 && kind != ControlKind.SELECT) {
+                                return null
+                            }
+                            val options = ArrayList<String>(optionCount)
+                            repeat(optionCount) {
+                                val option = r.text(MAX_OPTION_CHARS * 4)
+                                    ?: return null
+                                if (option.length > MAX_OPTION_CHARS) {
+                                    return null
+                                }
+                                options.add(option)
+                            }
+                            ops.add(
+                                DisplayOp.ControlRegion(
+                                    x, y, w, h, nodeId, kind,
+                                    flags and 1 != 0, flags and 2 != 0,
+                                    value, label, name, options
+                                )
+                            )
+                        }
                         else -> return null // unknown tag: fail closed
                     }
                 }
@@ -279,7 +413,8 @@ class DisplayListBuilder(
     private val docHeightCss: Float,
     private val backgroundArgb: Int,
     private val title: String,
-    private val finalUrl: String
+    private val finalUrl: String,
+    private val version: Int = 2
 ) {
     private val ops = ByteArrayOutputStream()
     private val out = DataOutputStream(ops)
@@ -345,11 +480,29 @@ class DisplayListBuilder(
         out.writeByte(7); opCount++; return this
     }
 
+    fun control(
+        x: Float, y: Float, w: Float, h: Float,
+        nodeId: Int, kind: ControlKind,
+        disabled: Boolean = false, checked: Boolean = false,
+        value: String = "", label: String = "", name: String = "",
+        options: List<String> = emptyList()
+    ): DisplayListBuilder {
+        out.writeByte(8)
+        listOf(x, y, w, h).forEach { out.writeFloat(it) }
+        out.writeInt(nodeId)
+        out.writeByte(kind.code)
+        out.writeByte((if (disabled) 1 else 0) or (if (checked) 2 else 0))
+        lpText(value); lpText(label); lpText(name)
+        out.writeShort(options.size)
+        options.forEach { lpText(it) }
+        opCount++; return this
+    }
+
     fun build(): ByteArray {
         out.flush()
         val head = ByteArrayOutputStream()
         val h = DataOutputStream(head)
-        h.writeBytes("CBDL1"); h.writeInt(1)
+        h.writeBytes("CBDL1"); h.writeInt(version)
         h.writeFloat(docWidthCss); h.writeFloat(docHeightCss)
         h.writeInt(backgroundArgb); h.writeInt(opCount)
         val t = title.toByteArray(Charsets.UTF_8)
@@ -417,6 +570,55 @@ object DisplayListFixture {
         b.imageUrl(m, y, w - 2 * m, 110f,
             "https://example.com/crabby-fixture.png", "URL image placeholder")
         y += 110f + 22f
+        // Form controls: engine-style paint (rect + text) plus
+        // v2 control regions, so focus/typing/toggle/select/
+        // button-press prove out with no engine session.
+        line("Form controls (tap, type, toggle)", 17f, weight = 700, gap = 12f)
+        val fieldW = w - 2 * m
+        fun field(
+            nodeId: Int, kind: ControlKind, value: String,
+            label: String, name: String = "",
+            options: List<String> = emptyList()
+        ) {
+            b.rect(m, y, fieldW, 48f, 8f, card, muted, 1f)
+            b.text(m + 14f, y + 30f, 16f, muted, DisplayList.FAMILY_SANS,
+                400, false, false, -1, value.ifEmpty { label })
+            b.control(m, y, fieldW, 48f, nodeId, kind,
+                value = value, label = label, name = name, options = options)
+            y += 60f
+        }
+        field(1, ControlKind.TEXT, "", "Type here")
+        field(2, ControlKind.PASSWORD, "", "Password")
+        field(3, ControlKind.SELECT, "Alpha", "Pick one",
+            options = listOf("Alpha", "Beta", "Gamma"))
+        // Checkbox + radios: small box/circle paint, wide hit row.
+        fun checkRow(
+            nodeId: Int, kind: ControlKind, label: String,
+            checked: Boolean, name: String = ""
+        ) {
+            val radius = if (kind == ControlKind.RADIO) 11f else 4f
+            b.rect(m, y + 9f, 22f, 22f, radius, bg, muted, 1.5f)
+            if (checked) {
+                b.text(m + 4f, y + 26f, 16f, accent,
+                    DisplayList.FAMILY_SANS, 700, false, false, -1,
+                    if (kind == ControlKind.RADIO) "●" else "✓")
+            }
+            b.text(m + 34f, y + 27f, 16f, ink, DisplayList.FAMILY_SANS,
+                400, false, false, -1, label)
+            b.control(m, y, fieldW, 40f, nodeId, kind, checked = checked,
+                value = label, label = label, name = name)
+            y += 44f
+        }
+        checkRow(4, ControlKind.CHECKBOX, "Remember me", checked = false)
+        checkRow(5, ControlKind.RADIO, "Choice one", checked = true, name = "choice")
+        checkRow(6, ControlKind.RADIO, "Choice two", checked = false, name = "choice")
+        // Button: filled rect + centred-ish label + region.
+        b.rect(m, y, fieldW, 50f, 10f, accent)
+        b.text(m + 18f, y + 32f, 17f, 0xFFFFFFFF.toInt(),
+            DisplayList.FAMILY_SANS, 700, false, false, -1, "Tap me")
+        b.control(m, y, fieldW, 50f, 7, ControlKind.BUTTON,
+            value = "Tap me", label = "Tap me")
+        y += 72f
         // Links: region + underlined run, index-linked.
         val links = listOf(
             "Example Domain" to "https://example.com/",

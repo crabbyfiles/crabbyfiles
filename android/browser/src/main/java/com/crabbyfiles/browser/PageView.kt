@@ -37,6 +37,23 @@ class PageView(context: Context) : View(context) {
     /** Long-press on a link: shell shows the destination. */
     var onLinkLongPress: ((String) -> Unit)? = null
     /**
+     * Clean tap on a form control, with the tap point in CSS
+     * px (for click dispatch). The shell decides the effect
+     * via FormState; this view only hit-tests and paints
+     * pressed/focus/echo state.
+     */
+    var onControlTap: ((
+        control: DisplayOp.ControlRegion, cssX: Float, cssY: Float
+    ) -> Unit)? = null
+    /** Clean tap on neither link nor control (blur hook). */
+    var onBackgroundTap: (() -> Unit)? = null
+    /**
+     * Pending interaction state (focus, typed echo, toggles)
+     * painted as overlays over the engine's control paint.
+     * Owned by the shell; set once.
+     */
+    var formState: FormState? = null
+    /**
      * Shell supplies bitmaps for ImageUrl ops. Return a cached
      * bitmap synchronously if present; otherwise start an async
      * fetch and call [invalidateImage] when it lands. Null =
@@ -66,6 +83,7 @@ class PageView(context: Context) : View(context) {
     private var dragging = false
     private var downAtMs = 0L
     private var pressedLink: DisplayOp.LinkRegion? = null
+    private var pressedControl: DisplayOp.ControlRegion? = null
     private var longPressFired = false
     private val longPressRunnable = Runnable {
         val link = pressedLink
@@ -74,6 +92,43 @@ class PageView(context: Context) : View(context) {
             performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
             onLinkLongPress?.invoke(link.href)
         }
+    }
+
+    // Caret blink while a text control is focused. Runs only
+    // while focused + attached; focusChanged() (shell) and
+    // onDetachedFromWindow stop it.
+    private var caretOn = true
+    private val caretRunnable = object : Runnable {
+        override fun run() {
+            if (formState?.focusedNodeId == null) return
+            caretOn = !caretOn
+            invalidate()
+            postDelayed(this, CARET_BLINK_MS)
+        }
+    }
+
+    init {
+        isFocusable = true
+        isFocusableInTouchMode = true
+    }
+
+    /** Shell changed focus: restart/stop caret blink, repaint. */
+    fun focusChanged() {
+        removeCallbacks(caretRunnable)
+        caretOn = true
+        if (formState?.focusedNodeId != null) {
+            postDelayed(caretRunnable, CARET_BLINK_MS)
+        }
+        invalidate()
+    }
+
+    /** Scroll so [control] sits in the upper third (keyboard room). */
+    fun scrollToControl(control: DisplayOp.ControlRegion) {
+        if (height == 0) return
+        val viewH = height / density
+        scrollCssY = (control.y - viewH * 0.35f)
+            .coerceIn(0f, maxScrollCss())
+        invalidate()
     }
 
     // Decoded inline images, keyed by op identity index.
@@ -90,12 +145,17 @@ class PageView(context: Context) : View(context) {
     fun setDisplayList(newList: DisplayList?, keepScroll: Boolean = false) {
         list = newList
         inlineBitmaps.evictAll()
+        pressedLink = null
+        pressedControl = null
         if (!keepScroll) {
             scrollCssY = 0f
             scroller.forceFinished(true)
+        } else {
+            scrollCssY = scrollCssY.coerceIn(0f, maxScrollCss())
         }
         contentDescription = newList?.let {
-            "${it.title}. Rendered page, ${it.links.size} links."
+            "${it.title}. Rendered page, ${it.links.size} links, " +
+                "${it.controls.size} form controls."
         }
         invalidate()
     }
@@ -178,11 +238,157 @@ class PageView(context: Context) : View(context) {
                 is DisplayOp.ImageBytes ->
                     drawImage(canvas, op.x, op.y, op.w, op.h, op.alt,
                         inlineBitmap(index, op), viewTop, viewBottom)
+                is DisplayOp.ControlRegion -> {
+                    // Engine already painted the control; the
+                    // region itself only flashes when pressed.
+                    if (op === pressedControl && !op.disabled) {
+                        fillPaint.color = 0x33EA580C
+                        fillPaint.style = Paint.Style.FILL
+                        canvas.drawRect(
+                            op.x, op.y, op.x + op.w, op.y + op.h, fillPaint
+                        )
+                    }
+                }
             }
         }
         while (clipDepth > 0) { canvas.restore(); clipDepth-- }
+        drawControlOverlays(canvas, dl, viewTop, viewBottom)
         canvas.restore()
         drawScrollbar(canvas, dl)
+    }
+
+    /**
+     * Shell-owned interaction paint over the engine's control
+     * paint: typed-text echo + caret for the focused/edited
+     * field, chosen option for an edited select, check/dot
+     * for a locally toggled checkbox/radio, focus ring.
+     * Untouched controls keep the engine's paint exactly.
+     */
+    private fun drawControlOverlays(
+        canvas: Canvas, dl: DisplayList, viewTop: Float, viewBottom: Float
+    ) {
+        val state = formState ?: return
+        val darkPage = luminance(dl.backgroundArgb) < 0.5f
+        val ink = if (darkPage) 0xFFFFFFFF.toInt() else 0xFF141414.toInt()
+        val muted = if (darkPage) 0xFFAAAAAA.toInt() else 0xFF767676.toInt()
+        for (control in dl.controls) {
+            if (control.y + control.h < viewTop || control.y > viewBottom) {
+                continue
+            }
+            val focused = state.focusedNodeId == control.nodeId
+            when {
+                control.isTextLike &&
+                    (focused || state.hasValueOverride(control.nodeId)) ->
+                    drawTextEcho(canvas, dl, control, state, ink, muted, focused)
+                control.kind == ControlKind.SELECT &&
+                    state.hasValueOverride(control.nodeId) ->
+                    drawTextEcho(canvas, dl, control, state, ink, muted, false)
+                (control.kind == ControlKind.CHECKBOX ||
+                    control.kind == ControlKind.RADIO) &&
+                    state.hasCheckedOverride(control.nodeId) ->
+                    drawToggleMark(canvas, dl, control, state, muted)
+                else -> Unit
+            }
+            if (focused) {
+                rectF.set(
+                    control.x - 1f, control.y - 1f,
+                    control.x + control.w + 1f, control.y + control.h + 1f
+                )
+                fillPaint.color = 0xFFEA580C.toInt()
+                fillPaint.style = Paint.Style.STROKE
+                fillPaint.strokeWidth = 2f
+                canvas.drawRoundRect(rectF, 6f, 6f, fillPaint)
+            }
+        }
+    }
+
+    private fun drawTextEcho(
+        canvas: Canvas, dl: DisplayList,
+        control: DisplayOp.ControlRegion, state: FormState,
+        ink: Int, muted: Int, focused: Boolean
+    ) {
+        // Cover the engine-painted value/placeholder, keep a
+        // border so the field still reads as a field.
+        rectF.set(control.x, control.y, control.x + control.w, control.y + control.h)
+        fillPaint.color = dl.backgroundArgb
+        fillPaint.style = Paint.Style.FILL
+        canvas.drawRoundRect(rectF, 6f, 6f, fillPaint)
+        fillPaint.color = muted
+        fillPaint.style = Paint.Style.STROKE
+        fillPaint.strokeWidth = 1f
+        canvas.drawRoundRect(rectF, 6f, 6f, fillPaint)
+
+        val text = state.displayText(control)
+        val showPlaceholder = text.isEmpty() && control.label.isNotEmpty()
+        val shown = if (showPlaceholder) control.label else text
+        val size = (control.h * 0.42f).coerceIn(12f, 20f)
+        textPaint.textSize = size
+        textPaint.typeface = Typeface.SANS_SERIF
+        textPaint.isUnderlineText = false
+        textPaint.color = if (showPlaceholder) muted else ink
+        val padX = 10f
+        val baseline = control.y + control.h / 2f + size * 0.35f
+        canvas.save()
+        canvas.clipRect(rectF)
+        // Keep the caret (end of text in v1) visible: shift
+        // long values left instead of painting past the field.
+        val textWidth = textPaint.measureText(shown)
+        val room = control.w - 2 * padX
+        val shift = if (!showPlaceholder && textWidth > room) {
+            textWidth - room
+        } else {
+            0f
+        }
+        canvas.drawText(shown, control.x + padX - shift, baseline, textPaint)
+        if (focused && caretOn) {
+            val caretX = control.x + padX - shift +
+                if (showPlaceholder) 0f else textWidth
+            fillPaint.color = ink
+            fillPaint.style = Paint.Style.FILL
+            canvas.drawRect(
+                caretX + 1f, control.y + control.h * 0.22f,
+                caretX + 2.5f, control.y + control.h * 0.78f, fillPaint
+            )
+        }
+        canvas.restore()
+    }
+
+    private fun drawToggleMark(
+        canvas: Canvas, dl: DisplayList,
+        control: DisplayOp.ControlRegion, state: FormState, muted: Int
+    ) {
+        // The hit row may be wider than the painted box; the
+        // box is the square at the row's left (engine paint
+        // convention in the fixture; repaint replaces this
+        // overlay once the engine reflects the toggle).
+        val box = minOf(control.h, 24f)
+        val boxY = control.y + (control.h - box) / 2f
+        val radius = if (control.kind == ControlKind.RADIO) box / 2f else 4f
+        rectF.set(control.x, boxY, control.x + box, boxY + box)
+        fillPaint.color = dl.backgroundArgb
+        fillPaint.style = Paint.Style.FILL
+        canvas.drawRoundRect(rectF, radius, radius, fillPaint)
+        fillPaint.color = muted
+        fillPaint.style = Paint.Style.STROKE
+        fillPaint.strokeWidth = 1.5f
+        canvas.drawRoundRect(rectF, radius, radius, fillPaint)
+        if (state.effectiveChecked(control)) {
+            textPaint.color = 0xFFEA580C.toInt()
+            textPaint.textSize = box * 0.8f
+            textPaint.typeface = Typeface.DEFAULT_BOLD
+            textPaint.isUnderlineText = false
+            canvas.drawText(
+                if (control.kind == ControlKind.RADIO) "●" else "✓",
+                control.x + box * 0.16f, boxY + box * 0.82f, textPaint
+            )
+        }
+    }
+
+    private fun luminance(argb: Int): Float {
+        val r = (argb shr 16) and 0xff
+        val g = (argb shr 8) and 0xff
+        val b = argb and 0xff
+        return (0.299f * r + 0.587f * g + 0.114f * b) / 255f
     }
 
     private fun drawImage(
@@ -272,11 +478,22 @@ class PageView(context: Context) : View(context) {
                 downX = event.x; downY = event.y; lastY = event.y
                 dragging = false; longPressFired = false
                 downAtMs = SystemClock.uptimeMillis()
-                pressedLink = dl.linkAt(event.x / density, event.y / density + scrollCssY)
-                if (pressedLink != null) {
-                    postDelayed(longPressRunnable,
-                        ViewConfiguration.getLongPressTimeout().toLong())
-                    invalidate()
+                pressedLink = null
+                pressedControl = null
+                when (val hit = dl.hitAt(
+                    event.x / density, event.y / density + scrollCssY
+                )) {
+                    is HitTarget.Link -> {
+                        pressedLink = hit.region
+                        postDelayed(longPressRunnable,
+                            ViewConfiguration.getLongPressTimeout().toLong())
+                        invalidate()
+                    }
+                    is HitTarget.Control -> {
+                        pressedControl = hit.region
+                        if (!hit.region.disabled) invalidate()
+                    }
+                    null -> Unit
                 }
             }
             MotionEvent.ACTION_MOVE -> {
@@ -286,7 +503,11 @@ class PageView(context: Context) : View(context) {
                 ) {
                     dragging = true
                     removeCallbacks(longPressRunnable)
-                    if (pressedLink != null) { pressedLink = null; invalidate() }
+                    if (pressedLink != null || pressedControl != null) {
+                        pressedLink = null
+                        pressedControl = null
+                        invalidate()
+                    }
                 }
                 if (dragging) {
                     lastY = event.y
@@ -298,17 +519,29 @@ class PageView(context: Context) : View(context) {
             MotionEvent.ACTION_UP -> {
                 removeCallbacks(longPressRunnable)
                 val link = pressedLink
+                val control = pressedControl
                 pressedLink = null
-                if (!dragging && !longPressFired && link != null &&
+                pressedControl = null
+                if (!dragging && !longPressFired &&
                     SystemClock.uptimeMillis() - downAtMs < 1000
                 ) {
                     // Re-hit-test at the up point: tap must land
-                    // on the same link it pressed.
-                    val upLink = dl.linkAt(
-                        event.x / density, event.y / density + scrollCssY
-                    )
+                    // on the same region it pressed.
+                    val cssX = event.x / density
+                    val cssY = event.y / density + scrollCssY
+                    val upHit = dl.hitAt(cssX, cssY)
                     invalidate()
-                    if (upLink === link) onLinkTap?.invoke(link.href)
+                    when {
+                        link != null &&
+                            (upHit as? HitTarget.Link)?.region === link ->
+                            onLinkTap?.invoke(link.href)
+                        control != null &&
+                            (upHit as? HitTarget.Control)?.region === control ->
+                            onControlTap?.invoke(control, cssX, cssY)
+                        link == null && control == null && upHit == null ->
+                            onBackgroundTap?.invoke()
+                        else -> Unit
+                    }
                 } else if (dragging) {
                     velocityTracker?.computeCurrentVelocity(1000, maxFling.toFloat())
                     val vy = velocityTracker?.yVelocity ?: 0f
@@ -330,6 +563,7 @@ class PageView(context: Context) : View(context) {
             MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(longPressRunnable)
                 pressedLink = null
+                pressedControl = null
                 dragging = false
                 recycleTracker()
                 invalidate()
@@ -352,8 +586,13 @@ class PageView(context: Context) : View(context) {
 
     override fun onDetachedFromWindow() {
         removeCallbacks(longPressRunnable)
+        removeCallbacks(caretRunnable)
         recycleTracker()
         super.onDetachedFromWindow()
+    }
+
+    companion object {
+        private const val CARET_BLINK_MS = 530L
     }
 }
 
