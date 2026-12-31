@@ -476,7 +476,10 @@ fn finish_command(
             && crate::bounded::redact_cmdline(&format!("{prev} probe")) != format!("{prev} probe");
         let masked = if prev_is_secret_flag {
             "\u{2022}\u{2022}\u{2022}".to_string()
-        } else if arg.contains('=') && crate::bounded::redact_cmdline(&arg).contains('\u{2022}') {
+        } else if arg.contains('=')
+            && (crate::bounded::redact_cmdline(&arg).contains('\u{2022}')
+                || crate::bounded::redact_cmdline(&arg).contains("[redacted]"))
+        {
             let key = arg.split('=').next().unwrap_or_default();
             format!("{key}=\u{2022}\u{2022}\u{2022}")
         } else {
@@ -493,12 +496,14 @@ fn finish_command(
         ));
     }
     // Redact a credential-shaped program token (`--token=x`
-    // in program position) without letting the cmdline
+    // in program position; shared-marker parity with
+    // argument position, not only the local bullet marker) without letting the cmdline
     // redactor's whitespace handling eat a quoted/escaped
     // space that is part of the program path.
     let program = crate::bounded::truncate_chars(
         &if raw_program.contains('=')
-            && crate::bounded::redact_cmdline(&raw_program).contains('\u{2022}')
+            && (crate::bounded::redact_cmdline(&raw_program).contains('\u{2022}')
+                || crate::bounded::redact_cmdline(&raw_program).contains("[redacted]"))
         {
             let key = raw_program.split('=').next().unwrap_or_default();
             format!("{key}=\u{2022}\u{2022}\u{2022}")
@@ -5292,6 +5297,10 @@ mod tests {
             ("/opt/\"my app\"/run", "/opt/my app/run", &[]),
             ("prog \"a\"b\"c\"", "prog", &["abc"]),
             ("prog --token secret123", "prog", &["--token", "•••"]),
+            // Shared-marker parity: a union-key assignment
+            // masks in program and argument position alike.
+            ("bindpw=hunter2", "bindpw=•••", &[]),
+            ("prog bindpw=hunter2", "prog", &["bindpw=•••"]),
             ("prog --token \"a b\"", "prog", &["--token", "•••"]),
             ("prog --token=secret123", "prog", &["--token=•••"]),
             (
