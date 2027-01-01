@@ -29,6 +29,12 @@
 //!
 //! This file compiles and tests standalone:
 //! `rustc --test -D warnings settings_personalization.rs`.
+//!
+//! Testing backlog owed: real-hardware / real-OS personalization
+//! smoke (theme, accent, wallpaper, lock screen) on
+//! Windows/macOS/Linux, owner chief/hardware; see
+//! [`TESTING_BACKLOG_OWED`]. Offline model tests only here; the
+//! current look is preserved and no new visual rollout is claimed.
 
 use std::fmt;
 
@@ -62,6 +68,9 @@ impl Rgb {
     /// hex) is rejected: one canonical spelling keeps config diffs and
     /// agent actions unambiguous.
     pub fn parse_hex(text: &str) -> Option<Rgb> {
+        if text.len() > 7 + 128 {
+            return None;
+        }
         let t = text.trim();
         let hex = t.strip_prefix('#').unwrap_or(t);
         let digit = |c: u8| -> Option<u8> {
@@ -179,16 +188,28 @@ pub fn contrast_rating(foreground: Rgb, background: Rgb, usage: TextUsage) -> Op
 
 /// One configuration problem. `field` is the dotted config path the
 /// integrator should highlight; `code` is stable for tests/i18n keys.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ValidationError {
     pub field: &'static str,
     pub code: &'static str,
     pub message: String,
 }
 
-impl fmt::Display for ValidationError {
+impl fmt::Debug for ValidationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.field, self.message)
+        f.debug_struct("ValidationError")
+            .field("field", &self.field)
+            .field("code", &self.code)
+            .field("message", &bounded_echo(&self.message))
+            .finish()
+    }
+}
+
+impl fmt::Display for ValidationError {
+    // Display is bounded by construction at error creation; forged
+    // messages are still echoed bounded here.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.field, bounded_echo(&self.message))
     }
 }
 
@@ -199,12 +220,128 @@ impl std::error::Error for ValidationError {}
 /// never block save; the UI shows them next to the row.
 pub type ValidationWarning = ValidationError;
 
+/// Hostile-input caps: imported config, forged structs, agent
+/// payloads, environment strings, and echoed text are bounded
+/// before allocation, cloning, or scanning.
+pub const MAX_VALIDATION_ERRORS: usize = 64;
+pub const MAX_AUDIT_ENTRIES: usize = 512;
+pub const MAX_CONFIG_PAIRS: usize = 4096;
+/// Longest config-key spelling judged by folded identity. Dropped
+/// separators/invisibles do not count toward identity, but the
+/// total spelling is bounded so identity judgement never scans a
+/// dropped-character flood end to end: a longer key is ignored
+/// (unknown and inert, no restrictive downgrade), however it is
+/// spelled. Flooded spellings within this bound fold exactly.
+pub const MAX_CONFIG_KEY_BYTES: usize = 32 * 1024;
+pub const MAX_NAME_BYTES: usize = 64;
+pub const MAX_LABEL_BYTES: usize = 64;
+pub const MAX_APP_ID_BYTES: usize = 128;
+
+/// Owed verification, named in every bundle report: real-hardware
+/// personalization smoke on Windows/macOS/Linux (theme, accent,
+/// wallpaper, lock screen). Owner: chief/hardware. Not claimed done.
+pub const TESTING_BACKLOG_OWED: &str =
+    "real-hardware personalization smoke on Windows/macOS/Linux; owner chief/hardware";
+
+/// Unicode Cf format characters by range (bidi, zero-width, tags).
+pub fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}'
+        | '\u{070f}' | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{180e}'
+        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d182}' | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}')
+}
+
+/// Whole invisible/default-ignorable class, including alphanumeric
+/// fillers and unassigned tag/variation ranges.
+pub fn is_invisible_char(c: char) -> bool {
+    is_format_char(c)
+        || matches!(c,
+        '\u{034f}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+        | '\u{180b}'..='\u{180d}' | '\u{2028}'..='\u{2029}' | '\u{2065}'
+        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}'
+        | '\u{fff0}'..='\u{fff8}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+fn has_forbidden_text_char(text: &str) -> bool {
+    text.chars().any(|c| c.is_control() || is_invisible_char(c))
+}
+fn has_visible_alphanumeric(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_alphanumeric() && !is_invisible_char(c))
+}
+fn is_combining_mark(c: char) -> bool {
+    // Broad mark blocks; only used to refuse combining-only names,
+    // while a mark on a visible base remains benign.
+    matches!(c, '\u{0300}'..='\u{036f}' | '\u{0483}'..='\u{0489}'
+        | '\u{0591}'..='\u{05bd}' | '\u{0610}'..='\u{061a}'
+        | '\u{064b}'..='\u{065f}' | '\u{0670}' | '\u{06d6}'..='\u{06dc}'
+        | '\u{0e31}' | '\u{0e34}'..='\u{0e3a}' | '\u{0e47}'..='\u{0e4e}'
+        | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}'
+        | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
+}
+
+/// Bounded, neutralised echo judged from a prefix and byte length.
+pub fn bounded_echo(text: &str) -> String {
+    let mut head = String::new();
+    let mut truncated = false;
+    for (i, c) in text.chars().take(49).enumerate() {
+        if i >= 48 {
+            truncated = true;
+            break;
+        }
+        if c.is_control() || is_invisible_char(c) {
+            head.push_str(&format!("\\u{{{:04x}}}", c as u32));
+        } else {
+            head.push(c);
+        }
+    }
+    if truncated {
+        format!("{head}...({} bytes)", text.len())
+    } else {
+        head
+    }
+}
+fn bounded_text(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for c in text.chars().take(max_chars) {
+        if c.is_control() || is_invisible_char(c) {
+            out.push('\u{fffd}');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+fn bounded_lower(text: &str, max_len: usize) -> Option<String> {
+    if text.len() > max_len + 128 {
+        return None;
+    }
+    let t = text.trim();
+    if t.len() > max_len {
+        return None;
+    }
+    Some(t.to_ascii_lowercase())
+}
+fn enum_parse<T: Copy>(text: &str, all: &[T], name: impl Fn(T) -> &'static str) -> Option<T> {
+    let max = all.iter().map(|v| name(*v).len()).max().unwrap_or(0);
+    let lower = bounded_lower(text, max)?;
+    all.iter().copied().find(|v| name(*v) == lower)
+}
+
 fn err(
     errors: &mut Vec<ValidationError>,
     field: &'static str,
     code: &'static str,
     message: String,
 ) {
+    if errors.len() >= MAX_VALIDATION_ERRORS {
+        return;
+    }
     errors.push(ValidationError {
         field,
         code,
@@ -250,26 +387,35 @@ pub fn validate_image_path(
     path: &str,
     icon: bool,
 ) {
-    let p = path.trim();
-    if p.is_empty() {
-        err(errors, field, "empty_path", "path is empty".into());
-        return;
-    }
-    if p.len() > MAX_PATH_LEN {
+    if path.len() > MAX_PATH_LEN {
         err(
             errors,
             field,
             "path_too_long",
-            format!("path is {} chars, max {MAX_PATH_LEN}", p.len()),
+            format!("path is {} bytes, max {MAX_PATH_LEN}", path.len()),
         );
         return;
     }
-    if p.chars().any(|c| c.is_control()) {
+    let p = path;
+    if p.trim().is_empty() {
+        err(errors, field, "empty_path", "path is empty".into());
+        return;
+    }
+    if p.trim() != p {
+        err(
+            errors,
+            field,
+            "padded_path",
+            "path must not be padded".into(),
+        );
+        return;
+    }
+    if has_forbidden_text_char(p) {
         err(
             errors,
             field,
             "control_characters",
-            "path contains control characters".into(),
+            "path contains control or invisible characters".into(),
         );
         return;
     }
@@ -333,7 +479,11 @@ pub fn validate_image_path(
             errors,
             field,
             "bad_extension",
-            format!("extension .{ext} is not one of {}", allowed.join(", ")),
+            format!(
+                "extension .{} is not one of {}",
+                bounded_echo(&ext),
+                allowed.join(", ")
+            ),
         );
     }
 }
@@ -342,6 +492,15 @@ pub fn validate_image_path(
 pub fn validate_folder_path(errors: &mut Vec<ValidationError>, field: &'static str, path: &str) {
     // An empty folder (or bare "~") is not a slideshow source
     // (proof26): probing "/.crabby-probe.png" made it validate.
+    if path.len() > MAX_PATH_LEN {
+        err(
+            errors,
+            field,
+            "path_too_long",
+            format!("folder path is {} bytes, max {MAX_PATH_LEN}", path.len()),
+        );
+        return;
+    }
     let folder = path.trim().trim_end_matches(['/', '\\']);
     if folder.is_empty() || folder == "~" {
         err(errors, field, "empty_path", "folder path is empty".into());
@@ -365,7 +524,10 @@ pub fn validate_folder_path(errors: &mut Vec<ValidationError>, field: &'static s
 /// read, `None` when the path cannot even be stat'ed (permission,
 /// dangling symlink target on an unmounted share, ...). Expands `~/`.
 pub fn probe_path(path: &str) -> Option<bool> {
-    let expanded = expand_home(path.trim());
+    if path.len() > MAX_PATH_LEN || path.trim() != path || has_forbidden_text_char(path) {
+        return None;
+    }
+    let expanded = expand_home(path);
     match std::fs::metadata(&expanded) {
         Ok(_) => Some(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
@@ -376,7 +538,7 @@ pub fn probe_path(path: &str) -> Option<bool> {
 fn expand_home(path: &str) -> String {
     if let Some(rest) = path.strip_prefix("~/") {
         if let Ok(home) = std::env::var("HOME") {
-            if !home.is_empty() {
+            if !home.is_empty() && home.len() <= MAX_PATH_LEN && !has_forbidden_text_char(&home) {
                 return format!("{}/{rest}", home.trim_end_matches('/'));
             }
         }
@@ -389,9 +551,10 @@ fn expand_home(path: &str) -> String {
 /// `..`, max 128 chars. This is what stops a pin from smuggling a
 /// path or a shell command into the taskbar model.
 pub fn is_valid_app_id(id: &str) -> bool {
-    let id = id.trim();
     !id.is_empty()
-        && id.len() <= 128
+        && id.len() <= MAX_APP_ID_BYTES
+        && id.trim() == id
+        && has_visible_alphanumeric(id)
         && !id.starts_with('.')
         && !id.ends_with('.')
         && !id.contains("..")
@@ -406,7 +569,10 @@ fn check_app_id(errors: &mut Vec<ValidationError>, field: &'static str, id: &str
             errors,
             field,
             "invalid_app_id",
-            format!("{id:?} is not an app id like \"org.example.App\""),
+            format!(
+                "{:?} is not an app id like \"org.example.App\"",
+                bounded_echo(id)
+            ),
         );
     }
 }
@@ -419,22 +585,36 @@ fn check_display_name(
     name: &str,
     max_len: usize,
 ) {
-    let n = name.trim();
-    if n.is_empty() {
-        err(errors, field, "empty_name", "name is empty".into());
-    } else if n.len() > max_len {
+    if name.len() > max_len {
         err(
             errors,
             field,
             "name_too_long",
-            format!("name is {} chars, max {max_len}", n.len()),
+            format!("name is {} bytes, max {max_len}", name.len()),
         );
-    } else if n.chars().any(|c| c.is_control() || c == '/' || c == '\\') {
+    } else if name.trim().is_empty()
+        || !has_visible_alphanumeric(name)
+        || name
+            .chars()
+            .all(|c| is_combining_mark(c) || c.is_whitespace())
+    {
+        err(
+            errors,
+            field,
+            "empty_name",
+            "name has no visible alphanumeric material".into(),
+        );
+    } else if name.trim() != name
+        || name
+            .chars()
+            .any(|c| c.is_control() || is_invisible_char(c) || c == '/' || c == '\\')
+    {
         err(
             errors,
             field,
             "invalid_name",
-            "name must not contain control characters or path separators".into(),
+            "name must be unpadded and contain no control/invisible characters or path separators"
+                .into(),
         );
     }
 }
@@ -479,11 +659,11 @@ impl ThemeMode {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "light" => Some(Self::Light),
-            "dark" => Some(Self::Dark),
-            "system" | "auto" => Some(Self::System),
-            "glass" => Some(Self::Glass),
+        match bounded_lower(text, 32).as_deref() {
+            Some("light") => Some(Self::Light),
+            Some("dark") => Some(Self::Dark),
+            Some("system") | Some("auto") => Some(Self::System),
+            Some("glass") => Some(Self::Glass),
             _ => None,
         }
     }
@@ -623,10 +803,7 @@ impl AccentPreset {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        AccentPreset::ALL
-            .iter()
-            .copied()
-            .find(|p| p.as_str() == text.trim().to_ascii_lowercase())
+        enum_parse(text, &AccentPreset::ALL, |p| p.as_str())
     }
     /// The first four match the shell's existing `accent_color` table
     /// in `main.rs` exactly, so existing configs keep their colour.
@@ -719,7 +896,7 @@ pub fn accent_contrast(accent: Rgb, theme: ResolvedTheme) -> AccentContrast {
 pub const BUILTIN_WALLPAPERS: [&str; 6] =
     ["deep-sea", "sunset", "forest", "mono", "dawn", "midnight"];
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum WallpaperSource {
     Builtin(String),
     SolidColor(Rgb),
@@ -744,10 +921,10 @@ impl WallpaperSource {
     }
     pub fn describe(&self) -> String {
         match self {
-            WallpaperSource::Builtin(name) => format!("Built-in: {name}"),
+            WallpaperSource::Builtin(name) => format!("Built-in: {}", bounded_echo(name)),
             WallpaperSource::SolidColor(c) => format!("Solid colour {c}"),
-            WallpaperSource::Picture(p) => format!("Picture: {p}"),
-            WallpaperSource::Slideshow { folder } => format!("Slideshow: {folder}"),
+            WallpaperSource::Picture(p) => format!("Picture: {}", bounded_echo(p)),
+            WallpaperSource::Slideshow { folder } => format!("Slideshow: {}", bounded_echo(folder)),
         }
     }
 }
@@ -786,10 +963,7 @@ impl WallpaperFit {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        WallpaperFit::ALL
-            .iter()
-            .copied()
-            .find(|f| f.as_str() == text.trim().to_ascii_lowercase())
+        enum_parse(text, &WallpaperFit::ALL, |f| f.as_str())
     }
 }
 
@@ -839,7 +1013,7 @@ pub fn wallpaper_dest_rect(
 pub const SLIDESHOW_MIN_SECS: u32 = 30;
 pub const SLIDESHOW_MAX_SECS: u32 = 86_400;
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WallpaperSettings {
     pub source: WallpaperSource,
     pub fit: WallpaperFit,
@@ -872,7 +1046,8 @@ impl WallpaperSettings {
                         "personalization.wallpaper",
                         "unknown_builtin_wallpaper",
                         format!(
-                            "{name:?} is not a built-in wallpaper ({})",
+                            "{:?} is not a built-in wallpaper ({})",
+                            bounded_echo(name),
                             BUILTIN_WALLPAPERS.join(", ")
                         ),
                     );
@@ -926,7 +1101,7 @@ impl WallpaperSettings {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub enum LockBackground {
     #[default]
     SameAsDesktop,
@@ -947,14 +1122,14 @@ impl LockBackground {
     pub fn describe(&self) -> String {
         match self {
             LockBackground::SameAsDesktop => "Same as desktop".into(),
-            LockBackground::Builtin(name) => format!("Built-in: {name}"),
+            LockBackground::Builtin(name) => format!("Built-in: {}", bounded_echo(name)),
             LockBackground::SolidColor(c) => format!("Solid colour {c}"),
-            LockBackground::Picture(p) => format!("Picture: {p}"),
+            LockBackground::Picture(p) => format!("Picture: {}", bounded_echo(p)),
         }
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LockScreenSettings {
     pub background: LockBackground,
     pub show_clock: bool,
@@ -989,7 +1164,7 @@ impl LockScreenSettings {
                         errors,
                         "personalization.lock_screen.background",
                         "unknown_builtin_wallpaper",
-                        format!("{name:?} is not a built-in wallpaper"),
+                        format!("{:?} is not a built-in wallpaper", bounded_echo(name)),
                     );
                 }
             }
@@ -1052,15 +1227,12 @@ impl StartMenuStyle {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        StartMenuStyle::ALL
-            .iter()
-            .copied()
-            .find(|s| s.as_str() == text.trim().to_ascii_lowercase())
+        enum_parse(text, &StartMenuStyle::ALL, |s| s.as_str())
     }
 }
 
 /// The glyph on the Start button itself.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub enum StartIcon {
     /// Follows the style (window panes / grid dots / crab).
     #[default]
@@ -1082,7 +1254,7 @@ impl StartIcon {
         match self {
             StartIcon::StyleDefault => "Style default".into(),
             StartIcon::Crab => "Crabby crab".into(),
-            StartIcon::Custom(p) => format!("Custom: {p}"),
+            StartIcon::Custom(p) => format!("Custom: {}", bounded_echo(p)),
         }
     }
 }
@@ -1104,16 +1276,16 @@ impl StartLayout {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "pinned_first" => Some(Self::PinnedFirst),
-            "all_apps_first" => Some(Self::AllAppsFirst),
-            "compact" => Some(Self::Compact),
+        match bounded_lower(text, 32).as_deref() {
+            Some("pinned_first") => Some(Self::PinnedFirst),
+            Some("all_apps_first") => Some(Self::AllAppsFirst),
+            Some("compact") => Some(Self::Compact),
             _ => None,
         }
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct StartMenuSettings {
     pub style: StartMenuStyle,
     pub icon: StartIcon,
@@ -1167,10 +1339,7 @@ impl TaskbarPosition {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        TaskbarPosition::ALL
-            .iter()
-            .copied()
-            .find(|p| p.as_str() == text.trim().to_ascii_lowercase())
+        enum_parse(text, &TaskbarPosition::ALL, |p| p.as_str())
     }
     pub fn is_vertical(self) -> bool {
         matches!(self, TaskbarPosition::Left | TaskbarPosition::Right)
@@ -1192,15 +1361,15 @@ impl TaskbarAlignment {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "left" | "start" => Some(Self::Left),
-            "center" | "centre" => Some(Self::Center),
+        match bounded_lower(text, 32).as_deref() {
+            Some("left") | Some("start") => Some(Self::Left),
+            Some("center") | Some("centre") => Some(Self::Center),
             _ => None,
         }
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PinnedApp {
     pub app_id: String,
     pub label: String,
@@ -1208,7 +1377,7 @@ pub struct PinnedApp {
 
 pub const MAX_PINS: usize = 32;
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TaskbarSettings {
     pub position: TaskbarPosition,
     pub alignment: TaskbarAlignment,
@@ -1244,6 +1413,15 @@ impl TaskbarSettings {
     /// Pin `app_id`; re-pinning an existing app updates its label and
     /// keeps its position. Returns false when the pin cap is reached.
     pub fn pin(&mut self, app_id: &str, label: &str) -> bool {
+        if !is_valid_app_id(app_id)
+            || label.len() > MAX_LABEL_BYTES
+            || label.trim() != label
+            || !has_visible_alphanumeric(label)
+            || has_forbidden_text_char(label)
+            || self.pins.len() > MAX_PINS
+        {
+            return false;
+        }
         if let Some(existing) = self.pins.iter_mut().find(|p| p.app_id == app_id) {
             existing.label = label.to_string();
             return true;
@@ -1258,12 +1436,18 @@ impl TaskbarSettings {
         true
     }
     pub fn unpin(&mut self, app_id: &str) -> bool {
+        if app_id.len() > MAX_APP_ID_BYTES || self.pins.len() > MAX_PINS {
+            return false;
+        }
         let before = self.pins.len();
         self.pins.retain(|p| p.app_id != app_id);
         self.pins.len() != before
     }
     /// Move a pin to `new_index` (clamped). False if not pinned.
     pub fn move_pin(&mut self, app_id: &str, new_index: usize) -> bool {
+        if app_id.len() > MAX_APP_ID_BYTES || self.pins.len() > MAX_PINS {
+            return false;
+        }
         let Some(from) = self.pins.iter().position(|p| p.app_id == app_id) else {
             return false;
         };
@@ -1296,31 +1480,35 @@ impl TaskbarSettings {
                 format!("{} pins, max {MAX_PINS}", self.pins.len()),
             );
         }
-        // Hash set (chief1111): validate walks the pub list
-        // past MAX_PINS, so the Vec scan was quadratic.
+        if self.pins.len() > MAX_PINS {
+            return;
+        }
         let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for pin in &self.pins {
             check_app_id(errors, "personalization.taskbar.pins", &pin.app_id);
-            if seen.contains(pin.app_id.as_str()) {
+            // Duplicate identity is judged only over bounded
+            // material: an over-cap id is already refused by
+            // length alone and is never hashed whole.
+            if pin.app_id.len() <= MAX_APP_ID_BYTES && !seen.insert(pin.app_id.as_str()) {
                 err(
                     errors,
                     "personalization.taskbar.pins",
                     "duplicate_pin",
-                    format!("{} is pinned twice", pin.app_id),
+                    format!("{} is pinned twice", bounded_echo(&pin.app_id)),
                 );
             }
-            seen.insert(pin.app_id.as_str());
             // Pin labels are display text, not names the platform
             // resolves: backslashes/quotes are fine, controls are not.
-            if pin.label.trim().is_empty()
-                || pin.label.len() > 64
-                || pin.label.chars().any(|c| c.is_control())
+            if pin.label.len() > MAX_LABEL_BYTES
+                || pin.label.trim() != pin.label
+                || !has_visible_alphanumeric(&pin.label)
+                || has_forbidden_text_char(&pin.label)
             {
                 err(
                     errors,
                     "personalization.taskbar.pins.label",
                     "invalid_label",
-                    "pin label must be 1-64 printable characters".into(),
+                    "pin label must be 1-64 visible unpadded characters".into(),
                 );
             }
         }
@@ -1350,11 +1538,11 @@ impl FontWeight {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "light" => Some(Self::Light),
-            "regular" | "normal" => Some(Self::Regular),
-            "medium" => Some(Self::Medium),
-            "bold" => Some(Self::Bold),
+        match bounded_lower(text, 32).as_deref() {
+            Some("light") => Some(Self::Light),
+            Some("regular") | Some("normal") => Some(Self::Regular),
+            Some("medium") => Some(Self::Medium),
+            Some("bold") => Some(Self::Bold),
             _ => None,
         }
     }
@@ -1368,7 +1556,7 @@ impl FontWeight {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FontSettings {
     pub family: String,
     pub monospace_family: String,
@@ -1435,7 +1623,7 @@ impl FontSettings {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CursorSettings {
     /// Theme name as the platform knows it ("default", "Adwaita",
     /// "breeze_cursors", a Windows scheme name, ...). Existence is a
@@ -1519,10 +1707,7 @@ impl ColorFilterKind {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        ColorFilterKind::ALL
-            .iter()
-            .copied()
-            .find(|k| k.as_str() == text.trim().to_ascii_lowercase())
+        enum_parse(text, &ColorFilterKind::ALL, |k| k.as_str())
     }
 }
 
@@ -1648,7 +1833,7 @@ impl EffectsSettings {
 }
 
 /// Per-app override: `None` fields inherit the global setting.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AppThemeOverride {
     pub app_id: String,
     pub theme: Option<ThemeMode>,
@@ -1661,7 +1846,7 @@ pub const MAX_APP_OVERRIDES: usize = 64;
 // Aggregate
 // ---------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct PersonalizationSettings {
     pub theme: ThemeMode,
     pub accent: Accent,
@@ -1704,15 +1889,15 @@ impl Section {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "theme_and_accent" | "theme" => Some(Self::ThemeAndAccent),
-            "wallpaper" => Some(Self::Wallpaper),
-            "start_and_taskbar" | "layout" => Some(Self::StartAndTaskbar),
-            "font_and_cursor" => Some(Self::FontAndCursor),
-            "lock_screen" => Some(Self::LockScreen),
-            "color_and_effects" => Some(Self::ColorAndEffects),
-            "app_overrides" => Some(Self::AppOverrides),
-            "all" => Some(Self::All),
+        match bounded_lower(text, 32).as_deref() {
+            Some("theme_and_accent") | Some("theme") => Some(Self::ThemeAndAccent),
+            Some("wallpaper") => Some(Self::Wallpaper),
+            Some("start_and_taskbar") | Some("layout") => Some(Self::StartAndTaskbar),
+            Some("font_and_cursor") => Some(Self::FontAndCursor),
+            Some("lock_screen") => Some(Self::LockScreen),
+            Some("color_and_effects") => Some(Self::ColorAndEffects),
+            Some("app_overrides") => Some(Self::AppOverrides),
+            Some("all") => Some(Self::All),
             _ => None,
         }
     }
@@ -1748,7 +1933,12 @@ impl PersonalizationSettings {
     /// Effective (theme, accent) for one app: override wins per-field,
     /// everything else inherits the global choice.
     pub fn effective_for_app(&self, app_id: &str) -> (ThemeMode, Accent) {
-        match self.app_overrides.iter().find(|o| o.app_id == app_id) {
+        match self
+            .app_overrides
+            .iter()
+            .take(MAX_APP_OVERRIDES)
+            .find(|o| o.app_id == app_id)
+        {
             Some(o) => (
                 o.theme.unwrap_or(self.theme),
                 o.accent.unwrap_or(self.accent),
@@ -1763,6 +1953,9 @@ impl PersonalizationSettings {
         theme: Option<ThemeMode>,
         accent: Option<Accent>,
     ) -> bool {
+        if !is_valid_app_id(app_id) || self.app_overrides.len() > MAX_APP_OVERRIDES {
+            return false;
+        }
         if theme.is_none() && accent.is_none() {
             return self.remove_app_override(app_id);
         }
@@ -1783,6 +1976,9 @@ impl PersonalizationSettings {
     }
 
     pub fn remove_app_override(&mut self, app_id: &str) -> bool {
+        if app_id.len() > MAX_APP_ID_BYTES || self.app_overrides.len() > MAX_APP_OVERRIDES {
+            return false;
+        }
         let before = self.app_overrides.len();
         self.app_overrides.retain(|o| o.app_id != app_id);
         self.app_overrides.len() != before
@@ -1810,24 +2006,28 @@ impl PersonalizationSettings {
                 ),
             );
         }
+        if self.app_overrides.len() > MAX_APP_OVERRIDES {
+            return errors;
+        }
         let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for o in &self.app_overrides {
             check_app_id(&mut errors, "personalization.app_overrides", &o.app_id);
-            if seen.contains(o.app_id.as_str()) {
+            // As pins above: over-cap ids are refused by length
+            // alone, never hashed whole for duplicate identity.
+            if o.app_id.len() <= MAX_APP_ID_BYTES && !seen.insert(o.app_id.as_str()) {
                 err(
                     &mut errors,
                     "personalization.app_overrides",
                     "duplicate_override",
-                    format!("{} has two overrides", o.app_id),
+                    format!("{} has two overrides", bounded_echo(&o.app_id)),
                 );
             }
-            seen.insert(o.app_id.as_str());
             if o.theme.is_none() && o.accent.is_none() {
                 err(
                     &mut errors,
                     "personalization.app_overrides",
                     "empty_override",
-                    format!("override for {} changes nothing", o.app_id),
+                    format!("override for {} changes nothing", bounded_echo(&o.app_id)),
                 );
             }
         }
@@ -1931,7 +2131,7 @@ impl OsKind {
 
 /// What the surrounding desktop actually reports. Every field is
 /// optional/`Unknown`-able: absence is reported, never filled in.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EnvironmentSnapshot {
     pub os: OsKind,
     /// `XDG_CURRENT_DESKTOP` / `DESKTOP_SESSION`, verbatim.
@@ -1951,16 +2151,22 @@ pub struct EnvironmentSnapshot {
 
 /// `gtk-application-prefer-dark-theme` from a GTK settings.ini body.
 pub fn parse_gtk_prefer_dark(settings_ini: &str) -> Option<SystemPreference> {
-    for line in settings_ini.lines() {
+    if settings_ini.len() > 1024 * 1024 {
+        return None;
+    }
+    for line in settings_ini.lines().take(4096) {
+        if line.len() > 4096 {
+            continue;
+        }
         let line = line.trim();
         if line.starts_with('#') || line.starts_with(';') {
             continue;
         }
         if let Some((key, value)) = line.split_once('=') {
             if key.trim() == "gtk-application-prefer-dark-theme" {
-                return match value.trim().to_ascii_lowercase().as_str() {
-                    "true" | "1" => Some(SystemPreference::Dark),
-                    "false" | "0" => Some(SystemPreference::Light),
+                return match bounded_lower(value, 8).as_deref() {
+                    Some("true") | Some("1") => Some(SystemPreference::Dark),
+                    Some("false") | Some("0") => Some(SystemPreference::Light),
                     _ => None,
                 };
             }
@@ -1972,7 +2178,13 @@ pub fn parse_gtk_prefer_dark(settings_ini: &str) -> Option<SystemPreference> {
 /// KDE `ColorScheme=` name from kdeglobals: `…Dark…` reads as a dark
 /// preference, anything else that names a scheme reads as light.
 pub fn parse_kde_color_scheme(kdeglobals: &str) -> Option<SystemPreference> {
-    for line in kdeglobals.lines() {
+    if kdeglobals.len() > 1024 * 1024 {
+        return None;
+    }
+    for line in kdeglobals.lines().take(4096) {
+        if line.len() > 4096 {
+            continue;
+        }
         let line = line.trim();
         if let Some((key, value)) = line.split_once('=') {
             if key.trim() == "ColorScheme" {
@@ -1980,7 +2192,8 @@ pub fn parse_kde_color_scheme(kdeglobals: &str) -> Option<SystemPreference> {
                 if value.is_empty() {
                     return None;
                 }
-                return Some(if value.to_ascii_lowercase().contains("dark") {
+                let lower = bounded_lower(value, 128).unwrap_or_default();
+                return Some(if lower.contains("dark") {
                     SystemPreference::Dark
                 } else {
                     SystemPreference::Light
@@ -1995,6 +2208,9 @@ pub fn parse_kde_color_scheme(kdeglobals: &str) -> Option<SystemPreference> {
 /// index (0–6, 8) hints a dark terminal theme, a light one (7, 9–15)
 /// hints light. A hint only — terminals are not the desktop.
 pub fn parse_colorfgbg(value: &str) -> Option<SystemPreference> {
+    if value.len() > 64 {
+        return None;
+    }
     let bg: u8 = value.rsplit(';').next()?.trim().parse().ok()?;
     match bg {
         0..=6 | 8 => Some(SystemPreference::Dark),
@@ -2004,7 +2220,11 @@ pub fn parse_colorfgbg(value: &str) -> Option<SystemPreference> {
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+    std::env::var(name)
+        .ok()
+        .filter(|v| v.len() <= 1024 && !v.trim().is_empty())
+        .map(|v| bounded_text(v.trim(), 1024))
+        .filter(|v| has_visible_alphanumeric(v))
 }
 
 /// Read the real environment. Linux: env vars, then
@@ -2087,7 +2307,7 @@ fn detect_system_preference(os: OsKind) -> (Option<SystemPreference>, String) {
 /// `applied` is always `false` from this module: it describes the
 /// mechanism and the honest status line for the UI, and the shell
 /// integrator flips it only when a backend confirms.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ApplyPlan {
     pub applied: bool,
     pub mechanism: String,
@@ -2109,7 +2329,7 @@ pub fn wallpaper_apply_plan(
     );
     let mechanism = match os {
         OsKind::Linux => {
-            let de = desktop.unwrap_or("").to_ascii_lowercase();
+            let de = bounded_lower(desktop.unwrap_or(""), 128).unwrap_or_default();
             if de.contains("gnome") || de.contains("unity") || de.contains("budgie") {
                 "gsettings set org.gnome.desktop.background picture-uri[-dark] (GNOME-family), \
                  or Crabby paints its own desktop surface"
@@ -2144,7 +2364,7 @@ pub fn cursor_apply_plan(os: OsKind, cursor: &CursorSettings) -> ApplyPlan {
     let mechanism = match os {
         OsKind::Linux => format!(
             "XCURSOR_THEME={} XCURSOR_SIZE={} for new sessions; running compositor needs its own cursor reload",
-            cursor.theme,
+            bounded_echo(&cursor.theme),
             cursor.snapped_size_px()
         ),
         OsKind::Windows => "HKCU\\Control Panel\\Cursors scheme + SystemParametersInfoW(SPI_SETCURSORS)".into(),
@@ -2155,6 +2375,159 @@ pub fn cursor_apply_plan(os: OsKind, cursor: &CursorSettings) -> ApplyPlan {
         applied: false,
         mechanism,
         status_line: "Stored only; cursor theme/size is not applied by this model".into(),
+    }
+}
+
+fn bounded_field(text: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        let c = if c.is_control() || is_invisible_char(c) {
+            '\u{fffd}'
+        } else {
+            c
+        };
+        if out.len() + c.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+fn escape_pin_label(label: &str) -> String {
+    bounded_field(label, MAX_LABEL_BYTES)
+        .replace('%', "%25")
+        .replace(';', "%3B")
+        .replace('=', "%3D")
+}
+fn unescape_pin_label(label: &str) -> Option<String> {
+    if label.len() > MAX_LABEL_BYTES * 3 {
+        return None;
+    }
+    let mut out = String::new();
+    let bytes = label.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            match &label[i + 1..i + 3] {
+                "25" => {
+                    out.push('%');
+                    i += 3;
+                    continue;
+                }
+                "3B" | "3b" => {
+                    out.push(';');
+                    i += 3;
+                    continue;
+                }
+                "3D" | "3d" => {
+                    out.push('=');
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let c = label[i..].chars().next()?;
+        out.push(c);
+        i += c.len_utf8();
+        if out.len() > MAX_LABEL_BYTES {
+            return None;
+        }
+    }
+    Some(out)
+}
+fn canonical_config_key(key: &str) -> Option<&'static str> {
+    // Identity is judged from folded material only: dropped
+    // separators/invisibles never count toward identity, so a
+    // separator-flooded restrictive key still folds to itself and
+    // an unknown key stays unknown. Work is bounded by byte
+    // length first (see MAX_CONFIG_KEY_BYTES): a spelling beyond
+    // any plausible flooded key is ignored without scanning it,
+    // inert rather than restrictive. The fold also stops once
+    // material exceeds every known key.
+    if key.len() > MAX_CONFIG_KEY_BYTES {
+        return None;
+    }
+    let fold = |text: &str| -> String {
+        let mut out = String::new();
+        for c in text.chars() {
+            let c = if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
+                char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
+            } else {
+                c
+            };
+            if c.is_ascii_alphanumeric() {
+                out.push(c.to_ascii_lowercase());
+            } else if c.is_alphanumeric() && !is_invisible_char(c) {
+                out.push('*');
+            }
+            if out.len() > 128 {
+                break;
+            }
+        }
+        out
+    };
+    let folded = fold(key);
+    match folded.as_str() {
+        "personalizationtheme" => Some("personalization.theme"),
+        "personalizationaccent" => Some("personalization.accent"),
+        "personalizationwallpaper" => Some("personalization.wallpaper"),
+        "personalizationwallpaperfit" => Some("personalization.wallpaper.fit"),
+        "personalizationwallpaperslideshowintervalsecs" => {
+            Some("personalization.wallpaper.slideshow_interval_secs")
+        }
+        "personalizationwallpaperslideshowshuffle" => {
+            Some("personalization.wallpaper.slideshow_shuffle")
+        }
+        "personalizationwallpaperbackgroundcolor" => {
+            Some("personalization.wallpaper.background_color")
+        }
+        "personalizationstartstyle" => Some("personalization.start.style"),
+        "personalizationstarticon" => Some("personalization.start.icon"),
+        "personalizationstartlayout" => Some("personalization.start.layout"),
+        "personalizationstartshowrecentapps" => Some("personalization.start.show_recent_apps"),
+        "personalizationstartshowrecommendedfiles" => {
+            Some("personalization.start.show_recommended_files")
+        }
+        "personalizationtaskbarposition" => Some("personalization.taskbar.position"),
+        "personalizationtaskbaralignment" => Some("personalization.taskbar.alignment"),
+        "personalizationtaskbarautohide" => Some("personalization.taskbar.auto_hide"),
+        "personalizationtaskbarautohidedelayms" => {
+            Some("personalization.taskbar.auto_hide_delay_ms")
+        }
+        "personalizationtaskbarthicknesspx" => Some("personalization.taskbar.thickness_px"),
+        "personalizationtaskbarshowlabels" => Some("personalization.taskbar.show_labels"),
+        "personalizationtaskbarcombinebuttons" => Some("personalization.taskbar.combine_buttons"),
+        "personalizationtaskbarshowclock" => Some("personalization.taskbar.show_clock"),
+        "personalizationtaskbarpins" => Some("personalization.taskbar.pins"),
+        "personalizationfontfamily" => Some("personalization.font.family"),
+        "personalizationfontmonospacefamily" => Some("personalization.font.monospace_family"),
+        "personalizationfontsizeptx10" => Some("personalization.font.size_pt_x10"),
+        "personalizationfontweight" => Some("personalization.font.weight"),
+        "personalizationfonttextscalepct" => Some("personalization.font.text_scale_pct"),
+        "personalizationfontuiscalepct" => Some("personalization.font.ui_scale_pct"),
+        "personalizationcursortheme" => Some("personalization.cursor.theme"),
+        "personalizationcursorsizepx" => Some("personalization.cursor.size_px"),
+        "personalizationcursorcolor" => Some("personalization.cursor.color"),
+        "personalizationlockscreenbackground" => Some("personalization.lock_screen.background"),
+        "personalizationlockscreenshowclock" => Some("personalization.lock_screen.show_clock"),
+        "personalizationlockscreenshowdate" => Some("personalization.lock_screen.show_date"),
+        "personalizationlockscreenshownotifications" => {
+            Some("personalization.lock_screen.show_notifications")
+        }
+        "personalizationlockscreenblurpct" => Some("personalization.lock_screen.blur_pct"),
+        "personalizationlockscreendimpct" => Some("personalization.lock_screen.dim_pct"),
+        "personalizationcolorfilterkind" => Some("personalization.color_filter.kind"),
+        "personalizationcolorfilterintensitypct" => {
+            Some("personalization.color_filter.intensity_pct")
+        }
+        "personalizationeffectstransparency" => Some("personalization.effects.transparency"),
+        "personalizationeffectsopacitypct" => Some("personalization.effects.opacity_pct"),
+        "personalizationeffectsblur" => Some("personalization.effects.blur"),
+        "personalizationeffectsanimations" => Some("personalization.effects.animations"),
+        "personalizationeffectsreducemotion" => Some("personalization.effects.reduce_motion"),
+        "personalizationappoverrides" => Some("personalization.app_overrides"),
+        _ => None,
     }
 }
 
@@ -2171,21 +2544,23 @@ impl PersonalizationSettings {
     /// export for those; both spellings are documented.
     pub fn to_key_values(&self) -> Vec<(&'static str, String)> {
         let wallpaper = match &self.wallpaper.source {
-            WallpaperSource::Builtin(name) => name.clone(),
+            WallpaperSource::Builtin(name) => bounded_field(name, MAX_NAME_BYTES),
             WallpaperSource::SolidColor(c) => format!("solid:{}", c.to_hex()),
-            WallpaperSource::Picture(p) => format!("picture:{p}"),
-            WallpaperSource::Slideshow { folder } => format!("slideshow:{folder}"),
+            WallpaperSource::Picture(p) => format!("picture:{}", bounded_field(p, MAX_PATH_LEN)),
+            WallpaperSource::Slideshow { folder } => {
+                format!("slideshow:{}", bounded_field(folder, MAX_PATH_LEN))
+            }
         };
         let lock = match &self.lock_screen.background {
             LockBackground::SameAsDesktop => "same_as_desktop".to_string(),
-            LockBackground::Builtin(name) => name.clone(),
+            LockBackground::Builtin(name) => bounded_field(name, MAX_NAME_BYTES),
             LockBackground::SolidColor(c) => format!("solid:{}", c.to_hex()),
-            LockBackground::Picture(p) => format!("picture:{p}"),
+            LockBackground::Picture(p) => format!("picture:{}", bounded_field(p, MAX_PATH_LEN)),
         };
         let start_icon = match &self.start.icon {
             StartIcon::StyleDefault => "style_default".to_string(),
             StartIcon::Crab => "crab".to_string(),
-            StartIcon::Custom(p) => format!("custom:{p}"),
+            StartIcon::Custom(p) => format!("custom:{}", bounded_field(p, MAX_PATH_LEN)),
         };
         vec![
             ("personalization.theme", self.theme.as_str().into()),
@@ -2261,14 +2636,24 @@ impl PersonalizationSettings {
                 self.taskbar
                     .pins
                     .iter()
-                    .map(|p| format!("{}={}", p.app_id, p.label))
+                    .take(MAX_PINS + 1)
+                    .map(|p| {
+                        format!(
+                            "{}={}",
+                            bounded_field(&p.app_id, MAX_APP_ID_BYTES),
+                            escape_pin_label(&p.label)
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join(";"),
             ),
-            ("personalization.font.family", self.font.family.clone()),
+            (
+                "personalization.font.family",
+                bounded_field(&self.font.family, MAX_NAME_BYTES),
+            ),
             (
                 "personalization.font.monospace_family",
-                self.font.monospace_family.clone(),
+                bounded_field(&self.font.monospace_family, MAX_NAME_BYTES),
             ),
             (
                 "personalization.font.size_pt_x10",
@@ -2286,7 +2671,10 @@ impl PersonalizationSettings {
                 "personalization.font.ui_scale_pct",
                 self.font.ui_scale_pct.to_string(),
             ),
-            ("personalization.cursor.theme", self.cursor.theme.clone()),
+            (
+                "personalization.cursor.theme",
+                bounded_field(&self.cursor.theme, MAX_NAME_BYTES),
+            ),
             (
                 "personalization.cursor.size_px",
                 self.cursor.size_px.to_string(),
@@ -2348,10 +2736,11 @@ impl PersonalizationSettings {
                 "personalization.app_overrides",
                 self.app_overrides
                     .iter()
+                    .take(MAX_APP_OVERRIDES + 1)
                     .map(|o| {
                         format!(
                             "{}:{}:{}",
-                            o.app_id,
+                            bounded_field(&o.app_id, MAX_APP_ID_BYTES),
                             o.theme.map(|t| t.as_str()).unwrap_or(""),
                             o.accent.map(|a| a.as_config_str()).unwrap_or_default()
                         )
@@ -2373,12 +2762,44 @@ impl PersonalizationSettings {
         // notifications / recent apps or disable reduce-motion.
         // Seen-set: pairs are caller-supplied and unknown
         // keys are inserted too (quadratic Vec scan).
-        let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for (key, value) in pairs {
+        let mut seen_keys: std::collections::HashSet<&'static str> =
+            std::collections::HashSet::new();
+        let mut restrictive_problem = false;
+        for (key, value) in pairs.into_iter().take(MAX_CONFIG_PAIRS) {
+            let Some(key) = canonical_config_key(key) else {
+                // Unknown keys are inert at any length; only a
+                // recognised restrictive key with a bad value
+                // fails closed below.
+                continue;
+            };
             if !seen_keys.insert(key) {
                 continue;
             }
+            if value.len() > 64 * 1024 {
+                if matches!(
+                    key,
+                    "personalization.lock_screen.show_notifications"
+                        | "personalization.start.show_recent_apps"
+                        | "personalization.start.show_recommended_files"
+                        | "personalization.effects.animations"
+                        | "personalization.effects.reduce_motion"
+                ) {
+                    restrictive_problem = true;
+                }
+                continue;
+            }
             let v = value.trim();
+            if matches!(
+                key,
+                "personalization.lock_screen.show_notifications"
+                    | "personalization.start.show_recent_apps"
+                    | "personalization.start.show_recommended_files"
+                    | "personalization.effects.animations"
+                    | "personalization.effects.reduce_motion"
+            ) && foundation::text::parse_bool_loose(v).is_none()
+            {
+                restrictive_problem = true;
+            }
             match key {
                 "personalization.theme" => {
                     if let Some(t) = ThemeMode::parse(v) {
@@ -2420,7 +2841,7 @@ impl PersonalizationSettings {
                     s.start.icon = if v == "crab" {
                         StartIcon::Crab
                     } else if let Some(p) = v.strip_prefix("custom:") {
-                        StartIcon::Custom(p.to_string())
+                        StartIcon::Custom(bounded_field(p, MAX_PATH_LEN))
                     } else {
                         StartIcon::StyleDefault
                     };
@@ -2473,21 +2894,36 @@ impl PersonalizationSettings {
                     // (proof30); validate() flags twins, so the
                     // parser must not manufacture them.
                     let mut pins: Vec<PinnedApp> = Vec::new();
-                    for e in v.split(';').filter(|e| !e.trim().is_empty()) {
+                    let mut seen_pins: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    for e in v.split(';') {
+                        if pins.len() > MAX_PINS {
+                            break;
+                        }
+                        if e.trim().is_empty() {
+                            continue;
+                        }
                         if let Some((id, label)) = e.split_once('=') {
-                            let id = id.trim().to_string();
-                            if !pins.iter().any(|p| p.app_id == id) {
+                            let id = id.trim();
+                            let Some(label) = unescape_pin_label(label.trim()) else {
+                                continue;
+                            };
+                            if id.len() <= MAX_APP_ID_BYTES && seen_pins.insert(id.to_string()) {
                                 pins.push(PinnedApp {
-                                    app_id: id,
-                                    label: label.trim().to_string(),
+                                    app_id: id.to_string(),
+                                    label,
                                 });
                             }
                         }
                     }
                     s.taskbar.pins = pins;
                 }
-                "personalization.font.family" if !v.is_empty() => s.font.family = v.to_string(),
-                "personalization.font.monospace_family" if !v.is_empty() => {
+                "personalization.font.family" if !v.is_empty() && v.len() <= MAX_NAME_BYTES => {
+                    s.font.family = v.to_string()
+                }
+                "personalization.font.monospace_family"
+                    if !v.is_empty() && v.len() <= MAX_NAME_BYTES =>
+                {
                     s.font.monospace_family = v.to_string()
                 }
                 "personalization.font.size_pt_x10" => {
@@ -2510,7 +2946,9 @@ impl PersonalizationSettings {
                         s.font.ui_scale_pct = n;
                     }
                 }
-                "personalization.cursor.theme" if !v.is_empty() => s.cursor.theme = v.to_string(),
+                "personalization.cursor.theme" if !v.is_empty() && v.len() <= MAX_NAME_BYTES => {
+                    s.cursor.theme = v.to_string()
+                }
                 "personalization.cursor.size_px" => {
                     if let Ok(n) = v.parse() {
                         s.cursor.size_px = n;
@@ -2569,16 +3007,27 @@ impl PersonalizationSettings {
                     // Duplicate override identities: first wins
                     // (proof30), like pins above.
                     let mut overrides: Vec<AppThemeOverride> = Vec::new();
-                    for e in v.split(';').filter(|e| !e.trim().is_empty()) {
+                    let mut seen_overrides: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    for e in v.split(';') {
+                        if overrides.len() > MAX_APP_OVERRIDES {
+                            break;
+                        }
+                        if e.trim().is_empty() {
+                            continue;
+                        }
                         let mut parts = e.splitn(3, ':');
-                        let Some(app_id) = parts.next().map(|p| p.trim().to_string()) else {
+                        let Some(app_id) = parts.next().map(|p| p.trim()) else {
                             continue;
                         };
+                        if app_id.len() > MAX_APP_ID_BYTES {
+                            continue;
+                        }
                         let theme = parts.next().and_then(ThemeMode::parse);
                         let accent = parts.next().and_then(Accent::parse_config);
-                        if !overrides.iter().any(|o| o.app_id == app_id) {
+                        if seen_overrides.insert(app_id.to_string()) {
                             overrides.push(AppThemeOverride {
-                                app_id,
+                                app_id: app_id.to_string(),
                                 theme,
                                 accent,
                             });
@@ -2588,6 +3037,13 @@ impl PersonalizationSettings {
                 }
                 _ => {}
             }
+        }
+        if restrictive_problem {
+            s.lock_screen.show_notifications = false;
+            s.start.show_recent_apps = false;
+            s.start.show_recommended_files = false;
+            s.effects.animations = false;
+            s.effects.reduce_motion = true;
         }
         s
     }
@@ -2602,10 +3058,10 @@ fn parse_wallpaper_value(v: &str) -> Option<WallpaperSource> {
         return Rgb::parse_hex(hex).map(WallpaperSource::SolidColor);
     }
     if let Some(path) = v.strip_prefix("picture:") {
-        return Some(WallpaperSource::Picture(path.to_string()));
+        return (path.len() <= MAX_PATH_LEN).then(|| WallpaperSource::Picture(path.to_string()));
     }
     if let Some(folder) = v.strip_prefix("slideshow:") {
-        return Some(WallpaperSource::Slideshow {
+        return (folder.len() <= MAX_PATH_LEN).then(|| WallpaperSource::Slideshow {
             folder: folder.to_string(),
         });
     }
@@ -2622,7 +3078,9 @@ fn parse_lock_value(v: &str) -> LockBackground {
         }
     }
     if let Some(path) = v.strip_prefix("picture:") {
-        return LockBackground::Picture(path.to_string());
+        if path.len() <= MAX_PATH_LEN {
+            return LockBackground::Picture(path.to_string());
+        }
     }
     if BUILTIN_WALLPAPERS.contains(&v) {
         return LockBackground::Builtin(v.to_string());
@@ -2634,7 +3092,7 @@ fn parse_lock_value(v: &str) -> LockBackground {
 // Settings rows (the model the shell renders)
 // ---------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum RowKind {
     Info(String),
     Toggle {
@@ -2656,7 +3114,7 @@ pub enum RowKind {
     },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Row {
     pub id: &'static str,
     pub label: String,
@@ -2735,11 +3193,11 @@ pub fn rows(s: &PersonalizationSettings, env: &EnvironmentSnapshot) -> Vec<Row> 
     let system_desc = match (s.theme, env.system_preference) {
         (ThemeMode::System, Some(p)) => format!(
             "Following the system ({:?}, via {}); applies to shell chrome, Settings panel theming pending",
-            p, env.preference_source
+            p, bounded_echo(&env.preference_source)
         ),
         (ThemeMode::System, None) => format!(
             "System preference {}; falling back to Glass",
-            env.preference_source
+            bounded_echo(&env.preference_source)
         ),
         _ => "Applies to shell chrome; Settings panel theming pending".into(),
     };
@@ -2884,7 +3342,8 @@ pub fn rows(s: &PersonalizationSettings, env: &EnvironmentSnapshot) -> Vec<Row> 
                 s.taskbar
                     .pins
                     .iter()
-                    .map(|p| p.label.clone())
+                    .take(MAX_PINS)
+                    .map(|p| bounded_echo(&p.label))
                     .collect::<Vec<_>>()
                     .join(", ")
             },
@@ -2893,7 +3352,7 @@ pub fn rows(s: &PersonalizationSettings, env: &EnvironmentSnapshot) -> Vec<Row> 
             "personalization.font.family",
             "Font",
             "UI font family (stored; text engine wiring pending)".into(),
-            format!("{} {:.1}pt", s.font.family, s.font.size_pt()),
+            format!("{} {:.1}pt", bounded_echo(&s.font.family), s.font.size_pt()),
         ),
         stepper(
             "personalization.font.text_scale_pct",
@@ -2913,7 +3372,11 @@ pub fn rows(s: &PersonalizationSettings, env: &EnvironmentSnapshot) -> Vec<Row> 
             "personalization.cursor",
             "Cursor",
             cursor_apply_plan(env.os, &s.cursor).status_line,
-            format!("{} · {}px", s.cursor.theme, s.cursor.snapped_size_px()),
+            format!(
+                "{} · {}px",
+                bounded_echo(&s.cursor.theme),
+                s.cursor.snapped_size_px()
+            ),
         ),
         info(
             "personalization.lock_screen.background",
@@ -2978,12 +3441,15 @@ pub fn rows(s: &PersonalizationSettings, env: &EnvironmentSnapshot) -> Vec<Row> 
         info(
             "personalization.environment",
             "Detected desktop",
-            format!("Preference source: {}", env.preference_source),
+            format!(
+                "Preference source: {}",
+                bounded_echo(&env.preference_source)
+            ),
             format!(
                 "{} · {} · {}",
                 env.os.as_str(),
-                env.desktop.as_deref().unwrap_or("desktop unknown"),
-                env.session_type.as_deref().unwrap_or("session unknown")
+                bounded_echo(env.desktop.as_deref().unwrap_or("desktop unknown")),
+                bounded_echo(env.session_type.as_deref().unwrap_or("session unknown"))
             ),
         ),
     ]
@@ -3018,7 +3484,7 @@ fn json_escape(text: &str, out: &mut String) {
 /// versioned, every field spelled out, colours as `#rrggbb`.
 pub fn export_theme_json(s: &PersonalizationSettings) -> String {
     let mut o = String::new();
-    let esc = |o: &mut String, v: &str| json_escape(v, o);
+    let esc = |o: &mut String, v: &str| json_escape(&bounded_field(v, MAX_PATH_LEN), o);
     o.push_str("{\n");
     o.push_str(&format!(
         "  \"schema\": {THEME_JSON_SCHEMA},\n  \"kind\": \"crabby-personalization-theme\",\n"
@@ -3081,7 +3547,7 @@ pub fn export_theme_json(s: &PersonalizationSettings) -> String {
         s.taskbar.combine_buttons,
         s.taskbar.show_clock
     ));
-    for (i, pin) in s.taskbar.pins.iter().enumerate() {
+    for (i, pin) in s.taskbar.pins.iter().take(MAX_PINS + 1).enumerate() {
         if i > 0 {
             o.push_str(", ");
         }
@@ -3151,7 +3617,12 @@ pub fn export_theme_json(s: &PersonalizationSettings) -> String {
         s.effects.reduce_motion
     ));
     o.push_str("  \"app_overrides\": [");
-    for (i, ov) in s.app_overrides.iter().enumerate() {
+    for (i, ov) in s
+        .app_overrides
+        .iter()
+        .take(MAX_APP_OVERRIDES + 1)
+        .enumerate()
+    {
         if i > 0 {
             o.push_str(", ");
         }
@@ -3170,7 +3641,7 @@ pub fn export_theme_json(s: &PersonalizationSettings) -> String {
     o
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Json {
     Null,
     Bool(bool),
@@ -3216,6 +3687,7 @@ impl Json {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    nodes: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -3229,6 +3701,7 @@ impl<'a> JsonParser<'a> {
         let mut p = JsonParser {
             bytes: text.as_bytes(),
             pos: 0,
+            nodes: 0,
         };
         let value = p.value(0)?;
         p.ws();
@@ -3268,6 +3741,10 @@ impl<'a> JsonParser<'a> {
         }
     }
     fn value(&mut self, depth: usize) -> Result<Json, String> {
+        self.nodes += 1;
+        if self.nodes > 4096 {
+            return Err("theme file has too many JSON values".into());
+        }
         if depth > MAX_JSON_DEPTH {
             return Err(format!("JSON nested deeper than {MAX_JSON_DEPTH}"));
         }
@@ -3275,17 +3752,22 @@ impl<'a> JsonParser<'a> {
             b'{' => {
                 self.pos += 1;
                 let mut pairs = Vec::new();
+                let mut seen_keys: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 if self.peek()? == b'}' {
                     self.pos += 1;
                     return Ok(Json::Obj(pairs));
                 }
                 loop {
                     let key = match self.value(depth + 1)? {
-                        Json::Str(s) => s,
+                        Json::Str(s) if s.len() <= 256 => s,
                         _ => {
                             return Err(format!("object key must be a string at byte {}", self.pos))
                         }
                     };
+                    if !seen_keys.insert(key.clone()) {
+                        return Err("duplicate JSON object key".into());
+                    }
                     self.expect(b':')?;
                     let val = self.value(depth + 1)?;
                     pairs.push((key, val));
@@ -3480,12 +3962,35 @@ pub fn import_theme_json(text: &str) -> Result<PersonalizationSettings, Vec<Vali
     let mut s = PersonalizationSettings::default();
     let mut problems: Vec<ValidationError> = Vec::new();
     let mut bad = |field: &'static str, what: &str| {
+        if problems.len() >= MAX_VALIDATION_ERRORS {
+            return;
+        }
         problems.push(ValidationError {
             field,
             code: "invalid_theme_json",
             message: format!("{what} has the wrong type or an unknown value"),
         });
     };
+    // One present-known-section type judgement: a section that is
+    // present but not an object (string/number/null/array/bool)
+    // refuses like a wrong-typed field, instead of silently
+    // importing permissive defaults for that section.
+    for (key, field) in [
+        ("wallpaper", "personalization.wallpaper"),
+        ("start", "personalization.start"),
+        ("taskbar", "personalization.taskbar"),
+        ("font", "personalization.font"),
+        ("cursor", "personalization.cursor"),
+        ("lock_screen", "personalization.lock_screen"),
+        ("color_filter", "personalization.color_filter"),
+        ("effects", "personalization.effects"),
+    ] {
+        if let Some(v) = root.get(key) {
+            if !matches!(v, Json::Obj(_)) {
+                bad(field, "section");
+            }
+        }
+    }
     if let Some(v) = root.get("theme") {
         match v.as_str().and_then(ThemeMode::parse) {
             Some(t) => s.theme = t,
@@ -3571,11 +4076,24 @@ pub fn import_theme_json(text: &str) -> Result<PersonalizationSettings, Vec<Vali
                 None => bad("personalization.start.layout", "\"start.layout\""),
             }
         }
-        if let Some(b) = st.get("show_recent_apps").and_then(Json::as_bool) {
-            s.start.show_recent_apps = b;
-        }
-        if let Some(b) = st.get("show_recommended_files").and_then(Json::as_bool) {
-            s.start.show_recommended_files = b;
+        for (key, slot, field) in [
+            (
+                "show_recent_apps",
+                &mut s.start.show_recent_apps,
+                "personalization.start.show_recent_apps",
+            ),
+            (
+                "show_recommended_files",
+                &mut s.start.show_recommended_files,
+                "personalization.start.show_recommended_files",
+            ),
+        ] {
+            if let Some(v) = st.get(key) {
+                match v.as_bool() {
+                    Some(b) => *slot = b,
+                    None => bad(field, "restrictive boolean"),
+                }
+            }
         }
         if let Some(icon) = st.get("icon") {
             match icon.get("kind").and_then(Json::as_str) {
@@ -3608,29 +4126,49 @@ pub fn import_theme_json(text: &str) -> Result<PersonalizationSettings, Vec<Vali
             ("combine_buttons", &mut s.taskbar.combine_buttons),
             ("show_clock", &mut s.taskbar.show_clock),
         ] {
-            if let Some(b) = tb.get(key).and_then(Json::as_bool) {
-                *slot = b;
+            if let Some(v) = tb.get(key) {
+                match v.as_bool() {
+                    Some(b) => *slot = b,
+                    None => bad("personalization.taskbar", "boolean"),
+                }
             }
         }
-        if let Some(n) = tb.get("auto_hide_delay_ms").and_then(Json::as_i64) {
-            s.taskbar.auto_hide_delay_ms = n.clamp(0, i64::from(u32::MAX)) as u32;
+        if let Some(v) = tb.get("auto_hide_delay_ms") {
+            match v.as_i64() {
+                Some(n) => s.taskbar.auto_hide_delay_ms = n.clamp(0, i64::from(u32::MAX)) as u32,
+                None => bad(
+                    "personalization.taskbar.auto_hide_delay_ms",
+                    "auto-hide delay",
+                ),
+            }
         }
-        if let Some(n) = tb.get("thickness_px").and_then(Json::as_i64) {
-            s.taskbar.thickness_px = n.clamp(0, i64::from(u16::MAX)) as u16;
+        if let Some(v) = tb.get("thickness_px") {
+            match v.as_i64() {
+                Some(n) => s.taskbar.thickness_px = n.clamp(0, i64::from(u16::MAX)) as u16,
+                None => bad("personalization.taskbar.thickness_px", "thickness"),
+            }
         }
         if let Some(pins) = tb.get("pins") {
             match pins.as_arr() {
                 Some(items) => {
                     s.taskbar.pins.clear();
-                    for item in items {
+                    if items.len() > MAX_PINS {
+                        bad("personalization.taskbar.pins", "pin list over cap");
+                    }
+                    for item in items.iter().take(MAX_PINS + 1) {
                         match (
                             item.get("app_id").and_then(Json::as_str),
                             item.get("label").and_then(Json::as_str),
                         ) {
-                            (Some(id), Some(label)) => s.taskbar.pins.push(PinnedApp {
-                                app_id: id.into(),
-                                label: label.into(),
-                            }),
+                            (Some(id), Some(label))
+                                if id.len() <= MAX_APP_ID_BYTES
+                                    && label.len() <= MAX_LABEL_BYTES =>
+                            {
+                                s.taskbar.pins.push(PinnedApp {
+                                    app_id: id.into(),
+                                    label: label.into(),
+                                })
+                            }
                             _ => bad("personalization.taskbar.pins", "pin entry"),
                         }
                     }
@@ -3640,14 +4178,23 @@ pub fn import_theme_json(text: &str) -> Result<PersonalizationSettings, Vec<Vali
         }
     }
     if let Some(f) = root.get("font") {
-        if let Some(v) = f.get("family").and_then(Json::as_str) {
-            s.font.family = v.into();
+        if let Some(v) = f.get("family") {
+            match v.as_str() {
+                Some(family) => s.font.family = family.into(),
+                None => bad("personalization.font.family", "font family"),
+            }
         }
-        if let Some(v) = f.get("monospace_family").and_then(Json::as_str) {
-            s.font.monospace_family = v.into();
+        if let Some(v) = f.get("monospace_family") {
+            match v.as_str() {
+                Some(family) => s.font.monospace_family = family.into(),
+                None => bad("personalization.font.monospace_family", "monospace family"),
+            }
         }
-        if let Some(n) = f.get("size_pt_x10").and_then(Json::as_i64) {
-            s.font.size_pt_x10 = n.clamp(0, i64::from(u16::MAX)) as u16;
+        if let Some(v) = f.get("size_pt_x10") {
+            match v.as_i64() {
+                Some(n) => s.font.size_pt_x10 = n.clamp(0, i64::from(u16::MAX)) as u16,
+                None => bad("personalization.font.size_pt_x10", "font size"),
+            }
         }
         if let Some(v) = f.get("weight") {
             match v.as_str().and_then(FontWeight::parse) {
@@ -3655,19 +4202,31 @@ pub fn import_theme_json(text: &str) -> Result<PersonalizationSettings, Vec<Vali
                 None => bad("personalization.font.weight", "\"font.weight\""),
             }
         }
-        if let Some(n) = f.get("text_scale_pct").and_then(Json::as_i64) {
-            s.font.text_scale_pct = n.clamp(0, i64::from(u16::MAX)) as u16;
+        if let Some(v) = f.get("text_scale_pct") {
+            match v.as_i64() {
+                Some(n) => s.font.text_scale_pct = n.clamp(0, i64::from(u16::MAX)) as u16,
+                None => bad("personalization.font.text_scale_pct", "text scale"),
+            }
         }
-        if let Some(n) = f.get("ui_scale_pct").and_then(Json::as_i64) {
-            s.font.ui_scale_pct = n.clamp(0, i64::from(u16::MAX)) as u16;
+        if let Some(v) = f.get("ui_scale_pct") {
+            match v.as_i64() {
+                Some(n) => s.font.ui_scale_pct = n.clamp(0, i64::from(u16::MAX)) as u16,
+                None => bad("personalization.font.ui_scale_pct", "UI scale"),
+            }
         }
     }
     if let Some(c) = root.get("cursor") {
-        if let Some(v) = c.get("theme").and_then(Json::as_str) {
-            s.cursor.theme = v.into();
+        if let Some(v) = c.get("theme") {
+            match v.as_str() {
+                Some(theme) => s.cursor.theme = theme.into(),
+                None => bad("personalization.cursor.theme", "cursor theme"),
+            }
         }
-        if let Some(n) = c.get("size_px").and_then(Json::as_i64) {
-            s.cursor.size_px = n.clamp(0, i64::from(u16::MAX)) as u16;
+        if let Some(v) = c.get("size_px") {
+            match v.as_i64() {
+                Some(n) => s.cursor.size_px = n.clamp(0, i64::from(u16::MAX)) as u16,
+                None => bad("personalization.cursor.size_px", "cursor size"),
+            }
         }
         if let Some(v) = c.get("color") {
             match v.as_str().and_then(Rgb::parse_hex) {
@@ -3712,15 +4271,27 @@ pub fn import_theme_json(text: &str) -> Result<PersonalizationSettings, Vec<Vali
             ("show_date", &mut s.lock_screen.show_date),
             ("show_notifications", &mut s.lock_screen.show_notifications),
         ] {
-            if let Some(b) = l.get(key).and_then(Json::as_bool) {
-                *slot = b;
+            if let Some(v) = l.get(key) {
+                match v.as_bool() {
+                    Some(b) => *slot = b,
+                    None => bad(
+                        "personalization.lock_screen.show_notifications",
+                        "restrictive boolean",
+                    ),
+                }
             }
         }
-        if let Some(n) = l.get("blur_pct").and_then(Json::as_i64) {
-            s.lock_screen.blur_pct = n.clamp(0, 255) as u8;
+        if let Some(v) = l.get("blur_pct") {
+            match v.as_i64() {
+                Some(n) => s.lock_screen.blur_pct = n.clamp(0, 255) as u8,
+                None => bad("personalization.lock_screen.blur_pct", "lock blur"),
+            }
         }
-        if let Some(n) = l.get("dim_pct").and_then(Json::as_i64) {
-            s.lock_screen.dim_pct = n.clamp(0, 255) as u8;
+        if let Some(v) = l.get("dim_pct") {
+            match v.as_i64() {
+                Some(n) => s.lock_screen.dim_pct = n.clamp(0, 255) as u8,
+                None => bad("personalization.lock_screen.dim_pct", "lock dim"),
+            }
         }
     }
     if let Some(cf) = root.get("color_filter") {
@@ -3730,8 +4301,14 @@ pub fn import_theme_json(text: &str) -> Result<PersonalizationSettings, Vec<Vali
                 None => bad("personalization.color_filter.kind", "\"color_filter.kind\""),
             }
         }
-        if let Some(n) = cf.get("intensity_pct").and_then(Json::as_i64) {
-            s.color_filter.intensity_pct = n.clamp(0, 255) as u8;
+        if let Some(v) = cf.get("intensity_pct") {
+            match v.as_i64() {
+                Some(n) => s.color_filter.intensity_pct = n.clamp(0, 255) as u8,
+                None => bad(
+                    "personalization.color_filter.intensity_pct",
+                    "filter intensity",
+                ),
+            }
         }
     }
     if let Some(e) = root.get("effects") {
@@ -3741,12 +4318,18 @@ pub fn import_theme_json(text: &str) -> Result<PersonalizationSettings, Vec<Vali
             ("animations", &mut s.effects.animations),
             ("reduce_motion", &mut s.effects.reduce_motion),
         ] {
-            if let Some(b) = e.get(key).and_then(Json::as_bool) {
-                *slot = b;
+            if let Some(v) = e.get(key) {
+                match v.as_bool() {
+                    Some(b) => *slot = b,
+                    None => bad("personalization.effects", "restrictive boolean"),
+                }
             }
         }
-        if let Some(n) = e.get("opacity_pct").and_then(Json::as_i64) {
-            s.effects.opacity_pct = n.clamp(0, 255) as u8;
+        if let Some(v) = e.get("opacity_pct") {
+            match v.as_i64() {
+                Some(n) => s.effects.opacity_pct = n.clamp(0, 255) as u8,
+                None => bad("personalization.effects.opacity_pct", "opacity"),
+            }
         }
     }
     if let Some(overrides) = root.get("app_overrides") {
@@ -3778,6 +4361,10 @@ pub fn import_theme_json(text: &str) -> Result<PersonalizationSettings, Vec<Vali
                         },
                         None => None,
                     };
+                    if app_id.len() > MAX_APP_ID_BYTES {
+                        bad("personalization.app_overrides", "override app id over cap");
+                        continue;
+                    }
                     s.app_overrides.push(AppThemeOverride {
                         app_id: app_id.into(),
                         theme,
@@ -3837,7 +4424,7 @@ impl AgentPermission {
 /// "run shell command", or "set wallpaper from URL" escape hatch.
 /// Paths are validated by the same rules as the UI (local, absolute,
 /// image extension, no traversal).
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum PersonalizationAction {
     SetTheme {
         theme: ThemeMode,
@@ -3999,16 +4586,23 @@ impl PersonalizationAction {
         match self {
             SetTheme { theme } => format!("Set theme: {}", theme.label()),
             SetAccentPreset { preset } => format!("Set accent: {}", preset.as_str()),
-            SetAccentCustom { hex } => format!("Set custom accent: {hex}"),
-            SetWallpaperBuiltin { name } => format!("Set wallpaper: built-in {name}"),
-            SetWallpaperSolid { hex } => format!("Set wallpaper: solid {hex}"),
-            SetWallpaperPicture { path, .. } => format!("Set wallpaper picture: {path}"),
+            SetAccentCustom { hex } => format!("Set custom accent: {}", bounded_echo(hex)),
+            SetWallpaperBuiltin { name } => {
+                format!("Set wallpaper: built-in {}", bounded_echo(name))
+            }
+            SetWallpaperSolid { hex } => format!("Set wallpaper: solid {}", bounded_echo(hex)),
+            SetWallpaperPicture { path, .. } => {
+                format!("Set wallpaper picture: {}", bounded_echo(path))
+            }
             SetWallpaperSlideshow {
                 folder,
                 interval_secs,
                 ..
             } => {
-                format!("Set wallpaper slideshow: {folder} every {interval_secs}s")
+                format!(
+                    "Set wallpaper slideshow: {} every {interval_secs}s",
+                    bounded_echo(folder)
+                )
             }
             SetWallpaperFit { fit } => format!("Set wallpaper fit: {}", fit.as_str()),
             SetStartStyle { style } => format!("Set Start menu style: {}", style.label()),
@@ -4025,18 +4619,26 @@ impl PersonalizationAction {
                     if *auto_hide { "on" } else { "off" }
                 )
             }
-            PinApp { app_id, .. } => format!("Pin {app_id} to the taskbar"),
-            UnpinApp { app_id } => format!("Unpin {app_id} from the taskbar"),
-            MovePin { app_id, new_index } => format!("Move pin {app_id} to position {new_index}"),
+            PinApp { app_id, .. } => format!("Pin {} to the taskbar", bounded_echo(app_id)),
+            UnpinApp { app_id } => format!("Unpin {} from the taskbar", bounded_echo(app_id)),
+            MovePin { app_id, new_index } => {
+                format!("Move pin {} to position {new_index}", bounded_echo(app_id))
+            }
             SetFont {
                 family,
                 size_pt_x10,
             } => {
-                format!("Set font: {family} {:.1}pt", *size_pt_x10 as f32 / 10.0)
+                format!(
+                    "Set font: {} {:.1}pt",
+                    bounded_echo(family),
+                    *size_pt_x10 as f32 / 10.0
+                )
             }
             SetTextScale { pct } => format!("Set text scale: {pct}%"),
             SetUiScale { pct } => format!("Set UI scale: {pct}%"),
-            SetCursor { theme, size_px } => format!("Set cursor: {theme} {size_px}px"),
+            SetCursor { theme, size_px } => {
+                format!("Set cursor: {} {size_px}px", bounded_echo(theme))
+            }
             SetLockBackground { background } => {
                 format!("Set lock screen background: {}", background.describe())
             }
@@ -4060,8 +4662,12 @@ impl PersonalizationAction {
             SetAnimations { animations } => {
                 format!("Set animations: {}", if *animations { "on" } else { "off" })
             }
-            SetAppOverride { app_id, .. } => format!("Set per-app theme override: {app_id}"),
-            RemoveAppOverride { app_id } => format!("Remove per-app theme override: {app_id}"),
+            SetAppOverride { app_id, .. } => {
+                format!("Set per-app theme override: {}", bounded_echo(app_id))
+            }
+            RemoveAppOverride { app_id } => {
+                format!("Remove per-app theme override: {}", bounded_echo(app_id))
+            }
             ImportThemeJson { .. } => "Import theme file".into(),
             ResetSection { section } => {
                 format!("Reset personalization section: {}", section.as_str())
@@ -4086,7 +4692,7 @@ pub enum AuditOutcome {
 /// so this module stays pure and deterministic in tests. Imported
 /// theme JSON and file contents are never copied into the log —
 /// only the action description (which names paths the user picked).
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuditEntry {
     pub timestamp_unix: u64,
     pub actor: String,
@@ -4096,24 +4702,36 @@ pub struct AuditEntry {
     pub detail: Option<String>,
 }
 
+impl fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("timestamp_unix", &self.timestamp_unix)
+            .field("actor", &bounded_echo(&self.actor))
+            .field("action", &bounded_echo(&self.action))
+            .field("permission", &self.permission)
+            .field("outcome", &self.outcome)
+            .field("detail", &self.detail.as_deref().map(bounded_echo))
+            .finish()
+    }
+}
 impl AuditEntry {
     pub fn to_log_line(&self) -> String {
         format!(
             "{} actor={} permission={:?} outcome={:?} action={:?}{}",
             self.timestamp_unix,
-            self.actor,
+            bounded_echo(&self.actor),
             self.permission,
             self.outcome,
-            self.action,
+            bounded_echo(&self.action),
             match &self.detail {
-                Some(d) => format!(" detail={d:?}"),
+                Some(d) => format!(" detail={:?}", bounded_echo(d)),
                 None => String::new(),
             }
         )
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AgentError {
     PermissionDenied(AgentPermission),
     Validation(Vec<ValidationError>),
@@ -4123,13 +4741,38 @@ pub enum AgentError {
     NotApplied(String),
 }
 
+impl fmt::Debug for AgentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AgentError::PermissionDenied(p) => f.debug_tuple("PermissionDenied").field(p).finish(),
+            AgentError::Validation(errors) => f
+                .debug_struct("Validation")
+                .field(
+                    "errors",
+                    &errors
+                        .iter()
+                        .take(MAX_VALIDATION_ERRORS)
+                        .collect::<Vec<_>>(),
+                )
+                .field("total", &errors.len())
+                .finish(),
+            AgentError::UnknownKey(k) => {
+                f.debug_tuple("UnknownKey").field(&bounded_echo(k)).finish()
+            }
+            AgentError::NothingToUndo => write!(f, "NothingToUndo"),
+            AgentError::NotApplied(w) => {
+                f.debug_tuple("NotApplied").field(&bounded_echo(w)).finish()
+            }
+        }
+    }
+}
 impl fmt::Display for AgentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AgentError::PermissionDenied(p) => write!(f, "missing permission: {}", p.label()),
             AgentError::Validation(errors) => {
                 write!(f, "invalid personalization: ")?;
-                for (i, e) in errors.iter().enumerate() {
+                for (i, e) in errors.iter().take(MAX_VALIDATION_ERRORS).enumerate() {
                     if i > 0 {
                         write!(f, "; ")?;
                     }
@@ -4137,9 +4780,11 @@ impl fmt::Display for AgentError {
                 }
                 Ok(())
             }
-            AgentError::UnknownKey(k) => write!(f, "unknown personalization key: {k}"),
+            AgentError::UnknownKey(k) => {
+                write!(f, "unknown personalization key: {}", bounded_echo(k))
+            }
             AgentError::NothingToUndo => write!(f, "nothing to undo"),
-            AgentError::NotApplied(why) => write!(f, "not applied: {why}"),
+            AgentError::NotApplied(why) => write!(f, "not applied: {}", bounded_echo(why)),
         }
     }
 }
@@ -4166,6 +4811,9 @@ pub const AGENT_GET_KEYS: [&str; 16] = [
     "app_overrides",
 ];
 
+fn granted_has(granted: &[AgentPermission], permission: AgentPermission) -> bool {
+    granted.iter().take(64).any(|p| *p == permission)
+}
 struct UndoSlot {
     previous: PersonalizationSettings,
     /// Undoing requires the same permission the change required, so
@@ -4213,12 +4861,18 @@ impl PersonalizationStore {
     ) -> AuditEntry {
         let entry = AuditEntry {
             timestamp_unix,
-            actor: actor.to_string(),
-            action,
+            actor: bounded_echo(actor),
+            action: bounded_echo(&action),
             permission,
             outcome,
-            detail,
+            detail: detail.as_deref().map(bounded_echo),
         };
+        if self.audit.len() > MAX_AUDIT_ENTRIES * 2 {
+            self.audit.clear();
+        } else if self.audit.len() >= MAX_AUDIT_ENTRIES {
+            let keep = MAX_AUDIT_ENTRIES / 2;
+            self.audit.drain(..self.audit.len() - keep);
+        }
         self.audit.push(entry.clone());
         entry
     }
@@ -4232,11 +4886,11 @@ impl PersonalizationStore {
         actor: &str,
         timestamp_unix: u64,
     ) -> Result<String, AgentError> {
-        if !granted.contains(&AgentPermission::ReadPersonalization) {
+        if !granted_has(granted, AgentPermission::ReadPersonalization) {
             self.record(
                 actor,
                 timestamp_unix,
-                format!("Get {key}"),
+                format!("Get {}", bounded_echo(key)),
                 AgentPermission::ReadPersonalization,
                 AuditOutcome::Rejected,
                 Some("permission denied".into()),
@@ -4256,15 +4910,17 @@ impl PersonalizationStore {
             "taskbar.position" => s.taskbar.position.as_str().to_string(),
             "taskbar.alignment" => s.taskbar.alignment.as_str().to_string(),
             "taskbar.auto_hide" => s.taskbar.auto_hide.to_string(),
-            "taskbar.pins" => s
-                .taskbar
-                .pins
-                .iter()
-                .map(|p| p.app_id.clone())
-                .collect::<Vec<_>>()
-                .join(","),
-            "font" => format!("{} {:.1}pt", s.font.family, s.font.size_pt()),
-            "cursor" => format!("{} {}px", s.cursor.theme, s.cursor.snapped_size_px()),
+            "taskbar.pins" => bounded_app_id_join(
+                s.taskbar.pins.iter().map(|p| p.app_id.as_str()),
+                MAX_PINS,
+                s.taskbar.pins.len(),
+            ),
+            "font" => format!("{} {:.1}pt", bounded_echo(&s.font.family), s.font.size_pt()),
+            "cursor" => format!(
+                "{} {}px",
+                bounded_echo(&s.cursor.theme),
+                s.cursor.snapped_size_px()
+            ),
             "lock_screen.background" => s.lock_screen.background.describe(),
             "color_filter" => format!(
                 "{} {}%",
@@ -4278,28 +4934,27 @@ impl PersonalizationStore {
                 s.effects.effective_animations(),
                 s.effects.reduce_motion
             ),
-            "app_overrides" => s
-                .app_overrides
-                .iter()
-                .map(|o| o.app_id.clone())
-                .collect::<Vec<_>>()
-                .join(","),
+            "app_overrides" => bounded_app_id_join(
+                s.app_overrides.iter().map(|o| o.app_id.as_str()),
+                MAX_APP_OVERRIDES,
+                s.app_overrides.len(),
+            ),
             _ => {
                 self.record(
                     actor,
                     timestamp_unix,
-                    format!("Get {key}"),
+                    format!("Get {}", bounded_echo(key)),
                     AgentPermission::ReadPersonalization,
                     AuditOutcome::Rejected,
                     Some("unknown key".into()),
                 );
-                return Err(AgentError::UnknownKey(key.to_string()));
+                return Err(AgentError::UnknownKey(bounded_echo(key)));
             }
         };
         self.record(
             actor,
             timestamp_unix,
-            format!("Get {key}"),
+            format!("Get {}", bounded_echo(key)),
             AgentPermission::ReadPersonalization,
             AuditOutcome::ReadOnly,
             None,
@@ -4314,7 +4969,7 @@ impl PersonalizationStore {
         actor: &str,
         timestamp_unix: u64,
     ) -> Result<String, AgentError> {
-        if !granted.contains(&AgentPermission::ReadPersonalization) {
+        if !granted_has(granted, AgentPermission::ReadPersonalization) {
             self.record(
                 actor,
                 timestamp_unix,
@@ -4350,7 +5005,7 @@ impl PersonalizationStore {
         timestamp_unix: u64,
     ) -> Result<AuditEntry, AgentError> {
         let permission = action.required_permission();
-        if !granted.contains(&permission) {
+        if !granted_has(granted, permission) {
             self.record(
                 actor,
                 timestamp_unix,
@@ -4361,7 +5016,37 @@ impl PersonalizationStore {
             );
             return Err(AgentError::PermissionDenied(permission));
         }
-        let mut next = self.settings.clone();
+        let repair = matches!(
+            action,
+            PersonalizationAction::ImportThemeJson { .. }
+                | PersonalizationAction::ResetSection { .. }
+        );
+        if action_over_cap(action) || (settings_over_cap(&self.settings) && !repair) {
+            let e = AgentError::Validation(vec![ValidationError {
+                field: "personalization",
+                code: "over_cap",
+                message: "personalization material exceeds bounded caps".into(),
+            }]);
+            self.record(
+                actor,
+                timestamp_unix,
+                action.describe(),
+                permission,
+                AuditOutcome::Rejected,
+                Some(e.to_string()),
+            );
+            return Err(e);
+        }
+        let mut next = if settings_over_cap(&self.settings) {
+            let mut bounded = PersonalizationSettings::default();
+            std::mem::swap(&mut bounded, &mut self.settings);
+            sanitize_over_cap(&mut bounded);
+            let candidate = bounded.clone();
+            std::mem::swap(&mut bounded, &mut self.settings);
+            candidate
+        } else {
+            self.settings.clone()
+        };
         if let Err(e) = mutate(&mut next, action) {
             self.record(
                 actor,
@@ -4416,7 +5101,7 @@ impl PersonalizationStore {
             return Err(AgentError::NothingToUndo);
         };
         let (permission, description) = (slot.permission, slot.description.clone());
-        if !granted.contains(&permission) {
+        if !granted_has(granted, permission) {
             self.record(
                 actor,
                 timestamp_unix,
@@ -4440,6 +5125,106 @@ impl PersonalizationStore {
     }
 }
 
+/// One bounded join judgement for agent reads: at most cap+1 ids,
+/// each bounded to the app-id cap, so a forged flood list or id
+/// cannot expand the returned string. Benign in-cap ids are exact.
+fn bounded_app_id_join<'a>(ids: impl Iterator<Item = &'a str>, cap: usize, total: usize) -> String {
+    let mut out = ids
+        .take(cap + 1)
+        .map(|id| bounded_field(id, MAX_APP_ID_BYTES))
+        .collect::<Vec<_>>()
+        .join(",");
+    if total > cap + 1 {
+        out.push_str(",...");
+    }
+    out
+}
+fn settings_over_cap(s: &PersonalizationSettings) -> bool {
+    let source_over = |source: &WallpaperSource| match source {
+        WallpaperSource::Builtin(n) => n.len() > MAX_NAME_BYTES,
+        WallpaperSource::Picture(p) => p.len() > MAX_PATH_LEN,
+        WallpaperSource::Slideshow { folder } => folder.len() > MAX_PATH_LEN,
+        WallpaperSource::SolidColor(_) => false,
+    };
+    let lock_over = match &s.lock_screen.background {
+        LockBackground::Builtin(n) => n.len() > MAX_NAME_BYTES,
+        LockBackground::Picture(p) => p.len() > MAX_PATH_LEN,
+        _ => false,
+    };
+    let icon_over = matches!(&s.start.icon, StartIcon::Custom(p) if p.len() > MAX_PATH_LEN);
+    s.taskbar.pins.len() > MAX_PINS
+        || s.app_overrides.len() > MAX_APP_OVERRIDES
+        || source_over(&s.wallpaper.source)
+        || lock_over
+        || icon_over
+        || s.font.family.len() > MAX_NAME_BYTES
+        || s.font.monospace_family.len() > MAX_NAME_BYTES
+        || s.cursor.theme.len() > MAX_NAME_BYTES
+        || s.taskbar
+            .pins
+            .iter()
+            .take(MAX_PINS)
+            .any(|p| p.app_id.len() > MAX_APP_ID_BYTES || p.label.len() > MAX_LABEL_BYTES)
+        || s.app_overrides
+            .iter()
+            .take(MAX_APP_OVERRIDES)
+            .any(|o| o.app_id.len() > MAX_APP_ID_BYTES)
+}
+fn action_over_cap(action: &PersonalizationAction) -> bool {
+    use PersonalizationAction::*;
+    match action {
+        SetAccentCustom { hex } | SetWallpaperSolid { hex } => hex.len() > 135,
+        SetWallpaperBuiltin { name } => name.len() > MAX_NAME_BYTES,
+        SetWallpaperPicture { path, .. } => path.len() > MAX_PATH_LEN,
+        SetWallpaperSlideshow { folder, .. } => folder.len() > MAX_PATH_LEN,
+        SetStartIcon { icon } => matches!(icon, StartIcon::Custom(p) if p.len() > MAX_PATH_LEN),
+        PinApp { app_id, label } => {
+            app_id.len() > MAX_APP_ID_BYTES || label.len() > MAX_LABEL_BYTES
+        }
+        UnpinApp { app_id }
+        | MovePin { app_id, .. }
+        | SetAppOverride { app_id, .. }
+        | RemoveAppOverride { app_id } => app_id.len() > MAX_APP_ID_BYTES,
+        SetFont { family, .. } => family.len() > MAX_NAME_BYTES,
+        SetCursor { theme, .. } => theme.len() > MAX_NAME_BYTES,
+        SetLockBackground { background } => match background {
+            LockBackground::Builtin(n) => n.len() > MAX_NAME_BYTES,
+            LockBackground::Picture(p) => p.len() > MAX_PATH_LEN,
+            _ => false,
+        },
+        ImportThemeJson { json } => json.len() > MAX_JSON_BYTES,
+        _ => false,
+    }
+}
+fn sanitize_over_cap(s: &mut PersonalizationSettings) {
+    s.taskbar.pins.truncate(MAX_PINS);
+    s.app_overrides.truncate(MAX_APP_OVERRIDES);
+    for pin in &mut s.taskbar.pins {
+        pin.app_id = bounded_field(&pin.app_id, MAX_APP_ID_BYTES);
+        pin.label = bounded_field(&pin.label, MAX_LABEL_BYTES);
+    }
+    for o in &mut s.app_overrides {
+        o.app_id = bounded_field(&o.app_id, MAX_APP_ID_BYTES);
+    }
+    s.font.family = bounded_field(&s.font.family, MAX_NAME_BYTES);
+    s.font.monospace_family = bounded_field(&s.font.monospace_family, MAX_NAME_BYTES);
+    s.cursor.theme = bounded_field(&s.cursor.theme, MAX_NAME_BYTES);
+    match &mut s.wallpaper.source {
+        WallpaperSource::Builtin(n) => *n = bounded_field(n, MAX_NAME_BYTES),
+        WallpaperSource::Picture(p) => *p = bounded_field(p, MAX_PATH_LEN),
+        WallpaperSource::Slideshow { folder } => *folder = bounded_field(folder, MAX_PATH_LEN),
+        WallpaperSource::SolidColor(_) => {}
+    }
+    match &mut s.lock_screen.background {
+        LockBackground::Builtin(n) => *n = bounded_field(n, MAX_NAME_BYTES),
+        LockBackground::Picture(p) => *p = bounded_field(p, MAX_PATH_LEN),
+        _ => {}
+    }
+    if let StartIcon::Custom(p) = &mut s.start.icon {
+        *p = bounded_field(p, MAX_PATH_LEN);
+    }
+}
+
 fn mutate(
     s: &mut PersonalizationSettings,
     action: &PersonalizationAction,
@@ -4449,7 +5234,7 @@ fn mutate(
         AgentError::Validation(vec![ValidationError {
             field,
             code: "invalid_hex_color",
-            message: format!("{hex:?} is not a #rgb or #rrggbb colour"),
+            message: format!("{:?} is not a #rgb or #rrggbb colour", bounded_echo(hex)),
         }])
     };
     match action {
@@ -4498,12 +5283,18 @@ fn mutate(
         }
         UnpinApp { app_id } => {
             if !s.taskbar.unpin(app_id) {
-                return Err(AgentError::NotApplied(format!("{app_id} is not pinned")));
+                return Err(AgentError::NotApplied(format!(
+                    "{} is not pinned",
+                    bounded_echo(app_id)
+                )));
             }
         }
         MovePin { app_id, new_index } => {
             if !s.taskbar.move_pin(app_id, *new_index) {
-                return Err(AgentError::NotApplied(format!("{app_id} is not pinned")));
+                return Err(AgentError::NotApplied(format!(
+                    "{} is not pinned",
+                    bounded_echo(app_id)
+                )));
             }
         }
         SetFont {
@@ -4550,7 +5341,8 @@ fn mutate(
         RemoveAppOverride { app_id } => {
             if !s.remove_app_override(app_id) {
                 return Err(AgentError::NotApplied(format!(
-                    "{app_id} has no theme override"
+                    "{} has no theme override",
+                    bounded_echo(app_id)
                 )));
             }
         }
@@ -4586,7 +5378,7 @@ pub enum ExecStatus {
     Refused,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExecOutcome {
     pub status: ExecStatus,
     pub message: String,
@@ -4630,13 +5422,19 @@ fn run_argv(
     argv: &[&str],
 ) -> Result<crate::settings_backends::CommandOutput, String> {
     debug_assert!(PERSONALIZATION_BACKEND_PROGRAMS.contains(&argv[0]));
-    let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
-    attempted.push(owned.clone());
-    runner.run(&owned)
+    let owned: Vec<String> = argv
+        .iter()
+        .map(|s| bounded_field(s, MAX_PATH_LEN))
+        .collect();
+    attempted.push(owned);
+    runner.run(attempted.last().expect("just pushed"))
 }
 
 fn last_line(text: &str) -> String {
-    foundation::text::last_line_or_no_output(text)
+    if text.len() > 64 * 1024 {
+        return bounded_echo(&text[text.len() - 4096..]);
+    }
+    bounded_echo(&foundation::text::last_line_or_no_output(text))
 }
 
 /// A path safe to hand to a desktop tool: absolute, bounded, no
@@ -4644,17 +5442,31 @@ fn last_line(text: &str) -> String {
 /// the fixed AppleScript template on macOS; argv tools do not need
 /// them either, and refusing beats escaping guesswork).
 fn valid_apply_path(path: &str) -> bool {
-    (path.starts_with('/') || (path.len() > 3 && path.as_bytes()[1] == b':'))
-        && path.len() <= 1024
+    if path.len() > MAX_PATH_LEN || path.trim() != path || has_forbidden_text_char(path) {
+        return false;
+    }
+    if path.starts_with("//")
+        || path.starts_with(r"\\")
+        || path.starts_with(r"/\")
+        || path.starts_with(r"\/")
+    {
+        return false;
+    }
+    let windows_abs = path.len() >= 3
+        && path.as_bytes()[0].is_ascii_alphabetic()
+        && path.as_bytes()[1] == b':'
+        && matches!(path.as_bytes()[2], b'\\' | b'/');
+    (path.starts_with('/') || windows_abs)
         && !path
             .chars()
-            .any(|c| c.is_control() || c == '"' || c == '\\' && path.starts_with('/'))
-        && !path.contains('\n')
+            .any(|c| c == '"' || (c == '\\' && path.starts_with('/')))
 }
 
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
-        && name.len() <= 64
+        && name.len() <= MAX_NAME_BYTES
+        && name.trim() == name
+        && has_visible_alphanumeric(name)
         && !name.starts_with('-')
         && name
             .bytes()
@@ -4666,7 +5478,7 @@ fn valid_name(name: &str) -> bool {
 /// raw space/`#` in a filename would silently point elsewhere).
 pub fn file_uri(path: &str) -> String {
     let mut out = String::from("file://");
-    for b in path.bytes() {
+    for b in path.bytes().take(MAX_PATH_LEN) {
         if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'~') {
             out.push(b as char);
         } else {
@@ -4750,7 +5562,9 @@ fn gsettings_get(
     key: &str,
 ) -> Option<String> {
     match run_argv(runner, attempted, &["gsettings", "get", schema, key]) {
-        Ok(out) if out.success => Some(out.stdout.trim().trim_matches('\'').to_string()),
+        Ok(out) if out.success => {
+            (out.stdout.len() <= 4096).then(|| out.stdout.trim().trim_matches('\'').to_string())
+        }
         _ => None,
     }
 }
@@ -4829,7 +5643,10 @@ pub fn apply_theme_with(runner: Runner<'_>, os: OsKind, theme: ThemeMode) -> Exe
                 }
                 Err(e) => ExecOutcome::new(
                     ExecStatus::Unavailable,
-                    format!("no KDE/GNOME theme backend answered ({e}); host theme unchanged"),
+                    format!(
+                        "no KDE/GNOME theme backend answered ({}); host theme unchanged",
+                        bounded_echo(&e)
+                    ),
                     attempted,
                 ),
             }
@@ -4864,7 +5681,10 @@ pub fn apply_theme_with(runner: Runner<'_>, os: OsKind, theme: ThemeMode) -> Exe
                     Err(e) => {
                         return ExecOutcome::new(
                             ExecStatus::Unavailable,
-                            format!("reg unavailable: {e}; host theme unchanged"),
+                            format!(
+                                "reg unavailable: {}; host theme unchanged",
+                                bounded_echo(&e)
+                            ),
                             attempted,
                         )
                     }
@@ -4908,7 +5728,10 @@ pub fn apply_theme_with(runner: Runner<'_>, os: OsKind, theme: ThemeMode) -> Exe
                 ),
                 Err(e) => ExecOutcome::new(
                     ExecStatus::Unavailable,
-                    format!("defaults unavailable: {e}; host theme unchanged"),
+                    format!(
+                        "defaults unavailable: {}; host theme unchanged",
+                        bounded_echo(&e)
+                    ),
                     attempted,
                 ),
             }
@@ -4965,7 +5788,10 @@ pub fn apply_accent_with(runner: Runner<'_>, os: OsKind, accent: Accent) -> Exec
                 }
                 Err(e) => ExecOutcome::new(
                     ExecStatus::Unavailable,
-                    format!("gsettings accent-color unavailable ({e}); host accent unchanged"),
+                    format!(
+                        "gsettings accent-color unavailable ({}); host accent unchanged",
+                        bounded_echo(&e)
+                    ),
                     attempted,
                 ),
             }
@@ -5000,7 +5826,10 @@ pub fn apply_accent_with(runner: Runner<'_>, os: OsKind, accent: Accent) -> Exec
                 ),
                 Err(e) => ExecOutcome::new(
                     ExecStatus::Unavailable,
-                    format!("reg unavailable: {e}; host accent unchanged"),
+                    format!(
+                        "reg unavailable: {}; host accent unchanged",
+                        bounded_echo(&e)
+                    ),
                     attempted,
                 ),
             }
@@ -5024,7 +5853,7 @@ pub fn apply_accent_with(runner: Runner<'_>, os: OsKind, accent: Accent) -> Exec
                 ),
                 Err(e) => ExecOutcome::new(
                     ExecStatus::Unavailable,
-                    format!("defaults unavailable: {e}; host accent unchanged"),
+                    format!("defaults unavailable: {}; host accent unchanged", bounded_echo(&e)),
                     attempted,
                 ),
             }
@@ -5073,11 +5902,24 @@ pub fn apply_wallpaper_with(
     let mut attempted = Vec::new();
     let (path, slideshow_note) = match &wallpaper.source {
         WallpaperSource::Builtin(name) => {
+            if !BUILTIN_WALLPAPERS.contains(&name.as_str()) {
+                return ExecOutcome::new(
+                    ExecStatus::Refused,
+                    format!(
+                        "unknown built-in wallpaper {}; nothing applied",
+                        bounded_echo(name)
+                    ),
+                    attempted,
+                );
+            }
             return ExecOutcome::new(
                 ExecStatus::Applied,
-                format!("Built-in wallpaper {name} is painted by Crabby Shell itself"),
+                format!(
+                    "Built-in wallpaper {} is painted by Crabby Shell itself",
+                    bounded_echo(name)
+                ),
                 attempted,
-            )
+            );
         }
         WallpaperSource::SolidColor(color) => {
             return apply_solid_wallpaper(runner, os, *color, attempted)
@@ -5094,8 +5936,10 @@ pub fn apply_wallpaper_with(
             let mut images: Vec<String> = std::fs::read_dir(folder)
                 .map(|entries| {
                     entries
+                        .take(4096)
                         .filter_map(|e| e.ok())
                         .map(|e| e.path())
+                        .filter(|p| p.as_os_str().len() <= MAX_PATH_LEN)
                         .filter(|p| {
                             p.extension()
                                 .and_then(|x| x.to_str())
@@ -5120,7 +5964,10 @@ pub fn apply_wallpaper_with(
                 None => {
                     return ExecOutcome::new(
                         ExecStatus::Unavailable,
-                        format!("no images found in slideshow folder {folder}; nothing applied"),
+                        format!(
+                            "no images found in slideshow folder {}; nothing applied",
+                            bounded_echo(folder)
+                        ),
                         attempted,
                     )
                 }
@@ -5137,13 +5984,16 @@ pub fn apply_wallpaper_with(
     if !std::path::Path::new(&path).is_file() {
         return ExecOutcome::new(
             ExecStatus::Unavailable,
-            format!("wallpaper file {path} does not exist; nothing applied"),
+            format!(
+                "wallpaper file {} does not exist; nothing applied",
+                bounded_echo(&path)
+            ),
             attempted,
         );
     }
     match os {
         OsKind::Linux => {
-            let de = desktop.unwrap_or("").to_ascii_lowercase();
+            let de = bounded_lower(desktop.unwrap_or(""), 128).unwrap_or_default();
             let uri = file_uri(&path);
             // Ordered by detected desktop, each falling through on
             // absence/failure so a misdetected session still lands.
@@ -5249,7 +6099,10 @@ pub fn apply_wallpaper_with(
                         }
                         return ExecOutcome::new(
                             ExecStatus::Applied,
-                            format!("Wallpaper applied via {tool}: {path}{slideshow_note}"),
+                            format!(
+                                "Wallpaper applied via {tool}: {}{slideshow_note}",
+                                bounded_echo(&path)
+                            ),
                             attempted,
                         );
                     }
@@ -5259,7 +6112,10 @@ pub fn apply_wallpaper_with(
             }
             ExecOutcome::new(
                 ExecStatus::Unavailable,
-                format!("no wallpaper backend answered ({last}); host wallpaper unchanged"),
+                format!(
+                    "no wallpaper backend answered ({}); host wallpaper unchanged",
+                    bounded_echo(&last)
+                ),
                 attempted,
             )
         }
@@ -5297,7 +6153,10 @@ pub fn apply_wallpaper_with(
                     Err(e) => {
                         return ExecOutcome::new(
                             ExecStatus::Unavailable,
-                            format!("reg unavailable: {e}; host wallpaper unchanged"),
+                            format!(
+                                "reg unavailable: {}; host wallpaper unchanged",
+                                bounded_echo(&e)
+                            ),
                             attempted,
                         )
                     }
@@ -5311,7 +6170,10 @@ pub fn apply_wallpaper_with(
             );
             ExecOutcome::new(
                 ExecStatus::Applied,
-                format!("Windows wallpaper written to HKCU Desktop and refreshed: {path}{slideshow_note}"),
+                format!(
+                    "Windows wallpaper written to HKCU Desktop and refreshed: {}{slideshow_note}",
+                    bounded_echo(&path)
+                ),
                 attempted,
             )
         }
@@ -5323,7 +6185,10 @@ pub fn apply_wallpaper_with(
             match run_argv(runner, &mut attempted, &["osascript", "-e", &script]) {
                 Ok(out) if out.success => ExecOutcome::new(
                     ExecStatus::Applied,
-                    format!("macOS wallpaper set on every desktop via osascript: {path}{slideshow_note}"),
+                    format!(
+                        "macOS wallpaper set on every desktop via osascript: {}{slideshow_note}",
+                        bounded_echo(&path)
+                    ),
                     attempted,
                 ),
                 Ok(out) => ExecOutcome::new(
@@ -5333,7 +6198,10 @@ pub fn apply_wallpaper_with(
                 ),
                 Err(e) => ExecOutcome::new(
                     ExecStatus::Unavailable,
-                    format!("osascript unavailable: {e}; host wallpaper unchanged"),
+                    format!(
+                        "osascript unavailable: {}; host wallpaper unchanged",
+                        bounded_echo(&e)
+                    ),
                     attempted,
                 ),
             }
@@ -5417,7 +6285,7 @@ fn apply_solid_wallpaper(
                 ),
                 Err(e) => ExecOutcome::new(
                     ExecStatus::Unavailable,
-                    format!("reg unavailable: {e}; host background unchanged"),
+                    format!("reg unavailable: {}; host background unchanged", bounded_echo(&e)),
                     attempted,
                 ),
             }
@@ -5517,7 +6385,7 @@ pub fn apply_cursor_with(runner: Runner<'_>, os: OsKind, cursor: &CursorSettings
                     }
                     ExecOutcome::new(
                         ExecStatus::Unavailable,
-                        format!("no cursor backend answered ({e}); host cursor unchanged"),
+                        format!("no cursor backend answered ({}); host cursor unchanged", bounded_echo(&e)),
                         attempted,
                     )
                 }
@@ -5551,7 +6419,10 @@ pub fn apply_cursor_with(runner: Runner<'_>, os: OsKind, cursor: &CursorSettings
             ),
             Err(e) => ExecOutcome::new(
                 ExecStatus::Unavailable,
-                format!("reg unavailable: {e}; host cursor unchanged"),
+                format!(
+                    "reg unavailable: {}; host cursor unchanged",
+                    bounded_echo(&e)
+                ),
                 attempted,
             ),
         },
@@ -5573,7 +6444,11 @@ pub fn apply_cursor_with(runner: Runner<'_>, os: OsKind, cursor: &CursorSettings
 /// hosts refuse honestly rather than writing unverifiable keys).
 pub fn apply_font_with(runner: Runner<'_>, os: OsKind, font: &FontSettings) -> ExecOutcome {
     let mut attempted = Vec::new();
-    if !valid_name(&font.family) || !valid_name(&font.monospace_family) {
+    if !valid_name(&font.family)
+        || !valid_name(&font.monospace_family)
+        || !(80..=240).contains(&font.size_pt_x10)
+        || !(80..=200).contains(&font.text_scale_pct)
+    {
         return ExecOutcome::new(
             ExecStatus::Refused,
             "font family name has an unsafe shape; nothing applied".into(),
@@ -5619,7 +6494,7 @@ pub fn apply_font_with(runner: Runner<'_>, os: OsKind, font: &FontSettings) -> E
                 ),
                 Err(e) => ExecOutcome::new(
                     ExecStatus::Unavailable,
-                    format!("gsettings font keys unavailable ({e}); host font unchanged"),
+                    format!("gsettings font keys unavailable ({}); host font unchanged", bounded_echo(&e)),
                     attempted,
                 ),
             }
@@ -5657,13 +6532,14 @@ pub fn apply_personalization_with(
         ("font", apply_font_with(runner, os, &settings.font)),
     ];
     let applied = legs.iter().filter(|(_, o)| o.applied()).count();
-    let attempted: Vec<Vec<String>> = legs.iter().flat_map(|(_, o)| o.attempted.clone()).collect();
-    let detail = legs
-        .iter()
-        .map(|(name, o)| format!("{name}: {}", o.message))
-        .collect::<Vec<_>>()
-        .join("; ");
-    let status = if applied == legs.len() {
+    let mut attempted: Vec<Vec<String>> = Vec::new();
+    let mut details: Vec<String> = Vec::new();
+    for (name, outcome) in legs {
+        details.push(format!("{name}: {}", bounded_echo(&outcome.message)));
+        attempted.extend(outcome.attempted);
+    }
+    let detail = details.join("; ");
+    let status = if applied == 5 {
         ExecStatus::Applied
     } else if applied == 0 {
         ExecStatus::Unavailable
@@ -5672,12 +6548,233 @@ pub fn apply_personalization_with(
     };
     ExecOutcome::new(
         status,
-        format!(
-            "Personalization {applied}/{} applied — {detail}",
-            legs.len()
-        ),
+        format!("Personalization {applied}/{} applied — {detail}", 5),
         attempted,
     )
+}
+
+// Bounded Debug for every string/list-bearing public type: a forged
+// struct must not produce unbounded log output.
+impl fmt::Debug for WallpaperSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "WallpaperSource({})", bounded_echo(&self.describe()))
+    }
+}
+impl fmt::Debug for LockBackground {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "LockBackground({})", bounded_echo(&self.describe()))
+    }
+}
+impl fmt::Debug for StartIcon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "StartIcon({})", bounded_echo(&self.describe()))
+    }
+}
+impl fmt::Debug for WallpaperSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WallpaperSettings")
+            .field("source", &self.source)
+            .field("fit", &self.fit)
+            .field("slideshow_interval_secs", &self.slideshow_interval_secs)
+            .field("slideshow_shuffle", &self.slideshow_shuffle)
+            .field("background_color", &self.background_color)
+            .finish()
+    }
+}
+impl fmt::Debug for LockScreenSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LockScreenSettings")
+            .field("background", &self.background)
+            .field("show_clock", &self.show_clock)
+            .field("show_date", &self.show_date)
+            .field("show_notifications", &self.show_notifications)
+            .field("blur_pct", &self.blur_pct)
+            .field("dim_pct", &self.dim_pct)
+            .finish()
+    }
+}
+impl fmt::Debug for StartMenuSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StartMenuSettings")
+            .field("style", &self.style)
+            .field("icon", &self.icon)
+            .field("layout", &self.layout)
+            .field("show_recent_apps", &self.show_recent_apps)
+            .field("show_recommended_files", &self.show_recommended_files)
+            .finish()
+    }
+}
+impl fmt::Debug for PinnedApp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PinnedApp")
+            .field("app_id", &bounded_echo(&self.app_id))
+            .field("label", &bounded_echo(&self.label))
+            .finish()
+    }
+}
+impl fmt::Debug for TaskbarSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TaskbarSettings")
+            .field("position", &self.position)
+            .field("alignment", &self.alignment)
+            .field("auto_hide", &self.auto_hide)
+            .field("pins", &self.pins.iter().take(16).collect::<Vec<_>>())
+            .field("pins_total", &self.pins.len())
+            .finish_non_exhaustive()
+    }
+}
+impl fmt::Debug for FontSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FontSettings")
+            .field("family", &bounded_echo(&self.family))
+            .field("monospace_family", &bounded_echo(&self.monospace_family))
+            .field("size_pt_x10", &self.size_pt_x10)
+            .field("weight", &self.weight)
+            .field("text_scale_pct", &self.text_scale_pct)
+            .field("ui_scale_pct", &self.ui_scale_pct)
+            .finish()
+    }
+}
+impl fmt::Debug for CursorSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CursorSettings")
+            .field("theme", &bounded_echo(&self.theme))
+            .field("size_px", &self.size_px)
+            .field("color", &self.color)
+            .finish()
+    }
+}
+impl fmt::Debug for AppThemeOverride {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppThemeOverride")
+            .field("app_id", &bounded_echo(&self.app_id))
+            .field("theme", &self.theme)
+            .field("accent", &self.accent)
+            .finish()
+    }
+}
+impl fmt::Debug for PersonalizationSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersonalizationSettings")
+            .field("theme", &self.theme)
+            .field("accent", &self.accent)
+            .field("wallpaper", &self.wallpaper)
+            .field("start", &self.start)
+            .field("taskbar", &self.taskbar)
+            .field("font", &self.font)
+            .field("cursor", &self.cursor)
+            .field("lock_screen", &self.lock_screen)
+            .field("color_filter", &self.color_filter)
+            .field("effects", &self.effects)
+            .field(
+                "app_overrides",
+                &self.app_overrides.iter().take(16).collect::<Vec<_>>(),
+            )
+            .field("app_overrides_total", &self.app_overrides.len())
+            .finish()
+    }
+}
+impl fmt::Debug for EnvironmentSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvironmentSnapshot")
+            .field("os", &self.os)
+            .field("desktop", &self.desktop.as_deref().map(bounded_echo))
+            .field(
+                "session_type",
+                &self.session_type.as_deref().map(bounded_echo),
+            )
+            .field("system_preference", &self.system_preference)
+            .field("preference_source", &bounded_echo(&self.preference_source))
+            .field("gtk_theme", &self.gtk_theme.as_deref().map(bounded_echo))
+            .field(
+                "cursor_theme_env",
+                &self.cursor_theme_env.as_deref().map(bounded_echo),
+            )
+            .field("cursor_size_env", &self.cursor_size_env)
+            .finish()
+    }
+}
+impl fmt::Debug for ApplyPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApplyPlan")
+            .field("applied", &self.applied)
+            .field("mechanism", &bounded_echo(&self.mechanism))
+            .field("status_line", &bounded_echo(&self.status_line))
+            .finish()
+    }
+}
+impl fmt::Debug for RowKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RowKind::Info(v) => f.debug_tuple("Info").field(&bounded_echo(v)).finish(),
+            RowKind::Toggle { on } => f.debug_struct("Toggle").field("on", on).finish(),
+            RowKind::Choice { options, selected } => f
+                .debug_struct("Choice")
+                .field(
+                    "options",
+                    &options
+                        .iter()
+                        .take(16)
+                        .map(|o| bounded_echo(o))
+                        .collect::<Vec<_>>(),
+                )
+                .field("options_total", &options.len())
+                .field("selected", selected)
+                .finish(),
+            RowKind::Stepper { label, frac } => f
+                .debug_struct("Stepper")
+                .field("label", &bounded_echo(label))
+                .field("frac", frac)
+                .finish(),
+            RowKind::Swatch { color, detail } => f
+                .debug_struct("Swatch")
+                .field("color", color)
+                .field("detail", &bounded_echo(detail))
+                .finish(),
+        }
+    }
+}
+impl fmt::Debug for Row {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Row")
+            .field("id", &self.id)
+            .field("label", &bounded_echo(&self.label))
+            .field("desc", &bounded_echo(&self.desc))
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+impl fmt::Debug for PersonalizationAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PersonalizationAction({})",
+            bounded_echo(&self.describe())
+        )
+    }
+}
+impl fmt::Debug for ExecOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExecOutcome")
+            .field("status", &self.status)
+            .field("message", &bounded_echo(&self.message))
+            .field(
+                "attempted",
+                &self
+                    .attempted
+                    .iter()
+                    .take(16)
+                    .map(|argv| {
+                        argv.iter()
+                            .take(16)
+                            .map(|a| bounded_echo(a))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .field("attempted_total", &self.attempted.len())
+            .finish()
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -7119,16 +8216,448 @@ mod chief1111_tests {
             })
             .collect();
         let errors = s.validate();
+        // Bounded judgement: over-cap lists refuse from the cap
+        // without scanning or reporting every forged duplicate.
+        assert!(errors.len() <= MAX_VALIDATION_ERRORS);
+        assert!(errors.iter().any(|e| e.code == "too_many_pins"));
+        assert!(errors.iter().any(|e| e.code == "too_many_overrides"));
+    }
+}
+
+#[cfg(test)]
+mod personalization_bounded_tests {
+    use super::*;
+
+    #[test]
+    fn settings_personalization_invisible_identity_config_audit_floods_benign_pins() {
+        // Invisible/punctuation/combining-only identities refuse;
+        // benign combining-accent and internal-space twins stand.
+        for bad in ["\u{115f}", "\u{3164}", "---", "\u{0301}", " Inter"] {
+            let mut s = PersonalizationSettings::default();
+            s.font.family = bad.into();
+            assert!(!s.validate().is_empty(), "font {bad:?} validated");
+        }
+        let mut s = PersonalizationSettings::default();
+        s.font.family = "Cafe\u{0301} Sans".into();
+        s.taskbar.pin("org.example.Files", "Files; Home=Main");
+        assert!(s.validate().is_empty(), "{:?}", s.validate());
+        let pairs = s.to_key_values();
+        let back =
+            PersonalizationSettings::from_key_values(pairs.iter().map(|(k, v)| (*k, v.as_str())));
+        assert_eq!(back, s, "delimiter label must round-trip exact");
+
+        // Folded config keys collide first-wins; invalid restrictive
+        // values fail closed for privacy/motion.
+        let folded = PersonalizationSettings::from_key_values([
+            ("personalization-lock-screen-show-notifications", "false"),
+            ("personalization.lock_screen.show_notifications", "true"),
+            ("personalization.effects.reduce_motion", "junk"),
+        ]);
+        assert!(!folded.lock_screen.show_notifications);
+        assert!(folded.effects.reduce_motion);
+        assert!(!folded.effects.animations);
+        assert!(!folded.start.show_recent_apps);
+
+        // Flood parses/validation/Debug/rows/export stay bounded.
+        let flood = "x".repeat(200_000);
+        assert!(ThemeMode::parse(&flood).is_none());
+        assert!(Rgb::parse_hex(&flood).is_none());
+        let mut forged = PersonalizationSettings::default();
+        forged.font.family = flood.clone();
+        forged.taskbar.pins = (0..5000)
+            .map(|i| PinnedApp {
+                app_id: format!("app{i}"),
+                label: flood.clone(),
+            })
+            .collect();
+        forged.app_overrides = (0..5000)
+            .map(|i| AppThemeOverride {
+                app_id: format!("app{i}"),
+                theme: Some(ThemeMode::Dark),
+                accent: None,
+            })
+            .collect();
+        assert!(forged.validate().len() <= MAX_VALIDATION_ERRORS);
+        assert!(format!("{forged:?}").len() < 8192);
+        let env = EnvironmentSnapshot {
+            os: OsKind::Linux,
+            desktop: Some(flood.clone()),
+            session_type: Some(flood.clone()),
+            system_preference: None,
+            preference_source: flood.clone(),
+            gtk_theme: None,
+            cursor_theme_env: None,
+            cursor_size_env: None,
+        };
+        assert!(rows(&forged, &env).iter().all(|r| r.desc.len() < 1024));
+        assert!(export_theme_json(&forged).len() < 64 * 1024);
+        assert!(
+            import_theme_json("{\"theme\":\"dark\",\"theme\":\"light\"}").is_err(),
+            "duplicate JSON keys must refuse"
+        );
+
+        // Agent transition refuses over-cap current/payload before
+        // clone; reset repair still applies; audit stays bounded.
+        let mut store = PersonalizationStore::new(forged);
+        let action = PersonalizationAction::SetTheme {
+            theme: ThemeMode::Light,
+        };
+        assert!(store
+            .apply_agent(&action, &[AgentPermission::ModifyAppearance], &flood, 1,)
+            .is_err());
+        assert!(store.audit.last().unwrap().actor.len() < 256);
+        assert!(store
+            .apply_agent(
+                &PersonalizationAction::ResetSection {
+                    section: Section::All
+                },
+                &[AgentPermission::ResetPersonalization],
+                "agent",
+                2,
+            )
+            .is_ok());
+        assert_eq!(store.settings, PersonalizationSettings::default());
+        assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
+    }
+}
+
+#[cfg(test)]
+mod personalization2_tests {
+    use super::*;
+
+    #[test]
+    fn settings_personalization2_cap_floods_wrongtyped_benign_pins() {
+        // One cap judgement: the 64th override resolves, and a
+        // flooded 64th is over cap before any agent clone.
+        let mut s = PersonalizationSettings::default();
+        s.app_overrides = (0..MAX_APP_OVERRIDES - 1)
+            .map(|i| AppThemeOverride {
+                app_id: format!("org.example.App{i}"),
+                theme: Some(ThemeMode::Light),
+                accent: None,
+            })
+            .collect();
+        s.app_overrides.push(AppThemeOverride {
+            app_id: "org.example.Target".into(),
+            theme: Some(ThemeMode::Dark),
+            accent: Some(Accent::Preset(AccentPreset::Teal)),
+        });
+        assert_eq!(s.app_overrides.len(), MAX_APP_OVERRIDES);
         assert_eq!(
-            errors.iter().filter(|e| e.code == "duplicate_pin").count(),
-            4990
+            s.effective_for_app("org.example.Target"),
+            (ThemeMode::Dark, Accent::Preset(AccentPreset::Teal))
+        );
+        assert!(!settings_over_cap(&s));
+        s.app_overrides[MAX_APP_OVERRIDES - 1].app_id = "x".repeat(1_000_000);
+        assert!(settings_over_cap(&s), "flooded 64th override not over cap");
+        let mut store = PersonalizationStore::new(s);
+        assert!(store
+            .apply_agent(
+                &PersonalizationAction::SetTheme {
+                    theme: ThemeMode::Light
+                },
+                &[AgentPermission::ModifyAppearance],
+                "agent",
+                1,
+            )
+            .is_err());
+
+        // Bounded get/remove sinks; benign twins exact.
+        let flood = "x".repeat(5000);
+        let mut forged = PersonalizationSettings::default();
+        forged.taskbar.pins = (0..2000)
+            .map(|_| PinnedApp {
+                app_id: flood.clone(),
+                label: "App".into(),
+            })
+            .collect();
+        forged.app_overrides = (0..2000)
+            .map(|_| AppThemeOverride {
+                app_id: flood.clone(),
+                theme: Some(ThemeMode::Dark),
+                accent: None,
+            })
+            .collect();
+        let mut store = PersonalizationStore::new(forged);
+        let read = [AgentPermission::ReadPersonalization];
+        for key in ["taskbar.pins", "app_overrides"] {
+            let value = store.agent_get(key, &read, "agent", 2).unwrap();
+            assert!(
+                value.len() < 16 * 1024,
+                "{key} get unbounded: {}",
+                value.len()
+            );
+        }
+        assert!(!store.settings.taskbar.unpin("org.example.Files"));
+        assert_eq!(store.settings.taskbar.pins.len(), 2000);
+        assert!(!store.settings.remove_app_override("org.example.Files"));
+        assert_eq!(store.settings.app_overrides.len(), 2000);
+
+        let mut benign = PersonalizationSettings::default();
+        benign.taskbar.pin("org.example.Files", "Files");
+        benign.set_app_override("org.example.Files", Some(ThemeMode::Dark), None);
+        let mut store = PersonalizationStore::new(benign);
+        assert_eq!(
+            store.agent_get("taskbar.pins", &read, "agent", 3).unwrap(),
+            "org.example.Files"
         );
         assert_eq!(
-            errors
+            store.agent_get("app_overrides", &read, "agent", 4).unwrap(),
+            "org.example.Files"
+        );
+        assert!(store.settings.taskbar.unpin("org.example.Files"));
+        assert!(store.settings.remove_app_override("org.example.Files"));
+
+        // Wrong-typed restrictive JSON booleans refuse like the
+        // config path; exact-boolean twins apply.
+        for json in [
+            "{\"start\":{\"show_recent_apps\":\"false\"}}",
+            "{\"start\":{\"show_recent_apps\":0}}",
+            "{\"start\":{\"show_recommended_files\":null}}",
+            "{\"lock_screen\":{\"show_notifications\":\"false\"}}",
+            "{\"effects\":{\"animations\":0}}",
+            "{\"effects\":{\"reduce_motion\":\"true\"}}",
+            "{\"effects\":{\"reduce_motion\":null}}",
+        ] {
+            assert!(
+                import_theme_json(json).is_err(),
+                "wrong-typed {json} imported"
+            );
+        }
+        let exact = import_theme_json(
+            "{\"start\":{\"show_recent_apps\":false,\"show_recommended_files\":true},\
+             \"lock_screen\":{\"show_notifications\":true},\
+             \"effects\":{\"animations\":false,\"reduce_motion\":true}}",
+        )
+        .unwrap();
+        assert!(!exact.start.show_recent_apps);
+        assert!(exact.start.show_recommended_files);
+        assert!(exact.lock_screen.show_notifications);
+        assert!(!exact.effects.animations);
+        assert!(exact.effects.reduce_motion);
+
+        // Config identity ignores dropped material and total
+        // length: unknown long/flooded keys are inert, a
+        // separator/invisible-flooded restrictive key applies,
+        // and its exact twin agrees.
+        let unknown_long = format!("unknown{}", "x".repeat(10_000));
+        let unknown_flooded = format!("{}unknown", "-".repeat(5000));
+        for key in [&unknown_long, &unknown_flooded] {
+            let s = PersonalizationSettings::from_key_values([(key.as_str(), "false")]);
+            assert_eq!(
+                s,
+                PersonalizationSettings::default(),
+                "unknown key not inert"
+            );
+        }
+        let flooded_key = format!(
+            "personalization{}start{}show_recent_apps",
+            "-".repeat(5000),
+            "\u{200b}".repeat(5000)
+        );
+        let flooded = PersonalizationSettings::from_key_values([(flooded_key.as_str(), "false")]);
+        assert!(!flooded.start.show_recent_apps);
+        assert!(flooded.effects.animations, "flooded key blanket-downgraded");
+        assert!(!flooded.effects.reduce_motion);
+        let exact = PersonalizationSettings::from_key_values([(
+            "personalization.start.show_recent_apps",
+            "false",
+        )]);
+        assert_eq!(flooded, exact);
+        assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
+    }
+}
+
+#[cfg(test)]
+mod personalization3_tests {
+    use super::*;
+
+    #[test]
+    fn settings_personalization3_bounded_wrongtyped_benign_pins() {
+        // Config-key identity work is bounded by byte length:
+        // dropped-character floods at several magnitudes are
+        // ignored without scanning, unknown and inert with no
+        // restrictive downgrade.
+        for flood in [
+            "-".repeat(100_000),
+            "-".repeat(2_000_000),
+            "\u{200b}".repeat(1_000_000),
+            format!("{}unknown", "_".repeat(500_000)),
+        ] {
+            let s = PersonalizationSettings::from_key_values([(flood.as_str(), "false")]);
+            assert_eq!(
+                s,
+                PersonalizationSettings::default(),
+                "dropped flood not inert"
+            );
+        }
+        // A flooded restrictive spelling within the bound still
+        // folds to itself and applies exactly like its exact
+        // twin, with no blanket downgrade.
+        let flooded_key = format!(
+            "{}personalization.start.show_recent_apps",
+            "-".repeat(20_000)
+        );
+        assert!(flooded_key.len() <= MAX_CONFIG_KEY_BYTES);
+        let flooded = PersonalizationSettings::from_key_values([(flooded_key.as_str(), "false")]);
+        let exact = PersonalizationSettings::from_key_values([(
+            "personalization.start.show_recent_apps",
+            "false",
+        )]);
+        assert_eq!(flooded, exact);
+        assert!(flooded.effects.animations);
+        assert!(!flooded.effects.reduce_motion);
+        // Disclosed boundary: a spelling beyond the bound is
+        // ignored whole (inert, no downgrade), prefix, middle,
+        // or suffix flood alike.
+        for key in [
+            format!(
+                "{}personalization.start.show_recent_apps",
+                "-".repeat(100_000)
+            ),
+            format!(
+                "personalization{}start.show_recent_apps",
+                "\u{200b}".repeat(100_000)
+            ),
+            format!(
+                "personalization.start.show_recent_apps{}",
+                "-".repeat(100_000)
+            ),
+        ] {
+            let s = PersonalizationSettings::from_key_values([(key.as_str(), "false")]);
+            assert_eq!(
+                s,
+                PersonalizationSettings::default(),
+                "over-bound key not inert"
+            );
+        }
+
+        // Validate judges duplicate identity only over bounded
+        // material: at-cap multi-MB pin/override ids are refused
+        // by length alone, never hashed whole, and identical
+        // over-cap ids earn no duplicate error.
+        let huge = "x".repeat(1_000_000);
+        let mut forged = PersonalizationSettings::default();
+        forged.taskbar.pins = (0..MAX_PINS)
+            .map(|_| PinnedApp {
+                app_id: huge.clone(),
+                label: "App".into(),
+            })
+            .collect();
+        forged.app_overrides = (0..MAX_APP_OVERRIDES)
+            .map(|_| AppThemeOverride {
+                app_id: huge.clone(),
+                theme: Some(ThemeMode::Dark),
+                accent: None,
+            })
+            .collect();
+        let errors = forged.validate();
+        assert!(errors.len() <= MAX_VALIDATION_ERRORS);
+        assert!(errors.iter().any(|e| e.code == "invalid_app_id"));
+        assert!(
+            !errors
                 .iter()
-                .filter(|e| e.code == "duplicate_override")
-                .count(),
-            4990
+                .any(|e| e.code == "duplicate_pin" || e.code == "duplicate_override"),
+            "over-cap ids hashed for duplicates"
         );
+        // Benign duplicate twins are still flagged.
+        let mut benign = PersonalizationSettings::default();
+        benign.taskbar.pins = vec![
+            PinnedApp {
+                app_id: "org.example.Files".into(),
+                label: "Files".into(),
+            },
+            PinnedApp {
+                app_id: "org.example.Files".into(),
+                label: "Files again".into(),
+            },
+        ];
+        benign.app_overrides = vec![
+            AppThemeOverride {
+                app_id: "org.example.Files".into(),
+                theme: Some(ThemeMode::Dark),
+                accent: None,
+            },
+            AppThemeOverride {
+                app_id: "org.example.Files".into(),
+                theme: Some(ThemeMode::Light),
+                accent: None,
+            },
+        ];
+        let errors = benign.validate();
+        assert!(errors.iter().any(|e| e.code == "duplicate_pin"));
+        assert!(errors.iter().any(|e| e.code == "duplicate_override"));
+
+        // Present known JSON sections/fields of the wrong type
+        // refuse instead of importing permissive defaults.
+        for section in [
+            "wallpaper",
+            "start",
+            "taskbar",
+            "font",
+            "cursor",
+            "lock_screen",
+            "color_filter",
+            "effects",
+        ] {
+            for value in ["\"x\"", "0", "null", "[]", "true"] {
+                let json = format!("{{\"{section}\":{value}}}");
+                assert!(
+                    import_theme_json(&json).is_err(),
+                    "wrong-typed section {json} imported"
+                );
+            }
+        }
+        for json in [
+            "{\"start\":{\"icon\":\"crab\"}}",
+            "{\"lock_screen\":{\"background\":0}}",
+            "{\"taskbar\":{\"auto_hide_delay_ms\":null}}",
+            "{\"taskbar\":{\"thickness_px\":\"48\"}}",
+            "{\"font\":{\"family\":0}}",
+            "{\"font\":{\"monospace_family\":null}}",
+            "{\"font\":{\"size_pt_x10\":\"120\"}}",
+            "{\"font\":{\"text_scale_pct\":[]}}",
+            "{\"font\":{\"ui_scale_pct\":true}}",
+            "{\"cursor\":{\"theme\":0}}",
+            "{\"cursor\":{\"size_px\":\"24\"}}",
+            "{\"lock_screen\":{\"blur_pct\":\"10\"}}",
+            "{\"lock_screen\":{\"dim_pct\":null}}",
+            "{\"color_filter\":{\"intensity_pct\":\"50\"}}",
+            "{\"effects\":{\"opacity_pct\":null}}",
+        ] {
+            assert!(
+                import_theme_json(json).is_err(),
+                "wrong-typed field {json} imported"
+            );
+        }
+        // Exact-typed section/field twins apply.
+        let exact = import_theme_json(
+            "{\"start\":{\"show_recent_apps\":false},\
+             \"taskbar\":{\"auto_hide_delay_ms\":250,\"thickness_px\":48},\
+             \"font\":{\"family\":\"Noto Sans\",\"size_pt_x10\":120,\
+             \"text_scale_pct\":110,\"ui_scale_pct\":100},\
+             \"cursor\":{\"theme\":\"crab\",\"size_px\":24},\
+             \"lock_screen\":{\"blur_pct\":10,\"dim_pct\":20,\
+             \"show_notifications\":false},\
+             \"color_filter\":{\"intensity_pct\":50},\
+             \"effects\":{\"opacity_pct\":90,\"animations\":false,\
+             \"reduce_motion\":true}}",
+        )
+        .unwrap();
+        assert!(!exact.start.show_recent_apps);
+        assert_eq!(exact.taskbar.auto_hide_delay_ms, 250);
+        assert_eq!(exact.taskbar.thickness_px, 48);
+        assert_eq!(exact.font.family, "Noto Sans");
+        assert_eq!(exact.font.size_pt_x10, 120);
+        assert_eq!(exact.cursor.theme, "crab");
+        assert_eq!(exact.cursor.size_px, 24);
+        assert_eq!(exact.lock_screen.blur_pct, 10);
+        assert_eq!(exact.lock_screen.dim_pct, 20);
+        assert!(!exact.lock_screen.show_notifications);
+        assert_eq!(exact.color_filter.intensity_pct, 50);
+        assert_eq!(exact.effects.opacity_pct, 90);
+        assert!(!exact.effects.animations);
+        assert!(exact.effects.reduce_motion);
+        assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
     }
 }
