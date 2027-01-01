@@ -63,7 +63,13 @@ impl Rgb {
 
     /// Parse `#rgb`, `rgb`, `#rrggbb`, or `rrggbb` (case-insensitive).
     pub fn parse_hex(text: &str) -> Option<Rgb> {
-        let hex = text.trim().strip_prefix('#').unwrap_or(text.trim());
+        // Length judged before trimming so a padding flood is
+        // refused from the byte length, not scanned.
+        if text.len() > 7 + 128 {
+            return None;
+        }
+        let t = text.trim();
+        let hex = t.strip_prefix('#').unwrap_or(t);
         let digit = |c: u8| -> Option<u8> {
             match c {
                 b'0'..=b'9' => Some(c - b'0'),
@@ -221,19 +227,33 @@ pub const TESTING_BACKLOG_OWED: &str =
 /// audit detail: at most 32 chars verbatim, plus its true length so
 /// distinct inputs stay distinguishable without unbounded output.
 pub fn bounded_echo(text: &str) -> String {
-    let total = text.chars().count();
+    // Judged from a bounded prefix only: whether a 33rd char
+    // exists, never a whole-flood char count. The byte length
+    // is O(1) and keeps distinct floods distinguishable.
+    let mut chars = text.chars();
     let mut head = String::new();
-    for c in text.chars().take(32) {
+    for c in chars.by_ref().take(32) {
         if c.is_control() || is_invisible_char(c) {
             head.push_str(&format!("\\u{{{:04x}}}", c as u32));
         } else {
             head.push(c);
         }
     }
-    if total <= 32 {
+    if chars.next().is_none() {
         head
     } else {
-        format!("{head}...({total} chars)")
+        format!("{head}...(>32 chars, {} bytes)", text.len())
+    }
+}
+
+/// Char count for a label, judged only to `cap + 1` so a flood
+/// string is never scanned to its end for a summary/debug line.
+fn bounded_char_count(text: &str, cap: usize) -> String {
+    let n = text.chars().take(cap + 1).count();
+    if n > cap {
+        format!(">{cap}")
+    } else {
+        n.to_string()
     }
 }
 
@@ -324,6 +344,13 @@ fn char_count_over(text: &str, cap: usize) -> bool {
 /// is judged before any allocation, so a flood value is refused
 /// without being copied.
 fn bounded_lower(text: &str, max_len: usize) -> Option<String> {
+    // Total length judged before trimming: a whitespace flood
+    // either side of a valid spelling is refused from the O(1)
+    // byte length, never scanned end to end. Ordinary padding
+    // (up to 64 bytes a side) still parses exact.
+    if text.len() > max_len + 128 {
+        return None;
+    }
     let t = text.trim();
     if t.len() > max_len {
         return None;
@@ -334,13 +361,69 @@ fn bounded_lower(text: &str, max_len: usize) -> Option<String> {
 /// Bound a string for `Debug` output the same way summaries bound
 /// it, so a forged struct cannot produce unbounded log output.
 fn debug_bounded(text: &str) -> String {
-    let total = text.chars().count();
-    let head: String = text.chars().take(64).collect();
-    let head = bounded_echo(&head);
-    if total > 64 {
-        format!("{head}...({total} chars)")
+    bounded_echo(text)
+}
+
+/// Whether a stored identity/phrase is invalid, judged from a
+/// bounded prefix: over-cap is refused before any forbidden /
+/// padding / visible-material scan, so a flood identity costs
+/// cap+1 chars of work however long it is.
+fn identity_invalid(text: &str, cap: usize) -> bool {
+    if char_count_over(text, cap) {
+        return true;
+    }
+    // At most `cap` chars remain; scanning them is bounded.
+    has_forbidden_text_char(text)
+        || (!text.is_empty() && (text.trim() != text || !has_visible_alphanumeric(text)))
+}
+
+/// Whether a required identity is missing, without trimming a
+/// flood: an over-cap spelling is invalid (reported as such),
+/// not additionally scanned for whitespace-only material.
+fn identity_missing(text: &str, cap: usize) -> bool {
+    text.is_empty() || (!char_count_over(text, cap) && text.trim().is_empty())
+}
+
+/// Repair a stored identity/phrase from a bounded raw prefix:
+/// control/invisible material is dropped, at most `cap` chars
+/// are kept, and a result with no visible alphanumeric
+/// material (punctuation/combining/invisible-only, or material
+/// buried past the bounded prefix behind a flood) repairs to
+/// empty rather than surviving as a spelling validate()
+/// refuses. Benign combining-accent and internal-space twins
+/// stand exact.
+fn repair_identity(text: &str, cap: usize) -> String {
+    let mut out = String::new();
+    let mut kept = 0usize;
+    for c in text.chars().take(cap * 4) {
+        if c.is_control() || is_invisible_char(c) {
+            continue;
+        }
+        out.push(c);
+        kept += 1;
+        if kept >= cap {
+            break;
+        }
+    }
+    let out = out.trim().to_string();
+    if has_visible_alphanumeric(&out) {
+        out
     } else {
-        head
+        String::new()
+    }
+}
+
+/// Repair a language tag without trimming/cloning a flood:
+/// total length judged first, ordinary padding still repairs.
+fn repair_language(text: &str) -> String {
+    if text.len() > MAX_LANGUAGE_TAG_BYTES + 128 {
+        return "en".into();
+    }
+    let t = text.trim();
+    if is_language_tag(t) {
+        t.to_string()
+    } else {
+        "en".into()
     }
 }
 
@@ -1214,6 +1297,13 @@ impl AgentAccessSettings {
         {
             return Permission::Deny;
         }
+        // The background/timeout combination validate() refuses
+        // (background sessions capped at 120 minutes) denies at
+        // enforcement too: a forged struct must not allow what
+        // validation rejects, whatever grant it carries.
+        if self.allow_background_actions && self.session_timeout_minutes > 120 {
+            return Permission::Deny;
+        }
         let requested = self
             .grants
             .iter()
@@ -1486,7 +1576,7 @@ impl AccessibilitySettings {
         );
 
         let n = &v.narrator;
-        if n.enabled && n.voice_id.trim().is_empty() {
+        if n.enabled && identity_missing(&n.voice_id, MAX_VOICE_ID_CHARS) {
             err(
                 errors,
                 "accessibility.vision.narrator.voice_id",
@@ -1494,11 +1584,7 @@ impl AccessibilitySettings {
                 "narrator is enabled but no voice is selected".into(),
             );
         }
-        if char_count_over(&n.voice_id, MAX_VOICE_ID_CHARS)
-            || has_forbidden_text_char(&n.voice_id)
-            || (!n.voice_id.is_empty()
-                && (n.voice_id.trim() != n.voice_id || !has_visible_alphanumeric(&n.voice_id)))
-        {
+        if identity_invalid(&n.voice_id, MAX_VOICE_ID_CHARS) {
             err(
                 errors,
                 "accessibility.vision.narrator.voice_id",
@@ -1721,7 +1807,10 @@ impl AccessibilitySettings {
             "accessibility.mobility.voice_control.language",
             &voice.language,
         );
-        if voice.enabled && voice.require_wake_phrase && voice.wake_phrase.trim().is_empty() {
+        if voice.enabled
+            && voice.require_wake_phrase
+            && identity_missing(&voice.wake_phrase, MAX_WAKE_PHRASE_CHARS)
+        {
             err(
                 errors,
                 "accessibility.mobility.voice_control.wake_phrase",
@@ -1737,12 +1826,7 @@ impl AccessibilitySettings {
                 "destructive voice commands must require confirmation".into(),
             );
         }
-        if char_count_over(&voice.wake_phrase, MAX_WAKE_PHRASE_CHARS)
-            || has_forbidden_text_char(&voice.wake_phrase)
-            || (!voice.wake_phrase.is_empty()
-                && (voice.wake_phrase.trim() != voice.wake_phrase
-                    || !has_visible_alphanumeric(&voice.wake_phrase)))
-        {
+        if identity_invalid(&voice.wake_phrase, MAX_WAKE_PHRASE_CHARS) {
             err(
                 errors,
                 "accessibility.mobility.voice_control.wake_phrase",
@@ -1839,7 +1923,15 @@ impl AccessibilitySettings {
             );
         }
         let mut seen: Vec<AgentAction> = Vec::new();
-        for grant in &agent.grants {
+        // An over-cap list already fails validation above; the
+        // per-grant loop never scans a forged flood to add
+        // duplicate/cap errors validation cannot use.
+        let grants_to_check: &[AgentGrant] = if agent.grants.len() > MAX_GRANTS {
+            &[]
+        } else {
+            &agent.grants
+        };
+        for grant in grants_to_check {
             if seen.contains(&grant.action) {
                 if errors.len() < MAX_VALIDATION_ERRORS {
                     err(
@@ -1987,25 +2079,21 @@ impl AccessibilitySettings {
         v.magnifier.zoom_pct = snap(v.magnifier.zoom_pct as i64, 100, 1600, 25) as u16;
         v.magnifier.lens_width_pct = snap(v.magnifier.lens_width_pct as i64, 10, 90, 5) as u8;
         v.magnifier.lens_height_pct = snap(v.magnifier.lens_height_pct as i64, 10, 90, 5) as u8;
-        v.narrator.voice_id = v
-            .narrator
-            .voice_id
-            .trim()
-            .chars()
-            .filter(|c| !c.is_control() && !is_invisible_char(*c))
-            .take(MAX_VOICE_ID_CHARS)
-            .collect();
+        v.narrator.voice_id = repair_identity(&v.narrator.voice_id, MAX_VOICE_ID_CHARS);
+        if v.narrator.voice_id.is_empty() {
+            // Documented default: a refused-identity spelling
+            // (punctuation/combining/invisible-only) repairs to
+            // the default voice, so normalized output validates
+            // and round-trips for every such spelling.
+            v.narrator.voice_id = "default".into();
+        }
         v.narrator.rate_wpm = snap(v.narrator.rate_wpm as i64, 80, 450, 10) as u16;
         v.narrator.pitch_pct = snap(v.narrator.pitch_pct as i64, 50, 200, 5) as u16;
         v.narrator.volume_pct = snap(v.narrator.volume_pct as i64, 0, 100, 5) as u8;
         v.color_filter.intensity_pct = snap(v.color_filter.intensity_pct as i64, 0, 100, 5) as u8;
 
         let h = &mut self.hearing;
-        h.captions.language = if is_language_tag(h.captions.language.trim()) {
-            h.captions.language.trim().to_string()
-        } else {
-            "en".into()
-        };
+        h.captions.language = repair_language(&h.captions.language);
         h.captions.font_scale_pct = snap(h.captions.font_scale_pct as i64, 75, 300, 25) as u16;
         h.captions.background_opacity_pct =
             snap(h.captions.background_opacity_pct as i64, 0, 100, 5) as u8;
@@ -2032,19 +2120,20 @@ impl AccessibilitySettings {
             snap(m.mouse_keys.max_speed_px_per_sec as i64, 10, 5000, 50) as u32;
         m.mouse_keys.acceleration_ms =
             snap(m.mouse_keys.acceleration_ms as i64, 0, 5000, 100) as u32;
-        m.voice_control.language = if is_language_tag(m.voice_control.language.trim()) {
-            m.voice_control.language.trim().to_string()
-        } else {
-            "en".into()
-        };
-        m.voice_control.wake_phrase = m
-            .voice_control
-            .wake_phrase
-            .trim()
-            .chars()
-            .filter(|c| !c.is_control() && !is_invisible_char(*c))
-            .take(MAX_WAKE_PHRASE_CHARS)
-            .collect();
+        m.voice_control.language = repair_language(&m.voice_control.language);
+        m.voice_control.wake_phrase =
+            repair_identity(&m.voice_control.wake_phrase, MAX_WAKE_PHRASE_CHARS);
+        if m.voice_control.enabled
+            && m.voice_control.require_wake_phrase
+            && m.voice_control.wake_phrase.is_empty()
+        {
+            // Keep the requirement live with a documented
+            // default phrase rather than clearing it (which
+            // would make voice commands easier to trigger) or
+            // leaving a required-but-empty phrase validate()
+            // refuses.
+            m.voice_control.wake_phrase = "hey crabby".into();
+        }
         if m.voice_control.allow_destructive_commands {
             m.voice_control.confirm_destructive_commands = true;
         }
@@ -2055,12 +2144,24 @@ impl AccessibilitySettings {
         let agent = &mut self.agent;
         agent.session_timeout_minutes =
             snap(agent.session_timeout_minutes as i64, 1, 480, 5) as u16;
+        if agent.allow_background_actions && agent.session_timeout_minutes > 120 {
+            // Repair the combination validate() refuses in the
+            // restrictive direction: background sessions cap
+            // at 120 minutes.
+            agent.session_timeout_minutes = 120;
+        }
         if agent.enabled {
             agent.audit.enabled = true;
         }
         agent.audit.retention_days = snap(agent.audit.retention_days as i64, 1, 365, 5) as u16;
         agent.audit.max_entries = agent.audit.max_entries.clamp(100, 1_000_000);
         let mut grants: Vec<AgentGrant> = Vec::new();
+        // An over-cap forged list repairs by dropping grants
+        // whole, never by scanning a flood for a permissive
+        // entry or collapsing duplicates end to end.
+        if agent.grants.len() > MAX_GRANTS {
+            agent.grants.clear();
+        }
         for mut grant in agent.grants.drain(..) {
             if grant.action == AgentAction::ChangeAgentPermissions {
                 continue;
@@ -2182,7 +2283,10 @@ impl fmt::Debug for VoiceControlSettings {
             .field("require_wake_phrase", &self.require_wake_phrase)
             .field(
                 "wake_phrase",
-                &format!("<redacted: {} chars>", self.wake_phrase.chars().count()),
+                &format!(
+                    "<redacted: {} chars>",
+                    bounded_char_count(&self.wake_phrase, MAX_WAKE_PHRASE_CHARS)
+                ),
             )
             .field(
                 "allow_destructive_commands",
@@ -2286,6 +2390,11 @@ macro_rules! validated_number {
             /// ASCII digits only (a leading `-` only for signed
             /// types), at most 10 digits, no `+`, `.`, or exponent.
             pub fn parse(text: &str) -> Option<Self> {
+                // Length judged before trimming: a padding
+                // flood refuses from the byte length.
+                if text.len() > 11 + 128 {
+                    return None;
+                }
                 let t = text.trim();
                 if t.is_empty() || t.len() > 11 {
                     return None;
@@ -2609,7 +2718,10 @@ impl Transition {
             Transition::SetMagnifierZoom(v) => format!("magnifier_zoom={v}%"),
             Transition::SetNarratorVoice(v) => format!("narrator_voice={:?}", bounded_echo(v)),
             Transition::SetWakePhrase(v) => {
-                format!("wake_phrase set ({} chars)", v.chars().count())
+                format!(
+                    "wake_phrase set ({} chars)",
+                    bounded_char_count(v, MAX_WAKE_PHRASE_CHARS)
+                )
             }
             Transition::SetCaptionLanguage(v) | Transition::SetVoiceLanguage(v) => {
                 format!("language={:?}", bounded_echo(v))
@@ -3343,7 +3455,14 @@ impl AccessibilitySettings {
         // capped at MAX_GRANTS: a forged grants vec cannot make
         // serialization unbounded or emit duplicate keys.
         let mut grants: Vec<AgentGrant> = Vec::new();
-        for g in &a.grants {
+        // An over-cap forged list serializes no grants rather
+        // than scanning a flood to deduplicate it.
+        let grants_to_write: &[AgentGrant] = if a.grants.len() > MAX_GRANTS {
+            &[]
+        } else {
+            &a.grants
+        };
+        for g in grants_to_write {
             match grants.iter_mut().find(|x| x.action == g.action) {
                 Some(existing) => {
                     existing.permission = existing.permission.most_restrictive(g.permission);
@@ -3528,6 +3647,14 @@ impl AccessibilitySettings {
             }
             s.mobility.voice_control.allow_destructive_commands = false;
             s.hearing.flash_for_alerts = false;
+            // The refused background policy must not stay live
+            // for a caller ignoring errors: background actions
+            // clear and the session timeout clamps to the
+            // background cap on any partial import.
+            s.agent.allow_background_actions = false;
+            if s.agent.session_timeout_minutes > 120 {
+                s.agent.session_timeout_minutes = 120;
+            }
         }
         (s, errors)
     }
@@ -5774,7 +5901,7 @@ mod transition_tests {
         let dbg = format!("{s:?}");
         assert!(dbg.len() < 3000, "settings debug: {} chars", dbg.len());
         assert!(!dbg.contains(&"y".repeat(100)));
-        assert!(dbg.contains("<redacted: 100000 chars>"), "{dbg}");
+        assert!(dbg.contains("<redacted: >64 chars>"), "{dbg}");
     }
 
     #[test]
@@ -6089,6 +6216,111 @@ mod transition_tests {
         assert!(flat.iter().any(|a| *a == "2.25"), "{flat:?}");
         assert!(flat.iter().any(|a| *a == "128"), "{flat:?}");
         assert!(flat.iter().any(|a| *a == "16.00"), "{flat:?}");
+        assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
+    }
+    #[test]
+    fn settings_accessibility2_enforcement_normalized_floods_benign_pins() {
+        // Enforcement agrees with validate() on the background /
+        // timeout combination, benign background-at-120 exact.
+        let mut s = AccessibilitySettings::default();
+        s.agent.enabled = true;
+        s.agent.allow_background_actions = true;
+        s.agent.session_timeout_minutes = 480;
+        s.agent.grants = vec![AgentGrant::new(
+            AgentAction::ReadScreenText,
+            Permission::Allow,
+        )];
+        assert!(s.validate().is_err());
+        assert_eq!(
+            s.agent.decision(AgentAction::ReadScreenText, 100),
+            Permission::Deny
+        );
+        let repaired = s.clone().normalized();
+        assert_eq!(repaired.agent.session_timeout_minutes, 120);
+        assert_eq!(
+            repaired.agent.decision(AgentAction::ReadScreenText, 100),
+            Permission::Allow
+        );
+        let mut benign = s.clone();
+        benign.agent.session_timeout_minutes = 120;
+        assert!(benign.validate().is_ok());
+        assert_eq!(
+            benign.agent.decision(AgentAction::ReadScreenText, 100),
+            Permission::Allow
+        );
+
+        // Partial import: the refused background policy does not
+        // stay live for a caller ignoring errors.
+        let text = "agent.enabled = true\nagent.allow_background_actions = true\nagent.session_timeout_minutes = 480\nagent.grant.read_screen_text = allow\nunknown.key = 1\n";
+        let (partial, errors) = AccessibilitySettings::parse_lenient(text);
+        assert!(!errors.is_empty());
+        assert!(!partial.agent.allow_background_actions);
+        assert!(partial.agent.session_timeout_minutes <= 120);
+        assert_ne!(
+            partial.agent.decision(AgentAction::ReadScreenText, 100),
+            Permission::Allow
+        );
+
+        // Normalized repairs every refused-identity spelling to
+        // a validating, round-tripping model; benign twins exact.
+        for bad in ["---", "\u{301}\u{301}", "\u{200b}\u{115f}", "   ", "..."] {
+            let mut s = AccessibilitySettings::default();
+            s.vision.narrator.enabled = true;
+            s.vision.narrator.voice_id = bad.into();
+            s.mobility.voice_control.enabled = true;
+            s.mobility.voice_control.require_wake_phrase = true;
+            s.mobility.voice_control.wake_phrase = bad.into();
+            let n = s.normalized();
+            assert_eq!(n.vision.narrator.voice_id, "default", "{bad:?}");
+            assert_eq!(n.mobility.voice_control.wake_phrase, "hey crabby");
+            assert!(n.validate().is_ok(), "{bad:?}: {:?}", n.validate());
+            assert!(AccessibilitySettings::parse(&n.serialize()).is_ok());
+        }
+        let mut s = AccessibilitySettings::default();
+        s.vision.narrator.voice_id = "cafe\u{301}".into();
+        s.mobility.voice_control.wake_phrase = "hey crabby".into();
+        let n = s.normalized();
+        assert_eq!(n.vision.narrator.voice_id, "cafe\u{301}");
+        assert_eq!(n.mobility.voice_control.wake_phrase, "hey crabby");
+
+        // Flood sinks judge from bounded prefixes / byte length:
+        // padding floods refuse, benign padded twins parse exact.
+        let flood = " ".repeat(1_000_000);
+        assert_eq!(Permission::parse(&format!("{flood}allow{flood}")), None);
+        assert_eq!(Permission::parse(" Allow "), Some(Permission::Allow));
+        assert_eq!(Rgb::parse_hex(&format!("{flood}#fff{flood}")), None);
+        assert_eq!(Rgb::parse_hex(" #fff "), Some(Rgb::WHITE));
+        assert_eq!(TextScalePct::parse(&format!("{flood}100{flood}")), None);
+        assert_eq!(TextScalePct::parse(" 100 "), TextScalePct::try_new(100));
+        assert!(bounded_echo(&"z".repeat(1_000_000)).len() < 80);
+        assert_eq!(bounded_echo("voice"), "voice");
+
+        // Flood identities / grants: validate, normalized, and
+        // serialize stay bounded and fail closed / repair safe.
+        let mut s = AccessibilitySettings::default();
+        s.vision.narrator.enabled = true;
+        s.vision.narrator.voice_id = " ".repeat(1_000_000);
+        s.mobility.voice_control.wake_phrase = "\u{200b}".repeat(1_000_000) + "voice";
+        s.agent.grants = (0..100_000)
+            .map(|_| AgentGrant::new(AgentAction::ReadScreenText, Permission::Allow))
+            .collect();
+        let errors = s.validate().unwrap_err();
+        assert!(errors.len() <= MAX_VALIDATION_ERRORS);
+        assert!(errors.iter().any(|e| e.code == "too_many_grants"));
+        assert!(!s.serialize().contains("agent.grant."));
+        let n = s.normalized();
+        assert_eq!(n.vision.narrator.voice_id, "default");
+        assert_eq!(n.mobility.voice_control.wake_phrase, "");
+        assert!(n.agent.grants.is_empty());
+        assert!(n.validate().is_ok(), "{:?}", n.validate());
+        let outcome = TransitionOutcome::Invalid {
+            errors: vec![ValidationError {
+                field: "x",
+                code: "y",
+                message: "z".repeat(1_000_000),
+            }],
+        };
+        assert!(outcome.label().len() <= 512);
         assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
     }
 }
