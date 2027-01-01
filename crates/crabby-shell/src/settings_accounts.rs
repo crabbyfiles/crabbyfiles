@@ -62,6 +62,9 @@ impl Section {
         }
     }
     pub fn from_name(name: &str) -> Option<Section> {
+        if name.len() > 64 {
+            return None;
+        }
         Section::ALL
             .iter()
             .copied()
@@ -79,7 +82,7 @@ pub enum Severity {
     Warning,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ValidationIssue {
     pub severity: Severity,
     /// Dotted field path, e.g. `agent.audit.enabled`.
@@ -111,7 +114,7 @@ pub fn is_valid(issues: &[ValidationIssue]) -> bool {
 
 /// An action Crabby honestly cannot perform yet. Returned instead of
 /// faking success; `guidance` tells the user the real route today.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct StubError {
     pub action: &'static str,
     pub guidance: String,
@@ -135,18 +138,218 @@ fn stub(action: &'static str, guidance: &str) -> StubError {
     }
 }
 
-/// Strip control characters and cap length, for any string that came
-/// from a system file or free-text field before it is rendered/logged.
+/// Owed verification, named in every bundle report: real-hardware
+/// accounts smoke on Windows/macOS/Linux (sign-in options, wake
+/// lock, fingerprint/face enrollment, profile picture, other
+/// users). Owner: chief/hardware. Not claimed done.
+pub const TESTING_BACKLOG_OWED: &str =
+    "real-hardware accounts smoke on Windows/macOS/Linux; owner chief/hardware";
+pub const MAX_VALIDATION_ISSUES: usize = 64;
+pub const MAX_FAMILY_MEMBERS: usize = 64;
+const MAX_CONFIG_LINES: usize = 65_536;
+const MAX_CONFIG_LINE_BYTES: usize = 8192;
+const MAX_CONFIG_EXCESS_SCAN_BYTES: usize = 256 * 1024;
+
+/// Unicode general category Cf (format) characters, by range.
+pub fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}'
+        | '\u{0600}'..='\u{0605}'
+        | '\u{061c}'
+        | '\u{06dd}'
+        | '\u{070f}'
+        | '\u{0890}'..='\u{0891}'
+        | '\u{08e2}'
+        | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}'
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{110bd}'
+        | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d182}'
+        | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+/// Whole invisible/default-ignorable class: Cf, variation
+/// selectors, tags (whole U+E0000..=U+E0FFF block), alphanumeric
+/// fillers, Braille blank, Khmer inherent, grapheme joiner,
+/// unassigned Specials, and Zl/Zp separators.
+pub fn is_invisible_char(c: char) -> bool {
+    is_format_char(c)
+        || matches!(c,
+            '\u{034f}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180d}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{2065}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+fn has_forbidden_text_char(text: &str) -> bool {
+    text.chars().any(|c| c.is_control() || is_invisible_char(c))
+}
+
+/// Bound a hostile string before echoing it: 32 chars verbatim
+/// (invisible/control escaped) plus true byte length. Judged
+/// from a bounded prefix only.
+pub fn bounded_echo(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut head = String::new();
+    for c in chars.by_ref().take(32) {
+        if c.is_control() || is_invisible_char(c) {
+            head.push_str(&format!("\\u{{{:04x}}}", c as u32));
+        } else {
+            head.push(c);
+        }
+    }
+    if chars.next().is_none() {
+        head
+    } else {
+        format!("{head}...(>32 chars, {} bytes)", text.len())
+    }
+}
+
+/// Render at most `max_chars` clean chars; overflow keeps head,
+/// true length, and a tail hash so distinct floods stay distinct
+/// without unbounded output. Benign in-cap text is exact.
+fn bounded_render(text: &str, max_chars: usize) -> String {
+    let clean = sanitize(text, max_chars);
+    if text.len() <= max_chars.saturating_mul(4).saturating_add(128)
+        && text.chars().take(max_chars + 1).count() <= max_chars
+        && clean == text.trim()
+    {
+        return clean;
+    }
+    // Hash only bounded head/tail material plus length.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in text.bytes().take(256).chain(
+        text.as_bytes()[text.len().saturating_sub(256)..]
+            .iter()
+            .copied(),
+    ) {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{clean}...({} bytes, {hash:016x})", text.len())
+}
+
+/// Redact credential material in audit/executor detail:
+/// credential-key assignments, bearer tokens, and URL userinfo.
+/// Judged on the already-bounded sanitized prefix; benign prose
+/// mentioning a password policy is exact.
+fn redact_detail(text: &str) -> String {
+    fn folded_key(token: &str) -> String {
+        token
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    }
+    fn credential_key(token: &str) -> bool {
+        let k = folded_key(token);
+        [
+            "password",
+            "passwd",
+            "passphrase",
+            "pin",
+            "token",
+            "secret",
+            "apikey",
+            "credential",
+            "credentials",
+            "privatekey",
+            "authkey",
+        ]
+        .iter()
+        .any(|needle| k == *needle || k.ends_with(needle) || k.starts_with(needle))
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let token_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '=' | ':' | ',' | ';'))
+            .unwrap_or(rest.len());
+        let token = &rest[..token_end];
+        let sep = rest[token_end..].chars().next();
+        // URL userinfo only when the scheme is this token:
+        // copying a whole prefix up to a later URL would leak
+        // credential assignments that precede it.
+        if let Some(pos) = rest.find("://") {
+            if pos <= token_end {
+                let after = &rest[pos + 3..];
+                if let Some(at) = after.find('@') {
+                    let authority = &after[..at];
+                    if authority.contains(':') && !authority.contains(char::is_whitespace) {
+                        out.push_str(&rest[..pos + 3]);
+                        out.push_str("[redacted]@");
+                        rest = &after[at + 1..];
+                        continue;
+                    }
+                }
+            }
+        }
+        let bearer = token.eq_ignore_ascii_case("bearer") && sep.is_some_and(|c| c.is_whitespace());
+        let assignment = credential_key(token) && sep.is_some_and(|c| matches!(c, '=' | ':'));
+        if (bearer || assignment) && token_end < rest.len() {
+            out.push_str(token);
+            let after_sep = &rest[token_end..];
+            let value_start = after_sep
+                .find(|c: char| !c.is_whitespace() && !matches!(c, '=' | ':'))
+                .unwrap_or(after_sep.len());
+            out.push_str(&after_sep[..value_start]);
+            let value = &after_sep[value_start..];
+            if value.is_empty() {
+                break;
+            }
+            // Quoted value redacts through its closing quote.
+            let value_end = if value.starts_with('"') || value.starts_with('\'') {
+                let quote = value.chars().next().unwrap();
+                value[1..].find(quote).map(|i| i + 2).unwrap_or(value.len())
+            } else {
+                value
+                    .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))
+                    .unwrap_or(value.len())
+            };
+            out.push_str("[redacted]");
+            rest = &value[value_end..];
+        } else {
+            // Copy one token plus its separator.
+            let advance = token_end + sep.map(char::len_utf8).unwrap_or(0);
+            out.push_str(&rest[..advance]);
+            rest = &rest[advance..];
+        }
+    }
+    out
+}
+
+fn bounded_detail(text: &str, max_chars: usize) -> String {
+    let clean = sanitize(text, max_chars * 2);
+    let redacted = redact_detail(&clean);
+    redacted.chars().take(max_chars).collect()
+}
+
+/// Strip control/invisible characters and cap length. Only a
+/// bounded prefix is scanned, so an invisible flood before real
+/// material cannot force end-to-end work; material buried past
+/// the prefix is dropped, never stored.
 fn sanitize(s: &str, max_chars: usize) -> String {
-    // Bidi/zero-width spoof chars strip too (proof36): a
-    // display name or audit detail must not render as a
-    // different string than the one stored.
     s.chars()
-        .filter(|c| {
-            !c.is_control()
-                && !crate::settings_bundle::is_bidi_or_zero_width(*c)
-                && !matches!(c, '\u{2028}' | '\u{2029}')
-        })
+        .take(max_chars.saturating_mul(4).saturating_add(64))
+        .filter(|c| !c.is_control() && !is_invisible_char(*c))
         .take(max_chars)
         .collect::<String>()
         .trim()
@@ -157,7 +360,7 @@ fn sanitize(s: &str, max_chars: usize) -> String {
 
 /// One `/etc/passwd` line. Note what is absent: the password field
 /// (field 2, normally `x`) is parsed past and never stored.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PasswdEntry {
     pub name: String,
     pub uid: u32,
@@ -395,11 +598,9 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
         }
         let gid = gid_s.and_then(canonical_id);
         if name.is_empty()
-            || name.chars().any(|c| {
-                c.is_control()
-                    || c.is_whitespace()
-                    || crate::settings_bundle::is_bidi_or_zero_width(c)
-            })
+            || name
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || is_invisible_char(c))
             || live_names.contains(name)
             || gid.is_none()
         {
@@ -435,8 +636,10 @@ pub fn parse_passwd(text: &str) -> Vec<PasswdEntry> {
         let Some([gecos, home, shell]) = tail.filter(|[_, home, shell]| {
             home.len() <= 512
                 && shell.len() <= 256
-                && !home.chars().any(|c| c.is_control())
-                && !shell.chars().any(|c| c.is_control() || c.is_whitespace())
+                && !has_forbidden_text_char(home)
+                && !shell
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || is_invisible_char(c))
         }) else {
             if !sealed {
                 // Future rows may still be added, so remember
@@ -575,7 +778,9 @@ pub fn parse_admin_members(group_text: &str) -> BTreeSet<String> {
             .filter(|m| {
                 !m.is_empty()
                     && m.len() <= 64
-                    && !m.chars().any(|c| c.is_control() || c.is_whitespace())
+                    && !m
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace() || is_invisible_char(c))
             })
             .take(4096)
             .map(|m| m.to_string())
@@ -654,7 +859,7 @@ impl AccountType {
 
 /// The signed-in user's profile, as read from the system. Display
 /// name falls back to the username when GECOS is empty.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct UserProfile {
     pub username: String,
     pub display_name: String,
@@ -666,21 +871,25 @@ pub struct UserProfile {
 
 impl UserProfile {
     pub fn from_entry(entry: &PasswdEntry, admins: &BTreeSet<String>) -> Self {
+        // Forged entries render bounded; admin membership is
+        // judged only for a plausible username, never by
+        // comparing a flood against the set.
+        let username = bounded_render(&entry.name, 64);
         Self {
-            username: entry.name.clone(),
             display_name: if entry.full_name.is_empty() {
-                entry.name.clone()
+                username.clone()
             } else {
-                entry.full_name.clone()
+                bounded_render(&entry.full_name, 128)
             },
+            username,
             uid: entry.uid,
-            account_type: if admins.contains(&entry.name) {
+            account_type: if entry.name.len() <= 64 && admins.contains(&entry.name) {
                 AccountType::Administrator
             } else {
                 AccountType::Standard
             },
-            home: entry.home.clone(),
-            shell: entry.shell.clone(),
+            home: bounded_render(&entry.home, 512),
+            shell: bounded_render(&entry.shell, 256),
         }
     }
 
@@ -689,10 +898,17 @@ impl UserProfile {
     pub fn avatar_initials(&self) -> String {
         let mut initials: String = self
             .display_name
+            .chars()
+            .take(256)
+            .collect::<String>()
             .split_whitespace()
             .take(2)
-            .filter_map(|w| w.chars().next())
+            .filter_map(|w| {
+                w.chars()
+                    .find(|c| c.is_alphanumeric() && !is_invisible_char(*c))
+            })
             .flat_map(|c| c.to_uppercase())
+            .take(4)
             .collect();
         if initials.is_empty() {
             initials.push('?');
@@ -714,6 +930,9 @@ pub fn resolve_current_user(
     user_env: Option<&str>,
     home_env: Option<&str>,
 ) -> Option<UserProfile> {
+    if entries.len() > 4096 {
+        return None;
+    }
     // Effective uid is authoritative (proof36): when it is
     // present, env values never nominate a different (admin
     // or root) identity, matched or not.
@@ -721,10 +940,12 @@ pub fn resolve_current_user(
         entries.iter().find(|e| e.uid == uid)?
     } else {
         let by_name = user_env
+            .filter(|u| u.len() <= 192)
             .map(str::trim)
             .filter(|u| !u.is_empty())
             .and_then(|u| entries.iter().find(|e| e.name == u));
         let by_home = home_env
+            .filter(|h| h.len() <= 640)
             .map(str::trim)
             .filter(|h| !h.is_empty())
             .and_then(|h| entries.iter().find(|e| e.home == h));
@@ -750,7 +971,7 @@ pub fn resolve_current_user(
 }
 
 /// Another human account on this machine (Family & other users).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OtherUser {
     pub username: String,
     pub display_name: String,
@@ -769,11 +990,12 @@ pub fn other_users(
 ) -> Vec<OtherUser> {
     entries
         .iter()
+        .take(4096)
         .filter(|e| e.is_human() && Some(e.name.as_str()) != current_username)
         .map(|e| {
             let p = UserProfile::from_entry(e, admins);
             OtherUser {
-                family_member: family.contains(&e.name),
+                family_member: e.name.len() <= 64 && family.contains(&e.name),
                 username: p.username,
                 display_name: p.display_name,
                 uid: p.uid,
@@ -786,7 +1008,7 @@ pub fn other_users(
 /// Live snapshot for the Accounts page. `load` performs only
 /// read-only file reads; missing files yield empty/`None`, never an
 /// error that could block Settings from opening.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct AccountsSnapshot {
     pub current: Option<UserProfile>,
     pub others: Vec<OtherUser>,
@@ -844,12 +1066,15 @@ const RESERVED_USERNAMES: [&str; 8] = [
 /// POSIX-ish username: 1-32 chars, starts with a lowercase letter or
 /// `_`, then lowercase letters, digits, `_`, `-`; no trailing `-`.
 pub fn validate_username(name: &str) -> Result<(), String> {
+    if name.len() > 32 + 128 {
+        return Err("Username must be 1-32 characters".into());
+    }
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 32 {
         return Err("Username must be 1-32 characters".into());
     }
     if RESERVED_USERNAMES.contains(&name) {
-        return Err(format!("'{name}' is reserved"));
+        return Err(format!("'{}' is reserved", bounded_echo(name)));
     }
     let mut chars = name.chars();
     let first = chars.next().unwrap_or(' ');
@@ -870,7 +1095,7 @@ pub fn validate_username(name: &str) -> Result<(), String> {
 
 /// A proposed new account, validated before the (stubbed) creation
 /// step so the UI can give real feedback today.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NewAccountProposal {
     pub username: String,
     pub display_name: String,
@@ -881,21 +1106,37 @@ pub struct NewAccountProposal {
 impl NewAccountProposal {
     pub fn validate(&self, existing: &[PasswdEntry]) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
-        if self.username.trim() != self.username {
+        if existing.len() > 4096 {
+            issues.push(ValidationIssue::error(
+                "family.new.username",
+                "Too many existing accounts to judge safely",
+            ));
+        } else if self.username.len() > 160 || self.username.trim() != self.username {
             issues.push(ValidationIssue::error(
                 "family.new.username",
                 "Username must not have surrounding spaces",
             ));
         } else if let Err(msg) = validate_username(&self.username) {
             issues.push(ValidationIssue::error("family.new.username", msg));
-        } else if existing.iter().any(|e| e.name == self.username.trim()) {
+        } else if existing
+            .iter()
+            .take(4096)
+            .any(|e| e.name.len() <= 64 && e.name == self.username.trim())
+        {
             issues.push(ValidationIssue::error(
                 "family.new.username",
-                format!("'{}' already exists on this machine", self.username.trim()),
+                format!(
+                    "'{}' already exists on this machine",
+                    bounded_echo(self.username.trim())
+                ),
             ));
         }
         let display = sanitize(&self.display_name, 128);
-        if display.is_empty() {
+        if display.is_empty()
+            || !display
+                .chars()
+                .any(|c| c.is_alphanumeric() && !is_invisible_char(c))
+        {
             issues.push(ValidationIssue::error(
                 "family.new.display_name",
                 "Display name must not be empty",
@@ -1120,12 +1361,23 @@ impl EmailProvider {
         }
     }
     pub fn from_name(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "imap" | "generic" | "genericimap" => Some(EmailProvider::GenericImap),
-            "gmail" => Some(EmailProvider::Gmail),
-            "outlook" => Some(EmailProvider::Outlook),
-            "other" => Some(EmailProvider::Other),
-            _ => None,
+        if name.len() > 64 {
+            return None;
+        }
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("imap")
+            || name.eq_ignore_ascii_case("generic")
+            || name.eq_ignore_ascii_case("genericimap")
+        {
+            Some(EmailProvider::GenericImap)
+        } else if name.eq_ignore_ascii_case("gmail") {
+            Some(EmailProvider::Gmail)
+        } else if name.eq_ignore_ascii_case("outlook") {
+            Some(EmailProvider::Outlook)
+        } else if name.eq_ignore_ascii_case("other") {
+            Some(EmailProvider::Other)
+        } else {
+            None
         }
     }
 }
@@ -1134,7 +1386,7 @@ impl EmailProvider {
 /// By design there is no password/token field: connecting is not
 /// implemented, and when it is, credentials must go through the
 /// provider's OAuth flow or the system keyring, never this config.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EmailAccount {
     pub label: String,
     pub address: String,
@@ -1148,6 +1400,9 @@ pub const MAX_EMAIL_ACCOUNTS: usize = 10;
 /// Basic address shape check (one `@`, dotted domain, no spaces or
 /// control chars). Not a deliverability check; nothing is sent.
 pub fn validate_email_address(address: &str) -> Result<(), String> {
+    if address.len() > 254 + 128 {
+        return Err("Email address must be 1-254 characters".into());
+    }
     let address = address.trim();
     if address.is_empty() || address.chars().count() > 254 {
         return Err("Email address must be 1-254 characters".into());
@@ -1173,9 +1428,8 @@ pub fn validate_email_address(address: &str) -> Result<(), String> {
     // Label shape (proof36): no spoof chars, no empty or
     // hyphen-edged labels, no leading/trailing/double dots
     // in the local part.
-    if address
-        .chars()
-        .any(|c| crate::settings_bundle::is_bidi_or_zero_width(c))
+    if address.chars().any(is_invisible_char)
+        || !local.chars().any(|c| c.is_ascii_alphanumeric())
         || local.starts_with('.')
         || local.ends_with('.')
         || local.contains("..")
@@ -1273,6 +1527,9 @@ impl AgentAction {
         }
     }
     pub fn from_key(key: &str) -> Option<Self> {
+        if key.len() > 64 {
+            return None;
+        }
         AgentAction::ALL
             .iter()
             .copied()
@@ -1319,6 +1576,9 @@ impl PermissionLevel {
         }
     }
     pub fn from_key(key: &str) -> Option<Self> {
+        if key.len() > 64 {
+            return None;
+        }
         match key.trim() {
             "off" => Some(PermissionLevel::Off),
             "ask" => Some(PermissionLevel::AskEveryTime),
@@ -1462,10 +1722,9 @@ pub fn decide(settings: &AgentSettings, action: AgentAction) -> Decision {
     }
 }
 
-/// One audit record. `detail` is sanitized and capped on insert;
-/// callers must not put secrets in it (there is no redaction magic,
-/// only length/control-char hygiene).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One audit record. `detail` is sanitized, credential-redacted,
+/// and capped on insert; Debug redacts forged detail alike.
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuditEntry {
     pub unix_secs: i64,
     pub action: AgentAction,
@@ -1476,7 +1735,7 @@ pub struct AuditEntry {
 /// In-memory audit log model (newest last). Persistence is the
 /// shell's job; this type enforces the cap and retention rules so
 /// they are testable without touching disk.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AuditLog {
     entries: Vec<AuditEntry>,
     pub max_entries: usize,
@@ -1507,7 +1766,7 @@ impl AuditLog {
             unix_secs,
             action,
             decision,
-            detail: sanitize(detail, 200),
+            detail: bounded_detail(detail, 200),
         });
         // Cap: drop oldest first. A forged cap stays honest
         // (proof36): 0 still stores the newest entry rather
@@ -1545,7 +1804,7 @@ impl AuditLog {
 
 // ---------- aggregate settings + text persistence ----------
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct AccountsSettings {
     pub sign_in: SignInSettings,
     pub sync: SyncSettings,
@@ -1566,15 +1825,30 @@ impl AccountsSettings {
                 format!("At most {MAX_EMAIL_ACCOUNTS} email accounts"),
             ));
         }
+        // Judge only cap+1 entries: an over-cap forged list is
+        // already an error and must not make validation scan or
+        // echo the whole flood. Messages are bounded echoes.
         let mut seen = BTreeSet::new();
-        for account in &self.email_accounts {
+        for account in self.email_accounts.iter().take(MAX_EMAIL_ACCOUNTS) {
             if let Err(msg) = validate_email_address(&account.address) {
                 issues.push(ValidationIssue::error("email.accounts", msg));
-            }
-            if !seen.insert(account.address.to_ascii_lowercase()) {
+            } else if !seen.insert(account.address.trim().to_ascii_lowercase()) {
                 issues.push(ValidationIssue::error(
                     "email.accounts",
-                    format!("Duplicate email account '{}'", account.address),
+                    format!(
+                        "Duplicate email account '{}'",
+                        bounded_echo(&account.address)
+                    ),
+                ));
+            }
+            if account.label.len() > 256
+                || account.label != sanitize(&account.label, 64)
+                || account.label.is_empty()
+                || account.label.chars().any(|c| matches!(c, '|' | ';' | '='))
+            {
+                issues.push(ValidationIssue::error(
+                    "email.accounts",
+                    "Account label must be clean single-line text",
                 ));
             }
             if account.connected {
@@ -1582,19 +1856,32 @@ impl AccountsSettings {
                     "email.accounts",
                     format!(
                         "'{}' is marked connected, but email sign-in is not implemented",
-                        account.address
+                        bounded_echo(&account.address)
                     ),
                 ));
             }
+            if issues.len() >= MAX_VALIDATION_ISSUES {
+                return issues;
+            }
         }
-        for name in &self.family {
+        if self.family.len() > MAX_FAMILY_MEMBERS {
+            issues.push(ValidationIssue::error(
+                "family.members",
+                format!("At most {MAX_FAMILY_MEMBERS} family members"),
+            ));
+        }
+        for name in self.family.iter().take(MAX_FAMILY_MEMBERS) {
             if validate_username(name).is_err() {
                 issues.push(ValidationIssue::error(
                     "family.members",
-                    format!("'{name}' is not a valid username"),
+                    format!("'{}' is not a valid username", bounded_echo(name)),
                 ));
             }
+            if issues.len() >= MAX_VALIDATION_ISSUES {
+                break;
+            }
         }
+        issues.truncate(MAX_VALIDATION_ISSUES);
         issues
     }
 
@@ -1602,24 +1889,39 @@ impl AccountsSettings {
     /// and the same validity `EmailAccount::new` requires
     /// (proof23: a directly-constructed invalid account must
     /// not enter through the add path).
-    pub fn add_email_account(&mut self, account: EmailAccount) -> Result<(), String> {
+    pub fn add_email_account(&mut self, mut account: EmailAccount) -> Result<(), String> {
+        if self.email_accounts.len() >= MAX_EMAIL_ACCOUNTS {
+            return Err(format!("At most {MAX_EMAIL_ACCOUNTS} email accounts"));
+        }
         validate_email_address(&account.address)?;
-        if account.label != sanitize(&account.label, 64)
+        if account.connected {
+            return Err(
+                "Email sign-in is not implemented; accounts cannot be marked connected".into(),
+            );
+        }
+        if account.label.len() > 256
+            || account.label != sanitize(&account.label, 64)
             || account.label.is_empty()
             || account.label.chars().any(|c| matches!(c, '|' | ';' | '='))
         {
             return Err("Account label must be clean single-line text".into());
         }
-        if self.email_accounts.len() >= MAX_EMAIL_ACCOUNTS {
-            return Err(format!("At most {MAX_EMAIL_ACCOUNTS} email accounts"));
-        }
         if self
             .email_accounts
             .iter()
-            .any(|a| a.address.eq_ignore_ascii_case(&account.address))
+            .take(MAX_EMAIL_ACCOUNTS)
+            .any(|a| {
+                a.address
+                    .trim()
+                    .eq_ignore_ascii_case(account.address.trim())
+            })
         {
-            return Err(format!("'{}' is already listed", account.address));
+            return Err(format!(
+                "'{}' is already listed",
+                bounded_echo(&account.address)
+            ));
         }
+        account.address = account.address.trim().to_ascii_lowercase();
         self.email_accounts.push(account);
         Ok(())
     }
@@ -1631,6 +1933,7 @@ impl AccountsSettings {
             .agent
             .allowed
             .iter()
+            .filter(|a| !a.always_confirm())
             .map(|a| a.key())
             .collect::<Vec<_>>()
             .join(",");
@@ -1641,8 +1944,9 @@ impl AccountsSettings {
         let family = self
             .family
             .iter()
+            .take(4096)
             .filter(|n| validate_username(n).is_ok())
-            .take(64)
+            .take(MAX_FAMILY_MEMBERS)
             .cloned()
             .collect::<Vec<_>>()
             .join(",");
@@ -1655,15 +1959,18 @@ impl AccountsSettings {
         let email = self
             .email_accounts
             .iter()
+            .take(4096)
             .filter(|a| {
-                validate_email_address(&a.address).is_ok()
+                !a.connected
+                    && validate_email_address(&a.address).is_ok()
+                    && a.label.len() <= 256
                     && a.label == sanitize(&a.label, 64)
                     && !a.label.is_empty()
                     && !a.label.chars().any(|c| matches!(c, '|' | ';' | '='))
-                    && seen_email.insert(a.address.to_ascii_lowercase())
+                    && seen_email.insert(a.address.trim().to_ascii_lowercase())
             })
             .take(MAX_EMAIL_ACCOUNTS)
-            .map(|a| format!("{}|{}|{}", a.label, a.address, a.provider.label()))
+            .map(|a| format!("{}|{}|{}", a.label, a.address.trim(), a.provider.label()))
             .collect::<Vec<_>>()
             .join(";");
         format!(
@@ -1686,7 +1993,7 @@ impl AccountsSettings {
              agent.audit.log_denied={}\n",
             self.sign_in.auto_login,
             self.sign_in.require_signin_on_wake,
-            self.sign_in.pin_length_pref,
+            self.sign_in.pin_length_pref.clamp(4, 8),
             self.sync.enabled,
             self.sync.sync_theme,
             self.sync.sync_wallpaper,
@@ -1694,8 +2001,8 @@ impl AccountsSettings {
             self.agent.enabled,
             self.agent.level.key(),
             self.agent.audit.enabled,
-            self.agent.audit.retention_days,
-            self.agent.audit.max_entries,
+            self.agent.audit.retention_days.clamp(1, 365),
+            self.agent.audit.max_entries.clamp(100, 100_000),
             self.agent.audit.log_denied,
         )
     }
@@ -1708,37 +2015,83 @@ impl AccountsSettings {
     /// pre-allowing `spend_money` is dropped, not honored).
     pub fn parse(text: &str) -> Self {
         let mut s = AccountsSettings::default();
-        // First value wins per key: an appended duplicate
-        // line must not flip a security toggle.
-        // Only known keys enter the seen-set (chief1541):
-        // unknown keys are ignored either way, and inserting
-        // every unique unknown key let a hostile file grow
-        // the set without bound (the old Vec scan was
-        // quadratic; the set was unbounded memory). Lines
-        // scanned and key length are bounded too: the real
-        // file is 17 short lines, and a key past 64 chars
-        // matches nothing known or credential-shaped that
-        // this parser would act on.
-        const KNOWN_KEYS: &[&str] = &[
-            "signin.auto_login",
-            "signin.require_signin_on_wake",
-            "signin.pin_length_pref",
-            "sync.enabled",
-            "sync.theme",
-            "sync.wallpaper",
-            "sync.settings",
-            "family.members",
-            "email.accounts",
-            "agent.enabled",
-            "agent.level",
-            "agent.allowed",
-            "agent.audit.enabled",
-            "agent.audit.retention_days",
-            "agent.audit.max_entries",
-            "agent.audit.log_denied",
-        ];
-        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for line in text.lines().take(65_536) {
+        if text.len() > 768 * 1024 {
+            // Total-input bound judged before line scanning;
+            // defaults are already the restrictive posture.
+            return s;
+        }
+        // Canonical folded identity: case, separators,
+        // invisible/combining material, and fullwidth spelling
+        // judge alike, so a variant spelling cannot shield or
+        // duplicate a restrictive key. First value wins.
+        fn canonical_key(key: &str) -> Option<&'static str> {
+            let mut folded = String::new();
+            for c in key.chars() {
+                let c = match c {
+                    '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+                    _ => c,
+                };
+                if is_invisible_char(c)
+                    || matches!(c, '\u{0300}'..='\u{036f}')
+                    || matches!(c, '.' | '_' | '-' | '/' | ' ' | '\t')
+                {
+                    continue;
+                }
+                if !c.is_ascii_alphanumeric() {
+                    return None;
+                }
+                folded.push(c.to_ascii_lowercase());
+                if folded.len() > 32 {
+                    return None;
+                }
+            }
+            match folded.as_str() {
+                "signinautologin" => Some("signin.auto_login"),
+                "signinrequiresigninonwake" => Some("signin.require_signin_on_wake"),
+                "signinpinlengthpref" => Some("signin.pin_length_pref"),
+                "syncenabled" => Some("sync.enabled"),
+                "synctheme" => Some("sync.theme"),
+                "syncwallpaper" => Some("sync.wallpaper"),
+                "syncsettings" => Some("sync.settings"),
+                "familymembers" => Some("family.members"),
+                "emailaccounts" => Some("email.accounts"),
+                "agentenabled" => Some("agent.enabled"),
+                "agentlevel" => Some("agent.level"),
+                "agentallowed" => Some("agent.allowed"),
+                "agentauditenabled" => Some("agent.audit.enabled"),
+                "agentauditretentiondays" => Some("agent.audit.retention_days"),
+                "agentauditmaxentries" => Some("agent.audit.max_entries"),
+                "agentauditlogdenied" => Some("agent.audit.log_denied"),
+                _ => None,
+            }
+        }
+        fn restrictive(s: &mut AccountsSettings) {
+            s.sign_in.auto_login = false;
+            s.sign_in.require_signin_on_wake = true;
+            s.sync.enabled = false;
+            s.sync.sync_theme = false;
+            s.sync.sync_wallpaper = false;
+            s.sync.sync_settings = false;
+            s.agent.enabled = false;
+            s.agent.audit.enabled = true;
+            s.agent.audit.log_denied = true;
+        }
+        let mut seen: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
+        // Aggregate scan budget judged from byte lengths before
+        // trimming/folding: unknown or dropped-material floods
+        // cannot multiply per-line work, and exhaustion fails
+        // closed so floods cannot shield a later restrictive key.
+        let mut excess_budget = MAX_CONFIG_EXCESS_SCAN_BYTES;
+        for line in text.lines().take(MAX_CONFIG_LINES) {
+            let excess = line.len().saturating_sub(128);
+            if excess > excess_budget {
+                restrictive(&mut s);
+                break;
+            }
+            excess_budget -= excess;
+            if line.len() > MAX_CONFIG_LINE_BYTES {
+                continue;
+            }
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -1746,72 +2099,46 @@ impl AccountsSettings {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            let (k, v) = (k.trim(), v.trim());
-            if k.len() > 64 || !KNOWN_KEYS.contains(&k) {
-                // Unknown (including credential-shaped) keys
-                // are never ingested into this config. None
-                // of the known keys is credential-shaped, so
-                // this subsumes the old substring refusal.
+            let Some(k) = canonical_key(k.trim()) else {
+                continue;
+            };
+            if !seen.insert(k) {
                 continue;
             }
+            let v = v.trim();
             let bool_of = |v: &str| match v {
                 "true" => Some(true),
                 "false" => Some(false),
                 _ => None,
             };
-            if !seen.insert(k) {
-                continue;
+            macro_rules! set_bool {
+                ($field:expr, $restrictive:expr) => {
+                    $field = bool_of(v).unwrap_or($restrictive)
+                };
             }
             match k {
-                "signin.auto_login" => {
-                    if let Some(b) = bool_of(v) {
-                        s.sign_in.auto_login = b;
-                    }
-                }
+                "signin.auto_login" => set_bool!(s.sign_in.auto_login, false),
                 "signin.require_signin_on_wake" => {
-                    if let Some(b) = bool_of(v) {
-                        s.sign_in.require_signin_on_wake = b;
-                    }
+                    set_bool!(s.sign_in.require_signin_on_wake, true)
                 }
                 "signin.pin_length_pref" => {
-                    if let Ok(n) = v.parse::<u8>() {
-                        s.sign_in.pin_length_pref = n.clamp(4, 8);
-                    }
+                    s.sign_in.pin_length_pref = v.parse::<u8>().map(|n| n.clamp(4, 8)).unwrap_or(6)
                 }
-                "sync.enabled" => {
-                    if let Some(b) = bool_of(v) {
-                        s.sync.enabled = b;
-                    }
-                }
-                "sync.theme" => {
-                    if let Some(b) = bool_of(v) {
-                        s.sync.sync_theme = b;
-                    }
-                }
-                "sync.wallpaper" => {
-                    if let Some(b) = bool_of(v) {
-                        s.sync.sync_wallpaper = b;
-                    }
-                }
-                "sync.settings" => {
-                    if let Some(b) = bool_of(v) {
-                        s.sync.sync_settings = b;
-                    }
-                }
+                "sync.enabled" => set_bool!(s.sync.enabled, false),
+                "sync.theme" => set_bool!(s.sync.sync_theme, false),
+                "sync.wallpaper" => set_bool!(s.sync.sync_wallpaper, false),
+                "sync.settings" => set_bool!(s.sync.sync_settings, false),
                 "family.members" => {
-                    // Bounded and deduplicated (BTreeSet).
-                    // Scan cap before the filter (chief1541):
-                    // take(64) after it scanned every invalid
-                    // item in a hostile value first.
                     s.family = v
                         .split(',')
                         .take(4096)
                         .map(|n| sanitize(n, 32))
                         .filter(|n| validate_username(n).is_ok())
-                        .take(64)
+                        .take(MAX_FAMILY_MEMBERS)
                         .collect();
                 }
                 "email.accounts" => {
+                    let mut seen_email = std::collections::HashSet::new();
                     s.email_accounts = v
                         .split(';')
                         .take(4096)
@@ -1821,51 +2148,42 @@ impl AccountsSettings {
                             let address = f.next()?;
                             let provider = EmailProvider::from_name(f.next().unwrap_or(""))
                                 .unwrap_or(EmailProvider::Other);
-                            EmailAccount::new(label, address, provider).ok()
+                            if f.next().is_some() {
+                                return None;
+                            }
+                            let account = EmailAccount::new(label, address, provider).ok()?;
+                            seen_email
+                                .insert(account.address.clone())
+                                .then_some(account)
                         })
                         .take(MAX_EMAIL_ACCOUNTS)
                         .collect();
                 }
-                "agent.enabled" => {
-                    if let Some(b) = bool_of(v) {
-                        s.agent.enabled = b;
-                    }
-                }
+                "agent.enabled" => set_bool!(s.agent.enabled, false),
                 "agent.level" => {
-                    if let Some(level) = PermissionLevel::from_key(v) {
-                        s.agent.level = level;
-                    }
+                    s.agent.level =
+                        PermissionLevel::from_key(v).unwrap_or(PermissionLevel::AskEveryTime)
                 }
                 "agent.allowed" => {
                     s.agent.allowed = v
                         .split(',')
                         .take(4096)
                         .filter_map(AgentAction::from_key)
-                        // Sensitive actions can never be pre-allowed,
-                        // even by hand-editing the config file.
                         .filter(|a| !a.always_confirm())
                         .collect();
                 }
-                "agent.audit.enabled" => {
-                    if let Some(b) = bool_of(v) {
-                        s.agent.audit.enabled = b;
-                    }
-                }
+                "agent.audit.enabled" => set_bool!(s.agent.audit.enabled, true),
                 "agent.audit.retention_days" => {
-                    if let Ok(n) = v.parse::<u32>() {
-                        s.agent.audit.retention_days = n.clamp(1, 365);
-                    }
+                    s.agent.audit.retention_days =
+                        v.parse::<u32>().map(|n| n.clamp(1, 365)).unwrap_or(90)
                 }
                 "agent.audit.max_entries" => {
-                    if let Ok(n) = v.parse::<usize>() {
-                        s.agent.audit.max_entries = n.clamp(100, 100_000);
-                    }
+                    s.agent.audit.max_entries = v
+                        .parse::<usize>()
+                        .map(|n| n.clamp(100, 100_000))
+                        .unwrap_or(10_000)
                 }
-                "agent.audit.log_denied" => {
-                    if let Some(b) = bool_of(v) {
-                        s.agent.audit.log_denied = b;
-                    }
-                }
+                "agent.audit.log_denied" => set_bool!(s.agent.audit.log_denied, true),
                 _ => {}
             }
         }
@@ -1873,9 +2191,192 @@ impl AccountsSettings {
     }
 }
 
+// ---------- bounded Debug for string-bearing types ----------
+// Forged pub fields must not produce unbounded log output, and
+// audit detail is redacted in Debug as on insert.
+impl fmt::Debug for ValidationIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ValidationIssue")
+            .field("severity", &self.severity)
+            .field("field", &self.field)
+            .field("message", &bounded_echo(&self.message))
+            .finish()
+    }
+}
+impl fmt::Debug for StubError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StubError")
+            .field("action", &self.action)
+            .field("guidance", &bounded_echo(&self.guidance))
+            .finish()
+    }
+}
+impl fmt::Debug for PasswdEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswdEntry")
+            .field("name", &bounded_echo(&self.name))
+            .field("uid", &self.uid)
+            .field("gid", &self.gid)
+            .field("full_name", &bounded_echo(&self.full_name))
+            .field("home", &bounded_echo(&self.home))
+            .field("shell", &bounded_echo(&self.shell))
+            .finish()
+    }
+}
+impl fmt::Debug for UserProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserProfile")
+            .field("username", &bounded_echo(&self.username))
+            .field("display_name", &bounded_echo(&self.display_name))
+            .field("uid", &self.uid)
+            .field("account_type", &self.account_type)
+            .field("home", &bounded_echo(&self.home))
+            .field("shell", &bounded_echo(&self.shell))
+            .finish()
+    }
+}
+impl fmt::Debug for OtherUser {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OtherUser")
+            .field("username", &bounded_echo(&self.username))
+            .field("display_name", &bounded_echo(&self.display_name))
+            .field("uid", &self.uid)
+            .field("account_type", &self.account_type)
+            .field("family_member", &self.family_member)
+            .finish()
+    }
+}
+impl fmt::Debug for AccountsSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountsSnapshot")
+            .field("current", &self.current)
+            .field("others_len", &self.others.len())
+            .field(
+                "others_head",
+                &self.others.iter().take(8).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+impl fmt::Debug for NewAccountProposal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewAccountProposal")
+            .field("username", &bounded_echo(&self.username))
+            .field("display_name", &bounded_echo(&self.display_name))
+            .field("account_type", &self.account_type)
+            .field("family_member", &self.family_member)
+            .finish()
+    }
+}
+impl fmt::Debug for EmailAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmailAccount")
+            .field("label", &bounded_echo(&self.label))
+            .field("address", &bounded_echo(&self.address))
+            .field("provider", &self.provider)
+            .field("connected", &self.connected)
+            .finish()
+    }
+}
+impl fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("unix_secs", &self.unix_secs)
+            .field("action", &self.action)
+            .field("decision", &self.decision)
+            .field("detail", &bounded_detail(&self.detail, 200))
+            .finish()
+    }
+}
+impl fmt::Debug for AuditLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuditLog")
+            .field("entries_len", &self.entries.len())
+            .field(
+                "entries_head",
+                &self.entries.iter().take(8).collect::<Vec<_>>(),
+            )
+            .field("max_entries", &self.max_entries)
+            .finish()
+    }
+}
+impl fmt::Debug for AccountsSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountsSettings")
+            .field("sign_in", &self.sign_in)
+            .field("sync", &self.sync)
+            .field("family_len", &self.family.len())
+            .field(
+                "family_head",
+                &self
+                    .family
+                    .iter()
+                    .take(8)
+                    .map(|n| bounded_echo(n))
+                    .collect::<Vec<_>>(),
+            )
+            .field("email_accounts_len", &self.email_accounts.len())
+            .field(
+                "email_accounts_head",
+                &self.email_accounts.iter().take(8).collect::<Vec<_>>(),
+            )
+            .field("agent", &self.agent)
+            .finish()
+    }
+}
+impl fmt::Debug for AccountRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountRow")
+            .field("id", &self.id)
+            .field("section", &self.section)
+            .field("label", &bounded_echo(&self.label))
+            .field("desc", &bounded_echo(&self.desc))
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+impl fmt::Debug for AccountRowKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AccountRowKind::Info(v) => f.debug_tuple("Info").field(&bounded_echo(v)).finish(),
+            AccountRowKind::Toggle { on, locked } => f
+                .debug_struct("Toggle")
+                .field("on", on)
+                .field("locked", locked)
+                .finish(),
+            AccountRowKind::Action { enabled } => {
+                f.debug_struct("Action").field("enabled", enabled).finish()
+            }
+        }
+    }
+}
+impl fmt::Debug for ExecOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExecOutcome")
+            .field("status", &self.status)
+            .field("message", &bounded_detail(&self.message, 256))
+            .field("attempted_len", &self.attempted.len())
+            .field(
+                "attempted_head",
+                &self
+                    .attempted
+                    .iter()
+                    .take(8)
+                    .map(|argv| {
+                        argv.iter()
+                            .take(8)
+                            .map(|a| bounded_echo(a))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
 // ---------- row model the shell renders ----------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AccountRowKind {
     Info(String),
     Toggle {
@@ -1889,7 +2390,7 @@ pub enum AccountRowKind {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AccountRow {
     pub id: &'static str,
     pub section: Section,
@@ -1902,9 +2403,9 @@ fn info(id: &'static str, section: Section, label: &str, desc: &str, value: Stri
     AccountRow {
         id,
         section,
-        label: label.into(),
-        desc: desc.into(),
-        kind: AccountRowKind::Info(value),
+        label: bounded_render(label, 128),
+        desc: bounded_render(desc, 256),
+        kind: AccountRowKind::Info(bounded_render(&value, 512)),
     }
 }
 fn toggle(
@@ -1918,8 +2419,8 @@ fn toggle(
     AccountRow {
         id,
         section,
-        label: label.into(),
-        desc: desc.into(),
+        label: bounded_render(label, 128),
+        desc: bounded_render(desc, 256),
         kind: AccountRowKind::Toggle { on, locked },
     }
 }
@@ -1933,8 +2434,8 @@ fn action(
     AccountRow {
         id,
         section,
-        label: label.into(),
-        desc: desc.into(),
+        label: bounded_render(label, 128),
+        desc: bounded_render(desc, 256),
         kind: AccountRowKind::Action { enabled },
     }
 }
@@ -2026,17 +2527,41 @@ pub fn rows(settings: &AccountsSettings, snap: &AccountsSnapshot) -> Vec<Account
     ));
 
     // Family & other users
-    let family: Vec<&OtherUser> = snap.others.iter().filter(|u| u.family_member).collect();
-    let others: Vec<&OtherUser> = snap.others.iter().filter(|u| !u.family_member).collect();
+    // Cap scan and join: a forged snapshot must not make rows
+    // clone/join an unbounded user list.
+    let mut family: Vec<&OtherUser> = Vec::new();
+    let mut others: Vec<&OtherUser> = Vec::new();
+    for user in snap.others.iter().take(4096) {
+        let bucket = if user.family_member {
+            &mut family
+        } else {
+            &mut others
+        };
+        if bucket.len() < MAX_FAMILY_MEMBERS {
+            bucket.push(user);
+        }
+    }
+    let truncated =
+        snap.others.len() > 4096 || family.len() + others.len() < snap.others.len().min(4096);
     let names = |users: &[&OtherUser]| {
         if users.is_empty() {
             "None".to_string()
         } else {
-            users
+            let mut joined = users
                 .iter()
-                .map(|u| format!("{} ({})", u.display_name, u.account_type.label()))
+                .map(|u| {
+                    format!(
+                        "{} ({})",
+                        bounded_render(&u.display_name, 128),
+                        u.account_type.label()
+                    )
+                })
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", ");
+            if truncated {
+                joined.push_str(", ... (truncated)");
+            }
+            joined
         }
     };
     v.push(info(
@@ -2105,13 +2630,25 @@ pub fn rows(settings: &AccountsSettings, snap: &AccountsSnapshot) -> Vec<Account
             "None".into(),
         ));
     } else {
-        for account in &settings.email_accounts {
+        for account in settings.email_accounts.iter().take(MAX_EMAIL_ACCOUNTS) {
             v.push(info(
                 "accounts.email.list",
                 Section::EmailAccounts,
                 &account.label,
                 &format!("{} · placeholder, not connected", account.provider.label()),
                 account.address.clone(),
+            ));
+        }
+        if settings.email_accounts.len() > MAX_EMAIL_ACCOUNTS {
+            v.push(info(
+                "accounts.email.list",
+                Section::EmailAccounts,
+                "Email accounts",
+                "Additional accounts are over the cap and not shown",
+                format!(
+                    "{} more (truncated)",
+                    settings.email_accounts.len() - MAX_EMAIL_ACCOUNTS
+                ),
             ));
         }
     }
@@ -2296,7 +2833,7 @@ pub enum ExecStatus {
     Refused,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExecOutcome {
     pub status: ExecStatus,
     pub message: String,
@@ -2349,19 +2886,33 @@ pub fn valid_username_strict(s: &str) -> bool {
 
 /// Parse `passwd -S <user>`: `user P 01/01/2026 0 99999 7 -1`
 /// (P = password set, L = locked, NP = no password).
+fn bounded_last_line(text: &str) -> String {
+    let tail = &text[text.len().saturating_sub(4096)..];
+    let tail = tail
+        .char_indices()
+        .find(|(_, c)| !c.is_control() || *c == '\n')
+        .map(|(i, _)| &tail[i..])
+        .unwrap_or(tail);
+    bounded_detail(tail.trim().lines().last().unwrap_or(""), 256)
+}
+
 pub fn parse_passwd_status(stdout: &str) -> Option<&'static str> {
     // Complete shape only (proof31): a truncated line or a
     // garbage username is not a definite status. Every
     // trailing field must also be canonical (proof32):
     // a real MM/DD/YYYY date and integer age fields.
-    let f: Vec<&str> = stdout.split_whitespace().collect();
+    if stdout.len() > 512 {
+        return None;
+    }
+    let f: Vec<&str> = stdout.split_whitespace().take(8).collect();
     if f.len() != 7 || !valid_username_strict(f[0]) {
         return None;
     }
     let date: Vec<&str> = f[2].split('/').collect();
     let canonical_int = |s: &str, min: i64| {
-        s.parse::<i64>()
-            .is_ok_and(|n| n >= min && n.to_string() == s)
+        s.len() <= 10
+            && s.parse::<i64>()
+                .is_ok_and(|n| n >= min && n.to_string() == s)
     };
     let date_ok = date.len() == 3
         && date[0].len() == 2
@@ -2402,16 +2953,23 @@ pub fn parse_fprintd_list(stdout: &str) -> Vec<String> {
         "right-ring-finger",
         "right-little-finger",
     ];
-    stdout
-        .lines()
-        .filter_map(|l| {
-            let t = l.trim().trim_start_matches('-').trim();
-            // "- #0: right-index-finger" or a bare finger name.
-            let finger = t.rsplit(':').next()?.trim();
-            FINGERS.contains(&finger).then(|| finger.to_string())
-        })
-        .take(10)
-        .collect()
+    let mut out: Vec<String> = Vec::new();
+    for line in stdout.lines().take(4096) {
+        if line.len() > 256 {
+            continue;
+        }
+        let t = line.trim().trim_start_matches('-').trim();
+        let Some(finger) = t.rsplit(':').next().map(str::trim) else {
+            continue;
+        };
+        if FINGERS.contains(&finger) && !out.iter().any(|f| f == finger) {
+            out.push(finger.to_string());
+            if out.len() >= FINGERS.len() {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Live sign-in status lines for the Accounts page, probed from
@@ -2458,9 +3016,9 @@ pub fn probe_signin_with(
             }
             Ok(o) => format!(
                 "fprintd present; status failed: {}",
-                o.stderr.trim().lines().last().unwrap_or("no device?")
+                bounded_last_line(&o.stderr)
             ),
-            Err(e) => format!("fprintd unavailable: {e}"),
+            Err(e) => format!("fprintd unavailable: {}", bounded_detail(&e, 256)),
         }
     } else {
         "fprintd present".into()
@@ -2539,7 +3097,10 @@ pub fn configure_signin_with(
                 ),
                 Err(e) => ExecOutcome::new(
                     ExecStatus::Unavailable,
-                    format!("{term} could not start: {e}; run `passwd` yourself"),
+                    format!(
+                        "{term} could not start: {}; run `passwd` yourself",
+                        bounded_detail(&e.to_string(), 256)
+                    ),
                     attempted,
                 ),
             }
@@ -2564,7 +3125,7 @@ pub fn configure_signin_with(
                     ExecStatus::Failed,
                     format!(
                         "fprintd-enroll finished without enroll-completed: {}",
-                        o.stdout.trim().lines().last().unwrap_or("no output")
+                        bounded_last_line(&o.stdout)
                     ),
                     attempted,
                 ),
@@ -2572,19 +3133,23 @@ pub fn configure_signin_with(
                     ExecStatus::Failed,
                     format!(
                         "fingerprint enrollment failed: {}",
-                        o.stderr
-                            .trim()
-                            .lines()
-                            .last()
-                            .filter(|l| !l.is_empty())
-                            .or_else(|| o.stdout.trim().lines().last())
-                            .unwrap_or("no output")
+                        {
+                            let err = bounded_last_line(&o.stderr);
+                            if err.is_empty() {
+                                bounded_last_line(&o.stdout)
+                            } else {
+                                err
+                            }
+                        }
                     ),
                     attempted,
                 ),
                 Err(e) => ExecOutcome::new(
                     ExecStatus::Unavailable,
-                    format!("fprintd-enroll unavailable: {e}; nothing enrolled"),
+                    format!(
+                        "fprintd-enroll unavailable: {}; nothing enrolled",
+                        bounded_detail(&e, 256)
+                    ),
                     attempted,
                 ),
             }
@@ -2599,19 +3164,20 @@ pub fn configure_signin_with(
                 ExecStatus::Failed,
                 format!(
                     "Howdy enrollment failed (it needs admin and a camera): {}",
-                    o.stderr
-                        .trim()
-                        .lines()
-                        .last()
-                        .filter(|l| !l.is_empty())
-                        .or_else(|| o.stdout.trim().lines().last())
-                        .unwrap_or("no output")
+                    {
+                            let err = bounded_last_line(&o.stderr);
+                            if err.is_empty() {
+                                bounded_last_line(&o.stdout)
+                            } else {
+                                err
+                            }
+                        }
                 ),
                 attempted,
             ),
             Err(e) => ExecOutcome::new(
                 ExecStatus::Unavailable,
-                format!("Howdy unavailable: {e}; nothing enrolled"),
+                format!("Howdy unavailable: {}; nothing enrolled", bounded_detail(&e, 256)),
                 attempted,
             ),
         },
@@ -2629,7 +3195,10 @@ pub fn set_profile_picture(home: &std::path::Path, source: &std::path::Path) -> 
         None => {
             return ExecOutcome::new(
                 ExecStatus::Unavailable,
-                format!("could not read {}", source.display()),
+                format!(
+                    "could not read {}",
+                    bounded_render(&source.to_string_lossy(), 256)
+                ),
                 Vec::new(),
             )
         }
@@ -2655,7 +3224,11 @@ pub fn set_profile_picture(home: &std::path::Path, source: &std::path::Path) -> 
         if let Err(e) = std::fs::write(&dest, &bytes) {
             return ExecOutcome::new(
                 ExecStatus::Failed,
-                format!("could not write {}: {e}", dest.display()),
+                format!(
+                    "could not write {}: {}",
+                    bounded_render(&dest.to_string_lossy(), 256),
+                    bounded_detail(&e.to_string(), 256)
+                ),
                 Vec::new(),
             );
         }
@@ -2664,7 +3237,10 @@ pub fn set_profile_picture(home: &std::path::Path, source: &std::path::Path) -> 
             _ => {
                 return ExecOutcome::new(
                     ExecStatus::Failed,
-                    format!("profile picture read-back disagrees at {}", dest.display()),
+                    format!(
+                        "profile picture read-back disagrees at {}",
+                        bounded_render(&dest.to_string_lossy(), 256)
+                    ),
                     Vec::new(),
                 )
             }
@@ -2674,7 +3250,7 @@ pub fn set_profile_picture(home: &std::path::Path, source: &std::path::Path) -> 
         ExecStatus::Applied,
         format!(
             "Profile picture set from {} ({} bytes, ~/.face + ~/.face.icon)",
-            source.display(),
+            bounded_render(&source.to_string_lossy(), 256),
             bytes.len()
         ),
         Vec::new(),
@@ -4039,5 +4615,142 @@ mod remy2433_tests {
         let entries = parse_passwd(&format!("{ros}mallory:x:1000x:1000:M:/home/m:/bin/bash\n"));
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert_eq!(entries[0].name, "ros");
+    }
+}
+
+#[cfg(test)]
+mod accounts_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn accounts_invisible_bounded_wrongtyped_aggregate_benign_pins() {
+        // Complete invisible class stripped/refused alike.
+        for bad in [
+            '\u{115f}',
+            '\u{1160}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{2800}',
+            '\u{0600}',
+            '\u{110bd}',
+            '\u{13430}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0001}',
+            '\u{e0080}',
+            '\u{fff0}',
+            '\u{17b4}',
+        ] {
+            assert!(is_invisible_char(bad), "{bad:?}");
+            assert_eq!(sanitize(&format!("a{bad}b"), 64), "ab");
+            assert!(validate_email_address(&format!("a{bad}@example.com")).is_err());
+        }
+        // Benign combining/internal-space twins exact.
+        assert_eq!(sanitize("Jose\u{301} Smith", 128), "Jose\u{301} Smith");
+        assert!(validate_username("alice_1").is_ok());
+        assert!(validate_email_address("alice@example.com").is_ok());
+
+        // Flood identities refused from length, not scanned whole.
+        assert!(validate_username(&" ".repeat(1_000_000)).is_err());
+        assert!(validate_email_address(&"a".repeat(1_000_000)).is_err());
+        assert_eq!(bounded_echo(&"z".repeat(1_000_000)).len() < 80, true);
+        assert_eq!(sanitize(&"\u{200b}".repeat(1_000_000), 64), "");
+
+        // Wrong-typed restrictive values fail closed; folded
+        // variant keys judge like exact keys, first wins.
+        let s = AccountsSettings::parse(
+            "signin.auto_login=yes\nsignin.require_signin_on_wake=0\n\
+             agent.enabled=null\nagent.audit.enabled=\"false\"\n\
+             agent.audit.log_denied=[]\nsync.enabled=maybe\n",
+        );
+        assert!(!s.sign_in.auto_login && s.sign_in.require_signin_on_wake);
+        assert!(!s.agent.enabled && s.agent.audit.enabled && s.agent.audit.log_denied);
+        assert!(!s.sync.enabled);
+        let s = AccountsSettings::parse(
+            "AGENT\u{200b}.ENABLED=false\nagent.enabled=true\n\
+             signin-auto-login=true\n",
+        );
+        assert!(!s.agent.enabled);
+        assert!(s.sign_in.auto_login);
+
+        // Aggregate flood exhausts budget and downgrades
+        // permissive values set before it.
+        let flood = format!(
+            "signin.auto_login=true\nagent.enabled=true\n{}",
+            format!("unknown={}\n", "x".repeat(8192)).repeat(64)
+        );
+        let s = AccountsSettings::parse(&flood);
+        assert!(!s.sign_in.auto_login && !s.agent.enabled);
+        assert!(s.sign_in.require_signin_on_wake && s.agent.audit.enabled);
+        // Benign full config exact through serializer reparse.
+        let mut benign = AccountsSettings::default();
+        benign.family.insert("alice".into());
+        benign
+            .add_email_account(
+                EmailAccount::new("Work", "Alice@Example.com", EmailProvider::Gmail).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(AccountsSettings::parse(&benign.to_text()), benign);
+
+        // Forged over-cap validate/rows/Debug bounded.
+        let mut forged = AccountsSettings::default();
+        for i in 0..1000 {
+            forged
+                .family
+                .insert(format!("bad name {i} {}", "x".repeat(1000)));
+            forged.email_accounts.push(EmailAccount {
+                label: "x".repeat(100_000),
+                address: "x".repeat(100_000),
+                provider: EmailProvider::Other,
+                connected: true,
+            });
+        }
+        assert!(forged.validate().len() <= MAX_VALIDATION_ISSUES);
+        assert!(format!("{forged:?}").len() < 4096);
+        let snap = AccountsSnapshot {
+            current: None,
+            others: (0..1000)
+                .map(|i| OtherUser {
+                    username: format!("user{i}"),
+                    display_name: "y".repeat(100_000),
+                    uid: 1000 + i,
+                    account_type: AccountType::Standard,
+                    family_member: i % 2 == 0,
+                })
+                .collect(),
+        };
+        let rendered = rows(&forged, &snap);
+        assert!(rendered.len() < 64);
+        assert!(rendered
+            .iter()
+            .all(|r| r.label.len() < 512 && r.desc.len() < 1024));
+
+        // Audit redaction: assignments/bearer/userinfo redacted,
+        // benign policy prose exact.
+        let mut log = AuditLog::new(10);
+        log.record(
+            1,
+            AgentAction::ReadFiles,
+            Decision::Allow,
+            "password=hunter2 token: abc Bearer xyz https://u:p@example.com/x",
+            true,
+        );
+        let detail = &log.entries()[0].detail;
+        assert!(!detail.contains("hunter2"), "hunter leaked");
+        assert!(
+            !detail.contains("xyz"),
+            "bearer leaked: {}",
+            detail.replace("hunter2", "H")
+        );
+        assert!(!detail.contains("u:p@"), "{detail}");
+        log.record(
+            2,
+            AgentAction::ReadFiles,
+            Decision::Allow,
+            "password policy updated",
+            true,
+        );
+        assert_eq!(log.entries()[1].detail, "password policy updated");
+        assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
     }
 }
