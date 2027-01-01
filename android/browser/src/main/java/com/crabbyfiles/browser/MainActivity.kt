@@ -466,7 +466,17 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun trustedHost(url: String): Boolean {
+        val host = try { URL(url).host.lowercase() } catch (_: Exception) { return false }
+        return prefs().getStringSet(KEY_TRUSTED_HOSTS, emptySet())?.contains(host) == true
+    }
+    private fun trustHost(url: String) {
+        val host = try { URL(url).host.lowercase() } catch (_: Exception) { return }
+        val set = (prefs().getStringSet(KEY_TRUSTED_HOSTS, emptySet()) ?: emptySet()).toMutableSet()
+        set.add(host); prefs().edit().putStringSet(KEY_TRUSTED_HOSTS, set).apply()
+    }
     private fun confirmOpen(url: String, pushHistory: Boolean) {
+        if (trustedHost(url)) { navigate(url, pushHistory, allowPrivate = true); return }
         val parsed = try { URL(url) } catch (_: Exception) { null }
         val why = when {
             parsed != null && isPrivateHost(parsed.host) ->
@@ -478,6 +488,9 @@ class MainActivity : Activity() {
             .setMessage("$why\n\n$url")
             .setPositiveButton("Open") { _, _ ->
                 navigate(url, pushHistory, allowPrivate = true)
+            }
+            .setNeutralButton("Always allow this site") { _, _ ->
+                trustHost(url); navigate(url, pushHistory, allowPrivate = true)
             }
             .setNegativeButton("Cancel") { _, _ -> }
             .show()
@@ -564,6 +577,7 @@ class MainActivity : Activity() {
     }
 
     private fun confirmReaderLink(url: String, privateTarget: Boolean) {
+        if (trustedHost(url)) { navigate(url, pushHistory = true, allowPrivate = true); return }
         AlertDialog.Builder(this)
             .setTitle("Open this link?")
             .setMessage(
@@ -576,6 +590,9 @@ class MainActivity : Activity() {
             )
             .setPositiveButton("Open") { _, _ ->
                 navigate(url, pushHistory = true, allowPrivate = true)
+            }
+            .setNeutralButton("Always allow this site") { _, _ ->
+                trustHost(url); navigate(url, pushHistory = true, allowPrivate = true)
             }
             .setNegativeButton("Cancel") { _, _ -> }
             .show()
@@ -1732,6 +1749,7 @@ class MainActivity : Activity() {
         private const val KEY_BOOKMARKS = "bookmarks"
         private const val KEY_RENDERED = "prefer_rendered"
         private const val KEY_HISTORY = "history"
+        private const val KEY_TRUSTED_HOSTS = "trusted_hosts"
         private const val MAX_FETCH_BYTES = 2 * 1024 * 1024
         private const val MAX_SCRIPTS = 24
         private const val MAX_SCRIPT_BYTES = 256 * 1024
