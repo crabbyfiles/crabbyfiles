@@ -31,6 +31,13 @@
 //! Invalid values fall back or clamp, so a hand-edited file can never
 //! produce an unsafe configuration; [`PowerSettings::validate`]
 //! reports every out-of-range or inconsistent value instead.
+//!
+//! Testing backlog owed (not claimed done): real-hardware power
+//! smoke on Windows/macOS/Linux (battery/AC readout, profile and
+//! timeout apply/read-back, lid/button and sleep/hibernate,
+//! charge-limit firmware, wake timers, screen-reader announcement),
+//! owner chief/hardware; see [`TESTING_BACKLOG_OWED`]. Offline
+//! model tests only in this bundle.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -58,6 +65,134 @@ pub const MAX_SESSION_DELAY_SECS: u32 = 3600;
 pub const MAX_WAKE_TIMERS: usize = 32;
 pub const MAX_APP_POLICIES: usize = 128;
 pub const MAX_ENERGY_SAMPLES: usize = 10_080; // one week, per minute
+pub const MAX_SUPPLIES: usize = 64;
+pub const MAX_SUPPLY_FILES: usize = 256;
+pub const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_CONFIG_LINES: usize = 32_768;
+pub const MAX_CONFIG_LINE_BYTES: usize = 4096;
+pub const MAX_PLAN_STEPS: usize = 32;
+pub const MAX_ARGV: usize = 16;
+pub const MAX_USAGE_ENTRIES: usize = 1024;
+pub const MAX_VALIDATION_ISSUES: usize = 128;
+pub const MAX_AGENT_ACTIONS_PER_SESSION: u32 = 10_000;
+pub const MAX_AUDIT_RETENTION_DAYS: u16 = 3650;
+pub const TESTING_BACKLOG_OWED: &str = "owner chief/hardware: real-hardware power smoke on Windows/macOS/Linux (battery/AC readout, profile and timeout apply/read-back, lid/button and sleep/hibernate, charge-limit firmware, wake timers, screen-reader announcement)";
+
+/// Complete Unicode format (Cf) class plus line/paragraph
+/// separators, matching the Display/Sound applets: bidi, zero-width,
+/// tag, and other format characters never render raw.
+pub fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}'
+        | '\u{070f}' | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{180e}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+fn fnv1a_bounded(prefix: &str, total_len: usize, tail: &str) -> u64 {
+    // Hash only the bounded rendered prefix, the total length,
+    // and a bounded tail: a forged middle is never scanned to
+    // render a short label. This is a display distinction, not
+    // an identity key: inputs differing only in an unscanned
+    // middle can render alike.
+    let mut hash = 0xcbf29ce484222325u64;
+    for b in prefix
+        .bytes()
+        .chain(total_len.to_le_bytes())
+        .chain(tail.bytes())
+    {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+/// Invisible characters judged by category, not spelling: the
+/// Unicode default-ignorable class (format characters, variation
+/// selectors, combining grapheme joiner, Mongolian free variation
+/// selectors, Hangul fillers), blank/filler characters (Braille
+/// blank, object replacement), noncharacters, and controls.
+/// Same neutralisation class in labels, readouts, and rendering,
+/// so every sink agrees on an invisible-only name.
+pub fn is_invisible_char(c: char) -> bool {
+    let cp = c as u32;
+    c.is_control()
+        || is_format_char(c)
+        // Noncharacters: U+FDD0..=U+FDEF and the last two code
+        // points of every plane.
+        || (0xfdd0..=0xfdef).contains(&cp)
+        || cp & 0xfffe == 0xfffe
+        || matches!(c,
+            '\u{034f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{2800}' | '\u{3164}'
+            | '\u{ffa0}' | '\u{fffc}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{e0100}'..='\u{e01ef}')
+}
+/// Bounded, control/format/invisible-neutralised rendering. Only
+/// the first `max_chars + 1` characters and a bounded 64-character
+/// tail are ever scanned, however long the forged input;
+/// truncation or neutralisation appends a hash of that bounded
+/// head, the total length, and the bounded tail, so identities
+/// differing at either end stay distinct without leaking or
+/// scanning the middle (a middle-only difference can collide;
+/// this is display text, not an identity key).
+pub fn bounded_render(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut changed = false;
+    let mut n = 0usize;
+    for c in text.chars().take(max_chars.saturating_add(1)) {
+        if n >= max_chars {
+            changed = true;
+            break;
+        }
+        n += 1;
+        if c == '\t' || is_invisible_char(c) {
+            changed = true;
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    if changed {
+        let keep: String = out.chars().take(max_chars.saturating_sub(18)).collect();
+        // Bounded tail, scanned from the end: identities that
+        // differ only in their final characters stay distinct.
+        let tail: String = text
+            .chars()
+            .rev()
+            .take(64)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!(
+            "{}#{:016x}",
+            keep.trim_end(),
+            fnv1a_bounded(&out, text.len(), &tail)
+        )
+    } else {
+        out
+    }
+}
+fn clean_readout_text(text: &str) -> Option<String> {
+    // Judge before bounding: invisible/whitespace filler, however
+    // much of it, never shields a visible tail. The scan is a
+    // single allocation-free pass over the already-materialised
+    // readout (the sysfs reader caps files at 4 KiB) and stops at
+    // the first visible character; only the rendered name is
+    // bounded. Empty after neutralisation is not reported,
+    // exactly like the empty-string twin.
+    let visible_at = text
+        .char_indices()
+        .find(|(_, c)| !c.is_whitespace() && !is_invisible_char(*c))
+        .map(|(i, _)| i);
+    visible_at.map(|i| bounded_render(&text[i..], 128))
+}
+fn has_identity(text: &str) -> bool {
+    // Callers length-check first; the scan itself is also capped.
+    text.bytes().take(129).any(|b| b.is_ascii_alphanumeric())
+}
 
 // ------------------------------------------------------------------
 // Battery / AC readout (Linux sysfs, read-only)
@@ -218,7 +353,7 @@ impl CapacityLevel {
 /// One battery as read from sysfs. Every measured field is `Option`:
 /// kernels, firmware, VMs, and desktops omit different subsets, and
 /// `None` must render as "not reported", never as zero.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct BatteryInfo {
     /// Sysfs directory name, e.g. `BAT0`. Validated, path-safe.
     pub name: String,
@@ -323,21 +458,18 @@ impl BatteryInfo {
     }
 
     pub fn summary(&self) -> String {
+        let name = bounded_render(&self.name, 64);
         if !self.present {
-            return format!("{}: not present", self.name);
+            return format!("{name}: not present");
         }
-        match self.capacity_pct {
-            Some(pct) => format!("{}: {}%, {}", self.name, pct, self.status.label()),
-            None => format!(
-                "{}: charge not reported, {}",
-                self.name,
-                self.status.label()
-            ),
+        match self.capacity_pct.filter(|pct| *pct <= 100) {
+            Some(pct) => format!("{name}: {pct}%, {}", self.status.label()),
+            None => format!("{name}: charge not reported, {}", self.status.label()),
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AcAdapter {
     pub name: String,
     /// `online` file: `None` when the kernel does not report it.
@@ -365,7 +497,7 @@ impl SupplyKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SnapshotSource {
     LinuxSysfs,
     /// Parsed from caller-supplied fixture data (tests, previews).
@@ -376,7 +508,7 @@ pub enum SnapshotSource {
 
 /// A point-in-time power readout. Empty `batteries` is a normal,
 /// honest result on desktops and VMs.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct PowerSnapshot {
     pub batteries: Vec<BatteryInfo>,
     pub ac_adapters: Vec<AcAdapter>,
@@ -389,7 +521,7 @@ impl PowerSnapshot {
         Self {
             batteries: Vec::new(),
             ac_adapters: Vec::new(),
-            source: SnapshotSource::Unavailable(reason.to_string()),
+            source: SnapshotSource::Unavailable(bounded_render(reason.trim(), 128)),
             read_at_unix: None,
         }
     }
@@ -418,7 +550,7 @@ impl PowerSnapshot {
     /// One honest line for a header/tray tooltip.
     pub fn summary(&self) -> String {
         if let SnapshotSource::Unavailable(reason) = &self.source {
-            return format!("Power status unavailable: {reason}");
+            return format!("Power status unavailable: {}", bounded_render(reason, 128));
         }
         match self.primary_battery() {
             None => match self.on_ac() {
@@ -454,12 +586,14 @@ pub fn fmt_minutes(min: u32) -> String {
 /// Reject anything path-like before it reaches a file path or a
 /// planned command argument.
 pub fn valid_supply_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
+    name.len() <= 64
+        && has_identity(name)
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        && !name.starts_with('.')
+        && !name.starts_with(['.', '-'])
+        && !name.ends_with('.')
+        && !name.contains("..")
 }
 
 fn parse_u64(text: &str) -> Option<u64> {
@@ -545,16 +679,27 @@ pub fn parse_supply_files(
     if !valid_supply_name(name) {
         return None;
     }
+    // Judge before capping: only whitelisted files are considered,
+    // however many junk entries precede them, in one pass.
     // Duplicate keys are ambiguous: a duplicated field reads
     // as absent, and a duplicated type refuses the supply.
-    if files.iter().filter(|(k, _)| *k == "type").count() > 1 {
-        return None;
+    let mut slots: Vec<Option<&str>> = vec![None; SUPPLY_FILES.len()];
+    let mut duplicated = vec![false; SUPPLY_FILES.len()];
+    for (key, value) in files {
+        if let Some(i) = SUPPLY_FILES.iter().position(|f| f == key) {
+            if slots[i].is_some() {
+                duplicated[i] = true;
+            } else {
+                slots[i] = Some(value);
+            }
+        }
     }
     let get = |key: &str| {
-        let mut it = files.iter().filter(|(k, _)| *k == key);
-        match (it.next(), it.next()) {
-            (Some((_, v)), None) => Some(*v),
-            _ => None,
+        let i = SUPPLY_FILES.iter().position(|f| *f == key)?;
+        if duplicated[i] {
+            None
+        } else {
+            slots[i]
         }
     };
     let kind = SupplyKind::from_sysfs(get("type")?);
@@ -566,9 +711,10 @@ pub fn parse_supply_files(
                 Some(v) => v.strip_suffix('\n').unwrap_or(v) == "1",
                 None => true,
             };
-            b.manufacturer = get("manufacturer").map(|v| v.trim().to_string());
-            b.model = get("model_name").map(|v| v.trim().to_string());
-            b.has_serial = get("serial_number").is_some_and(|v| !v.trim().is_empty());
+            b.manufacturer = get("manufacturer").and_then(clean_readout_text);
+            b.model = get("model_name").and_then(clean_readout_text);
+            b.has_serial =
+                get("serial_number").is_some_and(|v| v.bytes().any(|b| !b.is_ascii_whitespace()));
             if let Some(v) = get("technology") {
                 b.technology = BatteryTechnology::from_sysfs(v);
             }
@@ -673,7 +819,19 @@ pub fn parse_uevent(
             "charge_control_end_threshold",
         ),
     ];
-    for line in text.lines().take(4096) {
+    if text.len() > 256 * 1024 {
+        return None;
+    }
+    // Junk/overlong lines do not consume the judged-line budget;
+    // only mapped kernel rows count toward the cap.
+    let mut judged = 0usize;
+    for line in text.lines() {
+        if judged >= 4096 {
+            break;
+        }
+        if line.len() > 4096 {
+            continue;
+        }
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
@@ -681,6 +839,7 @@ pub fn parse_uevent(
         // uevent rows. Duplicates stay duplicated so the
         // supply parser can refuse them as ambiguous.
         if let Some((_, file)) = MAP.iter().find(|(uk, _)| *uk == k) {
+            judged += 1;
             files.push((file, v));
         }
     }
@@ -700,13 +859,26 @@ pub fn read_power_supplies_from(root: &Path, read_at_unix: Option<i64>) -> Power
     let Ok(entries) = std::fs::read_dir(root) else {
         snap.source = SnapshotSource::Unavailable(format!(
             "{} is not readable on this system",
-            root.display()
+            bounded_render(&root.display().to_string(), 128)
         ));
         return snap;
     };
-    let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    // Invalid names do not consume the judged-directory budget.
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|d| {
+            d.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(valid_supply_name)
+        })
+        .take(4096)
+        .collect();
     dirs.sort();
     for dir in dirs {
+        if snap.batteries.len() + snap.ac_adapters.len() >= MAX_SUPPLIES {
+            break;
+        }
         let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -776,7 +948,7 @@ impl Privilege {
 /// A command a backend *would* run. Argv form only (no shell string),
 /// so nothing here can smuggle shell syntax. This module contains no
 /// code path that spawns it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PlannedCommand {
     pub argv: Vec<String>,
     pub privilege: Privilege,
@@ -793,7 +965,16 @@ impl PlannedCommand {
     }
     /// Display form for a confirmation dialog / audit detail.
     pub fn display(&self) -> String {
-        self.argv.join(" ")
+        let mut out: Vec<String> = self
+            .argv
+            .iter()
+            .take(MAX_ARGV)
+            .map(|a| bounded_render(a, 128))
+            .collect();
+        if self.argv.len() > MAX_ARGV {
+            out.push(format!("[+{} more]", self.argv.len() - MAX_ARGV));
+        }
+        out.join(" ")
     }
     /// Always false in this module; see [`EXECUTION_ENABLED`].
     pub fn is_executable_here(&self) -> bool {
@@ -812,7 +993,9 @@ pub enum StubError {
 impl StubError {
     pub fn message(self) -> String {
         match self {
-            Self::NotImplemented(what) => format!("not implemented yet: {what}"),
+            Self::NotImplemented(what) => {
+                format!("not implemented yet: {}", bounded_render(what, 128))
+            }
             Self::ExecutionDisabled => {
                 "execution is disabled in the settings model; a reviewed backend must run plans"
                     .into()
@@ -1101,7 +1284,8 @@ pub fn cycle_timeout(current: Option<u32>, dir: i32) -> Option<u32> {
                 .unwrap_or(0)
         });
     let len = TIMEOUT_CHOICES_MIN.len() as i32;
-    TIMEOUT_CHOICES_MIN[((idx as i32 + dir).rem_euclid(len)) as usize]
+    TIMEOUT_CHOICES_MIN
+        [((idx as i64 + i64::from(dir.signum())).rem_euclid(i64::from(len))) as usize]
 }
 
 // ------------------------------------------------------------------
@@ -1393,9 +1577,20 @@ impl BackgroundPolicy {
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|v| v.name() == name.trim())
     }
+    /// Restrictiveness rank, most restrictive first: the single
+    /// judgement every duplicate-policy sink (parse, sanitized,
+    /// lookup) shares, so a duplicate can never loosen through
+    /// one sink what another sink keeps restricted.
+    pub fn restrictiveness(self) -> u8 {
+        match self {
+            Self::Restricted => 0,
+            Self::Optimized => 1,
+            Self::Unrestricted => 2,
+        }
+    }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AppBatteryPolicy {
     pub app_id: String,
     pub background: BackgroundPolicy,
@@ -1403,7 +1598,7 @@ pub struct AppBatteryPolicy {
 
 /// Measured/estimated usage for one app over a report period. The
 /// accounting backend fills this in; the model only ranks/shares it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AppBatteryUsage {
     pub app_id: String,
     pub display_name: String,
@@ -1423,21 +1618,32 @@ impl AppBatteryUsage {
 
 /// Usage sorted heaviest-first (ties by app id, stable for tests/UI).
 pub fn rank_app_usage(usage: &[AppBatteryUsage]) -> Vec<AppBatteryUsage> {
-    let mut ranked = usage.to_vec();
-    ranked.sort_by(|a, b| {
-        b.energy_mwh
-            .cmp(&a.energy_mwh)
-            .then_with(|| a.app_id.cmp(&b.app_id))
-    });
-    ranked
+    // Judge the whole slice by reference (heaviest anywhere wins,
+    // no filler shield), clone only the capped top entries.
+    let mut ranked: Vec<(usize, &AppBatteryUsage)> = usage.iter().enumerate().collect();
+    let by_rank = |a: &(usize, &AppBatteryUsage), b: &(usize, &AppBatteryUsage)| {
+        b.1.energy_mwh
+            .cmp(&a.1.energy_mwh)
+            .then_with(|| a.1.app_id.cmp(&b.1.app_id))
+            .then_with(|| a.0.cmp(&b.0))
+    };
+    if ranked.len() > MAX_USAGE_ENTRIES {
+        ranked.select_nth_unstable_by(MAX_USAGE_ENTRIES - 1, by_rank);
+        ranked.truncate(MAX_USAGE_ENTRIES);
+    }
+    ranked.sort_by(by_rank);
+    ranked.into_iter().map(|(_, u)| u.clone()).collect()
 }
 
 pub fn valid_app_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
+    id.len() <= 128
+        && has_identity(id)
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !id.starts_with(['.', '-'])
+        && !id.ends_with('.')
+        && !id.contains("..")
 }
 
 // ------------------------------------------------------------------
@@ -1473,7 +1679,13 @@ impl ChargeLimitSettings {
     /// appear in a path. Empty when the limit is disabled (the plan
     /// to *clear* a limit is `plan_clear_charge_limit`).
     pub fn plan_commands(&self, battery_name: &str) -> Vec<PlannedCommand> {
-        if !self.enabled || !valid_supply_name(battery_name) {
+        if !self.enabled
+            || !valid_supply_name(battery_name)
+            || !(MIN_CHARGE_LIMIT_PCT..=MAX_CHARGE_LIMIT_PCT).contains(&self.limit_pct)
+            || self
+                .start_threshold_pct
+                .is_some_and(|start| start >= self.limit_pct)
+        {
             return Vec::new();
         }
         let base = format!("/sys/class/power_supply/{battery_name}");
@@ -1581,19 +1793,23 @@ impl WakeSchedule {
     }
     fn decode(text: &str) -> Option<Self> {
         let mut parts = text.split(':');
-        match parts.next()? {
+        let out = match parts.next()? {
             "once" => Some(Self::Once {
-                unix_secs: parts.next()?.parse().ok()?,
+                unix_secs: parse_i64(parts.next()?)?,
             }),
             "daily" => Some(Self::Daily {
-                minute_of_day: parts.next()?.parse().ok()?,
+                minute_of_day: u16::try_from(canonical_u64(parts.next()?)?).ok()?,
             }),
             "weekly" => Some(Self::Weekly {
-                weekday_mask: parts.next()?.parse().ok()?,
-                minute_of_day: parts.next()?.parse().ok()?,
+                weekday_mask: u8::try_from(canonical_u64(parts.next()?)?).ok()?,
+                minute_of_day: u16::try_from(canonical_u64(parts.next()?)?).ok()?,
             }),
             _ => None,
+        }?;
+        if parts.next().is_some() {
+            return None;
         }
+        Some(out)
     }
 }
 
@@ -1645,7 +1861,7 @@ impl WakeFrom {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WakeTimer {
     pub id: String,
     pub label: String,
@@ -1662,7 +1878,7 @@ impl WakeTimer {
     /// a real RTC alarm; recurring timers need a scheduler to arm
     /// each occurrence, so only the arming command is planned).
     pub fn plan_commands(&self) -> Vec<PlannedCommand> {
-        if !self.enabled {
+        if !self.enabled || !validate_wake_timer(self).is_empty() {
             return Vec::new();
         }
         match self.schedule {
@@ -1760,7 +1976,7 @@ pub enum ConfirmationRequirement {
 
 /// A fully described session action awaiting confirmation. Building
 /// or confirming a plan never executes it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SessionActionPlan {
     pub action: SessionAction,
     /// Countdown before acting (0..=3600); cancellable by the UI.
@@ -1799,7 +2015,7 @@ pub fn plan_session_action(
         action,
         delay_secs: delay_secs.min(MAX_SESSION_DELAY_SECS),
         save_session,
-        inhibitors,
+        inhibitors: inhibitors.into_iter().take(32).collect(),
         force,
         commands: vec![PlannedCommand {
             argv,
@@ -1810,7 +2026,7 @@ pub fn plan_session_action(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ConfirmError {
     /// Typed phrase missing or not an exact match.
     PhraseMismatch { expected: &'static str },
@@ -1831,7 +2047,17 @@ impl ConfirmError {
             }
             Self::NotConfirmed => "confirmation required".into(),
             Self::Inhibited { inhibitors } => {
-                format!("blocked by: {}", inhibitors.join(", "))
+                let shown: Vec<String> = inhibitors
+                    .iter()
+                    .take(8)
+                    .map(|i| bounded_render(i, 128))
+                    .collect();
+                let excess = inhibitors.len().saturating_sub(shown.len());
+                if excess > 0 {
+                    format!("blocked by: {} (+{excess} more)", shown.join(", "))
+                } else {
+                    format!("blocked by: {}", shown.join(", "))
+                }
             }
             Self::IncoherentPlan => "session plan does not match its action; refusing".into(),
         }
@@ -1840,7 +2066,7 @@ impl ConfirmError {
 
 /// A confirmed plan. Still inert: `execute` always refuses here; a
 /// reviewed backend consumes `plan` after its own checks.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConfirmedPlan {
     pub plan: SessionActionPlan,
     pub confirmed_at_unix: Option<i64>,
@@ -1865,11 +2091,7 @@ fn plan_coherent(plan: &SessionActionPlan) -> bool {
         i.is_empty()
             || i.len() > 128
             || i.trim() != i.as_str()
-            || i.chars().any(|c| {
-                c.is_control()
-                    || crate::settings_bundle::is_bidi_or_zero_width(c)
-                    || matches!(c, '\u{2028}' | '\u{2029}')
-            })
+            || i.chars().any(|c| c.is_control() || is_format_char(c))
     }) {
         return false;
     }
@@ -1945,7 +2167,7 @@ pub struct EnergySample {
 
 /// Aggregated energy use over a period. Estimates are labelled;
 /// nothing here pretends to be a calibrated power meter.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct EnergyReport {
     pub period_days: u32,
     pub consumed_mwh: u64,
@@ -1998,9 +2220,8 @@ pub fn build_energy_report(
 ) -> EnergyReport {
     let mut consumed: u64 = 0;
     let mut charged: u64 = 0;
-    let mut sorted: Vec<EnergySample> = samples.to_vec();
+    let mut sorted: Vec<EnergySample> = samples.iter().take(MAX_ENERGY_SAMPLES).copied().collect();
     sorted.sort_by_key(|s| s.unix_secs);
-    sorted.truncate(MAX_ENERGY_SAMPLES);
     for pair in sorted.windows(2) {
         let (a, b) = (pair[0], pair[1]);
         let dt = b.unix_secs - a.unix_secs;
@@ -2275,7 +2496,8 @@ pub struct AgentSettings {
     pub enabled: bool,
     pub permissions: BTreeMap<AgentAction, Permission>,
     pub require_confirmation_for_sensitive: bool,
-    /// Cap on agent actions per session; 0 means unlimited.
+    /// Cap on agent actions per session, finite 1..=10000;
+    /// forged 0 sanitizes/evaluates as 1, never unlimited.
     pub max_actions_per_session: u32,
     pub audit: AuditConfig,
 }
@@ -2315,7 +2537,11 @@ impl AgentSettings {
         if !self.enabled {
             return Decision::Deny("agent access to power settings is off");
         }
-        if self.max_actions_per_session > 0 && actions_used >= self.max_actions_per_session {
+        if actions_used
+            >= self
+                .max_actions_per_session
+                .clamp(1, MAX_AGENT_ACTIONS_PER_SESSION)
+        {
             return Decision::Deny("agent action limit for this session reached");
         }
         if action.is_mutation() && self.audit.require_audit_for_mutations && !self.audit.enabled {
@@ -2335,7 +2561,7 @@ impl AgentSettings {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuditEntry {
     pub unix_secs: i64,
     pub action: AgentAction,
@@ -2345,7 +2571,7 @@ pub struct AuditEntry {
 
 /// In-memory audit ring buffer; persistence/retention enforcement
 /// belongs to a future backend honoring this contract.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AuditLog {
     entries: Vec<AuditEntry>,
     pub max_entries: usize,
@@ -2367,38 +2593,43 @@ impl AuditLog {
         decision: Decision,
         detail: &str,
     ) {
-        // Spoof/control chars never enter the audit detail
-        // (proof36), and a forged cap stays bounded.
-        let cleaned: String = detail
-            .chars()
-            .filter(|c| {
-                !c.is_control()
-                    && !crate::settings_bundle::is_bidi_or_zero_width(*c)
-                    && !matches!(c, '\u{2028}' | '\u{2029}')
-            })
-            .collect();
-        let detail: String = cleaned
-            .split_whitespace()
-            .map(|tok| {
-                if self.redact_paths && (tok.contains('/') || tok.contains('\\')) {
-                    "[path]"
-                } else {
-                    tok
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(200)
-            .collect();
+        // Bounded streaming clean: spoof/control chars never enter,
+        // paths redact per token, detail caps at 200 chars, and the
+        // ring drains in one range (no quadratic remove(0)).
+        let mut out = String::new();
+        for tok in detail.split_whitespace().take(64) {
+            let tok: String = tok
+                .chars()
+                .take(256)
+                .filter(|c| !c.is_control() && !is_format_char(*c))
+                .collect();
+            if tok.is_empty() {
+                continue;
+            }
+            let piece = if self.redact_paths && (tok.contains('/') || tok.contains('\\')) {
+                "[path]".to_string()
+            } else {
+                tok
+            };
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&piece);
+            if out.chars().count() >= 200 {
+                break;
+            }
+        }
+        let detail: String = out.chars().take(200).collect();
         self.entries.push(AuditEntry {
             unix_secs,
             action,
             decision,
             detail,
         });
-        while self.entries.len() > self.max_entries.clamp(1, 10_000) {
-            self.entries.remove(0);
+        let cap = self.max_entries.clamp(1, 10_000);
+        if self.entries.len() > cap {
+            let excess = self.entries.len() - cap;
+            self.entries.drain(..excess);
         }
     }
     pub fn entries(&self) -> &[AuditEntry] {
@@ -2408,7 +2639,7 @@ impl AuditLog {
 
 /// Typed agent mutation. Values are range-checked again on apply, so
 /// constructing one directly cannot bypass validation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AgentMutation {
     SetProfile {
         source: PowerSource,
@@ -2490,7 +2721,7 @@ impl AgentMutation {
             } => format!(
                 "timeout {}.{}={}",
                 source.name(),
-                field,
+                bounded_render(field, 32),
                 fmt_timeout(*minutes)
             ),
             Self::SetSaverThreshold { pct } => format!("saver threshold={pct}%"),
@@ -2505,10 +2736,18 @@ impl AgentMutation {
                 format!("power button={}", action.name())
             }
             Self::SetAppPolicy { app_id, background } => {
-                format!("app policy {app_id}={}", background.name())
+                format!(
+                    "app policy {}={}",
+                    bounded_render(app_id, 128),
+                    background.name()
+                )
             }
-            Self::AddWakeTimer { timer } => format!("add wake timer {}", timer.id),
-            Self::RemoveWakeTimer { id } => format!("remove wake timer {id}"),
+            Self::AddWakeTimer { timer } => {
+                format!("add wake timer {}", bounded_render(&timer.id, 128))
+            }
+            Self::RemoveWakeTimer { id } => {
+                format!("remove wake timer {}", bounded_render(id, 128))
+            }
             Self::RequestSession { action, delay_secs } => {
                 format!("request {} delay={}s", action.name(), delay_secs)
             }
@@ -2516,7 +2755,7 @@ impl AgentMutation {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AgentError {
     Denied(String),
     /// Permission is `Ask` and the user has not confirmed yet.
@@ -2530,21 +2769,21 @@ pub enum AgentError {
 impl AgentError {
     pub fn message(&self) -> String {
         match self {
-            Self::Denied(why) => why.clone(),
+            Self::Denied(why) => bounded_render(why, 256),
             Self::NeedsConfirmation(action) => {
                 format!("confirmation required: {}", action.label())
             }
             Self::NeedsTypedConfirmation(phrase) => {
                 format!("type {phrase} exactly to confirm")
             }
-            Self::InvalidValue(why) => why.clone(),
-            Self::UnknownKey(key) => format!("unknown power key: {key}"),
+            Self::InvalidValue(why) => bounded_render(why, 256),
+            Self::UnknownKey(key) => format!("unknown power key: {}", bounded_render(key, 128)),
         }
     }
 }
 
 /// Per-request agent context supplied by the shell.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct AgentContext {
     pub actions_used: u32,
     /// User approved an `Ask` prompt for this request.
@@ -2637,14 +2876,14 @@ pub fn agent_get(
         "lid.ac" => settings.buttons.lid_close_ac.name().into(),
         "lid.battery" => settings.buttons.lid_close_battery.name().into(),
         "wake_timers.count" => settings.wake_timers.len().to_string(),
-        other => return Err(AgentError::UnknownKey(other.to_string())),
+        other => return Err(AgentError::UnknownKey(bounded_render(other, 128))),
     };
     Ok(value)
 }
 
 /// Outcome of an accepted agent mutation. Session requests return a
 /// confirmed-but-inert plan; they are never executed here.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AgentOutcome {
     Stored(String),
     SessionPlan(ConfirmedPlan),
@@ -2839,7 +3078,7 @@ pub fn agent_apply(
 // Root settings, validation, sanitizing
 // ------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct PowerSettings {
     pub profile: ProfileSettings,
     pub timeouts: TimeoutSettings,
@@ -2876,7 +3115,7 @@ pub enum IssueSeverity {
     Warning,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConfigIssue {
     pub field: &'static str,
     pub severity: IssueSeverity,
@@ -2911,20 +3150,18 @@ impl PowerSettings {
     pub fn app_policy(&self, app_id: &str) -> BackgroundPolicy {
         // Forged duplicate entries resolve most-restrictive
         // (proof29): a twin must never loosen Restricted.
-        let rank = |p: BackgroundPolicy| match p {
-            BackgroundPolicy::Restricted => 0,
-            BackgroundPolicy::Optimized => 1,
-            BackgroundPolicy::Unrestricted => 2,
-        };
         self.app_policies
             .iter()
             .filter(|p| p.app_id == app_id)
             .map(|p| p.background)
-            .min_by_key(|p| rank(*p))
+            .min_by_key(|p| p.restrictiveness())
             .unwrap_or(BackgroundPolicy::Optimized)
     }
 
     pub fn set_app_policy(&mut self, app_id: &str, background: BackgroundPolicy) {
+        if !valid_app_id(app_id) {
+            return;
+        }
         if let Some(existing) = self.app_policies.iter_mut().find(|p| p.app_id == app_id) {
             existing.background = background;
             // Drop stale twins so they cannot resurface (proof29).
@@ -2952,7 +3189,10 @@ impl PowerSettings {
             return Err(format!("at most {MAX_WAKE_TIMERS} wake timers"));
         }
         if self.wake_timers.iter().any(|t| t.id == timer.id) {
-            return Err(format!("duplicate wake timer id: {}", timer.id));
+            return Err(format!(
+                "duplicate wake timer id: {}",
+                bounded_render(&timer.id, 128)
+            ));
         }
         let issues = validate_wake_timer(&timer);
         if let Some(first) = issues.first() {
@@ -3085,28 +3325,34 @@ impl PowerSettings {
                 "too many wake timers (max 32)",
             ));
         }
-        for timer in &self.wake_timers {
+        for timer in self.wake_timers.iter().take(256) {
             issues.extend(validate_wake_timer(timer));
         }
         // Duplicate identities are corrupt (proof29), matching
         // add_wake_timer / per-app policy uniqueness.
         let mut seen_timers: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for timer in &self.wake_timers {
+        for timer in self.wake_timers.iter().take(256) {
             if seen_timers.contains(&timer.id.as_str()) {
                 issues.push(ConfigIssue::error(
                     "wake_timers",
-                    &format!("duplicate wake timer id: {}", timer.id),
+                    &format!(
+                        "duplicate wake timer id: {}",
+                        bounded_render(&timer.id, 128)
+                    ),
                 ));
             } else {
                 seen_timers.insert(&timer.id);
             }
         }
         let mut seen_policies: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for policy in &self.app_policies {
+        for policy in self.app_policies.iter().take(512) {
             if seen_policies.contains(&policy.app_id.as_str()) {
                 issues.push(ConfigIssue::error(
                     "app_policies",
-                    &format!("duplicate app policy: {}", policy.app_id),
+                    &format!(
+                        "duplicate app policy: {}",
+                        bounded_render(&policy.app_id, 128)
+                    ),
                 ));
             } else {
                 seen_policies.insert(&policy.app_id);
@@ -3118,18 +3364,72 @@ impl PowerSettings {
                 "too many per-app policies (max 128)",
             ));
         }
-        for policy in &self.app_policies {
+        for policy in self.app_policies.iter().take(512) {
             if !valid_app_id(&policy.app_id) {
                 issues.push(ConfigIssue::error(
                     "app_policies",
-                    &format!("invalid app id: {}", policy.app_id),
+                    &format!("invalid app id: {}", bounded_render(&policy.app_id, 128)),
                 ));
             }
+        }
+        // Judge the tail too, counted rather than itemised so
+        // issue collection stays bounded: an invalid or duplicate
+        // entry past the itemised prefix is reported by exact
+        // count, never hidden behind the too-many error alone.
+        let tail_timers = self
+            .wake_timers
+            .iter()
+            .skip(256)
+            .filter(|t| !validate_wake_timer(t).is_empty() || seen_timers.contains(&t.id.as_str()))
+            .count();
+        if tail_timers > 0 {
+            issues.push(ConfigIssue::error(
+                "wake_timers",
+                &format!("{tail_timers} further invalid/duplicate wake timer(s)"),
+            ));
+        }
+        let tail_policies = self
+            .app_policies
+            .iter()
+            .skip(512)
+            .filter(|policy| {
+                !valid_app_id(&policy.app_id) || seen_policies.contains(&policy.app_id.as_str())
+            })
+            .count();
+        if tail_policies > 0 {
+            issues.push(ConfigIssue::error(
+                "app_policies",
+                &format!("{tail_policies} further invalid/duplicate app policy(ies)"),
+            ));
+        }
+        if self.agent.max_actions_per_session == 0
+            || self.agent.max_actions_per_session > MAX_AGENT_ACTIONS_PER_SESSION
+        {
+            issues.push(ConfigIssue::error(
+                "agent.max_actions_per_session",
+                "must be 1..=10000 (finite; 0 is not unlimited)",
+            ));
+        }
+        if self.agent.audit.retention_days == 0
+            || self.agent.audit.retention_days > MAX_AUDIT_RETENTION_DAYS
+        {
+            issues.push(ConfigIssue::error(
+                "agent.audit.retention_days",
+                "must be 1..=3650",
+            ));
         }
         if self.agent.audit.max_entries == 0 || self.agent.audit.max_entries > 10_000 {
             issues.push(ConfigIssue::error(
                 "agent.audit.max_entries",
                 "must be 1..=10000",
+            ));
+        }
+        if issues.len() > MAX_VALIDATION_ISSUES {
+            let omitted = issues.len() - (MAX_VALIDATION_ISSUES - 1);
+            issues.truncate(MAX_VALIDATION_ISSUES - 1);
+            issues.push(ConfigIssue::error(
+                "validation",
+                &format!("{omitted} further issue(s) omitted"),
             ));
         }
         issues
@@ -3181,41 +3481,10 @@ impl PowerSettings {
             self.charge_limit.start_threshold_pct =
                 Some(start.min(self.charge_limit.limit_pct.saturating_sub(1)));
         }
-        // Dedupe forged twins (proof29): wake timers keep the
-        // first per id; app policies keep the most restrictive.
-        let mut seen_timers: std::collections::HashSet<String> = std::collections::HashSet::new();
-        self.wake_timers.retain(|t| {
-            if seen_timers.contains(&t.id) {
-                return false;
-            }
-            seen_timers.insert(t.id.clone());
-            true
-        });
-        self.wake_timers.truncate(MAX_WAKE_TIMERS);
-        self.app_policies.retain(|p| valid_app_id(&p.app_id));
-        let rank = |p: BackgroundPolicy| match p {
-            BackgroundPolicy::Restricted => 0,
-            BackgroundPolicy::Optimized => 1,
-            BackgroundPolicy::Unrestricted => 2,
-        };
-        let mut policies: Vec<AppBatteryPolicy> = Vec::new();
-        let mut policy_index: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-        for p in self.app_policies.drain(..) {
-            match policy_index.get(&p.app_id) {
-                Some(&i) => {
-                    if rank(p.background) < rank(policies[i].background) {
-                        policies[i].background = p.background;
-                    }
-                }
-                None => {
-                    policy_index.insert(p.app_id.clone(), policies.len());
-                    policies.push(p);
-                }
-            }
-        }
-        self.app_policies = policies;
-        self.app_policies.truncate(MAX_APP_POLICIES);
+        // Judge before capping: invalid filler never shields a
+        // valid tail, and only kept entries are cloned.
+        self.wake_timers = judged_wake_timers(&self.wake_timers);
+        self.app_policies = judged_app_policies(&self.app_policies);
         for action in AgentAction::ALL {
             if action.is_sensitive()
                 && self.agent.permissions.get(&action) == Some(&Permission::Allow)
@@ -3230,8 +3499,91 @@ impl PowerSettings {
             self.agent.audit.enabled = true;
         }
         self.agent.audit.max_entries = self.agent.audit.max_entries.clamp(1, 10_000);
+        self.agent.max_actions_per_session = self
+            .agent
+            .max_actions_per_session
+            .clamp(1, MAX_AGENT_ACTIONS_PER_SESSION);
+        self.agent.audit.retention_days = self
+            .agent
+            .audit
+            .retention_days
+            .clamp(1, MAX_AUDIT_RETENTION_DAYS);
         self
     }
+
+    /// Sanitized copy without cloning forged timer/policy floods:
+    /// only judged, capped entries are cloned.
+    pub fn sanitized_clone(&self) -> Self {
+        Self {
+            profile: self.profile,
+            timeouts: self.timeouts,
+            buttons: self.buttons,
+            saver: self.saver,
+            critical: self.critical,
+            charge_limit: self.charge_limit,
+            wake_timers: judged_wake_timers(&self.wake_timers),
+            app_policies: judged_app_policies(&self.app_policies),
+            indicator: self.indicator,
+            agent: self.agent.clone(),
+        }
+        .sanitized()
+    }
+}
+
+/// Valid, first-per-id wake timers up to the cap. Invalid filler
+/// is judged and skipped wherever it sits; scanning stops once
+/// the cap is filled, and only kept timers are cloned.
+fn judged_wake_timers(timers: &[WakeTimer]) -> Vec<WakeTimer> {
+    let mut kept: Vec<WakeTimer> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for timer in timers {
+        if kept.len() >= MAX_WAKE_TIMERS {
+            break;
+        }
+        if !validate_wake_timer(timer).is_empty() || !seen.insert(timer.id.as_str()) {
+            continue;
+        }
+        kept.push(timer.clone());
+    }
+    kept
+}
+/// Valid per-app policies up to the cap, most restrictive per
+/// app. Invalid filler never shields a valid tail; only kept
+/// policies are cloned.
+fn judged_app_policies(policies: &[AppBatteryPolicy]) -> Vec<AppBatteryPolicy> {
+    let mut kept: Vec<AppBatteryPolicy> = Vec::new();
+    let mut restricted = 0usize;
+    let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for policy in policies {
+        // Once the cap is filled with already-restricted
+        // entries, no later entry can change the result: stop
+        // instead of scanning a forged tail that cannot matter.
+        if kept.len() >= MAX_APP_POLICIES && restricted >= MAX_APP_POLICIES {
+            break;
+        }
+        if !valid_app_id(&policy.app_id) {
+            continue;
+        }
+        match index.get(policy.app_id.as_str()) {
+            Some(&i) => {
+                if policy.background.restrictiveness() < kept[i].background.restrictiveness() {
+                    if policy.background == BackgroundPolicy::Restricted {
+                        restricted += 1;
+                    }
+                    kept[i].background = policy.background;
+                }
+            }
+            None if kept.len() < MAX_APP_POLICIES => {
+                if policy.background == BackgroundPolicy::Restricted {
+                    restricted += 1;
+                }
+                index.insert(policy.app_id.as_str(), kept.len());
+                kept.push(policy.clone());
+            }
+            None => {}
+        }
+    }
+    kept
 }
 
 pub fn validate_wake_timer(timer: &WakeTimer) -> Vec<ConfigIssue> {
@@ -3242,10 +3594,34 @@ pub fn validate_wake_timer(timer: &WakeTimer) -> Vec<ConfigIssue> {
             "id must be 1..=128 chars of [A-Za-z0-9._-]",
         ));
     }
-    if timer.label.trim().is_empty() || timer.label.len() > 80 {
+    // Bounded char scan (never bytes, never the whole forged
+    // label): 1..=80 chars, visible, no control/format/invisible
+    // characters; the text form escapes field separators, so
+    // a valid label round-trips unchanged.
+    let label_ok = |text: &str, required: bool| {
+        let mut count = 0usize;
+        let mut visible = false;
+        for c in text.chars() {
+            count += 1;
+            if count > 80 || is_invisible_char(c) {
+                return false;
+            }
+            if !c.is_whitespace() {
+                visible = true;
+            }
+        }
+        visible || !required
+    };
+    if !label_ok(&timer.label, true) {
         issues.push(ConfigIssue::error(
             "wake_timers.label",
-            "label must be 1..=80 chars",
+            "label must be 1..=80 chars without control/format/invisible characters",
+        ));
+    }
+    if !label_ok(&timer.action_label, false) {
+        issues.push(ConfigIssue::error(
+            "wake_timers.action_label",
+            "action label must be at most 80 chars without control/format/invisible characters",
         ));
     }
     match timer.schedule {
@@ -3290,15 +3666,62 @@ pub fn validate_wake_timer(timer: &WakeTimer) -> Vec<ConfigIssue> {
 // Persistence: key=value text
 // ------------------------------------------------------------------
 
-fn clean_field(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            '|' | '\n' | '\r' => ' ',
-            other => other,
-        })
-        .collect::<String>()
-        .trim()
-        .to_string()
+fn clean_field(text: &str, max_chars: usize) -> String {
+    // Stream only the bounded prefix; never replace/scan a
+    // forged tail to serialize a short field. Separators,
+    // backslashes, and edge spaces escape so valid labels
+    // (including leading/trailing spaces) round-trip exactly
+    // instead of silently trimming.
+    let chars: Vec<char> = text.chars().take(max_chars).collect();
+    let mut out = String::new();
+    for (i, c) in chars.iter().enumerate() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            ' ' if i == 0 || i + 1 == chars.len() => out.push_str("\\ "),
+            c if is_invisible_char(*c) => {
+                // Neutralised to a space; escape it at an edge
+                // like a literal edge space.
+                if i == 0 || i + 1 == chars.len() {
+                    out.push_str("\\ ");
+                } else {
+                    out.push(' ');
+                }
+            }
+            c => out.push(*c),
+        }
+    }
+    out
+}
+/// Split a wake-timer value on unescaped `|`, unescaping `\|`,
+/// `\\`, and `\ ` (edge spaces); other backslashes stay literal.
+fn split_escaped_fields(value: &str) -> Vec<String> {
+    let mut fields = vec![String::new()];
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(next @ ('|' | '\\' | ' ')) => fields.last_mut().unwrap().push(next),
+                Some(next) => {
+                    fields.last_mut().unwrap().push('\\');
+                    fields.last_mut().unwrap().push(next);
+                }
+                None => fields.last_mut().unwrap().push('\\'),
+            },
+            '|' => fields.push(String::new()),
+            c => fields.last_mut().unwrap().push(c),
+        }
+    }
+    fields
+}
+fn canonical_u64(text: &str) -> Option<u64> {
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return None;
+    }
+    text.parse().ok()
 }
 
 fn fmt_opt_timeout(v: Option<u32>) -> String {
@@ -3309,29 +3732,315 @@ fn fmt_opt_timeout(v: Option<u32>) -> String {
 }
 
 fn parse_opt_timeout(text: &str) -> Option<Option<u32>> {
-    match text.trim() {
+    match text {
         "never" => Some(None),
-        other => other.parse::<u32>().ok().map(Some),
+        other => canonical_u64(other)
+            .and_then(|v| u32::try_from(v).ok())
+            .map(Some),
+    }
+}
+
+/// Whether a scalar config value is in its key's valid domain
+/// and therefore applies (and reserves the key). Judged before
+/// reserving: an invalid first line never drops a valid tail.
+/// Out-of-domain numeric values are remembered by the parser as
+/// a clamped fallback only when no valid line follows.
+fn scalar_value_applies(key: &str, value: &str) -> bool {
+    let num = |lo: u64, hi: u64| canonical_u64(value).is_some_and(|v| (lo..=hi).contains(&v));
+    match key {
+        "profile.ac" | "profile.battery" => PowerProfile::from_name(value).is_some(),
+        "buttons.lid_ac" | "buttons.lid_battery" | "buttons.power" | "buttons.sleep" => {
+            ButtonAction::from_name(value).is_some()
+        }
+        "saver.override" => SaverOverride::from_name(value).is_some(),
+        "critical.action" => CriticalAction::from_name(value).is_some(),
+        "indicator.style" => BatteryIndicatorStyle::from_name(value).is_some(),
+        "saver.threshold_pct" => num(
+            u64::from(MIN_SAVER_THRESHOLD_PCT),
+            u64::from(MAX_SAVER_THRESHOLD_PCT),
+        ),
+        "saver.brightness_cap_pct" => num(10, 100),
+        "critical.low_pct" => num(u64::from(MIN_LOW_PCT), u64::from(MAX_LOW_PCT)),
+        "critical.critical_pct" => num(u64::from(MIN_CRITICAL_PCT), u64::from(MAX_CRITICAL_PCT)),
+        "charge_limit.limit_pct" => num(
+            u64::from(MIN_CHARGE_LIMIT_PCT),
+            u64::from(MAX_CHARGE_LIMIT_PCT),
+        ),
+        "charge_limit.start_pct" => value == "none" || num(0, 99),
+        "agent.max_actions_per_session" => num(1, u64::from(MAX_AGENT_ACTIONS_PER_SESSION)),
+        "agent.audit.max_entries" => num(1, 10_000),
+        "agent.audit.retention_days" => num(1, u64::from(MAX_AUDIT_RETENTION_DAYS)),
+        _ if key.starts_with("timeouts.")
+            && key.rsplit('.').next().is_some_and(|f| {
+                matches!(f, "dim" | "screen" | "lock" | "sleep" | "hibernate")
+            }) =>
+        {
+            value == "never" || num(u64::from(MIN_TIMEOUT_MIN), u64::from(MAX_TIMEOUT_MIN))
+        }
+        _ if key.starts_with("agent.permission.") => Permission::from_str(value).is_some(),
+        // Remaining known scalar keys are booleans.
+        _ => matches!(value, "true" | "false"),
+    }
+}
+
+/// Apply one scalar/timeout/permission config line. Callers judge
+/// validity and reservation first; an out-of-domain numeric
+/// value applied here as a fallback is clamped by `sanitized`.
+fn apply_scalar_line(s: &mut PowerSettings, key: &str, value: &str) {
+    let bool_of = |v: &str| match v {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    };
+    match key {
+        "profile.ac" => {
+            if let Some(v) = PowerProfile::from_name(value) {
+                s.profile.on_ac = v;
+            }
+        }
+        "profile.battery" => {
+            if let Some(v) = PowerProfile::from_name(value) {
+                s.profile.on_battery = v;
+            }
+        }
+        "profile.auto_switch" => {
+            if let Some(v) = bool_of(value) {
+                s.profile.auto_switch_on_ac_change = v;
+            }
+        }
+        "profile.saver_overrides" => {
+            if let Some(v) = bool_of(value) {
+                s.profile.saver_overrides_profile = v;
+            }
+        }
+        "timeouts.require_sign_in_on_wake" => {
+            if let Some(v) = bool_of(value) {
+                s.timeouts.require_sign_in_on_wake = v;
+            }
+        }
+        "timeouts.dynamic_lock" => {
+            if let Some(v) = bool_of(value) {
+                s.timeouts.dynamic_lock = v;
+            }
+        }
+        "buttons.lid_ac" => {
+            if let Some(v) = ButtonAction::from_name(value) {
+                s.buttons.lid_close_ac = v;
+            }
+        }
+        "buttons.lid_battery" => {
+            if let Some(v) = ButtonAction::from_name(value) {
+                s.buttons.lid_close_battery = v;
+            }
+        }
+        "buttons.ignore_lid_when_docked" => {
+            if let Some(v) = bool_of(value) {
+                s.buttons.ignore_lid_when_docked = v;
+            }
+        }
+        "buttons.power" => {
+            if let Some(v) = ButtonAction::from_name(value) {
+                s.buttons.power_button = v;
+            }
+        }
+        "buttons.sleep" => {
+            if let Some(v) = ButtonAction::from_name(value) {
+                s.buttons.sleep_button = v;
+            }
+        }
+        "saver.auto_enable" => {
+            if let Some(v) = bool_of(value) {
+                s.saver.auto_enable = v;
+            }
+        }
+        "saver.threshold_pct" => {
+            if let Some(v) = canonical_u64(value).and_then(|v| u8::try_from(v).ok()) {
+                s.saver.threshold_pct = v;
+            }
+        }
+        "saver.disable_when_charging" => {
+            if let Some(v) = bool_of(value) {
+                s.saver.disable_when_charging = v;
+            }
+        }
+        "saver.override" => {
+            if let Some(v) = SaverOverride::from_name(value) {
+                s.saver.manual_override = v;
+            }
+        }
+        "saver.reduce_brightness" => {
+            if let Some(v) = bool_of(value) {
+                s.saver.reduce_brightness = v;
+            }
+        }
+        "saver.brightness_cap_pct" => {
+            if let Some(v) = canonical_u64(value).and_then(|v| u8::try_from(v).ok()) {
+                s.saver.brightness_cap_pct = v;
+            }
+        }
+        "saver.limit_background" => {
+            if let Some(v) = bool_of(value) {
+                s.saver.limit_background_apps = v;
+            }
+        }
+        "saver.defer_updates" => {
+            if let Some(v) = bool_of(value) {
+                s.saver.defer_updates = v;
+            }
+        }
+        "saver.reduce_visual_effects" => {
+            if let Some(v) = bool_of(value) {
+                s.saver.reduce_visual_effects = v;
+            }
+        }
+        "critical.low_pct" => {
+            if let Some(v) = canonical_u64(value).and_then(|v| u8::try_from(v).ok()) {
+                s.critical.low_pct = v;
+            }
+        }
+        "critical.critical_pct" => {
+            if let Some(v) = canonical_u64(value).and_then(|v| u8::try_from(v).ok()) {
+                s.critical.critical_pct = v;
+            }
+        }
+        "critical.action" => {
+            if let Some(v) = CriticalAction::from_name(value) {
+                s.critical.critical_action = v;
+            }
+        }
+        "critical.low_notification" => {
+            if let Some(v) = bool_of(value) {
+                s.critical.low_battery_notification = v;
+            }
+        }
+        "critical.charging_notification" => {
+            if let Some(v) = bool_of(value) {
+                s.critical.charging_notification = v;
+            }
+        }
+        "critical.full_notification" => {
+            if let Some(v) = bool_of(value) {
+                s.critical.full_charge_notification = v;
+            }
+        }
+        "charge_limit.enabled" => {
+            if let Some(v) = bool_of(value) {
+                s.charge_limit.enabled = v;
+            }
+        }
+        "charge_limit.limit_pct" => {
+            if let Some(v) = canonical_u64(value).and_then(|v| u8::try_from(v).ok()) {
+                s.charge_limit.limit_pct = v;
+            }
+        }
+        "charge_limit.start_pct" => {
+            if value == "none" {
+                s.charge_limit.start_threshold_pct = None;
+            } else if let Some(v) = canonical_u64(value).and_then(|v| u8::try_from(v).ok()) {
+                s.charge_limit.start_threshold_pct = Some(v);
+            }
+        }
+        "charge_limit.full_once" => {
+            if let Some(v) = bool_of(value) {
+                s.charge_limit.charge_to_full_once = v;
+            }
+        }
+        "indicator.show_in_tray" => {
+            if let Some(v) = bool_of(value) {
+                s.indicator.show_in_tray = v;
+            }
+        }
+        "indicator.style" => {
+            if let Some(v) = BatteryIndicatorStyle::from_name(value) {
+                s.indicator.style = v;
+            }
+        }
+        "indicator.show_on_lock_screen" => {
+            if let Some(v) = bool_of(value) {
+                s.indicator.show_on_lock_screen = v;
+            }
+        }
+        "agent.enabled" => {
+            if let Some(v) = bool_of(value) {
+                s.agent.enabled = v;
+            }
+        }
+        "agent.require_confirmation_for_sensitive" => {
+            if let Some(v) = bool_of(value) {
+                s.agent.require_confirmation_for_sensitive = v;
+            }
+        }
+        "agent.max_actions_per_session" => {
+            if let Some(v) = canonical_u64(value).and_then(|v| u32::try_from(v).ok()) {
+                s.agent.max_actions_per_session = v;
+            }
+        }
+        "agent.audit.enabled" => {
+            if let Some(v) = bool_of(value) {
+                s.agent.audit.enabled = v;
+            }
+        }
+        "agent.audit.max_entries" => {
+            if let Some(v) = canonical_u64(value).and_then(|v| u32::try_from(v).ok()) {
+                s.agent.audit.max_entries = v;
+            }
+        }
+        "agent.audit.retention_days" => {
+            if let Some(v) = canonical_u64(value).and_then(|v| u16::try_from(v).ok()) {
+                s.agent.audit.retention_days = v;
+            }
+        }
+        "agent.audit.redact_paths" => {
+            if let Some(v) = bool_of(value) {
+                s.agent.audit.redact_paths = v;
+            }
+        }
+        "agent.audit.require_for_mutations" => {
+            if let Some(v) = bool_of(value) {
+                s.agent.audit.require_audit_for_mutations = v;
+            }
+        }
+        other => {
+            if let Some(rest) = other.strip_prefix("timeouts.") {
+                if let Some((source, field)) = rest.split_once('.') {
+                    if let (Some(source), Some(minutes)) =
+                        (PowerSource::from_name(source), parse_opt_timeout(value))
+                    {
+                        s.timeouts.for_source_mut(source).set(field, minutes);
+                    }
+                }
+            } else if let Some(action_name) = other.strip_prefix("agent.permission.") {
+                if let (Some(action), Some(perm)) = (
+                    AgentAction::from_str(action_name),
+                    Permission::from_str(value),
+                ) {
+                    s.agent.permissions.insert(action, perm);
+                }
+            }
+            // Unknown keys ignored for forward compatibility.
+        }
     }
 }
 
 impl PowerSettings {
     pub fn to_text(&self) -> String {
+        let owned = self.sanitized_clone();
+        let this = &owned;
         let mut out = String::from("# Crabby Settings: power\n");
         let mut kv = |k: &str, v: String| out.push_str(&format!("{k}={v}\n"));
-        kv("profile.ac", self.profile.on_ac.name().into());
-        kv("profile.battery", self.profile.on_battery.name().into());
+        kv("profile.ac", this.profile.on_ac.name().into());
+        kv("profile.battery", this.profile.on_battery.name().into());
         kv(
             "profile.auto_switch",
-            self.profile.auto_switch_on_ac_change.to_string(),
+            this.profile.auto_switch_on_ac_change.to_string(),
         );
         kv(
             "profile.saver_overrides",
-            self.profile.saver_overrides_profile.to_string(),
+            this.profile.saver_overrides_profile.to_string(),
         );
         for (source, t) in [
-            ("ac", &self.timeouts.on_ac),
-            ("battery", &self.timeouts.on_battery),
+            ("ac", &this.timeouts.on_ac),
+            ("battery", &this.timeouts.on_battery),
         ] {
             kv(
                 &format!("timeouts.{source}.dim"),
@@ -3356,434 +4065,378 @@ impl PowerSettings {
         }
         kv(
             "timeouts.require_sign_in_on_wake",
-            self.timeouts.require_sign_in_on_wake.to_string(),
+            this.timeouts.require_sign_in_on_wake.to_string(),
         );
         kv(
             "timeouts.dynamic_lock",
-            self.timeouts.dynamic_lock.to_string(),
+            this.timeouts.dynamic_lock.to_string(),
         );
-        kv("buttons.lid_ac", self.buttons.lid_close_ac.name().into());
+        kv("buttons.lid_ac", this.buttons.lid_close_ac.name().into());
         kv(
             "buttons.lid_battery",
-            self.buttons.lid_close_battery.name().into(),
+            this.buttons.lid_close_battery.name().into(),
         );
         kv(
             "buttons.ignore_lid_when_docked",
-            self.buttons.ignore_lid_when_docked.to_string(),
+            this.buttons.ignore_lid_when_docked.to_string(),
         );
-        kv("buttons.power", self.buttons.power_button.name().into());
-        kv("buttons.sleep", self.buttons.sleep_button.name().into());
-        kv("saver.auto_enable", self.saver.auto_enable.to_string());
-        kv("saver.threshold_pct", self.saver.threshold_pct.to_string());
+        kv("buttons.power", this.buttons.power_button.name().into());
+        kv("buttons.sleep", this.buttons.sleep_button.name().into());
+        kv("saver.auto_enable", this.saver.auto_enable.to_string());
+        kv("saver.threshold_pct", this.saver.threshold_pct.to_string());
         kv(
             "saver.disable_when_charging",
-            self.saver.disable_when_charging.to_string(),
+            this.saver.disable_when_charging.to_string(),
         );
-        kv("saver.override", self.saver.manual_override.name().into());
+        kv("saver.override", this.saver.manual_override.name().into());
         kv(
             "saver.reduce_brightness",
-            self.saver.reduce_brightness.to_string(),
+            this.saver.reduce_brightness.to_string(),
         );
         kv(
             "saver.brightness_cap_pct",
-            self.saver.brightness_cap_pct.to_string(),
+            this.saver.brightness_cap_pct.to_string(),
         );
         kv(
             "saver.limit_background",
-            self.saver.limit_background_apps.to_string(),
+            this.saver.limit_background_apps.to_string(),
         );
-        kv("saver.defer_updates", self.saver.defer_updates.to_string());
+        kv("saver.defer_updates", this.saver.defer_updates.to_string());
         kv(
             "saver.reduce_visual_effects",
-            self.saver.reduce_visual_effects.to_string(),
+            this.saver.reduce_visual_effects.to_string(),
         );
-        kv("critical.low_pct", self.critical.low_pct.to_string());
+        kv("critical.low_pct", this.critical.low_pct.to_string());
         kv(
             "critical.critical_pct",
-            self.critical.critical_pct.to_string(),
+            this.critical.critical_pct.to_string(),
         );
         kv(
             "critical.action",
-            self.critical.critical_action.name().into(),
+            this.critical.critical_action.name().into(),
         );
         kv(
             "critical.low_notification",
-            self.critical.low_battery_notification.to_string(),
+            this.critical.low_battery_notification.to_string(),
         );
         kv(
             "critical.charging_notification",
-            self.critical.charging_notification.to_string(),
+            this.critical.charging_notification.to_string(),
         );
         kv(
             "critical.full_notification",
-            self.critical.full_charge_notification.to_string(),
+            this.critical.full_charge_notification.to_string(),
         );
         kv(
             "charge_limit.enabled",
-            self.charge_limit.enabled.to_string(),
+            this.charge_limit.enabled.to_string(),
         );
         kv(
             "charge_limit.limit_pct",
-            self.charge_limit.limit_pct.to_string(),
+            this.charge_limit.limit_pct.to_string(),
         );
         kv(
             "charge_limit.start_pct",
-            match self.charge_limit.start_threshold_pct {
+            match this.charge_limit.start_threshold_pct {
                 Some(v) => v.to_string(),
                 None => "none".into(),
             },
         );
         kv(
             "charge_limit.full_once",
-            self.charge_limit.charge_to_full_once.to_string(),
+            this.charge_limit.charge_to_full_once.to_string(),
         );
         kv(
             "indicator.show_in_tray",
-            self.indicator.show_in_tray.to_string(),
+            this.indicator.show_in_tray.to_string(),
         );
-        kv("indicator.style", self.indicator.style.name().into());
+        kv("indicator.style", this.indicator.style.name().into());
         kv(
             "indicator.show_on_lock_screen",
-            self.indicator.show_on_lock_screen.to_string(),
+            this.indicator.show_on_lock_screen.to_string(),
         );
-        for timer in &self.wake_timers {
+        for timer in &this.wake_timers {
             kv(
                 "wake_timer",
                 format!(
                     "{}|{}|{}|{}|{}|{}",
-                    clean_field(&timer.id),
-                    clean_field(&timer.label),
+                    clean_field(&timer.id, 128),
+                    clean_field(&timer.label, 80),
                     timer.schedule.encode(),
                     timer.enabled,
                     timer.wake_from.name(),
-                    clean_field(&timer.action_label),
+                    clean_field(&timer.action_label, 80),
                 ),
             );
         }
-        for policy in &self.app_policies {
+        for policy in &this.app_policies {
             kv(
                 "app_policy",
                 format!("{}|{}", policy.app_id, policy.background.name()),
             );
         }
-        kv("agent.enabled", self.agent.enabled.to_string());
+        kv("agent.enabled", this.agent.enabled.to_string());
         kv(
             "agent.require_confirmation_for_sensitive",
-            self.agent.require_confirmation_for_sensitive.to_string(),
+            this.agent.require_confirmation_for_sensitive.to_string(),
         );
         kv(
             "agent.max_actions_per_session",
-            self.agent.max_actions_per_session.to_string(),
+            this.agent.max_actions_per_session.to_string(),
         );
-        kv("agent.audit.enabled", self.agent.audit.enabled.to_string());
+        kv("agent.audit.enabled", this.agent.audit.enabled.to_string());
         kv(
             "agent.audit.max_entries",
-            self.agent.audit.max_entries.to_string(),
+            this.agent.audit.max_entries.to_string(),
         );
         kv(
             "agent.audit.retention_days",
-            self.agent.audit.retention_days.to_string(),
+            this.agent.audit.retention_days.to_string(),
         );
         kv(
             "agent.audit.redact_paths",
-            self.agent.audit.redact_paths.to_string(),
+            this.agent.audit.redact_paths.to_string(),
         );
         kv(
             "agent.audit.require_for_mutations",
-            self.agent.audit.require_audit_for_mutations.to_string(),
+            this.agent.audit.require_audit_for_mutations.to_string(),
         );
         for action in AgentAction::ALL {
             kv(
                 &format!("agent.permission.{}", action.as_str()),
-                self.agent.permission(action).as_str().into(),
+                this.agent.permission(action).as_str().into(),
             );
         }
         out
     }
 
-    /// Parse the text form. Unknown keys ignored; invalid values
-    /// keep defaults; the result is sanitized, so a hand-edited file
-    /// cannot widen agent permissions past the sensitive cap.
-    /// Duplicate scalar keys: first value wins (proof29);
-    /// `wake_timer` / `app_policy` repeat per identity, first
-    /// line per id/app wins.
+    /// Parse the text form. Unknown keys ignored; the result is
+    /// sanitized, so a hand-edited file cannot widen agent
+    /// permissions past the sensitive cap. Duplicate scalar
+    /// keys: the first *valid* value wins and reserves the key
+    /// (proof29) — an invalid first line never drops a valid
+    /// tail, and is only a clamped fallback when no valid line
+    /// follows. `wake_timer` repeats per id, first valid line
+    /// wins; duplicate `app_policy` lines resolve
+    /// most-restrictive, exactly like `sanitized`. Input over
+    /// the byte cap considers only complete lines within it.
     pub fn parse(text: &str) -> Self {
+        let text = if text.len() > MAX_CONFIG_BYTES {
+            let mut end = MAX_CONFIG_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            match text[..end].rfind('\n') {
+                Some(i) => &text[..i],
+                None => "",
+            }
+        } else {
+            text
+        };
         let mut s = Self::default();
         let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        let mut seen_policy_apps: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
+        let mut pending_fallbacks: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::new();
+        const KNOWN: &[&str] = &[
+            "profile.ac",
+            "profile.battery",
+            "profile.auto_switch",
+            "profile.saver_overrides",
+            "timeouts.require_sign_in_on_wake",
+            "timeouts.dynamic_lock",
+            "buttons.lid_ac",
+            "buttons.lid_battery",
+            "buttons.ignore_lid_when_docked",
+            "buttons.power",
+            "buttons.sleep",
+            "saver.auto_enable",
+            "saver.threshold_pct",
+            "saver.disable_when_charging",
+            "saver.override",
+            "saver.reduce_brightness",
+            "saver.brightness_cap_pct",
+            "saver.limit_background",
+            "saver.defer_updates",
+            "saver.reduce_visual_effects",
+            "critical.low_pct",
+            "critical.critical_pct",
+            "critical.action",
+            "critical.low_notification",
+            "critical.charging_notification",
+            "critical.full_notification",
+            "charge_limit.enabled",
+            "charge_limit.limit_pct",
+            "charge_limit.start_pct",
+            "charge_limit.full_once",
+            "indicator.show_in_tray",
+            "indicator.style",
+            "indicator.show_on_lock_screen",
+            "agent.enabled",
+            "agent.require_confirmation_for_sensitive",
+            "agent.max_actions_per_session",
+            "agent.audit.enabled",
+            "agent.audit.max_entries",
+            "agent.audit.retention_days",
+            "agent.audit.redact_paths",
+            "agent.audit.require_for_mutations",
+        ];
+        // Judge before capping: unknown, duplicate, overlong, and
+        // invalid repeat lines never consume the judged-line
+        // budget, so filler cannot shield a valid tail. The whole
+        // text is already byte-bounded above.
+        let mut judged_lines = 0usize;
         for line in text.lines() {
-            let line = line.trim();
+            if line.len() > MAX_CONFIG_LINE_BYTES {
+                continue;
+            }
+            // An escaped trailing space is label material, not
+            // line padding: never trim it away.
+            let line = line.trim_start();
+            let line = if line.ends_with("\\ ") {
+                line
+            } else {
+                line.trim_end()
+            };
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
-            let (key, value) = (key.trim(), value.trim());
-            if !matches!(key, "wake_timer" | "app_policy") {
+            let value = value.trim_start();
+            let value = if value.ends_with("\\ ") {
+                value
+            } else {
+                value.trim_end()
+            };
+            let (key, value) = (key.trim(), value);
+            // (known keys judged below)
+
+            let scalar = KNOWN.contains(&key)
+                || key
+                    .strip_prefix("timeouts.")
+                    .and_then(|rest| rest.split_once('.'))
+                    .is_some_and(|(source, field)| {
+                        PowerSource::from_name(source).is_some()
+                            && matches!(field, "dim" | "screen" | "lock" | "sleep" | "hibernate")
+                    })
+                || key
+                    .strip_prefix("agent.permission.")
+                    .is_some_and(|action| AgentAction::from_str(action).is_some());
+            if scalar {
                 if seen_keys.contains(&key) {
                     continue;
                 }
+                // Judge before reserving: only a value in the
+                // key's valid domain reserves it. An invalid
+                // line is remembered (first per key, bounded by
+                // the finite scalar key set) as a fallback.
+                if !scalar_value_applies(key, value) {
+                    pending_fallbacks.entry(key).or_insert(value);
+                    continue;
+                }
                 seen_keys.insert(key);
+            } else if key == "wake_timer" {
+                // Only a valid, new timer within the cap is judged.
+                let parts = split_escaped_fields(value);
+                let valid_new = parts.len() == 6
+                    && s.wake_timers.len() < MAX_WAKE_TIMERS
+                    && !s.wake_timers.iter().any(|t| t.id == parts[0])
+                    && matches!(parts[3].as_str(), "true" | "false")
+                    && WakeSchedule::decode(&parts[2]).is_some()
+                    && WakeFrom::from_name(&parts[4]).is_some()
+                    && validate_wake_timer(&WakeTimer {
+                        id: parts[0].clone(),
+                        label: parts[1].clone(),
+                        schedule: WakeSchedule::decode(&parts[2]).unwrap(),
+                        enabled: parts[3] == "true",
+                        wake_from: WakeFrom::from_name(&parts[4]).unwrap(),
+                        action_label: parts[5].clone(),
+                    })
+                    .is_empty();
+                if !valid_new {
+                    continue;
+                }
+            } else if key == "app_policy" {
+                // Only a valid policy that changes the judgement
+                // is judged: a new app within the cap, or a
+                // duplicate more restrictive than the stored
+                // one. Invalid, weaker-duplicate, and over-cap
+                // filler never consumes the budget or reserves
+                // the app id.
+                let judged = value.split_once('|').is_some_and(|(app_id, policy)| {
+                    valid_app_id(app_id)
+                        && BackgroundPolicy::from_name(policy).is_some_and(|background| {
+                            match s.app_policies.iter().find(|p| p.app_id == app_id) {
+                                Some(existing) => {
+                                    background.restrictiveness()
+                                        < existing.background.restrictiveness()
+                                }
+                                None => s.app_policies.len() < MAX_APP_POLICIES,
+                            }
+                        })
+                });
+                if !judged {
+                    continue;
+                }
+            } else {
+                continue;
             }
-            let bool_of = |v: &str| match v {
-                "true" => Some(true),
-                "false" => Some(false),
-                _ => None,
-            };
-            match key {
-                "profile.ac" => {
-                    if let Some(v) = PowerProfile::from_name(value) {
-                        s.profile.on_ac = v;
+            judged_lines += 1;
+            if judged_lines > MAX_CONFIG_LINES {
+                break;
+            }
+            if scalar {
+                apply_scalar_line(&mut s, key, value);
+            } else if key == "wake_timer" {
+                let parts = split_escaped_fields(value);
+                if parts.len() == 6 {
+                    if let (Some(schedule), Some(wake_from)) = (
+                        WakeSchedule::decode(&parts[2]),
+                        WakeFrom::from_name(&parts[4]),
+                    ) {
+                        let timer = WakeTimer {
+                            id: parts[0].clone(),
+                            label: parts[1].clone(),
+                            schedule,
+                            enabled: match parts[3].as_str() {
+                                "true" => true,
+                                "false" => false,
+                                _ => continue,
+                            },
+                            wake_from,
+                            action_label: parts[5].clone(),
+                        };
+                        let _ = s.add_wake_timer(timer);
                     }
                 }
-                "profile.battery" => {
-                    if let Some(v) = PowerProfile::from_name(value) {
-                        s.profile.on_battery = v;
-                    }
-                }
-                "profile.auto_switch" => {
-                    if let Some(v) = bool_of(value) {
-                        s.profile.auto_switch_on_ac_change = v;
-                    }
-                }
-                "profile.saver_overrides" => {
-                    if let Some(v) = bool_of(value) {
-                        s.profile.saver_overrides_profile = v;
-                    }
-                }
-                "timeouts.require_sign_in_on_wake" => {
-                    if let Some(v) = bool_of(value) {
-                        s.timeouts.require_sign_in_on_wake = v;
-                    }
-                }
-                "timeouts.dynamic_lock" => {
-                    if let Some(v) = bool_of(value) {
-                        s.timeouts.dynamic_lock = v;
-                    }
-                }
-                "buttons.lid_ac" => {
-                    if let Some(v) = ButtonAction::from_name(value) {
-                        s.buttons.lid_close_ac = v;
-                    }
-                }
-                "buttons.lid_battery" => {
-                    if let Some(v) = ButtonAction::from_name(value) {
-                        s.buttons.lid_close_battery = v;
-                    }
-                }
-                "buttons.ignore_lid_when_docked" => {
-                    if let Some(v) = bool_of(value) {
-                        s.buttons.ignore_lid_when_docked = v;
-                    }
-                }
-                "buttons.power" => {
-                    if let Some(v) = ButtonAction::from_name(value) {
-                        s.buttons.power_button = v;
-                    }
-                }
-                "buttons.sleep" => {
-                    if let Some(v) = ButtonAction::from_name(value) {
-                        s.buttons.sleep_button = v;
-                    }
-                }
-                "saver.auto_enable" => {
-                    if let Some(v) = bool_of(value) {
-                        s.saver.auto_enable = v;
-                    }
-                }
-                "saver.threshold_pct" => {
-                    if let Ok(v) = value.parse() {
-                        s.saver.threshold_pct = v;
-                    }
-                }
-                "saver.disable_when_charging" => {
-                    if let Some(v) = bool_of(value) {
-                        s.saver.disable_when_charging = v;
-                    }
-                }
-                "saver.override" => {
-                    if let Some(v) = SaverOverride::from_name(value) {
-                        s.saver.manual_override = v;
-                    }
-                }
-                "saver.reduce_brightness" => {
-                    if let Some(v) = bool_of(value) {
-                        s.saver.reduce_brightness = v;
-                    }
-                }
-                "saver.brightness_cap_pct" => {
-                    if let Ok(v) = value.parse() {
-                        s.saver.brightness_cap_pct = v;
-                    }
-                }
-                "saver.limit_background" => {
-                    if let Some(v) = bool_of(value) {
-                        s.saver.limit_background_apps = v;
-                    }
-                }
-                "saver.defer_updates" => {
-                    if let Some(v) = bool_of(value) {
-                        s.saver.defer_updates = v;
-                    }
-                }
-                "saver.reduce_visual_effects" => {
-                    if let Some(v) = bool_of(value) {
-                        s.saver.reduce_visual_effects = v;
-                    }
-                }
-                "critical.low_pct" => {
-                    if let Ok(v) = value.parse() {
-                        s.critical.low_pct = v;
-                    }
-                }
-                "critical.critical_pct" => {
-                    if let Ok(v) = value.parse() {
-                        s.critical.critical_pct = v;
-                    }
-                }
-                "critical.action" => {
-                    if let Some(v) = CriticalAction::from_name(value) {
-                        s.critical.critical_action = v;
-                    }
-                }
-                "critical.low_notification" => {
-                    if let Some(v) = bool_of(value) {
-                        s.critical.low_battery_notification = v;
-                    }
-                }
-                "critical.charging_notification" => {
-                    if let Some(v) = bool_of(value) {
-                        s.critical.charging_notification = v;
-                    }
-                }
-                "critical.full_notification" => {
-                    if let Some(v) = bool_of(value) {
-                        s.critical.full_charge_notification = v;
-                    }
-                }
-                "charge_limit.enabled" => {
-                    if let Some(v) = bool_of(value) {
-                        s.charge_limit.enabled = v;
-                    }
-                }
-                "charge_limit.limit_pct" => {
-                    if let Ok(v) = value.parse() {
-                        s.charge_limit.limit_pct = v;
-                    }
-                }
-                "charge_limit.start_pct" => {
-                    s.charge_limit.start_threshold_pct = value.parse().ok();
-                }
-                "charge_limit.full_once" => {
-                    if let Some(v) = bool_of(value) {
-                        s.charge_limit.charge_to_full_once = v;
-                    }
-                }
-                "indicator.show_in_tray" => {
-                    if let Some(v) = bool_of(value) {
-                        s.indicator.show_in_tray = v;
-                    }
-                }
-                "indicator.style" => {
-                    if let Some(v) = BatteryIndicatorStyle::from_name(value) {
-                        s.indicator.style = v;
-                    }
-                }
-                "indicator.show_on_lock_screen" => {
-                    if let Some(v) = bool_of(value) {
-                        s.indicator.show_on_lock_screen = v;
-                    }
-                }
-                "wake_timer" => {
-                    let parts: Vec<&str> = value.split('|').collect();
-                    if parts.len() == 6 {
-                        if let (Some(schedule), Some(wake_from)) = (
-                            WakeSchedule::decode(parts[2]),
-                            WakeFrom::from_name(parts[4]),
-                        ) {
-                            let timer = WakeTimer {
-                                id: parts[0].to_string(),
-                                label: parts[1].to_string(),
-                                schedule,
-                                enabled: parts[3] == "true",
-                                wake_from,
-                                action_label: parts[5].to_string(),
-                            };
-                            let _ = s.add_wake_timer(timer);
-                        }
-                    }
-                }
-                "app_policy" => {
-                    if let Some((app_id, policy)) = value.split_once('|') {
-                        if valid_app_id(app_id) && !seen_policy_apps.contains(app_id) {
-                            seen_policy_apps.insert(app_id.to_string());
-                            if let Some(background) = BackgroundPolicy::from_name(policy) {
-                                s.set_app_policy(app_id, background);
+            } else if key == "app_policy" {
+                // Duplicate policies resolve most-restrictive,
+                // exactly like sanitized()/lookup: a weaker
+                // duplicate never loosens through parse.
+                if let Some((app_id, policy)) = value.split_once('|') {
+                    if let Some(background) = BackgroundPolicy::from_name(policy) {
+                        if valid_app_id(app_id) {
+                            match s.app_policies.iter_mut().find(|p| p.app_id == app_id) {
+                                Some(existing) => {
+                                    if background.restrictiveness()
+                                        < existing.background.restrictiveness()
+                                    {
+                                        existing.background = background;
+                                    }
+                                }
+                                None => s.set_app_policy(app_id, background),
                             }
                         }
                     }
                 }
-                "agent.enabled" => {
-                    if let Some(v) = bool_of(value) {
-                        s.agent.enabled = v;
-                    }
-                }
-                "agent.require_confirmation_for_sensitive" => {
-                    if let Some(v) = bool_of(value) {
-                        s.agent.require_confirmation_for_sensitive = v;
-                    }
-                }
-                "agent.max_actions_per_session" => {
-                    if let Ok(v) = value.parse() {
-                        s.agent.max_actions_per_session = v;
-                    }
-                }
-                "agent.audit.enabled" => {
-                    if let Some(v) = bool_of(value) {
-                        s.agent.audit.enabled = v;
-                    }
-                }
-                "agent.audit.max_entries" => {
-                    if let Ok(v) = value.parse() {
-                        s.agent.audit.max_entries = v;
-                    }
-                }
-                "agent.audit.retention_days" => {
-                    if let Ok(v) = value.parse() {
-                        s.agent.audit.retention_days = v;
-                    }
-                }
-                "agent.audit.redact_paths" => {
-                    if let Some(v) = bool_of(value) {
-                        s.agent.audit.redact_paths = v;
-                    }
-                }
-                "agent.audit.require_for_mutations" => {
-                    if let Some(v) = bool_of(value) {
-                        s.agent.audit.require_audit_for_mutations = v;
-                    }
-                }
-                other => {
-                    if let Some(rest) = other.strip_prefix("timeouts.") {
-                        if let Some((source, field)) = rest.split_once('.') {
-                            if let (Some(source), Some(minutes)) =
-                                (PowerSource::from_name(source), parse_opt_timeout(value))
-                            {
-                                s.timeouts.for_source_mut(source).set(field, minutes);
-                            }
-                        }
-                    } else if let Some(action_name) = other.strip_prefix("agent.permission.") {
-                        if let (Some(action), Some(perm)) = (
-                            AgentAction::from_str(action_name),
-                            Permission::from_str(value),
-                        ) {
-                            s.agent.permissions.insert(action, perm);
-                        }
-                    }
-                    // Unknown keys ignored for forward compatibility.
-                }
+            }
+        }
+        // Invalid scalar lines that never reserved their key are
+        // a clamped fallback only when no valid line followed.
+        for (key, value) in pending_fallbacks {
+            if !seen_keys.contains(key) {
+                apply_scalar_line(&mut s, key, value);
             }
         }
         s.sanitized()
@@ -3837,7 +4490,7 @@ impl Section {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum RowKind {
     Info(String),
     Toggle {
@@ -3856,7 +4509,7 @@ pub enum RowKind {
     SessionAction(SessionAction),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Row {
     pub id: &'static str,
     pub label: String,
@@ -3868,16 +4521,16 @@ pub struct Row {
 fn info(id: &'static str, label: &str, desc: &str, value: String) -> Row {
     Row {
         id,
-        label: label.into(),
-        desc: desc.into(),
-        kind: RowKind::Info(value),
+        label: bounded_render(label, 128),
+        desc: bounded_render(desc, 256),
+        kind: RowKind::Info(bounded_render(&value, 256)),
     }
 }
 fn toggle(id: &'static str, label: &str, desc: &str, on: bool) -> Row {
     Row {
         id,
-        label: label.into(),
-        desc: desc.into(),
+        label: bounded_render(label, 128),
+        desc: bounded_render(desc, 256),
         kind: RowKind::Toggle { on },
     }
 }
@@ -3891,8 +4544,8 @@ fn choice<T: Copy + PartialEq>(
 ) -> Row {
     Row {
         id,
-        label: label.into(),
-        desc: desc.into(),
+        label: bounded_render(label, 128),
+        desc: bounded_render(desc, 256),
         kind: RowKind::Choice {
             options: all.iter().map(|v| label_of(*v).to_string()).collect(),
             selected: all.iter().position(|v| *v == current).unwrap_or(0),
@@ -3902,10 +4555,10 @@ fn choice<T: Copy + PartialEq>(
 fn stepper(id: &'static str, label: &str, desc: &str, text: String, frac: f32) -> Row {
     Row {
         id,
-        label: label.into(),
-        desc: desc.into(),
+        label: bounded_render(label, 128),
+        desc: bounded_render(desc, 256),
         kind: RowKind::Stepper {
-            label: text,
+            label: bounded_render(&text, 128),
             frac: frac.clamp(0.0, 1.0),
         },
     }
@@ -4149,7 +4802,7 @@ pub fn rows(section: Section, s: &PowerSettings, snapshot: &PowerSnapshot) -> Ve
                 "Firmware threshold now",
                 LIVE,
                 match snapshot.primary_battery() {
-                    Some(b) => match b.charge_end_threshold_pct {
+                    Some(b) => match b.charge_end_threshold_pct.filter(|v| *v <= 100) {
                         Some(pct) => format!("{pct}%"),
                         None => "Not reported by firmware".into(),
                     },
@@ -4172,8 +4825,10 @@ pub fn rows(section: Section, s: &PowerSettings, snapshot: &PowerSnapshot) -> Ve
                     "None".into(),
                 )]
             } else {
-                s.wake_timers
+                let mut rows: Vec<Row> = s
+                    .wake_timers
                     .iter()
+                    .take(MAX_WAKE_TIMERS)
                     .map(|t| {
                         info(
                             "power.wake_timers.item",
@@ -4187,7 +4842,19 @@ pub fn rows(section: Section, s: &PowerSettings, snapshot: &PowerSnapshot) -> Ve
                             ),
                         )
                     })
-                    .collect()
+                    .collect();
+                if s.wake_timers.len() > MAX_WAKE_TIMERS {
+                    rows.push(info(
+                        "power.wake_timers.excess",
+                        "Wake timers",
+                        PLAN,
+                        format!(
+                            "{} further timer(s) not shown",
+                            s.wake_timers.len() - MAX_WAKE_TIMERS
+                        ),
+                    ));
+                }
+                rows
             }
         }
         Section::Energy => vec![
@@ -4291,7 +4958,10 @@ fn battery_rows(s: &PowerSettings, snapshot: &PowerSnapshot) -> Vec<Row> {
                 "power.battery.capacity",
                 "Charge",
                 LIVE,
-                opt(b.capacity_pct.map(|v| format!("{v}%"))),
+                opt(b
+                    .capacity_pct
+                    .filter(|v| *v <= 100)
+                    .map(|v| format!("{v}%"))),
             ));
             rows.push(info(
                 "power.battery.status",
@@ -4357,7 +5027,7 @@ pub enum RowAction {
     Activate,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Effect {
     None,
     /// Model changed; caller persists `to_text()`.
@@ -4369,15 +5039,15 @@ pub enum Effect {
 }
 
 fn cycle<T: Copy + PartialEq>(all: &[T], current: T, dir: i32) -> T {
-    let idx = all.iter().position(|v| *v == current).unwrap_or(0) as i32;
-    all[(idx + dir).rem_euclid(all.len() as i32) as usize]
+    let idx = all.iter().position(|v| *v == current).unwrap_or(0) as i64;
+    all[(idx + i64::from(dir.signum())).rem_euclid(all.len() as i64) as usize]
 }
 
 /// Apply a row interaction to the model. Session rows only ever
 /// return a plan needing confirmation; nothing executes.
 pub fn apply(s: &mut PowerSettings, id: &str, action: RowAction) -> (Effect, String) {
     let dir = match action {
-        RowAction::Cycle { dir } | RowAction::Step { dir } => dir,
+        RowAction::Cycle { dir } | RowAction::Step { dir } => dir.signum(),
         _ => 1,
     };
     let stored = |msg: String| (Effect::StoredOnly, msg);
@@ -4551,7 +5221,10 @@ pub fn apply(s: &mut PowerSettings, id: &str, action: RowAction) -> (Effect, Str
         "power.session.shutdown" => session_effect(SessionAction::Shutdown),
         "power.session.lock" => session_effect(SessionAction::Lock),
         "power.session.logout" => session_effect(SessionAction::LogOut),
-        _ => (Effect::None, format!("unknown power row: {id}")),
+        _ => (
+            Effect::None,
+            format!("unknown power row: {}", bounded_render(id, 128)),
+        ),
     }
 }
 
@@ -4608,7 +5281,7 @@ pub enum ExecStatus {
     Refused,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExecOutcome {
     pub status: ExecStatus,
     pub message: String,
@@ -4641,12 +5314,20 @@ pub const POWER_BACKEND_PROGRAMS: &[&str] = &[
 /// (shell strings, governor writes, RTC alarms, arbitrary
 /// systemctl units) from ever reaching a runner.
 pub fn validate_power_argv(argv: &[String]) -> Result<(), String> {
+    if argv.len() > MAX_ARGV
+        || argv
+            .iter()
+            .any(|a| a.len() > 256 || a.chars().any(|c| c.is_control() || is_format_char(c)))
+    {
+        return Err("argv exceeds bounded allowlisted form".into());
+    }
     let Some((program, args)) = argv.split_first() else {
         return Err("empty argv".into());
     };
     if !POWER_BACKEND_PROGRAMS.contains(&program.as_str()) {
         return Err(format!(
-            "{program} is not an allowlisted power backend (no shell, no sudo, no direct sysfs/governor writes)"
+            "{} is not an allowlisted power backend (no shell, no sudo, no direct sysfs/governor writes)",
+            bounded_render(program, 64)
         ));
     }
     let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
@@ -4673,7 +5354,7 @@ pub fn validate_power_argv(argv: &[String]) -> Result<(), String> {
         ("systemd-inhibit", ["--list"]) => true,
         ("brightnessctl", ["set", pct]) => pct
             .strip_suffix('%')
-            .and_then(|n| n.parse::<u32>().ok())
+            .and_then(canonical_u64)
             .is_some_and(|n| n <= 100),
         ("brightnessctl", ["get"]) | ("brightnessctl", ["max"]) => true,
         _ => false,
@@ -4683,7 +5364,7 @@ pub fn validate_power_argv(argv: &[String]) -> Result<(), String> {
     } else {
         Err(format!(
             "argv {:?} is not an allowlisted power command",
-            argv.join(" ")
+            bounded_render(&argv.join(" "), 256)
         ))
     }
 }
@@ -4711,10 +5392,10 @@ pub fn execute_plan_with(
     confirmed: bool,
 ) -> ExecOutcome {
     let mut attempted: Vec<Vec<String>> = Vec::new();
-    if plan.is_empty() {
+    if plan.is_empty() || plan.len() > MAX_PLAN_STEPS {
         return ExecOutcome::new(
             ExecStatus::Refused,
-            "empty power plan; nothing to execute".into(),
+            "empty or over-cap power plan; nothing to execute".into(),
             attempted,
         );
     }
@@ -4746,7 +5427,7 @@ pub fn execute_plan_with(
     for step in plan {
         match run_argv(runner, &mut attempted, &step.argv) {
             Ok(out) if out.success => {
-                messages.push(step.description.clone());
+                messages.push(bounded_render(&step.description, 256));
                 // Read back a profile set.
                 if step.argv.first().map(|s| s.as_str()) == Some("powerprofilesctl")
                     && step.argv.get(1).map(|s| s.as_str()) == Some("set")
@@ -4759,7 +5440,7 @@ pub fn execute_plan_with(
                                 ExecStatus::Failed,
                                 format!(
                                     "power profile set to {want} but read back as {:?}; not claiming success",
-                                    rb.stdout.trim()
+                                    bounded_render(rb.stdout.trim(), 128)
                                 ),
                                 attempted,
                             );
@@ -4776,13 +5457,16 @@ pub fn execute_plan_with(
                     format!(
                         "{} failed: {}",
                         step.display(),
-                        out.stderr
-                            .trim()
-                            .lines()
-                            .last()
-                            .filter(|l| !l.is_empty())
-                            .or_else(|| out.stdout.trim().lines().last())
-                            .unwrap_or("no output (polkit may have been declined)")
+                        bounded_render(
+                            out.stderr
+                                .trim()
+                                .lines()
+                                .last()
+                                .filter(|l| !l.is_empty())
+                                .or_else(|| out.stdout.trim().lines().last())
+                                .unwrap_or("no output (polkit may have been declined)"),
+                            256
+                        )
                     ),
                     attempted,
                 )
@@ -4790,7 +5474,11 @@ pub fn execute_plan_with(
             Err(e) => {
                 return ExecOutcome::new(
                     ExecStatus::Unavailable,
-                    format!("{} unavailable: {e}; nothing changed", step.argv[0]),
+                    format!(
+                        "{} unavailable: {}; nothing changed",
+                        bounded_render(&step.argv[0], 64),
+                        bounded_render(&e, 256)
+                    ),
                     attempted,
                 )
             }
@@ -4853,7 +5541,7 @@ pub fn set_brightness_with(pct: u8, runner: Runner<'_>) -> ExecOutcome {
                 m.stdout.trim().parse::<u64>(),
             ) {
                 if mv > 0 {
-                    let read_pct = (gv * 100 / mv) as i64;
+                    let read_pct = (gv.saturating_mul(100) / mv).min(10_000) as i64;
                     if (read_pct - i64::from(pct.min(100))).abs() > 2 {
                         out.status = ExecStatus::Failed;
                         out.message = format!(
@@ -4878,6 +5566,7 @@ pub fn set_brightness_with(pct: u8, runner: Runner<'_>) -> ExecOutcome {
 pub fn parse_inhibitors(stdout: &str) -> Vec<String> {
     stdout
         .lines()
+        .filter(|l| l.len() <= 1024)
         .map(|l| l.trim())
         .filter(|l| !l.is_empty() && !l.starts_with("WHO") && !l.contains("inhibitors listed"))
         .filter_map(|l| {
@@ -4896,11 +5585,14 @@ pub fn parse_inhibitors(stdout: &str) -> Vec<String> {
                 .map(|(why, _mode)| why.trim())
                 .filter(|w| !w.is_empty())
                 .unwrap_or(why_mode);
-            Some(if why.is_empty() {
-                format!("{who} ({what})")
-            } else {
-                format!("{who}: {why} ({what})")
-            })
+            Some(bounded_render(
+                &if why.is_empty() {
+                    format!("{who} ({what})")
+                } else {
+                    format!("{who}: {why} ({what})")
+                },
+                128,
+            ))
         })
         .take(16)
         .collect()
@@ -5013,6 +5705,8 @@ pub fn apply_power_host_with(
     os: OsKind,
     s: &PowerSettings,
 ) -> HostOutcome {
+    let owned = s.sanitized_clone();
+    let s = &owned;
     let mut a = HostApply::new();
     match os {
         OsKind::Linux => {
@@ -5270,6 +5964,358 @@ pub fn apply_power_host_with(
         }
     }
     a.finish("Power")
+}
+
+// Bounded Debug: forged string/list fields never render unbounded
+// or with raw control/format characters; lists show exact excess.
+fn dbg_str(text: &str) -> String {
+    bounded_render(text, 128)
+}
+fn dbg_opt(text: &Option<String>) -> Option<String> {
+    text.as_deref().map(dbg_str)
+}
+macro_rules! bounded_debug {
+    ($t:ty, $name:literal, $($field:ident),+ $(,)?) => {
+        impl std::fmt::Debug for $t {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct($name) $(.field(stringify!($field), &self.$field))+ .finish()
+            }
+        }
+    };
+}
+impl std::fmt::Debug for BatteryInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatteryInfo")
+            .field("name", &dbg_str(&self.name))
+            .field("present", &self.present)
+            .field("manufacturer", &dbg_opt(&self.manufacturer))
+            .field("model", &dbg_opt(&self.model))
+            .field("has_serial", &self.has_serial)
+            .field("technology", &self.technology)
+            .field("status", &self.status)
+            .field("health", &self.health)
+            .field("capacity_level", &self.capacity_level)
+            .field("capacity_pct", &self.capacity_pct)
+            .field("cycle_count", &self.cycle_count)
+            .field("voltage_mv", &self.voltage_mv)
+            .field("energy_now_mwh", &self.energy_now_mwh)
+            .field("energy_full_mwh", &self.energy_full_mwh)
+            .field("power_now_mw", &self.power_now_mw)
+            .field("temp_deci_c", &self.temp_deci_c)
+            .finish_non_exhaustive()
+    }
+}
+impl std::fmt::Debug for AcAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcAdapter")
+            .field("name", &dbg_str(&self.name))
+            .field("online", &self.online)
+            .finish()
+    }
+}
+impl std::fmt::Debug for SnapshotSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LinuxSysfs => write!(f, "LinuxSysfs"),
+            Self::Fixture => write!(f, "Fixture"),
+            Self::Unavailable(r) => f.debug_tuple("Unavailable").field(&dbg_str(r)).finish(),
+        }
+    }
+}
+impl std::fmt::Debug for PowerSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PowerSnapshot")
+            .field("batteries_len", &self.batteries.len())
+            .field(
+                "batteries",
+                &self.batteries.iter().take(4).collect::<Vec<_>>(),
+            )
+            .field("ac_adapters_len", &self.ac_adapters.len())
+            .field(
+                "ac_adapters",
+                &self.ac_adapters.iter().take(4).collect::<Vec<_>>(),
+            )
+            .field("source", &self.source)
+            .field("read_at_unix", &self.read_at_unix)
+            .finish()
+    }
+}
+impl std::fmt::Debug for PlannedCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlannedCommand")
+            .field("argv_len", &self.argv.len())
+            .field(
+                "argv",
+                &self
+                    .argv
+                    .iter()
+                    .take(MAX_ARGV)
+                    .map(|a| dbg_str(a))
+                    .collect::<Vec<_>>(),
+            )
+            .field("privilege", &self.privilege)
+            .field("description", &dbg_str(&self.description))
+            .finish()
+    }
+}
+impl std::fmt::Debug for AppBatteryPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppBatteryPolicy")
+            .field("app_id", &dbg_str(&self.app_id))
+            .field("background", &self.background)
+            .finish()
+    }
+}
+impl std::fmt::Debug for AppBatteryUsage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppBatteryUsage")
+            .field("app_id", &dbg_str(&self.app_id))
+            .field("display_name", &dbg_str(&self.display_name))
+            .field("energy_mwh", &self.energy_mwh)
+            .field("foreground_min", &self.foreground_min)
+            .field("background_min", &self.background_min)
+            .finish()
+    }
+}
+impl std::fmt::Debug for WakeTimer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WakeTimer")
+            .field("id", &dbg_str(&self.id))
+            .field("label", &dbg_str(&self.label))
+            .field("schedule", &self.schedule)
+            .field("enabled", &self.enabled)
+            .field("wake_from", &self.wake_from)
+            .field("action_label", &dbg_str(&self.action_label))
+            .finish()
+    }
+}
+impl std::fmt::Debug for SessionActionPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionActionPlan")
+            .field("action", &self.action)
+            .field("delay_secs", &self.delay_secs)
+            .field("save_session", &self.save_session)
+            .field("inhibitors_len", &self.inhibitors.len())
+            .field(
+                "inhibitors",
+                &self
+                    .inhibitors
+                    .iter()
+                    .take(4)
+                    .map(|i| dbg_str(i))
+                    .collect::<Vec<_>>(),
+            )
+            .field("force", &self.force)
+            .field("commands_len", &self.commands.len())
+            .field(
+                "commands",
+                &self.commands.iter().take(4).collect::<Vec<_>>(),
+            )
+            .field("confirmation", &self.confirmation)
+            .finish()
+    }
+}
+impl std::fmt::Debug for ConfirmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PhraseMismatch { expected } => f
+                .debug_struct("PhraseMismatch")
+                .field("expected", expected)
+                .finish(),
+            Self::NotConfirmed => write!(f, "NotConfirmed"),
+            Self::Inhibited { inhibitors } => f
+                .debug_struct("Inhibited")
+                .field("inhibitors_len", &inhibitors.len())
+                .field(
+                    "inhibitors",
+                    &inhibitors
+                        .iter()
+                        .take(4)
+                        .map(|i| dbg_str(i))
+                        .collect::<Vec<_>>(),
+                )
+                .finish(),
+            Self::IncoherentPlan => write!(f, "IncoherentPlan"),
+        }
+    }
+}
+bounded_debug!(ConfirmedPlan, "ConfirmedPlan", plan, confirmed_at_unix);
+impl std::fmt::Debug for EnergyReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnergyReport")
+            .field("period_days", &self.period_days)
+            .field("consumed_mwh", &self.consumed_mwh)
+            .field("charged_mwh", &self.charged_mwh)
+            .field("screen_on_min", &self.screen_on_min)
+            .field("sleep_min", &self.sleep_min)
+            .field("per_app_len", &self.per_app.len())
+            .field("per_app", &self.per_app.iter().take(4).collect::<Vec<_>>())
+            .field("battery_full_mwh", &self.battery_full_mwh)
+            .finish()
+    }
+}
+impl std::fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("unix_secs", &self.unix_secs)
+            .field("action", &self.action)
+            .field("decision", &self.decision)
+            .field("detail", &dbg_str(&self.detail))
+            .finish()
+    }
+}
+impl std::fmt::Debug for AuditLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditLog")
+            .field("entries_len", &self.entries.len())
+            .field("entries", &self.entries.iter().take(4).collect::<Vec<_>>())
+            .field("max_entries", &self.max_entries)
+            .field("redact_paths", &self.redact_paths)
+            .finish()
+    }
+}
+impl std::fmt::Debug for AgentMutation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "AgentMutation({})",
+            bounded_render(&self.describe(), 256)
+        )
+    }
+}
+impl std::fmt::Debug for AgentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AgentError({})", bounded_render(&self.message(), 256))
+    }
+}
+impl std::fmt::Debug for AgentContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Typed confirmation is a credential-like phrase: never render it.
+        f.debug_struct("AgentContext")
+            .field("actions_used", &self.actions_used)
+            .field("confirmed", &self.confirmed)
+            .field(
+                "typed_confirmation",
+                &self.typed_confirmation.as_ref().map(|_| "[redacted]"),
+            )
+            .field("unix_secs", &self.unix_secs)
+            .finish()
+    }
+}
+impl std::fmt::Debug for AgentOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stored(m) => f.debug_tuple("Stored").field(&dbg_str(m)).finish(),
+            Self::SessionPlan(p) => f.debug_tuple("SessionPlan").field(p).finish(),
+        }
+    }
+}
+impl std::fmt::Debug for PowerSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PowerSettings")
+            .field("profile", &self.profile)
+            .field("timeouts", &self.timeouts)
+            .field("buttons", &self.buttons)
+            .field("saver", &self.saver)
+            .field("critical", &self.critical)
+            .field("charge_limit", &self.charge_limit)
+            .field("wake_timers_len", &self.wake_timers.len())
+            .field(
+                "wake_timers",
+                &self.wake_timers.iter().take(4).collect::<Vec<_>>(),
+            )
+            .field("app_policies_len", &self.app_policies.len())
+            .field(
+                "app_policies",
+                &self.app_policies.iter().take(4).collect::<Vec<_>>(),
+            )
+            .field("indicator", &self.indicator)
+            .field("agent", &self.agent)
+            .finish()
+    }
+}
+impl std::fmt::Debug for ConfigIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigIssue")
+            .field("field", &self.field)
+            .field("severity", &self.severity)
+            .field("message", &dbg_str(&self.message))
+            .finish()
+    }
+}
+impl std::fmt::Debug for RowKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Info(v) => f.debug_tuple("Info").field(&dbg_str(v)).finish(),
+            Self::Toggle { on } => f.debug_struct("Toggle").field("on", on).finish(),
+            Self::Choice { options, selected } => f
+                .debug_struct("Choice")
+                .field("options_len", &options.len())
+                .field(
+                    "options",
+                    &options
+                        .iter()
+                        .take(8)
+                        .map(|o| dbg_str(o))
+                        .collect::<Vec<_>>(),
+                )
+                .field("selected", selected)
+                .finish(),
+            Self::Stepper { label, frac } => f
+                .debug_struct("Stepper")
+                .field("label", &dbg_str(label))
+                .field("frac", frac)
+                .finish(),
+            Self::SessionAction(a) => f.debug_tuple("SessionAction").field(a).finish(),
+        }
+    }
+}
+impl std::fmt::Debug for Row {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Row")
+            .field("id", &self.id)
+            .field("label", &dbg_str(&self.label))
+            .field("desc", &dbg_str(&self.desc))
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+impl std::fmt::Debug for Effect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => write!(f, "None"),
+            Self::StoredOnly => write!(f, "StoredOnly"),
+            Self::NeedsConfirmation(p) => f.debug_tuple("NeedsConfirmation").field(p).finish(),
+            Self::PlanOnly(plan) => f
+                .debug_struct("PlanOnly")
+                .field("plan_len", &plan.len())
+                .field("plan", &plan.iter().take(4).collect::<Vec<_>>())
+                .finish(),
+        }
+    }
+}
+impl std::fmt::Debug for ExecOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecOutcome")
+            .field("status", &self.status)
+            .field("message", &dbg_str(&self.message))
+            .field("attempted_len", &self.attempted.len())
+            .field(
+                "attempted",
+                &self
+                    .attempted
+                    .iter()
+                    .take(4)
+                    .map(|a| {
+                        a.iter()
+                            .take(MAX_ARGV)
+                            .map(|x| dbg_str(x))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 #[cfg(test)]
@@ -6621,5 +7667,477 @@ mod chief0641_tests {
         let s = PowerSettings::parse(&text);
         assert_eq!(s.app_policy("bank"), BackgroundPolicy::Restricted);
         assert!(s.agent.enabled);
+    }
+}
+
+#[cfg(test)]
+mod settings_power_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn settings_power_bounded_cf_identity_caps_pins() {
+        assert!(TESTING_BACKLOG_OWED.contains("owner chief/hardware"));
+        assert!(TESTING_BACKLOG_OWED.contains("real-hardware"));
+        // Identity refusal: punctuation-only / dot forms are not ids.
+        for bad in [
+            "",
+            ".",
+            "..",
+            "...",
+            "-",
+            "-x",
+            ".x",
+            "x.",
+            "a..b",
+            "a b",
+            "a\u{202e}b",
+        ] {
+            assert!(!valid_app_id(bad), "{bad:?}");
+            assert!(!valid_supply_name(bad), "{bad:?}");
+        }
+        assert!(valid_app_id("org.example.app"));
+        assert!(valid_supply_name("BAT0"));
+        // Hostile readout text is bounded/neutralised, serial absent.
+        let long = format!("Maker\u{202e}{}", "x".repeat(100_000));
+        let (_, b, _) = parse_supply_files(
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("manufacturer", &long),
+                ("capacity", "73"),
+            ],
+        )
+        .unwrap();
+        let b = b.unwrap();
+        assert!(b.manufacturer.as_ref().unwrap().chars().count() <= 128);
+        assert!(!format!("{b:?}").contains('\u{202e}'));
+        assert!(format!("{b:?}").len() < 2048);
+        // Forged snapshot/settings Debug and rows stay bounded.
+        let mut s = PowerSettings::default();
+        s.wake_timers = (0..500)
+            .map(|i| WakeTimer {
+                id: format!("t{i}"),
+                label: format!("L\u{202e}{}", "y".repeat(1000)),
+                schedule: WakeSchedule::Daily { minute_of_day: 60 },
+                enabled: true,
+                wake_from: WakeFrom::Both,
+                action_label: "z".repeat(1000),
+            })
+            .collect();
+        assert!(format!("{s:?}").len() < 8192);
+        let rows = rows(
+            Section::WakeTimers,
+            &s,
+            &PowerSnapshot::unavailable(&"r".repeat(100_000)),
+        );
+        assert_eq!(rows.len(), MAX_WAKE_TIMERS + 1);
+        assert!(rows
+            .iter()
+            .all(|r| r.label.chars().count() <= 128 && !r.label.contains('\u{202e}')));
+        assert!(s.validate().len() <= MAX_VALIDATION_ISSUES);
+        // Extreme directions saturate to one step, never overflow.
+        assert_eq!(cycle_timeout(Some(5), i32::MAX), Some(10));
+        assert_eq!(cycle_timeout(Some(5), i32::MIN), Some(3));
+        let mut s2 = PowerSettings::default();
+        apply(
+            &mut s2,
+            "power.saver.threshold",
+            RowAction::Step { dir: i32::MAX },
+        );
+        assert_eq!(s2.saver.threshold_pct, 25);
+        // Canonical config numbers; forged serializer reparses sanitized.
+        let parsed = PowerSettings::parse("saver.threshold_pct=+35\ncharge_limit.limit_pct=085\n");
+        assert_eq!(parsed.saver.threshold_pct, 20);
+        assert_eq!(parsed.charge_limit.limit_pct, 80);
+        let mut forged = PowerSettings::default();
+        forged.saver.threshold_pct = 250;
+        forged.app_policies.push(AppBatteryPolicy {
+            app_id: "...".into(),
+            background: BackgroundPolicy::Unrestricted,
+        });
+        let text = forged.to_text();
+        assert!(!text.contains("...|"));
+        assert_eq!(
+            PowerSettings::parse(&text).saver.threshold_pct,
+            MAX_SAVER_THRESHOLD_PCT
+        );
+        assert!(
+            PowerSettings::parse(&"x".repeat(MAX_CONFIG_BYTES + 1))
+                .agent
+                .enabled
+                == false
+        );
+        // Charge/wake plans refuse forged values.
+        let mut charge = ChargeLimitSettings {
+            enabled: true,
+            limit_pct: 250,
+            start_threshold_pct: Some(249),
+            charge_to_full_once: false,
+        };
+        assert!(charge.plan_commands("BAT0").is_empty());
+        charge.limit_pct = 80;
+        charge.start_threshold_pct = Some(85);
+        assert!(charge.plan_commands("BAT0").is_empty());
+        // Audit detail bounded, Cf-free, path-redacted; typed phrase redacted in Debug.
+        let mut log = AuditLog::from_config(&AuditConfig::default());
+        log.record(
+            1,
+            AgentAction::ViewPower,
+            Decision::Allow,
+            &format!("ok\u{202e} /home/u/secret {}", "q".repeat(100_000)),
+        );
+        assert!(log.entries()[0].detail.chars().count() <= 200);
+        assert!(
+            !log.entries()[0].detail.contains('\u{202e}')
+                && !log.entries()[0].detail.contains("/home")
+        );
+        let ctx = AgentContext {
+            typed_confirmation: Some("SHUTDOWN".into()),
+            ..Default::default()
+        };
+        assert!(!format!("{ctx:?}").contains("SHUTDOWN"));
+        // Executor argv/plan bounds.
+        assert!(validate_power_argv(&vec!["systemctl".into(), "suspend\u{202e}".into()]).is_err());
+        assert!(validate_power_argv(&vec!["x".repeat(100_000)]).is_err());
+        let inhibitors = parse_inhibitors(&format!(
+            "WHO UID USER PID COMM WHAT WHY MODE\nEvil\u{202e} 1 u 2 c sleep {} block\n",
+            "w".repeat(5000)
+        ));
+        assert!(inhibitors
+            .iter()
+            .all(|i| i.chars().count() <= 128 && !i.contains('\u{202e}')));
+    }
+    #[test]
+    fn settings_power2_bound_judge_cap_limits_names_pins() {
+        // Bounded sinks scan only the rendered prefix: a huge tail
+        // renders the same shape as a short one, length aside.
+        let huge = format!("Maker{}", "x".repeat(5_000_000));
+        assert!(bounded_render(&huge, 128).chars().count() <= 128);
+        assert!(!valid_app_id(&"-".repeat(5_000_000)));
+        assert!(!valid_supply_name(&"-".repeat(5_000_000)));
+        // Judge before capping: invalid filler shields nothing.
+        let mut s = PowerSettings::default();
+        s.wake_timers = (0..256)
+            .map(|i| WakeTimer {
+                id: format!("bad{i}"),
+                label: String::new(),
+                schedule: WakeSchedule::Daily { minute_of_day: 60 },
+                enabled: true,
+                wake_from: WakeFrom::Both,
+                action_label: String::new(),
+            })
+            .collect();
+        s.wake_timers.push(WakeTimer {
+            id: "good".into(),
+            label: "Wake".into(),
+            schedule: WakeSchedule::Daily { minute_of_day: 60 },
+            enabled: true,
+            wake_from: WakeFrom::Both,
+            action_label: String::new(),
+        });
+        s.app_policies = (0..512)
+            .map(|_| AppBatteryPolicy {
+                app_id: "...".into(),
+                background: BackgroundPolicy::Unrestricted,
+            })
+            .collect();
+        s.app_policies.push(AppBatteryPolicy {
+            app_id: "bank".into(),
+            background: BackgroundPolicy::Restricted,
+        });
+        let fixed = s.sanitized_clone();
+        assert_eq!(fixed.wake_timers.len(), 1);
+        assert_eq!(fixed.wake_timers[0].id, "good");
+        assert_eq!(fixed.app_policy("bank"), BackgroundPolicy::Restricted);
+        assert!(fixed.to_text().contains("wake_timer=good|Wake|"));
+        // Unknown config filler, junk uevent/supply entries, and a
+        // heaviest usage tail all reach judgement.
+        let mut text = "unknown.k=1\n".repeat(40_000);
+        text.push_str("saver.threshold_pct=33\n");
+        text.push_str("app_policy=bank|bogus\napp_policy=bank|restricted\n");
+        let parsed = PowerSettings::parse(&text);
+        assert_eq!(parsed.saver.threshold_pct, 33);
+        assert_eq!(parsed.app_policy("bank"), BackgroundPolicy::Restricted);
+        let mut uevent = "JUNK=1\n".repeat(5000);
+        uevent.push_str("POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_CAPACITY=73\n");
+        let (_, battery, _) = parse_uevent("BAT0", &uevent).unwrap();
+        assert_eq!(battery.unwrap().capacity_pct, Some(73));
+        let mut files: Vec<(&str, &str)> = (0..300).map(|_| ("junk", "1")).collect();
+        files.push(("type", "Battery"));
+        files.push(("capacity", "73"));
+        let (_, battery, _) = parse_supply_files("BAT0", &files).unwrap();
+        assert_eq!(battery.unwrap().capacity_pct, Some(73));
+        let mut usage: Vec<AppBatteryUsage> = (0..10_080)
+            .map(|i| AppBatteryUsage {
+                app_id: format!("app{i}"),
+                display_name: String::new(),
+                energy_mwh: 1,
+                foreground_min: 0,
+                background_min: 0,
+            })
+            .collect();
+        usage.push(AppBatteryUsage {
+            app_id: "heavy".into(),
+            display_name: String::new(),
+            energy_mwh: 9999,
+            foreground_min: 0,
+            background_min: 0,
+        });
+        assert_eq!(rank_app_usage(&usage)[0].app_id, "heavy");
+        // Finite agent/audit limits: 0 is never unlimited.
+        let parsed = PowerSettings::parse(
+            "agent.enabled=true\nagent.max_actions_per_session=0\nagent.audit.retention_days=0\n",
+        );
+        assert_eq!(parsed.agent.max_actions_per_session, 1);
+        assert_eq!(parsed.agent.audit.retention_days, 1);
+        assert_eq!(
+            parsed.agent.evaluate(AgentAction::ViewPower, 1_000_000_000),
+            Decision::Deny("agent action limit for this session reached")
+        );
+        let mut forged = PowerSettings::default();
+        forged.agent.max_actions_per_session = 0;
+        forged.agent.audit.retention_days = 65_535;
+        assert!(forged
+            .validate()
+            .iter()
+            .any(|i| i.field.contains("max_actions")));
+        assert!(forged
+            .validate()
+            .iter()
+            .any(|i| i.field.contains("retention")));
+        assert_eq!(
+            forged.sanitized().agent.audit.retention_days,
+            MAX_AUDIT_RETENTION_DAYS
+        );
+        // Wake labels count chars, reject separator/invisibles, and
+        // valid non-ASCII labels round-trip.
+        let timer = |label: String| WakeTimer {
+            id: "t".into(),
+            label,
+            schedule: WakeSchedule::Daily { minute_of_day: 60 },
+            enabled: true,
+            wake_from: WakeFrom::Both,
+            action_label: String::new(),
+        };
+        assert!(validate_wake_timer(&timer("é".repeat(80))).is_empty());
+        assert!(validate_wake_timer(&timer("😀".repeat(41))).is_empty());
+        assert!(validate_wake_timer(&timer("Nightly | backup".into())).is_empty());
+        assert!(!validate_wake_timer(&timer("a\u{034f}b".into())).is_empty());
+        let mut s = PowerSettings::default();
+        s.wake_timers.push(timer("é".repeat(80)));
+        assert_eq!(
+            PowerSettings::parse(&s.to_text()).wake_timers[0].label,
+            "é".repeat(80)
+        );
+        s.wake_timers[0].label = "Nightly | backup \\ path".into();
+        assert_eq!(
+            PowerSettings::parse(&s.to_text()).wake_timers[0].label,
+            "Nightly | backup \\ path"
+        );
+        // Invisible-only readout names are not reported.
+        for name in ["\u{202e}", "\u{200b}", "\u{034f}", "\u{fe0f}", "\u{115f}"] {
+            let (_, battery, _) =
+                parse_supply_files("BAT0", &[("type", "Battery"), ("manufacturer", name)]).unwrap();
+            assert_eq!(battery.unwrap().manufacturer, None, "{name:?}");
+        }
+        // Canonical brightness argv only.
+        assert!(
+            validate_power_argv(&vec!["brightnessctl".into(), "set".into(), "50%".into()]).is_ok()
+        );
+        assert!(
+            validate_power_argv(&vec!["brightnessctl".into(), "set".into(), "+50%".into()])
+                .is_err()
+        );
+        assert!(
+            validate_power_argv(&vec!["brightnessctl".into(), "set".into(), "050%".into()])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn settings_power3_judge_reserve_duplicate_invisible_bound_collision_pins() {
+        // Judge before reserving: an invalid first scalar line
+        // never drops the valid tail, for every key shape.
+        let parsed = PowerSettings::parse(
+            "saver.threshold_pct=junk\nsaver.threshold_pct=33\n\
+             agent.enabled=bogus\nagent.enabled=true\n\
+             agent.max_actions_per_session=0\nagent.max_actions_per_session=5\n\
+             agent.audit.retention_days=0\nagent.audit.retention_days=45\n\
+             agent.audit.max_entries=0\nagent.audit.max_entries=600\n\
+             profile.ac=bogus\nprofile.ac=performance\n\
+             buttons.power=bogus\nbuttons.power=lock\n\
+             timeouts.ac.sleep=junk\ntimeouts.ac.sleep=never\n\
+             timeouts.battery.sleep=0\ntimeouts.battery.sleep=15\n\
+             timeouts.ac.screen=99999\ntimeouts.ac.screen=7\n\
+             agent.permission.view-power=bogus\nagent.permission.view-power=deny\n\
+             charge_limit.start_pct=junk\ncharge_limit.start_pct=70\n\
+             saver.brightness_cap_pct=250\nsaver.brightness_cap_pct=60\n",
+        );
+        assert_eq!(parsed.saver.threshold_pct, 33);
+        assert!(parsed.agent.enabled);
+        assert_eq!(parsed.agent.max_actions_per_session, 5);
+        assert_eq!(parsed.agent.audit.retention_days, 45);
+        assert_eq!(parsed.agent.audit.max_entries, 600);
+        assert_eq!(parsed.profile.on_ac, PowerProfile::Performance);
+        assert_eq!(parsed.buttons.power_button, ButtonAction::Lock);
+        assert_eq!(parsed.timeouts.on_ac.sleep_min, None);
+        assert_eq!(parsed.timeouts.on_battery.sleep_min, Some(15));
+        assert_eq!(parsed.timeouts.on_ac.screen_off_min, Some(7));
+        assert_eq!(
+            parsed.agent.permission(AgentAction::ViewPower),
+            Permission::Deny
+        );
+        assert_eq!(parsed.charge_limit.start_threshold_pct, Some(70));
+        assert_eq!(parsed.saver.brightness_cap_pct, 60);
+        // Out-of-domain first, valid second, for percent keys.
+        for first in ["0", "250", "+33", "033"] {
+            let parsed = PowerSettings::parse(&format!(
+                "saver.threshold_pct={first}\nsaver.threshold_pct=33\n"
+            ));
+            assert_eq!(parsed.saver.threshold_pct, 33, "{first}");
+        }
+        // A valid first value still reserves; a lone invalid
+        // numeric value is only a clamped fallback.
+        assert_eq!(
+            PowerSettings::parse("saver.threshold_pct=33\nsaver.threshold_pct=44\n")
+                .saver
+                .threshold_pct,
+            33
+        );
+        assert_eq!(
+            PowerSettings::parse("saver.threshold_pct=250\n")
+                .saver
+                .threshold_pct,
+            MAX_SAVER_THRESHOLD_PCT
+        );
+        assert_eq!(
+            PowerSettings::parse("charge_limit.start_pct=none\ncharge_limit.start_pct=70\n")
+                .charge_limit
+                .start_threshold_pct,
+            None
+        );
+        // Duplicate app_policy: most restrictive wins in parse,
+        // sanitized, and round-trip, in both orders.
+        for text in [
+            "app_policy=bank|unrestricted\napp_policy=bank|restricted\n",
+            "app_policy=bank|restricted\napp_policy=bank|unrestricted\n",
+            "app_policy=bank|optimized\napp_policy=bank|restricted\napp_policy=bank|unrestricted\n",
+        ] {
+            let parsed = PowerSettings::parse(text);
+            assert_eq!(parsed.app_policy("bank"), BackgroundPolicy::Restricted);
+            assert_eq!(parsed.app_policies.len(), 1);
+            assert_eq!(
+                PowerSettings::parse(&parsed.to_text()).app_policy("bank"),
+                BackgroundPolicy::Restricted
+            );
+            let mut forged = PowerSettings::default();
+            forged.app_policies = vec![
+                AppBatteryPolicy {
+                    app_id: "bank".into(),
+                    background: BackgroundPolicy::Unrestricted,
+                },
+                AppBatteryPolicy {
+                    app_id: "bank".into(),
+                    background: BackgroundPolicy::Restricted,
+                },
+            ];
+            assert_eq!(
+                forged.sanitized().app_policy("bank"),
+                BackgroundPolicy::Restricted
+            );
+        }
+        // Weaker-duplicate filler never shields a valid tail.
+        let mut text = String::from("app_policy=bank|restricted\n");
+        text.push_str(&"app_policy=bank|unrestricted\n".repeat(40_000));
+        text.push_str("saver.threshold_pct=33\n");
+        let parsed = PowerSettings::parse(&text);
+        assert_eq!(parsed.app_policy("bank"), BackgroundPolicy::Restricted);
+        assert_eq!(parsed.saver.threshold_pct, 33);
+        // Invisible category neighbours agree in every sink;
+        // a decomposed visible accent is not invisible.
+        let timer = |label: String| WakeTimer {
+            id: "t".into(),
+            label,
+            schedule: WakeSchedule::Daily { minute_of_day: 60 },
+            enabled: true,
+            wake_from: WakeFrom::Both,
+            action_label: String::new(),
+        };
+        for name in [
+            "\u{3164}",
+            "\u{180b}",
+            "\u{180f}",
+            "\u{fffc}",
+            "\u{fdd0}",
+            "\u{fffe}",
+            "\u{10ffff}",
+        ] {
+            let (_, battery, _) =
+                parse_supply_files("BAT0", &[("type", "Battery"), ("manufacturer", name)]).unwrap();
+            assert_eq!(battery.unwrap().manufacturer, None, "{name:?}");
+            assert!(
+                !validate_wake_timer(&timer(format!("a{name}b"))).is_empty(),
+                "{name:?}"
+            );
+            assert!(!bounded_render(&format!("a{name}b"), 128).contains(name));
+        }
+        let (_, battery, _) = parse_supply_files(
+            "BAT0",
+            &[("type", "Battery"), ("manufacturer", "Cafe\u{301}")],
+        )
+        .unwrap();
+        assert_eq!(
+            battery.unwrap().manufacturer.as_deref(),
+            Some("Cafe\u{301}")
+        );
+        // Invisible filler never shields a visible readout tail.
+        let filler = format!("{}Acme", "\u{200b}".repeat(100_000));
+        let (_, battery, _) =
+            parse_supply_files("BAT0", &[("type", "Battery"), ("manufacturer", &filler)]).unwrap();
+        assert_eq!(battery.unwrap().manufacturer.as_deref(), Some("Acme"));
+        // Bounded render: tail differences stay distinct; a
+        // middle-only difference is the documented collision.
+        let head = "x".repeat(200);
+        assert_ne!(
+            bounded_render(&format!("{head}abcd"), 128),
+            bounded_render(&format!("{head}wxyz"), 128)
+        );
+        let middle_a = format!("{}a{}", "x".repeat(140), "y".repeat(160));
+        let middle_b = format!("{}b{}", "x".repeat(140), "y".repeat(160));
+        assert_eq!(
+            bounded_render(&middle_a, 128),
+            bounded_render(&middle_b, 128)
+        );
+        // Spaced wake labels round-trip exactly, edges included.
+        let mut s = PowerSettings::default();
+        let mut spaced = timer("  Nightly  ".into());
+        spaced.action_label = " backup ".into();
+        s.wake_timers.push(spaced);
+        let reparsed = PowerSettings::parse(&s.to_text());
+        assert_eq!(reparsed.wake_timers[0].label, "  Nightly  ");
+        assert_eq!(reparsed.wake_timers[0].action_label, " backup ");
+        // Over the byte cap, complete lines within it still apply.
+        let mut text = String::from("saver.threshold_pct=33\n");
+        while text.len() <= MAX_CONFIG_BYTES {
+            text.push_str("# filler filler filler filler\n");
+        }
+        assert_eq!(PowerSettings::parse(&text).saver.threshold_pct, 33);
+        // Validate judges the tail by exact count.
+        let mut s = PowerSettings::default();
+        s.app_policies = (0..512)
+            .map(|i| AppBatteryPolicy {
+                app_id: format!("app{i}"),
+                background: BackgroundPolicy::Optimized,
+            })
+            .collect();
+        s.app_policies.push(AppBatteryPolicy {
+            app_id: "...".into(),
+            background: BackgroundPolicy::Optimized,
+        });
+        assert!(s
+            .validate()
+            .iter()
+            .any(|i| i.message.contains("further invalid/duplicate app policy")));
+        assert!(TESTING_BACKLOG_OWED.contains("owner chief/hardware"));
     }
 }
