@@ -2674,90 +2674,7 @@ pub fn is_sensitive_property(key: &str) -> bool {
     // Cyrillic/Greek homoglyphs, strip format chars, and check
     // the alphanumeric stream against sensitive patterns with a
     // bounded suffix window.
-    const PATTERNS: &[&str] = &[
-        "serial",
-        "macaddress",
-        "bluetoothmac",
-        "devicemac",
-        "ethernetaddress",
-        "uniqueid",
-        "uuid",
-        "guid",
-        "provisioningudid",
-        "udid",
-        "bluetoothaddress",
-        "assettag",
-        "servicetag",
-        "instancepath",
-        "instanceid",
-        "hardwareid",
-        "imei",
-        "meid",
-        "eui64",
-        "bssid",
-        "wwn",
-        "ethernetmac",
-        "physicaladdress",
-        "imsi",
-        "iccid",
-        "wwpn",
-        "wwnn",
-        "esn",
-        "password",
-        "passwd",
-        "passphrase",
-        "token",
-        "secret",
-        "apikey",
-        "privatekey",
-        "credential",
-        "authkey",
-        "wwid",
-        "machineid",
-        "hostid",
-        "chipid",
-        "psid",
-        "eui48",
-        "macaddr",
-        "hwaddr",
-        "permanentaddress",
-        "currentaddress",
-        "deviceaddress",
-        "wifiaddress",
-        "ipaddress",
-        "nodename",
-        "portname",
-        "disksignature",
-        "fingerprint",
-        "thumbprint",
-        "hardwareaddress",
-        "adapteraddress",
-        "networkaddress",
-        "linkaddress",
-        "bdaddr",
-        "productkey",
-        "licensekey",
-        "activationkey",
-        "accesskey",
-        "encryptionkey",
-        "masterkey",
-        // pin/psk/otp anywhere in the key (`device_pin`,
-        // `PIN code`, `otpCode`), not only as the exact key.
-        "pin",
-        "psk",
-        "otp",
-        // Shared supplement union keys: a property naming
-        // one of these carries credential material whole,
-        // like the joined/spaced forms the shared pass arms.
-        "bindpw",
-        "oauthcode",
-        "authenticate",
-        "mnemonic",
-        "sessionid",
-        "cookie",
-        "csrf",
-        "jwt",
-    ];
+    const PATTERNS: &[&str] = crate::inventory::SENSITIVE_PROPERTY_PATTERNS;
     // Norm capped at the scan bound, so a compound
     // label however long its residue sequence runs
     // judges whole in the property sink exactly like
@@ -2815,15 +2732,27 @@ pub fn is_sensitive_property(key: &str) -> bool {
         }
         // An address identifier compound (`Adapter
         // address`, `Network address`) stays sensitive
-        // by its pattern, never an ordinary compound
-        // standing exact.
-        if pattern_match && flat.ends_with("address") {
+        // by its pattern segment alignment, never an
+        // ordinary compound standing exact; a short
+        // pattern fragment buried inside an ordinary
+        // derivation (`shippingaddress`,
+        // `happinessaddress`, `pineaddress`) stands
+        // whole exactly like the display sink.
+        if (flat.ends_with("address") || flat.ends_with("addresses"))
+            && crate::inventory::identifier_compound_label(&flat)
+            && !crate::inventory::ordinary_fragment_compound_label(&flat)
+        {
             return true;
         }
         // An exact identifier form (`Device ID`) stays
         // sensitive whole, never an ordinary compound
         // standing exact.
-        if flat_len <= 64 && matches!(norm, "device id" | "address" | "physical path") {
+        if flat_len <= 64
+            && matches!(
+                norm,
+                "device id" | "address" | "addresses" | "physical path"
+            )
+        {
             return true;
         }
         // An exact identifier pattern key (`machineid`,
@@ -2836,8 +2765,14 @@ pub fn is_sensitive_property(key: &str) -> bool {
         if PATTERNS.contains(&flat.as_str()) {
             return true;
         }
+        // An ordinary label whole (`guidebook`,
+        // `guidebooks`) stands exact like its
+        // display twin, never a pattern fragment
+        // buried in its spelling (`guid`) flipping
+        // the property sink sensitive alone.
         if crate::inventory::metadata_agent_compound(&flat)
             || crate::inventory::ordinary_compound_label(&flat)
+            || crate::inventory::ordinary_label_whole(&flat)
         {
             return false;
         }
