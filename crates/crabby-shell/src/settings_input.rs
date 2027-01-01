@@ -23,6 +23,13 @@
 //! de-duplicates into a state that always validates clean except
 //! for genuinely contradictory choices it cannot guess at (those
 //! are dropped, e.g. later duplicate shortcuts).
+//!
+//! Testing backlog owed (not claimed done): real-hardware input
+//! smoke on Windows/macOS/Linux (keyboard layout/repeat and
+//! shortcuts, mouse speed/buttons/scroll, touchpad tap/gestures/
+//! palm rejection, pen/touch where present, screen-reader
+//! announcement), owner chief/hardware; see
+//! [`TESTING_BACKLOG_OWED`]. Offline model tests only here.
 
 use std::fmt;
 
@@ -34,17 +41,151 @@ fn clamp_u16(v: u16, lo: u16, hi: u16) -> u16 {
     v.max(lo).min(hi)
 }
 
-fn parse_bool(s: &str) -> Option<bool> {
-    foundation::text::parse_bool_loose(s)
+pub const MAX_SHORTCUTS: usize = 128;
+pub const MAX_APPS: usize = 128;
+pub const MAX_BLOCKED_CHORDS: usize = 128;
+pub const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_CONFIG_JUDGED_LINES: usize = 32_768;
+pub const MAX_CONFIG_LINE_BYTES: usize = 64 * 1024;
+pub const MAX_WARNINGS: usize = 128;
+pub const MAX_VALIDATION_ERRORS: usize = 128;
+pub const TESTING_BACKLOG_OWED: &str = "owner chief/hardware: real-hardware input smoke on Windows/macOS/Linux (keyboard layout/repeat and shortcuts, mouse speed/buttons/scroll, touchpad tap/gestures/palm rejection, pen/touch where present, screen-reader announcement)";
+
+/// Complete Unicode format (Cf) class plus separators, matching
+/// Display/Sound/Power: format characters never render raw.
+pub fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}'
+        | '\u{070f}' | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{180e}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+/// Whole default-ignorable class including unassigned ranges,
+/// blank/filler, noncharacters and controls: one shared
+/// judgement for identity, labels, audit and rendering.
+pub fn is_invisible_char(c: char) -> bool {
+    let cp = c as u32;
+    c.is_control()
+        || is_format_char(c)
+        || (0xfdd0..=0xfdef).contains(&cp)
+        || cp & 0xfffe == 0xfffe
+        || matches!(c,
+            '\u{034f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{2060}'..='\u{206f}'
+            | '\u{2800}' | '\u{3164}'
+            | '\u{ffa0}' | '\u{fff0}'..='\u{fffc}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{e0000}'..='\u{e0fff}')
+}
+fn fnv1a_bounded(prefix: &str, total_len: usize, tail: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for b in prefix
+        .bytes()
+        .chain(total_len.to_le_bytes())
+        .chain(tail.bytes())
+    {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+/// Bounded neutralised rendering; only head and a bounded tail
+/// are scanned. Middle-only differences can collide (display
+/// text, not an identity key).
+pub fn bounded_render(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut changed = false;
+    let mut n = 0usize;
+    for c in text.chars().take(max_chars.saturating_add(1)) {
+        if n >= max_chars {
+            changed = true;
+            break;
+        }
+        n += 1;
+        if c == '\t' || (c.is_whitespace() && c != ' ') || is_invisible_char(c) {
+            changed = true;
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    if changed {
+        let keep: String = out.chars().take(max_chars.saturating_sub(18)).collect();
+        let tail: String = text
+            .chars()
+            .rev()
+            .take(64)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!(
+            "{}#{:016x}",
+            keep.trim_end(),
+            fnv1a_bounded(&out, text.len(), &tail)
+        )
+    } else {
+        out
+    }
+}
+fn debug_list<T: fmt::Debug>(f: &mut fmt::Formatter<'_>, items: &[T]) -> fmt::Result {
+    write!(f, "[")?;
+    for (i, item) in items.iter().take(4).enumerate() {
+        if i > 0 {
+            write!(f, ", ")?;
+        }
+        write!(f, "{item:?}")?;
+    }
+    if items.len() > 4 {
+        write!(f, ", ... {} total", items.len())?;
+    }
+    write!(f, "]")
+}
+fn canonical_bool(s: &str) -> Option<bool> {
+    match s {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+fn canonical_int(s: &str) -> Option<i64> {
+    if s.is_empty()
+        || s.len() > 19
+        || !s.bytes().all(|b| b.is_ascii_digit())
+        || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
 }
 
-/// Identifiers (shortcut ids, app names in lists) must survive the
-/// flat config format, so separators and whitespace are excluded.
+/// Identifiers must carry alphanumeric identity and survive the
+/// flat config format: length judged first, no leading/trailing
+/// dot or dash, no `..`, no punctuation-only spellings.
 fn valid_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
+        && s.bytes().any(|b| b.is_ascii_alphanumeric())
+        && !s.starts_with(['.', '-'])
+        && !s.ends_with('.')
+        && !s.contains("..")
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+fn valid_action(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && !s.ends_with([':', '.', '-'])
+        && !s.contains("::")
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+fn valid_chord_key(key: &str) -> bool {
+    key.len() <= 16 && normalize_key(key).as_deref() == Some(key)
 }
 
 macro_rules! string_enum {
@@ -54,6 +195,7 @@ macro_rules! string_enum {
                 match self { $( $name::$variant => $text ),+ }
             }
             pub fn from_str(s: &str) -> Option<Self> {
+                if s.len() > 32 { return None; }
                 match s.trim().to_ascii_lowercase().as_str() {
                     $( $text => Some($name::$variant) ),+,
                     _ => None,
@@ -142,6 +284,9 @@ impl PointerSettings {
     /// approaches the profile ceiling asymptotically, so fast
     /// flicks never jump discontinuously.
     pub fn apply_motion(&self, dx: f32, dy: f32) -> (f32, f32) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return (0.0, 0.0);
+        }
         let speed = clamp_u16(self.speed_pct, 25, 300) as f32 / 100.0;
         let mag = (dx * dx + dy * dy).sqrt();
         let threshold = self.accel_threshold_px.max(1) as f32;
@@ -164,6 +309,9 @@ impl PointerSettings {
     /// negative line count); natural scrolling flips the sign.
     /// Horizontal scrolling returns 0 when disabled.
     pub fn scroll_delta(&self, notches: f32, horizontal: bool) -> f32 {
+        if !notches.is_finite() {
+            return 0.0;
+        }
         if horizontal && !self.horizontal_scroll {
             return 0.0;
         }
@@ -178,7 +326,9 @@ impl PointerSettings {
     }
 
     pub fn is_double_click(&self, elapsed_ms: u32, distance_px: f32) -> bool {
-        elapsed_ms <= clamp_u16(self.double_click_ms, 200, 1000) as u32 && distance_px <= 8.0
+        elapsed_ms <= clamp_u16(self.double_click_ms, 200, 1000) as u32
+            && distance_px.is_finite()
+            && distance_px <= 8.0
     }
 }
 
@@ -409,7 +559,7 @@ impl Modifiers {
 /// single characters upper-cased, named keys title-cased from a
 /// fixed vocabulary (`Delete`, `Space`, `F5`, `Left`, ...), so
 /// equality is meaningful for conflict detection.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct KeyChord {
     pub modifiers: Modifiers,
     pub key: String,
@@ -475,21 +625,35 @@ fn normalize_key(raw: &str) -> Option<String> {
     }
     let mut chars = k.chars();
     match (chars.next(), chars.next()) {
-        (Some(c), None) if !c.is_whitespace() && c != '+' => Some(c.to_uppercase().collect()),
+        (Some(c), None) if !c.is_whitespace() && !is_invisible_char(c) && c != '+' => {
+            let up: String = c.to_uppercase().collect();
+            if up.chars().count() == 1 {
+                Some(up)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
 
 impl KeyChord {
     pub fn parse(text: &str) -> Option<KeyChord> {
+        if text.len() > 128 {
+            return None;
+        }
         let mut modifiers = Modifiers::default();
         let mut key = None;
         for part in text.split('+') {
             match part.trim().to_ascii_lowercase().as_str() {
-                "ctrl" | "control" => modifiers.ctrl = true,
-                "alt" => modifiers.alt = true,
-                "shift" => modifiers.shift = true,
-                "super" | "meta" | "win" | "cmd" | "command" => modifiers.super_key = true,
+                "ctrl" | "control" if key.is_none() && !modifiers.ctrl => modifiers.ctrl = true,
+                "alt" if key.is_none() && !modifiers.alt => modifiers.alt = true,
+                "shift" if key.is_none() && !modifiers.shift => modifiers.shift = true,
+                "super" | "meta" | "win" | "cmd" | "command"
+                    if key.is_none() && !modifiers.super_key =>
+                {
+                    modifiers.super_key = true
+                }
                 "" => return None,
                 other => {
                     if key.is_some() {
@@ -533,14 +697,14 @@ impl fmt::Display for KeyChord {
             parts.push("Super");
         }
         if parts.is_empty() {
-            write!(f, "{}", self.key)
+            write!(f, "{}", bounded_render(&self.key, 32))
         } else {
-            write!(f, "{}+{}", parts.join("+"), self.key)
+            write!(f, "{}+{}", parts.join("+"), bounded_render(&self.key, 32))
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Shortcut {
     pub id: String,
     pub chord: KeyChord,
@@ -564,7 +728,7 @@ string_enum!(
     (Disabled, "disabled")
 );
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct KeyboardSettings {
     /// XKB layout name, e.g. `us`, `de`, `us-intl`.
     pub layout: String,
@@ -642,7 +806,10 @@ impl KeyboardSettings {
         // order, so the result is identical.
         let mut by_chord: std::collections::HashMap<&KeyChord, Vec<usize>> =
             std::collections::HashMap::new();
-        for (i, s) in self.shortcuts.iter().enumerate() {
+        // Bounded consideration: sanitized settings cap at
+        // MAX_SHORTCUTS; a forged list cannot force quadratic
+        // pair output (pairs also capped below).
+        for (i, s) in self.shortcuts.iter().take(1024).enumerate() {
             if s.enabled {
                 by_chord.entry(&s.chord).or_default().push(i);
             }
@@ -656,6 +823,7 @@ impl KeyboardSettings {
             }
         }
         pairs.sort_unstable();
+        pairs.truncate(1024);
         pairs
             .into_iter()
             .map(|(i, j)| (&self.shortcuts[i], &self.shortcuts[j]))
@@ -776,6 +944,9 @@ impl PenSettings {
     pub fn smooth_pressure(&self, previous: f32, raw: f32) -> f32 {
         let target = self.map_pressure(raw);
         let alpha = 1.0 - (self.smoothing_pct.min(95) as f32 / 100.0);
+        if !previous.is_finite() {
+            return target;
+        }
         (previous + alpha * (target - previous)).clamp(0.0, 1.0)
     }
 }
@@ -827,7 +998,7 @@ impl Default for TouchSettings {
 
 impl TouchSettings {
     pub fn classify_press(&self, duration_ms: u32, movement_px: f32) -> TouchPress {
-        if movement_px > clamp_u16(self.tap_radius_px, 4, 64) as f32 {
+        if !movement_px.is_finite() || movement_px > clamp_u16(self.tap_radius_px, 4, 64) as f32 {
             TouchPress::Drag
         } else if duration_ms >= clamp_u16(self.long_press_ms, 250, 2000) as u32 {
             TouchPress::LongPress
@@ -839,6 +1010,7 @@ impl TouchSettings {
     pub fn is_double_tap(&self, gap_ms: u32, distance_px: f32) -> bool {
         self.enabled
             && gap_ms <= clamp_u16(self.double_tap_ms, 150, 1000) as u32
+            && distance_px.is_finite()
             && distance_px <= clamp_u16(self.tap_radius_px, 4, 64) as f32 * 2.0
     }
 }
@@ -885,7 +1057,7 @@ pub enum Permission {
 }
 string_enum!(Permission, (Deny, "deny"), (Ask, "ask"), (Allow, "allow"));
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AgentSettings {
     /// Master switch. Default off: no agent input until the user
     /// opts in.
@@ -962,7 +1134,7 @@ impl AgentSettings {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AgentRequest {
     pub action: AgentAction,
     /// Target app id, when known.
@@ -988,7 +1160,7 @@ impl AgentRequest {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Authorization {
     pub decision: Permission,
     pub reason: String,
@@ -1015,6 +1187,9 @@ impl AgentSettings {
             return deny("agent action rate limit reached");
         }
         match &req.app {
+            Some(app) if !valid_id(app) => {
+                return deny("target app identity is invalid");
+            }
             Some(app) => {
                 if self.blocked_apps.iter().any(|a| a == app) {
                     return deny("target app is blocked for agent input");
@@ -1037,6 +1212,9 @@ impl AgentSettings {
             return deny("chord is unknown; reserved/blocked chords cannot be checked");
         }
         if let Some(chord) = &req.chord {
+            if !valid_chord_key(&chord.key) {
+                return deny("chord identity is invalid");
+            }
             if chord.is_reserved() {
                 return deny("chord is reserved by the system");
             }
@@ -1071,7 +1249,7 @@ impl AgentSettings {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuditEntry {
     pub timestamp_unix: i64,
     pub action: AgentAction,
@@ -1084,7 +1262,7 @@ pub struct AuditEntry {
 
 /// Bounded, retention-pruned audit trail. In-memory model; the
 /// backend persists entries append-only.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct AuditLog {
     entries: Vec<AuditEntry>,
     pub max_entries: usize,
@@ -1114,16 +1292,33 @@ impl AuditLog {
         redact_text: bool,
     ) {
         let detail = if redact_text && req.action == AgentAction::TypeText {
-            format!("[redacted {} chars]", detail.chars().count())
+            let n = detail.chars().take(1_000_001).count();
+            if n > 1_000_000 {
+                "[redacted 1000000+ chars]".to_string()
+            } else {
+                format!("[redacted {n} chars]")
+            }
+        } else if redact_text {
+            // Non-typed detail can still carry app/chord identity:
+            // scrub the target app spelling, bounded-render rest.
+            let rendered = bounded_render(detail, 256);
+            match &req.app {
+                Some(app) if valid_id(app) => rendered.replace(app.as_str(), "[redacted]"),
+                _ => rendered,
+            }
         } else {
-            detail.chars().take(256).collect()
+            bounded_render(detail, 256)
         };
         self.entries.push(AuditEntry {
             timestamp_unix,
             action: req.action,
-            app: req.app.clone().unwrap_or_default(),
+            app: req
+                .app
+                .as_deref()
+                .map(|a| bounded_render(a, 64))
+                .unwrap_or_default(),
             decision: auth.decision,
-            reason: auth.reason.clone(),
+            reason: bounded_render(&auth.reason, 128),
             detail,
         });
         let max = self.max_entries.clamp(1, 1_000_000);
@@ -1136,10 +1331,119 @@ impl AuditLog {
     /// Drop entries older than the retention window. Returns how
     /// many were removed.
     pub fn prune(&mut self, now_unix: i64, retention_days: u16) -> usize {
-        let cutoff = now_unix - retention_days.max(1) as i64 * 86_400;
+        let cutoff = now_unix.saturating_sub(i64::from(retention_days.clamp(1, 365)) * 86_400);
         let before = self.entries.len();
         self.entries.retain(|e| e.timestamp_unix >= cutoff);
         before - self.entries.len()
+    }
+}
+
+// Bounded Debug: forged strings/lists never render whole.
+impl fmt::Debug for KeyChord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyChord")
+            .field("modifiers", &self.modifiers)
+            .field("key", &bounded_render(&self.key, 32))
+            .finish()
+    }
+}
+impl fmt::Debug for Shortcut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Shortcut")
+            .field("id", &bounded_render(&self.id, 64))
+            .field("chord", &self.chord)
+            .field("action", &bounded_render(&self.action, 128))
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+impl fmt::Debug for KeyboardSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "KeyboardSettings {{ layout: {:?}, variant: {:?}, repeat_enabled: {:?}, repeat_delay_ms: {:?}, repeat_interval_ms: {:?}, caps_lock: {:?}, num_lock_on_start: {:?}, shortcuts: ",
+            bounded_render(&self.layout,64), bounded_render(&self.variant,64), self.repeat_enabled,
+            self.repeat_delay_ms, self.repeat_interval_ms, self.caps_lock, self.num_lock_on_start)?;
+        debug_list(f, &self.shortcuts)?;
+        write!(f, " }}")
+    }
+}
+impl fmt::Debug for AgentSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "AgentSettings {{ enabled: {:?}, pointer: {:?}, click: {:?}, scroll: {:?}, typing: {:?}, shortcuts: {:?}, gestures: {:?}, pen_touch: {:?}, change_settings: {:?}, confirm_sensitive: {:?}, max_actions_per_minute: {:?}, session_timeout_secs: {:?}, audit_enabled: {:?}, audit_retention_days: {:?}, audit_redact_text: {:?}, audit_max_entries: {:?}, allowed_apps: ",
+            self.enabled,self.pointer,self.click,self.scroll,self.typing,self.shortcuts,self.gestures,
+            self.pen_touch,self.change_settings,self.confirm_sensitive,self.max_actions_per_minute,
+            self.session_timeout_secs,self.audit_enabled,self.audit_retention_days,self.audit_redact_text,
+            self.audit_max_entries)?;
+        // App identities are audit-sensitive: counts only.
+        write!(
+            f,
+            "[{} total], blocked_apps: [{} total], blocked_chords: ",
+            self.allowed_apps.len(),
+            self.blocked_apps.len()
+        )?;
+        debug_list(f, &self.blocked_chords)?;
+        write!(f, " }}")
+    }
+}
+impl fmt::Debug for AgentRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentRequest")
+            .field("action", &self.action)
+            .field("app", &self.app.as_deref().map(|a| bounded_render(a, 64)))
+            .field("chord", &self.chord)
+            .field("sensitive", &self.sensitive)
+            .field("actions_in_last_minute", &self.actions_in_last_minute)
+            .field("session_age_secs", &self.session_age_secs)
+            .finish()
+    }
+}
+impl fmt::Debug for Authorization {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Authorization")
+            .field("decision", &self.decision)
+            .field("reason", &bounded_render(&self.reason, 128))
+            .finish()
+    }
+}
+impl fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("timestamp_unix", &self.timestamp_unix)
+            .field("action", &self.action)
+            .field("app", &bounded_render(&self.app, 64))
+            .field("decision", &self.decision)
+            .field("reason", &bounded_render(&self.reason, 128))
+            .field("detail", &"[redacted]")
+            .finish()
+    }
+}
+impl fmt::Debug for AuditLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "AuditLog {{ entries: [{} total], max_entries: {:?} }}",
+            self.entries.len(),
+            self.max_entries
+        )
+    }
+}
+impl fmt::Debug for InputError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InputError")
+            .field("field", &bounded_render(&self.field, 64))
+            .field("message", &bounded_render(&self.message, 256))
+            .finish()
+    }
+}
+impl fmt::Debug for InputSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InputSettings")
+            .field("pointer", &self.pointer)
+            .field("touchpad", &self.touchpad)
+            .field("keyboard", &self.keyboard)
+            .field("pen", &self.pen)
+            .field("touch", &self.touch)
+            .field("agent", &self.agent)
+            .finish()
     }
 }
 
@@ -1147,7 +1451,144 @@ impl AuditLog {
 // Top-level settings: validation, sanitizing, config text
 // ---------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+fn normalize_id(raw: &str) -> Option<String> {
+    if raw.len() > 64 {
+        return None;
+    }
+    let v = raw.trim().to_ascii_lowercase();
+    if valid_id(&v) {
+        Some(v)
+    } else {
+        None
+    }
+}
+fn judged_shortcuts(items: &[Shortcut]) -> Vec<Shortcut> {
+    let mut out: Vec<Shortcut> = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    let mut chords = std::collections::HashSet::new();
+    for s in items {
+        if out.len() >= MAX_SHORTCUTS {
+            break;
+        }
+        let plain = !s.chord.modifiers.any() && s.chord.key.chars().count() == 1;
+        if !valid_id(&s.id)
+            || !valid_action(&s.action)
+            || !valid_chord_key(&s.chord.key)
+            || (s.enabled && (s.chord.is_reserved() || plain))
+            || ids.contains(&s.id)
+            || (s.enabled && chords.contains(&s.chord))
+        {
+            continue;
+        }
+        ids.insert(s.id.clone());
+        if s.enabled {
+            chords.insert(s.chord.clone());
+        }
+        out.push(s.clone());
+    }
+    out
+}
+fn judged_apps(
+    items: &[String],
+    exclude: Option<&std::collections::HashSet<String>>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for a in items {
+        if out.len() >= MAX_APPS {
+            break;
+        }
+        if !valid_id(a) || seen.contains(a) || exclude.is_some_and(|e| e.contains(a)) {
+            continue;
+        }
+        seen.insert(a.clone());
+        out.push(a.clone());
+    }
+    out
+}
+fn judged_chords(items: &[KeyChord]) -> Vec<KeyChord> {
+    let mut out: Vec<KeyChord> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for c in items {
+        if out.len() >= MAX_BLOCKED_CHORDS {
+            break;
+        }
+        if !valid_chord_key(&c.key) || seen.contains(c) {
+            continue;
+        }
+        seen.insert(c.clone());
+        out.push(c.clone());
+    }
+    out
+}
+fn parse_shortcuts_value(value: &str) -> Option<Vec<Shortcut>> {
+    if value.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut parsed = Vec::new();
+    for item in value.split(';') {
+        if parsed.len() >= MAX_SHORTCUTS {
+            break;
+        }
+        let mut parts = item.split('|');
+        let (Some(id), Some(chord), Some(action), Some(enabled), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        let (Some(chord), Some(enabled)) = (KeyChord::parse(chord), canonical_bool(enabled)) else {
+            continue;
+        };
+        let cand = Shortcut {
+            id: id.to_string(),
+            chord,
+            action: action.to_string(),
+            enabled,
+        };
+        // Judge each candidate in context of those already kept.
+        let mut trial = parsed.clone();
+        trial.push(cand);
+        let judged = judged_shortcuts(&trial);
+        if judged.len() > parsed.len() {
+            parsed = judged;
+        }
+    }
+    if parsed.is_empty() {
+        None
+    } else {
+        Some(parsed)
+    }
+}
+fn parse_apps_value(value: &str) -> Option<Vec<String>> {
+    if value.is_empty() {
+        return Some(Vec::new());
+    }
+    let items: Vec<String> = value.split(',').map(|x| x.to_string()).collect();
+    let judged = judged_apps(&items, None);
+    if judged.is_empty() {
+        None
+    } else {
+        Some(judged)
+    }
+}
+fn parse_chords_value(value: &str) -> Option<Vec<KeyChord>> {
+    if value.is_empty() {
+        return Some(Vec::new());
+    }
+    let items: Vec<KeyChord> = value.split(';').filter_map(KeyChord::parse).collect();
+    let judged = judged_chords(&items);
+    if judged.is_empty() {
+        None
+    } else {
+        Some(judged)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct InputError {
     pub field: String,
     pub message: String,
@@ -1155,11 +1596,16 @@ pub struct InputError {
 
 impl fmt::Display for InputError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.field, self.message)
+        write!(
+            f,
+            "{}: {}",
+            bounded_render(&self.field, 64),
+            bounded_render(&self.message, 256)
+        )
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct InputSettings {
     pub pointer: PointerSettings,
     pub touchpad: TouchpadSettings,
@@ -1175,11 +1621,16 @@ impl InputSettings {
     /// them), even though `sanitized`/helpers clamp defensively.
     pub fn validate(&self) -> Vec<InputError> {
         let mut errors: Vec<InputError> = Vec::new();
+        let mut omitted = 0usize;
         let mut err = |field: &str, message: String| {
-            errors.push(InputError {
-                field: field.to_string(),
-                message,
-            });
+            if errors.len() < MAX_VALIDATION_ERRORS {
+                errors.push(InputError {
+                    field: bounded_render(field, 64),
+                    message: bounded_render(&message, 256),
+                });
+            } else {
+                omitted += 1;
+            }
         };
         let range = |err: &mut dyn FnMut(&str, String), field: &str, v: u32, lo: u32, hi: u32| {
             if v < lo || v > hi {
@@ -1239,13 +1690,19 @@ impl InputSettings {
         if !valid_id(&self.keyboard.layout) {
             err(
                 "keyboard.layout",
-                format!("{:?} is not a valid layout name", self.keyboard.layout),
+                format!(
+                    "{:?} is not a valid layout name",
+                    bounded_render(&self.keyboard.layout, 64)
+                ),
             );
         }
         if !self.keyboard.variant.is_empty() && !valid_id(&self.keyboard.variant) {
             err(
                 "keyboard.variant",
-                format!("{:?} is not a valid variant name", self.keyboard.variant),
+                format!(
+                    "{:?} is not a valid variant name",
+                    bounded_render(&self.keyboard.variant, 64)
+                ),
             );
         }
         range(
@@ -1266,19 +1723,26 @@ impl InputSettings {
             if !valid_id(&s.id) {
                 err(
                     "keyboard.shortcuts",
-                    format!("shortcut id {:?} is invalid", s.id),
+                    format!("shortcut id {:?} is invalid", bounded_render(&s.id, 64)),
                 );
             }
-            if s.action.trim().is_empty() || s.action.contains(['|', ';', '\n', '\r']) {
+            if !valid_action(&s.action) || !valid_chord_key(&s.chord.key) {
                 err(
                     "keyboard.shortcuts",
-                    format!("shortcut {:?} has an invalid action", s.id),
+                    format!(
+                        "shortcut {:?} has an invalid action",
+                        bounded_render(&s.id, 64)
+                    ),
                 );
             }
             if s.enabled && s.chord.is_reserved() {
                 err(
                     "keyboard.shortcuts",
-                    format!("shortcut {:?} claims reserved chord {}", s.id, s.chord),
+                    format!(
+                        "shortcut {:?} claims reserved chord {}",
+                        bounded_render(&s.id, 64),
+                        s.chord
+                    ),
                 );
             }
             if s.enabled && !s.chord.modifiers.any() && s.chord.key.chars().count() == 1 {
@@ -1286,7 +1750,8 @@ impl InputSettings {
                     "keyboard.shortcuts",
                     format!(
                         "shortcut {:?} binds plain key {} with no modifier",
-                        s.id, s.chord
+                        bounded_render(&s.id, 64),
+                        s.chord
                     ),
                 );
             }
@@ -1294,7 +1759,12 @@ impl InputSettings {
         for (a, b) in self.keyboard.conflicts() {
             err(
                 "keyboard.shortcuts",
-                format!("shortcuts {:?} and {:?} both claim {}", a.id, b.id, a.chord),
+                format!(
+                    "shortcuts {:?} and {:?} both claim {}",
+                    bounded_render(&a.id, 64),
+                    bounded_render(&b.id, 64),
+                    a.chord
+                ),
             );
         }
         let mut ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -1302,7 +1772,7 @@ impl InputSettings {
             if !ids.insert(s.id.as_str()) {
                 err(
                     "keyboard.shortcuts",
-                    format!("duplicate shortcut id {:?}", s.id),
+                    format!("duplicate shortcut id {:?}", bounded_render(&s.id, 64)),
                 );
             }
         }
@@ -1411,16 +1881,59 @@ impl InputSettings {
             .chain(self.agent.blocked_apps.iter())
         {
             if !valid_id(app) {
-                err("agent.apps", format!("app id {app:?} is invalid"));
-            }
-        }
-        for app in &self.agent.allowed_apps {
-            if self.agent.blocked_apps.contains(app) {
                 err(
                     "agent.apps",
-                    format!("app {app:?} is both allowed and blocked"),
+                    format!("app id {:?} is invalid", bounded_render(app, 64)),
                 );
             }
+        }
+        if self.keyboard.shortcuts.len() > MAX_SHORTCUTS {
+            err(
+                "keyboard.shortcuts",
+                format!(
+                    "{} shortcuts exceeds {MAX_SHORTCUTS}",
+                    self.keyboard.shortcuts.len()
+                ),
+            );
+        }
+        if self.agent.allowed_apps.len() > MAX_APPS || self.agent.blocked_apps.len() > MAX_APPS {
+            err("agent.apps", "app list exceeds cap".to_string());
+        }
+        if self.agent.blocked_chords.len() > MAX_BLOCKED_CHORDS {
+            err(
+                "agent.blocked_chords",
+                format!(
+                    "{} blocked chords exceeds {MAX_BLOCKED_CHORDS}",
+                    self.agent.blocked_chords.len()
+                ),
+            );
+        }
+        for c in &self.agent.blocked_chords {
+            if !valid_chord_key(&c.key) {
+                err(
+                    "agent.blocked_chords",
+                    "blocked chord identity is invalid".to_string(),
+                );
+            }
+        }
+        let blocked_set: std::collections::HashSet<&str> =
+            self.agent.blocked_apps.iter().map(|a| a.as_str()).collect();
+        for app in &self.agent.allowed_apps {
+            if blocked_set.contains(app.as_str()) {
+                err(
+                    "agent.apps",
+                    format!(
+                        "app {:?} is both allowed and blocked",
+                        bounded_render(app, 64)
+                    ),
+                );
+            }
+        }
+        if omitted > 0 {
+            errors.push(InputError {
+                field: "validation".into(),
+                message: format!("{omitted} further errors omitted"),
+            });
         }
         errors
     }
@@ -1429,120 +1942,105 @@ impl InputSettings {
         self.validate().is_empty()
     }
 
-    /// Clamp ranges, normalize names, and drop entries that cannot
-    /// be repaired (invalid/duplicate/reserved shortcuts, invalid
-    /// app ids, allow+block overlaps keep the block). The result
-    /// always validates clean.
-    pub fn sanitized(mut self) -> Self {
-        self.pointer.speed_pct = clamp_u16(self.pointer.speed_pct, 25, 300);
-        self.pointer.accel_threshold_px = clamp_u16(self.pointer.accel_threshold_px, 1, 64);
-        self.pointer.accel_factor_pct = clamp_u16(self.pointer.accel_factor_pct, 100, 400);
-        self.pointer.scroll_lines = self.pointer.scroll_lines.clamp(1, 20);
-        self.pointer.scroll_speed_pct = clamp_u16(self.pointer.scroll_speed_pct, 25, 300);
-        self.pointer.double_click_ms = clamp_u16(self.pointer.double_click_ms, 200, 1000);
-
-        self.touchpad.sensitivity_pct = clamp_u16(self.touchpad.sensitivity_pct, 25, 300);
-        if self.touchpad.edge_scroll && self.touchpad.two_finger_scroll {
-            self.touchpad.edge_scroll = false;
-        }
-        if self.touchpad.drag_lock {
-            self.touchpad.tap_and_drag = true;
-        }
-
-        self.keyboard.layout = self.keyboard.layout.trim().to_ascii_lowercase();
-        if !valid_id(&self.keyboard.layout) {
-            self.keyboard.layout = "us".to_string();
-        }
-        self.keyboard.variant = self.keyboard.variant.trim().to_ascii_lowercase();
-        if !self.keyboard.variant.is_empty() && !valid_id(&self.keyboard.variant) {
-            self.keyboard.variant.clear();
-        }
-        self.keyboard.repeat_delay_ms = clamp_u16(self.keyboard.repeat_delay_ms, 100, 2000);
-        self.keyboard.repeat_interval_ms = clamp_u16(self.keyboard.repeat_interval_ms, 10, 500);
-        let mut seen_chords: std::collections::HashSet<KeyChord> = std::collections::HashSet::new();
-        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        self.keyboard.shortcuts.retain(|s| {
-            let plain_key = !s.chord.modifiers.any() && s.chord.key.chars().count() == 1;
-            let ok = valid_id(&s.id)
-                && !s.action.trim().is_empty()
-                && !s.action.contains(['|', ';', '\n', '\r'])
-                && !(s.enabled && (s.chord.is_reserved() || plain_key))
-                && !seen_ids.contains(&s.id)
-                && !(s.enabled && seen_chords.contains(&s.chord));
-            if ok {
-                seen_ids.insert(s.id.clone());
-                if s.enabled {
-                    seen_chords.insert(s.chord.clone());
-                }
-            }
-            ok
-        });
-
-        self.pen.custom_exponent_pct = clamp_u16(self.pen.custom_exponent_pct, 25, 400);
-        self.pen.min_pressure_pct = self.pen.min_pressure_pct.min(50);
-        self.pen.max_pressure_pct = self.pen.max_pressure_pct.clamp(50, 100);
-        if self.pen.min_pressure_pct >= self.pen.max_pressure_pct {
-            self.pen.min_pressure_pct = self.pen.max_pressure_pct.saturating_sub(10);
-        }
-        self.pen.smoothing_pct = self.pen.smoothing_pct.min(95);
-
-        self.touch.long_press_ms = clamp_u16(self.touch.long_press_ms, 250, 2000);
-        self.touch.double_tap_ms = clamp_u16(self.touch.double_tap_ms, 150, 1000);
-        if self.touch.double_tap_ms >= self.touch.long_press_ms {
-            self.touch.double_tap_ms = self.touch.long_press_ms.saturating_sub(50).max(150);
-            if self.touch.double_tap_ms >= self.touch.long_press_ms {
-                self.touch.long_press_ms = self.touch.double_tap_ms + 50;
-            }
-        }
-        self.touch.tap_radius_px = clamp_u16(self.touch.tap_radius_px, 4, 64);
-        self.touch.scroll_speed_pct = clamp_u16(self.touch.scroll_speed_pct, 25, 300);
-
-        if self.agent.enabled {
-            // Fail closed rather than silently enabling unaudited
-            // agent input: turn audit back on.
-            self.agent.audit_enabled = true;
-        }
-        self.agent.max_actions_per_minute = clamp_u16(self.agent.max_actions_per_minute, 1, 6000);
-        self.agent.session_timeout_secs = self.agent.session_timeout_secs.clamp(60, 86_400);
-        self.agent.audit_retention_days = clamp_u16(self.agent.audit_retention_days, 1, 365);
-        self.agent.audit_max_entries = self.agent.audit_max_entries.clamp(1, 1_000_000);
-        let dedupe = |apps: &mut Vec<String>| {
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            apps.retain(|a| {
-                let ok = valid_id(a) && !seen.contains(a);
-                if ok {
-                    seen.insert(a.clone());
-                }
-                ok
-            });
+    /// Judged, capped clone: invalid/duplicate filler never
+    /// shields a valid tail and forged lists are never cloned
+    /// whole. Result always validates clean.
+    pub fn sanitized_clone(&self) -> Self {
+        let mut out = InputSettings {
+            pointer: self.pointer.clone(),
+            touchpad: self.touchpad.clone(),
+            keyboard: KeyboardSettings {
+                layout: normalize_id(&self.keyboard.layout).unwrap_or_else(|| "us".into()),
+                variant: normalize_id(&self.keyboard.variant).unwrap_or_default(),
+                repeat_enabled: self.keyboard.repeat_enabled,
+                repeat_delay_ms: clamp_u16(self.keyboard.repeat_delay_ms, 100, 2000),
+                repeat_interval_ms: clamp_u16(self.keyboard.repeat_interval_ms, 10, 500),
+                caps_lock: self.keyboard.caps_lock,
+                num_lock_on_start: self.keyboard.num_lock_on_start,
+                shortcuts: judged_shortcuts(&self.keyboard.shortcuts),
+            },
+            pen: self.pen.clone(),
+            touch: self.touch.clone(),
+            agent: AgentSettings {
+                enabled: self.agent.enabled,
+                pointer: self.agent.pointer,
+                click: self.agent.click,
+                scroll: self.agent.scroll,
+                typing: self.agent.typing,
+                shortcuts: self.agent.shortcuts,
+                gestures: self.agent.gestures,
+                pen_touch: self.agent.pen_touch,
+                change_settings: self.agent.change_settings,
+                confirm_sensitive: self.agent.confirm_sensitive,
+                max_actions_per_minute: self.agent.max_actions_per_minute,
+                session_timeout_secs: self.agent.session_timeout_secs,
+                audit_enabled: self.agent.audit_enabled,
+                audit_retention_days: self.agent.audit_retention_days,
+                audit_redact_text: self.agent.audit_redact_text,
+                audit_max_entries: self.agent.audit_max_entries,
+                allowed_apps: Vec::new(),
+                blocked_apps: judged_apps(&self.agent.blocked_apps, None),
+                blocked_chords: judged_chords(&self.agent.blocked_chords),
+            },
         };
-        dedupe(&mut self.agent.allowed_apps);
-        dedupe(&mut self.agent.blocked_apps);
-        let blocked: std::collections::HashSet<&str> =
-            self.agent.blocked_apps.iter().map(|a| a.as_str()).collect();
-        self.agent
-            .allowed_apps
-            .retain(|a| !blocked.contains(a.as_str()));
-        let mut seen: std::collections::HashSet<KeyChord> = std::collections::HashSet::new();
-        self.agent.blocked_chords.retain(|c| {
-            let ok = !seen.contains(c);
-            if ok {
-                seen.insert(c.clone());
+        let blocked: std::collections::HashSet<String> =
+            out.agent.blocked_apps.iter().cloned().collect();
+        out.agent.allowed_apps = judged_apps(&self.agent.allowed_apps, Some(&blocked));
+        out.pointer.speed_pct = clamp_u16(out.pointer.speed_pct, 25, 300);
+        out.pointer.accel_threshold_px = clamp_u16(out.pointer.accel_threshold_px, 1, 64);
+        out.pointer.accel_factor_pct = clamp_u16(out.pointer.accel_factor_pct, 100, 400);
+        out.pointer.scroll_lines = out.pointer.scroll_lines.clamp(1, 20);
+        out.pointer.scroll_speed_pct = clamp_u16(out.pointer.scroll_speed_pct, 25, 300);
+        out.pointer.double_click_ms = clamp_u16(out.pointer.double_click_ms, 200, 1000);
+        out.touchpad.sensitivity_pct = clamp_u16(out.touchpad.sensitivity_pct, 25, 300);
+        if out.touchpad.edge_scroll && out.touchpad.two_finger_scroll {
+            out.touchpad.edge_scroll = false;
+        }
+        if out.touchpad.drag_lock {
+            out.touchpad.tap_and_drag = true;
+        }
+        out.pen.custom_exponent_pct = clamp_u16(out.pen.custom_exponent_pct, 25, 400);
+        out.pen.min_pressure_pct = out.pen.min_pressure_pct.min(50);
+        out.pen.max_pressure_pct = out.pen.max_pressure_pct.clamp(50, 100);
+        if out.pen.min_pressure_pct >= out.pen.max_pressure_pct {
+            out.pen.min_pressure_pct = out.pen.max_pressure_pct.saturating_sub(10);
+        }
+        out.pen.smoothing_pct = out.pen.smoothing_pct.min(95);
+        out.touch.long_press_ms = clamp_u16(out.touch.long_press_ms, 250, 2000);
+        out.touch.double_tap_ms = clamp_u16(out.touch.double_tap_ms, 150, 1000);
+        if out.touch.double_tap_ms >= out.touch.long_press_ms {
+            out.touch.double_tap_ms = out.touch.long_press_ms.saturating_sub(50).max(150);
+            if out.touch.double_tap_ms >= out.touch.long_press_ms {
+                out.touch.long_press_ms = out.touch.double_tap_ms + 50;
             }
-            ok
-        });
-        self
+        }
+        out.touch.tap_radius_px = clamp_u16(out.touch.tap_radius_px, 4, 64);
+        out.touch.scroll_speed_pct = clamp_u16(out.touch.scroll_speed_pct, 25, 300);
+        if out.agent.enabled {
+            out.agent.audit_enabled = true;
+        }
+        out.agent.max_actions_per_minute = clamp_u16(out.agent.max_actions_per_minute, 1, 6000);
+        out.agent.session_timeout_secs = out.agent.session_timeout_secs.clamp(60, 86_400);
+        out.agent.audit_retention_days = clamp_u16(out.agent.audit_retention_days, 1, 365);
+        out.agent.audit_max_entries = out.agent.audit_max_entries.clamp(1, 1_000_000);
+        out
+    }
+
+    pub fn sanitized(self) -> Self {
+        self.sanitized_clone()
     }
 
     // ----- flat config text -----
 
     pub fn to_config_text(&self) -> String {
-        let p = &self.pointer;
-        let t = &self.touchpad;
-        let k = &self.keyboard;
-        let pen = &self.pen;
-        let touch = &self.touch;
-        let a = &self.agent;
+        // Serialize the judged state so output always reparses.
+        let owned = self.sanitized_clone();
+        let p = &owned.pointer;
+        let t = &owned.touchpad;
+        let k = &owned.keyboard;
+        let pen = &owned.pen;
+        let touch = &owned.touch;
+        let a = &owned.agent;
         let shortcuts = k
             .shortcuts
             .iter()
@@ -1716,36 +2214,119 @@ impl InputSettings {
         )
     }
 
-    /// Parse flat config text over the defaults. Returns the
-    /// sanitized settings plus one warning per ignored line/value;
-    /// never fails. Duplicate keys: first value wins with a
-    /// warning (proof29), so an appended duplicate cannot flip
-    /// agent permissions, guards, or restriction lists.
+    /// Parse flat config text over the defaults. Bounded bytes/
+    /// judged lines/warnings; junk, unknown, duplicate and
+    /// invalid lines never consume the judged budget or reserve
+    /// a key. First *valid* value wins (an appended duplicate
+    /// cannot loosen agent policy); a lone out-of-range numeric
+    /// is a clamped fallback a later valid value replaces.
+    /// Duplicate list entries resolve as in `sanitized`
+    /// (block wins over allow, first shortcut wins).
     pub fn from_config_text(text: &str) -> (Self, Vec<String>) {
         let mut s = InputSettings::default();
         let mut warnings: Vec<String> = Vec::new();
-        let mut seen_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut omitted = 0usize;
+        let mut warn = |warnings: &mut Vec<String>, msg: String| {
+            if warnings.len() < MAX_WARNINGS {
+                warnings.push(bounded_render(&msg, 256));
+            } else {
+                omitted += 1;
+            }
+        };
+        let text = if text.len() > MAX_CONFIG_BYTES {
+            let mut end = MAX_CONFIG_BYTES;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            match text[..end].rfind('\n') {
+                Some(i) => &text[..=i],
+                None => "",
+            }
+        } else {
+            text
+        };
+        let mut seen_valid = std::collections::HashSet::new();
+        let mut seen_fallback = std::collections::HashSet::new();
+        let mut judged = 0usize;
+        let mut duplicates = 0usize;
         for (idx, raw) in text.lines().enumerate() {
+            if raw.len() > MAX_CONFIG_LINE_BYTES {
+                warn(
+                    &mut warnings,
+                    format!("line {}: overlong line ignored", idx + 1),
+                );
+                continue;
+            }
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let Some((key, value)) = line.split_once('=') else {
-                warnings.push(format!("line {}: expected key=value", idx + 1));
+                warn(
+                    &mut warnings,
+                    format!("line {}: expected key=value", idx + 1),
+                );
                 continue;
             };
             let (key, value) = (key.trim(), value.trim());
-            if seen_keys.contains(&key) {
-                warnings.push(format!(
-                    "line {}: duplicate key {key}; first value kept",
-                    idx + 1
-                ));
-                continue;
+            let judgement = config_value_judgement(key, value);
+            match judgement {
+                Judgement::Unknown => {
+                    warn(
+                        &mut warnings,
+                        format!(
+                            "line {}: ignored {}={}",
+                            idx + 1,
+                            bounded_render(key, 64),
+                            bounded_render(value, 64)
+                        ),
+                    );
+                }
+                Judgement::Invalid => {
+                    warn(
+                        &mut warnings,
+                        format!(
+                            "line {}: ignored {}={}",
+                            idx + 1,
+                            bounded_render(key, 64),
+                            bounded_render(value, 64)
+                        ),
+                    );
+                }
+                Judgement::Valid | Judgement::Fallback => {
+                    let fallback = judgement == Judgement::Fallback;
+                    if seen_valid.contains(key) || (fallback && seen_fallback.contains(key)) {
+                        duplicates += 1;
+                        warn(
+                            &mut warnings,
+                            format!(
+                                "line {}: duplicate key {}; first value kept",
+                                idx + 1,
+                                bounded_render(key, 64)
+                            ),
+                        );
+                        continue;
+                    }
+                    if judged >= MAX_CONFIG_JUDGED_LINES {
+                        warn(&mut warnings, "judged line cap reached".into());
+                        break;
+                    }
+                    judged += 1;
+                    if s.apply_config_value(key, value) {
+                        if fallback {
+                            seen_fallback.insert(key);
+                        } else {
+                            seen_valid.insert(key);
+                            seen_fallback.remove(key);
+                        }
+                    }
+                }
             }
-            seen_keys.insert(key);
-            if !s.apply_config_value(key, value) {
-                warnings.push(format!("line {}: ignored {key}={value}", idx + 1));
-            }
+        }
+        if omitted > 0 {
+            warnings.push(format!(
+                "{omitted} further warnings omitted ({duplicates} duplicate keys ignored)"
+            ));
         }
         (s.sanitized(), warnings)
     }
@@ -1755,7 +2336,7 @@ impl InputSettings {
     fn apply_config_value(&mut self, key: &str, value: &str) -> bool {
         macro_rules! set_bool {
             ($field:expr) => {
-                match parse_bool(value) {
+                match canonical_bool(value) {
                     Some(v) => {
                         $field = v;
                         true
@@ -1766,10 +2347,8 @@ impl InputSettings {
         }
         macro_rules! set_int {
             ($field:expr, $ty:ty) => {
-                // Oversized values saturate here and are clamped to
-                // their valid range by `sanitized`, not rejected.
-                match value.parse::<i64>() {
-                    Ok(v) if v >= 0 => {
+                match canonical_int(value) {
+                    Some(v) => {
                         let cap = (<$ty>::MAX as u64).min(i64::MAX as u64) as i64;
                         $field = v.min(cap) as $ty;
                         true
@@ -1780,7 +2359,7 @@ impl InputSettings {
         }
         macro_rules! set_enum {
             ($field:expr, $ty:ty) => {
-                match <$ty>::from_str(value) {
+                match <$ty>::from_str(value).filter(|v| v.as_str() == value) {
                     Some(v) => {
                         $field = v;
                         true
@@ -1826,46 +2405,39 @@ impl InputSettings {
             "touchpad.swipe4_right" => set_enum!(self.touchpad.swipe4_right, GestureAction),
             "touchpad.pinch_in" => set_enum!(self.touchpad.pinch_in, GestureAction),
             "touchpad.pinch_out" => set_enum!(self.touchpad.pinch_out, GestureAction),
-            "keyboard.layout" => {
-                self.keyboard.layout = value.to_string();
-                true
-            }
+            "keyboard.layout" => match normalize_id(value) {
+                Some(v) => {
+                    self.keyboard.layout = v;
+                    true
+                }
+                _ => false,
+            },
             "keyboard.variant" => {
-                self.keyboard.variant = value.to_string();
-                true
+                if value.is_empty() {
+                    self.keyboard.variant.clear();
+                    true
+                } else {
+                    match normalize_id(value) {
+                        Some(v) => {
+                            self.keyboard.variant = v;
+                            true
+                        }
+                        _ => false,
+                    }
+                }
             }
             "keyboard.repeat_enabled" => set_bool!(self.keyboard.repeat_enabled),
             "keyboard.repeat_delay_ms" => set_int!(self.keyboard.repeat_delay_ms, u16),
             "keyboard.repeat_interval_ms" => set_int!(self.keyboard.repeat_interval_ms, u16),
             "keyboard.caps_lock" => set_enum!(self.keyboard.caps_lock, CapsLockBehavior),
             "keyboard.num_lock_on_start" => set_bool!(self.keyboard.num_lock_on_start),
-            "keyboard.shortcuts" => {
-                if value.is_empty() {
-                    self.keyboard.shortcuts.clear();
-                    return true;
+            "keyboard.shortcuts" => match parse_shortcuts_value(value) {
+                Some(v) => {
+                    self.keyboard.shortcuts = v;
+                    true
                 }
-                let mut parsed = Vec::new();
-                for item in value.split(';') {
-                    let parts: Vec<&str> = item.split('|').collect();
-                    if parts.len() != 4 {
-                        return false;
-                    }
-                    let Some(chord) = KeyChord::parse(parts[1]) else {
-                        return false;
-                    };
-                    let Some(enabled) = parse_bool(parts[3]) else {
-                        return false;
-                    };
-                    parsed.push(Shortcut {
-                        id: parts[0].trim().to_string(),
-                        chord,
-                        action: parts[2].trim().to_string(),
-                        enabled,
-                    });
-                }
-                self.keyboard.shortcuts = parsed;
-                true
-            }
+                None => false,
+            },
             "pen.enabled" => set_bool!(self.pen.enabled),
             "pen.curve" => set_enum!(self.pen.curve, PressureCurve),
             "pen.custom_exponent_pct" => set_int!(self.pen.custom_exponent_pct, u16),
@@ -1904,43 +2476,196 @@ impl InputSettings {
             "agent.audit_retention_days" => set_int!(self.agent.audit_retention_days, u16),
             "agent.audit_redact_text" => set_bool!(self.agent.audit_redact_text),
             "agent.audit_max_entries" => set_int!(self.agent.audit_max_entries, usize),
-            "agent.allowed_apps" => {
-                self.agent.allowed_apps = split_list(value);
-                true
-            }
-            "agent.blocked_apps" => {
-                self.agent.blocked_apps = split_list(value);
-                true
-            }
-            "agent.blocked_chords" => {
-                if value.is_empty() {
-                    self.agent.blocked_chords.clear();
-                    return true;
+            "agent.allowed_apps" => match parse_apps_value(value) {
+                Some(v) => {
+                    self.agent.allowed_apps = v;
+                    true
                 }
-                let mut parsed = Vec::new();
-                for item in value.split(';') {
-                    let Some(chord) = KeyChord::parse(item) else {
-                        return false;
-                    };
-                    parsed.push(chord);
+                None => false,
+            },
+            "agent.blocked_apps" => match parse_apps_value(value) {
+                Some(v) => {
+                    self.agent.blocked_apps = v;
+                    true
                 }
-                self.agent.blocked_chords = parsed;
-                true
-            }
+                None => false,
+            },
+            "agent.blocked_chords" => match parse_chords_value(value) {
+                Some(v) => {
+                    self.agent.blocked_chords = v;
+                    true
+                }
+                None => false,
+            },
             _ => false,
         }
     }
 }
 
-fn split_list(value: &str) -> Vec<String> {
-    if value.trim().is_empty() {
-        Vec::new()
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Judgement {
+    Valid,
+    Fallback,
+    Invalid,
+    Unknown,
+}
+fn config_value_judgement(key: &str, value: &str) -> Judgement {
+    const BOOL_KEYS: &[&str] = &[
+        "pointer.natural_scroll",
+        "pointer.horizontal_scroll",
+        "pointer.middle_click_emulation",
+        "touchpad.enabled",
+        "touchpad.tap_to_click",
+        "touchpad.tap_and_drag",
+        "touchpad.drag_lock",
+        "touchpad.two_finger_scroll",
+        "touchpad.edge_scroll",
+        "touchpad.natural_scroll",
+        "touchpad.disable_while_typing",
+        "touchpad.palm_rejection",
+        "keyboard.repeat_enabled",
+        "keyboard.num_lock_on_start",
+        "pen.enabled",
+        "pen.tilt_enabled",
+        "pen.palm_rejection",
+        "pen.relative_mode",
+        "touch.enabled",
+        "touch.feedback",
+        "touch.edge_gestures",
+        "touch.palm_rejection",
+        "touch.multi_touch",
+        "agent.enabled",
+        "agent.confirm_sensitive",
+        "agent.audit_enabled",
+        "agent.audit_redact_text",
+    ];
+    if BOOL_KEYS.contains(&key) {
+        return if canonical_bool(value).is_some() {
+            Judgement::Valid
+        } else {
+            Judgement::Invalid
+        };
+    }
+    let int_range: Option<(i64, i64)> = match key {
+        "pointer.speed_pct"
+        | "pointer.scroll_speed_pct"
+        | "touchpad.sensitivity_pct"
+        | "touch.scroll_speed_pct" => Some((25, 300)),
+        "pointer.accel_threshold_px" => Some((1, 64)),
+        "pointer.accel_factor_pct" | "pen.custom_exponent_pct" => Some((100, 400)),
+        "pointer.scroll_lines" => Some((1, 20)),
+        "pointer.double_click_ms" => Some((200, 1000)),
+        "keyboard.repeat_delay_ms" => Some((100, 2000)),
+        "keyboard.repeat_interval_ms" => Some((10, 500)),
+        "pen.min_pressure_pct" => Some((0, 50)),
+        "pen.max_pressure_pct" => Some((50, 100)),
+        "pen.smoothing_pct" => Some((0, 95)),
+        "touch.long_press_ms" => Some((250, 2000)),
+        "touch.double_tap_ms" => Some((150, 1000)),
+        "touch.tap_radius_px" => Some((4, 64)),
+        "agent.max_actions_per_minute" => Some((1, 6000)),
+        "agent.session_timeout_secs" => Some((60, 86400)),
+        "agent.audit_retention_days" => Some((1, 365)),
+        "agent.audit_max_entries" => Some((1, 1_000_000)),
+        _ => None,
+    };
+    if let Some((lo, hi)) = int_range {
+        // pen custom exponent range is 25..=400, handled below.
+        let (lo, hi) = if key == "pen.custom_exponent_pct" {
+            (25, 400)
+        } else {
+            (lo, hi)
+        };
+        return match canonical_int(value) {
+            Some(v) if (lo..=hi).contains(&v) => Judgement::Valid,
+            Some(_) => Judgement::Fallback,
+            None => Judgement::Invalid,
+        };
+    }
+    let enum_ok = match key {
+        "pointer.accel_profile" => {
+            AccelProfile::from_str(value).is_some_and(|v| v.as_str() == value)
+        }
+        "pointer.primary_button" => {
+            PrimaryButton::from_str(value).is_some_and(|v| v.as_str() == value)
+        }
+        "touchpad.click_method" => {
+            ClickMethod::from_str(value).is_some_and(|v| v.as_str() == value)
+        }
+        "touchpad.swipe3_up"
+        | "touchpad.swipe3_down"
+        | "touchpad.swipe3_left"
+        | "touchpad.swipe3_right"
+        | "touchpad.swipe4_up"
+        | "touchpad.swipe4_down"
+        | "touchpad.swipe4_left"
+        | "touchpad.swipe4_right"
+        | "touchpad.pinch_in"
+        | "touchpad.pinch_out" => {
+            GestureAction::from_str(value).is_some_and(|v| v.as_str() == value)
+        }
+        "keyboard.caps_lock" => {
+            CapsLockBehavior::from_str(value).is_some_and(|v| v.as_str() == value)
+        }
+        "pen.curve" => PressureCurve::from_str(value).is_some_and(|v| v.as_str() == value),
+        "pen.barrel_button" | "pen.eraser" => {
+            PenButtonAction::from_str(value).is_some_and(|v| v.as_str() == value)
+        }
+        "agent.pointer"
+        | "agent.click"
+        | "agent.scroll"
+        | "agent.typing"
+        | "agent.shortcuts"
+        | "agent.gestures"
+        | "agent.pen_touch"
+        | "agent.change_settings" => {
+            Permission::from_str(value).is_some_and(|v| v.as_str() == value)
+        }
+        _ => {
+            return match key {
+                "keyboard.layout" => {
+                    if normalize_id(value).is_some() {
+                        Judgement::Valid
+                    } else {
+                        Judgement::Invalid
+                    }
+                }
+                "keyboard.variant" => {
+                    if value.is_empty() || normalize_id(value).is_some() {
+                        Judgement::Valid
+                    } else {
+                        Judgement::Invalid
+                    }
+                }
+                "keyboard.shortcuts" => {
+                    if parse_shortcuts_value(value).is_some() {
+                        Judgement::Valid
+                    } else {
+                        Judgement::Invalid
+                    }
+                }
+                "agent.allowed_apps" | "agent.blocked_apps" => {
+                    if parse_apps_value(value).is_some() {
+                        Judgement::Valid
+                    } else {
+                        Judgement::Invalid
+                    }
+                }
+                "agent.blocked_chords" => {
+                    if parse_chords_value(value).is_some() {
+                        Judgement::Valid
+                    } else {
+                        Judgement::Invalid
+                    }
+                }
+                _ => Judgement::Unknown,
+            }
+        }
+    };
+    if enum_ok {
+        Judgement::Valid
     } else {
-        value
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
+        Judgement::Invalid
     }
 }
 
@@ -2304,6 +3029,10 @@ pub fn gnome_pointer_speed(speed_pct: u16) -> f64 {
 }
 
 pub fn apply_input_with(runner: &dyn CommandRunner, os: OsKind, s: &InputSettings) -> HostOutcome {
+    let raw_layout_ok = normalize_id(&s.keyboard.layout).is_some()
+        && (s.keyboard.variant.is_empty() || normalize_id(&s.keyboard.variant).is_some());
+    let owned = s.sanitized_clone();
+    let s = &owned;
     let mut a = HostApply::new();
     let p = &s.pointer;
     let t = &s.touchpad;
@@ -2445,7 +3174,9 @@ pub fn apply_input_with(runner: &dyn CommandRunner, os: OsKind, s: &InputSetting
             );
             // Layout via setxkbmap (X11/XWayland) + caps remap via
             // GNOME xkb-options (Wayland session).
-            if valid_host_token(&k.layout) && (k.variant.is_empty() || valid_host_token(&k.variant))
+            if raw_layout_ok
+                && valid_host_token(&k.layout)
+                && (k.variant.is_empty() || valid_host_token(&k.variant))
             {
                 if k.variant.is_empty() {
                     a.command(runner, "keyboard layout", &["setxkbmap", &k.layout]);
@@ -2959,5 +3690,102 @@ mod chief1111_tests {
             })
             .collect();
         assert!(k.conflicts().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod settings_input_bounded_pins {
+    use super::*;
+    #[test]
+    fn settings_input_bounded_cf_identity_caps_pins() {
+        assert!(TESTING_BACKLOG_OWED.contains("owner chief/hardware"));
+        // Judge-before-reserve + first-valid-wins duplicate agreement.
+        let (s, _) = InputSettings::from_config_text(
+            "pointer.speed_pct=junk\npointer.speed_pct=140\npointer.speed_pct=200\n\
+             agent.typing=bogus\nagent.typing=deny\nagent.typing=allow\n\
+             pointer.scroll_lines=999\npointer.scroll_lines=5\n",
+        );
+        assert_eq!(s.pointer.speed_pct, 140);
+        assert_eq!(s.agent.typing, Permission::Deny);
+        assert_eq!(s.pointer.scroll_lines, 5);
+        // Lone out-of-range numeric clamps; canonical spellings only.
+        let (s, _) = InputSettings::from_config_text(
+            "pointer.speed_pct=99999\npointer.natural_scroll=yes\ntouchpad.click_method=Fingers\n",
+        );
+        assert_eq!(s.pointer.speed_pct, 300);
+        assert!(!s.pointer.natural_scroll);
+        assert_eq!(s.touchpad.click_method, ClickMethod::ClickFinger);
+        // Invalid filler never shields valid list tails; caps judged.
+        let mut text = String::from("agent.blocked_apps=");
+        for i in 0..300 {
+            text.push_str(&format!("...{i},"));
+        }
+        text.push_str("bank\nkeyboard.shortcuts=");
+        for i in 0..300 {
+            text.push_str(&format!("...{i}|Ctrl+Alt+T|launch:x|true;"));
+        }
+        text.push_str("mine|Ctrl+Shift+M|launch:mine|true\n");
+        let (s, _) = InputSettings::from_config_text(&text);
+        assert_eq!(s.agent.blocked_apps, ["bank"]);
+        assert!(s.keyboard.shortcuts.iter().any(|x| x.id == "mine"));
+        // Duplicate overlap: block wins in parse and sanitized alike.
+        let (s, _) = InputSettings::from_config_text(
+            "agent.allowed_apps=bank,files\nagent.blocked_apps=bank\n",
+        );
+        assert_eq!(s.agent.allowed_apps, ["files"]);
+        // Identity refusal + invisible class across sinks.
+        for bad in [
+            "",
+            "...",
+            "-",
+            ".hidden",
+            "a..b",
+            "\u{202e}",
+            "\u{fff0}",
+            "\u{e0000}",
+        ] {
+            assert!(!valid_id(bad), "{bad:?}");
+            assert!(is_invisible_char('\u{fff0}'));
+        }
+        assert!(KeyChord::parse("Ctrl+\u{202e}").is_none());
+        assert!(KeyChord::parse("Ctrl+Ctrl+T").is_none());
+        assert!(KeyChord::parse("T+Ctrl").is_none());
+        // Bounded Debug/render/audit, redaction of app identity.
+        let mut forged = InputSettings::default();
+        forged.keyboard.layout = "x".repeat(100_000);
+        forged.agent.allowed_apps = vec!["secretapp".into(); 5000];
+        assert!(format!("{forged:?}").len() < 4096);
+        assert!(!format!("{forged:?}").contains("secretapp"));
+        let mut log = AuditLog::new(10);
+        let mut req = AgentRequest::new(AgentAction::Click);
+        req.app = Some("secretapp".into());
+        let auth = Authorization {
+            decision: Permission::Ask,
+            reason: "r".repeat(100_000),
+        };
+        log.record(0, &req, &auth, "clicked secretapp", true);
+        assert!(!log.entries()[0].detail.contains("secretapp"));
+        assert!(format!("{:?}", log.entries()[0]).len() < 1024);
+        // Finite helpers + serializer reparses forged state.
+        let p = PointerSettings::default();
+        assert_eq!(p.apply_motion(f32::NAN, 1.0), (0.0, 0.0));
+        assert_eq!(p.scroll_delta(f32::INFINITY, false), 0.0);
+        assert_eq!(
+            TouchSettings::default().classify_press(10, f32::NAN),
+            TouchPress::Drag
+        );
+        let text = forged.to_config_text();
+        let (back, warnings) = InputSettings::from_config_text(&text);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(back, forged.sanitized_clone());
+        // Warnings bounded under unknown flood, valid tail judged.
+        let mut flood = String::new();
+        for i in 0..50_000 {
+            flood.push_str(&format!("unknown.k{i}=1\n"));
+        }
+        flood.push_str("pointer.speed_pct=140\n");
+        let (s, warnings) = InputSettings::from_config_text(&flood);
+        assert_eq!(s.pointer.speed_pct, 140);
+        assert!(warnings.len() <= MAX_WARNINGS + 1);
     }
 }
