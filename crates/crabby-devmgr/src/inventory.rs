@@ -2615,7 +2615,11 @@ const TITLE_PERSON_STEMS: &[&str] = &[
     // (`pilot`, `guard`, `captain`, `nurse`, `judge`,
     // `clerk`, `colleague`, `citizen`, `candidate`,
     // `witness`, `beneficiary`, `delegate`, `proxy`)
-    // stands unchanged.
+    // stands in its exact topic form
+    // (`nurseaddresses`, `pilotpageaddresses`); a
+    // fragment residue before the topic suffix
+    // (`nursesxyzaddresses`, `pilotxyzaddresses`)
+    // judges identity by opening category.
     "count",
     "poet",
     "colonel",
@@ -2633,6 +2637,10 @@ const TITLE_PERSON_STEMS: &[&str] = &[
 ];
 
 fn title_person_exact(seg: &str) -> bool {
+    // Plural by the shared stem-form category
+    // (`wives` like `wife`, `ladies` like `lady`,
+    // `enemies` like `enemy`), never singular
+    // spelling alone.
     TITLE_PERSON_STEMS.contains(&seg)
         || seg
             .strip_suffix('s')
@@ -2640,6 +2648,19 @@ fn title_person_exact(seg: &str) -> bool {
         || seg
             .strip_suffix("es")
             .is_some_and(|stem| TITLE_PERSON_STEMS.contains(&stem))
+        || seg.strip_suffix("ies").is_some_and(|base| {
+            TITLE_PERSON_STEMS
+                .iter()
+                .any(|stem| stem.strip_suffix('y') == Some(base))
+        })
+        || seg.strip_suffix("ves").is_some_and(|base| {
+            TITLE_PERSON_STEMS.iter().any(|stem| {
+                stem.strip_suffix("fe").or_else(|| stem.strip_suffix('f')) == Some(base)
+            })
+        })
+        || TITLE_PERSON_STEMS
+            .iter()
+            .any(|stem| irregular_plural_stem(stem) == Some(seg))
 }
 
 fn title_residue_judges(seg: &str, residue: &str) -> bool {
@@ -2819,8 +2840,12 @@ fn title_topic_compound_label(seg: &str) -> bool {
 /// or long residue behind the same head is a
 /// compound label whole and arms fail-closed
 /// (`momentinfo`, `jockeyinfo`, `documentinfo`,
-/// `notebookinfo`, `happinessinfo`), benign twins
-/// exact, pinned as a conflict. Abstract suffix
+/// `notebookinfo`), benign twins exact, pinned
+/// as a conflict; an ordinary derivation word
+/// carrying a buried short pattern spelling
+/// (`happinessinfo`, `opinioninfo`,
+/// `shippinginfo`) stands ordinary exactly like
+/// its address twin. Abstract suffix
 /// morphology (`-ment`, `-ness`, `-tion`, `-sion`,
 /// `-ance`, `-ence`, `-ship`, `-hood`, `-dom`,
 /// `-ism`, `-ing`, `-ity`, `-ary`, `-ess`, `-age`,
@@ -3212,7 +3237,7 @@ fn ordinary_exact_word_uncached(seg: &str) -> bool {
     }
     let abstract_suffix = [
         "ment", "ness", "tion", "sion", "ance", "ence", "ship", "hood", "dom", "ism", "ing", "ity",
-        "ary", "ess", "age", "ion",
+        "ary", "ery", "ory", "ess", "age", "ion",
     ]
     .iter()
     .find(|suffix| seg.len() > suffix.len() + 2 && seg.ends_with(**suffix));
@@ -3243,14 +3268,18 @@ fn ordinary_exact_word_uncached(seg: &str) -> bool {
     }
     // A stem-prefixed abstract compound judges by
     // its stem (`friendship`, `leadership` by agent
-    // head, `membership`); an ordinary derivation
-    // (`citizenship`, `relationship`, `government`,
-    // `happiness`, `shipping`, `opinion`) stands.
+    // head, `membership`), plural stem forms
+    // included (`peoplepage`, `babiespage`,
+    // `wivespage` judge by their person stem, never
+    // an ordinary `-age` derivation); an ordinary
+    // derivation (`citizenship`, `relationship`,
+    // `government`, `happiness`, `shipping`,
+    // `opinion`) stands.
     !IDENTITY_STEMS
         .iter()
         .chain(PERSON_STEMS.iter())
         .chain(TITLE_PERSON_STEMS.iter())
-        .any(|stem| seg.len() > stem.len() && seg.starts_with(stem))
+        .any(|stem| opening_stem_form_len(seg, stem).is_some_and(|form_len| seg.len() > form_len))
         && !EXTRA_CREDENTIAL_STEMS
             .iter()
             .any(|stem| seg.len() > stem.len() && seg.starts_with(stem))
@@ -3385,6 +3414,93 @@ fn credential_compound_label(seg: &str) -> bool {
     judged
 }
 
+/// Segment-aligned suffix judgement in one
+/// backward pass: a suffix is aligned when it is
+/// empty, an address segment carrying any residue,
+/// a plural marker before an address segment, or a
+/// known segment word carrying an aligned
+/// remainder, so a short stem or pattern occurrence
+/// judges by the segment boundary after it, never
+/// by a fragment spelling inside an ordinary
+/// derivation (`ningaddress` behind `pin` in
+/// `spinningaddress`, `eaddress` behind `pin` in
+/// `pineaddress`, `otaddress` behind `otp` in
+/// `hotpotaddress`).
+fn segment_aligned_suffixes(seg: &str) -> Vec<bool> {
+    let mut aligned = vec![false; seg.len() + 1];
+    aligned[seg.len()] = true;
+    for pos in (0..seg.len()).rev() {
+        let suffix = &seg[pos..];
+        aligned[pos] = suffix.starts_with("address")
+            || suffix.starts_with("addresses")
+            // A fragment marker segment carrying an
+            // aligned remainder (`xaddress` behind
+            // `hostid`, `xinfo` behind `assettag`)
+            // composes exactly like a known segment
+            // residue.
+            || (matches!(seg.as_bytes()[pos], b'x' | b'z' | b'q') && aligned[pos + 1])
+            // An `id` segment whole (`sslid`,
+            // `studentid`, `hostidaddress`) is
+            // identity material segment-aligned
+            // exactly like a known segment residue.
+            || (suffix.starts_with("id")
+                && (aligned[pos + 2]
+                    || (seg.as_bytes().get(pos + 2) == Some(&b's') && aligned[pos + 3])))
+            || suffix
+                .strip_prefix('s')
+                .is_some_and(|rest| rest.starts_with("address"))
+            || residue_segment_words(seg.as_bytes()[pos])
+                .iter()
+                .any(|(word, _)| {
+                    word.len() >= 3
+                        && suffix.starts_with(word)
+                        && (aligned[pos + word.len()]
+                            || (seg.as_bytes().get(pos + word.len()) == Some(&b's')
+                                && aligned[pos + word.len() + 1]))
+                })
+            // A passphrase word segment whole
+            // (`banana` behind `key` in
+            // `keyboardbanana`, `citizenship` behind
+            // `operator`) composes exactly like a
+            // known segment residue.
+            || RESIDUE_PASSPHRASE_WORDS.iter().any(|word| {
+                word.as_bytes()[0] == seg.as_bytes()[pos]
+                    && suffix.starts_with(word)
+                    && aligned[pos + word.len()]
+            });
+    }
+    aligned
+}
+
+/// A short stem or pattern occurrence spelled as a
+/// segment whole: segment-final, at the opening
+/// carrying an aligned residue, behind a known
+/// segment head or a fragment head, never buried
+/// inside an ordinary word (`hap` in `happiness`,
+/// `o` in `opinion`, `s` plus `ning` in
+/// `spinning`).
+fn short_stem_occurrence_aligned(
+    seg: &str,
+    start: usize,
+    stem_len: usize,
+    aligned_suffix: &[bool],
+) -> bool {
+    let end = start + stem_len;
+    if !aligned_suffix[end] {
+        return false;
+    }
+    let head = &seg[..start];
+    head.is_empty()
+        || matches!(&seg[end..], "" | "address" | "addresses")
+        || !head
+            .bytes()
+            .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'))
+        || ordinary_exact_word(head)
+        || residue_segment_words(head.as_bytes()[0])
+            .iter()
+            .any(|(word, _)| word.len() >= 3 && head.starts_with(word))
+}
+
 fn credential_compound_label_uncached(seg: &str) -> bool {
     // Bounded label judgement: a segment past the
     // label bound is long field material judged by
@@ -3413,6 +3529,11 @@ fn credential_compound_label_uncached(seg: &str) -> bool {
         .chain(std::iter::once(ordinary_head))
         .max()
         .unwrap_or(0);
+    // The aligned-suffix pass runs only when a
+    // short credential stem actually occurs, so a
+    // segment flood with no short stem stays in the
+    // single stem pass.
+    let aligned_suffix = std::cell::OnceCell::new();
     // Longest credential stem spelled at each
     // position decides (`passkey` over `pass`,
     // `password` over `pass` in `dbpassword`, whose
@@ -3430,6 +3551,26 @@ fn credential_compound_label_uncached(seg: &str) -> bool {
         else {
             return false;
         };
+        // A short credential stem fragment buried
+        // inside an ordinary derivation or ordinary
+        // compound prefix (`pin` in
+        // `spinningaddress`, `shoppingaddress`,
+        // `pineaddress`, `otp` in `hotpotaddress`)
+        // is that word's material, never a
+        // credential compound; a short stem spelled
+        // as a segment whole (`pininfo`,
+        // `devicepin`, `certinfo`, `keyboardinfo`)
+        // judges by its credential category.
+        if stem_len <= 4
+            && !short_stem_occurrence_aligned(
+                seg,
+                pos,
+                stem_len,
+                aligned_suffix.get_or_init(|| segment_aligned_suffixes(seg)),
+            )
+        {
+            return false;
+        }
         // Credential stem buried inside an ordinary
         // exact head whole (`key` in `monkeybanana`,
         // `pin` in `happinessinfo`, `api` in
@@ -4243,6 +4384,1635 @@ fn unknown_head_compound_uncached(seg: &str) -> Option<(usize, bool)> {
         .map(|head_end| (head_end, false))
 }
 
+/// Identity/person material spelled as the whole
+/// prefix of an address compound, singular or
+/// plural alike (`wivesaddress`/`wivesaddresses`,
+/// `childrenaddresses`, `peopleaddresses`,
+/// `usersaddresses`, `accountsaddresses`,
+/// `ladiesaddresses`, `babiesaddresses`,
+/// `identitiesaddresses`, `secretariesaddresses`,
+/// `employeesaddresses`, `userinfoaddresses`,
+/// `operatorinfoaddresses`): the plural address
+/// suffix composes with the identity/person stem
+/// category at the opening segment itself, exactly
+/// as the singular form and the behind-head form
+/// already do, never flipping the compound
+/// ordinary. An ordinary address prefix
+/// (`homeaddress`, `pciaddresses`,
+/// `streetaddresses`, `generalhomeaddresses`,
+/// `colleagueaddresses`, `pilotaddresses`,
+/// `driveraddresses`, `officeaddresses`,
+/// `bananaaddresses`, `menuaddresses`)
+/// keeps standing whole.
+///
+/// Longest ordinary, device-role or ordinary-head
+/// word spelled at the end of an address prefix:
+/// agent morphology inside that word behind a head
+/// (`generaldriver`, `generalmanager`,
+/// `generalbrowser`, `generaldocument`) is the
+/// pinned boundary word's material, never an agent
+/// segment flipping the compound identity.
+fn address_boundary_word_len(prefix: &str) -> usize {
+    use std::sync::OnceLock;
+    static BOUNDARY: OnceLock<(std::collections::HashSet<&'static str>, usize)> = OnceLock::new();
+    let (words, max_len) = BOUNDARY.get_or_init(|| {
+        let words: std::collections::HashSet<&'static str> = ORDINARY_EXACT_WORDS
+            .iter()
+            .chain(DEVICE_ROLE_STEMS.iter())
+            .chain(ORDINARY_HEADS.iter())
+            .copied()
+            .filter(|word| word.len() >= 4)
+            .collect();
+        let max_len = words.iter().map(|word| word.len()).max().unwrap_or(0);
+        (words, max_len)
+    });
+    // Suffix lookups by length only, so the check
+    // stays bounded however long the prefix runs.
+    (4..=prefix.len().min(*max_len))
+        .filter(|len| words.contains(&prefix[prefix.len() - len..]))
+        .max()
+        .unwrap_or(0)
+}
+
+/// A boundary word spelled whole behind a known
+/// head at the end of an address prefix
+/// (`generaldriver`, `generalbrowser`,
+/// `generaldocument`): the boundary word's
+/// material, never an agent segment. A boundary
+/// fragment inside a longer spelling with no
+/// known head before it (`approver` by `over`,
+/// `reviewer` by `viewer`) is that spelling's
+/// material and never blocks its own category.
+fn address_boundary_fragment(prefix: &str) -> bool {
+    let boundary_len = address_boundary_word_len(prefix);
+    if boundary_len == 0 {
+        return false;
+    }
+    if boundary_len >= prefix.len() {
+        return true;
+    }
+    let head = &prefix[..prefix.len() - boundary_len];
+    residue_segment_kind(head) != 0
+        || ordinary_exact_word(head)
+        || ORDINARY_HEADS.contains(&head)
+        || residue_sequence_parse(head).any
+}
+
+fn address_identity_prefix_opening(prefix: &str) -> bool {
+    if prefix.is_empty() || ordinary_exact_word(prefix) {
+        return false;
+    }
+    if exact_stem_label(prefix, IDENTITY_STEMS)
+        || exact_stem_label(prefix, PERSON_STEMS)
+        || exact_stem_label(prefix, SHORT_PERSON_STEMS)
+        || title_person_exact(prefix)
+    {
+        return true;
+    }
+    // A device-role prefix (`driver`, `manager`,
+    // `computer`) is the pinned ordinary metadata
+    // boundary, never an agent identity prefix.
+    if exact_stem_label(prefix, DEVICE_ROLE_STEMS) {
+        return false;
+    }
+    // A device-role segment at the opening carrying
+    // an ordinary residue sequence (`managerinfo`,
+    // `driverhome`, `browserbanana`) is the pinned
+    // ordinary compound whole, never a short-person
+    // fragment inside that segment (`man` plus
+    // `agerinfo`); an identity residue behind the
+    // same segment (`managerwives`,
+    // `driveroperator`) keeps its category.
+    if DEVICE_ROLE_STEMS.iter().any(|stem| {
+        prefix.strip_prefix(stem).is_some_and(|rest| {
+            !rest.is_empty()
+                && (residue_sequence_parse(rest).any || ordinary_exact_word(rest) || rest == "xyz")
+        })
+    }) {
+        return false;
+    }
+    // A device-role or ordinary exact segment whole
+    // behind an ordinary or topic head
+    // (`generalmanager`, `generaldriver`,
+    // `archivehome`, `handbookbrowser`) is the
+    // pinned ordinary compound whole, never an
+    // agent fragment inside that segment
+    // (`generalman` plus `ager`); an identity head
+    // carrying the same segment (`wivesmanager`)
+    // keeps its opening category.
+    if (prefix.len().saturating_sub(32).max(3)..prefix.len()).any(|split| {
+        let (head, segment) = prefix.split_at(split);
+        segment.len() >= 4
+            && (exact_stem_label(segment, DEVICE_ROLE_STEMS)
+                || ordinary_exact_word(segment)
+                // A device-role segment carrying a
+                // residue sequence behind the same
+                // head (`generalmanagerinfo`,
+                // `generaldriverinfo`,
+                // `generalbrowserinfo`) is the same
+                // ordinary compound whole.
+                || DEVICE_ROLE_STEMS.iter().any(|stem| {
+                    segment.strip_prefix(stem).is_some_and(|rest| {
+                        !rest.is_empty()
+                            && (residue_sequence_parse(rest).any
+                                || ordinary_exact_word(rest)
+                                || rest == "xyz")
+                    })
+                }))
+            && (ordinary_exact_word(head)
+                || residue_segment_kind(head) & (RESIDUE_SEGMENT_TOPIC | RESIDUE_SEGMENT_PROSE)
+                    != 0)
+            // An identity, person or agent head
+            // carrying the segment keeps its opening
+            // category (`secretarygeneral`,
+            // `wiveshome`, `operatorhome`); a title
+            // head carrying an ordinary noun segment
+            // (`cookhome`, `kingarchive`) is the
+            // ordinary compound whole, while a title
+            // head carrying a metadata or head
+            // segment (`cookgeneral`, `chiefdata`)
+            // keeps its category.
+            && (!exact_stem_label(head, IDENTITY_STEMS)
+                && !exact_stem_label(head, PERSON_STEMS)
+                && !exact_stem_label(head, SHORT_PERSON_STEMS)
+                && !agent_suffix(head)
+                || (title_person_exact(head)
+                    && !matches!(
+                        segment,
+                        "info"
+                            | "data"
+                            | "profile"
+                            | "notes"
+                            | "name"
+                            | "hobby"
+                            | "phrase"
+                            | "general"
+                            | "menu"
+                            | "office"
+                            | "window"
+                            | "security"
+                            | "status"
+                            | "type"
+                            | "version"
+                            | "id"
+                    )))
+    }) {
+        return false;
+    }
+    // Agent exact label whole, plural marker
+    // composing (`operators`, `employees`,
+    // `students`, `teachers`); agent morphology
+    // inside a boundary word behind a head
+    // (`generaldriver`, `generaldocument`) is that
+    // word's material, never an agent label.
+    if !address_boundary_fragment(prefix)
+        && (agent_suffix(prefix)
+            || prefix.strip_suffix('s').is_some_and(agent_suffix)
+            || prefix.strip_suffix("es").is_some_and(agent_suffix))
+    {
+        return true;
+    }
+    // Identity/person/title stem or agent head
+    // carrying any residue whole before the address
+    // suffix (`userinfo`, `wivesxyz`, `wivesbanana`,
+    // `secretarygeneral`, `operatorxyz`, `kingxyz`,
+    // `kidxyz`), judged by the opening-stem
+    // category exactly as behind a page/info
+    // suffix, never by residue spelling: an unknown
+    // fragment, an ordinary topic word and a known
+    // segment residue alike compose with the
+    // opening material. An ordinary derivation
+    // residue behind a title stem (`kingdom`,
+    // `mission`, `lordship`), an ordinary exact
+    // prefix whole (`menu`, `moment`, `gallery`,
+    // `personality`) or an ordinary exact agent
+    // head (`authorinfo`) keeps its pinned
+    // standing, and a short-person stem carries a
+    // residue by its residue category (`kidxyz`
+    // arms, `gallery`/`song` stand by the ordinary
+    // prefix whole).
+    let derivation = |rest: &str| {
+        [
+            "dom", "ship", "hood", "ion", "en", "ing", "ess", "ly", "ful", "less", "ness", "ment",
+            "ity", "ance", "ence", "able", "ible", "ous", "ive", "al", "ic", "er", "or", "est",
+            "ish", "ry", "y",
+        ]
+        .iter()
+        .any(|suffix| rest.starts_with(suffix))
+    };
+    IDENTITY_STEMS
+        .iter()
+        .chain(PERSON_STEMS.iter())
+        .any(|stem| opening_stem_form_len(prefix, stem).is_some_and(|len| len < prefix.len()))
+        || SHORT_PERSON_STEMS.iter().any(|stem| {
+            opening_stem_form_len(prefix, stem).is_some_and(|len| {
+                len < prefix.len()
+                    && (len > stem.len()
+                        || short_person_residue(&prefix[len..])
+                        || (prefix.len() - len == 1
+                            && !matches!(prefix.as_bytes()[len], b'a' | b'e' | b'i' | b'o' | b'u')))
+            })
+        })
+        || TITLE_PERSON_STEMS.iter().any(|stem| {
+            opening_stem_form_len(prefix, stem).is_some_and(|len| {
+                // A title stem carrying an ordinary
+                // noun segment whole (`cookhome`,
+                // `kingarchive`, `queenpage`,
+                // `lordbanana`, `chiefdriver`) is the
+                // ordinary compound whole; a metadata
+                // or head segment residue
+                // (`chiefdata`, `bossprofile`,
+                // `slavenotes`, `enemyinfo`,
+                // `cookgeneral`, `cookmenu`) and any
+                // unknown residue (`kingxyz`,
+                // `cookxyz`) still compose with the
+                // title category exactly like a person
+                // opening.
+                len < prefix.len()
+                    && !derivation(&prefix[len..])
+                    && !(prefix.len() - len >= 4
+                        && (ordinary_exact_word(&prefix[len..])
+                            || exact_stem_label(&prefix[len..], DEVICE_ROLE_STEMS)
+                            || residue_segment_kind(&prefix[len..])
+                                & (RESIDUE_SEGMENT_TOPIC | RESIDUE_SEGMENT_PROSE)
+                                != 0)
+                        && !matches!(
+                            &prefix[len..],
+                            "info"
+                                | "data"
+                                | "profile"
+                                | "notes"
+                                | "name"
+                                | "hobby"
+                                | "phrase"
+                                | "general"
+                                | "menu"
+                                | "office"
+                                | "window"
+                                | "security"
+                                | "status"
+                                | "type"
+                                | "version"
+                                | "id"
+                        ))
+            })
+        })
+        || (5..prefix.len()).any(|split| {
+            let head = &prefix[..split];
+            // A complete agent spelling whole
+            // (`approver`, `reviewer`, `operator`,
+            // `employee`, `tutor`), never a fragment
+            // spelling inside an ordinary word
+            // (`stree` in `street`, whose agent stem
+            // carries no vowel, `gener` in
+            // `generalhome`, inside the pinned
+            // ordinary head whole).
+            split > ordinary_head_prefix_len(prefix)
+                && agent_suffix(head)
+                && [
+                    "person", "people", "woman", "women", "our", "ant", "ent", "ist", "ian",
+                    "yst", "man", "men", "er", "or", "ee", "re",
+                ]
+                .iter()
+                .any(|suffix| {
+                    head.strip_suffix(suffix).is_some_and(|stem| {
+                        stem.bytes()
+                            .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y'))
+                    })
+                })
+                && !ordinary_exact_word(head)
+                && !exact_stem_label(head, DEVICE_ROLE_STEMS)
+                // Agent morphology inside a boundary
+                // word behind a known head
+                // (`generaldriverinfo`,
+                // `generalbrowserinfo`) is that
+                // word's material, never an agent
+                // head carrying the residue; a boundary
+                // fragment inside the agent spelling
+                // itself (`approverxyz`, `reviewerxyz`)
+                // never blocks the agent head. An
+                // ordinary derivation residue behind
+                // the agent fragment (`galler` plus `y`
+                // in `gallery`, `generalstree` plus `t`
+                // in `generalstreet`) is the ordinary
+                // word whole, never an agent head
+                // carrying a residue; a fragment marker
+                // residue (`operatorx`, `approverx`)
+                // still composes with the agent head.
+                && !address_boundary_fragment(head)
+                && !derivation(&prefix[split..])
+                && !(prefix.len() - split == 1
+                    && !matches!(prefix.as_bytes()[split], b'x' | b'z' | b'q'))
+        })
+}
+
+/// Identity/person/agent material as a segment of
+/// an address-compound prefix, at the opening
+/// segment itself or behind any head segment
+/// (`wivesaddresses`, `archivewivesaddresses`,
+/// `cookchildrenaddresses`,
+/// `generalarchivewivesaddresses`,
+/// `generalemployeesaddress`,
+/// `menuoperatorinfoaddresses`,
+/// `handbookkidsaddresses`, `kidaddress`,
+/// `manaddress`, `guyaddress`): the segment
+/// category judges whole behind ordinary, compound
+/// and multi-segment heads alike, singular and
+/// plural, exactly as pattern containment judges
+/// identifier material, so no head spelling flips
+/// the compound ordinary and display, property and
+/// capped sinks agree. A short-person segment
+/// judges ahead of any ordinary-exact-word exit
+/// for its spelling. The pinned ordinary and
+/// device-role boundaries keep standing whole
+/// (`homeaddresses`, `colleagueaddresses`,
+/// `pilotaddresses`, `driveraddresses`,
+/// `officeaddresses`, `windowaddresses`,
+/// `securityaddresses`, `notesaddresses`,
+/// `bananaaddresses`, `menuaddresses`,
+/// `generalhomeaddresses`, `generaldriveraddresses`,
+/// `handbookinstancex`, `handbookbluetoothpage`,
+/// `generalmachinepage`), and a fragment spelling
+/// inside a longer ordinary, device-role or
+/// ordinary-head word at the prefix end
+/// (`generalbrowseraddress` by `user` in
+/// `browser`, `generaldocumentaddress` by the
+/// agent fragment in `document`) is that word's
+/// material, never a segment. A short pattern
+/// fragment buried inside an ordinary derivation
+/// (`shippingaddress`, `opinionaddress`,
+/// `happinessaddress`, `pineaddress`,
+/// `hotpotaddress`) is that word's material and
+/// stands whole in every sink, judged by pattern
+/// segment alignment in
+/// `identifier_compound_label`, never by spelling
+/// containment alone. The scan only splits off a
+/// bounded final segment, so a long address
+/// prefix judges in linear passes.
+fn address_identity_prefix(prefix: &str) -> bool {
+    if address_identity_prefix_opening(prefix) {
+        return true;
+    }
+    if prefix.len() < 6
+        || !prefix.bytes().all(|b| b.is_ascii_lowercase())
+        || ordinary_exact_word(prefix)
+        || exact_stem_label(prefix, DEVICE_ROLE_STEMS)
+        || ORDINARY_HEADS.contains(&prefix)
+    {
+        return false;
+    }
+    // A candidate segment split inside the boundary
+    // word at the prefix end, or inside a pinned
+    // ordinary head at the prefix opening
+    // (`gene` plus `ralmanager` in
+    // `generalmanager`), is fragment material of
+    // that word, never a segment behind a head.
+    let boundary_word_len = address_boundary_word_len(prefix);
+    let first_split = prefix
+        .len()
+        .saturating_sub(32)
+        .max(3)
+        .max(ordinary_head_prefix_len(prefix));
+    // A candidate segment split inside a prose or
+    // device segment occurrence in the prefix
+    // (`generalman` plus `agerinfo` inside
+    // `generalmanagerinfo`, `generaldoc` plus
+    // `umentinfo` inside `generaldocumentinfo`) is
+    // fragment material of that segment, never a
+    // segment behind a head. The excluded splits
+    // are marked in one bounded pass over the final
+    // segment window.
+    let mut excluded_split = vec![false; prefix.len() + 1];
+    for pos in first_split.saturating_sub(32)..prefix.len() {
+        for (word, kind) in residue_segment_words(prefix.as_bytes()[pos]) {
+            if word.len() >= 4
+                && kind & RESIDUE_SEGMENT_PROSE != 0
+                && prefix[pos..].starts_with(word)
+            {
+                for split in pos + 1..(pos + word.len()).min(prefix.len()) {
+                    excluded_split[split] = true;
+                }
+            }
+        }
+    }
+    (first_split..prefix.len()).any(|split| {
+        if split > prefix.len() - boundary_word_len || excluded_split[split] {
+            return false;
+        }
+        let (head, segment) = prefix.split_at(split);
+        // Exact identity, person, short-person or
+        // title segment whole behind any head,
+        // plural forms composing (`wives`, `kids`,
+        // `children`, `actresses`).
+        if exact_stem_label(segment, IDENTITY_STEMS)
+            || exact_stem_label(segment, PERSON_STEMS)
+            || exact_stem_label(segment, SHORT_PERSON_STEMS)
+            || title_person_exact(segment)
+        {
+            return true;
+        }
+        // Agent segment whole, or an identity, person,
+        // title, short-person or agent segment
+        // carrying any residue (`employees`,
+        // `operator`, `operatorinfo`, `wivesinfo`,
+        // `wivesxyz`, `employeesxyz`, `kidxyz`),
+        // behind any head alike (`general`, `menu`,
+        // `archive`, `cook`, `handbook`,
+        // `generalarchive`, `xyz`): the segment
+        // category judges whole exactly like the
+        // exact segment above, so no head spelling
+        // flips the compound ordinary. A device-role
+        // or ordinary exact segment (`driver`,
+        // `manager`, `author`) is the pinned
+        // boundary, never an agent segment.
+        if ordinary_exact_word(segment) || exact_stem_label(segment, DEVICE_ROLE_STEMS) {
+            return false;
+        }
+        let agent_exact = segment.len() >= 6
+            && !address_boundary_fragment(segment)
+            && (agent_suffix(segment)
+                || segment.strip_suffix('s').is_some_and(agent_suffix)
+                || segment.strip_suffix("es").is_some_and(agent_suffix));
+        // The segment starts at a segment boundary:
+        // a known segment head, a title or ordinary
+        // head, a residue sequence head, or a short
+        // fragment head (`xyz`, `qqq`, `my`) carries
+        // the identity segment whole, while a split
+        // inside a longer head spelling (`genera`
+        // plus `ldriver` in `generaldriver`) is
+        // fragment material of that head, never a
+        // segment behind it.
+        (agent_exact || address_identity_prefix_opening(segment))
+            && (residue_segment_kind(head) != 0
+                || title_person_exact(head)
+                || ordinary_exact_word(head)
+                || residue_sequence_parse(head).any
+                || (head.len() <= 3
+                    && !head
+                        .bytes()
+                        .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'))))
+    })
+}
+
+/// An address compound whose prefix is identity
+/// material whole (`wivesaddresses`,
+/// `userinfoaddresses`), singular and plural
+/// alike, never an ordinary topic compound
+/// flipping the identity judgement ordinary.
+fn address_identity_compound(seg: &str) -> bool {
+    seg.strip_suffix("addresses")
+        .or_else(|| seg.strip_suffix("address"))
+        .is_some_and(address_identity_prefix)
+}
+
+/// Person, agent or device-role opening word whole,
+/// singular or plural (`clients`, `nurses`,
+/// `judges`, `writers`, `readers`, `citizens`,
+/// `manager`, `driver`, `kid`): the opening
+/// category a fragment residue plus topic suffix
+/// judges by, never a finite spelling list. Agent
+/// morphology (`teacher`, `operator`, `student`,
+/// `actress`, an unknown `-er` spelling) judges
+/// the same; an ordinary exact agent-shaped word
+/// (`water`, `document`, `government`, `centre`)
+/// is ordinary material, never a person opening,
+/// while a person-capable exact spelling
+/// (`manager`, `client`, `patient`, `artist`,
+/// `pianist`, `scientist`) keeps its category.
+fn opening_person_word(word: &str) -> bool {
+    if word.len() < 3 || word.len() > 18 || !word.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    use std::sync::OnceLock;
+    static OPENINGS: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    let openings = OPENINGS.get_or_init(|| {
+        let mut set = std::collections::HashSet::new();
+        let bases = IDENTITY_STEMS
+            .iter()
+            .chain(PERSON_STEMS.iter())
+            .chain(TITLE_PERSON_STEMS.iter())
+            .chain(SHORT_PERSON_STEMS.iter())
+            .chain(DEVICE_ROLE_STEMS.iter())
+            .chain(
+                [
+                    "pilot",
+                    "guard",
+                    "proxy",
+                    "delegate",
+                    "candidate",
+                    "witness",
+                    "beneficiary",
+                    "citizen",
+                    "representative",
+                    "colleague",
+                    "captain",
+                    "nurse",
+                    "judge",
+                    "clerk",
+                    "client",
+                ]
+                .iter(),
+            );
+        for base in bases {
+            set.insert((*base).to_string());
+            set.insert(format!("{base}s"));
+            set.insert(format!("{base}es"));
+            if let Some(stem) = base.strip_suffix('y') {
+                set.insert(format!("{stem}ies"));
+            }
+            if let Some(stem) = base.strip_suffix("fe").or_else(|| base.strip_suffix('f')) {
+                set.insert(format!("{stem}ves"));
+            }
+            if let Some(plural) = irregular_plural_stem(base) {
+                set.insert(plural.to_string());
+            }
+        }
+        set.insert("men".to_string());
+        set
+    });
+    if openings.contains(word) {
+        return true;
+    }
+    // A fragment spelling of a longer ordinary,
+    // topic or stem word (`gener` in `general`,
+    // `documen` in `document`, `governmen` in
+    // `government`) is that word's material, never
+    // an agent opening judging the compound
+    // identity; the whole opening word judges by
+    // its category above.
+    use std::sync::OnceLock as PrefixOnceLock;
+    static PREFIXES: PrefixOnceLock<std::collections::HashSet<String>> = PrefixOnceLock::new();
+    let prefixes = PREFIXES.get_or_init(|| {
+        let mut set = std::collections::HashSet::new();
+        for longer in ORDINARY_EXACT_WORDS
+            .iter()
+            .chain(ORDINARY_HEADS.iter())
+            .chain(DEVICE_ROLE_STEMS.iter())
+            .chain(IDENTITY_STEMS.iter())
+            .chain(PERSON_STEMS.iter())
+            .chain(TITLE_PERSON_STEMS.iter())
+            .chain(EXTRA_CREDENTIAL_STEMS.iter())
+            .chain(crabby_redact::supplement::SUPPLEMENT_KEYS.iter())
+            .chain(RESIDUE_MORPHEMES.iter())
+        {
+            for end in 3..longer.len() {
+                set.insert(longer[..end].to_string());
+            }
+        }
+        set
+    });
+    if prefixes.contains(word) {
+        return false;
+    }
+    // Feminine agent morphology (`actress`,
+    // `waitress`, `princess`, plural `actresses`):
+    // an ordinary `-ness` derivation (`happiness`,
+    // `business`, `darkness`, `kindness`, and the
+    // fragment spelling `happines` behind it) is
+    // ordinary material, never a person opening.
+    let ess_word = word.strip_suffix("es").unwrap_or(word);
+    if ess_word.ends_with("ess")
+        && !ess_word.ends_with("ness")
+        && !ordinary_exact_word(ess_word)
+        && !ordinary_exact_word(&format!("{ess_word}s"))
+    {
+        let stem = &ess_word[..ess_word.len() - 3];
+        if stem.len() >= 3
+            && stem
+                .bytes()
+                .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'))
+        {
+            return true;
+        }
+    }
+    if !agent_suffix(word) {
+        return false;
+    }
+    if matches!(
+        word,
+        "centre"
+            | "theatre"
+            | "fibre"
+            | "metre"
+            | "litre"
+            | "sceptre"
+            | "sabre"
+            | "calibre"
+            | "lustre"
+            | "meagre"
+            | "cadre"
+    ) {
+        return false;
+    }
+    if ordinary_exact_word(word)
+        && !matches!(
+            word,
+            "manager"
+                | "client"
+                | "agent"
+                | "artist"
+                | "patient"
+                | "pianist"
+                | "scientist"
+                | "captain"
+                | "nurse"
+                | "judge"
+                | "citizen"
+                | "pilot"
+                | "colleague"
+                | "guard"
+                | "proxy"
+                | "delegate"
+                | "candidate"
+                | "beneficiary"
+                | "representative"
+                | "clerk"
+                | "witness"
+        )
+    {
+        return false;
+    }
+    // The agent stem carries a vowel (`driv` in
+    // `driver`, `teach` in `teacher`, `operat` in
+    // `operator`); a fragment spelling with no
+    // vowel stem is fragment material, never an
+    // agent opening.
+    let stem = [
+        "person", "people", "woman", "women", "man", "men", "our", "ant", "ent", "ist", "ian",
+        "yst", "er", "or", "ee", "re",
+    ]
+    .iter()
+    .find_map(|suffix| word.strip_suffix(suffix))
+    .unwrap_or(word);
+    stem.len() >= 3
+        && stem
+            .bytes()
+            .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'))
+}
+
+/// Topic suffix segment whole (`address`,
+/// `addresses`, `page`, `info`, `data`,
+/// `profile`, `home`, `today`, plural spellings
+/// alike): the suffix a fragment residue behind a
+/// person opening carries, judged by segment
+/// category, never only the address spelling.
+fn topic_suffix_word(word: &str) -> bool {
+    if word.len() < 2 || word.len() > 16 {
+        return false;
+    }
+    let singular = word
+        .strip_suffix("ies")
+        .map(|stem| format!("{stem}y"))
+        .or_else(|| word.strip_suffix("es").map(str::to_string))
+        .or_else(|| word.strip_suffix('s').map(str::to_string));
+    use std::sync::OnceLock;
+    static MORPHEMES: OnceLock<std::collections::HashSet<&'static str>> = OnceLock::new();
+    let morphemes = MORPHEMES.get_or_init(|| RESIDUE_MORPHEMES.iter().copied().collect());
+    let check = |candidate: &str| {
+        morphemes.contains(candidate)
+            || matches!(
+                candidate,
+                "address"
+                    | "page"
+                    | "info"
+                    | "data"
+                    | "profile"
+                    | "account"
+                    | "notes"
+                    | "name"
+                    | "hobby"
+                    | "home"
+                    | "today"
+                    | "status"
+                    | "type"
+                    | "version"
+                    | "id"
+                    | "summary"
+                    | "settings"
+                    | "menu"
+                    | "office"
+                    | "window"
+                    | "security"
+                    | "general"
+                    | "phrase"
+                    | "bio"
+                    | "card"
+                    | "field"
+                    | "list"
+                    | "group"
+                    | "team"
+                    | "family"
+                    | "contact"
+                    | "member"
+                    | "user"
+                    | "login"
+                    | "admin"
+                    | "secretary"
+                    | "archive"
+                    | "station"
+                    | "instance"
+                    | "quiz"
+                    | "exam"
+                    | "test"
+                    | "news"
+                    | "dark"
+                    | "light"
+                    | "ring"
+                    | "rotation"
+                    | "business"
+                    | "solution"
+                    | "policy"
+                    | "update"
+                    | "change"
+                    | "entry"
+                    | "reset"
+                    | "check"
+                    | "audit"
+                    | "hygiene"
+                    | "expiry"
+                    | "expiration"
+                    | "age"
+                    | "strength"
+                    | "volume"
+                    | "level"
+                    | "drive"
+                    | "hub"
+                    | "boot"
+                    | "signature"
+            )
+    };
+    check(word) || singular.as_deref().is_some_and(check)
+}
+
+/// Fragment residue segment whole (`xyz`, `x`,
+/// `q`, `zz`, `asdf`, `foo`, `bar`): unknown
+/// segment material carrying no topic, ordinary,
+/// person or segment-sequence judgement, never a
+/// known topic segment (`home`, `page`, `info`,
+/// `banana`, `management`) whose compound judges
+/// by that segment category, and never a single
+/// derivation letter (`s` in `happines`, `g` in
+/// `shippin`) spelled from an ordinary word.
+fn fragment_residue_word(word: &str) -> bool {
+    if word.is_empty() || word.len() > 16 || !word.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    if word.len() == 1 {
+        return matches!(word, "x" | "z" | "q");
+    }
+    if matches!(
+        word,
+        "asdf" | "asdfg" | "asdfgh" | "qwerty" | "zxcv" | "zxcvbn"
+    ) {
+        return true;
+    }
+    // Fragment material whole only (`xyz`, `foo`,
+    // `bar`, a consonant cluster, a fragment
+    // marker spelling): an unknown remainder
+    // spelling (`eyp`, `ative`, `secretinfo`,
+    // `unknown`) is never fragment residue, judged
+    // in one bounded pass before any segment
+    // vocabulary lookup so a flood stays linear.
+    if matches!(
+        word,
+        "ssh"
+            | "gpg"
+            | "pgp"
+            | "tls"
+            | "ssl"
+            | "psk"
+            | "mfa"
+            | "api"
+            | "key"
+            | "auth"
+            | "code"
+            | "cert"
+            | "pin"
+            | "otp"
+    ) {
+        return false;
+    }
+    if word
+        .bytes()
+        .all(|b| !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'))
+        || matches!(word, "foo" | "bar" | "baz" | "qux" | "abc" | "def")
+    {
+        return true;
+    }
+    if word.len() > 8 || !word.bytes().any(|b| matches!(b, b'x' | b'z' | b'q')) {
+        return false;
+    }
+    // A credential or identity segment spelling
+    // (`secret`, `password`, `user`, `login`,
+    // `operator`) is identity material whole,
+    // never fragment residue standing ordinary
+    // behind an ordinary derivation word
+    // (`shippingsecretinfo` keeps masking).
+    if matches!(
+        word,
+        "secret"
+            | "password"
+            | "passwd"
+            | "passphrase"
+            | "token"
+            | "credential"
+            | "auth"
+            | "code"
+            | "key"
+            | "api"
+            | "mfa"
+            | "session"
+            | "account"
+            | "email"
+            | "identity"
+            | "person"
+            | "user"
+            | "login"
+            | "admin"
+            | "member"
+            | "contact"
+            | "family"
+            | "secretary"
+            | "operator"
+            | "employee"
+            | "student"
+            | "teacher"
+            | "doctor"
+            | "wife"
+            | "wives"
+            | "kid"
+            | "child"
+            | "friend"
+            | "spouse"
+            | "cousin"
+            | "parent"
+            | "husband"
+            | "baby"
+            | "lady"
+            | "gentleman"
+            | "orphan"
+            | "widow"
+            | "king"
+            | "queen"
+            | "lord"
+            | "chief"
+            | "count"
+            | "poet"
+            | "approver"
+            | "reviewer"
+            | "client"
+            | "agent"
+            | "artist"
+            | "patient"
+            | "nurse"
+            | "judge"
+            | "citizen"
+            | "driver"
+            | "manager"
+            | "writer"
+            | "reader"
+            | "pilot"
+            | "colleague"
+            | "captain"
+            | "clerk"
+            | "guard"
+            | "proxy"
+            | "delegate"
+            | "candidate"
+            | "witness"
+            | "beneficiary"
+            | "representative"
+            | "serial"
+            | "uuid"
+            | "guid"
+            | "udid"
+            | "imei"
+            | "meid"
+            | "hostid"
+            | "chipid"
+            | "uniqueid"
+            | "instanceid"
+            | "assettag"
+            | "servicetag"
+            | "fingerprint"
+            | "thumbprint"
+            | "bluetooth"
+            | "ethernet"
+            | "physical"
+            | "permanent"
+            | "hardware"
+            | "adapter"
+            | "network"
+            | "wifi"
+            | "macaddress"
+            | "ipaddress"
+            | "hunter"
+            | "alice"
+            | "banana"
+            | "correcthorse"
+            | "citizenship"
+            | "university"
+    ) {
+        return false;
+    }
+    // A fragment spelling carrying a credential,
+    // identity or topic segment at its head or
+    // tail (`secretinfo`, `userinfo`,
+    // `infoaddr`) is that segment's material,
+    // never unknown fragment residue standing
+    // ordinary behind a derivation word.
+    if [
+        "secret",
+        "password",
+        "passwd",
+        "passphrase",
+        "token",
+        "credential",
+        "auth",
+        "code",
+        "key",
+        "api",
+        "mfa",
+        "session",
+        "account",
+        "email",
+        "identity",
+        "person",
+        "user",
+        "login",
+        "admin",
+        "member",
+        "contact",
+        "family",
+        "secretary",
+        "operator",
+        "employee",
+        "student",
+        "teacher",
+        "doctor",
+        "wife",
+        "wives",
+        "kid",
+        "child",
+        "friend",
+        "spouse",
+        "cousin",
+        "parent",
+        "husband",
+        "baby",
+        "lady",
+        "gentleman",
+        "orphan",
+        "widow",
+        "king",
+        "queen",
+        "lord",
+        "chief",
+        "count",
+        "poet",
+        "approver",
+        "reviewer",
+        "client",
+        "agent",
+        "artist",
+        "patient",
+        "nurse",
+        "judge",
+        "citizen",
+        "driver",
+        "manager",
+        "writer",
+        "reader",
+        "pilot",
+        "colleague",
+        "captain",
+        "clerk",
+        "guard",
+        "proxy",
+        "delegate",
+        "candidate",
+        "witness",
+        "beneficiary",
+        "representative",
+        "serial",
+        "uuid",
+        "guid",
+        "udid",
+        "imei",
+        "meid",
+        "hostid",
+        "chipid",
+        "uniqueid",
+        "instanceid",
+        "assettag",
+        "servicetag",
+        "fingerprint",
+        "thumbprint",
+        "bluetooth",
+        "ethernet",
+        "physical",
+        "permanent",
+        "hardware",
+        "adapter",
+        "network",
+        "wifi",
+        "macaddress",
+        "ipaddress",
+        "hunter",
+        "alice",
+        "banana",
+        "correcthorse",
+        "citizenship",
+        "university",
+        "cert",
+        "info",
+        "page",
+        "data",
+        "profile",
+        "home",
+        "today",
+        "address",
+        "notes",
+        "name",
+        "hobby",
+        "status",
+        "type",
+        "version",
+        "summary",
+        "settings",
+        "menu",
+        "office",
+        "window",
+        "security",
+        "general",
+        "phrase",
+        "bio",
+        "card",
+        "field",
+        "list",
+        "group",
+        "team",
+        "archive",
+        "station",
+        "instance",
+        "quiz",
+        "exam",
+        "test",
+        "news",
+        "dark",
+        "light",
+        "ring",
+        "rotation",
+        "business",
+        "solution",
+        "policy",
+        "update",
+        "change",
+        "entry",
+        "reset",
+        "check",
+        "audit",
+        "hygiene",
+        "expiry",
+        "expiration",
+        "age",
+        "strength",
+        "volume",
+        "level",
+        "drive",
+        "hub",
+        "boot",
+        "signature",
+    ]
+    .iter()
+    .any(|segment| {
+        word.len() > segment.len() && (word.starts_with(segment) || word.ends_with(segment))
+    }) {
+        return false;
+    }
+    // A consonant cluster whole (`xyz`, `zz`,
+    // `bcdf`) is fragment material however the
+    // residue vocabulary spells it; an ordinary
+    // derivation word (`pine`, `hotpot`,
+    // `happiness`, `opinion`, `shipping`) is that
+    // word's material, never fragment residue
+    // behind a head (`generalpinepage`,
+    // `monkeypineinfo` stand ordinary).
+    if word
+        .bytes()
+        .all(|b| !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'))
+    {
+        return true;
+    }
+    // Fragment material whole (`foo`, `bar`,
+    // `asdf`, a fragment-marker spelling), never
+    // an unknown remainder spelling chopped from
+    // an ordinary word (`eyp` in `monkeypage`,
+    // `ative` in `representativehobby`) judging
+    // the ordinary compound identity.
+    !ordinary_fragment_word(word)
+        && residue_segment_kind(word) == 0
+        && !ordinary_exact_word(word)
+        && !topic_suffix_word(word)
+        && !opening_person_word(word)
+        && !residue_sequence_parse(word).any
+        && (matches!(
+            word,
+            "foo"
+                | "bar"
+                | "baz"
+                | "qux"
+                | "abc"
+                | "def"
+                | "asdf"
+                | "asdfg"
+                | "asdfgh"
+                | "qwerty"
+                | "zxcv"
+                | "zxcvbn"
+        ) || (word.len() <= 8 && word.bytes().any(|b| matches!(b, b'x' | b'z' | b'q'))))
+}
+
+/// A person, agent or device-role opening
+/// carrying a fragment residue before a topic
+/// suffix (`clientsxyzaddresses`,
+/// `nursesxyzaddresses`, `managerxyzaddresses`,
+/// `driverxyzaddresses`, `kidxyzpage`,
+/// `manxyzpage`, behind any head alike:
+/// `generaldriverxyzaddresses`,
+/// `archiveclientsxyzaddresses`,
+/// `handbookdriverxyzaddresses`,
+/// `xyzclientxyzaddresses`) is the identity
+/// compound whole in every sink, address, page
+/// and info suffixes alike: benign twins exact,
+/// a passphrase follower masks label-preserved,
+/// the standalone label exact, the property key
+/// sensitive. The exact topic form with no
+/// fragment residue (`driveraddresses`,
+/// `nurseaddresses`, `manageraddresses`,
+/// `kidpage`, `manpage`, `pilotxyz` with no
+/// suffix) keeps its pinned ordinary boundary;
+/// an ordinary opening (`homexyzaddresses`,
+/// `archivexyzaddresses`, `officexyzaddresses`,
+/// `windowxyzaddresses`) keeps standing, while
+/// a person-role opening carrying the fragment
+/// (`pilotxyzaddresses`,
+/// `colleaguexyzaddresses`) judges identity
+/// exactly like `nursesxyzaddresses`. The
+/// scan windows are bounded at the segment tail,
+/// so a long-token flood stays linear.
+fn opening_fragment_topic_identity(seg: &str) -> bool {
+    if seg.len() < 7 || seg.len() > 2048 || !seg.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    let head_ok = |head: &str| {
+        head.is_empty()
+            || (head.len() <= 64
+                && (residue_segment_kind(head) != 0
+                    || ordinary_exact_word(head)
+                    || title_person_exact(head)
+                    || short_person_exact(head)
+                    || opening_person_word(head)
+                    || residue_sequence_parse(head).any
+                    || (fragment_residue_word(head)
+                        && (head
+                            .bytes()
+                            .all(|b| !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'))
+                            || matches!(
+                                head,
+                                "foo"
+                                    | "bar"
+                                    | "baz"
+                                    | "qux"
+                                    | "abc"
+                                    | "def"
+                                    | "asdf"
+                                    | "asdfg"
+                                    | "asdfgh"
+                                    | "qwerty"
+                                    | "zxcv"
+                                    | "zxcvbn"
+                            )
+                            || (head.len() <= 8
+                                && head.bytes().any(|b| matches!(b, b'x' | b'z' | b'q')))))))
+    };
+    let mut head_cache: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
+    // The topic suffix segment whole at the tail
+    // (`page` in `monkeypage`, never its `age`
+    // fragment spelling behind a fragment opening
+    // `monk` plus `eyp`): only the longest topic
+    // suffix segment judges, exactly like the
+    // address suffix whole.
+    let suffix_start_min = seg.len().saturating_sub(16);
+    let Some(suffix_start) = (suffix_start_min..seg.len().saturating_sub(1))
+        .filter(|start| topic_suffix_word(&seg[*start..]))
+        .min()
+    else {
+        return false;
+    };
+    let opening_end_min = suffix_start.saturating_sub(16).max(3);
+    for opening_end in (opening_end_min..suffix_start).rev() {
+        if !fragment_residue_word(&seg[opening_end..suffix_start]) {
+            continue;
+        }
+        let opening_start_min = opening_end.saturating_sub(18);
+        for opening_start in (opening_start_min..=opening_end.saturating_sub(3)).rev() {
+            if opening_start > 64 {
+                continue;
+            }
+            let head = *head_cache
+                .entry(opening_start)
+                .or_insert_with(|| head_ok(&seg[..opening_start]));
+            if head && opening_person_word(&seg[opening_start..opening_end]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Ordinary derivation word carrying a short
+/// sensitive pattern spelling buried inside it
+/// (`pine`, `pines`, `hotpot`, `happiness`,
+/// `opinion`, `shipping`, `mapping`, `spinning`,
+/// `pineapple`, `hotpotato`, `footpath`): the
+/// pattern letters are that word's material,
+/// never a segment-aligned pattern judging the
+/// compound identity (`pininfo`, `spininfo`,
+/// `logininfo`, `admininfo` keep masking). A
+/// credential or identity segment spelling
+/// inside the candidate (`shippingsecret`,
+/// `pineuser`) is identity material, never an
+/// ordinary derivation word.
+fn ordinary_fragment_word(word: &str) -> bool {
+    if word.len() < 4 || word.len() > 16 || !word.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    const EXCLUDED: &[&str] = &[
+        "secret",
+        "password",
+        "passwd",
+        "passphrase",
+        "token",
+        "credential",
+        "auth",
+        "code",
+        "api",
+        "mfa",
+        "session",
+        "account",
+        "email",
+        "identity",
+        "person",
+        "user",
+        "login",
+        "admin",
+        "member",
+        "contact",
+        "family",
+        "secretary",
+        "operator",
+        "employee",
+        "student",
+        "teacher",
+        "doctor",
+        "wife",
+        "wives",
+        "kid",
+        "child",
+        "friend",
+        "spouse",
+        "cousin",
+        "parent",
+        "husband",
+        "baby",
+        "lady",
+        "gentleman",
+        "orphan",
+        "widow",
+        "king",
+        "queen",
+        "lord",
+        "chief",
+        "count",
+        "poet",
+        "approver",
+        "reviewer",
+        "client",
+        "agent",
+        "artist",
+        "patient",
+        "nurse",
+        "judge",
+        "citizen",
+        "driver",
+        "manager",
+        "writer",
+        "reader",
+        "pilot",
+        "colleague",
+        "captain",
+        "clerk",
+        "guard",
+        "proxy",
+        "delegate",
+        "candidate",
+        "witness",
+        "beneficiary",
+        "representative",
+        "serial",
+        "uuid",
+        "guid",
+        "udid",
+        "imei",
+        "meid",
+        "hostid",
+        "chipid",
+        "uniqueid",
+        "instanceid",
+        "assettag",
+        "servicetag",
+        "fingerprint",
+        "thumbprint",
+        "bluetooth",
+        "ethernet",
+        "physical",
+        "permanent",
+        "hardware",
+        "adapter",
+        "network",
+        "wifi",
+        "macaddress",
+        "ipaddress",
+        "key",
+        "hunter",
+        "alice",
+        "banana",
+        "correcthorse",
+        "citizenship",
+        "university",
+        "certificate",
+        "certify",
+        "certified",
+        "certification",
+    ];
+    if EXCLUDED.iter().any(|stem| word.contains(stem)) {
+        return false;
+    }
+    ["pin", "otp", "psk", "cert"].iter().any(|pattern| {
+        word.match_indices(pattern).any(|(start, _)| {
+            let residue = &word[start + pattern.len()..];
+            !residue.is_empty()
+                && (*pattern != "cert" || residue.starts_with("ain"))
+                && !topic_suffix_word(residue)
+                && (residue == "g"
+                    || residue
+                        .bytes()
+                        .next()
+                        .is_some_and(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'))
+                    || [
+                        "ing", "ness", "ion", "ment", "tion", "sion", "ance", "ence", "ity", "ive",
+                        "ous", "ally", "ly", "ful", "less", "able", "ible", "al", "ic", "er", "or",
+                        "est", "ish", "age", "ure", "ory", "ary", "ery", "ify", "ise", "ize",
+                        "ate", "en",
+                    ]
+                    .iter()
+                    .any(|suffix| residue.ends_with(suffix)))
+                && !(start == 0
+                    && residue != "g"
+                    && residue
+                        .bytes()
+                        .all(|b| !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')))
+        })
+    })
+}
+
+/// Ordinary fragment compound whole: an ordinary
+/// derivation word carrying a buried short
+/// pattern spelling, alone or behind a known
+/// head and before a topic suffix, fragment
+/// residue included (`pineinfo`, `hotpotinfo`,
+/// `happinessinfo`, `opinioninfo`,
+/// `mappinginfo`, `pinepage`, `hotpotpage`,
+/// `pinedata`, `pinexyzpage`,
+/// `generalpinepage`, `archivehotpotinfo`,
+/// `monkeypineinfo`, `monkeyshippinginfo`),
+/// judged ordinary in every sink exactly like
+/// its address twin (`pineaddress`,
+/// `hotpotaddress`, `happinessaddress`,
+/// `opinionaddress`): benign and passphrase
+/// followers stand exact, the standalone label
+/// is never mangled, the property key is not
+/// sensitive, the capped sink agrees. A
+/// segment-aligned pattern (`pininfo`,
+/// `spininfo`) and an identity or credential
+/// segment in the compound
+/// (`shippingsecretinfo`, `pineuserinfo`) keep
+/// masking. The segment parse is a bounded
+/// linear pass over segment lengths.
+fn ordinary_fragment_compound(seg: &str) -> bool {
+    if seg.len() < 4 || seg.len() > 2048 || !seg.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    if !["pin", "otp", "psk", "cert"]
+        .iter()
+        .any(|pattern| seg.contains(pattern))
+    {
+        return false;
+    }
+    // A segment-aligned pattern whole
+    // (`pininfo`, `spininfo`, `otpinfo`,
+    // `certinfo`) never parses as an ordinary
+    // derivation word segment in the parse below,
+    // so it keeps masking; a pattern spelling
+    // crossing an ordinary derivation word and
+    // its topic suffix (`otp` across
+    // `hotpot` plus `page` in
+    // `generalhotpotpage`) is that word's
+    // material, never a segment-aligned pattern
+    // flipping the compound identity.
+    const IDENTITY_SEGMENTS: &[&str] = &[
+        "user",
+        "login",
+        "admin",
+        "member",
+        "membership",
+        "contact",
+        "family",
+        "secretary",
+        "spouse",
+        "friend",
+        "guest",
+        "person",
+        "identity",
+        "account",
+        "email",
+        "handle",
+        "session",
+        "backup",
+        "recovery",
+        "passport",
+        "permission",
+        "author",
+        "employer",
+        "occupation",
+        "pronoun",
+        "race",
+        "ethnicity",
+        "gender",
+        "birthday",
+        "medical",
+        "disability",
+        "nationality",
+        "religion",
+        "client",
+        "agent",
+        "artist",
+        "patient",
+        "secret",
+        "cert",
+        "password",
+        "token",
+        "credential",
+        "auth",
+        "code",
+        "key",
+        "api",
+        "mfa",
+        "serial",
+        "mac",
+        "esn",
+        "wwn",
+        "uuid",
+        "guid",
+        "udid",
+        "imei",
+        "meid",
+        "bluetooth",
+        "ethernet",
+        "physical",
+        "permanent",
+        "hardware",
+        "adapter",
+        "network",
+        "wifi",
+        "ip",
+        "link",
+        "hostid",
+        "chipid",
+        "uniqueid",
+        "instanceid",
+        "assettag",
+        "servicetag",
+        "fingerprint",
+        "thumbprint",
+        "operator",
+        "employee",
+        "student",
+        "teacher",
+        "doctor",
+        "wife",
+        "wives",
+        "kid",
+        "child",
+        "cousin",
+        "parent",
+        "husband",
+        "baby",
+        "lady",
+        "gentleman",
+        "orphan",
+        "widow",
+        "king",
+        "queen",
+        "lord",
+        "chief",
+        "count",
+        "poet",
+        "approver",
+        "reviewer",
+        "nurse",
+        "judge",
+        "citizen",
+        "driver",
+        "manager",
+        "writer",
+        "reader",
+        "pilot",
+        "colleague",
+        "captain",
+        "clerk",
+        "guard",
+        "proxy",
+        "delegate",
+        "candidate",
+        "witness",
+        "beneficiary",
+        "representative",
+    ];
+    use std::sync::OnceLock;
+    static IDENTITY_SET: OnceLock<std::collections::HashSet<&'static str>> = OnceLock::new();
+    let identity_segments =
+        IDENTITY_SET.get_or_init(|| IDENTITY_SEGMENTS.iter().copied().collect());
+    let mut reachable = vec![false; seg.len() + 1];
+    let mut reachable_fragment = vec![false; seg.len() + 1];
+    reachable[0] = true;
+    for pos in 0..seg.len() {
+        if !reachable[pos] && !reachable_fragment[pos] {
+            continue;
+        }
+        let end_max = (pos + 16).min(seg.len());
+        for end in pos + 1..=end_max {
+            let word = &seg[pos..end];
+            let known = !identity_segments.contains(word)
+                && ((residue_segment_kind(word) != 0 || topic_suffix_word(word))
+                    || (pos > 0 && matches!(word, "s" | "es")));
+            // A fragment segment in the ordinary
+            // parse is fragment material whole
+            // (`xyz`, `foo`, `bar`, `asdf`, a
+            // consonant cluster, a fragment-marker
+            // spelling), never an unknown remainder
+            // spelling chopped from an identity
+            // segment (`se` plus `cret` in
+            // `shippingsecretinfo`, `us` plus
+            // `erin` in `pineuserinfo`) standing an
+            // identity compound ordinary.
+            let fragment_segment = pos > 0
+                && fragment_residue_word(word)
+                && (word
+                    .bytes()
+                    .all(|b| !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'))
+                    || matches!(
+                        word,
+                        "foo"
+                            | "bar"
+                            | "baz"
+                            | "qux"
+                            | "abc"
+                            | "def"
+                            | "asdf"
+                            | "asdfg"
+                            | "asdfgh"
+                            | "qwerty"
+                            | "zxcv"
+                            | "zxcvbn"
+                    )
+                    || (word.len() <= 8 && word.bytes().any(|b| matches!(b, b'x' | b'z' | b'q'))));
+            if known || fragment_segment {
+                reachable[end] = true;
+                if reachable_fragment[pos] {
+                    reachable_fragment[end] = true;
+                }
+            }
+            if ordinary_fragment_word(word) {
+                reachable[end] = true;
+                reachable_fragment[end] = true;
+            }
+        }
+    }
+    reachable_fragment[seg.len()]
+}
+
 /// Ordinary unknown-head compound whole: an unknown
 /// head carrying a prose or ordinary exact residue
 /// (`bananapage`, `bananamanagement`,
@@ -4265,17 +6035,26 @@ fn unknown_head_ordinary_compound_label(seg: &str) -> bool {
         || !seg.bytes().all(|b| b.is_ascii_lowercase())
         || ordinary_head_prefix_len(seg) > 0
         || unknown_head_compound_label(seg)
+        // An identifier address compound, singular or
+        // plural (`bluetoothaddress`,
+        // `bluetoothaddresses`, `macaddresses`), is
+        // identity material whole, never an ordinary
+        // address compound standing exact.
+        || identifier_compound_label(seg)
     {
         return false;
     }
-    if seg
-        .strip_suffix("address")
-        .is_some_and(|prefix| !prefix.is_empty())
-        || seg
-            .strip_suffix("addresses")
-            .is_some_and(|prefix| !prefix.is_empty())
+    if let Some(prefix) = seg
+        .strip_suffix("addresses")
+        .or_else(|| seg.strip_suffix("address"))
     {
-        return true;
+        // An identity/person opening prefix
+        // (`wivesaddresses`, `childrenaddresses`,
+        // `usersaddresses`) is identity material
+        // whole, singular and plural alike; an
+        // ordinary prefix (`homeaddresses`,
+        // `pciaddresses`) stands whole.
+        return !prefix.is_empty() && !address_identity_prefix(prefix);
     }
     (3..seg.len()).any(|head_end| {
         let head = &seg[..head_end];
@@ -5462,6 +7241,9 @@ fn irregular_plural_stem(stem: &str) -> Option<&'static str> {
     match stem {
         "woman" => Some("women"),
         "person" => Some("people"),
+        "child" => Some("children"),
+        "grandchild" => Some("grandchildren"),
+        "gentleman" => Some("gentlemen"),
         _ => None,
     }
 }
@@ -5505,20 +7287,39 @@ fn stem_segment_matches(seg: &str, stem: &str) -> bool {
             return true;
         }
     }
-    if let Some(base) = stem.strip_suffix('y') {
-        // `-ies` plural: `identity`/`identities`,
-        // `secretary`/`secretaries`, residue included
-        // (`identitiesinfo`, `secretariesinfo`).
-        if let Some(rest) = seg.strip_prefix(base) {
-            if rest.starts_with("ies") {
-                return true;
-            }
+    // Plural forms by the shared stem-form category:
+    // `-ies` (`identities`, `secretaries`), `-ves`
+    // (`wives` like `wife`), and irregular plurals
+    // (`women`, `people`, `children`, `gentlemen`),
+    // residue included (`wivespage`, `wiveshome`,
+    // `childreninfo`), at the head or tail alike,
+    // judged without allocating stem forms so a
+    // distinct-segment flood stays linear.
+    if let Some(plural) = irregular_plural_stem(stem) {
+        if seg.starts_with(plural) || (seg.len() > plural.len() && seg.ends_with(plural)) {
+            return true;
         }
-        if seg.len() > base.len() + 3 && seg.ends_with("ies") {
-            let head = &seg[..seg.len() - 3];
-            if head.ends_with(base) {
-                return true;
-            }
+    }
+    if let Some(base) = stem.strip_suffix('y') {
+        if seg
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with("ies"))
+            || (seg.len() > base.len() + 3
+                && seg.ends_with("ies")
+                && seg[..seg.len() - 3].ends_with(base))
+        {
+            return true;
+        }
+    }
+    if let Some(base) = stem.strip_suffix("fe").or_else(|| stem.strip_suffix('f')) {
+        if seg
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with("ves"))
+            || (seg.len() > base.len() + 3
+                && seg.ends_with("ves")
+                && seg[..seg.len() - 3].ends_with(base))
+        {
+            return true;
         }
     }
     false
@@ -5530,13 +7331,9 @@ fn stem_segment_matches(seg: &str, stem: &str) -> bool {
 /// `secretaries`): the exact label a glued tail
 /// splits behind, never a fragment of it.
 fn exact_stem_label(label: &str, stems: &[&str]) -> bool {
-    stems.iter().any(|stem| {
-        label == *stem
-            || irregular_plural_stem(stem) == Some(label)
-            || stem
-                .strip_suffix('y')
-                .is_some_and(|base| label.strip_prefix(base) == Some("ies"))
-    })
+    stems
+        .iter()
+        .any(|stem| opening_stem_form_len(label, stem) == Some(label.len()))
 }
 
 fn agent_suffix(agent: &str) -> bool {
@@ -5686,9 +7483,115 @@ fn agent_role_segment(seg: &str) -> bool {
 fn identifier_exact_label(seg: &str) -> bool {
     matches!(
         seg,
-        "serial" | "mac" | "esn" | "uuid" | "guid" | "udid" | "imei" | "meid" | "address"
+        "serial"
+            | "mac"
+            | "esn"
+            | "uuid"
+            | "guid"
+            | "udid"
+            | "imei"
+            | "meid"
+            | "address"
+            | "addresses"
     )
 }
+
+/// Sensitive property patterns, the single source
+/// of identifier/credential material category shared
+/// by the property sink (`is_sensitive_property`)
+/// and the display judgement
+/// (`identifier_compound_label`): material the
+/// property sink judges sensitive by pattern
+/// containment in an address compound judges
+/// identity whole in display alike, behind ordinary
+/// and compound heads, singular and plural,
+/// pluralised, segment-carrying and buried
+/// spellings included, so the sinks cannot diverge
+/// on the next pattern spelling.
+pub(crate) const SENSITIVE_PROPERTY_PATTERNS: &[&str] = &[
+    "serial",
+    "macaddress",
+    "bluetoothmac",
+    "devicemac",
+    "ethernetaddress",
+    "uniqueid",
+    "uuid",
+    "guid",
+    "provisioningudid",
+    "udid",
+    "bluetoothaddress",
+    "assettag",
+    "servicetag",
+    "instancepath",
+    "instanceid",
+    "hardwareid",
+    "imei",
+    "meid",
+    "eui64",
+    "bssid",
+    "wwn",
+    "ethernetmac",
+    "physicaladdress",
+    "imsi",
+    "iccid",
+    "wwpn",
+    "wwnn",
+    "esn",
+    "password",
+    "passwd",
+    "passphrase",
+    "token",
+    "secret",
+    "apikey",
+    "privatekey",
+    "credential",
+    "authkey",
+    "wwid",
+    "machineid",
+    "hostid",
+    "chipid",
+    "psid",
+    "eui48",
+    "macaddr",
+    "hwaddr",
+    "permanentaddress",
+    "currentaddress",
+    "deviceaddress",
+    "wifiaddress",
+    "ipaddress",
+    "nodename",
+    "portname",
+    "disksignature",
+    "fingerprint",
+    "thumbprint",
+    "hardwareaddress",
+    "adapteraddress",
+    "networkaddress",
+    "linkaddress",
+    "bdaddr",
+    "productkey",
+    "licensekey",
+    "activationkey",
+    "accesskey",
+    "encryptionkey",
+    "masterkey",
+    // pin/psk/otp anywhere in the key (`device_pin`,
+    // `PIN code`, `otpCode`), not only as the exact key.
+    "pin",
+    "psk",
+    "otp",
+    // Shared supplement union keys: a property naming
+    // one of these carries credential material whole,
+    // like the joined/spaced forms the shared pass arms.
+    "bindpw",
+    "oauthcode",
+    "authenticate",
+    "mnemonic",
+    "sessionid",
+    "cookie",
+    "csrf",
+    "jwt",
+];
 
 /// Identifier compound label whole (`macaddress`,
 /// `bluetoothaddress`, `hardwareuuid`,
@@ -5696,32 +7599,143 @@ fn identifier_exact_label(seg: &str) -> bool {
 /// `serialnumber`, `instanceid`, `uniqueid`):
 /// identity topic compound arming its follower,
 /// benign twins exact, standalone exact, property
-/// sink sensitive. An ordinary address compound
-/// (`pciaddress`, `homeaddress`, `streetaddress`)
-/// and a metadata id compound (`productid`,
-/// `vendorid`, `adapterid`, `networkid`, `homeid`,
-/// `operatorid`) stand by their pinned boundary.
-fn identifier_compound_label(seg: &str) -> bool {
+/// sink sensitive. The address compound judges by
+/// category, singular and plural alike
+/// (`bluetoothaddresses`, `adapteraddresses`,
+/// `macaddresses` exactly like their singular
+/// twins), and identifier material in it is the
+/// same containment category the property rule
+/// carries (`assettagaddress`, `hostidaddress`,
+/// `fingerprintaddress`, `bluetoothmacaddress`,
+/// `instancepathaddress`, and the pluralised,
+/// segment-carrying and buried neighbours
+/// `assettagsaddress`, `assettaginfoaddress`,
+/// `xassettagaddress`, `myassettagaddress`),
+/// judged from the shared pattern source so
+/// display, property and capped sinks agree behind
+/// ordinary and compound heads alike, never by
+/// exact prefix spelling alone. Pattern material
+/// judges by segment alignment, never by spelling
+/// containment alone: a pattern segment whole, a
+/// pluralised or segment-carrying pattern, and a
+/// buried distinctive pattern judge identity
+/// whole, while a short pattern fragment buried
+/// inside an ordinary derivation or ordinary
+/// compound prefix (`pin` in `shippingaddress`,
+/// `happinessaddress`, `pineaddress`, `otp` in
+/// `hotpotaddress`, `guid` in `guidebookaddress`)
+/// is that word's material and stands whole in
+/// every sink. An address segment carrying a
+/// residue (`assettagsaddressx`,
+/// `generalassettagaddressx`) judges exactly like
+/// its standalone and behind-head twins. An
+/// ordinary address compound
+/// (`pciaddress`, `homeaddress`, `streetaddress`,
+/// plural spellings alike) and a metadata id
+/// compound (`productid`, `vendorid`, `adapterid`,
+/// `networkid`, `homeid`, `operatorid`) stand by
+/// their pinned boundary.
+pub(crate) fn identifier_compound_label(seg: &str) -> bool {
+    thread_local! {
+        static IDENTIFIER_CACHE: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(cached) = IDENTIFIER_CACHE.with(|cache| cache.borrow().get(seg).copied()) {
+        return cached;
+    }
+    let judged = identifier_compound_label_uncached(seg);
+    IDENTIFIER_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 8192 {
+            cache.clear();
+        }
+        cache.insert(seg.to_string(), judged);
+    });
+    judged
+}
+
+fn identifier_compound_label_uncached(seg: &str) -> bool {
     if !seg.bytes().all(|b| b.is_ascii_lowercase()) {
         return false;
     }
-    let address_head = [
-        "mac",
-        "bluetooth",
-        "adapter",
-        "network",
-        "device",
-        "wifi",
-        "ip",
-        "physical",
-        "ethernet",
-        "hardware",
-        "link",
-        "permanent",
-        "current",
-    ]
-    .iter()
-    .any(|head| seg.strip_prefix(head) == Some("address"));
+    let address_prefix = seg
+        .strip_suffix("addresses")
+        .or_else(|| seg.strip_suffix("address"))
+        .filter(|prefix| !prefix.is_empty())
+        .or_else(|| {
+            seg.find("addresses")
+                .or_else(|| seg.find("address"))
+                .filter(|pos| *pos > 0)
+                .map(|pos| &seg[..pos])
+        });
+    // The aligned-suffix pass runs only when a
+    // pattern occurrence actually needs it, so a
+    // segment flood with no pattern material stays
+    // in the single pattern pass.
+    let aligned_suffix = std::cell::OnceCell::new();
+    let pattern_aligned = |pattern: &str| {
+        seg.match_indices(pattern).any(|(start, _)| {
+            let end = start + pattern.len();
+            if pattern.len() > 4 {
+                pattern.ends_with("address")
+                    || pattern.ends_with("addresses")
+                    || aligned_suffix.get_or_init(|| segment_aligned_suffixes(seg))[end]
+            } else {
+                short_stem_occurrence_aligned(
+                    seg,
+                    start,
+                    pattern.len(),
+                    aligned_suffix.get_or_init(|| segment_aligned_suffixes(seg)),
+                )
+            }
+        })
+    };
+    let address_head = address_prefix.is_some_and(|prefix| {
+        [
+            "mac",
+            "esn",
+            "wwn",
+            "wwpn",
+            "macaddr",
+            "hwaddr",
+            "bdaddr",
+            "bluetooth",
+            "adapter",
+            "network",
+            "device",
+            "wifi",
+            "ip",
+            "physical",
+            "ethernet",
+            "hardware",
+            "link",
+            "permanent",
+            "current",
+        ]
+        .contains(&prefix)
+            || SENSITIVE_PROPERTY_PATTERNS.contains(&prefix)
+            // Pattern material by segment alignment,
+            // the same category the property address
+            // rule carries: a pluralised,
+            // segment-carrying or buried pattern
+            // spelling (`assettagsaddress`,
+            // `assettaginfoaddress`,
+            // `xassettagaddress`,
+            // `generalhostidsaddress`,
+            // `handbookxhostidaddress`) judges
+            // identity whole in display exactly where
+            // the property sink judges it sensitive,
+            // behind ordinary and compound heads
+            // alike, while a fragment spelling inside
+            // an ordinary derivation
+            // (`shippingaddress`, `happinessaddress`,
+            // `pineaddress`, `hotpotaddress`) stands
+            // whole. One bounded pass over the shared
+            // pattern list, linear in the segment.
+            || SENSITIVE_PROPERTY_PATTERNS
+                .iter()
+                .any(|pattern| pattern_aligned(pattern))
+    });
     let identifier_residue = [
         "hardware",
         "provisioning",
@@ -5742,6 +7756,12 @@ fn identifier_compound_label(seg: &str) -> bool {
     .iter()
     .any(|head| {
         seg.strip_prefix(head).is_some_and(|residue| {
+            // Plural marker composes (`hardwareuuids`
+            // like `hardwareuuid`).
+            let residue = residue
+                .strip_suffix("es")
+                .or_else(|| residue.strip_suffix('s'))
+                .unwrap_or(residue);
             matches!(
                 residue,
                 "uuid"
@@ -6014,8 +8034,11 @@ fn prefix_material(prefix: &str) -> bool {
 
 /// Stem spellings of an identity/person stem: the
 /// stem itself, its irregular plural (`women`,
-/// `people`), and its `-y` to `-ies` plural
-/// (`identities`, `secretaries`).
+/// `people`, `children`, `gentlemen`), its `-y` to
+/// `-ies` plural (`identities`, `secretaries`), and
+/// its `-fe`/`-f` to `-ves` plural (`wives` like
+/// `wife`), judged in every sink by this shared
+/// category, never only behind a compound head.
 fn stem_forms(stem: &str) -> Vec<String> {
     let mut forms = vec![stem.to_string()];
     if let Some(plural) = irregular_plural_stem(stem) {
@@ -6023,6 +8046,9 @@ fn stem_forms(stem: &str) -> Vec<String> {
     }
     if let Some(base) = stem.strip_suffix('y') {
         forms.push(format!("{base}ies"));
+    }
+    if let Some(base) = stem.strip_suffix("fe").or_else(|| stem.strip_suffix('f')) {
+        forms.push(format!("{base}ves"));
     }
     forms
 }
@@ -6439,9 +8465,13 @@ fn ordinary_compound_label_uncached(
                 // (`macaddress`, `adapteraddress`) stays
                 // sensitive in the property sink by its
                 // pattern, never by this category.
-                || seg
-                    .strip_suffix("address")
-                    .is_some_and(|prefix| !prefix.is_empty())))
+                || (seg
+                    .strip_suffix("addresses")
+                    .or_else(|| seg.strip_suffix("address"))
+                    .is_some_and(|prefix| {
+                        !prefix.is_empty() && !address_identity_prefix(prefix)
+                    })
+                    && !identifier_compound_label(seg))))
 }
 
 /// Ordinary/topic residue sequence behind a compound
@@ -7078,6 +9108,69 @@ fn longest_identity_stem_prefix(seg: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// Length of the stem form spelled at the residue
+/// head, singular or plural by category: the stem
+/// itself, its `-s`/`-es` plural, its `-y` to
+/// `-ies` plural (`identities`, `babies`,
+/// `secretaries`), its `-fe`/`-f` to `-ves` plural
+/// (`wives`), and its irregular plural (`women`,
+/// `people`, `children`, `gentlemen`), judged
+/// without allocating stem forms so a
+/// distinct-segment flood stays linear. A plural
+/// opening segment judges exactly like its
+/// singular twin, never by singular spelling.
+fn opening_stem_form_len(residue: &str, stem: &str) -> Option<usize> {
+    let mut best = None;
+    let mut consider = |len: usize| {
+        if best.is_none_or(|current| len > current) {
+            best = Some(len);
+        }
+    };
+    if residue.starts_with(stem) {
+        consider(stem.len());
+        let rest = &residue[stem.len()..];
+        if rest.starts_with('s') {
+            consider(stem.len() + 1);
+        }
+        if rest.starts_with("es") {
+            consider(stem.len() + 2);
+        }
+    }
+    if let Some(plural) = irregular_plural_stem(stem) {
+        if residue.starts_with(plural) {
+            consider(plural.len());
+        }
+    }
+    if let Some(base) = stem.strip_suffix('y') {
+        if residue
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with("ies"))
+        {
+            consider(base.len() + 3);
+        }
+    }
+    if let Some(base) = stem.strip_suffix("fe").or_else(|| stem.strip_suffix('f')) {
+        if residue
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with("ves"))
+        {
+            consider(base.len() + 3);
+        }
+    }
+    if stem == "child" && residue.starts_with("children") {
+        consider("children".len());
+    }
+    if let Some(base) = stem.strip_suffix("man") {
+        if residue
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with("men"))
+        {
+            consider(base.len() + 3);
+        }
+    }
+    best
+}
+
 fn residue_sequence_compound_uncached(seg: &str) -> Option<(bool, bool, bool)> {
     if seg.len() < 7 || !seg.bytes().all(|b| b.is_ascii_lowercase()) {
         return None;
@@ -7210,38 +9303,67 @@ fn residue_sequence_compound_uncached(seg: &str) -> Option<(bool, bool, bool)> {
         // (`handbookinstancex`) keeps its ordinary
         // judgement over identifier material alone;
         // an identity or person stem opening the
-        // residue overrides even that head.
+        // residue overrides even that head. The stem
+        // judges by category including its plural
+        // forms (`generalidentitiespage`,
+        // `generalpeoplepage`, `generalwomenpage`,
+        // `generalbabiespage` exactly like their
+        // singular twins), never by singular spelling
+        // alone. An identifier address compound
+        // opening the residue (`generalmacaddress`,
+        // `generalesnaddress`,
+        // `handbookbluetoothaddress`) judges identity
+        // whole behind compound heads alike, exactly
+        // where the property address pattern already
+        // judges it sensitive, so display, property
+        // and capped sinks agree on the same label.
         if !identity_head
             && (IDENTITY_STEMS
                 .iter()
                 .chain(PERSON_STEMS.iter())
                 .any(|stem| {
-                    // The stem spells the opening segment
-                    // whole, never a fragment inside a longer
-                    // ordinary segment word (`auth` in
-                    // `authorpage`, `men` in `menupage`).
-                    residue.starts_with(stem)
-                    // Single metadata residue behind a
-                    // noun or compound head is the pinned
-                    // metadata boundary (`chairwomanid`,
-                    // `spokespersonid`), never identity
-                    // opening material overriding it.
-                    && !((noun_head || compound_parse)
-                        && matches!(
-                            &residue[stem.len()..],
-                            "id" | "ids" | "type" | "types" | "version" | "versions"
-                                | "status" | "statuses"
-                        ))
-                    && !ordinary_exact_word(residue)
-                    && !residue_segment_words(residue.as_bytes()[0])
-                        .iter()
-                        .any(|(word, _)| word.len() > stem.len() && residue.starts_with(word))
+                    // The stem form spells the opening
+                    // segment whole, never a fragment
+                    // inside a longer ordinary segment
+                    // word (`auth` in `authorpage`, `men`
+                    // in `menupage`).
+                    opening_stem_form_len(residue, stem).is_some_and(|form_len| {
+                        // Single metadata residue behind a
+                        // noun or compound head is the pinned
+                        // metadata boundary (`chairwomanid`,
+                        // `spokespersonid`), never identity
+                        // opening material overriding it.
+                        !((noun_head || compound_parse)
+                            && matches!(
+                                &residue[form_len..],
+                                "id" | "ids" | "type" | "types" | "version" | "versions"
+                                    | "status" | "statuses"
+                            ))
+                            && !ordinary_exact_word(residue)
+                            && !residue_segment_words(residue.as_bytes()[0]).iter().any(
+                                |(word, _)| word.len() > form_len && residue.starts_with(word),
+                            )
+                    })
                 })
+                || identifier_compound_label(residue)
+                // Identifier pattern material spanning
+                // the head/residue split itself
+                // (`servicetagsaddress` by `servicetag`,
+                // `machineidaddress` by `machineid`)
+                // judges identity whole by the same
+                // containment category, never an
+                // ordinary residue sequence over the
+                // pattern the property sink carries.
+                || identifier_compound_label(seg)
                 // Strong identifier material opening the
                 // residue judges identity whole even
                 // behind a compound head
                 // (`handbookserialx` standalone exact,
-                // never a glued identifier split).
+                // never a glued identifier split), the
+                // same identifier stems the property
+                // patterns and exact-label judgement
+                // already carry (`mac`, `esn`, `wwn`,
+                // `hwaddr`, `bdaddr`).
                 || [
                     "serial",
                     "signature",
@@ -7253,13 +9375,23 @@ fn residue_sequence_compound_uncached(seg: &str) -> Option<(bool, bool, bool)> {
                     "iccid",
                     "udid",
                     "bssid",
+                    "mac",
+                    "esn",
+                    "wwn",
+                    "wwpn",
+                    "wwnn",
+                    "wwid",
+                    "macaddr",
+                    "hwaddr",
+                    "bdaddr",
                 ]
                 .iter()
                 .any(|stem| {
                     // Stem spells the opening segment
                     // whole, never a fragment inside a
                     // longer ordinary segment word
-                    // (`guid` in `guide`).
+                    // (`guid` in `guide`, `mac` in
+                    // `machine`).
                     residue.starts_with(stem)
                         && !residue_segment_words(residue.as_bytes()[0])
                             .iter()
@@ -7687,7 +9819,14 @@ fn compound_class(seg: &str) -> CompoundClass {
         && !unknown_head_compound_label(seg)
         && !digit_auth_compound_label(seg)
         && !ordinary_exact_word(seg)
-        && !matches!(residue_compound, Some((true, _, _)));
+        && !matches!(residue_compound, Some((true, _, _)))
+        // An identity/person opening prefix carrying
+        // the plural address suffix
+        // (`wivesaddresses`, `employeesaddresses`,
+        // `userinfoaddresses`) composes exactly like
+        // its singular twin, never flipping ordinary
+        // topic by the plural spelling.
+        && !address_identity_compound(seg);
     let existing_identity_compound = identity_compound_label_uncached(seg)
         && (!metadata_candidate || stem_identity)
         && !exact_key_head
@@ -7717,19 +9856,84 @@ fn compound_class(seg: &str) -> CompoundClass {
     // `handbookxyz`) keeps its pinned boundary.
     let residue_ordinary_wins = matches!(residue_compound, Some((false, true, _)))
         && (!existing_identity || matches!(residue_compound, Some((false, true, true))));
-    let identity_compound = (existing_identity_compound && !residue_ordinary_wins)
-        || matches!(residue_compound, Some((true, _, _)));
-    let identity_label = (existing_identity_label && !residue_ordinary_wins)
-        || matches!(residue_compound, Some((true, _, _)));
+    // An identity/person/agent segment in an address
+    // compound, standalone or behind any head
+    // (`kidaddress`, `archivewivesaddresses`,
+    // `generalemployeesaddress`), is the identity
+    // compound whole in every sink, never an
+    // ordinary residue sequence flipping it
+    // standing while the property sink disagrees.
+    let address_identity = address_identity_compound(seg);
+    // An ordinary exact prefix carrying the address
+    // suffix (`momentaddresses`,
+    // `managementaddresses`, `kingdomaddresses`,
+    // `personalityaddresses`, `shippingaddress`)
+    // is the ordinary address compound whole in
+    // every sink: a fragment stem spelling buried
+    // in the ordinary derivation (`mom` in
+    // `moment`, `king` in `kingdom`, `pin` in
+    // `shipping`) never flips it identity, exactly
+    // like the ordinary exact word whole. An
+    // identity or identifier address compound
+    // judged above keeps its category.
+    let address_ordinary_prefix = !address_identity
+        && !identifier_compound_label(seg)
+        && seg
+            .strip_suffix("addresses")
+            .or_else(|| seg.strip_suffix("address"))
+            .is_some_and(|prefix| {
+                !prefix.is_empty()
+                    && (ordinary_exact_word(prefix)
+                        // An ordinary derivation segment
+                        // behind any head
+                        // (`archiveshippingaddresses`,
+                        // `generalhappinessaddresses`)
+                        // stands exactly like the ordinary
+                        // prefix whole; an identity or
+                        // identifier segment judged above
+                        // keeps its category.
+                        || (prefix.len().saturating_sub(32).max(3)..prefix.len()).any(|split| {
+                            ordinary_exact_word(&prefix[split..])
+                        }))
+            });
+    // A person, agent or device-role opening
+    // carrying a fragment residue before a topic
+    // suffix (`clientsxyzaddresses`,
+    // `driverxyzinfo`, `kidxyzpage`) is the
+    // identity compound whole in every sink,
+    // address, page and info suffixes alike; an
+    // ordinary fragment compound (`pineinfo`,
+    // `hotpotinfo`, `happinessinfo`,
+    // `opinioninfo`) is the ordinary compound
+    // whole in every sink exactly like its
+    // address twin, never a benign label mangled
+    // while its follower leaks or a property key
+    // disagreeing with display.
+    let ordinary_fragment = ordinary_fragment_compound(seg);
+    let opening_identity = !ordinary_fragment && opening_fragment_topic_identity(seg);
+    let identity_compound = !ordinary_fragment
+        && !address_ordinary_prefix
+        && (opening_identity
+            || address_identity
+            || (existing_identity_compound && !residue_ordinary_wins)
+            || matches!(residue_compound, Some((true, _, _))));
+    let identity_label = !ordinary_fragment
+        && !address_ordinary_prefix
+        && (opening_identity
+            || address_identity
+            || (existing_identity_label && !residue_ordinary_wins)
+            || matches!(residue_compound, Some((true, _, _))));
     let metadata = metadata_candidate && !identity_compound && !identity_label;
-    let ordinary = !identity_compound
-        && (ordinary_compound_label_uncached(
-            seg,
-            identity_compound,
-            topic_ordinary,
-            exact_key_head,
-        ) || (matches!(residue_compound, Some((false, _, _)))
-            && (!existing_identity || residue_ordinary_wins)));
+    let ordinary = ordinary_fragment
+        || address_ordinary_prefix
+        || (!identity_compound
+            && (ordinary_compound_label_uncached(
+                seg,
+                identity_compound,
+                topic_ordinary,
+                exact_key_head,
+            ) || (matches!(residue_compound, Some((false, _, _)))
+                && (!existing_identity || residue_ordinary_wins))));
     let class = CompoundClass {
         identity_compound,
         metadata,
@@ -7744,7 +9948,17 @@ fn compound_class(seg: &str) -> CompoundClass {
                 residue_compound,
                 Some((true, _, true)) | Some((false, true, true))
             )
-            || (ordinary && unknown_head_ordinary_compound_label(seg)),
+            || (ordinary && unknown_head_ordinary_compound_label(seg))
+            || address_ordinary_prefix
+            || opening_identity
+            || ordinary_fragment
+            // An identity/person opening prefix
+            // carrying the plural address suffix
+            // (`wivesaddresses`) is the topic
+            // compound whole standalone exactly like
+            // its singular twin, never a label glued
+            // to a credential tail.
+            || address_identity_compound(seg),
     };
     CLASS_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -7770,6 +9984,16 @@ pub(crate) fn metadata_agent_compound(seg: &str) -> bool {
 
 pub(crate) fn ordinary_compound_label(seg: &str) -> bool {
     compound_class(seg).ordinary
+}
+
+/// Ordinary fragment compound whole
+/// (`generalhappinessaddress`, `pineaddress`,
+/// `hotpotaddress`): the property sink judges
+/// the buried pattern spelling ordinary exactly
+/// like display, never identifier material by
+/// segment alignment alone.
+pub(crate) fn ordinary_fragment_compound_label(seg: &str) -> bool {
+    ordinary_fragment_compound(seg)
 }
 
 /// Topic-spelling compound label whole (`operatorinfo`,
@@ -18567,6 +20791,1566 @@ mod supplement_tests {
                         crate::is_sensitive_property(&label),
                         masks,
                         "{label} property disagrees"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn supplement22_plural_identifier_sinks_pins() {
+        // A plural identity/person opening segment
+        // (`identities`, `people`, `women`, `babies`)
+        // judges identity whole behind an ordinary or
+        // compound head exactly like its singular twin,
+        // by stem category including `-ies`, irregular
+        // and `-s` forms, never by singular spelling.
+        // Identifier material opening the residue
+        // (`macaddress`, `esnaddress`,
+        // `bluetoothaddress` behind a compound head)
+        // judges identity whole in every sink alike,
+        // exactly where the property address pattern
+        // already judges it sensitive.
+        for label in [
+            "generalidentitypage",
+            "generalidentitiespage",
+            "generalpersonpage",
+            "generalpeoplepage",
+            "generalwomanpage",
+            "generalwomenpage",
+            "generalbabypage",
+            "generalbabiespage",
+            "generalsecretariespage",
+            "generalladiespage",
+            "generalwivespage",
+            "generalchildrenpage",
+            "generalgentlemenpage",
+            "generaluserspage",
+            "generalaccountsinfo",
+            "handbookidentitiespage",
+            "handbookpeoplepage",
+            "generalidentitiesinfo",
+            "generalpeopleinfo",
+            "generalmacaddress",
+            "generalesnaddress",
+            "generalbluetoothaddress",
+            "handbookbluetoothaddress",
+            "handbookethernetaddress",
+            "handbookphysicaladdress",
+            "handbookpermanentaddress",
+            "handbookmacaddress",
+            "handbookesnaddress",
+            "generalmacpage",
+            "generalesnpage",
+            "generalwwnpage",
+            "generalhwaddrpage",
+            "generalbdaddrpage",
+            "handbookmacpage",
+        ] {
+            for input in [
+                format!("{label}=menu"),
+                format!("{label} page"),
+                format!("{label}:menu"),
+                format!("https://host/{label}/page"),
+                format!("{label}#page"),
+                format!("{label},page"),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+                format!("{label}%20correcthorse"),
+                format!("https://host/{label}/correcthorse"),
+                format!("{label}#correcthorse"),
+            ] {
+                let out = redact_secret_shapes(&input);
+                assert!(!out.contains("correcthorse"), "{input} -> {out}");
+                assert!(out.contains(label), "{input} -> {out}");
+            }
+            assert_eq!(redact_secret_shapes(label), label, "{label}");
+            assert!(
+                crate::is_sensitive_property(label),
+                "{label} property sink disagrees"
+            );
+            assert_eq!(
+                crate::redact_bare_text_capped(&format!("{label} page"), 512),
+                format!("{label} page"),
+                "{label} capped sink disagrees"
+            );
+            let capped = crate::redact_bare_text_capped(&format!("{label} correcthorse"), 512);
+            assert!(
+                !capped.contains("correcthorse"),
+                "{label} capped -> {capped}"
+            );
+            assert!(capped.contains(label), "{label} capped -> {capped}");
+        }
+        // Entity and fullwidth twins judge whole like
+        // the plain plural twin.
+        for (input, expected) in [
+            (
+                "&#103;eneralidentitiespage page",
+                "&#103;eneralidentitiespage page",
+            ),
+            (
+                "&#103;eneralidentitiespage correcthorse",
+                "&#103;eneralidentitiespage [redacted]",
+            ),
+            (
+                "ｇｅｎｅｒａｌｐｅｏｐｌｅｐａｇｅ correcthorse",
+                "ｇｅｎｅｒａｌｐｅｏｐｌｅｐａｇｅ [redacted]",
+            ),
+            (
+                "&#103;eneralmacaddress correcthorse",
+                "&#103;eneralmacaddress [redacted]",
+            ),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+        // Ordinary neighbours stand whole in every
+        // sink: a fragment identifier spelling inside
+        // a longer ordinary word (`mac` in `machine`),
+        // an ordinary address compound, and the pinned
+        // weak-identifier compound-head boundary.
+        for label in [
+            "generalmachinepage",
+            "generalhomeaddress",
+            "generalstreetaddress",
+            "generalpciaddress",
+            "handbookinstancex",
+            "handbookbluetoothpage",
+            "generalarchivepage",
+        ] {
+            for input in [
+                format!("{label}=menu"),
+                format!("{label} page"),
+                format!("{label}:menu"),
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            assert_eq!(redact_secret_shapes(label), label, "{label}");
+            assert!(
+                !crate::is_sensitive_property(label),
+                "{label} property sink disagrees"
+            );
+            assert_eq!(
+                crate::redact_bare_text_capped(&format!("{label} correcthorse"), 512),
+                format!("{label} correcthorse"),
+                "{label} capped sink disagrees"
+            );
+        }
+        // Sink-agreement sweep over plural and
+        // identifier opening segments behind ordinary,
+        // compound and buried-fragment heads alike.
+        for head in ["general", "handbook", "monkey"] {
+            for first in [
+                "identities",
+                "people",
+                "women",
+                "babies",
+                "users",
+                "mac",
+                "esn",
+                "wwn",
+                "bluetooth",
+                "archive",
+                "info",
+            ] {
+                for second in ["page", "info", "address", "x"] {
+                    let label = format!("{head}{first}{second}");
+                    assert_eq!(
+                        redact_secret_shapes(&format!("{label} page")),
+                        format!("{label} page"),
+                        "{label} benign"
+                    );
+                    assert_eq!(redact_secret_shapes(&label), label, "{label} standalone");
+                    let spaced = redact_secret_shapes(&format!("{label} correcthorse"));
+                    let assigned = redact_secret_shapes(&format!("{label}=correcthorse"));
+                    let masks = spaced == format!("{label} [redacted]");
+                    assert!(
+                        masks || spaced == format!("{label} correcthorse"),
+                        "{label} spaced -> {spaced}"
+                    );
+                    assert_eq!(
+                        assigned,
+                        if masks {
+                            format!("{label}=[redacted]")
+                        } else {
+                            format!("{label}=correcthorse")
+                        },
+                        "{label} assignment disagrees"
+                    );
+                    assert_eq!(
+                        crate::is_sensitive_property(&label),
+                        masks,
+                        "{label} property disagrees"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn supplement23_plural_address_identifier_stem_sinks_pins() {
+        // The address compound judges by category
+        // including its plural form, standalone and
+        // behind ordinary and compound heads alike;
+        // identifier material opening it is the same
+        // category the property patterns carry, from
+        // the shared pattern source; and the `-ves`
+        // plural stem judges as the opening segment
+        // itself, not only behind a head.
+        for label in [
+            "bluetoothaddresses",
+            "adapteraddresses",
+            "macaddresses",
+            "generaladapteraddresses",
+            "generalipaddresses",
+            "generalwifiaddresses",
+            "generalnetworkaddresses",
+            "generalhardwareaddresses",
+            "generallinkaddresses",
+            "generalbluetoothaddresses",
+            "handbookbluetoothaddresses",
+            "handbookethernetaddresses",
+            "handbookphysicaladdresses",
+            "handbookpermanentaddresses",
+            "handbookmacaddresses",
+            "generalassettagaddress",
+            "generalservicetagaddress",
+            "generalhostidaddress",
+            "generalchipidaddress",
+            "generalpsidaddress",
+            "generalnodenameaddress",
+            "generalportnameaddress",
+            "generalfingerprintaddress",
+            "generalthumbprintaddress",
+            "generaldisksignatureaddress",
+            "generaluniqueidaddress",
+            "generalhardwareidaddress",
+            "generalmachineidaddress",
+            "handbookbluetoothmacaddress",
+            "handbookdevicemacaddress",
+            "handbookethernetmacaddress",
+            "handbookinstancepathaddress",
+            "handbookassettagaddress",
+            "assettagaddress",
+            "fingerprintaddress",
+            "bluetoothmacaddress",
+            "generalassettagaddresses",
+            "generalbluetoothmacaddresses",
+            "wivespage",
+            "wiveshome",
+            "wivestoday",
+            "wifepage",
+            "childrenpage",
+            "gentlemenpage",
+            "wives",
+        ] {
+            for input in [
+                format!("{label}=menu"),
+                format!("{label} page"),
+                format!("{label}:menu"),
+                format!("https://host/{label}/page"),
+                format!("{label}#page"),
+                format!("{label},page"),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+                format!("{label}%20correcthorse"),
+                format!("https://host/{label}/correcthorse"),
+                format!("{label}#correcthorse"),
+            ] {
+                let out = redact_secret_shapes(&input);
+                assert!(!out.contains("correcthorse"), "{input} -> {out}");
+                assert!(out.contains(label), "{input} -> {out}");
+            }
+            assert_eq!(redact_secret_shapes(label), label, "{label}");
+            assert!(
+                crate::is_sensitive_property(label),
+                "{label} property sink disagrees"
+            );
+            assert_eq!(
+                crate::redact_bare_text_capped(&format!("{label} page"), 512),
+                format!("{label} page"),
+                "{label} capped sink disagrees"
+            );
+            let capped = crate::redact_bare_text_capped(&format!("{label} correcthorse"), 512);
+            assert!(
+                !capped.contains("correcthorse"),
+                "{label} capped -> {capped}"
+            );
+            assert!(capped.contains(label), "{label} capped -> {capped}");
+        }
+        // Bare plural exact label arms in label
+        // position like its singular twin.
+        for input in [
+            "addresses=correcthorse",
+            "addresses correcthorse",
+            "addresses:correcthorse",
+        ] {
+            let out = redact_secret_shapes(input);
+            assert!(!out.contains("correcthorse"), "{input} -> {out}");
+            assert!(out.contains("addresses"), "{input} -> {out}");
+        }
+        assert_eq!(redact_secret_shapes("addresses page"), "addresses page");
+        assert_eq!(redact_secret_shapes("addresses"), "addresses");
+        assert!(crate::is_sensitive_property("addresses"));
+        for (input, expected) in [
+            (
+                "&#103;eneralassettagaddress correcthorse",
+                "&#103;eneralassettagaddress [redacted]",
+            ),
+            (
+                "&#98;luetoothaddresses correcthorse",
+                "&#98;luetoothaddresses [redacted]",
+            ),
+            (
+                "ｗｉｖｅｓｐａｇｅ correcthorse",
+                "ｗｉｖｅｓｐａｇｅ [redacted]",
+            ),
+            ("wivespage page", "wivespage page"),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+        // Ordinary address compounds, plural spellings
+        // alike, stand whole in every sink.
+        for label in [
+            "pciaddresses",
+            "homeaddresses",
+            "streetaddresses",
+            "generalhomeaddresses",
+            "generalstreetaddresses",
+            "generalpciaddresses",
+            "generalmachinepage",
+            "handbookinstancex",
+            "handbookbluetoothpage",
+        ] {
+            for input in [
+                format!("{label}=menu"),
+                format!("{label} page"),
+                format!("{label}:menu"),
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            assert_eq!(redact_secret_shapes(label), label, "{label}");
+            assert!(
+                !crate::is_sensitive_property(label),
+                "{label} property sink disagrees"
+            );
+            assert_eq!(
+                crate::redact_bare_text_capped(&format!("{label} correcthorse"), 512),
+                format!("{label} correcthorse"),
+                "{label} capped sink disagrees"
+            );
+        }
+        // Sink-agreement sweep over plural-address,
+        // pattern-material and plural-stem opening
+        // segments behind ordinary, compound and
+        // buried-fragment heads alike.
+        for head in ["general", "handbook", "monkey"] {
+            for first in [
+                "bluetooth",
+                "adapter",
+                "mac",
+                "assettag",
+                "hostid",
+                "fingerprint",
+                "bluetoothmac",
+                "instancepath",
+                "home",
+                "pci",
+                "archive",
+                "wives",
+                "children",
+            ] {
+                for second in ["address", "addresses", "page", "info"] {
+                    let label = format!("{head}{first}{second}");
+                    assert_eq!(
+                        redact_secret_shapes(&format!("{label} page")),
+                        format!("{label} page"),
+                        "{label} benign"
+                    );
+                    assert_eq!(redact_secret_shapes(&label), label, "{label} standalone");
+                    let spaced = redact_secret_shapes(&format!("{label} correcthorse"));
+                    let assigned = redact_secret_shapes(&format!("{label}=correcthorse"));
+                    let masks = spaced == format!("{label} [redacted]");
+                    assert!(
+                        masks || spaced == format!("{label} correcthorse"),
+                        "{label} spaced -> {spaced}"
+                    );
+                    assert_eq!(
+                        assigned,
+                        if masks {
+                            format!("{label}=[redacted]")
+                        } else {
+                            format!("{label}=correcthorse")
+                        },
+                        "{label} assignment disagrees"
+                    );
+                    assert_eq!(
+                        crate::is_sensitive_property(&label),
+                        masks,
+                        "{label} property disagrees"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+
+    fn supplement25_segment_agent_short_person_boundary_pins() {
+        // Identity/person material in an address
+        // compound judges by segment category behind
+        // any head, agent material composes behind
+        // ordinary and compound heads, and the
+        // short-person stem category judges ahead of
+        // any ordinary-exact-word exit, singular and
+        // plural alike, in every sink.
+        for label in [
+            "archivewivesaddresses",
+            "archivechildrenaddresses",
+            "archiveladiesaddresses",
+            "archivebabiesaddresses",
+            "archiveidentitiesaddresses",
+            "archivegrandchildrenaddresses",
+            "archiveaccountsaddresses",
+            "archivekidsaddresses",
+            "archivewifeaddresses",
+            "archivechildaddresses",
+            "archiveladyaddresses",
+            "archivebabyaddresses",
+            "archiveidentityaddresses",
+            "cookwivesaddresses",
+            "cookchildrenaddresses",
+            "cookladiesaddresses",
+            "cookbabiesaddresses",
+            "cookgrandchildrenaddresses",
+            "cookkidsaddress",
+            "cookkidsaddresses",
+            "cookwifeaddresses",
+            "cookchildaddresses",
+            "cookladyaddresses",
+            "cookbabyaddresses",
+            "generalarchivewivesaddresses",
+            "generalarchiveusersaddresses",
+            "generalarchivepeopleaddresses",
+            "generalarchiveuserinfoaddresses",
+            "generalcookwivesaddresses",
+            "archiveusersaddresses",
+            "archivepeopleaddresses",
+            "archiveuserinfoaddresses",
+            "archiveemployeesaddresses",
+            "archiveoperatorinfoaddresses",
+            "cookusersaddresses",
+            "kitchenwivesaddresses",
+            "bananawivesaddresses",
+            "handbookwivesaddresses",
+            "generalwivesaddresses",
+            "archivewivesinfoaddresses",
+            "archivechildreninfoaddresses",
+            "xyzwivesaddresses",
+            "xyzkidsaddresses",
+            "generalemployeesaddress",
+            "generalemployeesaddresses",
+            "generaloperatorsaddress",
+            "generaloperatorsaddresses",
+            "generalstudentsaddress",
+            "generalstudentsaddresses",
+            "generalactressesaddress",
+            "generalactressesaddresses",
+            "generaloperatorinfoaddress",
+            "generaloperatorinfoaddresses",
+            "generalemployeeaddress",
+            "generalemployeeaddresses",
+            "generaloperatoraddress",
+            "generaloperatoraddresses",
+            "generalkidsaddress",
+            "generalkidsaddresses",
+            "menuoperatorinfoaddresses",
+            "homeemployeesaddresses",
+            "windowoperatorsaddress",
+            "securityemployeesaddress",
+            "notesstudentsaddress",
+            "stationoperatoraddress",
+            "instanceemployeeaddress",
+            "handbookactressesaddresses",
+            "handbookkidsaddresses",
+            "archiveemployeesaddress",
+            "cookoperatoraddress",
+            "kitchenemployeesaddresses",
+            "xyzemployeesaddresses",
+            "xyzoperatoraddress",
+            "xyzoperatorinfoaddress",
+            "generalteacheraddress",
+            "generalworkersaddresses",
+            "kidaddress",
+            "kidsaddress",
+            "manaddress",
+            "guyaddress",
+            "guysaddress",
+            "galsaddress",
+            "dadaddress",
+            "dadsaddress",
+            "momaddress",
+            "momsaddress",
+            "mumaddress",
+            "mumsaddress",
+            "kidsaddresses",
+            "menaddresses",
+            "galaddress",
+            "sonaddress",
+            "sonsaddress",
+            "kidaddresses",
+            "manaddresses",
+            "guyaddresses",
+            "dadaddresses",
+            "momaddresses",
+            "mumaddresses",
+            "sonaddresses",
+            "galaddresses",
+        ] {
+            for input in [
+                format!("{label}=menu"),
+                format!("{label} page"),
+                format!("{label}:menu"),
+                format!("https://host/{label}/page"),
+                format!("{label}#page"),
+                format!("{label},page"),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+                format!("{label}%20correcthorse"),
+                format!("https://host/{label}/correcthorse"),
+                format!("{label}#correcthorse"),
+            ] {
+                let out = redact_secret_shapes(&input);
+                assert!(!out.contains("correcthorse"), "{input} -> {out}");
+                assert!(out.contains(label), "{input} -> {out}");
+            }
+            assert_eq!(redact_secret_shapes(label), label, "{label}");
+            assert!(
+                crate::is_sensitive_property(label),
+                "{label} property sink disagrees"
+            );
+            assert_eq!(
+                crate::redact_bare_text_capped(&format!("{label} page"), 512),
+                format!("{label} page"),
+                "{label} capped sink disagrees"
+            );
+            let capped = crate::redact_bare_text_capped(&format!("{label} correcthorse"), 512);
+            assert!(
+                !capped.contains("correcthorse"),
+                "{label} capped -> {capped}"
+            );
+            assert!(capped.contains(label), "{label} capped -> {capped}");
+        }
+        for (input, expected) in [
+            (
+                "&#97;rchivewivesaddresses correcthorse",
+                "&#97;rchivewivesaddresses [redacted]",
+            ),
+            (
+                "ｇｅｎｅｒａｌｅｍｐｌｏｙｅｅｓａｄｄｒｅｓｓ correcthorse",
+                "ｇｅｎｅｒａｌｅｍｐｌｏｙｅｅｓａｄｄｒｅｓｓ [redacted]",
+            ),
+            ("archivewivesaddresses page", "archivewivesaddresses page"),
+            ("kidaddress page", "kidaddress page"),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+        // Ordinary address compounds and the pinned
+        // ordinary person/device/topic boundary,
+        // behind heads alike, stand whole in every
+        // sink.
+        for label in [
+            "homeaddresses",
+            "pciaddresses",
+            "streetaddresses",
+            "generalhomeaddresses",
+            "generalpciaddresses",
+            "generalstreetaddresses",
+            "colleagueaddresses",
+            "pilotaddresses",
+            "driveraddresses",
+            "officeaddresses",
+            "windowaddresses",
+            "securityaddresses",
+            "notesaddresses",
+            "bananaaddresses",
+            "menuaddresses",
+            "handbookinstancex",
+            "handbookbluetoothpage",
+            "generalmachinepage",
+            "generaldriveraddresses",
+            "generalmanageraddresses",
+            "generalbrowseraddress",
+            "generaldocumentaddress",
+            "generaldriverinfoaddress",
+            "generalbrowserinfoaddress",
+            "generalmanagerinfoaddress",
+            "archivehomeaddresses",
+            "cookhomeaddresses",
+            "generalarchivehomeaddresses",
+            "archivebananaaddresses",
+        ] {
+            for input in [
+                format!("{label}=menu"),
+                format!("{label} page"),
+                format!("{label}:menu"),
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            assert_eq!(redact_secret_shapes(label), label, "{label}");
+            assert!(
+                !crate::is_sensitive_property(label),
+                "{label} property sink disagrees"
+            );
+            assert_eq!(
+                crate::redact_bare_text_capped(&format!("{label} correcthorse"), 512),
+                format!("{label} correcthorse"),
+                "{label} capped sink disagrees"
+            );
+        }
+        // Sink-agreement sweep over identity, agent,
+        // short-person and ordinary segments behind
+        // ordinary, compound, multi-segment and
+        // unknown heads and standalone alike.
+        for head in [
+            "general",
+            "handbook",
+            "monkey",
+            "archive",
+            "cook",
+            "generalarchive",
+            "xyz",
+            "",
+        ] {
+            for first in [
+                "wives",
+                "users",
+                "employees",
+                "operatorinfo",
+                "kids",
+                "home",
+                "pci",
+                "archive",
+                "driver",
+            ] {
+                for second in ["address", "addresses"] {
+                    let label = format!("{head}{first}{second}");
+                    assert_eq!(
+                        redact_secret_shapes(&format!("{label} page")),
+                        format!("{label} page"),
+                        "{label} benign"
+                    );
+                    assert_eq!(redact_secret_shapes(&label), label, "{label} standalone");
+                    let spaced = redact_secret_shapes(&format!("{label} correcthorse"));
+                    let assigned = redact_secret_shapes(&format!("{label}=correcthorse"));
+                    let masks = spaced == format!("{label} [redacted]");
+                    assert!(
+                        masks || spaced == format!("{label} correcthorse"),
+                        "{label} spaced -> {spaced}"
+                    );
+                    assert_eq!(
+                        assigned,
+                        if masks {
+                            format!("{label}=[redacted]")
+                        } else {
+                            format!("{label}=correcthorse")
+                        },
+                        "{label} assignment disagrees"
+                    );
+                    assert_eq!(
+                        crate::is_sensitive_property(&label),
+                        masks,
+                        "{label} property disagrees"
+                    );
+                    let capped =
+                        crate::redact_bare_text_capped(&format!("{label} correcthorse"), 512);
+                    assert_eq!(
+                        capped,
+                        if masks {
+                            format!("{label} [redacted]")
+                        } else {
+                            format!("{label} correcthorse")
+                        },
+                        "{label} capped disagrees"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn supplement24_containment_plural_stem_sinks_pins() {
+        // Identifier material in an address compound
+        // judges by the same pattern-containment
+        // category the property rule carries,
+        // pluralised, segment-carrying and buried
+        // spellings included, behind ordinary and
+        // compound heads alike; and the plural
+        // address suffix composes with the
+        // identity/person stem category at the
+        // opening segment itself, standalone exactly
+        // like its singular and behind-head twins.
+        for label in [
+            "generalassettagsaddress",
+            "generalassettagsaddresses",
+            "generalhostidsaddress",
+            "generaluniqueidsaddress",
+            "generalhardwareidsaddress",
+            "generalnodenamesaddress",
+            "generalportnamesaddress",
+            "generaldisksignaturesaddress",
+            "generalchipidsaddress",
+            "generalpsidsaddress",
+            "generalmachineidsaddress",
+            "handbookassettagsaddress",
+            "assettagsaddress",
+            "generalassettaginfoaddress",
+            "generalhostidinfoaddress",
+            "generaluniqueidinfoaddress",
+            "handbookassettaginfoaddress",
+            "generalassettagxaddress",
+            "generalhostidxaddress",
+            "generalxassettagaddress",
+            "generalmyassettagaddress",
+            "handbookxhostidaddress",
+            "assettaginfoaddresses",
+            "xhostidaddresses",
+            "generalfingerprintinfoaddress",
+            "handbookuniqueidsaddresses",
+            "servicetagsaddress",
+            "generalservicetaginfoaddress",
+            "servicetagaddress",
+            "machineidaddress",
+            "machineidsaddresses",
+            "hardwareidaddress",
+            "uniqueidaddress",
+            "instancepathaddress",
+            "bluetoothmacaddress",
+            "ethernetmacaddress",
+            "fingerprintaddress",
+            "wivesaddresses",
+            "childrenaddresses",
+            "peopleaddresses",
+            "usersaddresses",
+            "accountsaddresses",
+            "ladiesaddresses",
+            "babiesaddresses",
+            "identitiesaddresses",
+            "secretariesaddresses",
+            "womenaddresses",
+            "gentlemenaddresses",
+            "grandchildrenaddresses",
+            "employeesaddresses",
+            "operatorsaddresses",
+            "studentsaddresses",
+            "actressesaddresses",
+            "menaddresses",
+            "kidsaddresses",
+            "userinfoaddresses",
+            "operatorinfoaddresses",
+            "secretarygeneraladdresses",
+            "kinginfoaddresses",
+            "wifeaddresses",
+            "childaddresses",
+            "personaddresses",
+            "ladyaddresses",
+            "babyaddresses",
+            "identityaddresses",
+        ] {
+            for input in [
+                format!("{label}=menu"),
+                format!("{label} page"),
+                format!("{label}:menu"),
+                format!("https://host/{label}/page"),
+                format!("{label}#page"),
+                format!("{label},page"),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+                format!("{label}%20correcthorse"),
+                format!("https://host/{label}/correcthorse"),
+                format!("{label}#correcthorse"),
+            ] {
+                let out = redact_secret_shapes(&input);
+                assert!(!out.contains("correcthorse"), "{input} -> {out}");
+                assert!(out.contains(label), "{input} -> {out}");
+            }
+            assert_eq!(redact_secret_shapes(label), label, "{label}");
+            assert!(
+                crate::is_sensitive_property(label),
+                "{label} property sink disagrees"
+            );
+            assert_eq!(
+                crate::redact_bare_text_capped(&format!("{label} page"), 512),
+                format!("{label} page"),
+                "{label} capped sink disagrees"
+            );
+            let capped = crate::redact_bare_text_capped(&format!("{label} correcthorse"), 512);
+            assert!(
+                !capped.contains("correcthorse"),
+                "{label} capped -> {capped}"
+            );
+            assert!(capped.contains(label), "{label} capped -> {capped}");
+        }
+        for (input, expected) in [
+            (
+                "&#103;eneralassettagsaddress correcthorse",
+                "&#103;eneralassettagsaddress [redacted]",
+            ),
+            (
+                "&#119;ivesaddresses correcthorse",
+                "&#119;ivesaddresses [redacted]",
+            ),
+            (
+                "ｗｉｖｅｓａｄｄｒｅｓｓｅｓ correcthorse",
+                "ｗｉｖｅｓａｄｄｒｅｓｓｅｓ [redacted]",
+            ),
+            ("wivesaddresses page", "wivesaddresses page"),
+            ("homeaddresses correcthorse", "homeaddresses correcthorse"),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+        // Ordinary address compounds and pinned
+        // ordinary person/device/topic prefixes,
+        // plural spellings alike, stand whole in
+        // every sink.
+        for label in [
+            "homeaddresses",
+            "pciaddresses",
+            "streetaddresses",
+            "generalhomeaddresses",
+            "generalpciaddresses",
+            "generalstreetaddresses",
+            "colleagueaddresses",
+            "pilotaddresses",
+            "driveraddresses",
+            "officeaddresses",
+            "windowaddresses",
+            "securityaddresses",
+            "notesaddresses",
+            "bananaaddresses",
+            "menuaddresses",
+            "handbookinstancex",
+            "handbookbluetoothpage",
+            "generalmachinepage",
+        ] {
+            for input in [
+                format!("{label}=menu"),
+                format!("{label} page"),
+                format!("{label}:menu"),
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            assert_eq!(redact_secret_shapes(label), label, "{label}");
+            assert!(
+                !crate::is_sensitive_property(label),
+                "{label} property sink disagrees"
+            );
+            assert_eq!(
+                crate::redact_bare_text_capped(&format!("{label} correcthorse"), 512),
+                format!("{label} correcthorse"),
+                "{label} capped sink disagrees"
+            );
+        }
+        // Sink-agreement sweep over containment,
+        // plural-stem and ordinary opening segments
+        // behind ordinary, compound and
+        // buried-fragment heads and standalone alike.
+        for head in ["general", "handbook", "monkey", ""] {
+            for first in [
+                "assettags",
+                "hostidinfo",
+                "xassettag",
+                "wives",
+                "users",
+                "employees",
+                "home",
+                "pci",
+                "archive",
+            ] {
+                for second in ["address", "addresses", "page", "info"] {
+                    let label = format!("{head}{first}{second}");
+                    assert_eq!(
+                        redact_secret_shapes(&format!("{label} page")),
+                        format!("{label} page"),
+                        "{label} benign"
+                    );
+                    assert_eq!(redact_secret_shapes(&label), label, "{label} standalone");
+                    let spaced = redact_secret_shapes(&format!("{label} correcthorse"));
+                    let assigned = redact_secret_shapes(&format!("{label}=correcthorse"));
+                    let masks = spaced == format!("{label} [redacted]");
+                    assert!(
+                        masks || spaced == format!("{label} correcthorse"),
+                        "{label} spaced -> {spaced}"
+                    );
+                    assert_eq!(
+                        assigned,
+                        if masks {
+                            format!("{label}=[redacted]")
+                        } else {
+                            format!("{label}=correcthorse")
+                        },
+                        "{label} assignment disagrees"
+                    );
+                    assert_eq!(
+                        crate::is_sensitive_property(&label),
+                        masks,
+                        "{label} property disagrees"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn supplement26_opening_residue_ordinary_boundary_pins() {
+        // Identity, person, agent, title and
+        // short-person opening material carrying any
+        // residue before the address suffix judges
+        // whole by category, standalone and behind
+        // any head exactly as behind a page/info
+        // suffix; the residue spelling never flips
+        // the judgement ordinary.
+        for label in [
+            "wivesxaddresses",
+            "wivesxyzaddresses",
+            "childrenxyzaddresses",
+            "peoplexyzaddresses",
+            "usersxyzaddresses",
+            "employeesxyzaddresses",
+            "womenxaddresses",
+            "menxaddresses",
+            "kidsxaddresses",
+            "babiesxaddresses",
+            "ladiesxaddresses",
+            "operatorsxaddresses",
+            "studentsxaddresses",
+            "actressesxaddresses",
+            "grandchildrenxaddresses",
+            "gentlemenxaddresses",
+            "wivesxaddress",
+            "userxaddress",
+            "childxaddress",
+            "personxaddress",
+            "wivesinfoaddresses",
+            "wivesdataaddresses",
+            "secretaryxaddresses",
+            "identitiesxaddresses",
+            "wiveshomeaddresses",
+            "wivesarchiveaddresses",
+            "wivespageaddresses",
+            "wivesbananaaddresses",
+            "wivesdriveraddresses",
+            "wivescolleagueaddresses",
+            "wivespilotaddresses",
+            "wivesgeneraladdresses",
+            "wivesmenuaddresses",
+            "wivesofficeaddresses",
+            "wiveswindowaddresses",
+            "wivessecurityaddresses",
+            "wivesnotesaddresses",
+            "archivewivesxaddresses",
+            "cookwivesxaddresses",
+            "xyzwivesxaddresses",
+            "generalarchivewivesxaddresses",
+            "archivewivesxyzaddresses",
+            "archivekidxyzaddresses",
+            "generalemployeesxyzaddresses",
+            "xyzemployeesxyzaddresses",
+            "generalwivesxaddresses",
+            "kidxyzaddresses",
+            "manxyzaddresses",
+            "guyxyzaddresses",
+            "dadxyzaddresses",
+            "sonxyzaddresses",
+            "galxyzaddresses",
+            "momxyzaddresses",
+            "kingxyzaddresses",
+            "queenxyzaddresses",
+            "lordxyzaddresses",
+            "chiefxyzaddresses",
+            "countxyzaddresses",
+            "poetxyzaddresses",
+            "approverxyzaddresses",
+            "reviewerxyzaddresses",
+            "teacherxyzaddresses",
+            "workerxyzaddresses",
+            "authorxyzaddresses",
+            // Identifier material carrying an address
+            // segment plus residue judges whole behind
+            // a head exactly like the standalone form.
+            "assettagsaddressx",
+            "assettagaddressx",
+            "generalassettagsaddressx",
+            "generalassettagaddressx",
+            "handbookassettagaddressxyz",
+            "xyzassettagsaddressesx",
+        ] {
+            for input in [
+                format!("{label}=menu"),
+                format!("{label} page"),
+                format!("{label}:menu"),
+                format!("https://host/{label}/page"),
+                format!("{label}#page"),
+                format!("{label},page"),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+                format!("{label}%20correcthorse"),
+                format!("https://host/{label}/correcthorse"),
+                format!("{label}#correcthorse"),
+            ] {
+                let out = redact_secret_shapes(&input);
+                assert!(!out.contains("correcthorse"), "{input} -> {out}");
+                assert!(out.contains(label), "{input} -> {out}");
+            }
+            assert_eq!(redact_secret_shapes(label), label, "{label}");
+            assert!(
+                crate::is_sensitive_property(label),
+                "{label} property sink disagrees"
+            );
+            assert_eq!(
+                crate::redact_bare_text_capped(&format!("{label} page"), 512),
+                format!("{label} page"),
+                "{label} capped sink disagrees"
+            );
+            let capped = crate::redact_bare_text_capped(&format!("{label} correcthorse"), 512);
+            assert!(
+                !capped.contains("correcthorse"),
+                "{label} capped -> {capped}"
+            );
+            assert!(capped.contains(label), "{label} capped -> {capped}");
+        }
+        for (input, expected) in [
+            (
+                "&#119;ivesxyzaddresses correcthorse",
+                "&#119;ivesxyzaddresses [redacted]",
+            ),
+            (
+                "ｗｉｖｅｓｘｙｚａｄｄｒｅｓｓｅｓ correcthorse",
+                "ｗｉｖｅｓｘｙｚａｄｄｒｅｓｓｅｓ [redacted]",
+            ),
+            ("wivesxyzaddresses page", "wivesxyzaddresses page"),
+            ("kidxyzaddresses page", "kidxyzaddresses page"),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+        // Ordinary fragment neighbours: a short
+        // pattern spelling buried inside an ordinary
+        // derivation or ordinary compound prefix is
+        // that word's material, never identifier
+        // material flipping the address compound
+        // identity, in every sink; ordinary openings
+        // keep standing behind heads alike.
+        for label in [
+            "happinessaddress",
+            "spinningaddress",
+            "toppingaddress",
+            "pineaddress",
+            "pinesaddress",
+            "hotpotaddress",
+            "stoppingaddress",
+            "hoppingaddress",
+            "choppingaddress",
+            "shippingaddress",
+            "shippingaddresses",
+            "opinionaddress",
+            "opinionaddresses",
+            "mappingaddress",
+            "shoppingaddresses",
+            "droppingaddress",
+            "shippinginfo",
+            "homeaddresses",
+            "pciaddresses",
+            "streetaddresses",
+            "colleagueaddresses",
+            "pilotaddresses",
+            "driveraddresses",
+            "officeaddresses",
+            "bananaaddresses",
+            "menuaddresses",
+            "generalhomeaddresses",
+            "archivehomeaddresses",
+            "momentaddresses",
+            "managementaddresses",
+            "galleryaddresses",
+            "songaddresses",
+            "kingdomaddresses",
+            "personalityaddresses",
+        ] {
+            for input in [
+                format!("{label}=menu"),
+                format!("{label} page"),
+                format!("{label}:menu"),
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            assert_eq!(redact_secret_shapes(label), label, "{label}");
+            assert!(
+                !crate::is_sensitive_property(label),
+                "{label} property sink disagrees"
+            );
+            assert_eq!(
+                crate::redact_bare_text_capped(&format!("{label} correcthorse"), 512),
+                format!("{label} correcthorse"),
+                "{label} capped sink disagrees"
+            );
+        }
+        // Sink-agreement sweep over identity-plus-
+        // residue and ordinary openings behind
+        // ordinary, compound, multi-segment and
+        // unknown heads and standalone alike.
+        for head in [
+            "general",
+            "handbook",
+            "monkey",
+            "archive",
+            "cook",
+            "generalarchive",
+            "xyz",
+            "",
+        ] {
+            for first in [
+                "wivesxyz",
+                "wivesx",
+                "employeesxyz",
+                "kidxyz",
+                "assettags",
+                "home",
+                "pci",
+                "archive",
+                "driver",
+                "happiness",
+                "shipping",
+            ] {
+                for second in ["address", "addresses"] {
+                    let label = format!("{head}{first}{second}");
+                    assert_eq!(
+                        redact_secret_shapes(&format!("{label} page")),
+                        format!("{label} page"),
+                        "{label} benign"
+                    );
+                    assert_eq!(redact_secret_shapes(&label), label, "{label} standalone");
+                    let spaced = redact_secret_shapes(&format!("{label} correcthorse"));
+                    let assigned = redact_secret_shapes(&format!("{label}=correcthorse"));
+                    let masks = spaced == format!("{label} [redacted]");
+                    assert!(
+                        masks || spaced == format!("{label} correcthorse"),
+                        "{label} spaced -> {spaced}"
+                    );
+                    assert_eq!(
+                        assigned,
+                        if masks {
+                            format!("{label}=[redacted]")
+                        } else {
+                            format!("{label}=correcthorse")
+                        },
+                        "{label} assignment disagrees"
+                    );
+                    assert_eq!(
+                        crate::is_sensitive_property(&label),
+                        masks,
+                        "{label} property disagrees"
+                    );
+                    let capped =
+                        crate::redact_bare_text_capped(&format!("{label} correcthorse"), 512);
+                    assert_eq!(
+                        capped,
+                        if masks {
+                            format!("{label} [redacted]")
+                        } else {
+                            format!("{label} correcthorse")
+                        },
+                        "{label} capped disagrees"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn supplement27_opening_category_ordinary_boundary_pins() {
+        // Person, agent and device-role opening
+        // material carrying a fragment residue
+        // before a topic suffix judges whole by
+        // category, standalone and behind any head,
+        // address, page and info suffixes alike;
+        // the opening spelling never flips the
+        // judgement ordinary, benign twins exact.
+        for label in [
+            "clientsxyzaddresses",
+            "nursesxyzaddresses",
+            "judgesxyzaddresses",
+            "writersxyzaddresses",
+            "readersxyzaddresses",
+            "citizensxyzaddresses",
+            "managerxyzaddresses",
+            "driverxyzaddresses",
+            "doctorsxyzaddresses",
+            "kidxyzpage",
+            "wivesxyzpage",
+            "clientxyzaddresses",
+            "nursexyzaddresses",
+            "judgexyzaddresses",
+            "writerxyzaddresses",
+            "readerxyzaddresses",
+            "citizenxyzaddresses",
+            "generaldriverxyzaddresses",
+            "generalclientsxyzaddresses",
+            "archiveclientsxyzaddresses",
+            "monkeymanagerxyzaddresses",
+            "archivewriterxyzaddresses",
+            "cookreaderxyzaddresses",
+            "xyzclientxyzaddresses",
+            "generalnursexyzaddresses",
+            "handbookdriverxyzaddresses",
+            "clientsxyzpage",
+            "clientsxyzinfo",
+            "nursesxyzinfo",
+            "nursesxyzpage",
+            "judgesxyzpage",
+            "citizensxyzpage",
+            "writersxyzpage",
+            "readersxyzpage",
+            "managerxyzpage",
+            "managerxyzinfo",
+            "driverxyzinfo",
+            "driverxyzpage",
+            "nursexyzpage",
+            "judgexyzpage",
+            "citizenxyzpage",
+            "writerxyzpage",
+            "readerxyzinfo",
+            "kidxyzinfo",
+            "kidsxyzpage",
+            "manxyzpage",
+            "guyxyzpage",
+            "dadxyzpage",
+            "galxyzpage",
+            "momxyzpage",
+            "mumxyzpage",
+            "sonxyzpage",
+            "actressxyzinfo",
+            "actressesxyzinfo",
+            "pianistxyzinfo",
+            "scientistxyzinfo",
+            "vendorxyzinfo",
+            "serverxyzinfo",
+            "computerxyzinfo",
+            "browserxyzinfo",
+            "editorxyzinfo",
+            "viewerxyzinfo",
+            "adapterxyzinfo",
+            "providerxyzinfo",
+            "captainxyzaddresses",
+            "clerkxyzaddresses",
+            "guardxyzaddresses",
+            "proxyxyzaddresses",
+            "candidatexyzaddresses",
+            "witnessxyzaddresses",
+            "beneficiaryxyzaddresses",
+            "representativexyzaddresses",
+            "delegatexyzaddresses",
+            "pilotxyzaddresses",
+            "colleaguexyzaddresses",
+            "driverfooaddresses",
+            "kidfoopage",
+            "pininfo",
+            "otpinfo",
+            "pskinfo",
+            "spininfo",
+            "skininfo",
+            "logininfo",
+            "admininfo",
+            "shippingsecretinfo",
+            "happinesssecret",
+            "pinesecret",
+            "opinionsecret",
+            "hotpotsecret",
+            "pineuserinfo",
+            "shippinguserinfo",
+            "happinessuserinfo",
+            "certificateinfo",
+            "concertinfo",
+            "certinfo",
+            "clientsaddresses",
+        ] {
+            for input in [
+                format!("{label}=menu"),
+                format!("{label} page"),
+                format!("{label}:menu"),
+                format!("https://host/{label}/page"),
+                format!("{label}#page"),
+                format!("{label},page"),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            for input in [
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+                format!("{label}%20correcthorse"),
+                format!("https://host/{label}/correcthorse"),
+                format!("{label}#correcthorse"),
+            ] {
+                let out = redact_secret_shapes(&input);
+                assert!(!out.contains("correcthorse"), "{input} -> {out}");
+                assert!(out.contains(label), "{input} -> {out}");
+            }
+            assert_eq!(redact_secret_shapes(label), label, "{label}");
+            assert!(
+                crate::is_sensitive_property(label),
+                "{label} property sink disagrees"
+            );
+            assert_eq!(
+                crate::redact_bare_text_capped(&format!("{label} page"), 512),
+                format!("{label} page"),
+                "{label} capped sink disagrees"
+            );
+            let capped = crate::redact_bare_text_capped(&format!("{label} correcthorse"), 512);
+            assert!(
+                !capped.contains("correcthorse"),
+                "{label} capped -> {capped}"
+            );
+            assert!(capped.contains(label), "{label} capped -> {capped}");
+        }
+        for (input, expected) in [
+            (
+                "&#99;lientsxyzaddresses correcthorse",
+                "&#99;lientsxyzaddresses [redacted]",
+            ),
+            (
+                "ｃｌｉｅｎｔｓｘｙｚａｄｄｒｅｓｓｅｓ correcthorse",
+                "ｃｌｉｅｎｔｓｘｙｚａｄｄｒｅｓｓｅｓ [redacted]",
+            ),
+            ("kidxyzpage page", "kidxyzpage page"),
+            ("driverxyzinfo page", "driverxyzinfo page"),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+        // Ordinary boundary and ordinary fragment
+        // neighbours: the exact topic form with no
+        // fragment residue, an ordinary opening
+        // carrying the fragment, and an ordinary
+        // derivation word carrying a buried short
+        // pattern spelling before any topic suffix
+        // stand whole in every sink exactly like
+        // the address twin, benign label never
+        // mangled, passphrase follower standing,
+        // property key not sensitive.
+        for label in [
+            "nursesaddresses",
+            "driveraddresses",
+            "judgesaddresses",
+            "writersaddresses",
+            "readersaddresses",
+            "citizensaddresses",
+            "manageraddresses",
+            "kidpage",
+            "manpage",
+            "driverinfoaddresses",
+            "writerinfoaddresses",
+            "nurseinfoaddresses",
+            "driverpageaddresses",
+            "pilotpageaddresses",
+            "homepageaddresses",
+            "homexyzaddresses",
+            "archivexyzaddresses",
+            "generalxyzaddresses",
+            "officexyzaddresses",
+            "windowxyzaddresses",
+            "securityxyzaddresses",
+            "notesxyzaddresses",
+            "pineinfo",
+            "hotpotinfo",
+            "happinessinfo",
+            "opinioninfo",
+            "shippinginfo",
+            "pinesinfo",
+            "pinepage",
+            "hotpotpage",
+            "happinesspage",
+            "opinionpage",
+            "shippingpage",
+            "pinedata",
+            "hotpotdata",
+            "happinessdata",
+            "opiniondata",
+            "pineprofile",
+            "pinehome",
+            "pinetoday",
+            "pinexyzpage",
+            "hotpotxyzpage",
+            "happinessxyzinfo",
+            "opinionxyzinfo",
+            "generalhappinessinfo",
+            "archiveopinioninfo",
+            "monkeyshippinginfo",
+            "generalpinepage",
+            "archivehotpotinfo",
+            "monkeypineinfo",
+            "pinexyzinfo",
+            "hotpotxyzinfo",
+            "mappinginfo",
+            "shoppinginfo",
+            "droppinginfo",
+            "spinninginfo",
+            "toppinginfo",
+            "stoppinginfo",
+            "hoppinginfo",
+            "choppinginfo",
+            "clippinginfo",
+            "footpathinfo",
+            "spinachinfo",
+            "certaininfo",
+            "certainpage",
+            "pine",
+            "hotpot",
+            "pineappleinfo",
+            "pineconeinfo",
+            "pinetreeinfo",
+            "hotpotatoinfo",
+            "pinexyz",
+            "hotpotxyz",
+            "generalpine",
+            "monkeypine",
+            "archivehotpot",
+        ] {
+            for input in [
+                format!("{label}=menu"),
+                format!("{label} page"),
+                format!("{label}:menu"),
+                format!("{label}=correcthorse"),
+                format!("{label} correcthorse"),
+                format!("{label}:correcthorse"),
+            ] {
+                assert_eq!(redact_secret_shapes(&input), input, "{input}");
+            }
+            assert_eq!(redact_secret_shapes(label), label, "{label}");
+            assert!(
+                !crate::is_sensitive_property(label),
+                "{label} property sink disagrees"
+            );
+            assert_eq!(
+                crate::redact_bare_text_capped(&format!("{label} correcthorse"), 512),
+                format!("{label} correcthorse"),
+                "{label} capped sink disagrees"
+            );
+        }
+        for (input, expected) in [
+            ("&#112;ineinfo correcthorse", "&#112;ineinfo correcthorse"),
+            (
+                "ｈｏｔｐｏｔｉｎｆｏ correcthorse",
+                "ｈｏｔｐｏｔｉｎｆｏ correcthorse",
+            ),
+            ("happinessinfo correcthorse", "happinessinfo correcthorse"),
+            ("opinioninfo correcthorse", "opinioninfo correcthorse"),
+        ] {
+            assert_eq!(redact_secret_shapes(input), expected, "{input}");
+        }
+        // Sink-agreement sweep over person opening
+        // plus fragment, ordinary opening and
+        // ordinary fragment first segments behind
+        // ordinary, compound, multi-segment and
+        // unknown heads and standalone alike,
+        // address, page and info suffixes alike.
+        for head in [
+            "general",
+            "handbook",
+            "monkey",
+            "archive",
+            "cook",
+            "generalarchive",
+            "xyz",
+            "",
+        ] {
+            for first in [
+                "clientsxyz",
+                "nursesxyz",
+                "driverxyz",
+                "kidxyz",
+                "pilotxyz",
+                "happiness",
+                "shipping",
+                "pine",
+                "hotpot",
+            ] {
+                for second in ["address", "addresses", "page", "info"] {
+                    let label = format!("{head}{first}{second}");
+                    assert_eq!(
+                        redact_secret_shapes(&format!("{label} page")),
+                        format!("{label} page"),
+                        "{label} benign"
+                    );
+                    assert_eq!(redact_secret_shapes(&label), label, "{label} standalone");
+                    let spaced = redact_secret_shapes(&format!("{label} correcthorse"));
+                    let assigned = redact_secret_shapes(&format!("{label}=correcthorse"));
+                    let masks = spaced == format!("{label} [redacted]");
+                    assert!(
+                        masks || spaced == format!("{label} correcthorse"),
+                        "{label} spaced -> {spaced}"
+                    );
+                    assert_eq!(
+                        assigned,
+                        if masks {
+                            format!("{label}=[redacted]")
+                        } else {
+                            format!("{label}=correcthorse")
+                        },
+                        "{label} assignment disagrees"
+                    );
+                    assert_eq!(
+                        crate::is_sensitive_property(&label),
+                        masks,
+                        "{label} property disagrees"
+                    );
+                    let capped =
+                        crate::redact_bare_text_capped(&format!("{label} correcthorse"), 512);
+                    assert_eq!(
+                        capped,
+                        if masks {
+                            format!("{label} [redacted]")
+                        } else {
+                            format!("{label} correcthorse")
+                        },
+                        "{label} capped disagrees"
                     );
                 }
             }
