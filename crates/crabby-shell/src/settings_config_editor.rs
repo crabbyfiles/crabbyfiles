@@ -445,7 +445,11 @@ fn decode_unit(s: &str) -> Option<(char, usize)> {
             Some((char::from(v), 3))
         }
         b'&' => {
-            let end = s[..s.len().min(12)].find(';')?;
+            let mut window_end = s.len().min(12);
+            while window_end > 0 && !s.is_char_boundary(window_end) {
+                window_end -= 1;
+            }
+            let end = s[..window_end].find(';')?;
             let body = &s[1..end];
             let c = if let Some(hex) = body.strip_prefix("#x").or(body.strip_prefix("#X")) {
                 char::from_u32(u32::from_str_radix(hex, 16).ok()?)?
@@ -532,7 +536,11 @@ fn judged_units(text: &str, max_units: usize) -> Vec<(char, usize, usize)> {
             // text after it may re-form an encoded unit.
             let mut probe = String::new();
             probe.push(c);
-            probe.push_str(&rest[used..rest.len().min(used + 12)]);
+            let mut probe_end = rest.len().min(used + 12);
+            while probe_end > used && !rest.is_char_boundary(probe_end) {
+                probe_end -= 1;
+            }
+            probe.push_str(&rest[used..probe_end]);
             if matches!(c, '%' | '&' | '\\') {
                 if let Some((c2, used2)) = decode_unit(&probe) {
                     let extra = used2.saturating_sub(c.len_utf8());
@@ -4995,6 +5003,26 @@ mod bundle_hardening_tests {
         ]);
         assert_eq!(argv.display(), "--password, [redacted], --theme, dark");
         assert!(!format!("{argv:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn multibyte_entity_windows_do_not_panic() {
+        let entity_flood = format!("&{}", "é".repeat(10));
+        assert_eq!(decode_unit(&entity_flood), None);
+        assert_eq!(
+            ConfigValue::Str(entity_flood.clone()).display(),
+            entity_flood
+        );
+        assert!(!format!("{:?}", ConfigValue::Str(entity_flood.clone())).is_empty());
+        assert!(!is_protected(&entity_flood));
+        assert!(!is_reserved(&entity_flood));
+        assert!(!is_credential_key(&entity_flood));
+
+        let mixed_width = format!("%70é{}", "€".repeat(10));
+        let units = judged_units(&mixed_width, 32);
+        assert_eq!(units.first().map(|unit| unit.0), Some('p'));
+        assert_eq!(ConfigValue::Str(mixed_width.clone()).display(), mixed_width);
+        assert!(!is_credential_key(&mixed_width));
     }
 
     #[test]
