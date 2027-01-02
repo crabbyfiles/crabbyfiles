@@ -1086,3 +1086,224 @@ mod proof24_tests {
         );
     }
 }
+
+/// Counts-only digest of a report, computed over a bounded
+/// prefix of each device list. Device names, vendors, driver
+/// versions, and OS strings are never copied into the digest,
+/// so it is safe to log or announce for a forged report.
+/// `truncated` says a list held more entries than the model
+/// caps allow and only the capped prefix was inspected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiagBoundedDigest {
+    pub adapters: usize,
+    pub sound_devices: usize,
+    pub input_devices: usize,
+    pub scanned_adapters: usize,
+    pub scanned_sound_devices: usize,
+    pub scanned_input_devices: usize,
+    pub truncated: bool,
+    pub adapters_missing_driver: usize,
+    pub adapters_unknown_feature_level: usize,
+    pub adapters_without_outputs: usize,
+    pub sound_devices_missing_driver: usize,
+    pub input_devices_unnamed: usize,
+    /// Sum over scanned adapters only, each clamped to
+    /// `MAX_VRAM_MB` and added saturatingly.
+    pub scanned_vram_mb: u32,
+}
+
+impl DiagBoundedDigest {
+    /// Fixed-label, counts-only announcement. No device or
+    /// driver string from the report can appear in it.
+    pub fn announcement(&self) -> String {
+        format!(
+            "Graphics diagnostics: {} display adapters, {} sound devices, \
+             {} input devices; {} adapters missing a driver, {} with an \
+             unknown feature level, {} without outputs.",
+            self.adapters,
+            self.sound_devices,
+            self.input_devices,
+            self.adapters_missing_driver,
+            self.adapters_unknown_feature_level,
+            self.adapters_without_outputs,
+        )
+    }
+
+    fn flagged(&self) -> usize {
+        self.adapters_missing_driver
+            .saturating_add(self.adapters_unknown_feature_level)
+            .saturating_add(self.adapters_without_outputs)
+            .saturating_add(self.sound_devices_missing_driver)
+            .saturating_add(self.input_devices_unnamed)
+    }
+}
+
+/// Signed count changes between two reports, derived from
+/// their bounded digests. Counts only: no names or versions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiagChangeCounts {
+    pub adapter_delta: i64,
+    pub sound_device_delta: i64,
+    pub input_device_delta: i64,
+    pub scanned_vram_mb_delta: i64,
+    pub flagged_delta: i64,
+}
+
+impl DiagChangeCounts {
+    pub fn is_unchanged(&self) -> bool {
+        *self == DiagChangeCounts::default()
+    }
+}
+
+fn count_delta(before: usize, after: usize) -> i64 {
+    let before = i64::try_from(before).unwrap_or(i64::MAX);
+    let after = i64::try_from(after).unwrap_or(i64::MAX);
+    after.saturating_sub(before)
+}
+
+impl GraphicsDiagReport {
+    /// Bounded digest: at most `MAX_ADAPTERS`,
+    /// `MAX_SOUND_DEVICES`, and `MAX_INPUT_DEVICES` entries
+    /// are inspected, however long the forged lists are.
+    pub fn bounded_digest(&self) -> DiagBoundedDigest {
+        let mut digest = DiagBoundedDigest {
+            adapters: self.adapters.len(),
+            sound_devices: self.sound_devices.len(),
+            input_devices: self.input_devices.len(),
+            truncated: self.adapters.len() > MAX_ADAPTERS
+                || self.sound_devices.len() > MAX_SOUND_DEVICES
+                || self.input_devices.len() > MAX_INPUT_DEVICES,
+            ..DiagBoundedDigest::default()
+        };
+        for adapter in self.adapters.iter().take(MAX_ADAPTERS) {
+            digest.scanned_adapters += 1;
+            if driver_missing(&adapter.driver_version) {
+                digest.adapters_missing_driver += 1;
+            }
+            if adapter.feature_level == FeatureLevel::Unknown {
+                digest.adapters_unknown_feature_level += 1;
+            }
+            if adapter.outputs == 0 {
+                digest.adapters_without_outputs += 1;
+            }
+            digest.scanned_vram_mb = digest
+                .scanned_vram_mb
+                .saturating_add(adapter.vram_mb.min(MAX_VRAM_MB));
+        }
+        for device in self.sound_devices.iter().take(MAX_SOUND_DEVICES) {
+            digest.scanned_sound_devices += 1;
+            if driver_missing(&device.driver_version) {
+                digest.sound_devices_missing_driver += 1;
+            }
+        }
+        for device in self.input_devices.iter().take(MAX_INPUT_DEVICES) {
+            digest.scanned_input_devices += 1;
+            if device.name.trim().is_empty() {
+                digest.input_devices_unnamed += 1;
+            }
+        }
+        digest
+    }
+
+    /// Count changes from `self` to `other`, via the bounded
+    /// digest of each report. Deterministic and total for
+    /// empty or oversized forged reports.
+    pub fn change_counts(&self, other: &GraphicsDiagReport) -> DiagChangeCounts {
+        let before = self.bounded_digest();
+        let after = other.bounded_digest();
+        DiagChangeCounts {
+            adapter_delta: count_delta(before.adapters, after.adapters),
+            sound_device_delta: count_delta(before.sound_devices, after.sound_devices),
+            input_device_delta: count_delta(before.input_devices, after.input_devices),
+            scanned_vram_mb_delta: i64::from(after.scanned_vram_mb)
+                .saturating_sub(i64::from(before.scanned_vram_mb)),
+            flagged_delta: count_delta(before.flagged(), after.flagged()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::*;
+
+    fn forged_adapter(name: &str) -> DisplayAdapter {
+        DisplayAdapter {
+            name: name.into(),
+            driver_version: String::new(),
+            vram_mb: u32::MAX,
+            ..DisplayAdapter::default()
+        }
+    }
+
+    #[test]
+    fn bounded_digest_empty_and_counts_only() {
+        let empty = GraphicsDiagReport::default().bounded_digest();
+        assert_eq!(empty, DiagBoundedDigest::default());
+        assert!(empty.announcement().contains("0 display adapters"));
+
+        let mut report = GraphicsDiagReport::default();
+        report
+            .adapters
+            .push(forged_adapter("secret-adapter-name-xyz"));
+        report.sound_devices.push(SoundDevice {
+            name: "secret-sound-name-xyz".into(),
+            driver_version: "unknown".into(),
+        });
+        report.input_devices.push(InputDevice {
+            name: "  ".into(),
+            kind: InputKind::Keyboard,
+        });
+        let digest = report.bounded_digest();
+        assert_eq!(digest.adapters_missing_driver, 1);
+        assert_eq!(digest.adapters_unknown_feature_level, 1);
+        assert_eq!(digest.adapters_without_outputs, 1);
+        assert_eq!(digest.sound_devices_missing_driver, 1);
+        assert_eq!(digest.input_devices_unnamed, 1);
+        assert_eq!(digest.scanned_vram_mb, MAX_VRAM_MB);
+        assert!(!digest.announcement().contains("secret"));
+        assert!(!format!("{digest:?}").contains("secret"));
+    }
+
+    #[test]
+    fn bounded_digest_caps_oversized_duplicate_lists() {
+        let mut report = GraphicsDiagReport::default();
+        for _ in 0..(MAX_ADAPTERS + 5) {
+            report.adapters.push(forged_adapter("duplicate"));
+        }
+        for _ in 0..(MAX_INPUT_DEVICES + 3) {
+            report.input_devices.push(InputDevice::default());
+        }
+        let digest = report.bounded_digest();
+        assert_eq!(digest.adapters, MAX_ADAPTERS + 5);
+        assert_eq!(digest.scanned_adapters, MAX_ADAPTERS);
+        assert_eq!(digest.scanned_input_devices, MAX_INPUT_DEVICES);
+        assert!(digest.truncated);
+        assert_eq!(digest.adapters_missing_driver, MAX_ADAPTERS);
+        assert_eq!(
+            digest.scanned_vram_mb,
+            MAX_VRAM_MB.saturating_mul(MAX_ADAPTERS as u32)
+        );
+    }
+
+    #[test]
+    fn change_counts_deltas_and_unchanged() {
+        let before = GraphicsDiagReport::default();
+        assert!(before.change_counts(&before).is_unchanged());
+
+        let mut after = GraphicsDiagReport::default();
+        after.adapters.push(DisplayAdapter {
+            name: "GPU".into(),
+            vendor: "Vendor".into(),
+            driver_version: "1.0".into(),
+            driver_date: "2026-11-02".into(),
+            vram_mb: 4096,
+            feature_level: FeatureLevel::D3d12,
+            outputs: 2,
+        });
+        let change = before.change_counts(&after);
+        assert_eq!(change.adapter_delta, 1);
+        assert_eq!(change.scanned_vram_mb_delta, 4096);
+        assert_eq!(change.flagged_delta, 0);
+        assert_eq!(after.change_counts(&before).adapter_delta, -1);
+    }
+}
