@@ -600,8 +600,8 @@ pub use open_with::{
     type_info_for_extension, AskReason, AssociationOverride, AssociationStore, FileIdentification,
     HandlerApp, HandlerRankReason, HandlerSource, IdentificationVerdict, LaunchError, LaunchPlan,
     MimeApps, NameIdentification, OpenDecision, OpenWarning, RankedHandler, RecentHandler,
-    SniffedType, TypeCategory, TypeInfo, MAX_ASSOCIATIONS, MAX_HANDLERS, MAX_RECENT_PER_TYPE,
-    MAX_SNIFF_BYTES,
+    SniffedType, TypeCategory, TypeInfo, MAX_ASSOCIATIONS, MAX_ASSOCIATION_LINES, MAX_HANDLERS,
+    MAX_HANDLER_FIELD_BYTES, MAX_RECENTS, MAX_RECENT_PER_TYPE, MAX_SNIFF_BYTES,
 };
 
 pub use path_input::{

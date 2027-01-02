@@ -11596,6 +11596,22 @@ pub enum AddOutcome {
 }
 
 pub const MAX_ENTRY_BYTES: usize = 256 * 1024;
+/// Latest plausible creation time for a clipboard entry:
+/// 2100-01-01 UTC. A store or import carrying a larger
+/// timestamp (hand-edited or corrupt, up to `i64::MAX`)
+/// would otherwise sort first forever and never expire,
+/// because retention deliberately keeps future-dated
+/// entries. Timestamps are clamped to this bound, never
+/// dropped with the entry; the persistence loader clamps
+/// further, to load time plus a clock-skew allowance.
+/// Old timestamps are left alone: they expire in the safe
+/// direction, and callers may run on synthetic clocks.
+pub const MAX_CREATED_UNIX: i64 = 4_102_444_800;
+
+/// Clamp a creation timestamp to the plausible bound.
+pub fn clamp_created_unix(created_unix: i64) -> i64 {
+    created_unix.min(MAX_CREATED_UNIX)
+}
 pub const DEFAULT_CAP: usize = 200;
 /// Default ceiling on the total text bytes held by
 /// *unpinned* entries. The count cap alone allows
@@ -11681,7 +11697,7 @@ impl History {
         }
         if let Some(pos) = self.entries.iter().position(|e| e.text == text) {
             let mut entry = self.entries.remove(pos);
-            entry.created_unix = now_unix;
+            entry.created_unix = clamp_created_unix(now_unix);
             entry.source = source;
             // A hand-built copy may carry a cleared flag or a
             // wrong kind; re-copying must not resurrect it
@@ -11710,7 +11726,7 @@ impl History {
                 text: text.to_string(),
                 kind: classify(text),
                 pinned: false,
-                created_unix: now_unix,
+                created_unix: clamp_created_unix(now_unix),
                 source,
                 sensitive: looks_sensitive(text),
                 copy_count: 0,
@@ -11728,6 +11744,7 @@ impl History {
     /// keeps a hand-edited or corrupt store from breaking the
     /// id/text uniqueness the rest of the model relies on.
     pub fn insert_entry(&mut self, mut entry: Entry) {
+        entry.created_unix = clamp_created_unix(entry.created_unix);
         // Never trust a stored flag: re-detect so a hand-edited
         // or legacy store cannot smuggle a secret in unmasked.
         entry.sensitive = entry.sensitive || looks_sensitive(&entry.text);
@@ -11763,6 +11780,7 @@ impl History {
             .into_iter()
             .filter(|e| e.id != 0 && !e.text.trim().is_empty() && e.text.len() <= MAX_ENTRY_BYTES)
             .map(|mut e| {
+                e.created_unix = clamp_created_unix(e.created_unix);
                 e.sensitive = e.sensitive || looks_sensitive(&e.text);
                 e.kind = classify(&e.text);
                 e
@@ -13214,5 +13232,31 @@ mod proof_tests {
         ] {
             assert!(looks_sensitive(text), "secret visible: {text}");
         }
+    }
+
+    #[test]
+    fn implausible_future_timestamps_are_clamped_not_kept() {
+        let mut h = History::default();
+        // add() with an absurd clock clamps to the bound.
+        let id = match h.add("future note", Source::Manual, i64::MAX) {
+            AddOutcome::Added(id) => id,
+            other => panic!("expected Added, got {other:?}"),
+        };
+        assert_eq!(h.get(id).unwrap().created_unix, MAX_CREATED_UNIX);
+        // insert/load clamp too; ordinary and synthetic
+        // small timestamps pass through unchanged.
+        let mut entry = h.get(id).unwrap().clone();
+        entry.id = 900;
+        entry.text = "loaded note".into();
+        entry.created_unix = i64::MAX;
+        h.insert_entry(entry);
+        assert_eq!(h.get(900).unwrap().created_unix, MAX_CREATED_UNIX);
+        let mut small = h.get(id).unwrap().clone();
+        small.id = 901;
+        small.text = "synthetic clock note".into();
+        small.created_unix = 42;
+        h.load_entries(vec![small]);
+        assert_eq!(h.get(901).unwrap().created_unix, 42);
+        assert_eq!(clamp_created_unix(1_700_000_000), 1_700_000_000);
     }
 }

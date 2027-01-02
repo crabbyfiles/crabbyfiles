@@ -76,6 +76,21 @@ pub const MAX_HANDLERS: usize = 512;
 pub const MAX_RECENT_PER_TYPE: usize = 8;
 /// Cap on overrides / always-ask entries kept in the store.
 pub const MAX_ASSOCIATIONS: usize = 1024;
+/// Cap on recent-handler records kept across all types.
+/// The per-type cap alone lets a store (or a long session
+/// opening many types) grow recents without bound.
+pub const MAX_RECENTS: usize = 1024;
+/// Longest handler id / name / Exec field kept in the
+/// store. Real desktop entries are far shorter; anything
+/// longer is a corrupt or hostile sidecar, and keeping it
+/// would let one line dominate every save.
+pub const MAX_HANDLER_FIELD_BYTES: usize = 8192;
+/// Lines examined by [`AssociationStore::parse`]. The file
+/// load is byte-bounded, but `parse` is public: a caller
+/// handing it an unbounded string must not turn it into an
+/// unbounded scan. Valid stores hold at most
+/// `2 * MAX_ASSOCIATIONS + MAX_RECENTS` records.
+pub const MAX_ASSOCIATION_LINES: usize = 65_536;
 
 // ---------------------------------------------------------------------------
 // Type registry
@@ -2283,6 +2298,72 @@ fn override_key_ext(ext: &str) -> String {
     format!("ext:{}", normalize_extension(ext))
 }
 
+/// A structurally valid MIME type: one `/`, non-empty
+/// token sides, bounded length. Input is expected already
+/// lower-cased by [`override_key_mime`]; upper-case here
+/// means a hand-forged key that lookups would never match.
+fn valid_mime(mime: &str) -> bool {
+    if mime.is_empty() || mime.len() > 255 {
+        return false;
+    }
+    let Some((top, sub)) = mime.split_once('/') else {
+        return false;
+    };
+    let token = |part: &str| {
+        !part.is_empty()
+            && part.bytes().all(|b| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(
+                        b,
+                        b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
+                    )
+            })
+    };
+    token(top) && token(sub) && !sub.contains('/')
+}
+
+/// A store key: a valid MIME type or `ext:<extension>`
+/// with a bounded, separator-free extension (compound
+/// extensions such as `tar.gz` keep their inner dot).
+fn valid_override_key(key: &str) -> bool {
+    match key.strip_prefix("ext:") {
+        Some(ext) => {
+            !ext.is_empty()
+                && ext.len() <= 64
+                && !ext.starts_with('.')
+                && !ext.ends_with('.')
+                && ext.bytes().all(|b| {
+                    b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || matches!(b, b'.' | b'_' | b'-' | b'+')
+                })
+        }
+        None => valid_mime(key),
+    }
+}
+
+/// One stored handler field: non-empty once trimmed,
+/// bounded, and free of control characters (a newline in
+/// an Exec template is never legitimate and would break
+/// the line-based sidecar's one-record-per-line shape
+/// even though quoting escapes it). Tabs are allowed in
+/// Exec templates only, matching desktop-file practice.
+fn valid_handler_field(value: &str, allow_tab: bool) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= MAX_HANDLER_FIELD_BYTES
+        && value
+            .chars()
+            .all(|c| !c.is_control() || (allow_tab && c == '\t'))
+}
+
+fn valid_override(o: &AssociationOverride) -> bool {
+    valid_override_key(&o.key)
+        && valid_handler_field(&o.handler_id, false)
+        && valid_handler_field(&o.handler_name, false)
+        && valid_handler_field(&o.exec, true)
+}
+
 impl AssociationStore {
     pub fn new() -> Self {
         Self::default()
@@ -2301,14 +2382,22 @@ impl AssociationStore {
     }
 
     fn set_override(&mut self, key: String, handler: &HandlerApp) {
-        self.overrides.retain(|o| o.key != key);
-        self.overrides.push(AssociationOverride {
-            key,
+        // Refuse records the sidecar could not read back:
+        // an invalid key never matches a lookup, and an
+        // empty/oversized/control-bearing Exec would only
+        // surface later as a broken launch.
+        let candidate = AssociationOverride {
+            key: key.clone(),
             handler_id: handler.id.clone(),
             handler_name: handler.name.clone(),
             exec: handler.exec.clone(),
             terminal: handler.terminal,
-        });
+        };
+        if !valid_override(&candidate) {
+            return;
+        }
+        self.overrides.retain(|o| o.key != key);
+        self.overrides.push(candidate);
         while self.overrides.len() > MAX_ASSOCIATIONS {
             self.overrides.remove(0);
         }
@@ -2344,6 +2433,9 @@ impl AssociationStore {
 
     pub fn set_always_ask(&mut self, mime: &str, ask: bool) {
         let key = override_key_mime(mime);
+        if !valid_mime(&key) {
+            return;
+        }
         if ask {
             if self.always_ask.len() < MAX_ASSOCIATIONS {
                 self.always_ask.insert(key);
@@ -2362,9 +2454,12 @@ impl AssociationStore {
 
     /// Record that the user opened `mime` with `handler_id`.
     pub fn record_use(&mut self, mime: &str, handler_id: &str) {
-        self.seq += 1;
         let mime = override_key_mime(mime);
         let handler_id = normalize_handler_id(handler_id);
+        if !valid_mime(&mime) || !valid_handler_field(&handler_id, false) {
+            return;
+        }
+        self.seq = self.seq.saturating_add(1);
         if let Some(record) = self
             .recents
             .iter_mut()
@@ -2397,6 +2492,16 @@ impl AssociationStore {
             self.recents
                 .retain(|r| r.mime != mime || keep.contains(&r.handler_id));
         }
+        // Global bound: evict the weakest records (fewest
+        // uses, then oldest) across all types. The record
+        // just written carries the newest sequence, so it
+        // survives any tie.
+        if self.recents.len() > MAX_RECENTS {
+            let mut ranked: Vec<RecentHandler> = self.recents.clone();
+            ranked.sort_by_key(|r| std::cmp::Reverse((r.uses, r.last_seq)));
+            ranked.truncate(MAX_RECENTS);
+            self.recents = ranked;
+        }
     }
 
     /// Recent handler ids for a type, frecency order (uses,
@@ -2410,8 +2515,17 @@ impl AssociationStore {
     }
 
     pub fn serialize(&self) -> String {
+        // Only records `parse` would read back are written:
+        // the fields are public, and a forged store must not
+        // serialise into a sidecar that silently loses (or
+        // smuggles) records on reload.
         let mut out = String::from("# crabby-associations v1\n");
-        for o in &self.overrides {
+        for o in self
+            .overrides
+            .iter()
+            .filter(|o| valid_override(o))
+            .take(MAX_ASSOCIATIONS)
+        {
             out.push_str(&format!(
                 "override {} {} {} {} {}\n",
                 quote(&o.key),
@@ -2421,10 +2535,22 @@ impl AssociationStore {
                 u8::from(o.terminal)
             ));
         }
-        for mime in &self.always_ask {
+        for mime in self
+            .always_ask
+            .iter()
+            .filter(|mime| valid_mime(mime))
+            .take(MAX_ASSOCIATIONS)
+        {
             out.push_str(&format!("always-ask {}\n", quote(mime)));
         }
-        for r in &self.recents {
+        for r in self
+            .recents
+            .iter()
+            .filter(|r| {
+                valid_mime(&r.mime) && valid_handler_field(&r.handler_id, false) && r.uses > 0
+            })
+            .take(MAX_RECENTS)
+        {
             out.push_str(&format!(
                 "recent {} {} {} {}\n",
                 quote(&r.mime),
@@ -2441,7 +2567,7 @@ impl AssociationStore {
     /// corrupt store must never block opening files.
     pub fn parse(text: &str) -> AssociationStore {
         let mut store = AssociationStore::new();
-        for line in text.lines() {
+        for line in text.lines().take(MAX_ASSOCIATION_LINES) {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -2452,20 +2578,44 @@ impl AssociationStore {
             match verb {
                 "override" => {
                     let fields = split_quoted_fields(rest);
-                    if fields.len() == 5 && store.overrides.len() < MAX_ASSOCIATIONS {
-                        store.overrides.retain(|o| o.key != fields[0]);
-                        store.overrides.push(AssociationOverride {
-                            key: fields[0].clone(),
-                            handler_id: fields[1].clone(),
-                            handler_name: fields[2].clone(),
-                            exec: fields[3].clone(),
-                            terminal: fields[4] == "1",
-                        });
+                    if fields.len() == 5 {
+                        // Normalise the key the way lookups
+                        // do, so a hand-edited `Application/PDF`
+                        // or `ext:.LOG` still matches; refuse
+                        // records no lookup could ever reach
+                        // or whose Exec is empty/oversized/
+                        // control-bearing, and a terminal flag
+                        // that is neither 0 nor 1.
+                        let key = match fields[0].strip_prefix("ext:") {
+                            Some(ext) => override_key_ext(ext),
+                            None => override_key_mime(&fields[0]),
+                        };
+                        let terminal = match fields[4].as_str() {
+                            "1" => Some(true),
+                            "0" => Some(false),
+                            _ => None,
+                        };
+                        if let Some(terminal) = terminal {
+                            let candidate = AssociationOverride {
+                                key,
+                                handler_id: normalize_handler_id(&fields[1]),
+                                handler_name: fields[2].clone(),
+                                exec: fields[3].clone(),
+                                terminal,
+                            };
+                            if valid_override(&candidate) {
+                                store.overrides.retain(|o| o.key != candidate.key);
+                                if store.overrides.len() < MAX_ASSOCIATIONS {
+                                    store.overrides.push(candidate);
+                                }
+                            }
+                        }
                     }
                 }
                 "always-ask" => {
                     if let Some(mime) = unquote(rest.trim()) {
-                        if store.always_ask.len() < MAX_ASSOCIATIONS {
+                        let mime = override_key_mime(&mime);
+                        if valid_mime(&mime) && store.always_ask.len() < MAX_ASSOCIATIONS {
                             store.always_ask.insert(mime);
                         }
                     }
@@ -2476,12 +2626,32 @@ impl AssociationStore {
                         if let (Ok(uses), Ok(last_seq)) =
                             (fields[2].parse::<u32>(), fields[3].parse::<u64>())
                         {
-                            store.recents.push(RecentHandler {
-                                mime: fields[0].clone(),
-                                handler_id: fields[1].clone(),
-                                uses,
-                                last_seq,
-                            });
+                            let mime = override_key_mime(&fields[0]);
+                            let handler_id = normalize_handler_id(&fields[1]);
+                            if uses > 0
+                                && valid_mime(&mime)
+                                && valid_handler_field(&handler_id, false)
+                            {
+                                // Duplicate lines merge into
+                                // one record (uses add, newest
+                                // sequence wins) instead of
+                                // multiplying frecency rows.
+                                if let Some(record) = store
+                                    .recents
+                                    .iter_mut()
+                                    .find(|r| r.mime == mime && r.handler_id == handler_id)
+                                {
+                                    record.uses = record.uses.saturating_add(uses);
+                                    record.last_seq = record.last_seq.max(last_seq);
+                                } else if store.recents.len() < MAX_RECENTS {
+                                    store.recents.push(RecentHandler {
+                                        mime,
+                                        handler_id,
+                                        uses,
+                                        last_seq,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -2492,6 +2662,24 @@ impl AssociationStore {
                 }
                 _ => {}
             }
+        }
+        // Per-type frecency bound, as `record_use` enforces:
+        // a sidecar may carry more rows per type than the
+        // live store ever keeps.
+        let mut by_type: BTreeMap<String, Vec<RecentHandler>> = BTreeMap::new();
+        for record in std::mem::take(&mut store.recents) {
+            by_type.entry(record.mime.clone()).or_default().push(record);
+        }
+        for (_, mut records) in by_type {
+            records.sort_by_key(|r| std::cmp::Reverse((r.uses, r.last_seq)));
+            records.truncate(MAX_RECENT_PER_TYPE);
+            store.recents.extend(records);
+        }
+        // The sequence must cover every surviving record,
+        // or the next `record_use` would reuse a sequence
+        // number and corrupt frecency ordering.
+        if let Some(max_seq) = store.recents.iter().map(|r| r.last_seq).max() {
+            store.seq = store.seq.max(max_seq);
         }
         store
     }
@@ -2516,14 +2704,69 @@ impl AssociationStore {
     /// directory, so a crash mid-save cannot truncate the
     /// previous store. Creates parent directories.
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        fs::create_dir_all(&parent)?;
+        // Unique create-new temp beside the store (owner-
+        // only on Unix): a predictable temp name would let
+        // a pre-planted symlink redirect the write, and two
+        // savers would truncate each other's temp.
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "associations".to_string());
+        let mut created = None;
+        for attempt in 0..16u32 {
+            let tmp = parent.join(format!(".{file_name}.tmp-{}-{attempt}", std::process::id()));
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&tmp) {
+                Ok(file) => {
+                    created = Some((tmp, file));
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
             }
         }
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, self.serialize())?;
-        fs::rename(&tmp, path)
+        let Some((tmp, mut file)) = created else {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "association store temp name keeps colliding",
+            ));
+        };
+        let write_result = (|| -> io::Result<()> {
+            use io::Write;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(self.serialize().as_bytes())?;
+            file.sync_all()
+        })();
+        drop(file);
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+        if let Err(error) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+        // Best-effort directory fsync so the rename itself
+        // is durable; some filesystems refuse it.
+        if let Ok(dir) = fs::File::open(&parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
     }
 }
 
@@ -4043,5 +4286,125 @@ Exec=pdfview --new
             mimeapps_dirs_with(None, Some("relative/home"), Some("relative/xdg")),
             Vec::<PathBuf>::new()
         );
+    }
+
+    #[test]
+    fn association_parse_normalizes_validates_and_bounds() {
+        let text = concat!(
+            "# crabby-associations v1\n",
+            "override \"Application/PDF\" \"org.example.Pdf.desktop\" \"PDF Viewer\" \"pdfview %f\" 0\n",
+            "override \"ext:.LOG\" \"editor\" \"Editor\" \"editor %f\" 1\n",
+            // Invalid: empty Exec, bad terminal flag, bad key.
+            "override \"text/plain\" \"ed\" \"Ed\" \"\" 0\n",
+            "override \"image/png\" \"im\" \"Im\" \"im %f\" yes\n",
+            "override \"not a mime\" \"x\" \"X\" \"x %f\" 0\n",
+            "always-ask \"Application/X-MsDownload\"\n",
+            "always-ask \"bogus\"\n",
+            // Duplicate recents merge; zero-use and bad-mime drop.
+            "recent \"application/pdf\" \"org.example.Pdf\" 3 10\n",
+            "recent \"APPLICATION/PDF\" \"org.example.Pdf.desktop\" 2 12\n",
+            "recent \"application/pdf\" \"never\" 0 99\n",
+            "recent \"bogus\" \"x\" 5 99\n",
+            "seq 4\n",
+        );
+        let store = AssociationStore::parse(text);
+        assert_eq!(store.overrides.len(), 2);
+        assert_eq!(store.overrides[0].key, "application/pdf");
+        assert_eq!(store.overrides[0].handler_id, "org.example.Pdf");
+        assert_eq!(store.overrides[1].key, "ext:log");
+        assert!(store.overrides[1].terminal);
+        assert_eq!(store.always_ask.len(), 1);
+        assert!(store.always_ask.contains("application/x-msdownload"));
+        assert_eq!(store.recents.len(), 1);
+        assert_eq!(store.recents[0].uses, 5);
+        assert_eq!(store.recents[0].last_seq, 12);
+        // Round-trip is stable.
+        assert_eq!(AssociationStore::parse(&store.serialize()), store);
+    }
+
+    #[test]
+    fn association_recents_bounded_per_type_and_globally() {
+        // Per-type: 20 rows for one type keep the strongest 8.
+        let mut text = String::from("# crabby-associations v1\n");
+        for i in 0..20 {
+            text.push_str(&format!(
+                "recent \"text/plain\" \"h{i}\" {} {}\n",
+                i + 1,
+                i + 1
+            ));
+        }
+        let store = AssociationStore::parse(&text);
+        assert_eq!(store.recents.len(), MAX_RECENT_PER_TYPE);
+        assert_eq!(store.recent_handler_ids("text/plain")[0], "h19");
+        // Global: record_use across many types stays capped,
+        // and invalid records never enter.
+        let mut store = AssociationStore::new();
+        for i in 0..(MAX_RECENTS + 50) {
+            store.record_use(&format!("application/x-type-{i}"), "handler");
+        }
+        assert_eq!(store.recents.len(), MAX_RECENTS);
+        store.record_use("not a mime", "handler");
+        store.record_use("text/plain", "");
+        assert_eq!(store.recents.len(), MAX_RECENTS);
+        assert!(store.recent_handler_ids("text/plain").is_empty());
+    }
+
+    #[test]
+    fn association_setters_refuse_unreadable_records() {
+        let mut store = AssociationStore::new();
+        let good = handler("editor", "Editor", "editor %f", &["text/plain"]);
+        store.set_override_for_mime("Text/Plain", &good);
+        assert_eq!(store.overrides.len(), 1);
+        assert_eq!(store.overrides[0].key, "text/plain");
+        let broken = handler("bad", "Bad", "  ", &[]);
+        store.set_override_for_mime("image/png", &broken);
+        store.set_override_for_mime("bogus", &good);
+        store.set_override_for_extension("", &good);
+        assert_eq!(store.overrides.len(), 1);
+        store.set_always_ask("bogus", true);
+        assert!(store.always_ask.is_empty());
+        // A forged store serialises only readable records.
+        store.overrides.push(AssociationOverride {
+            key: "image/png".into(),
+            handler_id: "x".into(),
+            handler_name: "X".into(),
+            exec: "x %f\nrm -rf /".into(),
+            terminal: false,
+        });
+        let reparsed = AssociationStore::parse(&store.serialize());
+        assert_eq!(reparsed.overrides.len(), 1);
+        assert_eq!(reparsed.overrides[0].key, "text/plain");
+    }
+
+    #[test]
+    fn association_save_is_atomic_and_owner_only() {
+        let dir = std::env::temp_dir().join(format!("crabby-assoc-save-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join("associations");
+        let mut store = AssociationStore::new();
+        store.set_override_for_mime(
+            "application/pdf",
+            &handler("pdfview", "PDF Viewer", "pdfview %f", &[]),
+        );
+        store.record_use("application/pdf", "pdfview");
+        store.save_to(&path).unwrap();
+        assert_eq!(AssociationStore::load_from(&path), store);
+        // No temp residue beside the store.
+        let names: Vec<String> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["associations".to_string()]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Saving over an existing store replaces it.
+        store.clear_override_for_mime("application/pdf");
+        store.save_to(&path).unwrap();
+        assert!(AssociationStore::load_from(&path).overrides.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

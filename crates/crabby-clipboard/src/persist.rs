@@ -312,7 +312,10 @@ fn parse_entry(line: &str, version: u32) -> Option<Entry> {
     if id == 0 || id == u64::MAX {
         return None;
     }
-    let created_unix: i64 = parts.next()?.parse().ok()?;
+    // Clamp into the plausible window at parse time too,
+    // so the loaded history never carries a timestamp
+    // that sorts first forever and cannot expire.
+    let created_unix: i64 = crate::model::clamp_created_unix(parts.next()?.parse().ok()?);
     let pinned = match parts.next() {
         Some("1") => true,
         Some("0") => false,
@@ -442,6 +445,17 @@ where
             Some(entry) => entries.push(entry),
             None => skip(&mut report),
         }
+    }
+    // A store written under a badly skewed clock (or
+    // hand-edited) must not pin entries at the front of
+    // history forever: retention keeps future-dated
+    // entries, so clamp anything beyond a day of skew
+    // to load time plus that allowance. The entry and
+    // its content are kept; only the impossible
+    // timestamp is corrected.
+    let latest_plausible = crate::now_unix().saturating_add(86_400);
+    for entry in &mut entries {
+        entry.created_unix = entry.created_unix.min(latest_plausible);
     }
     let accepted = entries.len();
     report.duplicates_dropped = report.history.load_entries(entries);
@@ -904,6 +918,34 @@ mod tests {
 
     fn secret() -> String {
         ["ghp", "_1234567890abcdefghij"].concat()
+    }
+
+    #[test]
+    fn future_dated_store_entries_clamp_to_load_time() {
+        // i64::MAX and a year-2100 timestamp both clamp to
+        // load time + one day of skew; the entries survive.
+        let text = format!(
+            "{HEADER}\nentry 1 {} 0 0 manual far future\nentry 2 4102444800 0 0 manual year 2100\nentry 3 500 0 0 manual old note\n",
+            i64::MAX
+        );
+        let report = deserialize_history_with_report(&text).unwrap();
+        assert_eq!(report.history.entries.len(), 3);
+        let latest = crate::now_unix() + 86_400;
+        for entry in &report.history.entries {
+            assert!(
+                entry.created_unix <= latest,
+                "{} dated {} beyond {latest}",
+                entry.text,
+                entry.created_unix
+            );
+        }
+        let old = report
+            .history
+            .entries
+            .iter()
+            .find(|e| e.text == "old note")
+            .unwrap();
+        assert_eq!(old.created_unix, 500);
     }
 
     #[test]

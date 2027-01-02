@@ -272,9 +272,9 @@ pub use insights::{
     SourceStats, DEFAULT_SIMILARITY_THRESHOLD, MAX_ANALYSIS_ENTRIES,
 };
 pub use model::{
-    classify, demo_history, looks_sensitive, masked_preview, relative_time, AddOutcome, Entry,
-    EntryKind, History, HistoryStats, RetentionPolicy, Source, DEFAULT_BYTE_BUDGET,
-    MAX_ENTRY_BYTES,
+    clamp_created_unix, classify, demo_history, looks_sensitive, masked_preview, relative_time,
+    AddOutcome, Entry, EntryKind, History, HistoryStats, RetentionPolicy, Source,
+    DEFAULT_BYTE_BUDGET, MAX_CREATED_UNIX, MAX_ENTRY_BYTES,
 };
 pub use paste::{
     plan_paste, plan_paste_sequence, plan_paste_text, strip_ansi_escapes, strip_tracking_params,

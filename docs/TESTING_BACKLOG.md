@@ -12,6 +12,26 @@ item above each leg stays unchecked verbatim: its real-host
 (real Windows/macOS/hardware/session/LAN/screen-reader) remainder
 is still owed and is not claimed by the leg.
 
+## Shared services: association store + clipboard timestamps (2027-01-02)
+
+Offline unit tests cover association-store validation,
+normalisation, recent-handler bounds, atomic owner-only
+save, and clipboard future-timestamp clamping. Still owed
+on real hosts:
+
+- [ ] Real desktop session: set a per-type and a
+      per-extension default in the open-with chooser,
+      restart, confirm the choice survives and launches
+      the chosen handler on Linux; same flow on Windows
+      and macOS where discovery is overrides-only.
+- [ ] Association store on a real user profile with a
+      pre-existing sidecar from an older build: defaults,
+      always-ask types and recents carry over unchanged.
+- [ ] Clipboard history store written under a skewed
+      system clock: entries load, order sanely, and
+      expire on the normal retention schedule after the
+      clock is corrected (Linux/Windows/macOS).
+
 ## Explorer WebP/GIF tag editing (2027-01-01)
 
 Owner: chief lane (Explorer). Offline unit tests cover the
