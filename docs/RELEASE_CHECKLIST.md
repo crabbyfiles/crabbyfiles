@@ -225,6 +225,16 @@ and does not imply that every planned asset shipped.
         unchecked (full suite-app Light/Dark/Glass
         re-render, README status/features accuracy and live
         site deploy still owed).
+  - [x] Gallery refresh leg: Media, PDF and Notes
+        Light/Dark/Glass trios re-rendered fresh from
+        current main `4c2d05baa` (9 PNGs refreshed in this
+        bundle, visually read — Media Library demo catalog,
+        PDF sample page 1 of 3 at 84%, Notes Welcome demo
+        note) (2027-01-02 media/pdf/notes visual
+        spot-check). Remainder above stays unchecked (full
+        suite-app Light/Dark/Glass re-render, README
+        status/features accuracy and live site deploy
+        still owed).
 
 ## Quality gates
 - [ ] `cargo test --workspace` green (record the count).
