@@ -6,6 +6,33 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Browser: constraint-validation and form IDL script surface
+
+AI-assisted. No new dependencies.
+
+- The own JS engine now exposes HTML constraint validation
+  over the same rules submission already enforced:
+  `validity` (every `ValidityState` flag), `validationMessage`,
+  `willValidate`, `checkValidity()`/`reportValidity()` on
+  controls and forms, and `setCustomValidity()` (messages
+  retained across event dispatches, size/count bounded).
+  Invalid candidates fire a cancelable, non-bubbling `invalid`
+  event; barred controls (disabled, hidden, button-ish,
+  readonly text-like) pass silently; `novalidate` still only
+  bypasses submission, not `checkValidity()`.
+- Form/control IDL lands with it: `form.elements`/`length`,
+  `control.form`/`labels`, `name`/`type`/`required`/`readOnly`/
+  `multiple`/`placeholder`/`pattern`/`min`/`max`/`step`/
+  `minLength`/`maxLength`/`defaultValue`/`defaultChecked`,
+  form `method`/`enctype`/`action`/`noValidate`, select
+  `options`/`selectedIndex`, option `text`/`label`/`index`/
+  `selected`, with setters, radio-group exclusivity, and
+  `form.reset()` restoring markup defaults behind the
+  cancelable `reset` event. Honest limits: no validation
+  bubble UI yet (`reportValidity()` is check plus event), and
+  clearing a single-select from script re-defaults instead of
+  holding an empty selection.
+
 ### Packaging: checker-mutation harness clean fixture
 
 AI-assisted. No new dependencies.
