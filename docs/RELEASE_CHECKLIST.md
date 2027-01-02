@@ -213,6 +213,18 @@ and does not imply that every planned asset shipped.
         suite-app Light/Dark/Glass re-render, README
         status/features accuracy and live site deploy
         still owed).
+  - [x] Gallery refresh leg: Archive, Clipboard, Image
+        Viewer, Terminal and Text Editor Light/Dark/Glass
+        trios re-rendered fresh from current main
+        `81490d77f` (15 PNGs refreshed in this bundle,
+        visually read, card borders intact) and gallery
+        count re-verified exact by
+        `packaging/check-release-facts.py` (3,241
+        screenshots, suite 40 rows, 52 crates) (2027-01-02
+        end-card visual spot-check). Remainder above stays
+        unchecked (full suite-app Light/Dark/Glass
+        re-render, README status/features accuracy and live
+        site deploy still owed).
 
 ## Quality gates
 - [ ] `cargo test --workspace` green (record the count).
@@ -269,6 +281,13 @@ and does not imply that every planned asset shipped.
         on current main `b29015486` (2027-01-02 visual-QA/
         gate refresh; crabby-paint lib did not finish inside
         the bounded run and is not claimed). Remainder above
+        stays unchecked (full workspace green + count still
+        owed; registry/schema fix chief-owned).
+  - [x] Suite-ui recount leg: crabby-suite-ui lib 145
+        passed, 0 failed, on current main `81490d77f`
+        (2027-01-02 end-card visual spot-check; the five
+        rendered apps' lib suites did not finish inside the
+        bounded run and are not claimed). Remainder above
         stays unchecked (full workspace green + count still
         owed; registry/schema fix chief-owned).
 - [ ] `cargo fmt --check` and clippy clean (zero warnings).
@@ -464,6 +483,13 @@ and does not imply that every planned asset shipped.
         approx-constant errors in calculator (12) and
         paint (3), hundreds of warnings; per-crate cleanup
         in progress, counts in the partials above).
+  - [x] Suite-ui clippy leg: `cargo clippy -p
+        crabby-suite-ui --all-targets` measured on current
+        main `81490d77f` — not clean (217 warning/error
+        diagnostic lines) and `cargo fmt --all -- --check`
+        re-proven clean rc=0 in the same run (2027-01-02
+        end-card visual spot-check). Remainder above stays
+        unchecked (clippy zero warnings still owed).
 - [x] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
       (2026-12-31, main `ac99c19f1`: 9/9 passed offline —
       archive/preview/config/sidecar parsers plus WAV and
