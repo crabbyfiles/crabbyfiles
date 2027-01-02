@@ -4271,6 +4271,383 @@ pub fn apply_accounts_host_with(
     a.finish("Accounts")
 }
 
+// ---------------------------------------------------------------------
+// Scope digests: bounded change / snapshot planning (counts only)
+// ---------------------------------------------------------------------
+
+/// Length-gated string-change judgement: strings compare
+/// only when both fit `cap` bytes; an overlong side counts
+/// as changed without being scanned or hashed, so forged
+/// labels / addresses cost O(1) to judge and are never
+/// echoed into a digest.
+fn scope_str_changed(a: &str, b: &str, cap: usize) -> bool {
+    if a.len() > cap || b.len() > cap {
+        return true;
+    }
+    a != b
+}
+
+fn scope_bump(count: &mut usize, changed: bool) {
+    if changed {
+        *count = count.saturating_add(1);
+    }
+}
+
+/// Scan cap for digest identity judgement over snapshot
+/// other-user lists (counts only, deterministic prefix).
+pub const MAX_SCOPE_SNAPSHOT_SCAN: usize = 512;
+
+/// Counts-only digest of what differs between two accounts
+/// configurations, for apply planning. Never carries
+/// usernames, labels, or addresses: per-section
+/// changed-field counts plus bounded family / email
+/// add-remove-modify counts. Identity strings are judged
+/// only inside explicit byte gates (family 64, email
+/// address 382) and scan caps; overlong entries are
+/// counted as unjudged, never compared.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AccountsChangeDigest {
+    pub sign_in_changed: usize,
+    pub sync_changed: usize,
+    pub agent_changed: usize,
+    pub family_added: usize,
+    pub family_removed: usize,
+    pub family_unjudged: usize,
+    pub email_added: usize,
+    pub email_removed: usize,
+    pub email_modified: usize,
+    pub email_unjudged: usize,
+    pub duplicate_email: usize,
+    pub total_changed: usize,
+    pub any_changed: bool,
+    pub scan_truncated: bool,
+}
+
+impl AccountsSettings {
+    /// Bounded change digest from `self` (current) to
+    /// `other` (proposed). Email identity is the
+    /// case-insensitive address inside the length gate,
+    /// first occurrence wins on duplicates.
+    pub fn change_digest(&self, other: &AccountsSettings) -> AccountsChangeDigest {
+        let mut d = AccountsChangeDigest::default();
+        for changed in [
+            self.sign_in.auto_login != other.sign_in.auto_login,
+            self.sign_in.require_signin_on_wake != other.sign_in.require_signin_on_wake,
+            self.sign_in.pin_length_pref != other.sign_in.pin_length_pref,
+        ] {
+            scope_bump(&mut d.sign_in_changed, changed);
+        }
+        for changed in [
+            self.sync.enabled != other.sync.enabled,
+            self.sync.sync_theme != other.sync.sync_theme,
+            self.sync.sync_wallpaper != other.sync.sync_wallpaper,
+            self.sync.sync_settings != other.sync.sync_settings,
+        ] {
+            scope_bump(&mut d.sync_changed, changed);
+        }
+        for changed in [
+            self.agent.enabled != other.agent.enabled,
+            self.agent.level != other.agent.level,
+            self.agent.audit != other.agent.audit,
+        ] {
+            scope_bump(&mut d.agent_changed, changed);
+        }
+        // Pre-allowed action set difference (enum identity,
+        // bounded by the action vocabulary).
+        let agent_actions_changed = AgentAction::ALL
+            .iter()
+            .filter(|action| {
+                self.agent.allowed.contains(action) != other.agent.allowed.contains(action)
+            })
+            .count();
+        d.agent_changed = d.agent_changed.saturating_add(agent_actions_changed);
+        d.scan_truncated = self.family.len() > MAX_FAMILY_MEMBERS
+            || other.family.len() > MAX_FAMILY_MEMBERS
+            || self.email_accounts.len() > MAX_EMAIL_ACCOUNTS
+            || other.email_accounts.len() > MAX_EMAIL_ACCOUNTS;
+        // Family: gate before any set membership comparison.
+        fn family_set<'a>(names: &'a BTreeSet<String>, unjudged: &mut usize) -> BTreeSet<&'a str> {
+            let mut set = BTreeSet::new();
+            for name in names.iter().take(MAX_FAMILY_MEMBERS) {
+                if name.len() > 64 {
+                    *unjudged = unjudged.saturating_add(1);
+                } else {
+                    set.insert(name.as_str());
+                }
+            }
+            set
+        }
+        let mine = family_set(&self.family, &mut d.family_unjudged);
+        let theirs = family_set(&other.family, &mut d.family_unjudged);
+        d.family_added = theirs.difference(&mine).count();
+        d.family_removed = mine.difference(&theirs).count();
+        // Email placeholders: address identity only inside
+        // the 382-byte gate, folded after gating.
+        fn email_map<'a>(
+            accounts: &'a [EmailAccount],
+            unjudged: &mut usize,
+            duplicates: &mut usize,
+        ) -> std::collections::HashMap<String, &'a EmailAccount> {
+            let mut map: std::collections::HashMap<String, &EmailAccount> =
+                std::collections::HashMap::new();
+            for account in accounts.iter().take(MAX_EMAIL_ACCOUNTS) {
+                if account.address.len() > 254 + 128 {
+                    *unjudged = unjudged.saturating_add(1);
+                    continue;
+                }
+                let key = account.address.trim().to_ascii_lowercase();
+                if map.contains_key(&key) {
+                    *duplicates = duplicates.saturating_add(1);
+                } else {
+                    map.insert(key, account);
+                }
+            }
+            map
+        }
+        let mine = email_map(
+            &self.email_accounts,
+            &mut d.email_unjudged,
+            &mut d.duplicate_email,
+        );
+        let theirs = email_map(
+            &other.email_accounts,
+            &mut d.email_unjudged,
+            &mut d.duplicate_email,
+        );
+        for (key, account) in &theirs {
+            match mine.get(key) {
+                None => d.email_added = d.email_added.saturating_add(1),
+                Some(old) => {
+                    if old.provider != account.provider
+                        || old.connected != account.connected
+                        || scope_str_changed(&old.label, &account.label, 256)
+                    {
+                        d.email_modified = d.email_modified.saturating_add(1);
+                    }
+                }
+            }
+        }
+        for key in mine.keys() {
+            if !theirs.contains_key(key) {
+                d.email_removed = d.email_removed.saturating_add(1);
+            }
+        }
+        d.total_changed = d
+            .sign_in_changed
+            .saturating_add(d.sync_changed)
+            .saturating_add(d.agent_changed)
+            .saturating_add(d.family_added)
+            .saturating_add(d.family_removed)
+            .saturating_add(d.email_added)
+            .saturating_add(d.email_removed)
+            .saturating_add(d.email_modified);
+        d.any_changed = d.total_changed > 0;
+        d
+    }
+}
+
+/// Counts-only digest of an accounts snapshot: presence
+/// and account-type tallies without any username, display
+/// name, home, or shell. Duplicate username judgement is
+/// length-gated (64 bytes) inside the
+/// [`MAX_SCOPE_SNAPSHOT_SCAN`] prefix; overlong names are
+/// counted, never compared.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AccountsSnapshotDigest {
+    pub current_present: bool,
+    pub current_is_administrator: bool,
+    pub current_is_root: bool,
+    pub others_total: usize,
+    pub others_administrators: usize,
+    pub others_standard: usize,
+    pub family_members: usize,
+    pub duplicate_usernames: usize,
+    pub duplicate_uids: usize,
+    pub overlong_usernames: usize,
+    pub scan_truncated: bool,
+}
+
+impl AccountsSnapshot {
+    /// Bounded counts-only snapshot digest. Deterministic:
+    /// the first [`MAX_SCOPE_SNAPSHOT_SCAN`] other users
+    /// in stored order are judged.
+    pub fn digest(&self) -> AccountsSnapshotDigest {
+        let mut d = AccountsSnapshotDigest {
+            current_present: self.current.is_some(),
+            others_total: self.others.len(),
+            scan_truncated: self.others.len() > MAX_SCOPE_SNAPSHOT_SCAN,
+            ..AccountsSnapshotDigest::default()
+        };
+        if let Some(current) = &self.current {
+            d.current_is_administrator = current.account_type == AccountType::Administrator;
+            d.current_is_root = current.uid == 0;
+        }
+        let mut usernames: BTreeSet<&str> = BTreeSet::new();
+        let mut uids: BTreeSet<u32> = BTreeSet::new();
+        for other in self.others.iter().take(MAX_SCOPE_SNAPSHOT_SCAN) {
+            match other.account_type {
+                AccountType::Administrator => {
+                    d.others_administrators = d.others_administrators.saturating_add(1)
+                }
+                AccountType::Standard => d.others_standard = d.others_standard.saturating_add(1),
+            }
+            if other.family_member {
+                d.family_members = d.family_members.saturating_add(1);
+            }
+            if other.username.len() > 64 {
+                d.overlong_usernames = d.overlong_usernames.saturating_add(1);
+            } else if !usernames.insert(other.username.as_str()) {
+                d.duplicate_usernames = d.duplicate_usernames.saturating_add(1);
+            }
+            if !uids.insert(other.uid) {
+                d.duplicate_uids = d.duplicate_uids.saturating_add(1);
+            }
+        }
+        d
+    }
+}
+
+#[cfg(test)]
+mod scope_digest_tests {
+    use super::*;
+
+    fn email(label: &str, address: &str) -> EmailAccount {
+        EmailAccount {
+            label: label.into(),
+            address: address.into(),
+            provider: EmailProvider::GenericImap,
+            connected: false,
+        }
+    }
+
+    #[test]
+    fn change_digest_identical_is_quiet_and_counts_sections() {
+        let a = AccountsSettings::default();
+        assert!(!a.change_digest(&a.clone()).any_changed);
+        let mut b = a.clone();
+        b.sign_in.auto_login = true;
+        b.sync.sync_theme = true;
+        b.agent.enabled = true;
+        b.agent.allowed.insert(AgentAction::OpenApps);
+        let d = a.change_digest(&b);
+        assert_eq!(d.sign_in_changed, 1);
+        assert_eq!(d.sync_changed, 1);
+        assert_eq!(d.agent_changed, 2);
+        assert_eq!(d.total_changed, 4);
+    }
+
+    #[test]
+    fn change_digest_family_and_email_add_remove_modify() {
+        let mut a = AccountsSettings::default();
+        a.family = ["alice".to_string(), "bob".to_string()]
+            .into_iter()
+            .collect();
+        a.email_accounts = vec![
+            email("Home", "alice@example.com"),
+            email("Work", "bob@example.com"),
+        ];
+        let mut b = a.clone();
+        b.family.remove("bob");
+        b.family.insert("carol".into());
+        b.email_accounts = vec![
+            email("Home renamed", "ALICE@example.com"),
+            email("Home again", "alice@example.com"),
+            email("New", "carol@example.com"),
+        ];
+        let d = a.change_digest(&b);
+        assert_eq!(d.family_added, 1);
+        assert_eq!(d.family_removed, 1);
+        assert_eq!(d.email_added, 1);
+        assert_eq!(d.email_removed, 1);
+        assert_eq!(d.email_modified, 1);
+        assert_eq!(d.duplicate_email, 1);
+        assert!(!format!("{d:?}").contains("alice"));
+    }
+
+    #[test]
+    fn change_digest_forged_overlong_never_compared() {
+        let mut a = AccountsSettings::default();
+        a.family.insert("f".repeat(100_000));
+        a.email_accounts = vec![email("x", &format!("{}@example.com", "e".repeat(100_000)))];
+        let b = a.clone();
+        let d = a.change_digest(&b);
+        assert_eq!(d.family_unjudged, 2);
+        assert_eq!(d.email_unjudged, 2);
+        assert_eq!(d.family_added + d.family_removed, 0);
+        assert_eq!(d.email_added + d.email_removed + d.email_modified, 0);
+        // Multibyte labels stay safe and count as modified
+        // only through the gated comparison.
+        let mut c = AccountsSettings::default();
+        c.email_accounts = vec![email(&"\u{1f600}".repeat(1_000), "a@example.com")];
+        let mut e = AccountsSettings::default();
+        e.email_accounts = vec![email("plain", "a@example.com")];
+        assert_eq!(c.change_digest(&e).email_modified, 1);
+    }
+
+    #[test]
+    fn snapshot_digest_counts_without_names() {
+        let empty = AccountsSnapshot::default().digest();
+        assert!(!empty.current_present);
+        assert_eq!(empty.others_total, 0);
+        let other = |username: &str, uid: u32, admin: bool, family: bool| OtherUser {
+            username: username.into(),
+            display_name: "Display".into(),
+            uid,
+            account_type: if admin {
+                AccountType::Administrator
+            } else {
+                AccountType::Standard
+            },
+            family_member: family,
+        };
+        let snap = AccountsSnapshot {
+            current: Some(UserProfile {
+                username: "root".into(),
+                display_name: "Root".into(),
+                uid: 0,
+                account_type: AccountType::Administrator,
+                home: "/root".into(),
+                shell: "/bin/sh".into(),
+            }),
+            others: vec![
+                other("alice", 1000, true, true),
+                other("alice", 1000, false, false),
+                other(&"z".repeat(10_000), 1001, false, true),
+            ],
+        };
+        let d = snap.digest();
+        assert!(d.current_present && d.current_is_administrator && d.current_is_root);
+        assert_eq!(d.others_total, 3);
+        assert_eq!(d.others_administrators, 1);
+        assert_eq!(d.others_standard, 2);
+        assert_eq!(d.family_members, 2);
+        assert_eq!(d.duplicate_usernames, 1);
+        assert_eq!(d.duplicate_uids, 1);
+        assert_eq!(d.overlong_usernames, 1);
+        assert!(!format!("{d:?}").contains("alice"));
+    }
+
+    #[test]
+    fn snapshot_digest_truncates_forged_flood() {
+        let snap = AccountsSnapshot {
+            current: None,
+            others: (0..MAX_SCOPE_SNAPSHOT_SCAN + 10)
+                .map(|i| OtherUser {
+                    username: format!("user{i}"),
+                    display_name: String::new(),
+                    uid: 1000 + i as u32,
+                    account_type: AccountType::Standard,
+                    family_member: false,
+                })
+                .collect(),
+        };
+        let d = snap.digest();
+        assert!(d.scan_truncated);
+        assert_eq!(d.others_total, MAX_SCOPE_SNAPSHOT_SCAN + 10);
+        assert_eq!(d.others_standard, MAX_SCOPE_SNAPSHOT_SCAN);
+    }
+}
+
 #[cfg(test)]
 mod host_round2_tests {
     use super::*;

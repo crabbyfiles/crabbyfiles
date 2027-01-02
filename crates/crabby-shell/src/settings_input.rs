@@ -3567,6 +3567,473 @@ fn config_value_judgement(key: &str, value: &str) -> Judgement {
 // Tests
 // ---------------------------------------------------------------------
 
+// ---------------------------------------------------------------------
+// Scope digests: bounded change / exposure planning (counts only)
+// ---------------------------------------------------------------------
+
+/// String-change judgement with the length gate first: two
+/// strings are compared only when both fit `cap` bytes. An
+/// overlong side is reported changed without scanning or
+/// hashing it, so a forged megabyte value costs O(1) and a
+/// planner conservatively reapplies rather than claiming
+/// equality it did not prove.
+fn scope_str_changed(a: &str, b: &str, cap: usize) -> bool {
+    if a.len() > cap || b.len() > cap {
+        return true;
+    }
+    a != b
+}
+
+fn scope_bump(count: &mut usize, changed: bool) {
+    if changed {
+        *count = count.saturating_add(1);
+    }
+}
+
+/// Counts-only digest of what differs between two input
+/// configurations, for apply planning / change summaries.
+/// Never carries ids, layout names, actions, or app names:
+/// only per-section changed-field counts plus bounded
+/// shortcut add/remove/modify counts. Shortcut identity is
+/// judged on ids of at most 64 bytes inside the first
+/// [`MAX_SHORTCUT_SCAN`] entries of each side (first
+/// occurrence wins on duplicates); overlong ids are counted
+/// as unjudged, never compared.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputChangeDigest {
+    pub pointer_changed: usize,
+    pub touchpad_changed: usize,
+    pub keyboard_changed: usize,
+    pub pen_changed: usize,
+    pub touch_changed: usize,
+    pub agent_changed: usize,
+    pub shortcuts_added: usize,
+    pub shortcuts_removed: usize,
+    pub shortcuts_modified: usize,
+    pub shortcuts_unjudged: usize,
+    pub agent_apps_added: usize,
+    pub agent_apps_removed: usize,
+    pub total_changed: usize,
+    pub any_changed: bool,
+    pub scan_truncated: bool,
+}
+
+impl InputSettings {
+    /// Bounded change digest from `self` (current) to `other`
+    /// (proposed). Deterministic: sections in declaration
+    /// order, shortcut identity by first occurrence.
+    pub fn change_digest(&self, other: &InputSettings) -> InputChangeDigest {
+        let mut d = InputChangeDigest::default();
+        let (a, b) = (&self.pointer, &other.pointer);
+        for changed in [
+            a.speed_pct != b.speed_pct,
+            a.accel_profile != b.accel_profile,
+            a.accel_threshold_px != b.accel_threshold_px,
+            a.accel_factor_pct != b.accel_factor_pct,
+            a.natural_scroll != b.natural_scroll,
+            a.scroll_lines != b.scroll_lines,
+            a.scroll_speed_pct != b.scroll_speed_pct,
+            a.horizontal_scroll != b.horizontal_scroll,
+            a.primary_button != b.primary_button,
+            a.double_click_ms != b.double_click_ms,
+            a.middle_click_emulation != b.middle_click_emulation,
+        ] {
+            scope_bump(&mut d.pointer_changed, changed);
+        }
+        let (a, b) = (&self.touchpad, &other.touchpad);
+        for changed in [
+            a.enabled != b.enabled,
+            a.tap_to_click != b.tap_to_click,
+            a.tap_and_drag != b.tap_and_drag,
+            a.drag_lock != b.drag_lock,
+            a.two_finger_scroll != b.two_finger_scroll,
+            a.edge_scroll != b.edge_scroll,
+            a.natural_scroll != b.natural_scroll,
+            a.disable_while_typing != b.disable_while_typing,
+            a.palm_rejection != b.palm_rejection,
+            a.sensitivity_pct != b.sensitivity_pct,
+            a.click_method != b.click_method,
+            a.swipe3_up != b.swipe3_up,
+            a.swipe3_down != b.swipe3_down,
+            a.swipe3_left != b.swipe3_left,
+            a.swipe3_right != b.swipe3_right,
+            a.swipe4_up != b.swipe4_up,
+            a.swipe4_down != b.swipe4_down,
+            a.swipe4_left != b.swipe4_left,
+            a.swipe4_right != b.swipe4_right,
+            a.pinch_in != b.pinch_in,
+            a.pinch_out != b.pinch_out,
+        ] {
+            scope_bump(&mut d.touchpad_changed, changed);
+        }
+        let (a, b) = (&self.keyboard, &other.keyboard);
+        for changed in [
+            scope_str_changed(&a.layout, &b.layout, 64),
+            scope_str_changed(&a.variant, &b.variant, 64),
+            a.repeat_enabled != b.repeat_enabled,
+            a.repeat_delay_ms != b.repeat_delay_ms,
+            a.repeat_interval_ms != b.repeat_interval_ms,
+            a.caps_lock != b.caps_lock,
+            a.num_lock_on_start != b.num_lock_on_start,
+        ] {
+            scope_bump(&mut d.keyboard_changed, changed);
+        }
+        let (a, b) = (&self.pen, &other.pen);
+        for changed in [
+            a.enabled != b.enabled,
+            a.curve != b.curve,
+            a.custom_exponent_pct != b.custom_exponent_pct,
+            a.min_pressure_pct != b.min_pressure_pct,
+            a.max_pressure_pct != b.max_pressure_pct,
+            a.smoothing_pct != b.smoothing_pct,
+            a.tilt_enabled != b.tilt_enabled,
+            a.barrel_button != b.barrel_button,
+            a.eraser != b.eraser,
+            a.palm_rejection != b.palm_rejection,
+            a.relative_mode != b.relative_mode,
+        ] {
+            scope_bump(&mut d.pen_changed, changed);
+        }
+        let (a, b) = (&self.touch, &other.touch);
+        for changed in [
+            a.enabled != b.enabled,
+            a.feedback != b.feedback,
+            a.long_press_ms != b.long_press_ms,
+            a.double_tap_ms != b.double_tap_ms,
+            a.tap_radius_px != b.tap_radius_px,
+            a.edge_gestures != b.edge_gestures,
+            a.palm_rejection != b.palm_rejection,
+            a.multi_touch != b.multi_touch,
+            a.scroll_speed_pct != b.scroll_speed_pct,
+        ] {
+            scope_bump(&mut d.touch_changed, changed);
+        }
+        let (a, b) = (&self.agent, &other.agent);
+        for changed in [
+            a.enabled != b.enabled,
+            a.pointer != b.pointer,
+            a.click != b.click,
+            a.scroll != b.scroll,
+            a.typing != b.typing,
+            a.shortcuts != b.shortcuts,
+            a.gestures != b.gestures,
+            a.pen_touch != b.pen_touch,
+            a.change_settings != b.change_settings,
+            a.confirm_sensitive != b.confirm_sensitive,
+            a.max_actions_per_minute != b.max_actions_per_minute,
+            a.session_timeout_secs != b.session_timeout_secs,
+            a.audit_enabled != b.audit_enabled,
+            a.audit_retention_days != b.audit_retention_days,
+            a.audit_redact_text != b.audit_redact_text,
+            a.audit_max_entries != b.audit_max_entries,
+        ] {
+            scope_bump(&mut d.agent_changed, changed);
+        }
+        // Shortcut identity: length-gate every id before it
+        // enters a set or comparison; scan is capped first.
+        d.scan_truncated = self.keyboard.shortcuts.len() > MAX_SHORTCUT_SCAN
+            || other.keyboard.shortcuts.len() > MAX_SHORTCUT_SCAN
+            || self.agent.allowed_apps.len() > MAX_APPS
+            || other.agent.allowed_apps.len() > MAX_APPS
+            || self.agent.blocked_apps.len() > MAX_APPS
+            || other.agent.blocked_apps.len() > MAX_APPS;
+        let mut mine: std::collections::HashMap<&str, &Shortcut> = std::collections::HashMap::new();
+        for s in self.keyboard.shortcuts.iter().take(MAX_SHORTCUT_SCAN) {
+            if s.id.len() > 64 {
+                d.shortcuts_unjudged = d.shortcuts_unjudged.saturating_add(1);
+            } else {
+                mine.entry(s.id.as_str()).or_insert(s);
+            }
+        }
+        let mut theirs: std::collections::HashMap<&str, &Shortcut> =
+            std::collections::HashMap::new();
+        for s in other.keyboard.shortcuts.iter().take(MAX_SHORTCUT_SCAN) {
+            if s.id.len() > 64 {
+                d.shortcuts_unjudged = d.shortcuts_unjudged.saturating_add(1);
+            } else {
+                theirs.entry(s.id.as_str()).or_insert(s);
+            }
+        }
+        for (id, s) in &theirs {
+            match mine.get(id) {
+                None => d.shortcuts_added = d.shortcuts_added.saturating_add(1),
+                Some(old) => {
+                    if old.enabled != s.enabled
+                        || old.chord != s.chord
+                        || scope_str_changed(&old.action, &s.action, 128)
+                    {
+                        d.shortcuts_modified = d.shortcuts_modified.saturating_add(1);
+                    }
+                }
+            }
+        }
+        for id in mine.keys() {
+            if !theirs.contains_key(id) {
+                d.shortcuts_removed = d.shortcuts_removed.saturating_add(1);
+            }
+        }
+        // Agent app lists: case-insensitive identity judged
+        // only for ids inside the 64-byte gate.
+        let app_set = |apps: &[String]| {
+            let mut set = std::collections::HashSet::new();
+            for app in apps.iter().take(MAX_APPS) {
+                if app.len() <= 64 {
+                    set.insert(app.to_ascii_lowercase());
+                }
+            }
+            set
+        };
+        let (old_allowed, new_allowed) = (
+            app_set(&self.agent.allowed_apps),
+            app_set(&other.agent.allowed_apps),
+        );
+        let (old_blocked, new_blocked) = (
+            app_set(&self.agent.blocked_apps),
+            app_set(&other.agent.blocked_apps),
+        );
+        d.agent_apps_added = new_allowed
+            .difference(&old_allowed)
+            .count()
+            .saturating_add(new_blocked.difference(&old_blocked).count());
+        d.agent_apps_removed = old_allowed
+            .difference(&new_allowed)
+            .count()
+            .saturating_add(old_blocked.difference(&new_blocked).count());
+        d.total_changed = d
+            .pointer_changed
+            .saturating_add(d.touchpad_changed)
+            .saturating_add(d.keyboard_changed)
+            .saturating_add(d.pen_changed)
+            .saturating_add(d.touch_changed)
+            .saturating_add(d.agent_changed)
+            .saturating_add(d.shortcuts_added)
+            .saturating_add(d.shortcuts_removed)
+            .saturating_add(d.shortcuts_modified)
+            .saturating_add(d.agent_apps_added)
+            .saturating_add(d.agent_apps_removed);
+        d.any_changed = d.total_changed > 0;
+        d
+    }
+
+    /// Counts-only exposure digest of the agent-input policy:
+    /// how permissive the stored policy is, without naming
+    /// any app or chord. App identity is judged
+    /// case-insensitively only inside the 64-byte gate and
+    /// the [`MAX_APPS`] scan cap; overlong entries are
+    /// counted, never compared or hashed.
+    pub fn agent_exposure_digest(&self) -> AgentInputExposureDigest {
+        let a = &self.agent;
+        let mut d = AgentInputExposureDigest {
+            agent_enabled: a.enabled,
+            audit_enabled: a.audit_enabled,
+            audit_redacts_text: a.audit_redact_text,
+            confirm_sensitive: a.confirm_sensitive,
+            scan_truncated: a.allowed_apps.len() > MAX_APPS
+                || a.blocked_apps.len() > MAX_APPS
+                || a.blocked_chords.len() > MAX_BLOCKED_CHORDS,
+            ..AgentInputExposureDigest::default()
+        };
+        for permission in [
+            a.pointer,
+            a.click,
+            a.scroll,
+            a.typing,
+            a.shortcuts,
+            a.gestures,
+            a.pen_touch,
+            a.change_settings,
+        ] {
+            match permission {
+                Permission::Allow => d.allow_classes = d.allow_classes.saturating_add(1),
+                Permission::Ask => d.ask_classes = d.ask_classes.saturating_add(1),
+                Permission::Deny => d.deny_classes = d.deny_classes.saturating_add(1),
+            }
+        }
+        d.change_settings_allowed = a.change_settings == Permission::Allow;
+        let judged = |apps: &[String],
+                      valid: &mut usize,
+                      overlong: &mut usize,
+                      duplicates: &mut usize|
+         -> std::collections::HashSet<String> {
+            let mut set = std::collections::HashSet::new();
+            for app in apps.iter().take(MAX_APPS) {
+                if app.len() > 64 {
+                    *overlong = overlong.saturating_add(1);
+                } else if set.insert(app.to_ascii_lowercase()) {
+                    *valid = valid.saturating_add(1);
+                } else {
+                    *duplicates = duplicates.saturating_add(1);
+                }
+            }
+            set
+        };
+        let allowed = judged(
+            &a.allowed_apps,
+            &mut d.allowed_apps,
+            &mut d.overlong_apps,
+            &mut d.duplicate_apps,
+        );
+        let blocked = judged(
+            &a.blocked_apps,
+            &mut d.blocked_apps,
+            &mut d.overlong_apps,
+            &mut d.duplicate_apps,
+        );
+        d.apps_in_both_lists = allowed.intersection(&blocked).count();
+        d.allow_list_restricts = d.allowed_apps > 0;
+        // Blocked chords: canonical equality is bounded by
+        // construction (normalize_key length-gates first).
+        let mut chords: Vec<&KeyChord> = Vec::new();
+        for chord in a.blocked_chords.iter().take(MAX_BLOCKED_CHORDS) {
+            if !valid_chord_key(&chord.key) {
+                d.invalid_blocked_chords = d.invalid_blocked_chords.saturating_add(1);
+            } else if chords.contains(&chord) {
+                d.duplicate_blocked_chords = d.duplicate_blocked_chords.saturating_add(1);
+            } else {
+                chords.push(chord);
+                d.blocked_chords = d.blocked_chords.saturating_add(1);
+            }
+        }
+        d
+    }
+}
+
+/// See [`InputSettings::agent_exposure_digest`]. Counts and
+/// bools only; no app ids or chord spellings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AgentInputExposureDigest {
+    pub agent_enabled: bool,
+    pub allow_classes: usize,
+    pub ask_classes: usize,
+    pub deny_classes: usize,
+    pub change_settings_allowed: bool,
+    pub confirm_sensitive: bool,
+    pub audit_enabled: bool,
+    pub audit_redacts_text: bool,
+    pub allowed_apps: usize,
+    pub blocked_apps: usize,
+    pub apps_in_both_lists: usize,
+    pub duplicate_apps: usize,
+    pub overlong_apps: usize,
+    pub allow_list_restricts: bool,
+    pub blocked_chords: usize,
+    pub duplicate_blocked_chords: usize,
+    pub invalid_blocked_chords: usize,
+    pub scan_truncated: bool,
+}
+
+#[cfg(test)]
+mod scope_digest_tests {
+    use super::*;
+
+    #[test]
+    fn change_digest_identical_is_quiet_and_counts_sections() {
+        let a = InputSettings::default();
+        let d = a.change_digest(&a.clone());
+        assert!(!d.any_changed);
+        assert_eq!(d.total_changed, 0);
+        let mut b = a.clone();
+        b.pointer.speed_pct = 150;
+        b.touchpad.enabled = false;
+        b.keyboard.layout = "de".into();
+        b.agent.enabled = true;
+        let d = a.change_digest(&b);
+        assert_eq!(d.pointer_changed, 1);
+        assert_eq!(d.touchpad_changed, 1);
+        assert_eq!(d.keyboard_changed, 1);
+        assert_eq!(d.agent_changed, 1);
+        assert_eq!(d.total_changed, 4);
+        assert!(d.any_changed);
+    }
+
+    #[test]
+    fn change_digest_shortcut_add_remove_modify_duplicate() {
+        let a = InputSettings::default();
+        let mut b = a.clone();
+        b.keyboard.shortcuts.retain(|s| s.id != "files");
+        b.keyboard.shortcuts[0].enabled = false;
+        let extra = Shortcut {
+            id: "extra".into(),
+            chord: KeyChord::parse("Ctrl+Alt+E").expect("chord"),
+            action: "launch:extra".into(),
+            enabled: true,
+        };
+        b.keyboard.shortcuts.push(extra.clone());
+        b.keyboard.shortcuts.push(extra);
+        let d = a.change_digest(&b);
+        assert_eq!(d.shortcuts_added, 1);
+        assert_eq!(d.shortcuts_removed, 1);
+        assert_eq!(d.shortcuts_modified, 1);
+    }
+
+    #[test]
+    fn change_digest_forged_overlong_never_compared() {
+        let mut a = InputSettings::default();
+        let mut b = a.clone();
+        let huge = "x".repeat(1_000_000);
+        a.keyboard.layout = huge.clone();
+        b.keyboard.layout = huge;
+        a.keyboard.shortcuts.push(Shortcut {
+            id: "y".repeat(100_000),
+            chord: KeyChord::parse("Ctrl+Alt+Y").expect("chord"),
+            action: "launch:y".into(),
+            enabled: true,
+        });
+        let d = a.change_digest(&b);
+        // Overlong layout is conservatively changed; the
+        // overlong shortcut id is unjudged, not added/removed.
+        assert_eq!(d.keyboard_changed, 1);
+        assert_eq!(d.shortcuts_unjudged, 1);
+        assert_eq!(d.shortcuts_removed, 0);
+        // Multibyte empty-ish values stay safe.
+        b.keyboard.variant = "\u{1f600}".repeat(100);
+        assert!(a.change_digest(&b).any_changed);
+    }
+
+    #[test]
+    fn exposure_digest_counts_permissions_apps_and_chords() {
+        let mut s = InputSettings::default();
+        let d = s.agent_exposure_digest();
+        assert!(!d.agent_enabled);
+        assert_eq!(d.allow_classes + d.ask_classes + d.deny_classes, 8);
+        assert_eq!(d.deny_classes, 1);
+        s.agent.allowed_apps = vec!["Files".into(), "files".into(), "bank".into()];
+        s.agent.blocked_apps = vec!["BANK".into(), "z".repeat(10_000)];
+        s.agent.blocked_chords = vec![
+            KeyChord::parse("Ctrl+Alt+T").expect("chord"),
+            KeyChord::parse("Ctrl+Alt+T").expect("chord"),
+            KeyChord {
+                modifiers: Modifiers::default(),
+                key: "q".repeat(100_000),
+            },
+        ];
+        let d = s.agent_exposure_digest();
+        assert_eq!(d.allowed_apps, 2);
+        assert_eq!(d.blocked_apps, 1);
+        assert_eq!(d.duplicate_apps, 1);
+        assert_eq!(d.overlong_apps, 1);
+        assert_eq!(d.apps_in_both_lists, 1);
+        assert!(d.allow_list_restricts);
+        assert_eq!(d.blocked_chords, 1);
+        assert_eq!(d.duplicate_blocked_chords, 1);
+        assert_eq!(d.invalid_blocked_chords, 1);
+        assert!(!format!("{d:?}").contains("bank"));
+    }
+
+    #[test]
+    fn exposure_digest_empty_and_truncated() {
+        let mut s = InputSettings::default();
+        s.agent.allowed_apps = (0..MAX_APPS + 5).map(|i| format!("app{i}")).collect();
+        let d = s.agent_exposure_digest();
+        assert!(d.scan_truncated);
+        assert_eq!(d.allowed_apps, MAX_APPS);
+        s.agent.allowed_apps.clear();
+        let d = s.agent_exposure_digest();
+        assert_eq!(d.allowed_apps, 0);
+        assert!(!d.allow_list_restricts);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
