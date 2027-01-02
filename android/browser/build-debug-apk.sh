@@ -61,13 +61,41 @@ PY
 "$BT/aapt2" compile --dir "$SRC/res" -o "$WORK/compiled/res.zip"
 "$BT/aapt2" link -o "$WORK/base.apk" -I "$AJ" \
     --manifest "$WORK/AndroidManifest.xml" "$WORK/compiled/res.zip"
+# Servo fallback (scoped Browser exception): own engine is
+# default. SERVO_AAR=/path/servo-aarch64-android.aar bundles
+# official Servo (MPL-2.0) as fallback; without it a compile
+# stub is dexed and fallback reports unavailable (own-only).
+SERVO_AAR="${SERVO_AAR:-$HOME/workspace/servo-browser-prototype/downloads/servo-aarch64-android.aar}"
+SERVO_CP=""; SERVO_DEX=""
+if [ -f "$SERVO_AAR" ]; then
+    mkdir -p "$WORK/servo-aar"
+    (cd "$WORK/servo-aar" && unzip -oq "$SERVO_AAR")
+    SERVO_CP=":$WORK/servo-aar/classes.jar"
+    SERVO_DEX="$WORK/servo-aar/classes.jar"
+    echo "SERVO_FALLBACK_BUNDLED $SERVO_AAR"
+else
+    echo "SERVO_FALLBACK_STUB own-engine-only build"
+fi
+mkdir -p "$WORK/javaclasses"
+if [ -n "$SERVO_DEX" ]; then
+    "$JAVA_HOME/bin/javac" -encoding UTF-8 -source 17 -target 17 \
+        -classpath "$AJ$SERVO_CP" -d "$WORK/javaclasses" \
+        $(find "$SRC/java" -name '*.java' | sort)
+else
+    "$JAVA_HOME/bin/javac" -encoding UTF-8 -source 17 -target 17 \
+        -classpath "$AJ" -d "$WORK/javaclasses" \
+        $(find "$SRC/java" -name '*.java' | sort) \
+        $(find "$REPO/android/browser/servo-stub" -name '*.java' | sort)
+fi
+(cd "$WORK/javaclasses" && "$JAVA_HOME/bin/jar" cf "$WORK/java.jar" .)
 # shellcheck disable=SC2046
-"$KOTLINC" -classpath "$AJ" -d "$WORK/classes.jar" \
+"$KOTLINC" -classpath "$AJ:$WORK/java.jar" -d "$WORK/classes.jar" \
     $(find "$SRC/java" -name '*.kt' | sort)
 # kotlin-stdlib.jar is an input, not just a classpath entry:
 # d8 must dex it or the app crashes on launch (Intrinsics).
-"$BT/d8" --lib "$AJ" --output "$WORK/dex" \
-    "$WORK/classes.jar" "$STDLIB"
+# shellcheck disable=SC2086
+"$BT/d8" --lib "$AJ" --min-api 26 --output "$WORK/dex" \
+    "$WORK/classes.jar" "$WORK/java.jar" "$STDLIB" $SERVO_DEX
 # Guard: prove kotlin-stdlib landed in the dex.
 if ! "$BT/dexdump" "$WORK/dex/classes.dex" 2>/dev/null \
     | grep -q 'Lkotlin/jvm/internal/Intrinsics;'; then
@@ -92,6 +120,12 @@ cp "$SRC/jniLibs/x86_64/libcrabby_browser_jni.so" "$WORK/lib/x86_64/"
 cd "$WORK" && zip -q -0 "$WORK/unsigned.apk" \
     lib/arm64-v8a/libcrabby_browser_jni.so \
     lib/x86_64/libcrabby_browser_jni.so
+if [ -n "$SERVO_DEX" ]; then
+    cp "$WORK/servo-aar/jni/arm64-v8a/"*.so "$WORK/lib/arm64-v8a/"
+    cd "$WORK" && zip -q -0 "$WORK/unsigned.apk" \
+        lib/arm64-v8a/libservoshell.so \
+        lib/arm64-v8a/libc++_shared.so
+fi
 "$BT/zipalign" -f -p 16 "$WORK/unsigned.apk" "$WORK/aligned.apk"
 "$BT/apksigner" sign --ks "$KEYSTORE" \
     --ks-pass pass:android --key-pass pass:android \

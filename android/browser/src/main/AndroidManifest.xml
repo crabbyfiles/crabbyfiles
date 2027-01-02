@@ -43,5 +43,13 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
+        <!-- Servo fallback only; own engine (MainActivity) is
+             default. Opens for JS-heavy sites in AUTO mode or
+             explicit menu toggle. -->
+        <activity
+            android:name=".ServoFallbackActivity"
+            android:exported="false"
+            android:label="Crabby Browser (Servo fallback)"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
     </application>
 </manifest>

@@ -85,6 +85,14 @@ class MainActivity : Activity() {
     private var preferRendered: Boolean
         get() = prefs().getBoolean(KEY_RENDERED, true)
         set(v) = prefs().edit().putBoolean(KEY_RENDERED, v).apply()
+    // Own engine default; Servo fallback only (JS-heavy AUTO
+    // or explicit toggle). Scoped Browser exception.
+    private var engineMode: EnginePolicy.Mode
+        get() = try {
+            EnginePolicy.Mode.valueOf(
+                prefs().getString(KEY_ENGINE_MODE, "AUTO") ?: "AUTO")
+        } catch (_: Exception) { EnginePolicy.Mode.AUTO }
+        set(v) = prefs().edit().putString(KEY_ENGINE_MODE, v.name).apply()
     private var lastViewportCss = 0f
     private var showingFixture = false
 
@@ -1086,6 +1094,21 @@ class MainActivity : Activity() {
             showMessage("Cannot open", "Only http and https addresses can be opened.")
             return
         }
+        if (EnginePolicy.decide(url, engineMode) ==
+            EnginePolicy.Engine.SERVO
+        ) {
+            // JS-heavy (AUTO) or user-forced: Servo fallback
+            // surface. Own engine remains default elsewhere.
+            Toast.makeText(
+                this, "Servo fallback for this site " +
+                    "(own engine is default)", Toast.LENGTH_SHORT
+            ).show()
+            startActivity(
+                Intent(this, ServoFallbackActivity::class.java)
+                    .putExtra("url", url)
+            )
+            return
+        }
         if (pushHistory) pushBack()
         forwardStack.clear()
         load(url, allowPrivate)
@@ -1662,6 +1685,8 @@ class MainActivity : Activity() {
             "Reload",
             if (preferRendered) "Reader view (fallback)" else "Rendered view",
             "Rendering demo (fixture)",
+            EnginePolicy.label(engineMode),
+            "Open this page in Servo fallback",
             "Share page", "Open in other browser", "About"
         )
         AlertDialog.Builder(this)
@@ -1684,6 +1709,24 @@ class MainActivity : Activity() {
                     }
                     2 -> showFixture()
                     3 -> {
+                        engineMode = EnginePolicy.nextMode(engineMode)
+                        Toast.makeText(
+                            this, EnginePolicy.label(engineMode),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    4 -> {
+                        val here = tabs[current].url
+                        if (here.startsWith("http")) {
+                            startActivity(
+                                Intent(this, ServoFallbackActivity::class.java)
+                                    .putExtra("url", here)
+                            )
+                        } else Toast.makeText(
+                            this, "Open a page first", Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    5 -> {
                         if (!tabs[current].url.startsWith("http")) {
                             Toast.makeText(this, "Nothing to share yet", Toast.LENGTH_SHORT).show()
                             return@setItems
@@ -1694,7 +1737,7 @@ class MainActivity : Activity() {
                         }
                         startActivity(Intent.createChooser(send, "Share page"))
                     }
-                    4 -> try {
+                    6 -> try {
                         if (!tabs[current].url.startsWith("http")) {
                             Toast.makeText(this, "Nothing to open yet", Toast.LENGTH_SHORT).show()
                             return@setItems
@@ -1703,14 +1746,18 @@ class MainActivity : Activity() {
                     } catch (_: Exception) {
                         Toast.makeText(this, "No other browser found", Toast.LENGTH_SHORT).show()
                     }
-                    5 -> showMessage(
+                    7 -> showMessage(
                         "About Crabby Browser",
                         NativeEngine.version() + "\n\n" +
-                            "Pure-Rust engine, Kotlin Android shell, Material You colors, " +
+                            "Own pure-Rust engine by default, Kotlin Android shell, " +
+                            "Material You colors, " +
                             "regular black dark mode. Canvas rendering surface with reader " +
                             "fallback, plus a bounded slice " +
                             "of Crabby's own JavaScript (inline + external classic " +
                             "scripts; no script network/storage, no modules yet). " +
+                            "Servo (MPL-2.0, some C dependencies) is fallback only " +
+                            "for JS-heavy sites or explicit toggle \u2014 scoped " +
+                            "Browser exception, not pure Rust while Servo ships. " +
                             "No WebView, no telemetry, no account.\n\n" +
                             "Free and open source (MIT). F-Droid + direct APK."
                     )
@@ -1750,6 +1797,7 @@ class MainActivity : Activity() {
         private const val KEY_RENDERED = "prefer_rendered"
         private const val KEY_HISTORY = "history"
         private const val KEY_TRUSTED_HOSTS = "trusted_hosts"
+        private const val KEY_ENGINE_MODE = "engine_mode"
         private const val MAX_FETCH_BYTES = 2 * 1024 * 1024
         private const val MAX_SCRIPTS = 24
         private const val MAX_SCRIPT_BYTES = 256 * 1024

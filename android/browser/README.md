@@ -1,7 +1,13 @@
 # Crabby Browser — Android
 
 First Android app of the Crabby suite (Browser is the Android
-priority). Kotlin shell, pure-Rust engine, no WebView.
+priority). Kotlin shell, own pure-Rust engine by default, no WebView.
+Servo (MPL-2.0, some C dependencies) is fallback only for
+JS-heavy sites (AUTO) or explicit menu toggle — scoped
+Browser exception, not pure Rust while Servo ships. Suite
+claim stays scoped: 19 apps pure Rust on own UI engine;
+Browser embeds Servo fallback for real-web compatibility
+while own engine matures. No telemetry.
 
 - **Shell:** framework Activity + Material theme, Material You
   dynamic colors on Android 12+, regular black dark surfaces.

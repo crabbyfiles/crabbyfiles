@@ -6,6 +6,22 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Browser Android 0.5.2: own engine default, Servo fallback only
+
+AI-assisted. Scoped Browser exception (Roshan decision
+2027-01-01): own pure-Rust engine remains default; Servo
+v0.9.0 (MPL-2.0, some C dependencies, fetched AAR, not
+vendored) opens only for known JS-heavy hosts in AUTO mode
+or explicit menu toggle (AUTO / Own only / Servo).
+`EnginePolicy` routing + tests, `ServoFallbackActivity`,
+build script bundles Servo only when `SERVO_AAR` present
+(stub otherwise, own-only build). Claim scoped honestly;
+never Browser pure-Rust while Servo ships. Razr proof:
+example.com stayed own-engine MainActivity, m.youtube.com
+auto-routed to ServoFallbackActivity, no crash. YouTube
+playback still fails in Servo (MSE/codec) — browse only.
+PR #1553 remains gated/conflicting, not merged.
+
 ### Browser Android: rendered mode (CBDL1 engine + Canvas shell)
 
 AI-assisted. No new dependencies, no WebView/Servo/Boa.
