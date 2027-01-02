@@ -35,6 +35,30 @@ object EnginePolicy {
         Mode.AUTO -> if (isJsHeavy(url)) Engine.SERVO else Engine.OWN
     }
 
+    /** Direct media file -> OS decoder (MediaCodec), not MSE. */
+    fun isDirectMedia(url: String): Boolean {
+        val path = try { URL(url).path.lowercase() } catch (_: Exception) { return false }
+        return listOf(".mp4", ".webm", ".m4v", ".mov", ".mp3", ".m4a", ".ogg")
+            .any { path.endsWith(it) }
+    }
+
+    /** YouTube watch/short -> official nocookie embed (MSE in
+     * Servo); watch page player refuses non-Chrome MSE/codec. */
+    fun youtubeEmbed(url: String): String? {
+        val u = try { URL(url) } catch (_: Exception) { return null }
+        val host = u.host.lowercase()
+        if (!(host == "youtu.be" || host.endsWith("youtube.com"))) return null
+        val id = when {
+            host == "youtu.be" -> u.path.trim('/').substringBefore('/')
+            u.path == "/watch" -> u.query?.split('&')?.firstOrNull { it.startsWith("v=") }?.substring(2)
+            u.path.startsWith("/shorts/") -> u.path.removePrefix("/shorts/").substringBefore('/')
+            u.path.startsWith("/embed/") -> return url
+            else -> null
+        } ?: return null
+        if (!id.matches(Regex("[A-Za-z0-9_-]{6,20}"))) return null
+        return "https://www.youtube-nocookie.com/embed/$id?autoplay=1&playsinline=1"
+    }
+
     fun nextMode(mode: Mode): Mode = when (mode) {
         Mode.AUTO -> Mode.OWN_ONLY
         Mode.OWN_ONLY -> Mode.SERVO

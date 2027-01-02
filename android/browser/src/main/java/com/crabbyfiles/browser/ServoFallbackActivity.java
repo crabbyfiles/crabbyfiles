@@ -1,5 +1,5 @@
 package com.crabbyfiles.browser;
-import android.app.Activity; import android.graphics.Color; import android.os.Bundle; import android.util.Size;
+import android.app.Activity; import android.graphics.Color; import android.graphics.drawable.GradientDrawable; import android.os.Bundle; import android.util.Size;
 import android.view.*; import android.widget.*;
 import org.servo.servoview.JNIServo;
 /**
@@ -16,22 +16,45 @@ public class ServoFallbackActivity extends Activity implements JNIServo.Callback
     String extra=getIntent()!=null?getIntent().getStringExtra("url"):null;
     if(extra!=null&&!extra.isEmpty()) initial=extra;
     else if(getIntent()!=null&&getIntent().getData()!=null) initial=getIntent().getData().toString();
-    LinearLayout root=new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL); root.setBackgroundColor(Color.rgb(18,18,22));
-    TextView title=new TextView(this); title.setText("Crabby Browser \u00b7 Servo fallback (own engine is default)");
-    title.setTextColor(Color.WHITE); title.setTextSize(13); title.setPadding(24,14,24,4);
+    // Clean modern toolbar matching MainActivity: one row,
+    // pill omnibox, small engine badge pill inside it.
+    // Badge tap returns to own engine (default).
+    float den=getResources().getDisplayMetrics().density;
+    java.util.function.IntFunction<Integer> dp=v->(int)(v*den);
+    LinearLayout root=new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL); root.setBackgroundColor(Color.BLACK);
     LinearLayout bar=new LinearLayout(this); bar.setOrientation(LinearLayout.HORIZONTAL);
-    Button own=new Button(this); own.setText("Own engine"); own.setOnClickListener(v->finish());
-    url=new EditText(this); url.setText(initial); url.setSingleLine(true); url.setTextColor(Color.WHITE); url.setHintTextColor(Color.GRAY);
-    Button go=new Button(this); go.setText("Go");
-    go.setOnClickListener(v->{ String u=url.getText().toString().trim(); if(!u.startsWith("http")) u="https://"+u; String fu=u; onGl(()->servo.loadUri(fu)); });
-    bar.addView(own); bar.addView(url,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1)); bar.addView(go);
+    bar.setGravity(Gravity.CENTER_VERTICAL); bar.setPadding(dp.apply(12),dp.apply(10),dp.apply(12),dp.apply(8));
+    LinearLayout pillBox=new LinearLayout(this); pillBox.setOrientation(LinearLayout.HORIZONTAL);
+    pillBox.setGravity(Gravity.CENTER_VERTICAL); pillBox.setPadding(dp.apply(6),dp.apply(4),dp.apply(8),dp.apply(4));
+    GradientDrawable pillBg=new GradientDrawable(); pillBg.setShape(GradientDrawable.RECTANGLE);
+    pillBg.setCornerRadius(dp.apply(28)); pillBg.setColor(Color.rgb(18,18,18)); pillBox.setBackground(pillBg);
+    TextView badge=new TextView(this); badge.setText("\u25cf Servo"); badge.setTextSize(11);
+    badge.setTextColor(Color.rgb(251,146,60)); badge.setGravity(Gravity.CENTER);
+    badge.setPadding(dp.apply(10),dp.apply(5),dp.apply(10),dp.apply(5));
+    GradientDrawable badgeBg=new GradientDrawable(); badgeBg.setShape(GradientDrawable.RECTANGLE);
+    badgeBg.setCornerRadius(dp.apply(20)); badgeBg.setColor(Color.argb(38,234,88,12)); badge.setBackground(badgeBg);
+    badge.setContentDescription("Servo fallback engine. Tap to return to own engine.");
+    badge.setOnClickListener(v->finish());
+    url=new EditText(this); url.setText(initial); url.setSingleLine(true); url.setTextSize(15);
+    url.setTextColor(Color.WHITE); url.setHintTextColor(Color.rgb(170,170,170));
+    url.setBackgroundColor(Color.TRANSPARENT); url.setPadding(dp.apply(10),dp.apply(8),dp.apply(4),dp.apply(8));
+    url.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_GO);
+    Runnable goAction=()->{ String u=url.getText().toString().trim(); if(!u.startsWith("http")) u="https://"+u; String fu=u; onGl(()->servo.loadUri(fu)); };
+    url.setOnEditorActionListener((v,a,e)->{ goAction.run(); return true; });
+    TextView go=new TextView(this); go.setText("\u2192"); go.setTextSize(20); go.setTextColor(Color.WHITE);
+    go.setGravity(Gravity.CENTER); go.setMinWidth(dp.apply(44)); go.setMinHeight(dp.apply(44));
+    go.setContentDescription("Go"); go.setOnClickListener(v->goAction.run());
+    pillBox.addView(badge);
+    pillBox.addView(url,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1));
+    bar.addView(pillBox,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1));
+    bar.addView(go);
     surface=new SurfaceView(this); surface.getHolder().addCallback(this);
     surface.setOnTouchListener((v,e)->{ if(servo==null) return false; int id=e.getPointerId(e.getActionIndex());
       float x=e.getX(e.getActionIndex()),y=e.getY(e.getActionIndex());
       switch(e.getActionMasked()){case MotionEvent.ACTION_DOWN:case MotionEvent.ACTION_POINTER_DOWN:onGl(()->servo.touchDown(x,y,id));break;
       case MotionEvent.ACTION_MOVE:onGl(()->servo.touchMove(x,y,id));break;case MotionEvent.ACTION_UP:case MotionEvent.ACTION_POINTER_UP:onGl(()->servo.touchUp(x,y,id));break;
       case MotionEvent.ACTION_CANCEL:onGl(()->servo.touchCancel(x,y,id));break;} return true;});
-    root.addView(title); root.addView(bar);
+    root.addView(bar);
     root.addView(surface,new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,0,1));
     setContentView(root);
     servo=new JNIServo();

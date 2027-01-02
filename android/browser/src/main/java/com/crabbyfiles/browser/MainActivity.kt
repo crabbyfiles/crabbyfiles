@@ -181,13 +181,35 @@ class MainActivity : Activity() {
             setPadding(dp(12), dp(10), dp(12), dp(6))
             setBackgroundColor(bg)
         }
+        // Pill omnibox with small engine badge inside toolbar:
+        // own engine is default; Servo shows its own badge.
+        val pillBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = pill(surface)
+            setPadding(dp(6), dp(4), dp(8), dp(4))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val engineBadge = TextView(this).apply {
+            text = "● Crabby"
+            textSize = 11f
+            setTextColor(accent)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(20).toFloat()
+                setColor(Color.argb(38, 234, 88, 12))
+            }
+            contentDescription = "Crabby own engine (default)"
+        }
         omnibox = EditText(this).apply {
             hint = "Search or type a URL"
             setHintTextColor(muted)
             setTextColor(ink)
-            textSize = 16f
-            background = pill(surface)
-            setPadding(dp(20), dp(12), dp(20), dp(12))
+            textSize = 15f
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(dp(10), dp(8), dp(4), dp(8))
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             imeOptions = EditorInfo.IME_ACTION_GO
             isSingleLine = true
@@ -201,7 +223,9 @@ class MainActivity : Activity() {
             }
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        topBar.addView(omnibox)
+        pillBox.addView(engineBadge)
+        pillBox.addView(omnibox)
+        topBar.addView(pillBox)
         topBar.addView(barButton("⋮", "Menu") { showMenu() })
         root.addView(topBar)
 
@@ -1092,6 +1116,15 @@ class MainActivity : Activity() {
         val parsed = try { URL(url) } catch (_: Exception) { null }
         if (parsed == null || !isHttpScheme(parsed.protocol)) {
             showMessage("Cannot open", "Only http and https addresses can be opened.")
+            return
+        }
+        if (EnginePolicy.isDirectMedia(url)) {
+            startActivity(Intent(this, VideoActivity::class.java).putExtra("url", url))
+            return
+        }
+        val embed = EnginePolicy.youtubeEmbed(url)
+        if (embed != null && engineMode != EnginePolicy.Mode.OWN_ONLY) {
+            startActivity(Intent(this, ServoFallbackActivity::class.java).putExtra("url", embed))
             return
         }
         if (EnginePolicy.decide(url, engineMode) ==

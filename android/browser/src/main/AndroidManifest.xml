@@ -51,5 +51,8 @@
             android:exported="false"
             android:label="Crabby Browser (Servo fallback)"
             android:configChanges="orientation|screenSize|keyboardHidden" />
+            <activity android:name=".VideoActivity" android:exported="false"
+            android:label="Crabby Browser (OS decoder)"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
     </application>
 </manifest>
