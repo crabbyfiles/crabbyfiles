@@ -10447,12 +10447,16 @@ impl<'d> Interp<'d> {
     /// this control), or wrapping it as the first labelable
     /// descendant. Document order.
     fn label_paths_for(&self, control_path: &[usize]) -> Vec<Vec<usize>> {
-        fn walk(el: &Element, path: &[usize], out: &mut Vec<(Vec<usize>, Element)>) {
+        // Walk by reference: cloning each element would deep-copy
+        // every subtree, making one `labels` access quadratic in
+        // document size on a hostile deeply-nested page. Only
+        // tag/id/for are read from the collected elements.
+        fn walk<'a>(el: &'a Element, path: &[usize], out: &mut Vec<(Vec<usize>, &'a Element)>) {
             for (index, child) in el.children.iter().enumerate() {
                 if let Node::Element(child) = child {
                     let mut child_path = path.to_vec();
                     child_path.push(index);
-                    out.push((child_path.clone(), child.clone()));
+                    out.push((child_path.clone(), child));
                     walk(child, &child_path, out);
                 }
             }

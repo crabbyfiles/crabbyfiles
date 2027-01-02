@@ -1282,6 +1282,12 @@ impl Form {
         let mut radio_groups_done: Vec<String> = Vec::new();
         for (i, c) in self.controls.iter().enumerate() {
             if c.kind == ControlKind::Radio {
+                // Only a candidate claims its group: a barred
+                // (e.g. disabled) first member must not suppress
+                // a required enabled sibling's report.
+                if !c.will_validate() {
+                    continue;
+                }
                 if radio_groups_done.contains(&c.name) {
                     continue;
                 }
@@ -2895,6 +2901,25 @@ line two</textarea>
         assert!(f.control_validity(ok, "").unwrap().0.valid());
         let (s, msg) = f.control_validity(ok, "nope").unwrap();
         assert!(s.custom_error && msg == "nope");
+    }
+
+    #[test]
+    fn validity_disabled_first_radio_does_not_suppress_group() {
+        // Regression: the radio-group dedup in validate() used
+        // to claim the group on the first member seen, so a
+        // disabled first radio suppressed the report for a
+        // required, unchecked, enabled sibling and submission
+        // validation passed an unsatisfied required group.
+        let f = one_form(
+            "<form>\
+             <input type=radio name=choice value=a disabled>\
+             <input type=radio name=choice value=b required>\
+             </form>",
+        );
+        assert!(!f.controls[0].will_validate());
+        assert!(f.controls[1].will_validate());
+        assert!(f.control_validity(1, "").unwrap().0.value_missing);
+        assert_eq!(f.validate(), vec!["choice is required".to_string()]);
     }
 
     #[test]
