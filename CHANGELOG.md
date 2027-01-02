@@ -6,6 +6,27 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Browser Android 0.5.5: site-load optimization, downloads, Servo keyboard
+
+AI-assisted. Own engine: in-memory HTTP cache (16 MiB LRU,
+Cache-Control freshness capped 1h, ETag/Last-Modified
+revalidation, no-store/private never stored, nothing on
+disk), parallel external-script fetch (6 workers, document
+order + size caps preserved) with a 6s script budget so
+slow third-party scripts cannot block first render,
+keep-alive connection reuse (no disconnect on success),
+60s DNS private-check cache, streaming read buffer (no
+2 MiB zeroed alloc per fetch), image pool 3->6, CrabbyPerf
+load timing log. Downloads via system DownloadManager
+(confirm dialog, menu + downloadable-file intercept, own
+and Servo). Servo keyboard: onImeShow/Hide wired to a
+hidden IME editor forwarding keydown/keyup; reload and
+download toolbar buttons; adjustResize. Native libs
+compressed in APK (extractNativeLibs) for size. Servo fallback: dirty-driven ~60fps frame
+loop (was fixed 50ms/20fps unconditional). Razr before/
+after timings in PR #1553 comment. PR remains gated.
+
+
 ### Browser Android 0.5.2: own engine default, Servo fallback only
 
 AI-assisted. Scoped Browser exception (Roshan decision

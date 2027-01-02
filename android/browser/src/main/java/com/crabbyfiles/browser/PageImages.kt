@@ -36,7 +36,7 @@ class PageImages(
     private var pageIsHttps = true
     private var pageAllowPrivate = false
     private var fetchedThisPage = 0
-    private val pool = Executors.newFixedThreadPool(3) { r ->
+    private val pool = Executors.newFixedThreadPool(6) { r ->
         Thread(r, "crabby-image").apply { isDaemon = true }
     }
 

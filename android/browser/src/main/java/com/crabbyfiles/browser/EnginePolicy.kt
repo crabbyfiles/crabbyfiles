@@ -21,7 +21,12 @@ object EnginePolicy {
         "youtube.com", "youtu.be", "google.com", "gmail.com",
         "facebook.com", "instagram.com", "x.com", "twitter.com",
         "reddit.com", "netflix.com", "spotify.com", "twitch.tv",
-        "discord.com", "slack.com", "notion.so", "figma.com"
+        "discord.com", "slack.com", "notion.so", "figma.com",
+        "github.com", "gitlab.com", "stackoverflow.com",
+        "amazon.com", "ebay.com", "linkedin.com", "whatsapp.com",
+        "chatgpt.com", "openai.com", "claude.ai", "outlook.com",
+        "office.com", "microsoft.com", "apple.com", "paypal.com",
+        "booking.com", "airbnb.com", "walmart.com", "target.com"
     )
 
     fun isJsHeavy(url: String): Boolean {

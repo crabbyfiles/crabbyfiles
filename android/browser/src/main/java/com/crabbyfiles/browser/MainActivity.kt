@@ -2,6 +2,9 @@ package com.crabbyfiles.browser
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.DownloadManager
+import android.content.Context
+import android.os.Environment
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
@@ -11,6 +14,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.util.Log
+import android.util.LruCache
 import android.os.Looper
 import android.text.Editable
 import android.text.InputType
@@ -30,6 +35,9 @@ import android.widget.Toast
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URL
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
@@ -119,6 +127,28 @@ class MainActivity : Activity() {
         Thread(r, "crabby-session").apply { isDaemon = true }
     }
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    // In-memory HTTP cache (process lifetime only, nothing
+    // persists to disk): repeat navigations, back/forward,
+    // shared scripts and images skip the network. Freshness
+    // from Cache-Control max-age (capped 1h); stale entries
+    // with ETag/Last-Modified revalidate with a conditional
+    // request (304 = reuse). no-store/no-cache/private are
+    // never stored. Byte-sized LRU, 16 MiB.
+    private data class CachedResponse(
+        val finalUrl: String, val bytes: ByteArray,
+        val headers: List<Pair<String, String>>,
+        val contentType: String?, val expiresAtMs: Long,
+        val etag: String?, val lastModified: String?
+    )
+    private val httpCache = object : LruCache<String, CachedResponse>(16 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: CachedResponse): Int =
+            value.bytes.size + 256
+    }
+    // DNS private-check cache: resolvesPrivate ran a fresh
+    // lookup on every hop and every redirect check (several
+    // per fetch). 60s TTL keeps rebinding window bounded.
+    private val dnsCache = ConcurrentHashMap<String, Pair<Boolean, Long>>()
     private lateinit var editor: EditText
     private var editorGuard = false
     private var pendingSetValue: Runnable? = null
@@ -1118,6 +1148,7 @@ class MainActivity : Activity() {
             showMessage("Cannot open", "Only http and https addresses can be opened.")
             return
         }
+        if (isDownloadable(url)) { confirmDownload(url); return }
         if (EnginePolicy.isDirectMedia(url)) {
             startActivity(Intent(this, VideoActivity::class.java).putExtra("url", url))
             return
@@ -1187,11 +1218,13 @@ class MainActivity : Activity() {
             // page, never a crash. One total deadline covers
             // the page fetch and every external script fetch.
             val deadlineNanos = System.nanoTime() + TOTAL_DEADLINE_MS * 1_000_000L
+            val loadT0 = System.nanoTime()
             val result = try {
                 fetch(url, allowPrivate, deadlineNanos)
             } catch (e: Throwable) {
                 FetchResult.Err("${e.javaClass.simpleName}: ${e.message}")
             }
+            val fetchMs = (System.nanoTime() - loadT0) / 1_000_000
             var displayList: DisplayList? = null
             var openedSession: NativeEngine.PageSession? = null
             val extracted = if (result is FetchResult.Ok) {
@@ -1229,6 +1262,9 @@ class MainActivity : Activity() {
                     null
                 }
             } else null
+            Log.i("CrabbyPerf", "load url=$url fetchMs=$fetchMs " +
+                "engineMs=${(System.nanoTime() - loadT0) / 1_000_000 - fetchMs} " +
+                "totalMs=${(System.nanoTime() - loadT0) / 1_000_000}")
             runOnUiThread {
                 // Drop stale completions: a newer navigation, tab
                 // switch, home, or a finishing activity owns the UI.
@@ -1304,6 +1340,18 @@ class MainActivity : Activity() {
                             } else if (body.isBlank()) {
                                 openedSession?.let { orphan ->
                                     sessionExecutor.execute { orphan.close() }
+                                }
+                                // Own engine got nothing readable:
+                                // in AUTO, fall back to Servo so
+                                // the page still works instead of
+                                // a dead-end message.
+                                if (engineMode == EnginePolicy.Mode.AUTO) {
+                                    Toast.makeText(this@MainActivity,
+                                        "Opening in Servo fallback",
+                                        Toast.LENGTH_SHORT).show()
+                                    startActivity(Intent(this@MainActivity,
+                                        ServoFallbackActivity::class.java)
+                                        .putExtra("url", result.finalUrl))
                                 }
                                 showMessage(
                                     title,
@@ -1416,14 +1464,20 @@ class MainActivity : Activity() {
             o[0] >= 224
     }
 
-    private fun resolvesPrivate(host: String): Boolean = try {
-        InetAddress.getAllByName(host).any { addr ->
-            addr.isLoopbackAddress || addr.isSiteLocalAddress ||
-                addr.isLinkLocalAddress || addr.isAnyLocalAddress ||
-                addr.isMulticastAddress || isPrivateHost(addr.hostAddress)
+    private fun resolvesPrivate(host: String): Boolean {
+        val now = System.currentTimeMillis()
+        dnsCache[host]?.let { (v, exp) -> if (now < exp) return v }
+        val v = try {
+            InetAddress.getAllByName(host).any { addr ->
+                addr.isLoopbackAddress || addr.isSiteLocalAddress ||
+                    addr.isLinkLocalAddress || addr.isAnyLocalAddress ||
+                    addr.isMulticastAddress || isPrivateHost(addr.hostAddress)
+            }
+        } catch (_: Exception) {
+            false
         }
-    } catch (_: Exception) {
-        false
+        dnsCache[host] = v to now + 60_000
+        return v
     }
 
     /**
@@ -1443,6 +1497,16 @@ class MainActivity : Activity() {
         maxBytes: Int,
         accept: String
     ): BytesResult {
+        // Fresh cache hit: no network, no DNS. Stale entry
+        // with validators revalidates on the first hop.
+        val cached = httpCache.get(url)
+        if (cached != null && cached.bytes.size <= maxBytes &&
+            System.currentTimeMillis() < cached.expiresAtMs
+        ) {
+            return BytesResult.Ok(
+                cached.finalUrl, cached.bytes, cached.headers, cached.contentType
+            )
+        }
         var currentUrl = url
         fun remainingMs(): Long =
             ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(0)
@@ -1485,7 +1549,27 @@ class MainActivity : Activity() {
                         "Chrome/131.0.0.0 Mobile Safari/537.36 CrabbyBrowser/0.3"
                 )
                 conn.setRequestProperty("Accept", accept)
+                if (hop == 0 && cached != null) {
+                    cached.etag?.let { conn.setRequestProperty("If-None-Match", it) }
+                    cached.lastModified?.let {
+                        conn.setRequestProperty("If-Modified-Since", it)
+                    }
+                }
                 val code = conn.responseCode
+                if (code == 304 && cached != null && cached.bytes.size <= maxBytes) {
+                    // Revalidated: refresh freshness, reuse body.
+                    val cc = conn.getHeaderField("Cache-Control") ?: ""
+                    val maxAge = Regex("max-age=(\\d+)").find(cc)
+                        ?.groupValues?.get(1)?.toLongOrNull()
+                    val ttlMs = ((maxAge ?: 60L).coerceIn(0, 3600)) * 1000
+                    httpCache.put(url, cached.copy(
+                        expiresAtMs = System.currentTimeMillis() + ttlMs))
+                    try { conn.inputStream.close() } catch (_: Exception) {}
+                    return BytesResult.Ok(
+                        cached.finalUrl, cached.bytes,
+                        cached.headers, cached.contentType
+                    )
+                }
                 if (code in intArrayOf(301, 302, 303, 307, 308)) {
                     val loc = conn.getHeaderField("Location")
                         ?: return BytesResult.Err("Redirect without a destination (HTTP $code).")
@@ -1520,38 +1604,65 @@ class MainActivity : Activity() {
                                 "private/local address (${next.host})."
                         )
                     }
+                    try { conn.inputStream.close() } catch (_: Exception) {}
                     currentUrl = next.toString()
                     return@repeat
                 }
                 if (code !in 200..299) return BytesResult.Err("HTTP $code from $currentUrl")
                 val headers = securityHeaders(conn)
+                // Stream into a growing buffer: the old code
+                // zeroed a maxBytes+1 array (2 MiB for pages)
+                // on every fetch.
                 val bytes = conn.inputStream.use { input ->
-                    val buf = ByteArray(maxBytes + 1)
+                    val out = ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
+                    val buf = ByteArray(32 * 1024)
                     var total = 0
-                    while (total <= maxBytes) {
+                    while (true) {
                         if (remainingMs() <= 0) {
                             return BytesResult.Err("Timed out loading page.")
                         }
-                        // Re-clamp per read so a drip-feed cannot block
-                        // one final read past the total deadline.
                         conn.readTimeout = minOf(PER_READ_TIMEOUT_MS, remainingMs())
                             .toInt().coerceAtLeast(1)
-                        val n = input.read(buf, total, buf.size - total)
+                        val n = input.read(buf)
                         if (n < 0) break
                         total += n
+                        if (total > maxBytes) {
+                            return BytesResult.Err(
+                                "Response is larger than ${maxBytes / 1024} KiB; refused."
+                            )
+                        }
+                        out.write(buf, 0, n)
                     }
-                    if (total > maxBytes) {
-                        return BytesResult.Err(
-                            "Response is larger than ${maxBytes / 1024} KiB; refused."
-                        )
+                    out.toByteArray()
+                }
+                // Store cacheable responses (memory only).
+                val cc = (conn.getHeaderField("Cache-Control") ?: "").lowercase()
+                if (!cc.contains("no-store") && !cc.contains("no-cache") &&
+                    !cc.contains("private")
+                ) {
+                    val maxAge = Regex("max-age=(\\d+)").find(cc)
+                        ?.groupValues?.get(1)?.toLongOrNull()
+                    val defaultTtl = when {
+                        accept.startsWith("image/") -> 300L
+                        accept.contains("javascript") -> 300L
+                        else -> 30L
                     }
-                    buf.copyOf(total)
+                    val ttlMs = ((maxAge ?: defaultTtl).coerceIn(0, 3600)) * 1000
+                    if (ttlMs > 0) httpCache.put(url, CachedResponse(
+                        currentUrl, bytes, headers, conn.contentType,
+                        System.currentTimeMillis() + ttlMs,
+                        conn.getHeaderField("ETag"),
+                        conn.getHeaderField("Last-Modified")
+                    ))
                 }
                 return BytesResult.Ok(currentUrl, bytes, headers, conn.contentType)
             } catch (e: Exception) {
+                // Disconnect only on error; successful reads
+                // return the connection to the keep-alive pool
+                // so scripts/images on the same host reuse the
+                // TLS session instead of a fresh handshake.
+                try { conn.disconnect() } catch (_: Exception) {}
                 return BytesResult.Err("${e.javaClass.simpleName}: ${e.message}")
-            } finally {
-                conn.disconnect()
             }
         }
         return BytesResult.Err("Too many redirects.")
@@ -1631,23 +1742,43 @@ class MainActivity : Activity() {
         if (plan.isEmpty()) return emptyList()
         val pageHost = try { URL(page.finalUrl).host } catch (_: Exception) { "" }
         val pagePrivate = isPrivateHost(pageHost) || resolvesPrivate(pageHost)
+        // Fetch scripts in parallel (was strictly sequential:
+        // 24 scripts x RTT+TLS each). Order and the total
+        // size cap are still applied in document order.
+        val entries = plan.take(MAX_SCRIPTS)
+        // Script budget: slow third-party scripts must not
+        // block first render for the full 30s page deadline
+        // (HN/crabbyfiles took 20-33s on Razr, mostly script
+        // waits). Scripts not fetched in 6s become error
+        // records and the page renders without them.
+        val scriptDeadline = minOf(
+            deadlineNanos, System.nanoTime() + 6_000_000_000L)
+        val pool = Executors.newFixedThreadPool(6) { r ->
+            Thread(r, "crabby-script").apply { isDaemon = true }
+        }
+        val futures = entries.map { entry ->
+            pool.submit(Callable<BytesResult> {
+                if (generation != loadGeneration ||
+                    System.nanoTime() >= scriptDeadline
+                ) {
+                    BytesResult.Err("timed out before script fetch")
+                } else {
+                    fetchBytes(
+                        entry.url, pagePrivate, scriptDeadline, MAX_SCRIPT_BYTES,
+                        "text/javascript,application/javascript,*/*;q=0.1"
+                    )
+                }
+            })
+        }
         val out = mutableListOf<NativeEngine.ExternalScript>()
         var totalBytes = 0
-        for (entry in plan.take(MAX_SCRIPTS)) {
-            if (generation != loadGeneration) break
-            if (System.nanoTime() >= deadlineNanos) {
-                out.add(
-                    NativeEngine.ExternalScript(
-                        entry.index, entry.url, ByteArray(0),
-                        "timed out before script fetch", emptyList()
-                    )
-                )
-                continue
+        entries.forEachIndexed { i, entry ->
+            val result = try {
+                futures[i].get()
+            } catch (e: Exception) {
+                BytesResult.Err("${e.javaClass.simpleName}: ${e.message}")
             }
-            when (val result = fetchBytes(
-                entry.url, pagePrivate, deadlineNanos, MAX_SCRIPT_BYTES,
-                "text/javascript,application/javascript,*/*;q=0.1"
-            )) {
+            when (result) {
                 is BytesResult.Err -> out.add(
                     NativeEngine.ExternalScript(
                         entry.index, entry.url, ByteArray(0),
@@ -1674,6 +1805,7 @@ class MainActivity : Activity() {
                 }
             }
         }
+        pool.shutdown()
         return out
     }
 
@@ -1720,7 +1852,7 @@ class MainActivity : Activity() {
             "Rendering demo (fixture)",
             EnginePolicy.label(engineMode),
             "Open this page in Servo fallback",
-            "Share page", "Open in other browser", "About"
+            "Download this page/file", "Share page", "Open in other browser", "About"
         )
         AlertDialog.Builder(this)
             .setItems(items) { _, which ->
@@ -1760,6 +1892,11 @@ class MainActivity : Activity() {
                         ).show()
                     }
                     5 -> {
+                        val here = tabs[current].url
+                        if (here.startsWith("http")) confirmDownload(here)
+                        else Toast.makeText(this, "Nothing to download yet", Toast.LENGTH_SHORT).show()
+                    }
+                    6 -> {
                         if (!tabs[current].url.startsWith("http")) {
                             Toast.makeText(this, "Nothing to share yet", Toast.LENGTH_SHORT).show()
                             return@setItems
@@ -1770,7 +1907,7 @@ class MainActivity : Activity() {
                         }
                         startActivity(Intent.createChooser(send, "Share page"))
                     }
-                    6 -> try {
+                    7 -> try {
                         if (!tabs[current].url.startsWith("http")) {
                             Toast.makeText(this, "Nothing to open yet", Toast.LENGTH_SHORT).show()
                             return@setItems
@@ -1779,7 +1916,7 @@ class MainActivity : Activity() {
                     } catch (_: Exception) {
                         Toast.makeText(this, "No other browser found", Toast.LENGTH_SHORT).show()
                     }
-                    7 -> showMessage(
+                    8 -> showMessage(
                         "About Crabby Browser",
                         NativeEngine.version() + "\n\n" +
                             "Own pure-Rust engine by default, Kotlin Android shell, " +
@@ -1796,6 +1933,45 @@ class MainActivity : Activity() {
                     )
                 }
             }
+            .show()
+    }
+
+    private fun isDownloadable(url: String): Boolean {
+        val path = try { URL(url).path.lowercase() } catch (_: Exception) { return false }
+        return listOf(".pdf", ".zip", ".tar", ".gz", ".tgz", ".xz", ".bz2",
+            ".apk", ".dmg", ".iso", ".csv", ".doc", ".docx", ".xls", ".xlsx",
+            ".ppt", ".pptx", ".epub", ".bin", ".deb", ".rpm", ".msi", ".exe")
+            .any { path.endsWith(it) }
+    }
+
+    /** Downloads via system DownloadManager: notification,
+     *  Downloads folder, pause/resume handled by Android.
+     *  Always confirm first (file name + host shown). */
+    private fun confirmDownload(url: String) {
+        val name = try {
+            URL(url).path.substringAfterLast('/').ifEmpty { "download" }
+        } catch (_: Exception) { "download" }
+        AlertDialog.Builder(this)
+            .setTitle("Download file?")
+            .setMessage("$name\n\n$url")
+            .setPositiveButton("Download") { _, _ ->
+                try {
+                    val req = DownloadManager.Request(Uri.parse(url))
+                        .setTitle(name)
+                        .setDescription(url)
+                        .setNotificationVisibility(
+                            DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                        .setDestinationInExternalPublicDir(
+                            Environment.DIRECTORY_DOWNLOADS, name)
+                    (getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager)
+                        .enqueue(req)
+                    Toast.makeText(this, "Downloading $name", Toast.LENGTH_LONG).show()
+                } catch (e: Exception) {
+                    Toast.makeText(this, "Download failed: ${e.message}",
+                        Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("Cancel") { _, _ -> }
             .show()
     }
 
