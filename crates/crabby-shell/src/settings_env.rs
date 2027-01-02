@@ -184,22 +184,44 @@ pub fn bounded_echo(text: &str) -> String {
 /// a bounded input; a secret extending past the head is cut
 /// with the head and its in-head part redacts.
 fn redact_credentials(text: &str) -> String {
-    // URL userinfo: scheme://user:password@host.
-    let mut text = text.to_string();
-    if let Some(scheme_end) = text.find("://") {
-        let rest = &text[scheme_end + 3..];
+    // URL userinfo: scheme://user:password@host. Judge every
+    // authority in the text; a benign first URL must not shield
+    // a credential-bearing later URL.
+    let mut redacted = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(relative_scheme_end) = text[cursor..].find("://") {
+        let scheme_end = cursor + relative_scheme_end;
+        let authority_start = scheme_end + 3;
+        let rest = &text[authority_start..];
         let seg_len = rest
             .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
             .unwrap_or(rest.len());
         let segment = &rest[..seg_len];
-        if let Some(at) = segment.rfind('@') {
-            if let Some(colon) = segment[..at].find(':') {
-                let start = scheme_end + 3 + colon + 1;
-                let end = scheme_end + 3 + at;
-                text.replace_range(start..end, "[redacted]");
-            }
+        let credential_span = segment.rfind('@').and_then(|at| {
+            segment[..at]
+                .find(':')
+                .map(|colon| (authority_start + colon + 1, authority_start + at))
+        });
+        if let Some((start, end)) = credential_span {
+            redacted.push_str(&text[cursor..start]);
+            redacted.push_str("[redacted]");
+            cursor = end;
+        } else {
+            // Advance only past this scheme delimiter, not to
+            // the segment end: a later authority may be glued
+            // to this one by a comma, backslash, semicolon,
+            // quote, or no separator at all, putting its
+            // scheme colon inside this segment and its slashes
+            // at the segment end. Rescanning from the authority
+            // start judges that later authority too, and still
+            // makes progress because the authority start is
+            // past the current scheme delimiter.
+            redacted.push_str(&text[cursor..authority_start]);
+            cursor = authority_start;
         }
     }
+    redacted.push_str(&text[cursor..]);
+    let text = redacted;
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let byte_at = |i: usize| chars.get(i).map(|(b, _)| *b).unwrap_or(text.len());
     let mut out = String::new();
@@ -1672,7 +1694,10 @@ fn expand_inner(
             // Bounded brace search: a valid name closes within
             // the name cap, so a flood of open braces cannot
             // force quadratic rescans.
-            let window_end = (i + 2 + MAX_NAME_LEN + 1).min(bytes.len());
+            let mut window_end = (i + 2 + MAX_NAME_LEN + 1).min(bytes.len());
+            while window_end > i + 2 && !value.is_char_boundary(window_end) {
+                window_end -= 1;
+            }
             match value[i + 2..window_end].find('}') {
                 Some(end) => (&value[i + 2..i + 2 + end], i + 2 + end + 1),
                 None => {
@@ -3352,6 +3377,76 @@ mod bundle_hardening_tests {
         };
         assert!(!format!("{set:?}").contains("hunter2secret"));
         assert!(!format!("{:?}", set.expand("$TOKEN")).contains("hunter2secret"));
+    }
+
+    #[test]
+    fn every_url_authority_redacts_and_multibyte_expand_is_safe() {
+        for (input, expected) in [
+            (
+                "https://example.com https://user:hunter2secret@host.example",
+                "https://example.com https://user:[redacted]@host.example",
+            ),
+            (
+                "https://one:hunter2secret@first.example https://two:secondsecret@second.example",
+                "https://one:[redacted]@first.example https://two:[redacted]@second.example",
+            ),
+            (
+                "https://example.com/path https://host.example?next=/home",
+                "https://example.com/path https://host.example?next=/home",
+            ),
+            // A benign first authority must not shield a later
+            // credential authority whatever separates them:
+            // comma, backslash, semicolon, quote, or nothing.
+            (
+                "https://example.com,https://user:hunter2secret@host.example",
+                "https://example.com,https://user:[redacted]@host.example",
+            ),
+            (
+                "https://example.com\\https://user:hunter2secret@host.example",
+                "https://example.com\\https://user:[redacted]@host.example",
+            ),
+            (
+                "https://example.com;https://user:hunter2secret@host.example",
+                "https://example.com;https://user:[redacted]@host.example",
+            ),
+            (
+                "https://example.com\"https://user:hunter2secret@host.example",
+                "https://example.com\"https://user:[redacted]@host.example",
+            ),
+            (
+                "https://example.comhttps://user:hunter2secret@host.example",
+                "https://example.comhttps://user:[redacted]@host.example",
+            ),
+            (
+                "https://user@first.example,https://two:secondsecret@second.example",
+                "https://user@first.example,https://two:[redacted]@second.example",
+            ),
+            (
+                "https://host.example:8443,https://user:hunter2secret@host.example",
+                "https://host.example:8443,https://user:[redacted]@host.example",
+            ),
+            // Benign glued authorities stay byte-exact.
+            (
+                "https://example.com,https://host.example/path",
+                "https://example.com,https://host.example/path",
+            ),
+            (
+                "https://user@first.example\\https://host.example:8443",
+                "https://user@first.example\\https://host.example:8443",
+            ),
+        ] {
+            assert_eq!(bounded_render(input, 128), expected, "{input}");
+            assert_eq!(secret_shaped_value("PLAIN", input), input != expected);
+            let debug = format!("{:?}", var("PLAIN", input));
+            assert!(!debug.contains("hunter2secret"), "{debug}");
+            assert!(!debug.contains("secondsecret"), "{debug}");
+        }
+
+        let multibyte = format!("${{{}", "é".repeat(100));
+        let expansion = EnvSet::default().expand(&multibyte);
+        assert_eq!(expansion.text, multibyte);
+        assert!(expansion.unresolved.is_empty());
+        assert!(!expansion.truncated);
     }
 
     #[test]
