@@ -174,6 +174,18 @@ the workflows are currently disabled (last runs 2026-12-26).
         triggered by this bundle). Remainder above stays
         unchecked (a real Packaging workflow run and
         on-device nearby-sharing JNI proof still owed).
+  - [x] Linux leg: local packaging gate re-run green on
+        current main `053e8c0bb` — `packaging/
+        test-packaging.py` all checks passed rc=0,
+        `packaging/check-dependencies.py` OK (197 shipped
+        external, 97 prototype external),
+        `packaging/check-release-facts.py` and
+        `--self-test` rc=0 (catalog 1295 typed actions,
+        suite 40 rows, 3241 screenshots, 52 crates)
+        (2027-01-02 packaging/gate bundle; no workflow
+        triggered). Remainder above stays unchecked (a
+        real Packaging workflow run and on-device
+        nearby-sharing JNI proof still owed).
 - [ ] Shared redactor crate (`crates/crabby-redact`, added
       2026-12-27; Firewall migrated in #2391): confirm secrets
       are actually redacted in real logs and support bundles on
@@ -2410,6 +2422,18 @@ is not lost while they wait.
         fix, spaces/upgrade/idempotent-uninstall edges).
         Remainder above stays unchecked (real Windows/MSIX/
         signing leg still owed).
+  - [x] Linux leg: core-only sandbox install/uninstall +
+        refusal edges on current main `053e8c0bb` (stub
+        core binary, placement only) — 14 files installed
+        (binary byte-identical/executable, desktop Exec
+        rewritten, PNG 16-512 + scalable SVG +
+        `index.theme` + icon cache, manifest 1 row),
+        `--uninstall` x2 left 0 files; relative-prefix and
+        missing-binary refusals rc=1 with nothing
+        installed — evidence: docs/RELEASE_CHECKLIST.md
+        core-only sandbox + refusal legs (2027-01-02).
+        Remainder above stays unchecked (real Windows/
+        MSIX/signing leg still owed).
 - [ ] Dependency audit (`cargo audit`) and license check per
       release; no C/framework/webview regression
   - [x] Linux leg: dependency allowlist verified set-equal
@@ -2422,6 +2446,15 @@ is not lost while they wait.
         external). Remainder above stays unchecked (real
         `cargo audit` run + license check still owed;
         cargo-audit not installed on this VM).
+  - [x] Linux leg: shipped + prototype allowlists in
+        parity on current main `053e8c0bb` —
+        `packaging/check-dependencies.py` rc=0 (197
+        shipped external, 97 prototype external,
+        allowlists + audit counts in parity) (2027-01-02
+        packaging/gate bundle). Remainder above stays
+        unchecked (real `cargo audit` run + license check
+        still owed; cargo-audit not installed on this
+        VM).
 - [ ] Performance/RAM on real hardware (VM/CI numbers are not
       real-hardware proof)
 
