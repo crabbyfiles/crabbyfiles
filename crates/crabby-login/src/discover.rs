@@ -1806,6 +1806,12 @@ fn desktop_session_is_hidden(content: &str) -> bool {
 /// with cleaner permissions. Outside system dirs (tests,
 /// per-user dirs) group-writable by the owner's own group
 /// (umask 002) is ordinary and allowed.
+///
+/// Unix only: `mode`/`uid` (and the `euid()` comparison
+/// below) have no Windows equivalent, and every caller is
+/// already `#[cfg(unix)]`, so the check does not exist on
+/// other platforms rather than inventing a fake uid.
+#[cfg(unix)]
 fn session_file_trusted(dir: &Path, mode: u32, uid: u32) -> bool {
     if mode & 0o7002 != 0 {
         return false;

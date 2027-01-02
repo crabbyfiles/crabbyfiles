@@ -33,6 +33,40 @@ AI-assisted. No new dependencies.
   clearing a single-select from script re-defaults instead of
   holding an empty selection.
 
+### Packaging: checker-mutation harness clean fixture
+
+AI-assisted. No new dependencies.
+
+- `packaging/test-checker-mutations.py` exited 1 while
+  reporting 0 false-green / 53 of 53 caught: its
+  release-facts fixture placeholder-created an empty
+  `crates/crabby-agent/src/apps.rs` (docs reference the
+  path), and `check-release-facts.py` fail-closes on an
+  existing `apps.rs` with no `CATALOG_PIN`, so the clean
+  fixture failed. The fixture now copies `apps.rs`
+  verbatim (the pin is genuinely checked), and the
+  harness summary names any clean-fixture failures so
+  the rc is never a bare contradiction again. Checker
+  strictness and the mutation set are unchanged.
+
+### Windows compile fixes: unix-only helpers gated
+
+AI-assisted. No new dependencies.
+
+- `crabby-login` did not compile on Windows:
+  `session_file_trusted` called the `#[cfg(unix)]`
+  `euid()` unconditionally while every caller was already
+  unix-gated. The trust check (mode/uid semantics with no
+  Windows equivalent) is now unix-only itself rather than
+  inventing a fake uid; unix behaviour is unchanged.
+  Same-pattern breaks found by a workspace Windows
+  cross-check and fixed: a mode-000 unreadable-directory
+  test in `crabby-archive`, non-UTF-8 `OsStr` and dangling
+  symlink tests in `crabby-image-viewer` (all unix-only
+  shapes, now gated), and `crabby-compat`'s portable
+  `file_test_dir` test helper, which was unix-gated while
+  a portable test used it (gate removed).
+
 ### Explorer: OOXML/ODF/EPUB core-properties editing
 
 AI-assisted. No new dependencies.
