@@ -819,3 +819,301 @@ mod proof25_tests {
         assert!(back.validate().is_ok());
     }
 }
+
+/// Counts-only digest of the settings, computed over a
+/// bounded prefix of each list. Location names, dial codes,
+/// modem names, ports, and driver versions are never copied
+/// into the digest, so it is safe to log or announce for
+/// forged settings. `truncated` says a list held more
+/// entries than the model caps allow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhoneModemBoundedDigest {
+    pub locations: usize,
+    pub modems: usize,
+    pub scanned_locations: usize,
+    pub scanned_modems: usize,
+    pub truncated: bool,
+    pub tone_locations: usize,
+    pub pulse_locations: usize,
+    pub locations_with_outside_line_prefix: usize,
+    pub locations_with_call_waiting_disable_code: usize,
+    pub modems_with_driver_version: usize,
+    pub modems_with_reported_speed: usize,
+    /// Fastest scanned modem speed, clamped to
+    /// `MAX_MODEM_SPEED_BPS`; 0 when none was reported.
+    pub fastest_scanned_speed_bps: u32,
+    /// Whether the current location names a scanned location.
+    /// The name itself is never exposed.
+    pub current_location_resolves: bool,
+}
+
+impl PhoneModemBoundedDigest {
+    /// Fixed-label, counts-only announcement. No name, code,
+    /// or port from the settings can appear in it.
+    pub fn announcement(&self) -> String {
+        format!(
+            "Phone and modem: {} dialing locations ({} tone, {} pulse), \
+             {} modems.",
+            self.locations, self.tone_locations, self.pulse_locations, self.modems,
+        )
+    }
+}
+
+/// One recovery step for forged or drifted settings, in the
+/// order `recovery_plan` emits them. Steps carry counts
+/// only, never the offending names, codes, or ports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhoneModemRecoveryStep {
+    TruncateLocations { excess: usize },
+    DropInvalidLocations { count: usize },
+    DropDuplicateLocations { count: usize },
+    TruncateModems { excess: usize },
+    DropInvalidModems { count: usize },
+    DropDuplicateModems { count: usize },
+    ResetCurrentLocation,
+}
+
+impl PhoneModemRecoveryStep {
+    pub fn label(self) -> &'static str {
+        match self {
+            PhoneModemRecoveryStep::TruncateLocations { .. } => "truncate locations",
+            PhoneModemRecoveryStep::DropInvalidLocations { .. } => "drop invalid locations",
+            PhoneModemRecoveryStep::DropDuplicateLocations { .. } => "drop duplicate locations",
+            PhoneModemRecoveryStep::TruncateModems { .. } => "truncate modems",
+            PhoneModemRecoveryStep::DropInvalidModems { .. } => "drop invalid modems",
+            PhoneModemRecoveryStep::DropDuplicateModems { .. } => "drop duplicate modems",
+            PhoneModemRecoveryStep::ResetCurrentLocation => "reset current location",
+        }
+    }
+}
+
+impl PhoneModemSettings {
+    /// Bounded digest: at most `MAX_LOCATIONS` locations and
+    /// `MAX_MODEMS` modems are inspected, however long the
+    /// forged lists are.
+    pub fn bounded_digest(&self) -> PhoneModemBoundedDigest {
+        let mut digest = PhoneModemBoundedDigest {
+            locations: self.locations.len(),
+            modems: self.modems.len(),
+            truncated: self.locations.len() > MAX_LOCATIONS || self.modems.len() > MAX_MODEMS,
+            ..PhoneModemBoundedDigest::default()
+        };
+        for location in self.locations.iter().take(MAX_LOCATIONS) {
+            digest.scanned_locations += 1;
+            if location.tone_dialing {
+                digest.tone_locations += 1;
+            } else {
+                digest.pulse_locations += 1;
+            }
+            if location.outside_line_prefix.is_some() {
+                digest.locations_with_outside_line_prefix += 1;
+            }
+            if location.call_waiting_disable_code.is_some() {
+                digest.locations_with_call_waiting_disable_code += 1;
+            }
+            if self.current_location.as_deref() == Some(location.name.as_str()) {
+                digest.current_location_resolves = true;
+            }
+        }
+        for modem in self.modems.iter().take(MAX_MODEMS) {
+            digest.scanned_modems += 1;
+            if !modem.driver_version.trim().is_empty() {
+                digest.modems_with_driver_version += 1;
+            }
+            if modem.max_speed_bps > 0 {
+                digest.modems_with_reported_speed += 1;
+                digest.fastest_scanned_speed_bps = digest
+                    .fastest_scanned_speed_bps
+                    .max(modem.max_speed_bps.min(MAX_MODEM_SPEED_BPS));
+            }
+        }
+        digest
+    }
+
+    /// Ordered recovery plan for forged or drifted settings.
+    /// Only the capped prefix of each list is inspected for
+    /// invalid and duplicate entries (duplicate checks are
+    /// therefore over at most `MAX_LOCATIONS` / `MAX_MODEMS`
+    /// entries); anything beyond the cap is one truncation
+    /// step. An empty plan means the capped settings already
+    /// validate with a resolving current location.
+    pub fn recovery_plan(&self) -> Vec<PhoneModemRecoveryStep> {
+        let mut steps = Vec::new();
+        if self.locations.len() > MAX_LOCATIONS {
+            steps.push(PhoneModemRecoveryStep::TruncateLocations {
+                excess: self.locations.len() - MAX_LOCATIONS,
+            });
+        }
+        let scanned_locations: Vec<&DialingLocation> =
+            self.locations.iter().take(MAX_LOCATIONS).collect();
+        let invalid_locations = scanned_locations
+            .iter()
+            .filter(|location| location.validate().is_err())
+            .count();
+        if invalid_locations > 0 {
+            steps.push(PhoneModemRecoveryStep::DropInvalidLocations {
+                count: invalid_locations,
+            });
+        }
+        let mut duplicate_locations = 0usize;
+        for (index, location) in scanned_locations.iter().enumerate() {
+            if scanned_locations[..index]
+                .iter()
+                .any(|earlier| earlier.name.eq_ignore_ascii_case(&location.name))
+            {
+                duplicate_locations += 1;
+            }
+        }
+        if duplicate_locations > 0 {
+            steps.push(PhoneModemRecoveryStep::DropDuplicateLocations {
+                count: duplicate_locations,
+            });
+        }
+        if self.modems.len() > MAX_MODEMS {
+            steps.push(PhoneModemRecoveryStep::TruncateModems {
+                excess: self.modems.len() - MAX_MODEMS,
+            });
+        }
+        let scanned_modems: Vec<&ModemDevice> = self.modems.iter().take(MAX_MODEMS).collect();
+        let invalid_modems = scanned_modems
+            .iter()
+            .filter(|modem| modem.validate().is_err())
+            .count();
+        if invalid_modems > 0 {
+            steps.push(PhoneModemRecoveryStep::DropInvalidModems {
+                count: invalid_modems,
+            });
+        }
+        let mut duplicate_modems = 0usize;
+        for (index, modem) in scanned_modems.iter().enumerate() {
+            if scanned_modems[..index].iter().any(|earlier| {
+                earlier.name == modem.name || earlier.port.eq_ignore_ascii_case(&modem.port)
+            }) {
+                duplicate_modems += 1;
+            }
+        }
+        if duplicate_modems > 0 {
+            steps.push(PhoneModemRecoveryStep::DropDuplicateModems {
+                count: duplicate_modems,
+            });
+        }
+        if let Some(current) = &self.current_location {
+            if !scanned_locations
+                .iter()
+                .any(|location| &location.name == current)
+            {
+                steps.push(PhoneModemRecoveryStep::ResetCurrentLocation);
+            }
+        }
+        steps
+    }
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::*;
+
+    fn modem(name: &str, port: &str) -> ModemDevice {
+        ModemDevice {
+            name: name.into(),
+            port: port.into(),
+            max_speed_bps: 56_000,
+            driver_version: "1.0".into(),
+        }
+    }
+
+    #[test]
+    fn bounded_digest_empty_and_counts_only() {
+        let empty = PhoneModemSettings {
+            locations: Vec::new(),
+            current_location: None,
+            modems: Vec::new(),
+        };
+        let digest = empty.bounded_digest();
+        assert_eq!(digest, PhoneModemBoundedDigest::default());
+        assert!(empty.recovery_plan().is_empty());
+
+        let mut settings = PhoneModemSettings::default();
+        settings.locations[0].name = "secret-location-xyz".into();
+        settings.current_location = Some("secret-location-xyz".into());
+        settings
+            .modems
+            .push(modem("secret-modem-xyz", "/dev/secret-port-xyz"));
+        let digest = settings.bounded_digest();
+        assert_eq!(digest.tone_locations, 1);
+        assert_eq!(digest.modems_with_reported_speed, 1);
+        assert_eq!(digest.fastest_scanned_speed_bps, 56_000);
+        assert!(digest.current_location_resolves);
+        assert!(!digest.announcement().contains("secret"));
+        assert!(!format!("{digest:?}").contains("secret"));
+    }
+
+    #[test]
+    fn bounded_digest_and_plan_cap_oversized_duplicates() {
+        let mut settings = PhoneModemSettings {
+            locations: Vec::new(),
+            current_location: Some("missing".into()),
+            modems: Vec::new(),
+        };
+        for _ in 0..(MAX_LOCATIONS + 4) {
+            settings.locations.push(DialingLocation::default());
+        }
+        for _ in 0..(MAX_MODEMS + 2) {
+            settings.modems.push(ModemDevice {
+                max_speed_bps: u32::MAX,
+                ..modem("duplicate", "COM1")
+            });
+        }
+        let digest = settings.bounded_digest();
+        assert_eq!(digest.scanned_locations, MAX_LOCATIONS);
+        assert_eq!(digest.scanned_modems, MAX_MODEMS);
+        assert!(digest.truncated);
+        assert_eq!(digest.fastest_scanned_speed_bps, MAX_MODEM_SPEED_BPS);
+        assert!(!digest.current_location_resolves);
+
+        let plan = settings.recovery_plan();
+        assert_eq!(
+            plan.first(),
+            Some(&PhoneModemRecoveryStep::TruncateLocations { excess: 4 })
+        );
+        assert!(
+            plan.contains(&PhoneModemRecoveryStep::DropDuplicateLocations {
+                count: MAX_LOCATIONS - 1,
+            })
+        );
+        assert!(plan.contains(&PhoneModemRecoveryStep::DropDuplicateModems {
+            count: MAX_MODEMS - 1,
+        }));
+        assert_eq!(
+            plan.last(),
+            Some(&PhoneModemRecoveryStep::ResetCurrentLocation)
+        );
+        assert!(!format!("{plan:?}").contains("duplicate\""));
+    }
+
+    #[test]
+    fn recovery_plan_flags_invalid_entries_in_order() {
+        let mut settings = PhoneModemSettings::default();
+        settings.locations.push(DialingLocation {
+            name: "Bad".into(),
+            country_code: "not-digits".into(),
+            ..DialingLocation::default()
+        });
+        settings.modems.push(ModemDevice {
+            name: "Bad modem".into(),
+            port: String::new(),
+            max_speed_bps: 0,
+            driver_version: String::new(),
+        });
+        let labels: Vec<&'static str> = settings
+            .recovery_plan()
+            .iter()
+            .map(|step| step.label())
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["drop invalid locations", "drop invalid modems"]
+        );
+        assert!(PhoneModemSettings::default().recovery_plan().is_empty());
+    }
+}

@@ -723,3 +723,315 @@ mod proof5_tests {
         );
     }
 }
+
+/// Most forged entries the bounded digest and change counts
+/// inspect. The catalog is small, so a valid set needs at
+/// most two entries per catalog policy; anything beyond this
+/// cap is reported as truncated instead of scanned.
+pub const MAX_SCANNED_POLICY_ENTRIES: usize = 64;
+
+/// Counts-only digest of a policy set, computed over a
+/// bounded prefix of its entries with the same validation
+/// `get` honours (first valid configured entry per scope
+/// and policy wins). Policy values are never copied into
+/// the digest, so it is safe to log or announce.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PolicyBoundedDigest {
+    pub entries: usize,
+    pub scanned_entries: usize,
+    pub truncated: bool,
+    pub computer_configured: usize,
+    pub user_configured: usize,
+    pub enabled: usize,
+    pub disabled: usize,
+    /// Catalog policies configured in both scopes with
+    /// different states, among scanned entries.
+    pub shadowed: usize,
+    /// Scanned entries that are unknown, invalid, or not
+    /// configured, and so never take effect.
+    pub ineffective_entries: usize,
+    /// Scanned entries repeating an earlier valid configured
+    /// scope-and-policy pair.
+    pub duplicate_entries: usize,
+}
+
+impl PolicyBoundedDigest {
+    /// Fixed-label, counts-only announcement. No policy id
+    /// or value from the set can appear in it.
+    pub fn announcement(&self) -> String {
+        format!(
+            "Group policy: {} computer policies and {} user policies \
+             configured; {} shadowed.",
+            self.computer_configured, self.user_configured, self.shadowed,
+        )
+    }
+}
+
+/// Signed count changes between two policy sets, derived
+/// from their bounded scans. Counts only: no ids or values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PolicyChangeCounts {
+    pub computer_configured_delta: i64,
+    pub user_configured_delta: i64,
+    /// Catalog policies whose effective state differs.
+    pub effective_changed: usize,
+    /// Catalog policies that gained an effective state.
+    pub became_configured: usize,
+    /// Catalog policies that lost their effective state.
+    pub became_unconfigured: usize,
+    /// Catalog policies whose winning scope differs.
+    pub winner_scope_changed: usize,
+}
+
+impl PolicyChangeCounts {
+    pub fn is_unchanged(&self) -> bool {
+        *self == PolicyChangeCounts::default()
+    }
+}
+
+/// First valid configured state per catalog policy, per
+/// scope, from the capped entry prefix. Index-aligned with
+/// `POLICY_CATALOG`; the outer vector is `[computer, user]`.
+fn capped_policy_states(set: &PolicySet) -> [Vec<Option<PolicyState>>; 2] {
+    let mut states = [
+        vec![None; POLICY_CATALOG.len()],
+        vec![None; POLICY_CATALOG.len()],
+    ];
+    for (scope, id, state) in set.entries.iter().take(MAX_SCANNED_POLICY_ENTRIES) {
+        if !state.is_configured() {
+            continue;
+        }
+        let Some(index) = POLICY_CATALOG.iter().position(|def| def.id == id) else {
+            continue;
+        };
+        let Some(def) = POLICY_CATALOG.get(index) else {
+            continue;
+        };
+        if validate(def, state).is_err() {
+            continue;
+        }
+        let slot = match scope {
+            PolicyScope::Computer => 0,
+            PolicyScope::User => 1,
+        };
+        if let Some(cell) = states[slot].get_mut(index) {
+            if cell.is_none() {
+                *cell = Some(state.clone());
+            }
+        }
+    }
+    states
+}
+
+fn capped_effective(
+    states: &[Vec<Option<PolicyState>>; 2],
+    index: usize,
+) -> (Option<&PolicyState>, Option<PolicyScope>) {
+    if let Some(Some(state)) = states[0].get(index) {
+        return (Some(state), Some(PolicyScope::Computer));
+    }
+    if let Some(Some(state)) = states[1].get(index) {
+        return (Some(state), Some(PolicyScope::User));
+    }
+    (None, None)
+}
+
+impl PolicySet {
+    /// Bounded digest: at most `MAX_SCANNED_POLICY_ENTRIES`
+    /// entries are inspected, however long the forged entry
+    /// list is.
+    pub fn bounded_digest(&self) -> PolicyBoundedDigest {
+        let states = capped_policy_states(self);
+        let mut digest = PolicyBoundedDigest {
+            entries: self.entries.len(),
+            scanned_entries: self.entries.len().min(MAX_SCANNED_POLICY_ENTRIES),
+            truncated: self.entries.len() > MAX_SCANNED_POLICY_ENTRIES,
+            ..PolicyBoundedDigest::default()
+        };
+        for (slot, scope_states) in states.iter().enumerate() {
+            for state in scope_states.iter().flatten() {
+                if slot == 0 {
+                    digest.computer_configured += 1;
+                } else {
+                    digest.user_configured += 1;
+                }
+                match state {
+                    PolicyState::Enabled(_) => digest.enabled += 1,
+                    PolicyState::Disabled => digest.disabled += 1,
+                    PolicyState::NotConfigured => {}
+                }
+            }
+        }
+        for index in 0..POLICY_CATALOG.len() {
+            let computer = states[0].get(index).and_then(|state| state.as_ref());
+            let user = states[1].get(index).and_then(|state| state.as_ref());
+            if let (Some(computer), Some(user)) = (computer, user) {
+                if computer != user {
+                    digest.shadowed += 1;
+                }
+            }
+        }
+        let mut seen: Vec<(PolicyScope, usize)> = Vec::new();
+        for (scope, id, state) in self.entries.iter().take(MAX_SCANNED_POLICY_ENTRIES) {
+            let valid_index = if state.is_configured() {
+                POLICY_CATALOG
+                    .iter()
+                    .position(|def| def.id == id)
+                    .filter(|index| {
+                        POLICY_CATALOG
+                            .get(*index)
+                            .is_some_and(|def| validate(def, state).is_ok())
+                    })
+            } else {
+                None
+            };
+            match valid_index {
+                Some(index) if seen.contains(&(*scope, index)) => {
+                    digest.duplicate_entries += 1;
+                }
+                Some(index) => seen.push((*scope, index)),
+                None => digest.ineffective_entries += 1,
+            }
+        }
+        digest
+    }
+
+    /// Count changes from `self` to `other`, via each set's
+    /// bounded scan. Deterministic and total for empty or
+    /// oversized forged entry lists.
+    pub fn change_counts(&self, other: &PolicySet) -> PolicyChangeCounts {
+        let before_states = capped_policy_states(self);
+        let after_states = capped_policy_states(other);
+        let count = |states: &[Vec<Option<PolicyState>>; 2], slot: usize| {
+            states[slot].iter().flatten().count()
+        };
+        let delta = |before: usize, after: usize| {
+            let before = i64::try_from(before).unwrap_or(i64::MAX);
+            let after = i64::try_from(after).unwrap_or(i64::MAX);
+            after.saturating_sub(before)
+        };
+        let mut change = PolicyChangeCounts {
+            computer_configured_delta: delta(count(&before_states, 0), count(&after_states, 0)),
+            user_configured_delta: delta(count(&before_states, 1), count(&after_states, 1)),
+            ..PolicyChangeCounts::default()
+        };
+        for index in 0..POLICY_CATALOG.len() {
+            let (before, before_scope) = capped_effective(&before_states, index);
+            let (after, after_scope) = capped_effective(&after_states, index);
+            if before != after {
+                change.effective_changed += 1;
+            }
+            match (before, after) {
+                (None, Some(_)) => change.became_configured += 1,
+                (Some(_), None) => change.became_unconfigured += 1,
+                _ => {}
+            }
+            if before_scope != after_scope {
+                change.winner_scope_changed += 1;
+            }
+        }
+        change
+    }
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_digest_empty_and_counts_only() {
+        let empty = PolicySet::default();
+        assert_eq!(empty.bounded_digest(), PolicyBoundedDigest::default());
+        assert!(empty.change_counts(&empty).is_unchanged());
+
+        let mut set = PolicySet::default();
+        set.set(
+            PolicyScope::Computer,
+            "privacy.location",
+            PolicyState::Enabled(Some("apps-only".into())),
+        )
+        .unwrap();
+        set.set(PolicyScope::User, "privacy.location", PolicyState::Disabled)
+            .unwrap();
+        let digest = set.bounded_digest();
+        assert_eq!(digest.computer_configured, 1);
+        assert_eq!(digest.user_configured, 1);
+        assert_eq!(digest.enabled, 1);
+        assert_eq!(digest.disabled, 1);
+        assert_eq!(digest.shadowed, 1);
+        assert!(!digest.announcement().contains("apps-only"));
+        assert!(!format!("{digest:?}").contains("apps-only"));
+    }
+
+    #[test]
+    fn bounded_digest_caps_oversized_forged_entries() {
+        let mut set = PolicySet::default();
+        for _ in 0..(MAX_SCANNED_POLICY_ENTRIES + 10) {
+            set.entries.push((
+                PolicyScope::Computer,
+                "agent.access".into(),
+                PolicyState::Enabled(Some("secret-value-xyz".into())),
+            ));
+        }
+        set.entries.push((
+            PolicyScope::User,
+            "unknown.policy".into(),
+            PolicyState::Disabled,
+        ));
+        let digest = set.bounded_digest();
+        assert_eq!(digest.entries, MAX_SCANNED_POLICY_ENTRIES + 11);
+        assert_eq!(digest.scanned_entries, MAX_SCANNED_POLICY_ENTRIES);
+        assert!(digest.truncated);
+        // Every scanned entry is an invalid Toggle-with-value.
+        assert_eq!(digest.computer_configured, 0);
+        assert_eq!(digest.ineffective_entries, MAX_SCANNED_POLICY_ENTRIES);
+        assert!(!format!("{digest:?}").contains("secret"));
+
+        let mut duplicates = PolicySet::default();
+        for _ in 0..5 {
+            duplicates.entries.push((
+                PolicyScope::User,
+                "privacy.telemetry".into(),
+                PolicyState::Disabled,
+            ));
+        }
+        let digest = duplicates.bounded_digest();
+        assert_eq!(digest.user_configured, 1);
+        assert_eq!(digest.duplicate_entries, 4);
+    }
+
+    #[test]
+    fn change_counts_tracks_effective_and_winner_changes() {
+        let mut before = PolicySet::default();
+        before
+            .set(
+                PolicyScope::User,
+                "privacy.telemetry",
+                PolicyState::Enabled(None),
+            )
+            .unwrap();
+        let mut after = PolicySet::default();
+        after
+            .set(
+                PolicyScope::Computer,
+                "privacy.telemetry",
+                PolicyState::Disabled,
+            )
+            .unwrap();
+        after
+            .set(
+                PolicyScope::User,
+                "update.channel",
+                PolicyState::Enabled(Some("preview".into())),
+            )
+            .unwrap();
+        let change = before.change_counts(&after);
+        assert_eq!(change.computer_configured_delta, 1);
+        assert_eq!(change.user_configured_delta, 0);
+        assert_eq!(change.effective_changed, 2);
+        assert_eq!(change.became_configured, 1);
+        assert_eq!(change.became_unconfigured, 0);
+        assert_eq!(change.winner_scope_changed, 2);
+        assert_eq!(after.change_counts(&before).became_unconfigured, 1);
+    }
+}
