@@ -586,6 +586,9 @@ mod tests {
         assert_eq!(strings(Locale::Fr).gallery, "Galerie");
     }
 
+    // Unix only: non-UTF-8 `OsStr` bytes via `OsStrExt`
+    // have no Windows equivalent (WTF-8 wide strings).
+    #[cfg(unix)]
     #[test]
     fn non_utf8_env_value_is_absolute() {
         use std::os::unix::ffi::OsStrExt;

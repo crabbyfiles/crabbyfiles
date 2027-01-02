@@ -2755,7 +2755,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
+    // Not unix-gated: the body is portable and the
+    // proof146 closed-write test uses it on every
+    // platform (the other callers are unix-only tests).
     fn file_test_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "crabby-guest-agent-{tag}-test-{}",
