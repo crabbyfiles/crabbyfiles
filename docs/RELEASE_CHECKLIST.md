@@ -520,6 +520,15 @@ and does not imply that every planned asset shipped.
         `cargo audit --deny warnings` still owed;
         cargo-audit not installed on this VM, workflows
         manual-only).
+  - [x] Linux leg: shipped + prototype allowlists in parity
+        on current main `053e8c0bb` —
+        `packaging/check-dependencies.py` rc=0: "OK (197
+        shipped external, 97 prototype external, allowlists
+        + audit counts in parity)" (2027-01-02 packaging/
+        gate bundle). Remainder above stays unchecked (real
+        `cargo audit --deny warnings` still owed;
+        cargo-audit not installed on this VM, workflows
+        manual-only).
 - [ ] Budgets re-measured: binary size, idle RSS, cold start, 100k-folder scroll.
       (2026-12-31 partial, main `5cc9669b1`, Xvfb: binary 11.8 MiB,
       idle RSS 53.5 MiB small folder / 79.6 MiB at 100k — over the
@@ -678,6 +687,32 @@ and does not imply that every planned asset shipped.
         evidence: partials above (2026-12-31, mains
         `826060f15`, `db663e9da`) and the 2027-01-01
         installer-packaging evidence bundle record.
+        Remainder above stays unchecked (real `~/.local`
+        install and desktop-environment launch/icon
+        rendering still owed).
+  - [x] Linux leg: core-only sandbox install on current
+        main `053e8c0bb` (stub core binary — file placement
+        only; real-binary launch evidence is the
+        2026-12-31 records above): `CRABBY_PREFIX=<scratch>
+        packaging/linux/install.sh <stub>` rc=0, 14 files
+        installed — binary byte-identical and executable,
+        `crabbyfiles.desktop` Exec rewritten to the prefix
+        (incl. `--new-window` action), Icon=crabbyfiles,
+        PNG icons 16/24/32/48/64/128/256/512 + scalable
+        SVG + `index.theme` + built `icon-theme.cache`,
+        manifest 1 row (`files`); installed stub
+        `--help`/`--version` rc=0; `--uninstall` rc=0 left
+        0 files, second `--uninstall` rc=0 still 0 files
+        (2027-01-02 packaging/gate bundle). Remainder
+        above stays unchecked (real `~/.local` install and
+        desktop-environment launch/icon rendering still
+        owed).
+  - [x] Linux leg: installer refusals install nothing on
+        current main `053e8c0bb`: relative `CRABBY_PREFIX`
+        refused rc=1 ("must be an absolute path"); missing
+        core binary refused rc=1 ("missing binaries,
+        nothing installed") with 0 files in the fresh
+        prefix (2027-01-02 packaging/gate bundle).
         Remainder above stays unchecked (real `~/.local`
         install and desktop-environment launch/icon
         rendering still owed).
