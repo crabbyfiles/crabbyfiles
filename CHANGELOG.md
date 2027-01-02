@@ -6,6 +6,20 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Settings: credential config lines withheld, not corruption
+
+AI-assisted. No new dependencies.
+
+- Config-editor canonical sync refused whole when state
+  contained credential-shaped entries, because the model
+  parser counted them as dropped corruption; the benign
+  remainder never materialized and a previously
+  materialized secret was never removed. Credential lines
+  are now withheld (counted separately, never stored)
+  during canonical sync, while protected/reserved/
+  duplicate/garbage lines still refuse whole and the
+  plain counted parse and planted-tree read path keep
+  their fail-closed counts.
 ### Browser: constraint-validation and form IDL script surface
 
 AI-assisted. No new dependencies.

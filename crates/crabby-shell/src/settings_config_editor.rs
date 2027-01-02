@@ -2088,6 +2088,22 @@ impl ConfigTree {
     /// Bounded import: oversize refused whole; corrupt or
     /// protected lines skipped and counted, never applied.
     pub fn import(text: &str) -> Result<(ConfigTree, usize), ConfigError> {
+        Self::import_split(text, false).map(|(tree, skipped, _)| (tree, skipped))
+    }
+
+    /// Import variant for canonical-state sync: credential-
+    /// shaped lines are withheld (counted separately, never
+    /// stored) instead of counting as corruption, so a
+    /// hand-planted secret in state is dropped and the
+    /// benign remainder still materializes. Protected,
+    /// reserved, duplicate, and garbage lines still count
+    /// as skipped corruption. The plain `import` read path
+    /// keeps counting credential lines as skipped, so a
+    /// planted materialized tree serves nothing.
+    fn import_split(
+        text: &str,
+        withhold_credential: bool,
+    ) -> Result<(ConfigTree, usize, usize), ConfigError> {
         if text.len() > MAX_TEXT_BYTES {
             return Err(ConfigError::TextTooLong(text.len()));
         }
@@ -2101,6 +2117,7 @@ impl ConfigTree {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut tree = ConfigTree::default();
         let mut skipped = 0usize;
+        let mut withheld = 0usize;
         // Seen-set + sort-once (chief1111): import used to
         // rescan entries for the duplicate check and
         // re-sort the whole tree on every inserted key
@@ -2129,6 +2146,18 @@ impl ConfigTree {
                 || line.starts_with(['#', ';', '\u{ff03}', '\u{ff1b}', '\u{fe5f}', '\u{fe54}'])
             {
                 continue;
+            }
+            if withhold_credential {
+                if let Some((raw_path, _)) = split_key_value(line) {
+                    let raw_trimmed = raw_path.trim();
+                    if is_credential_key(raw_trimmed)
+                        && !is_protected(raw_trimmed)
+                        && !is_reserved(raw_trimmed)
+                    {
+                        withheld += 1;
+                        continue;
+                    }
+                }
             }
             let ok = (|| {
                 let (raw_path, value) = split_key_value(line)?;
@@ -2207,7 +2236,7 @@ impl ConfigTree {
             }
         }
         tree.entries.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok((tree, skipped))
+        Ok((tree, skipped, withheld))
     }
 }
 
@@ -2460,6 +2489,21 @@ impl ConfigEditorSettings {
     /// boolean is counted (never silently false), and tree
     /// corruption adds to the count.
     pub fn from_text_counted(text: &str) -> Result<(ConfigEditorSettings, usize), String> {
+        // Plain counted parse keeps its fail-closed count:
+        // withheld credential lines still count as dropped.
+        Self::from_text_counted_withheld(text).map(|(s, skipped, withheld)| (s, skipped + withheld))
+    }
+
+    /// Counted parse that also reports credential-shaped
+    /// lines withheld from the tree (see
+    /// `ConfigTree::import_split`): they do not add to the
+    /// corruption count, so canonical-state sync can drop a
+    /// planted secret and still materialize the benign
+    /// remainder, while protected/reserved/garbage lines
+    /// still refuse whole via the skipped count.
+    pub fn from_text_counted_withheld(
+        text: &str,
+    ) -> Result<(ConfigEditorSettings, usize, usize), String> {
         if text.len() > MAX_TEXT_BYTES + 4096 {
             return Err(format!(
                 "config editor settings text is {} bytes (max {})",
@@ -2535,11 +2579,11 @@ impl ConfigEditorSettings {
                 }
             }
         }
-        let (tree, tree_skipped) =
-            ConfigTree::import(&rest.join("\n")).map_err(|e| e.to_string())?;
+        let (tree, tree_skipped, tree_withheld) =
+            ConfigTree::import_split(&rest.join("\n"), true).map_err(|e| e.to_string())?;
         s.tree = tree;
         skipped += tree_skipped;
-        Ok((s, skipped))
+        Ok((s, skipped, tree_withheld))
     }
 
     /// Lossy convenience parse; backend uses counted.
