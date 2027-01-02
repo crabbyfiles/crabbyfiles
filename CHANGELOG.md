@@ -6,6 +6,22 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Packaging: checker-mutation harness clean fixture
+
+AI-assisted. No new dependencies.
+
+- `packaging/test-checker-mutations.py` exited 1 while
+  reporting 0 false-green / 53 of 53 caught: its
+  release-facts fixture placeholder-created an empty
+  `crates/crabby-agent/src/apps.rs` (docs reference the
+  path), and `check-release-facts.py` fail-closes on an
+  existing `apps.rs` with no `CATALOG_PIN`, so the clean
+  fixture failed. The fixture now copies `apps.rs`
+  verbatim (the pin is genuinely checked), and the
+  harness summary names any clean-fixture failures so
+  the rc is never a bare contradiction again. Checker
+  strictness and the mutation set are unchanged.
+
 ### Explorer: OOXML/ODF/EPUB core-properties editing
 
 AI-assisted. No new dependencies.

@@ -169,6 +169,13 @@ def release_fixture(tmp):
                 "Cargo.toml", "Cargo.lock",
                 "packaging/suite-apps.tsv",
                 "crates/crabby-agent/tests/bus.rs",
+                # Verbatim, not placeholder: check-release-facts
+                # fail-closes on an existing apps.rs whose
+                # CATALOG_PIN is missing, and the placeholder
+                # pass below would create exactly that empty
+                # file (docs reference the path), failing the
+                # clean fixture while every mutation is caught.
+                "crates/crabby-agent/src/apps.rs",
                 "crates/crabby-shell/src/settings_core.rs",
                 ".github/pull_request_template.md"):
         _copy(fx, rel)
@@ -693,7 +700,7 @@ def main():
                 fx = builder(d)
                 rc, last = run(checker, fx)
                 print(f"clean {checker}: rc={rc} {last}")
-                seen[builder.__name__] = rc
+                seen[builder.__name__] = (checker, rc)
             d = tmp / f"mut-{idx}"; d.mkdir()
             fx = builder(d); fn(fx)
             rc, last = run(checker, fx)
@@ -702,8 +709,17 @@ def main():
             else:
                 caught += 1; print(f"caught      {name}: rc={rc} {last}")
     print(f"mutations: {false_green} false-green, {caught} caught, {len(MUTATIONS)} total")
-    clean_ok = all(rc == 0 for rc in seen.values())
-    return 0 if false_green == 0 and clean_ok else 1
+    # Name clean-fixture failures in the tail summary too:
+    # callers print only the last lines on failure, and a
+    # clean failure with every mutation caught otherwise
+    # reads as a contradiction (rc=1, 0 false-green).
+    clean_bad = [f"{checker} rc={rc}" for checker, rc
+                 in seen.values() if rc != 0]
+    print(f"clean fixtures: {len(seen) - len(clean_bad)}/"
+          f"{len(seen)} passed"
+          + (f"; FAILED: {', '.join(clean_bad)}"
+             if clean_bad else ""))
+    return 0 if false_green == 0 and not clean_bad else 1
 
 if __name__ == "__main__":
     sys.exit(main())
