@@ -559,9 +559,9 @@ pub use favicon::{
     Favicon, MAX_FAVICON_B64_CHARS, MAX_FAVICON_BYTES, MAX_FAVICON_CANDIDATES, MAX_FAVICON_DIM,
 };
 pub use forms::{
-    encode_multipart, encode_text_plain, encode_urlencoded, submit_form, submit_form_from_document,
-    ControlKind as FormControlKind, Enctype, Form, FormControl, FormEntry, FormMethod,
-    SelectOption, Submission,
+    encode_multipart, encode_text_plain, encode_urlencoded, standalone_control, submit_form,
+    submit_form_from_document, ControlKind as FormControlKind, DocumentControl, Enctype, Form,
+    FormControl, FormEntry, FormMethod, SelectOption, Submission, ValidityState,
 };
 pub use import_export::{
     apply_import_plan, canonical_folder_path, canonical_import_url, detect_import_format,

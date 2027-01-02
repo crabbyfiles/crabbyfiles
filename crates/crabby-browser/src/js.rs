@@ -138,6 +138,9 @@ use crate::engine::{
     resolve_url, set_document_cookie, set_fetch_interceptor, status_text_for, CredentialsMode,
     Document, Element, HttpRequest, InterceptedResponse, Node, RedirectMode, Selector,
 };
+use crate::forms::{
+    standalone_control, ControlKind, Enctype as FormEnctype, Form, FormMethod, ValidityState,
+};
 use crate::message_clone::{CloneData, CloneGraph, CloneNode};
 use crate::service_worker as sw;
 use crate::transport_security::{nosniff_block, EmbedMode, NosniffKind, ReferrerPolicy};
@@ -4161,7 +4164,40 @@ pub struct PageRuntime {
     /// Coalesced pending `scroll` targets (`None` = window),
     /// fired at the next dispatch/load checkpoint.
     pending_scroll_events: PendingScrollEvents,
+    /// `setCustomValidity` messages by control identity,
+    /// retained across dispatches like listeners are.
+    custom_validity: HashMap<CustomValidityKey, String>,
+    form_defaults: HashMap<CustomValidityKey, FormDefaults>,
 }
+
+/// Markup defaults for one control, snapshotted before the
+/// first script mutation of its value/checked/selectedness.
+/// The DOM attribute doubles as current value in this engine,
+/// so without the snapshot `form.reset()` would restore the
+/// script-set value instead of the markup default.
+#[derive(Clone, Debug)]
+struct FormDefaults {
+    value: String,
+    checked: bool,
+    selected: Vec<bool>,
+}
+
+/// Identity of a form control for custom-validity storage:
+/// its DOM path, or its detached-element slot.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CustomValidityKey {
+    Path(Vec<usize>),
+    Detached(usize),
+}
+
+/// Hostile-page bounds for the constraint-validation surface:
+/// custom messages are truncated, the number of controls
+/// carrying one is capped, and one `form.checkValidity()`
+/// fires at most this many `invalid` events (the boolean
+/// result stays exact past the cap).
+const MAX_CUSTOM_VALIDITY_BYTES: usize = 8192;
+const MAX_CUSTOM_VALIDITY_ENTRIES: usize = 4096;
+const MAX_INVALID_EVENTS_PER_CHECK: usize = 4096;
 
 /// Shared per-element scroll positions: DOM path -> (x, y) CSS px.
 type ElementScrollMap = Rc<RefCell<HashMap<Vec<usize>, (f64, f64)>>>;
@@ -4607,6 +4643,8 @@ pub struct Interp<'d> {
     /// requests), so a scroll/click handler's effects are not
     /// stolen by a nested dispatch's discarded outcome.
     dispatch_depth: usize,
+    custom_validity: HashMap<CustomValidityKey, String>,
+    form_defaults: HashMap<CustomValidityKey, FormDefaults>,
 }
 
 /// Parse `scrollTo/scroll/scrollBy` arguments: numeric
@@ -4794,6 +4832,8 @@ impl<'d> Interp<'d> {
             scroll_requests: Vec::new(),
             draining_scroll_events: false,
             dispatch_depth: 0,
+            custom_validity: HashMap::new(),
+            form_defaults: HashMap::new(),
         };
         interp.install_globals();
         interp
@@ -4865,6 +4905,8 @@ impl<'d> Interp<'d> {
             element_scroll: self.element_scroll,
             element_metrics: self.element_metrics,
             pending_scroll_events: self.pending_scroll_events,
+            custom_validity: self.custom_validity,
+            form_defaults: self.form_defaults,
         }
     }
 
@@ -4919,6 +4961,8 @@ impl<'d> Interp<'d> {
             scroll_requests: Vec::new(),
             draining_scroll_events: false,
             dispatch_depth: 0,
+            custom_validity: HashMap::new(),
+            form_defaults: HashMap::new(),
         }
     }
 
@@ -4980,6 +5024,8 @@ impl<'d> Interp<'d> {
             scroll_requests: Vec::new(),
             draining_scroll_events: false,
             dispatch_depth: 0,
+            custom_validity: runtime.custom_validity,
+            form_defaults: runtime.form_defaults,
         }
     }
 
@@ -10047,6 +10093,426 @@ impl<'d> Interp<'d> {
         self.write_style_decls(target, &decls);
     }
 
+    /// Identity key for custom-validity storage, when the
+    /// handle is an element at all.
+    fn custom_validity_key(object: &Value) -> Option<CustomValidityKey> {
+        match object {
+            Value::Element(path) => Some(CustomValidityKey::Path(path.clone())),
+            Value::Detached(index) => Some(CustomValidityKey::Detached(*index)),
+            _ => None,
+        }
+    }
+
+    /// The validation context for one control handle: a
+    /// [`Form`] holding every control that shares its form
+    /// owner (so radio groups see their siblings; unowned
+    /// controls group with the other unowned controls, which
+    /// is the HTML radio-group scope for ownerless radios in
+    /// one tree), plus this control's index in it. Detached
+    /// controls validate standalone. `None` for non-controls.
+    /// Snapshot a control's markup defaults before script
+    /// first mutates its value/checked/selectedness (see
+    /// [`FormDefaults`]). Bounded like custom validity.
+    fn snapshot_form_defaults(&mut self, object: &Value) {
+        let Some(key) = Self::custom_validity_key(object) else {
+            return;
+        };
+        if self.form_defaults.contains_key(&key)
+            || self.form_defaults.len() >= MAX_CUSTOM_VALIDITY_ENTRIES
+        {
+            return;
+        }
+        if let Some((form, index)) = self.validation_context(object) {
+            if let Some(control) = form.controls.get(index) {
+                self.form_defaults.insert(
+                    key,
+                    FormDefaults {
+                        value: control.default_value.clone(),
+                        checked: control.default_checked,
+                        selected: control.options.iter().map(|o| o.default_selected).collect(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn validation_context(&self, object: &Value) -> Option<(Form, usize)> {
+        match object {
+            Value::Element(path) => {
+                let all = self.doc.controls();
+                let mine = all.iter().find(|dc| dc.control.element_path == *path)?;
+                let owner = mine.owner;
+                let mut index = None;
+                let mut controls = Vec::new();
+                for dc in all.into_iter().filter(|dc| dc.owner == owner) {
+                    if dc.control.element_path == *path {
+                        index = Some(controls.len());
+                    }
+                    controls.push(dc.control);
+                }
+                let form = Form {
+                    action: String::new(),
+                    method: FormMethod::Get,
+                    enctype: FormEnctype::UrlEncoded,
+                    name: String::new(),
+                    id: String::new(),
+                    novalidate: false,
+                    controls,
+                    notes: Vec::new(),
+                    element_path: Vec::new(),
+                };
+                Some((form, index?))
+            }
+            Value::Detached(index) => {
+                let el = self.detached.get(*index)?;
+                let control = standalone_control(el, &self.doc.base_url)?;
+                let form = Form {
+                    action: String::new(),
+                    method: FormMethod::Get,
+                    enctype: FormEnctype::UrlEncoded,
+                    name: String::new(),
+                    id: String::new(),
+                    novalidate: false,
+                    controls: vec![control],
+                    notes: Vec::new(),
+                    element_path: Vec::new(),
+                };
+                Some((form, 0))
+            }
+            _ => None,
+        }
+    }
+
+    /// `(state, validationMessage, willValidate)` for one
+    /// control handle, honoring its custom-validity message.
+    fn control_validity_for(&self, object: &Value) -> Option<(ValidityState, String, bool)> {
+        let (form, index) = self.validation_context(object)?;
+        let custom = Self::custom_validity_key(object)
+            .and_then(|key| self.custom_validity.get(&key).cloned())
+            .unwrap_or_default();
+        let will = form.controls.get(index).map(|c| c.will_validate())?;
+        let (state, message) = form.control_validity(index, &custom)?;
+        Some((state, message, will))
+    }
+
+    /// Fire one cancelable, non-bubbling `invalid` event at a
+    /// control (trusted, as UA-fired validation events are).
+    fn fire_invalid(&mut self, target: ListenerTarget) {
+        self.dispatch_core(
+            target,
+            "invalid",
+            None,
+            None,
+            &[],
+            DispatchSpec {
+                bubbles: false,
+                cancelable: true,
+                composed: false,
+                trusted: true,
+                event_object: None,
+                finalize: true,
+            },
+        );
+    }
+
+    /// `control.checkValidity()` / `reportValidity()`: barred
+    /// controls pass silently; an invalid candidate fires
+    /// `invalid` and returns false (canceling the event does
+    /// not make the result true, per HTML). `reportValidity`
+    /// additionally asks the shell to surface the message --
+    /// there is no validation bubble in the shell yet, so
+    /// today it is the same check plus the event, labeled in
+    /// the crate docs.
+    fn check_control_validity(&mut self, object: &Value) -> bool {
+        let Some((state, _message, will)) = self.control_validity_for(object) else {
+            return true;
+        };
+        if !will || state.valid() {
+            return true;
+        }
+        let target = match object {
+            Value::Element(path) => ListenerTarget::Element(path.clone()),
+            Value::Detached(index) => ListenerTarget::Detached(*index),
+            _ => return false,
+        };
+        self.fire_invalid(target);
+        false
+    }
+
+    /// `form.checkValidity()` / `reportValidity()`: static
+    /// validation over the form's listed controls in document
+    /// order. `novalidate` does not apply here (it only
+    /// bypasses submission). Every invalid candidate fires
+    /// `invalid` (bounded per check, see
+    /// `MAX_INVALID_EVENTS_PER_CHECK`); the result is exact
+    /// even past the event cap. `None` when the handle is not
+    /// a form element in the document.
+    fn check_form_validity(&mut self, object: &Value) -> Option<bool> {
+        let Value::Element(path) = object else {
+            return None;
+        };
+        let form = self
+            .doc
+            .forms()
+            .into_iter()
+            .find(|f| f.element_path == *path)?;
+        // Snapshot verdicts before firing: a handler may
+        // mutate the DOM, and static validation judges the
+        // list it started with.
+        let mut invalid_paths: Vec<Vec<usize>> = Vec::new();
+        for (index, control) in form.controls.iter().enumerate() {
+            if !control.will_validate() {
+                continue;
+            }
+            let custom = self
+                .custom_validity
+                .get(&CustomValidityKey::Path(control.element_path.clone()))
+                .cloned()
+                .unwrap_or_default();
+            if let Some((state, _)) = form.control_validity(index, &custom) {
+                if !state.valid() {
+                    invalid_paths.push(control.element_path.clone());
+                }
+            }
+        }
+        let valid = invalid_paths.is_empty();
+        for path in invalid_paths.into_iter().take(MAX_INVALID_EVENTS_PER_CHECK) {
+            self.fire_invalid(ListenerTarget::Element(path));
+        }
+        Some(valid)
+    }
+
+    /// `form.reset()`: fire the cancelable, bubbling `reset`
+    /// event; unless prevented, restore every listed control
+    /// to its markup default (value/checked/selected) and
+    /// clear custom-validity messages, as browsers do.
+    fn reset_form(&mut self, object: &Value) -> bool {
+        let Value::Element(path) = object else {
+            return false;
+        };
+        let Some(form) = self
+            .doc
+            .forms()
+            .into_iter()
+            .find(|f| f.element_path == *path)
+        else {
+            return false;
+        };
+        let outcome = self.dispatch_core(
+            ListenerTarget::Element(path.clone()),
+            "reset",
+            None,
+            None,
+            &[],
+            DispatchSpec {
+                bubbles: true,
+                cancelable: true,
+                composed: false,
+                trusted: false,
+                event_object: None,
+                finalize: true,
+            },
+        );
+        if outcome.default_prevented {
+            return true;
+        }
+        for control in &form.controls {
+            self.custom_validity
+                .remove(&CustomValidityKey::Path(control.element_path.clone()));
+            // Markup defaults snapshotted before script
+            // mutation win over the model's current-attribute
+            // defaults (script value writes land in the
+            // attribute this engine reads defaults from).
+            let snapshot = self
+                .form_defaults
+                .get(&CustomValidityKey::Path(control.element_path.clone()))
+                .cloned();
+            let default_value = snapshot
+                .as_ref()
+                .map(|d| d.value.clone())
+                .unwrap_or_else(|| control.default_value.clone());
+            let default_checked = snapshot
+                .as_ref()
+                .map(|d| d.checked)
+                .unwrap_or(control.default_checked);
+            let Some(el) = element_at_mut(&mut self.doc.root, &control.element_path) else {
+                continue;
+            };
+            match control.kind {
+                ControlKind::Checkbox | ControlKind::Radio => {
+                    if default_checked {
+                        set_attr(el, "checked", "");
+                    } else {
+                        el.attrs.retain(|(k, _)| k != "checked");
+                    }
+                }
+                ControlKind::Textarea => {
+                    el.children = if default_value.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Node::Text(default_value.clone())]
+                    };
+                }
+                ControlKind::Select => {
+                    // Restore option selectedness in document
+                    // order, descending into optgroups.
+                    fn restore(
+                        el: &mut Element,
+                        options: &[crate::forms::SelectOption],
+                        selected: Option<&[bool]>,
+                        next: &mut usize,
+                    ) {
+                        for child in &mut el.children {
+                            if let Node::Element(child) = child {
+                                if child.tag == "option" {
+                                    if let Some(option) = options.get(*next) {
+                                        let wanted = selected
+                                            .and_then(|flags| flags.get(*next).copied())
+                                            .unwrap_or(option.default_selected);
+                                        if wanted {
+                                            set_attr(child, "selected", "");
+                                        } else {
+                                            child.attrs.retain(|(k, _)| k != "selected");
+                                        }
+                                    }
+                                    *next += 1;
+                                } else if child.tag == "optgroup" {
+                                    restore(child, options, selected, next);
+                                }
+                            }
+                        }
+                    }
+                    let mut next = 0;
+                    restore(
+                        el,
+                        &control.options,
+                        snapshot.as_ref().map(|d| d.selected.as_slice()),
+                        &mut next,
+                    );
+                }
+                ControlKind::File | ControlKind::Image => {}
+                _ => {
+                    set_attr(el, "value", &default_value);
+                }
+            }
+        }
+        true
+    }
+
+    /// Paths of a `<select>`'s `<option>` descendants in
+    /// document order (descending into `<optgroup>`).
+    fn option_paths(&self, select_path: &[usize]) -> Vec<Vec<usize>> {
+        fn walk(el: &Element, path: &[usize], out: &mut Vec<Vec<usize>>) {
+            for (index, child) in el.children.iter().enumerate() {
+                if let Node::Element(child) = child {
+                    let mut child_path = path.to_vec();
+                    child_path.push(index);
+                    match child.tag.as_str() {
+                        "option" => out.push(child_path),
+                        "optgroup" => walk(child, &child_path, out),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(el) = element_at(&self.doc.root, select_path) {
+            walk(el, select_path, &mut out);
+        }
+        out
+    }
+
+    /// Form-owner element path for a control handle
+    /// (`control.form`), `None` when unowned or not a control.
+    fn form_owner_path(&self, object: &Value) -> Option<Vec<usize>> {
+        let Value::Element(path) = object else {
+            return None;
+        };
+        let owner = self
+            .doc
+            .controls()
+            .into_iter()
+            .find(|dc| dc.control.element_path == *path)?
+            .owner?;
+        self.doc
+            .forms()
+            .into_iter()
+            .nth(owner)
+            .map(|f| f.element_path)
+    }
+
+    /// Paths of `<label>` elements associated with a control
+    /// (`control.labels`): `for=` naming the control's id
+    /// (first element with that id wins, and only when it is
+    /// this control), or wrapping it as the first labelable
+    /// descendant. Document order.
+    fn label_paths_for(&self, control_path: &[usize]) -> Vec<Vec<usize>> {
+        // Walk by reference: cloning each element would deep-copy
+        // every subtree, making one `labels` access quadratic in
+        // document size on a hostile deeply-nested page. Only
+        // tag/id/for are read from the collected elements.
+        fn walk<'a>(el: &'a Element, path: &[usize], out: &mut Vec<(Vec<usize>, &'a Element)>) {
+            for (index, child) in el.children.iter().enumerate() {
+                if let Node::Element(child) = child {
+                    let mut child_path = path.to_vec();
+                    child_path.push(index);
+                    out.push((child_path.clone(), child));
+                    walk(child, &child_path, out);
+                }
+            }
+        }
+        fn first_labelable(el: &Element, path: &[usize]) -> Option<Vec<usize>> {
+            for (index, child) in el.children.iter().enumerate() {
+                if let Node::Element(child) = child {
+                    let mut child_path = path.to_vec();
+                    child_path.push(index);
+                    let labelable = match child.tag.as_str() {
+                        "textarea" | "select" | "button" => true,
+                        "input" => child
+                            .attr("type")
+                            .map(|t| !t.eq_ignore_ascii_case("hidden"))
+                            .unwrap_or(true),
+                        _ => false,
+                    };
+                    if labelable {
+                        return Some(child_path);
+                    }
+                    if child.tag != "label" {
+                        if let Some(found) = first_labelable(child, &child_path) {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        let mut all = Vec::new();
+        walk(&self.doc.root, &[], &mut all);
+        // First element path per id, document order.
+        let mut first_by_id: HashMap<String, Vec<usize>> = HashMap::new();
+        for (path, el) in &all {
+            if let Some(id) = el.attr("id") {
+                first_by_id
+                    .entry(id.to_string())
+                    .or_insert_with(|| path.clone());
+            }
+        }
+        let mut out = Vec::new();
+        for (path, el) in &all {
+            if el.tag != "label" {
+                continue;
+            }
+            let target = match el.attr("for") {
+                Some(id) => first_by_id.get(id).cloned(),
+                None => first_labelable(el, path),
+            };
+            if target.as_deref() == Some(control_path) {
+                out.push(path.clone());
+            }
+        }
+        out
+    }
+
     fn element_prop(&mut self, object: &Value, name: &str) -> JsResult<Value> {
         let Some(el) = self.handle_element(object) else {
             return Ok(Value::Undefined);
@@ -10100,20 +10566,17 @@ impl<'d> Interp<'d> {
             },
             "value" => Value::Str(match el.tag.as_str() {
                 "textarea" => el.text_content(),
-                "select" => el
-                    .children
-                    .iter()
-                    .filter_map(|n| match n {
-                        Node::Element(o) if o.tag == "option" => Some(o),
-                        _ => None,
-                    })
-                    .find(|o| o.attr("selected").is_some())
-                    .map(|o| {
-                        o.attr("value")
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| o.text_content().trim().to_string())
-                    })
+                // The form model applies the single-select
+                // default (first non-disabled option) and
+                // descends into optgroups.
+                "select" => self
+                    .validation_context(object)
+                    .and_then(|(form, index)| form.controls.get(index).map(|c| c.value.clone()))
                     .unwrap_or_default(),
+                "option" => el
+                    .attr("value")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| el.text_content().trim().to_string()),
                 _ => el.attr("value").unwrap_or("").into(),
             }),
             "checked" => Value::Bool(el.attr("checked").is_some()),
@@ -10438,6 +10901,447 @@ impl<'d> Interp<'d> {
                     Ok(Value::Undefined)
                 })
             }
+            // Form-control / form IDL + constraint validation.
+            // Properties exist only on the elements browsers
+            // put them on, so feature detection stays honest.
+            "name" => {
+                if matches!(
+                    el.tag.as_str(),
+                    "form" | "input" | "select" | "textarea" | "button" | "fieldset" | "output"
+                ) {
+                    Value::Str(el.attr("name").unwrap_or("").into())
+                } else {
+                    Value::Undefined
+                }
+            }
+            "type" => match el.tag.as_str() {
+                "input" => {
+                    let raw = el.attr("type").unwrap_or("text").to_ascii_lowercase();
+                    const KNOWN: &[&str] = &[
+                        "hidden",
+                        "text",
+                        "search",
+                        "tel",
+                        "url",
+                        "email",
+                        "password",
+                        "date",
+                        "month",
+                        "week",
+                        "time",
+                        "datetime-local",
+                        "number",
+                        "range",
+                        "color",
+                        "checkbox",
+                        "radio",
+                        "file",
+                        "submit",
+                        "image",
+                        "reset",
+                        "button",
+                    ];
+                    Value::Str(if KNOWN.contains(&raw.as_str()) {
+                        raw
+                    } else {
+                        "text".into()
+                    })
+                }
+                "button" => {
+                    let raw = el.attr("type").unwrap_or("submit").to_ascii_lowercase();
+                    Value::Str(if matches!(raw.as_str(), "submit" | "reset" | "button") {
+                        raw
+                    } else {
+                        "submit".into()
+                    })
+                }
+                "select" => Value::Str(
+                    if el.attr("multiple").is_some() {
+                        "select-multiple"
+                    } else {
+                        "select-one"
+                    }
+                    .into(),
+                ),
+                "textarea" => Value::Str("textarea".into()),
+                _ => Value::Undefined,
+            },
+            "required" | "readOnly" | "multiple" => {
+                if matches!(el.tag.as_str(), "input" | "select" | "textarea") {
+                    let attr = if name == "readOnly" { "readonly" } else { name };
+                    Value::Bool(el.attr(attr).is_some())
+                } else {
+                    Value::Undefined
+                }
+            }
+            "noValidate" => {
+                if el.tag == "form" {
+                    Value::Bool(el.attr("novalidate").is_some())
+                } else {
+                    Value::Undefined
+                }
+            }
+            "placeholder" | "pattern" | "min" | "max" | "step" | "accept" => {
+                if matches!(el.tag.as_str(), "input" | "textarea") {
+                    Value::Str(el.attr(name).unwrap_or("").into())
+                } else {
+                    Value::Undefined
+                }
+            }
+            "title" => Value::Str(el.attr("title").unwrap_or("").into()),
+            "minLength" | "maxLength" => {
+                if matches!(el.tag.as_str(), "input" | "textarea") {
+                    let attr = if name == "minLength" {
+                        "minlength"
+                    } else {
+                        "maxlength"
+                    };
+                    Value::Num(
+                        el.attr(attr)
+                            .and_then(|v| v.trim().parse::<f64>().ok())
+                            .filter(|n| *n >= 0.0)
+                            .unwrap_or(-1.0),
+                    )
+                } else {
+                    Value::Undefined
+                }
+            }
+            "defaultValue" => {
+                if matches!(el.tag.as_str(), "input" | "textarea") {
+                    if let Some(snapshot) = Self::custom_validity_key(object)
+                        .and_then(|key| self.form_defaults.get(&key))
+                    {
+                        return Ok(Value::Str(snapshot.value.clone()));
+                    }
+                    Value::Str(if el.tag == "textarea" {
+                        el.text_content()
+                    } else {
+                        el.attr("value").unwrap_or("").into()
+                    })
+                } else {
+                    Value::Undefined
+                }
+            }
+            "defaultChecked" => {
+                if el.tag == "input" {
+                    if let Some(snapshot) = Self::custom_validity_key(object)
+                        .and_then(|key| self.form_defaults.get(&key))
+                    {
+                        return Ok(Value::Bool(snapshot.checked));
+                    }
+                    Value::Bool(el.attr("checked").is_some())
+                } else {
+                    Value::Undefined
+                }
+            }
+            "selected" => {
+                if el.tag == "option" {
+                    Value::Bool(el.attr("selected").is_some())
+                } else {
+                    Value::Undefined
+                }
+            }
+            "text" => {
+                if el.tag == "option" {
+                    Value::Str(el.text_content().trim().to_string())
+                } else {
+                    Value::Undefined
+                }
+            }
+            "label" => {
+                if matches!(el.tag.as_str(), "option" | "optgroup") {
+                    Value::Str(
+                        el.attr("label")
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| el.text_content().trim().to_string()),
+                    )
+                } else {
+                    Value::Undefined
+                }
+            }
+            "index" => {
+                if el.tag == "option" {
+                    let mut found = -1.0;
+                    if let Some(path) = &path {
+                        // Nearest select ancestor owns the list.
+                        for cut in (0..path.len()).rev() {
+                            let ancestor = &path[..cut];
+                            if element_at(&self.doc.root, ancestor)
+                                .map(|a| a.tag == "select")
+                                .unwrap_or(false)
+                            {
+                                if let Some(pos) =
+                                    self.option_paths(ancestor).iter().position(|p| p == path)
+                                {
+                                    found = pos as f64;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Value::Num(found)
+                } else {
+                    Value::Undefined
+                }
+            }
+            "form" => {
+                if matches!(el.tag.as_str(), "input" | "select" | "textarea" | "button") {
+                    match self.form_owner_path(object) {
+                        Some(owner) => Value::Element(owner),
+                        None => Value::Null,
+                    }
+                } else {
+                    Value::Undefined
+                }
+            }
+            "labels" => {
+                if matches!(el.tag.as_str(), "input" | "select" | "textarea" | "button") {
+                    match &path {
+                        Some(path) => Value::arr(
+                            self.label_paths_for(path)
+                                .into_iter()
+                                .map(Value::Element)
+                                .collect(),
+                        ),
+                        None => Value::arr(Vec::new()),
+                    }
+                } else {
+                    Value::Undefined
+                }
+            }
+            "elements" => {
+                if el.tag == "form" {
+                    match &path {
+                        Some(path) => {
+                            let controls = self
+                                .doc
+                                .forms()
+                                .into_iter()
+                                .find(|f| f.element_path == *path)
+                                .map(|f| f.controls)
+                                .unwrap_or_default();
+                            Value::arr(
+                                controls
+                                    .into_iter()
+                                    .map(|c| Value::Element(c.element_path))
+                                    .collect(),
+                            )
+                        }
+                        None => Value::arr(Vec::new()),
+                    }
+                } else {
+                    Value::Undefined
+                }
+            }
+            "length" => match el.tag.as_str() {
+                "form" => match &path {
+                    Some(path) => Value::Num(
+                        self.doc
+                            .forms()
+                            .into_iter()
+                            .find(|f| f.element_path == *path)
+                            .map(|f| f.controls.len())
+                            .unwrap_or(0) as f64,
+                    ),
+                    None => Value::Num(0.0),
+                },
+                "select" => match &path {
+                    Some(path) => Value::Num(self.option_paths(path).len() as f64),
+                    None => Value::Num(0.0),
+                },
+                _ => Value::Undefined,
+            },
+            "options" => {
+                if el.tag == "select" {
+                    match &path {
+                        Some(path) => Value::arr(
+                            self.option_paths(path)
+                                .into_iter()
+                                .map(Value::Element)
+                                .collect(),
+                        ),
+                        None => Value::arr(Vec::new()),
+                    }
+                } else {
+                    Value::Undefined
+                }
+            }
+            "selectedIndex" => {
+                if el.tag == "select" {
+                    let mut found = -1.0;
+                    if let Some(path) = &path {
+                        let options = self.option_paths(path);
+                        let selected = options.iter().position(|p| {
+                            element_at(&self.doc.root, p)
+                                .map(|o| o.attr("selected").is_some())
+                                .unwrap_or(false)
+                        });
+                        found = match selected {
+                            Some(pos) => pos as f64,
+                            // Single-select defaults to the
+                            // first non-disabled option.
+                            None if el.attr("multiple").is_none() => options
+                                .iter()
+                                .position(|p| {
+                                    element_at(&self.doc.root, p)
+                                        .map(|o| o.attr("disabled").is_none())
+                                        .unwrap_or(false)
+                                })
+                                .map(|pos| pos as f64)
+                                .unwrap_or(-1.0),
+                            None => -1.0,
+                        };
+                    }
+                    Value::Num(found)
+                } else {
+                    Value::Undefined
+                }
+            }
+            "method" => {
+                if el.tag == "form" {
+                    let raw = el.attr("method").unwrap_or("get").to_ascii_lowercase();
+                    Value::Str(if matches!(raw.as_str(), "get" | "post" | "dialog") {
+                        raw
+                    } else {
+                        "get".into()
+                    })
+                } else {
+                    Value::Undefined
+                }
+            }
+            "enctype" | "encoding" => {
+                if el.tag == "form" {
+                    let raw = el.attr("enctype").unwrap_or("").to_ascii_lowercase();
+                    Value::Str(
+                        if matches!(
+                            raw.as_str(),
+                            "application/x-www-form-urlencoded"
+                                | "multipart/form-data"
+                                | "text/plain"
+                        ) {
+                            raw
+                        } else {
+                            "application/x-www-form-urlencoded".into()
+                        },
+                    )
+                } else {
+                    Value::Undefined
+                }
+            }
+            "action" => {
+                if el.tag == "form" {
+                    Value::Str(
+                        el.attr("action")
+                            .and_then(|a| resolve_url(&self.doc.base_url, a))
+                            .unwrap_or_else(|| self.doc.base_url.clone()),
+                    )
+                } else {
+                    Value::Undefined
+                }
+            }
+            "validity" => {
+                if matches!(el.tag.as_str(), "input" | "select" | "textarea" | "button") {
+                    match self.control_validity_for(object) {
+                        Some((state, _message, _will)) => Value::obj(vec![
+                            ("valueMissing".into(), Value::Bool(state.value_missing)),
+                            ("typeMismatch".into(), Value::Bool(state.type_mismatch)),
+                            (
+                                "patternMismatch".into(),
+                                Value::Bool(state.pattern_mismatch),
+                            ),
+                            ("tooLong".into(), Value::Bool(state.too_long)),
+                            ("tooShort".into(), Value::Bool(state.too_short)),
+                            ("rangeUnderflow".into(), Value::Bool(state.range_underflow)),
+                            ("rangeOverflow".into(), Value::Bool(state.range_overflow)),
+                            ("stepMismatch".into(), Value::Bool(state.step_mismatch)),
+                            ("badInput".into(), Value::Bool(state.bad_input)),
+                            ("customError".into(), Value::Bool(state.custom_error)),
+                            ("valid".into(), Value::Bool(state.valid())),
+                        ]),
+                        None => Value::Undefined,
+                    }
+                } else {
+                    Value::Undefined
+                }
+            }
+            "validationMessage" => {
+                if matches!(el.tag.as_str(), "input" | "select" | "textarea" | "button") {
+                    match self.control_validity_for(object) {
+                        Some((_state, message, _will)) => Value::Str(message),
+                        None => Value::Undefined,
+                    }
+                } else {
+                    Value::Undefined
+                }
+            }
+            "willValidate" => {
+                if matches!(el.tag.as_str(), "input" | "select" | "textarea" | "button") {
+                    match self.control_validity_for(object) {
+                        Some((_state, _message, will)) => Value::Bool(will),
+                        None => Value::Undefined,
+                    }
+                } else {
+                    Value::Undefined
+                }
+            }
+            "checkValidity" | "reportValidity" => {
+                if el.tag == "form" {
+                    let object = object.clone();
+                    let method = name.to_string();
+                    Value::native(&method, move |interp, _t, _args| {
+                        Ok(Value::Bool(
+                            interp.check_form_validity(&object).unwrap_or(true),
+                        ))
+                    })
+                } else if matches!(el.tag.as_str(), "input" | "select" | "textarea" | "button") {
+                    let object = object.clone();
+                    let method = name.to_string();
+                    Value::native(&method, move |interp, _t, _args| {
+                        Ok(Value::Bool(interp.check_control_validity(&object)))
+                    })
+                } else {
+                    Value::Undefined
+                }
+            }
+            "setCustomValidity" => {
+                if matches!(el.tag.as_str(), "input" | "select" | "textarea" | "button") {
+                    let object = object.clone();
+                    Value::native("setCustomValidity", move |interp, _t, args| {
+                        let mut message =
+                            args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                        if message.len() > MAX_CUSTOM_VALIDITY_BYTES {
+                            let mut cut = MAX_CUSTOM_VALIDITY_BYTES;
+                            while cut > 0 && !message.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            message.truncate(cut);
+                        }
+                        if let Some(key) = Interp::custom_validity_key(&object) {
+                            if message.is_empty() {
+                                interp.custom_validity.remove(&key);
+                            } else if interp.custom_validity.len() < MAX_CUSTOM_VALIDITY_ENTRIES
+                                || interp.custom_validity.contains_key(&key)
+                            {
+                                interp.custom_validity.insert(key, message);
+                            }
+                        }
+                        Ok(Value::Undefined)
+                    })
+                } else {
+                    Value::Undefined
+                }
+            }
+            "reset" => {
+                if el.tag == "form" {
+                    let object = object.clone();
+                    Value::native("reset", move |interp, _t, _args| {
+                        interp.reset_form(&object);
+                        Ok(Value::Undefined)
+                    })
+                } else {
+                    Value::Undefined
+                }
+            }
             _ if name.starts_with("on") && name.len() > 2 => self
                 .listeners
                 .iter()
@@ -10568,6 +11472,11 @@ impl<'d> Interp<'d> {
     }
 
     fn set_element_prop(&mut self, object: &Value, name: &str, value: Value) -> JsResult<()> {
+        // Preserve markup defaults before script first
+        // mutates value/checked/selectedness (form.reset).
+        if matches!(name, "value" | "checked" | "selected" | "selectedIndex") {
+            self.snapshot_form_defaults(object);
+        }
         match name {
             "scrollTop" | "scrollLeft" => {
                 let is_root = self
@@ -10616,17 +11525,170 @@ impl<'d> Interp<'d> {
             "id" | "className" | "value" | "href" | "src" => {
                 let attr = if name == "className" { "class" } else { name };
                 let text = value.to_js_string();
-                if let Some(el) = self.handle_element_mut(object) {
+                // `value` on textarea/select is not an
+                // attribute: textarea value is its text, select
+                // value selects the matching option (none
+                // matching clears the selection, per HTML).
+                let tag = self
+                    .handle_element(object)
+                    .map(|el| el.tag)
+                    .unwrap_or_default();
+                if name == "value" && tag == "textarea" {
+                    if let Some(el) = self.handle_element_mut(object) {
+                        el.children = if text.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![Node::Text(text)]
+                        };
+                    }
+                } else if name == "value" && tag == "select" {
+                    if let Value::Element(path) = object {
+                        let path = path.clone();
+                        let mut matched = false;
+                        for option_path in self.option_paths(&path) {
+                            let option_value = element_at(&self.doc.root, &option_path).map(|o| {
+                                o.attr("value")
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| o.text_content().trim().to_string())
+                            });
+                            if let Some(option) = element_at_mut(&mut self.doc.root, &option_path) {
+                                if !matched && option_value.as_deref() == Some(text.as_str()) {
+                                    set_attr(option, "selected", "");
+                                    matched = true;
+                                } else {
+                                    option.attrs.retain(|(k, _)| k != "selected");
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(el) = self.handle_element_mut(object) {
                     set_attr(el, attr, &text);
                 }
             }
             "checked" | "disabled" | "selected" => {
                 let on = value.truthy();
+                // Checking a radio unchecks its group (same
+                // name, same form owner), per HTML.
+                if name == "checked" && on {
+                    if let Value::Element(path) = object {
+                        let path = path.clone();
+                        let all = self.doc.controls();
+                        if let Some(mine) = all.iter().find(|dc| dc.control.element_path == path) {
+                            if mine.control.kind == ControlKind::Radio {
+                                let (owner, group) = (mine.owner, mine.control.name.clone());
+                                let siblings: Vec<Vec<usize>> = all
+                                    .iter()
+                                    .filter(|dc| {
+                                        dc.owner == owner
+                                            && dc.control.kind == ControlKind::Radio
+                                            && dc.control.name == group
+                                            && dc.control.element_path != path
+                                    })
+                                    .map(|dc| dc.control.element_path.clone())
+                                    .collect();
+                                for sibling in siblings {
+                                    if let Some(el) = element_at_mut(&mut self.doc.root, &sibling) {
+                                        el.attrs.retain(|(k, _)| k != "checked");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(el) = self.handle_element_mut(object) {
                     if on {
                         set_attr(el, name, "");
                     } else {
                         el.attrs.retain(|(k, _)| k != name);
+                    }
+                }
+            }
+            "name" | "placeholder" | "pattern" | "min" | "max" | "step" | "accept" | "title"
+            | "method" | "enctype" | "action" => {
+                let text = value.to_js_string();
+                if let Some(el) = self.handle_element_mut(object) {
+                    set_attr(el, name, &text);
+                }
+            }
+            "required" | "readOnly" | "multiple" | "noValidate" => {
+                let attr = match name {
+                    "readOnly" => "readonly",
+                    "noValidate" => "novalidate",
+                    other => other,
+                };
+                let on = value.truthy();
+                if let Some(el) = self.handle_element_mut(object) {
+                    if on {
+                        set_attr(el, attr, "");
+                    } else {
+                        el.attrs.retain(|(k, _)| k != attr);
+                    }
+                }
+            }
+            "minLength" | "maxLength" => {
+                let attr = if name == "minLength" {
+                    "minlength"
+                } else {
+                    "maxlength"
+                };
+                let n = value.to_number();
+                if let Some(el) = self.handle_element_mut(object) {
+                    if n.is_finite() && n >= 0.0 {
+                        set_attr(el, attr, &format!("{}", n as i64));
+                    } else {
+                        el.attrs.retain(|(k, _)| k != attr);
+                    }
+                }
+            }
+            "defaultValue" => {
+                let text = value.to_js_string();
+                self.snapshot_form_defaults(object);
+                if let Some(key) = Self::custom_validity_key(object) {
+                    if let Some(snapshot) = self.form_defaults.get_mut(&key) {
+                        snapshot.value = text.clone();
+                    }
+                }
+                if let Some(el) = self.handle_element_mut(object) {
+                    if el.tag == "textarea" {
+                        el.children = if text.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![Node::Text(text)]
+                        };
+                    } else {
+                        set_attr(el, "value", &text);
+                    }
+                }
+            }
+            "defaultChecked" => {
+                let on = value.truthy();
+                self.snapshot_form_defaults(object);
+                if let Some(key) = Self::custom_validity_key(object) {
+                    if let Some(snapshot) = self.form_defaults.get_mut(&key) {
+                        snapshot.checked = on;
+                    }
+                }
+                if let Some(el) = self.handle_element_mut(object) {
+                    if on {
+                        set_attr(el, "checked", "");
+                    } else {
+                        el.attrs.retain(|(k, _)| k != "checked");
+                    }
+                }
+            }
+            "selectedIndex" => {
+                if let Value::Element(path) = object {
+                    let path = path.clone();
+                    let wanted = value.to_number();
+                    let options = self.option_paths(&path);
+                    for (index, option_path) in options.iter().enumerate() {
+                        if let Some(option) = element_at_mut(&mut self.doc.root, option_path) {
+                            if wanted.is_finite() && index as f64 == wanted.trunc() {
+                                set_attr(option, "selected", "");
+                            } else {
+                                option.attrs.retain(|(k, _)| k != "selected");
+                            }
+                        }
                     }
                 }
             }
@@ -20595,6 +21657,7 @@ fn event_bubbles(event_type: &str) -> bool {
             | "pointerenter"
             | "pointerleave"
             | "readystatechange"
+            | "invalid"
     )
 }
 
@@ -30520,5 +31583,163 @@ mod tests {
         assert_eq!(report.failed, 0, "{:?}", report.errors);
         let text = doc.plain_text();
         assert!(text.contains("9|-é-x-|-é|\u{fffd}AB|\u{fffd}CD"), "{text}");
+    }
+
+    #[test]
+    fn constraint_validation_js_surface() {
+        let html = r#"<html><body>
+          <form id="f" method="post" action="/go">
+            <label for="mail">Email</label>
+            <input id="mail" type="email" name="mail" required>
+            <input id="code" name="code" pattern="[0-9]{3}" value="12">
+            <input id="num" type="number" name="num" value="4" min="5" max="10" step="2">
+            <input id="hid" type="hidden" name="hid" required>
+            <input type="radio" name="choice" value="a" required>
+            <input type="radio" name="choice" value="b">
+            <select id="pick" name="pick" required>
+              <option value="">Pick one</option>
+              <option value="x">X</option>
+              <optgroup label="G"><option value="y">Y</option></optgroup>
+            </select>
+            <button id="go" type="submit">Go</button>
+          </form>
+          <input id="orphan" name="orphan" required>
+          <h1 id="h">before</h1>
+          <script>
+            const out = [];
+            const mail = document.getElementById("mail");
+            const code = document.getElementById("code");
+            const num = document.getElementById("num");
+            const hid = document.getElementById("hid");
+            const pick = document.getElementById("pick");
+            const form = document.getElementById("f");
+            out.push(mail.validity.valueMissing, mail.validity.valid,
+                     mail.willValidate, mail.validationMessage.length > 0);
+            out.push(code.validity.patternMismatch, num.validity.rangeUnderflow,
+                     num.validity.stepMismatch);
+            out.push(hid.willValidate, hid.validity.valid, hid.checkValidity());
+            let invalids = [];
+            form.addEventListener("invalid", e => invalids.push("form:" + e.target.id));
+            mail.addEventListener("invalid", e => {
+              invalids.push("mail:" + e.bubbles + ":" + e.cancelable);
+              e.preventDefault();
+            });
+            out.push(mail.checkValidity(), invalids.join(","));
+            out.push(form.checkValidity(), invalids.length);
+            mail.value = "a@example.com";
+            code.value = "123";
+            num.value = "7";
+            pick.value = "y";
+            out.push(pick.value, pick.selectedIndex, pick.options.length,
+                     pick.options[2].text, pick.options[2].index, pick.type);
+            const radios = form.elements.filter(e => e.type === "radio");
+            out.push(radios.length, radios[0].validity.valueMissing,
+                     radios[1].validity.valueMissing, form.checkValidity());
+            radios[1].checked = true;
+            out.push(radios[0].checked, radios[1].checked, form.checkValidity());
+            mail.setCustomValidity("custom problem");
+            out.push(mail.validity.customError, mail.validationMessage,
+                     form.reportValidity());
+            mail.setCustomValidity("");
+            out.push(mail.validity.valid, form.checkValidity());
+            const orphan = document.getElementById("orphan");
+            out.push(orphan.form, orphan.validity.valueMissing,
+                     mail.form === form, mail.labels.length,
+                     mail.labels[0].textContent.trim());
+            out.push(form.method, form.enctype, form.action, form.length,
+                     form.elements.length, form.noValidate);
+            out.push(mail.name, mail.type, mail.required, mail.readOnly,
+                     mail.minLength, code.pattern, num.min, num.step);
+            out.push(document.getElementById("h").validity,
+                     document.getElementById("h").checkValidity);
+            document.getElementById("h").textContent = out.join("|");
+          </script></body></html>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        // invalid fires at the control (cancelable, no bubble to
+        // the form listener); form.checkValidity fires once per
+        // invalid candidate: mail, code, num, both radios, pick
+        // = 6 more, mail handler seen again.
+        assert!(
+            text.contains(
+                "true|false|true|true|true|true|true|false|true|true|\
+                 false|mail:false:true|false|2|"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("y|2|3|Y|2|select-one|2|true|true|false|false|true|true|"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "true|custom problem|false|true|true||true|true|1|Email|\
+                 post|application/x-www-form-urlencoded|https://example.com/go|8|8|false|\
+                 mail|email|true|false|-1|[0-9]{3}|5|2||"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn form_reset_and_idl_setters() {
+        let html = r#"<html><body>
+          <form id="f">
+            <input id="t" name="t" value="orig">
+            <input id="c" type="checkbox" name="c" checked>
+            <textarea id="ta" name="ta">default text</textarea>
+            <select id="s" name="s">
+              <option value="a">A</option>
+              <option value="b" selected>B</option>
+            </select>
+          </form>
+          <h1 id="h">before</h1>
+          <script>
+            const out = [];
+            const form = document.getElementById("f");
+            const t = document.getElementById("t");
+            const c = document.getElementById("c");
+            const ta = document.getElementById("ta");
+            const s = document.getElementById("s");
+            out.push(t.value, t.defaultValue, c.checked, c.defaultChecked,
+                     ta.value, s.value, s.selectedIndex);
+            t.value = "changed"; c.checked = false;
+            ta.value = "edited"; s.selectedIndex = 0;
+            out.push(t.value, c.checked, ta.value, s.value);
+            t.setCustomValidity("bad");
+            form.reset();
+            out.push(t.value, c.checked, ta.value, s.value, s.selectedIndex,
+                     t.validity.valid);
+            let prevented = false;
+            form.addEventListener("reset", e => { prevented = true; e.preventDefault(); });
+            t.value = "again";
+            form.reset();
+            out.push(prevented, t.value);
+            t.required = true;
+            out.push(t.required, t.getAttribute("required") !== null);
+            t.required = false;
+            t.minLength = 4;
+            out.push(t.minLength, t.getAttribute("minlength"));
+            s.value = "a";
+            out.push(s.selectedIndex, s.value);
+            const detached = document.createElement("input");
+            detached.setAttribute("type", "email");
+            detached.setAttribute("required", "");
+            out.push(detached.validity.valueMissing, detached.checkValidity(),
+                     detached.form);
+            document.getElementById("h").textContent = out.join("|");
+          </script></body></html>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "orig|orig|true|true|default text|b|1|changed|false|edited|a|\
+                 orig|true|default text|b|1|true|true|again|true|true|4|4|\
+                 0|a|true|false|"
+            ),
+            "{text}"
+        );
     }
 }
