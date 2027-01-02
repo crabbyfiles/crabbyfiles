@@ -935,8 +935,17 @@ impl PhoneModemSettings {
     /// invalid and duplicate entries (duplicate checks are
     /// therefore over at most `MAX_LOCATIONS` / `MAX_MODEMS`
     /// entries); anything beyond the cap is one truncation
-    /// step. An empty plan means the capped settings already
-    /// validate with a resolving current location.
+    /// step. A duplicate comparison only runs when both
+    /// compared names (or ports) are within the model length
+    /// caps (`MAX_NAME_LEN` / `MAX_PORT_LEN`), so forged
+    /// overlong strings are never compared in full; overlong
+    /// entries are already counted invalid and dropped, so
+    /// no valid outcome changes. An entry can be counted as
+    /// both invalid and duplicate (for example invalid for
+    /// one field while duplicating another), so the step
+    /// counts are not disjoint. An empty plan means the
+    /// capped settings already validate with a resolving
+    /// current location.
     pub fn recovery_plan(&self) -> Vec<PhoneModemRecoveryStep> {
         let mut steps = Vec::new();
         if self.locations.len() > MAX_LOCATIONS {
@@ -957,9 +966,13 @@ impl PhoneModemSettings {
         }
         let mut duplicate_locations = 0usize;
         for (index, location) in scanned_locations.iter().enumerate() {
-            if scanned_locations[..index]
-                .iter()
-                .any(|earlier| earlier.name.eq_ignore_ascii_case(&location.name))
+            // Never compare forged overlong names in full:
+            // they are already counted invalid above.
+            if location.name.len() <= MAX_NAME_LEN
+                && scanned_locations[..index].iter().any(|earlier| {
+                    earlier.name.len() <= MAX_NAME_LEN
+                        && earlier.name.eq_ignore_ascii_case(&location.name)
+                })
             {
                 duplicate_locations += 1;
             }
@@ -986,8 +999,17 @@ impl PhoneModemSettings {
         }
         let mut duplicate_modems = 0usize;
         for (index, modem) in scanned_modems.iter().enumerate() {
+            // Per-field length guards: an overlong name or
+            // port is never compared in full (it is already
+            // counted invalid above), while a within-cap
+            // name or port can still mark a duplicate.
             if scanned_modems[..index].iter().any(|earlier| {
-                earlier.name == modem.name || earlier.port.eq_ignore_ascii_case(&modem.port)
+                (modem.name.len() <= MAX_NAME_LEN
+                    && earlier.name.len() <= MAX_NAME_LEN
+                    && earlier.name == modem.name)
+                    || (modem.port.len() <= MAX_PORT_LEN
+                        && earlier.port.len() <= MAX_PORT_LEN
+                        && earlier.port.eq_ignore_ascii_case(&modem.port))
             }) {
                 duplicate_modems += 1;
             }
@@ -1115,5 +1137,44 @@ mod digest_tests {
             vec!["drop invalid locations", "drop invalid modems"]
         );
         assert!(PhoneModemSettings::default().recovery_plan().is_empty());
+    }
+
+    #[test]
+    fn recovery_plan_overlong_duplicates_count_invalid_not_duplicate() {
+        // Forged same-length overlong names/ports must not be
+        // compared pairwise in full; they are already invalid.
+        let overlong_name = "a".repeat(4096);
+        let overlong_port = "p".repeat(4096);
+        let mut settings = PhoneModemSettings {
+            locations: Vec::new(),
+            current_location: None,
+            modems: Vec::new(),
+        };
+        for _ in 0..3 {
+            settings.locations.push(DialingLocation {
+                name: overlong_name.clone(),
+                ..DialingLocation::default()
+            });
+        }
+        // Within-cap duplicates are still counted.
+        settings.locations.push(DialingLocation::default());
+        settings.locations.push(DialingLocation::default());
+        for _ in 0..2 {
+            settings.modems.push(modem(&overlong_name, &overlong_port));
+        }
+        settings.modems.push(modem("Alpha", "COM1"));
+        // Counted as both invalid (overlong field) and
+        // duplicate (within-cap other field).
+        settings.modems.push(modem(&overlong_name, "com1"));
+        settings.modems.push(modem("Alpha", &overlong_port));
+        assert_eq!(
+            settings.recovery_plan(),
+            vec![
+                PhoneModemRecoveryStep::DropInvalidLocations { count: 3 },
+                PhoneModemRecoveryStep::DropDuplicateLocations { count: 1 },
+                PhoneModemRecoveryStep::DropInvalidModems { count: 4 },
+                PhoneModemRecoveryStep::DropDuplicateModems { count: 2 },
+            ]
+        );
     }
 }
