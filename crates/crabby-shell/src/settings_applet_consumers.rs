@@ -544,11 +544,12 @@ fn sync_config_editor(
     // whole instead of materializing the understood subset
     // over the previous tree. Protected/reserved lines count
     // as skipped in the model parser, so they refuse here
-    // too; credential-shaped entries parse clean and are
-    // withheld below, which is what removes a previously
-    // materialized secret on the next sync.
-    let (settings, skipped) =
-        settings_config_editor::ConfigEditorSettings::from_text_counted(canonical)
+    // too; credential-shaped lines are withheld by the
+    // parser (counted separately, never stored), which is
+    // what removes a previously materialized secret on the
+    // next sync while the benign remainder materializes.
+    let (settings, skipped, credential_withheld) =
+        settings_config_editor::ConfigEditorSettings::from_text_counted_withheld(canonical)
             .map_err(|e| bounded_render(&e, 160))?;
     if skipped > 0 {
         return Err(format!(
@@ -557,7 +558,7 @@ fn sync_config_editor(
         ));
     }
     let mut tree = settings_config_editor::ConfigTree::default();
-    let mut withheld = 0usize;
+    let mut withheld = credential_withheld;
     for (path, value) in &settings.tree.entries {
         if settings_config_editor::is_protected(path)
             || settings_config_editor::is_reserved(path)
@@ -2410,6 +2411,15 @@ mod hardening_tests {
             Some(ConfigValue::Str("teal".into()))
         );
         assert_eq!(load_config_value(&r, "mail.password"), None);
+        // Withholding is credential-only: garbage beside a
+        // credential line still refuses whole, and the
+        // previously materialized benign tree stays intact.
+        let corrupt = "shell.accent=str:red\nmail.password=str:x\ngarbage line\n";
+        assert!(sync_consumers(&r, "config_editor", corrupt, &mut report()).is_err());
+        assert_eq!(
+            load_config_value(&r, "shell.accent"),
+            Some(ConfigValue::Str("teal".into()))
+        );
     }
 
     #[test]
