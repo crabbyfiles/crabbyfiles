@@ -310,17 +310,211 @@ pub fn is_ext_id(id: &str) -> bool {
     id.starts_with("ext.")
 }
 
-/// Config key holding a confirmed override for an extension row.
-fn override_key(id: &str) -> String {
-    id.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '_'
-            }
+/// Owed verification, named in every bundle report: real-hardware
+/// registry smoke on Windows/macOS/Linux (every page renders,
+/// confirmed writes apply or refuse honestly per leg, deep-links
+/// land, undo/redo restore). Owner: chief/hardware. Not claimed
+/// done.
+pub const TESTING_BACKLOG_OWED: &str =
+    "real-hardware settings-registry smoke on Windows/macOS/Linux; owner chief/hardware";
+
+/// Longest accepted extension row id. Real ids are a module slug
+/// plus a native id, far below this; longer is malformed by
+/// construction and is judged on length before any scan/clone.
+pub const MAX_EXT_ID_BYTES: usize = 256;
+
+/// One identity segment: ASCII alphanumeric plus `_`/`-`, with a
+/// visible alphanumeric somewhere (never punctuation-only, never
+/// Cf/invisible/control/whitespace — those are not in the class
+/// at all, so the whole invisible/default-ignorable class is
+/// refused by construction rather than by list).
+fn valid_id_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 96
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        && seg.bytes().any(|b| b.is_ascii_alphanumeric())
+}
+
+/// A well-formed extension row id naming a registered module:
+/// `ext.<module>.<native>` with identity segments only. Forged,
+/// padded, folded, Cf-bearing, or separator-smuggled ids are
+/// refused as identities, never sanitized into a different row's
+/// override key (the old `override_key` mapped every foreign
+/// character to `_`, so `ext.x.a:b`, `ext.x.a/b` and
+/// `ext.x.a_b` all wrote the same key).
+pub fn valid_ext_id(id: &str) -> bool {
+    if id.len() > MAX_EXT_ID_BYTES {
+        return false;
+    }
+    let Some(rest) = id.strip_prefix("ext.") else {
+        return false;
+    };
+    let Some((module, native)) = rest.split_once('.') else {
+        return false;
+    };
+    page_for_module(module).is_some()
+        && native.split('.').all(|seg| {
+            valid_id_segment(seg)
+                && seg.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
+                })
         })
-        .collect()
+}
+
+/// Config key holding a confirmed override for an extension row.
+/// Identity for every valid id; callers judge [`valid_ext_id`]
+/// first and refuse anything else, so no sanitizing happens here.
+fn override_key(id: &str) -> String {
+    id.to_string()
+}
+
+/// Generative identity fold for judging folded spellings of a
+/// config key or a short value token: fullwidth to ASCII, case
+/// and accents folded (via the bundle fold), leet respellings
+/// mapped back, and every separator / Cf / invisible / combining
+/// character dropped, so `agent.enabled`, `AGENT-ENABLED`,
+/// `agent\u{200b}.enabled`, fullwidth and `agent.enab1ed` are
+/// one folded identity. Bounded: judged on length before scan,
+/// `None` past the cap (a flood token matches nothing).
+fn fold_identity(s: &str) -> Option<String> {
+    if s.len() > 512 {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let c = match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            _ => c,
+        };
+        if crate::settings_deeplink::is_invisible_char(c)
+            || c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '.' | '_' | '-' | '/' | '\\' | ':' | ';' | ',')
+        {
+            continue;
+        }
+        let c = match c {
+            '0' => 'o',
+            '1' | '|' => 'l',
+            '3' => 'e',
+            '4' | '@' => 'a',
+            '5' | '$' => 's',
+            '7' => 't',
+            _ => c,
+        };
+        out.push(c);
+    }
+    Some(crate::settings_bundle::fold(&out))
+}
+
+/// Restrictiveness rank of a stored value token, by class:
+/// 0 restrictive (off/deny/ask/manual/never/...), 2 permissive
+/// (on/allow/always/auto/...), 1 anything else. Judged on the
+/// folded token, stem-prefix based, so folded/split/leet
+/// spellings rank with their canonical form. Duplicate and
+/// folded-duplicate overrides merge to the lowest rank in both
+/// orders; a folded spelling may only ever restrict, never
+/// grant.
+fn value_rank(value: &str) -> u8 {
+    let Some(folded) = fold_identity(value) else {
+        return 1;
+    };
+    const RESTRICTIVE: &[&str] = &[
+        "off", "false", "no", "never", "deny", "denied", "ask", "manual", "disabled", "disable",
+        "blocked", "block", "locked", "lock", "none", "o", "private", "strict", "confirm",
+    ];
+    const PERMISSIVE: &[&str] = &[
+        "on", "true", "yes", "always", "allow", "allowed", "auto", "enabled", "enable", "unlocked",
+        "l", "public", "open",
+    ];
+    // "0"/"1" fold to "o"/"l" above; a bare numeric token that
+    // is not 0/1 is a stepper value, ranked neutral here and
+    // merged by magnitude where both sides are numeric.
+    if RESTRICTIVE.iter().any(|t| {
+        folded == *t
+            || folded.starts_with(t)
+                && folded.len() > t.len()
+                && !folded[t.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic())
+    }) {
+        return 0;
+    }
+    if PERMISSIVE.iter().any(|t| folded == *t) {
+        return 2;
+    }
+    // Compound restrictive tokens (`denyall`, `askfirst`,
+    // `manualonly`) arm on their stem; compound permissive
+    // tokens do not grant on a stem alone.
+    if ["deny", "ask", "manual", "never", "disabled", "blocked"]
+        .iter()
+        .any(|t| folded.starts_with(t))
+    {
+        return 0;
+    }
+    1
+}
+
+/// Boolean judgement for a stored toggle value. Canonical
+/// `on`/`true` grants and `off`/`false` restricts; any folded
+/// restrictive spelling (`OFF`, `0ff`, fullwidth, split,
+/// padded) also restricts, so a wrong-spelled restrictive
+/// value fails closed instead of falling back to a permissive
+/// default. A folded permissive spelling never grants: only
+/// the canonical spelling turns a toggle on.
+fn judge_bool(value: &str) -> Option<bool> {
+    match value {
+        "on" | "true" => return Some(true),
+        "off" | "false" => return Some(false),
+        _ => {}
+    }
+    if value.len() > 64 {
+        return None;
+    }
+    if value_rank(value) == 0 {
+        // Only bool-shaped restrictive tokens judge a toggle;
+        // `ask`/`manual` are choice restrictions, not booleans.
+        let folded = fold_identity(value)?;
+        if matches!(
+            folded.as_str(),
+            "off" | "false" | "no" | "never" | "disabled" | "disable" | "blocked" | "o"
+        ) {
+            return Some(false);
+        }
+    }
+    None
+}
+
+/// Bounded, credential-redacting render for labels, ids and
+/// values echoed in status/confirmation/error text. Benign
+/// in-cap text renders exactly; credential-shaped material is
+/// redacted by the change-history judgement (folded/split/
+/// leet/entity/percent/fullwidth assignment, bearer/basic,
+/// userinfo — one judgement for every sink), and floods keep
+/// a bounded head with an explicit truncation marker.
+fn render_bounded(s: &str) -> String {
+    let probe = crate::settings_change_history::bounded_echo(s);
+    if probe.contains("[redacted]") {
+        return probe;
+    }
+    // Strip control/invisible before the length bound so a
+    // padded flood cannot shield its tail, then bound.
+    if s.len() <= 512
+        && !s
+            .chars()
+            .any(|c| c.is_control() || crate::settings_deeplink::is_invisible_char(c))
+    {
+        return crate::core::bounded_echo(s);
+    }
+    let clean: String = s
+        .chars()
+        .take(1024)
+        .filter(|c| !c.is_control() && !crate::settings_deeplink::is_invisible_char(*c))
+        .collect();
+    crate::core::bounded_echo(&clean)
 }
 
 fn row(module: &str, native: &str, label: String, desc: String, kind: RowKind) -> Row {
@@ -441,8 +635,38 @@ const STEPPER_SPECS: &[(&str, i64, i64, i64, &str)] = &[
 /// Spec for a stepper row id + current value label. `None` only
 /// when the label carries no number at all (not a real stepper).
 pub fn stepper_spec(row_id: &str, label: &str) -> Option<StepperSpec> {
+    // Judged on length before any suffix scan: a flood id is not
+    // a stepper row.
+    if row_id.len() > MAX_EXT_ID_BYTES || label.len() > 64 {
+        return None;
+    }
+    // `agent.audit.retention_days` exists in two modules with
+    // different validated ranges; the module segment decides,
+    // never table order (the multitasking `audit.retention_days`
+    // suffix would otherwise shadow the time-language spec).
+    if row_id.ends_with(".agent.audit.retention_days") || row_id == "agent.audit.retention_days" {
+        return Some(if row_id.starts_with("ext.time_language.") {
+            StepperSpec {
+                step: 30,
+                min: 7,
+                max: 3650,
+                unit: "days",
+            }
+        } else {
+            StepperSpec {
+                step: 5,
+                min: 1,
+                max: 365,
+                unit: "days",
+            }
+        });
+    }
     for (suffix, step, min, max, unit) in STEPPER_SPECS {
-        if row_id == *suffix || row_id.ends_with(&format!(".{suffix}")) {
+        if row_id == *suffix
+            || row_id
+                .strip_suffix(suffix)
+                .is_some_and(|head| head.ends_with('.'))
+        {
             return Some(StepperSpec {
                 step: *step,
                 min: *min,
@@ -505,29 +729,51 @@ pub fn stepper_spec(row_id: &str, label: &str) -> Option<StepperSpec> {
     })
 }
 
-/// Leading integer of a stepper label/value ("600 ms" -> 600,
-/// "110%" -> 110, "30/s" -> 30). None when there is no number.
-pub fn parse_stepper_number(s: &str) -> Option<i64> {
-    let t = s.trim();
-    let end = t
-        .char_indices()
-        .find(|(i, c)| !(c.is_ascii_digit() || (*i == 0 && *c == '-')))
-        .map(|(i, _)| i)
-        .unwrap_or(t.len());
-    if end == 0 || (end == 1 && t.starts_with('-')) {
+/// Strict stepper value: an integer with an optional exact
+/// unit suffix in canonical spelling ("600 ms", "110%",
+/// "30/s", "42"). Padded, signed-plus, decimal, fullwidth,
+/// Cf-bearing, or junk-suffixed spellings (`50junk`, ` 50`,
+/// `50 %`, `+50`) are refused, never prefix-parsed or trimmed
+/// into a value the user did not confirm. Judged on length
+/// before any scan.
+fn parse_stepper_value(s: &str) -> Option<(i64, &'static str)> {
+    if s.is_empty() || s.len() > 32 {
         return None;
     }
-    t[..end].parse().ok()
+    let bytes = s.as_bytes();
+    let mut i = usize::from(bytes[0] == b'-');
+    let digits_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == digits_start {
+        return None;
+    }
+    let n: i64 = s[..i].parse().ok()?;
+    let rest = &s[i..];
+    let unit = match rest {
+        "" => "",
+        "%" => "%",
+        "/s" => "/s",
+        " ms" => "ms",
+        " px" => "px",
+        " min" => "min",
+        " days" => "days",
+        " s" => "s",
+        _ => return None,
+    };
+    Some((n, unit))
+}
+
+/// Integer of a stepper label/value ("600 ms" -> 600,
+/// "110%" -> 110, "30/s" -> 30), strict per
+/// [`parse_stepper_value`]. None when malformed.
+pub fn parse_stepper_number(s: &str) -> Option<i64> {
+    parse_stepper_value(s).map(|(n, _)| n)
 }
 
 fn stepper_unit(label: &str) -> &'static str {
-    let t = label.trim();
-    for unit in ["%", "/s", "ms", "px", "min", "days", "s"] {
-        if t.ends_with(unit) {
-            return unit;
-        }
-    }
-    ""
+    parse_stepper_value(label).map(|(_, u)| u).unwrap_or("")
 }
 
 pub fn format_stepper_value(spec: &StepperSpec, n: i64) -> String {
@@ -554,6 +800,9 @@ pub fn stepper_write_value(row_id: &str, label: &str, delta: i32) -> Option<Stri
 /// Apply a persisted override (if any) to a converted row so the
 /// panel shows the confirmed stored value, not the model default.
 fn apply_override(cfg: &Config, r: &mut Row) {
+    if !valid_ext_id(&r.id) {
+        return;
+    }
     let Some(v) = cfg.get_string(&override_key(&r.id)) else {
         return;
     };
@@ -571,32 +820,60 @@ fn apply_value(r: &mut Row, v: &str, source: &str) {
     // the row kind is ignored (model default shows), never
     // coerced — "yes"/"1"/"150%" must not silently flip a toggle
     // or peg a stepper.
+    // Judged on length before any scan/clone: a flood value
+    // matches no toggle, option, or stepper.
+    if v.len() > 8192 {
+        return;
+    }
     let row_id = r.id.clone();
     let applied = match &mut r.kind {
-        RowKind::Toggle { on, .. } => match v {
-            "on" | "true" => {
-                *on = true;
-                true
-            }
-            "off" | "false" => {
-                *on = false;
-                true
-            }
-            _ => false,
-        },
-        RowKind::Choice { options, selected } => match options.iter().position(|o| o == v) {
-            Some(i) => {
-                *selected = i;
+        // Canonical on/true grants; a folded restrictive
+        // spelling restricts (fail closed); a folded permissive
+        // spelling never grants. See `judge_bool`.
+        RowKind::Toggle { on, .. } => match judge_bool(v) {
+            Some(want) => {
+                *on = want;
                 true
             }
             None => false,
         },
+        RowKind::Choice { options, selected } => {
+            // Exact option grants; a folded spelling may only
+            // select a restrictive option, never a permissive
+            // one, and duplicate folded options resolve to the
+            // most restrictive.
+            let exact = options
+                .iter()
+                .take(4096)
+                .position(|o| o.len() <= 8192 && o == v);
+            let folded = if exact.is_none() && value_rank(v) == 0 {
+                let fv = fold_identity(v);
+                options
+                    .iter()
+                    .take(4096)
+                    .position(|o| o.len() <= 8192 && value_rank(o) == 0 && fold_identity(o) == fv)
+            } else {
+                None
+            };
+            match exact.or(folded) {
+                Some(i) => {
+                    *selected = i;
+                    true
+                }
+                None => false,
+            }
+        }
         RowKind::Stepper { label, frac } => {
             // Spec-driven: non-percent units and ranges outside
             // 0..=100 are real values, not corruption. A stored
-            // value outside the spec range is still ignored.
-            match (stepper_spec(&row_id, label), parse_stepper_number(v)) {
-                (Some(spec), Some(n)) if (spec.min..=spec.max).contains(&n) => {
+            // value outside the spec range, or carrying a
+            // different unit than the row's spec, is ignored —
+            // `50 ms` never lands on a percent row.
+            match (stepper_spec(&row_id, label), parse_stepper_value(v)) {
+                (Some(spec), Some((n, unit)))
+                    if (spec.min..=spec.max).contains(&n)
+                        && (unit.is_empty() || unit == spec.unit) =>
+                {
                     *label = format_stepper_value(&spec, n);
                     *frac = if spec.max > spec.min {
                         (n - spec.min) as f32 / (spec.max - spec.min) as f32
@@ -613,7 +890,7 @@ fn apply_value(r: &mut Row, v: &str, source: &str) {
     if !applied {
         return;
     }
-    if !r.desc.contains(source) {
+    if r.desc.len() <= 4096 && !r.desc.contains(source) {
         r.desc = format!("{} ({source})", r.desc);
     }
 }
@@ -671,17 +948,39 @@ pub fn module_rows_with_snapshot(page: &Page, cfg: &Config, snap: &settings::Sna
     } else {
         Vec::new()
     };
+    // First backend scalar per native id, indexed once (a linear
+    // find per row is rows x scalars on a flooded state file).
+    let mut backend_by_native: std::collections::HashMap<&str, &str> =
+        std::collections::HashMap::new();
+    for (k, v) in backend_scalars.iter().take(8192) {
+        backend_by_native.entry(k.as_str()).or_insert(v.as_str());
+    }
+    // Folded/wrong-typed restrictive overrides merge over the
+    // exact-key overlay, so the panel never shows a permissive
+    // canonical value that the host-apply rebuild would
+    // restrict. Known natives are the rows just rendered.
+    let merged: std::collections::HashMap<String, String> =
+        collect_module_overrides(cfg, page.module, Some(&rows))
+            .into_iter()
+            .collect();
     for r in &mut rows {
         if core_dispatch_target(&r.id).is_some() {
             apply_core_overlay(cfg, snap, r);
         } else {
             let native =
                 r.id.strip_prefix(&format!("ext.{}.", page.module))
-                    .unwrap_or(&r.id);
-            if let Some((_, v)) = backend_scalars.iter().find(|(k, _)| k == native) {
+                    .unwrap_or(&r.id)
+                    .to_string();
+            if let Some(v) = backend_by_native.get(native.as_str()) {
                 apply_value(r, v, "backend state");
             }
             apply_override(cfg, r);
+            if let Some(v) = merged.get(&native) {
+                let exact = cfg.get_string(&override_key(&r.id));
+                if exact != Some(v.as_str()) && value_rank(v) == 0 {
+                    apply_value(r, v, "restrictive override");
+                }
+            }
         }
     }
     rows
@@ -929,7 +1228,14 @@ fn native_rows(module: &str) -> Vec<Row> {
                         },
                         settings_sound::RowKind::Slider
                         | settings_sound::RowKind::BalanceSlider => {
-                            let n: f32 = r.value_label.trim_end_matches('%').parse().unwrap_or(0.0);
+                            // Strict percent label; NaN/inf/junk
+                            // renders an honest 0 frac, never a
+                            // NaN fraction into the panel.
+                            let n = parse_stepper_value(&r.value_label)
+                                .filter(|(_, u)| *u == "%")
+                                .map(|(n, _)| n as f32)
+                                .filter(|n| n.is_finite())
+                                .unwrap_or(0.0);
                             RowKind::Stepper {
                                 label: r.value_label.clone(),
                                 frac: (n / 100.0).clamp(0.0, 1.0),
@@ -1297,7 +1603,12 @@ fn apps_rows(module: &str) -> Vec<Row> {
             }
             .into(),
             RowKind::Choice {
-                options: discovered.iter().map(|a| a.id.clone()).collect(),
+                options: discovered
+                    .iter()
+                    .take(4096)
+                    .filter(|a| a.id.len() <= 512)
+                    .map(|a| a.id.clone())
+                    .collect(),
                 selected: 0,
             },
         )
@@ -1367,11 +1678,24 @@ fn apps_rows(module: &str) -> Vec<Row> {
 
 // ---------- search + deep-links ----------
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct SearchHit {
     pub category: Category,
     pub row: Row,
     pub score: u32,
+}
+
+/// Bounded Debug: a forged row's label/desc/id never echoes
+/// unbounded (or credential-shaped) through a hit.
+impl std::fmt::Debug for SearchHit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchHit")
+            .field("category", &self.category)
+            .field("row_id", &render_bounded(&self.row.id))
+            .field("label", &render_bounded(&self.row.label))
+            .field("score", &self.score)
+            .finish()
+    }
 }
 
 /// Ranked search over `(category, row)` pairs from every page.
@@ -1401,8 +1725,20 @@ pub fn search(query: &str, all: &[(Category, Row)]) -> Vec<SearchHit> {
     // category labels are short statics), so the AND search
     // is empty — the same result, without allocating the
     // hostile token.
+    // Aggregate query budget, judged before tokenizing: past
+    // this the search is refused (empty), never truncated into
+    // a broader one. Far above any real query, including the
+    // combining-mark flood case in the tests.
+    if query.len() > 262_144 {
+        return Vec::new();
+    }
     fn fold_token(raw: &str) -> Option<String> {
         use crate::settings_bundle::fold;
+        // A single token past this cannot match a capped field
+        // even if most of it folds away; refuse before chunking.
+        if raw.len() > 8192 {
+            return None;
+        }
         let mut out = String::new();
         let mut chars = raw.chars();
         loop {
@@ -1464,6 +1800,12 @@ pub fn search(query: &str, all: &[(Category, Row)]) -> Vec<SearchHit> {
         std::collections::HashMap::new();
     let mut hits: Vec<SearchHit> = Vec::new();
     for (cat, r) in all.iter().take(16_384) {
+        // Field-size judgement before folding, cloning into a
+        // hit, or sorting on the label: a forged flood row is
+        // not a registry row and never enters the result set.
+        if r.id.len() > 8192 || r.label.len() > 8192 || r.desc.len() > 8192 {
+            continue;
+        }
         if r.id.ends_with(".__header") {
             continue;
         }
@@ -1533,10 +1875,31 @@ pub fn search(query: &str, all: &[(Category, Row)]) -> Vec<SearchHit> {
 /// `--open-settings` resolves), never re-derived from the
 /// display label, so the two parsers cannot drift apart.
 pub fn deep_link(cat: Category, row_id: &str) -> String {
-    format!(
-        "settings://{}/{row_id}",
-        crate::settings_deeplink::category_slug(cat)
-    )
+    // Serializer judgement: only an identity-shaped row id is
+    // emitted. A forged id (control/Cf/whitespace/`/`/`?`/`#`
+    // smuggling, flood) degrades to the honest page link,
+    // never an injected or unbounded link. Benign ids —
+    // including colon startup ids — emit exactly.
+    let valid = row_id.len() <= 128
+        && !row_id.is_empty()
+        && row_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        && !row_id.starts_with(['.', ':'])
+        && !row_id.ends_with(['.', ':'])
+        && !row_id.contains("..")
+        && !row_id.contains("::");
+    if valid {
+        format!(
+            "settings://{}/{row_id}",
+            crate::settings_deeplink::category_slug(cat)
+        )
+    } else {
+        format!(
+            "settings://{}",
+            crate::settings_deeplink::category_slug(cat)
+        )
+    }
 }
 
 /// Parse a settings deep link in any emitted spelling
@@ -1546,10 +1909,20 @@ pub fn deep_link(cat: Category, row_id: &str) -> String {
 /// category and row id. A bare non-ext row id keeps the old
 /// contract: category `None`, caller resolves it.
 pub fn parse_deep_link(link: &str) -> Option<(Option<Category>, String)> {
-    let text = link.trim();
-    if text.is_empty() {
+    // No trim grant: the deeplink parser refuses padded links,
+    // and this wrapper must not sanitize padding (space, NBSP,
+    // BOM, ZWSP, other Cf/invisible) away before it judges.
+    // Length is judged before any scan; the parser's own cap
+    // is 256 chars and a bare row id caps at 128.
+    if link.is_empty() || link.len() > 1024 {
         return None;
     }
+    if link.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || crate::settings_deeplink::is_invisible_char(c)
+    }) {
+        return None;
+    }
+    let text = link;
     match crate::settings_deeplink::parse_settings_deeplink(text) {
         Ok(parsed) => Some((
             Some(parsed.category),
@@ -1563,12 +1936,12 @@ pub fn parse_deep_link(link: &str) -> Option<(Option<Category>, String)> {
             // `@evil`, over-long) are refused, never guessed:
             // a row id is only matched against the registry
             // by the caller, never used as a path.
-            let valid_bare = !text.contains('/')
+            let valid_bare = text.len() <= 128
+                && !text.contains('/')
                 && !text.contains("://")
-                && text.chars().count() <= 128
                 && text
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
                 && !text.starts_with(['.', ':'])
                 && !text.ends_with(['.', ':'])
                 && !text.contains("..")
@@ -1584,6 +1957,9 @@ pub fn parse_deep_link(link: &str) -> Option<(Option<Category>, String)> {
 
 /// Category owning an extension row id, if registered.
 pub fn category_for_ext_id(id: &str) -> Option<Category> {
+    if !valid_ext_id(id) {
+        return None;
+    }
     let module = id.strip_prefix("ext.")?.split('.').next()?;
     page_for_module(module).map(|p| p.category)
 }
@@ -1691,6 +2067,9 @@ const CORE_ALIASES: &[(&str, &str)] = &[
 /// confirmed writes go through the core apply + backend effect,
 /// exactly like the core row itself.
 pub fn core_dispatch_target(ext_id: &str) -> Option<&'static str> {
+    if !valid_ext_id(ext_id) {
+        return None;
+    }
     if let Some((_, core)) = CORE_ALIASES.iter().find(|(ext, _)| *ext == ext_id) {
         return Some(core);
     }
@@ -1709,8 +2088,10 @@ fn core_value(core_id: &str, cfg: &Config, snap: &settings::Snapshot) -> Option<
             if row.id == core_id {
                 return match row.kind {
                     RowKind::Toggle { on, .. } => Some(if on { "on".into() } else { "off".into() }),
-                    RowKind::Choice { options, selected } => options.get(selected).cloned(),
-                    RowKind::Stepper { label, .. } => Some(label),
+                    RowKind::Choice { options, selected } => {
+                        options.get(selected).filter(|o| o.len() <= 8192).cloned()
+                    }
+                    RowKind::Stepper { label, .. } if label.len() <= 64 => Some(label),
                     _ => None,
                 };
             }
@@ -1743,7 +2124,24 @@ fn apply_core_overlay(cfg: &Config, snap: &settings::Snapshot, r: &mut Row) {
             _ => false,
         },
         RowKind::Choice { options, selected } => {
-            match options.iter().position(|o| o.eq_ignore_ascii_case(&value)) {
+            // Exact spelling, or a folded spelling selecting
+            // only a restrictive option (never a permissive
+            // grant on a respelling).
+            let pos = options
+                .iter()
+                .take(4096)
+                .position(|o| o == &value)
+                .or_else(|| {
+                    if value_rank(&value) != 0 {
+                        return None;
+                    }
+                    let fv = fold_identity(&value);
+                    options
+                        .iter()
+                        .take(4096)
+                        .position(|o| value_rank(o) == 0 && fold_identity(o) == fv)
+                });
+            match pos {
                 Some(i) => {
                     *selected = i;
                     true
@@ -1751,8 +2149,8 @@ fn apply_core_overlay(cfg: &Config, snap: &settings::Snapshot, r: &mut Row) {
                 None => false,
             }
         }
-        RowKind::Stepper { label, frac } => match parse_stepper_number(&value) {
-            Some(n) if (0..=100).contains(&n) => {
+        RowKind::Stepper { label, frac } => match parse_stepper_value(&value) {
+            Some((n, "%")) if (0..=100).contains(&n) => {
                 *label = format!("{n}%");
                 *frac = n as f32 / 100.0;
                 true
@@ -1761,7 +2159,7 @@ fn apply_core_overlay(cfg: &Config, snap: &settings::Snapshot, r: &mut Row) {
         },
         _ => false,
     };
-    if applied && !r.desc.contains("core backend") {
+    if applied && r.desc.len() <= 4096 && !r.desc.contains("core backend") {
         r.desc = format!("{} (shares the {core_id} core backend)", r.desc);
     }
 }
@@ -1932,7 +2330,7 @@ fn apply_dispatched_write(
     let (effect, mut status) = match (&row.kind, action) {
         (RowKind::Toggle { on, locked }, Action::Toggle) => {
             if *locked {
-                return Err(format!("{} is locked", row.label));
+                return Err(format!("{} is locked", render_bounded(&row.label)));
             }
             // Toggle only when the core value differs from the
             // desired state, so a stale ext row cannot flip the
@@ -1943,7 +2341,11 @@ fn apply_dispatched_write(
             if current_on == !on {
                 (
                     settings::Effect::None,
-                    format!("{} already {}", row.label, if *on { "off" } else { "on" }),
+                    format!(
+                        "{} already {}",
+                        render_bounded(&row.label),
+                        if *on { "off" } else { "on" }
+                    ),
                 )
             } else {
                 settings::apply(&mut s, core_id, Action::Toggle)
@@ -1952,10 +2354,12 @@ fn apply_dispatched_write(
         (RowKind::Choice { options, .. }, Action::Choice(j)) => {
             let value = match choice_value {
                 Some(v) => {
-                    if !options.iter().any(|o| o == v) {
+                    if v.len() > 8192
+                        || !options.iter().take(4096).any(|o| o.len() <= 8192 && o == v)
+                    {
                         return Err(format!(
                             "invalid choice {v:?} for {}",
-                            row.label,
+                            render_bounded(&row.label),
                             v = crate::core::bounded_echo(&v)
                         ));
                     }
@@ -2001,22 +2405,26 @@ fn apply_dispatched_write(
                 })
                 .ok_or_else(|| {
                     format!(
-                        "{value} has no equivalent in {core_id}: {}",
-                        core_options.join(", ")
+                        "{} has no equivalent in {core_id}: {}",
+                        render_bounded(&value),
+                        crate::core::bounded_echo_join(core_options.iter(), ", ")
                     )
                 })?;
             settings::apply(&mut s, core_id, Action::Choice(index))
         }
         (RowKind::Stepper { label, .. }, Action::Step(d)) => {
-            let n: i64 = parse_stepper_number(label)
-                .filter(|_| label.trim().ends_with('%'))
-                .ok_or_else(|| format!("{} is not a percent stepper", row.label))?;
-            let pct = (n + d as i64 * 5).clamp(0, 100) as u8;
+            let n: i64 = parse_stepper_value(label)
+                .filter(|(_, unit)| *unit == "%")
+                .map(|(n, _)| n)
+                .ok_or_else(|| {
+                    format!("{} is not a percent stepper", render_bounded(&row.label))
+                })?;
+            let pct = n.saturating_add((d as i64).saturating_mul(5)).clamp(0, 100) as u8;
             let effect = settings::set_stepper_value(&mut s, core_id, pct)
                 .ok_or_else(|| format!("{core_id} is not a stepper setting"))?;
-            (effect, format!("{}: {pct}%", row.label))
+            (effect, format!("{}: {pct}%", render_bounded(&row.label)))
         }
-        _ => return Err(format!("{} is read-only", row.label)),
+        _ => return Err(format!("{} is read-only", render_bounded(&row.label))),
     };
     status.push_str(&dispatch_effect_suffix(effect, core_id, &s));
     s.save().map_err(|e| e.to_string())?;
@@ -2103,103 +2511,480 @@ fn is_host_button_id(id: &str) -> bool {
 
 /// Flatten string leaves under a dotted prefix. `Config::keys`
 /// is top-level only and dotted writes nest, so override
-/// collection must walk the table tree.
+/// collection must walk the table tree. Bounded aggregate:
+/// entry count, total cloned bytes, depth, and per-key/value
+/// length are all judged before cloning, so a flooded config
+/// tree cannot turn one flatten into unbounded allocation.
+/// (A restrictive leaf past the aggregate budget is dropped,
+/// not granted a different value; the budget is far above any
+/// real settings file.)
 pub fn flatten_config_strings(cfg: &Config, prefix: &str) -> Vec<(String, String)> {
+    const MAX_ENTRIES: usize = 32_768;
+    const MAX_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_DEPTH: usize = 16;
+    if prefix.len() > MAX_EXT_ID_BYTES || !prefix.split('.').all(valid_id_segment) {
+        return Vec::new();
+    }
     fn walk(
         table: &std::collections::BTreeMap<String, ConfigValue>,
         path: &str,
+        depth: usize,
         out: &mut Vec<(String, String)>,
+        bytes: &mut usize,
     ) {
+        if depth > MAX_DEPTH {
+            return;
+        }
         for (k, v) in table {
-            let child = if path.is_empty() {
-                k.clone()
-            } else {
-                format!("{path}.{k}")
-            };
+            if out.len() >= MAX_ENTRIES || *bytes >= MAX_BYTES {
+                return;
+            }
+            if k.len() > 128 {
+                continue;
+            }
+            let child = format!("{path}.{k}");
+            if child.len() > 512 {
+                continue;
+            }
             match v {
-                ConfigValue::String(s) => out.push((child, s.clone())),
-                ConfigValue::Table(t) => walk(t, &child, out),
+                ConfigValue::String(s) => {
+                    if s.len() > 65_536 {
+                        continue;
+                    }
+                    *bytes = bytes.saturating_add(child.len() + s.len());
+                    out.push((child, s.clone()));
+                }
+                ConfigValue::Table(t) => walk(t, &child, depth + 1, out, bytes),
                 _ => {}
             }
         }
     }
     let mut out = Vec::new();
+    let mut bytes = 0usize;
     if let Some(table) = cfg.get(prefix).and_then(ConfigValue::as_table) {
-        walk(table, prefix, &mut out);
+        walk(table, prefix, 0, &mut out, &mut bytes);
     }
     out
 }
 
 /// Persisted overrides for one module as (native id, value).
 fn module_overrides(cfg: &Config, module: &str) -> Vec<(String, String)> {
+    collect_module_overrides(cfg, module, None)
+}
+
+/// Override collection with the folded/wrong-typed judgement:
+/// exact canonical keys pass through; a folded spelling of a
+/// known native (case/fullwidth/Cf/separator/leet/accent, at
+/// the `ext`, module, or native level) may only restrict —
+/// merged most-restrictive against the canonical entry in both
+/// orders, and dropped when it would grant. Wrong-typed
+/// restrictive leaves (`false`, `0`) restrict; wrong-typed
+/// permissive leaves (`true`, `1` on a toggle) never grant.
+/// Duplicate entries merge by restrictiveness rank, then by
+/// numeric magnitude for steppers. Scanning is linear in the
+/// (parser-capped) config tree; clones are bounded per entry
+/// and in aggregate, and known natives are never crowded out
+/// by an unknown-key flood.
+fn collect_module_overrides(
+    cfg: &Config,
+    module: &str,
+    known_rows: Option<&[Row]>,
+) -> Vec<(String, String)> {
+    use std::collections::{BTreeMap, HashMap};
+    if page_for_module(module).is_none() {
+        return Vec::new();
+    }
+    // Known natives and their kind class, from the caller's
+    // rendered rows or a fresh render (host-apply path).
+    let rendered;
+    let rows: &[Row] = match known_rows {
+        Some(r) => r,
+        None => {
+            rendered = native_rows(module);
+            &rendered
+        }
+    };
+    #[derive(Clone, Copy, PartialEq)]
+    enum KindClass {
+        Toggle,
+        Choice,
+        Stepper,
+        Other,
+    }
     let prefix = format!("ext.{module}.");
-    flatten_config_strings(cfg, &format!("ext.{module}"))
-        .into_iter()
-        .filter_map(|(k, v)| {
-            let native = k.strip_prefix(&prefix)?;
-            // The apply buttons / uninstall picker are actions,
-            // not model preferences.
-            if native.starts_with("host.") || native == "uninstall.target" {
-                return None;
+    let mut known: HashMap<String, KindClass> = HashMap::new();
+    for r in rows.iter().take(8192) {
+        if let Some(native) = r.id.strip_prefix(&prefix) {
+            if native.len() <= 192 {
+                known.entry(native.to_string()).or_insert(match r.kind {
+                    RowKind::Toggle { .. } => KindClass::Toggle,
+                    RowKind::Choice { .. } => KindClass::Choice,
+                    RowKind::Stepper { .. } => KindClass::Stepper,
+                    _ => KindClass::Other,
+                });
             }
-            Some((native.to_string(), v))
-        })
+        }
+    }
+    let mut known_folded: HashMap<String, String> = HashMap::new();
+    for native in known.keys() {
+        if let Some(f) = fold_identity(native) {
+            known_folded.entry(f).or_insert_with(|| native.clone());
+        }
+    }
+
+    struct Entry {
+        value: String,
+        rank: u8,
+        exact: bool,
+        numeric: Option<i64>,
+    }
+    let mut merged: BTreeMap<String, Entry> = BTreeMap::new();
+    let mut unknown_targets = 0usize;
+    let mut cloned_bytes = 0usize;
+    const MAX_UNKNOWN: usize = 4096;
+    const MAX_CLONED_BYTES: usize = 4 * 1024 * 1024;
+
+    // One leaf: judge identity, then value, then merge.
+    let mut consider = |segments: &[String],
+                        canonical_path: bool,
+                        leaf: &ConfigValue,
+                        merged: &mut BTreeMap<String, Entry>| {
+        let joined = segments.join(".");
+        if joined.len() > 256 {
+            return;
+        }
+        let folded_match = fold_identity(&joined).and_then(|f| known_folded.get(&f).cloned());
+        let (target, exact) = match &folded_match {
+            Some(k) if *k != joined => (k.clone(), false),
+            _ if canonical_path
+                && segments.iter().all(|s| {
+                    valid_id_segment(s)
+                        && s.bytes().all(|b| {
+                            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
+                        })
+                }) =>
+            {
+                (joined.clone(), true)
+            }
+            _ => {
+                // Non-canonical unknown spelling: reconstruct
+                // the folded spelling (case/fullwidth/invisible
+                // judged away, separators kept) so a legacy
+                // restrictive key still lands; it is a variant
+                // and may only restrict.
+                let target = segments
+                    .iter()
+                    .map(|seg| {
+                        seg.chars()
+                            .filter_map(|c| {
+                                let c = match c {
+                                    '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0)?,
+                                    _ => c,
+                                };
+                                if c.is_control() || crate::settings_deeplink::is_invisible_char(c)
+                                {
+                                    None
+                                } else {
+                                    Some(c.to_ascii_lowercase())
+                                }
+                            })
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(".");
+                if target.is_empty() || !target.split('.').all(valid_id_segment) {
+                    return;
+                }
+                (target, false)
+            }
+        };
+        // Apply buttons / uninstall picker are actions, not
+        // model preferences, in any spelling.
+        if target.starts_with("host.") || target == "uninstall.target" {
+            return;
+        }
+        let kind = known.get(&target).copied().unwrap_or(KindClass::Other);
+        // Value judgement. `None` drops the leaf entirely.
+        let judged: Option<(String, u8, Option<i64>)> = match leaf {
+            ConfigValue::String(s) => {
+                if s.len() > 8192 {
+                    return;
+                }
+                let rank = value_rank(s);
+                let numeric = parse_stepper_number(s);
+                if exact {
+                    Some((s.clone(), rank, numeric))
+                } else if rank == 0 {
+                    // Normalize a folded restrictive token to
+                    // its canonical spelling so downstream
+                    // parsers judge it, not the respelling.
+                    let value = if numeric.is_some() {
+                        s.clone()
+                    } else if judge_bool(s) == Some(false) {
+                        "off".to_string()
+                    } else if let Some(f) = fold_identity(s) {
+                        f
+                    } else {
+                        return;
+                    };
+                    Some((value, 0, numeric))
+                } else if numeric.is_some() && kind == KindClass::Stepper {
+                    // Variant numeric: kept only to merge
+                    // most-restrictive against a canonical
+                    // entry; dropped if it stands alone below.
+                    Some((s.clone(), 1, numeric))
+                } else {
+                    return; // folded spelling never grants
+                }
+            }
+            ConfigValue::Bool(false) => Some(("off".to_string(), 0, None)),
+            ConfigValue::Bool(true) => return, // wrong-typed grant
+            ConfigValue::Integer(n) => match kind {
+                KindClass::Stepper => Some((n.to_string(), value_rank(&n.to_string()), Some(*n))),
+                _ if *n == 0 => Some(("off".to_string(), 0, None)),
+                _ => return,
+            },
+            ConfigValue::Float(f) if *f == 0.0 => match kind {
+                KindClass::Stepper => Some(("0".to_string(), 0, Some(0))),
+                _ => Some(("off".to_string(), 0, None)),
+            },
+            _ => return,
+        };
+        let Some((value, rank, numeric)) = judged else {
+            return;
+        };
+        if cloned_bytes.saturating_add(value.len()) > MAX_CLONED_BYTES {
+            return;
+        }
+        let is_known = known.contains_key(&target);
+        match merged.get_mut(&target) {
+            Some(existing) => {
+                let new_wins = match (existing.numeric, numeric) {
+                    (Some(a), Some(b)) if a != b => b < a,
+                    _ if rank != existing.rank => rank < existing.rank,
+                    _ => exact && !existing.exact,
+                };
+                if new_wins {
+                    cloned_bytes = cloned_bytes.saturating_add(value.len());
+                    *existing = Entry {
+                        value,
+                        rank,
+                        exact,
+                        numeric,
+                    };
+                } else if exact {
+                    existing.exact = true;
+                }
+            }
+            None => {
+                if !is_known && unknown_targets >= MAX_UNKNOWN {
+                    return;
+                }
+                if !is_known {
+                    unknown_targets += 1;
+                }
+                cloned_bytes = cloned_bytes.saturating_add(value.len());
+                merged.insert(
+                    target,
+                    Entry {
+                        value,
+                        rank,
+                        exact,
+                        numeric,
+                    },
+                );
+            }
+        }
+    };
+
+    fn walk_leaves(
+        table: &std::collections::BTreeMap<String, ConfigValue>,
+        segments: &mut Vec<String>,
+        canonical_path: bool,
+        depth: usize,
+        consider: &mut dyn FnMut(
+            &[String],
+            bool,
+            &ConfigValue,
+            &mut std::collections::BTreeMap<String, Entry>,
+        ),
+        merged: &mut std::collections::BTreeMap<String, Entry>,
+    ) {
+        if depth > 12 {
+            return;
+        }
+        for (k, v) in table {
+            if k.len() > 128 {
+                continue;
+            }
+            segments.push(k.clone());
+            match v {
+                ConfigValue::Table(t) => {
+                    walk_leaves(t, segments, canonical_path, depth + 1, consider, merged)
+                }
+                leaf => consider(segments, canonical_path, leaf, merged),
+            }
+            segments.pop();
+        }
+    }
+
+    // `ext` and module levels are judged folded too: `EXT`,
+    // fullwidth, or Cf-joined spellings of the module table
+    // are variants of the same overrides.
+    for top_key in cfg.keys() {
+        if top_key.len() > 64 || fold_identity(top_key).as_deref() != Some("ext") {
+            continue;
+        }
+        let Some(ext_table) = cfg.get(top_key).and_then(ConfigValue::as_table) else {
+            continue;
+        };
+        for (module_key, module_value) in ext_table {
+            if module_key.len() > 64
+                || fold_identity(module_key).as_deref() != fold_identity(module).as_deref()
+            {
+                continue;
+            }
+            let Some(table) = module_value.as_table() else {
+                continue;
+            };
+            let canonical_path = top_key == "ext" && module_key == module;
+            let mut segments = Vec::new();
+            walk_leaves(
+                table,
+                &mut segments,
+                canonical_path,
+                0,
+                &mut consider,
+                &mut merged,
+            );
+        }
+    }
+
+    merged
+        .into_iter()
+        // A variant standing alone may only restrict.
+        .filter(|(_, e)| e.exact || e.rank == 0)
+        .map(|(native, e)| (native, e.value))
         .collect()
 }
 
 /// Overlay `key=value` overrides onto a model's serialized
 /// defaults (text-form modules: row ids are config keys).
+/// Serializer judgement: keys are identities (valid segments,
+/// or a folded spelling of a default key that may only
+/// restrict), values carry no control/invisible material and
+/// are length-bounded before cloning, boolean/numeric lines
+/// translate only judged values, and a restrictive duplicate
+/// is never overwritten by a later permissive one. The output
+/// reparses as exactly the lines judged here — no injected
+/// second setting.
 fn text_overlay(default_text: &str, overrides: &[(String, String)]) -> String {
     let mut lines: Vec<String> = default_text.lines().map(|l| l.to_string()).collect();
     if overrides.is_empty() {
         // Nothing will consult the index; do not build it.
         return lines.join("\n");
     }
-    // First line index per trimmed key, built once and
-    // extended on append: overrides come from the settings
-    // file with no key-count cap, and each one used to scan
-    // (and split) every line twice, so unknown-key overrides
-    // made the overlay quadratic. First matching line is
-    // still the one translated against and replaced; later
-    // duplicate default lines stay untouched.
+    // First line index per key, built once and extended on
+    // append: overrides come from the settings file with no
+    // key-count cap, and each one used to scan (and split)
+    // every line twice, so unknown-key overrides made the
+    // overlay quadratic. First matching line is still the one
+    // translated against and replaced; later duplicate default
+    // lines stay untouched. A folded index sits beside it so a
+    // folded-spelling override is judged against the canonical
+    // line it imitates, never appended as a second key.
     let mut first_line: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut folded_line: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     for (i, line) in lines.iter().enumerate() {
         if let Some((k, _)) = line.split_once('=') {
-            first_line.entry(k.trim().to_string()).or_insert(i);
+            let k = k.trim();
+            if k.len() <= 256 && k.split('.').all(valid_id_segment) {
+                first_line.entry(k.to_string()).or_insert(i);
+                if let Some(f) = fold_identity(k) {
+                    folded_line.entry(f).or_insert(i);
+                }
+            }
         }
     }
+    // Restrictiveness already applied per line: a later
+    // permissive duplicate never overwrites a restrictive one,
+    // in either order. Equal-rank duplicates keep the historic
+    // last-wins behaviour.
+    let mut applied_rank: std::collections::HashMap<usize, u8> = std::collections::HashMap::new();
     for (key, value) in overrides {
-        // An override is one key=value line (proof19): a
-        // newline/control in key or value would smuggle a
-        // second setting past the confirmed row.
-        if key.is_empty()
-            || key
+        // Judged on length and identity before any clone: an
+        // override is one key=value line (proof19), and a
+        // newline/control/invisible in key or value would
+        // smuggle a second setting past the confirmed row.
+        if key.len() > 256
+            || value.len() > 8192
+            || value
                 .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || c == '=')
-            || value.chars().any(|c| c.is_control())
+                .any(|c| c.is_control() || crate::settings_deeplink::is_invisible_char(c))
         {
             continue;
         }
-        // Override spellings (on/off, NN%) translate against the
-        // model line they replace: boolean lines take true/false,
-        // numeric lines take the bare number. Anything else is
-        // passed through for the module parser to judge.
-        let slot = first_line.get(key.as_str()).copied();
-        let value = match slot
-            .and_then(|i| lines[i].split_once('=').map(|(_, v)| v.trim().to_string()))
-        {
-            Some(default) if matches!(default.as_str(), "true" | "false") => match value.as_str() {
-                "on" => "true".to_string(),
-                "off" => "false".to_string(),
-                _ => value.clone(),
-            },
-            Some(default) if default.parse::<i64>().is_ok() => {
-                value.trim_end_matches('%').to_string()
+        let exact_slot = first_line.get(key.as_str()).copied();
+        let (slot, canonical_key, folded_variant) = match exact_slot {
+            Some(i) => (Some(i), key.clone(), false),
+            None => {
+                let folded_slot = fold_identity(key).and_then(|f| folded_line.get(&f).copied());
+                match folded_slot {
+                    Some(i) => {
+                        // Folded spelling: only a restrictive
+                        // value may land on the canonical line.
+                        if value_rank(value) != 0 {
+                            continue;
+                        }
+                        let canonical = lines[i]
+                            .split_once('=')
+                            .map(|(k, _)| k.trim().to_string())
+                            .unwrap_or_else(|| key.clone());
+                        (Some(i), canonical, true)
+                    }
+                    None => {
+                        if !key.split('.').all(valid_id_segment) {
+                            continue;
+                        }
+                        (None, key.clone(), false)
+                    }
+                }
             }
+        };
+        let rank = value_rank(value);
+        if let Some(i) = slot {
+            if applied_rank.get(&i).is_some_and(|r| *r == 0 && rank > 0) {
+                continue;
+            }
+        }
+        // Override spellings (on/off, NN%) translate against the
+        // model line they replace: boolean lines take judged
+        // true/false (folded restrictive restricts, folded
+        // permissive never grants), numeric lines take the
+        // strict bare number. Unjudged values for a typed line
+        // are dropped, leaving the model default, rather than
+        // passed through for a parser to coerce.
+        let default =
+            slot.and_then(|i| lines[i].split_once('=').map(|(_, v)| v.trim().to_string()));
+        let value = match &default {
+            Some(default) if matches!(default.as_str(), "true" | "false") => {
+                match judge_bool(value) {
+                    Some(true) => "true".to_string(),
+                    Some(false) => "false".to_string(),
+                    None => continue,
+                }
+            }
+            Some(default) if default.parse::<i64>().is_ok() => match parse_stepper_value(value) {
+                Some((n, "" | "%")) => n.to_string(),
+                _ => continue,
+            },
             // Choice overrides store the row's option label
             // ("Top left"); model text stores the slug
             // ("top_left" / "top-left"). Slugify against the
-            // default line's own separator convention.
+            // default line's own separator convention. A folded
+            // variant already judged restrictive above; its
+            // normalized token is what lands.
             Some(default)
                 if !default.is_empty()
                     && default.chars().all(|c| {
@@ -2209,23 +2994,46 @@ fn text_overlay(default_text: &str, overrides: &[(String, String)]) -> String {
                         c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_')
                     }) =>
             {
-                let sep = if default.contains('_') { '_' } else { '-' };
-                value
-                    .trim()
-                    .to_ascii_lowercase()
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { sep })
-                    .collect::<String>()
-                    .trim_matches(sep)
-                    .to_string()
+                if folded_variant {
+                    match fold_identity(value) {
+                        Some(f) => f,
+                        None => continue,
+                    }
+                } else {
+                    let sep = if default.contains('_') { '_' } else { '-' };
+                    value
+                        .trim()
+                        .to_ascii_lowercase()
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c } else { sep })
+                        .collect::<String>()
+                        .trim_matches(sep)
+                        .to_string()
+                }
             }
-            _ => value.clone(),
+            _ => {
+                if folded_variant {
+                    match fold_identity(value) {
+                        Some(f) => f,
+                        None => continue,
+                    }
+                } else {
+                    value.clone()
+                }
+            }
         };
-        let new_line = format!("{key}={value}");
+        let new_line = format!("{canonical_key}={value}");
         match slot {
-            Some(i) => lines[i] = new_line,
+            Some(i) => {
+                lines[i] = new_line;
+                applied_rank.insert(i, rank);
+            }
             None => {
-                first_line.insert(key.clone(), lines.len());
+                first_line.insert(canonical_key.clone(), lines.len());
+                if let Some(f) = fold_identity(&canonical_key) {
+                    folded_line.entry(f).or_insert(lines.len());
+                }
+                applied_rank.insert(lines.len(), rank);
                 lines.push(new_line);
             }
         }
@@ -2234,20 +3042,30 @@ fn text_overlay(default_text: &str, overrides: &[(String, String)]) -> String {
 }
 
 fn override_bool(overrides: &[(String, String)], native: &str) -> Option<bool> {
-    overrides
-        .iter()
-        .find(|(k, _)| k == native)
-        .and_then(|(_, v)| match v.as_str() {
-            "on" | "true" => Some(true),
-            "off" | "false" => Some(false),
-            _ => None,
-        })
+    // Most-restrictive across duplicates, both orders: a
+    // restrictive entry anywhere wins over a permissive one.
+    let mut result = None;
+    for (k, v) in overrides.iter().take(8192) {
+        if k == native {
+            if let Some(b) = judge_bool(v) {
+                if !b {
+                    return Some(false);
+                }
+                result = Some(true);
+            }
+        }
+    }
+    result
 }
 
 /// Replay stored overrides through a module's native `apply`
 /// (toggle flips only when the stored value differs from the
 /// model default; choices replay by option index; percent
 /// steppers replay in native step sizes via `stepper_spec`).
+/// Duplicates merge most-restrictive before replay in both
+/// orders (a second toggle entry never flips the first back),
+/// out-of-range or wrong-unit stepper values are refused
+/// rather than clamped, and every judgement is bounded.
 fn replay_overrides<F>(rows: &[Row], overrides: &[(String, String)], mut apply: F)
 where
     F: FnMut(&str, Action),
@@ -2260,11 +3078,35 @@ where
     // settings-file keys, so a linear row scan per override
     // was overrides x rows. First match wins, as `find` did.
     let mut row_by_id: std::collections::HashMap<&str, &Row> = std::collections::HashMap::new();
-    for row in rows {
-        row_by_id.entry(row.id.as_str()).or_insert(row);
+    for row in rows.iter().take(8192) {
+        if row.id.len() <= 256 {
+            row_by_id.entry(row.id.as_str()).or_insert(row);
+        }
     }
-    for (native, value) in overrides {
-        let Some(row) = row_by_id.get(native.as_str()).copied() else {
+    // Merge duplicates most-restrictive before any apply, so
+    // replay order cannot grant what a duplicate restricts.
+    let mut merged: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    for (native, value) in overrides.iter().take(16_384) {
+        if native.len() > 256 || value.len() > 8192 {
+            continue;
+        }
+        match merged.get(native.as_str()) {
+            Some(existing) => {
+                let new_wins = match (parse_stepper_number(existing), parse_stepper_number(value)) {
+                    (Some(a), Some(b)) if a != b => b < a,
+                    _ => value_rank(value) < value_rank(existing),
+                };
+                if new_wins {
+                    merged.insert(native.as_str(), value.as_str());
+                }
+            }
+            None => {
+                merged.insert(native.as_str(), value.as_str());
+            }
+        }
+    }
+    for (native, value) in merged {
+        let Some(row) = row_by_id.get(native).copied() else {
             continue;
         };
         match &row.kind {
@@ -2272,17 +3114,27 @@ where
                 if *locked {
                     continue;
                 }
-                let want = match value.as_str() {
-                    "on" | "true" => Some(true),
-                    "off" | "false" => Some(false),
-                    _ => None,
-                };
-                if want == Some(!on) {
+                if judge_bool(value) == Some(!on) {
                     apply(native, Action::Toggle);
                 }
             }
             RowKind::Choice { options, .. } => {
-                if let Some(i) = options.iter().position(|o| o == value) {
+                // Exact option, or a folded spelling selecting
+                // only a restrictive option.
+                let pos = options
+                    .iter()
+                    .take(4096)
+                    .position(|o| o.len() <= 8192 && o == value)
+                    .or_else(|| {
+                        if value_rank(value) != 0 {
+                            return None;
+                        }
+                        let fv = fold_identity(value);
+                        options.iter().take(4096).position(|o| {
+                            o.len() <= 8192 && value_rank(o) == 0 && fold_identity(o) == fv
+                        })
+                    });
+                if let Some(i) = pos {
                     apply(native, Action::Choice(i));
                 }
             }
@@ -2290,21 +3142,63 @@ where
                 // Native step size from the spec table: replaying
                 // a 600 ms hover delay in 5-unit steps (the old
                 // percent assumption) landed nowhere near it, and
-                // non-percent values never replayed at all.
-                if let (Some(spec), Some(cur), Some(want)) = (
+                // non-percent values never replayed at all. A
+                // stored value outside the spec range or with a
+                // foreign unit is refused, never clamped into a
+                // different setting; arithmetic is i128 so a
+                // forged label cannot overflow the delta.
+                if let (Some(spec), Some((cur, _)), Some((want, unit))) = (
                     stepper_spec(native, label),
-                    parse_stepper_number(label),
-                    parse_stepper_number(value),
+                    parse_stepper_value(label),
+                    parse_stepper_value(value),
                 ) {
-                    let want = want.clamp(spec.min, spec.max);
-                    let steps = ((want - cur) as f64 / spec.step as f64).round() as i32;
+                    if !(spec.min..=spec.max).contains(&want)
+                        || !(spec.min..=spec.max).contains(&cur)
+                        || !(unit.is_empty() || unit == spec.unit)
+                    {
+                        continue;
+                    }
+                    let delta = want as i128 - cur as i128;
+                    let step = spec.step as i128;
+                    if step <= 0 {
+                        continue;
+                    }
+                    // Round to nearest native step, ties away
+                    // from zero, without float.
+                    let steps = if delta >= 0 {
+                        (delta + step / 2) / step
+                    } else {
+                        (delta - step / 2) / step
+                    };
                     if steps != 0 {
-                        apply(native, Action::Step(steps));
+                        if let Ok(steps) = i32::try_from(steps) {
+                            apply(native, Action::Step(steps));
+                        }
                     }
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// Core-page boolean overlay judgement: a real bool stands; a
+/// wrong-typed restrictive spelling (string `off`/`OFF`/`0ff`,
+/// integer 0) restricts; a wrong-typed permissive spelling
+/// never grants over the extension model. `None` = no overlay.
+fn core_bool(cfg: &Config, key: &str) -> Option<bool> {
+    if let Some(b) = cfg.get_bool(key) {
+        return Some(b);
+    }
+    if let Some(s) = cfg.get_string(key) {
+        return match judge_bool(s) {
+            Some(false) => Some(false),
+            _ => None,
+        };
+    }
+    match cfg.get_int(key) {
+        Some(0) => Some(false),
+        _ => None,
     }
 }
 
@@ -2379,12 +3273,26 @@ pub fn build_accessibility(cfg: &Config) -> settings_accessibility::Accessibilit
         "agent.allow_background_actions",
         &mut s.agent.allow_background_actions,
     );
-    // Choice overrides: only the model's own spellings apply.
+    // Choice overrides: the model's own spellings apply, plus a
+    // folded restrictive spelling normalized to its canonical
+    // token (`ASK` -> `ask`); a folded permissive spelling
+    // (`ALLOW`) never grants. Duplicates merge most-restrictive.
     let choice = |native: &str| {
-        overrides
-            .iter()
-            .find(|(k, _)| k == native)
-            .map(|(_, v)| v.clone())
+        let mut best: Option<&String> = None;
+        for (k, v) in overrides.iter().take(8192) {
+            if k == native && v.len() <= 8192 {
+                if best.is_none_or(|b| value_rank(v) < value_rank(b)) {
+                    best = Some(v);
+                }
+            }
+        }
+        best.map(|v| {
+            if value_rank(v) == 0 && parse_stepper_number(v).is_none() {
+                fold_identity(v).unwrap_or_else(|| v.clone())
+            } else {
+                v.clone()
+            }
+        })
     };
     if let Some(v) = choice("vision.contrast_mode") {
         if let Some(mode) = settings_accessibility::ContrastMode::parse(&v) {
@@ -2422,9 +3330,21 @@ pub fn build_accessibility(cfg: &Config) -> settings_accessibility::Accessibilit
     macro_rules! set_stepper {
         ($native:expr, $ty:ty, $slot:expr) => {
             if let Some(v) = choice($native) {
-                if let Some(n) = parse_stepper_number(&v) {
-                    if let Some(valid) = <$ty>::try_new(n) {
-                        $slot = valid.get() as _;
+                // Strict value, unit must match the native id's
+                // own unit suffix (`50 ms` never lands on a
+                // `_pct` field); bare numbers stand.
+                if let Some((n, unit)) = parse_stepper_value(&v) {
+                    let unit_ok = unit.is_empty()
+                        || ($native.ends_with("_pct") && unit == "%")
+                        || ($native.ends_with("_px") && unit == "px")
+                        || ($native.ends_with("_ms") && unit == "ms")
+                        || ($native.ends_with("_minutes") && unit == "min")
+                        || ($native.ends_with("_days") && unit == "days")
+                        || ($native.ends_with("_per_sec") && unit == "/s");
+                    if unit_ok {
+                        if let Some(valid) = <$ty>::try_new(n) {
+                            $slot = valid.get() as _;
+                        }
                     }
                 }
             }
@@ -2556,24 +3476,27 @@ pub fn build_accessibility(cfg: &Config) -> settings_accessibility::Accessibilit
             s.vision.text_scale_pct = valid.get() as u16;
         }
     }
-    if cfg.get_bool("accessibility.high_contrast").is_some() {
-        s.vision.contrast_mode = if core.high_contrast {
+    // Wrong-typed restrictive core spellings restrict here too
+    // (`core_bool`); a junk core value never overwrites the
+    // extension model with a core default.
+    if let Some(high) = core_bool(cfg, "accessibility.high_contrast") {
+        s.vision.contrast_mode = if high {
             settings_accessibility::ContrastMode::High
         } else {
             settings_accessibility::ContrastMode::Off
         };
     }
-    if cfg.get_bool("accessibility.reduce_motion").is_some() {
-        s.vision.reduce_motion = core.reduce_motion;
+    if let Some(v) = core_bool(cfg, "accessibility.reduce_motion") {
+        s.vision.reduce_motion = v;
     }
-    if cfg.get_bool("accessibility.large_cursor").is_some() && core.large_cursor {
+    if core_bool(cfg, "accessibility.large_cursor") == Some(true) {
         s.vision.cursor_size_px = s.vision.cursor_size_px.max(48);
     }
-    if cfg.get_bool("accessibility.sticky_keys").is_some() {
-        s.mobility.sticky_keys.enabled = core.sticky_keys;
+    if let Some(v) = core_bool(cfg, "accessibility.sticky_keys") {
+        s.mobility.sticky_keys.enabled = v;
     }
-    if cfg.get_bool("accessibility.screen_reader").is_some() {
-        s.vision.narrator.enabled = core.screen_reader;
+    if let Some(v) = core_bool(cfg, "accessibility.screen_reader") {
+        s.vision.narrator.enabled = v;
     }
     // Fail closed on the whole built model. Per-field overrides
     // can combine into states the transition layer would refuse
@@ -2741,31 +3664,36 @@ fn build_time_language(cfg: &Config) -> settings_time_language::TimeLanguageSett
             );
         },
     );
-    // Core Time & Language page owns zone/language/layout/format.
-    let core = settings::Settings::from_config(cfg);
-    if cfg
-        .get_string("time.timezone")
-        .is_some_and(|z| !z.is_empty())
-    {
-        s.time.timezone = core.timezone.clone();
+    // Core Time & Language page owns zone/language/layout/format,
+    // judged on the raw core value: a junk or padded core
+    // spelling never overwrites the replayed model with a core
+    // default, and no else-branch coerces it to H24/Monday.
+    if let Some(z) = cfg.get_string("time.timezone") {
+        if settings_time_language::valid_timezone(z) {
+            s.time.timezone = z.to_string();
+        }
     }
-    if cfg.get_string("time.keyboard_layout").is_some() {
-        s.keyboard.layouts = vec![core.keyboard_layout.clone()];
-        s.keyboard.active_layout = 0;
+    if let Some(layout) = cfg.get_string("time.keyboard_layout") {
+        // Exact identity token, and the core pick-list must
+        // agree it is a real layout (no default substitution).
+        let core = settings::Settings::from_config(cfg);
+        if layout.len() <= 32
+            && layout.split('-').all(valid_id_segment)
+            && core.keyboard_layout == layout
+        {
+            s.keyboard.layouts = vec![layout.to_string()];
+            s.keyboard.active_layout = 0;
+        }
     }
-    if cfg.get_string("time.time_format").is_some() {
-        s.time.hour_cycle = if core.time_format == "12h" {
-            settings_time_language::HourCycle::H12
-        } else {
-            settings_time_language::HourCycle::H24
-        };
+    match cfg.get_string("time.time_format") {
+        Some("12h") => s.time.hour_cycle = settings_time_language::HourCycle::H12,
+        Some("24h") => s.time.hour_cycle = settings_time_language::HourCycle::H24,
+        _ => {}
     }
-    if cfg.get_string("time.first_day").is_some() {
-        s.time.first_weekday = if core.first_day == "sunday" {
-            settings_time_language::Weekday::Sunday
-        } else {
-            settings_time_language::Weekday::Monday
-        };
+    match cfg.get_string("time.first_day") {
+        Some("sunday") => s.time.first_weekday = settings_time_language::Weekday::Sunday,
+        Some("monday") => s.time.first_weekday = settings_time_language::Weekday::Monday,
+        _ => {}
     }
     s
 }
@@ -2836,25 +3764,31 @@ fn build_privacy(cfg: &Config) -> settings_privacy_security::PrivacySecuritySett
             }
         },
     );
-    // Core Privacy / Users pages own these preferences.
-    let core = settings::Settings::from_config(cfg);
-    if cfg.get_bool("privacy.camera").is_some() {
-        s.camera = core.camera;
+    // Core Privacy / Users pages own these preferences, judged
+    // raw: wrong-typed restrictive spellings restrict, junk
+    // never overwrites with a core default.
+    if let Some(v) = core_bool(cfg, "privacy.camera") {
+        s.camera = v;
     }
-    if cfg.get_bool("privacy.microphone").is_some() {
-        s.microphone = core.microphone;
+    if let Some(v) = core_bool(cfg, "privacy.microphone") {
+        s.microphone = v;
     }
-    if cfg.get_bool("privacy.location").is_some() {
-        s.location = core.location;
+    if let Some(v) = core_bool(cfg, "privacy.location") {
+        s.location = v;
     }
-    if cfg.get_bool("privacy.activity_history").is_some() {
-        s.activity.enabled = core.activity_history;
+    if let Some(v) = core_bool(cfg, "privacy.activity_history") {
+        s.activity.enabled = v;
     }
-    if cfg.get_int("accounts.lock_after_min").is_some() {
-        s.auto_lock_minutes = core.lock_after_min;
+    // Only a core-listed lock interval overlays; an out-of-list
+    // or wrong-typed value keeps the replayed model value
+    // rather than a substituted default.
+    if let Some(mins) = cfg.get_int("accounts.lock_after_min") {
+        if [0, 1, 5, 15, 30].contains(&mins) {
+            s.auto_lock_minutes = mins as u16;
+        }
     }
-    if cfg.get_bool("accounts.require_password_on_wake").is_some() {
-        s.require_password_on_wake = core.require_password_on_wake;
+    if let Some(v) = core_bool(cfg, "accounts.require_password_on_wake") {
+        s.require_password_on_wake = v;
     }
     s
 }
@@ -2880,18 +3814,26 @@ fn build_storage(cfg: &Config) -> settings_storage::StorageSettings {
         &module_overrides(cfg, "storage"),
     );
     let mut s = settings_storage::StorageSettings::parse(&text, &home);
-    // Core Storage page owns the sense toggle + cleanup cadence.
-    let core = settings::Settings::from_config(cfg);
-    if cfg.get_bool("storage.sense").is_some() {
-        s.sense.enabled = core.storage_sense;
+    // Core Storage page owns the sense toggle + cleanup cadence,
+    // judged raw: a junk schedule never coerces to "never"
+    // (no cleanup) over the extension model.
+    if let Some(v) = core_bool(cfg, "storage.sense") {
+        s.sense.enabled = v;
     }
-    if cfg.get_string("storage.cleanup_schedule").is_some() {
-        s.sense.empty_trash_after_days = match core.cleanup_schedule.as_str() {
-            "weekly" => Some(7),
-            "monthly" => Some(30),
-            _ => None,
-        };
-        s.sense.delete_temp_after_days = s.sense.empty_trash_after_days;
+    match cfg.get_string("storage.cleanup_schedule") {
+        Some("weekly") => {
+            s.sense.empty_trash_after_days = Some(7);
+            s.sense.delete_temp_after_days = Some(7);
+        }
+        Some("monthly") => {
+            s.sense.empty_trash_after_days = Some(30);
+            s.sense.delete_temp_after_days = Some(30);
+        }
+        Some("never") => {
+            s.sense.empty_trash_after_days = None;
+            s.sense.delete_temp_after_days = None;
+        }
+        _ => {}
     }
     s
 }
@@ -2909,7 +3851,15 @@ fn build_default_apps(cfg: &Config) -> settings_apps::DefaultApps {
         ("mail", &core.default_mail),
         ("files", &core.default_files),
     ] {
-        if app_id.is_empty() {
+        // Desktop-id identity, judged before cloning into the
+        // model or any executor argv: bounded segments only,
+        // never a path, assignment, or invisible-spoofed id.
+        if app_id.is_empty()
+            || app_id.len() > 256
+            || !app_id
+                .split('.')
+                .all(|seg| valid_id_segment(seg) || seg == "desktop")
+        {
             continue;
         }
         let mimes = settings::default_app_mimes(role);
@@ -2931,8 +3881,17 @@ fn build_default_apps(cfg: &Config) -> settings_apps::DefaultApps {
 fn build_startup_apps() -> settings_apps::StartupApps {
     let snap = settings::snapshot();
     let mut startup = settings_apps::StartupApps::new();
-    for entry in &snap.autostart {
-        let id = entry.file.trim_end_matches(".desktop").to_string();
+    for entry in snap.autostart.iter().take(1024) {
+        // Bounded before cloning snapshot fields into the model;
+        // one exact `.desktop` suffix, never repeated trimming.
+        if entry.file.len() > 512 || entry.name.len() > 512 || entry.exec.len() > 4096 {
+            continue;
+        }
+        let id = entry
+            .file
+            .strip_suffix(".desktop")
+            .unwrap_or(&entry.file)
+            .to_string();
         let _ = startup.add(settings_apps::StartupEntry {
             id,
             name: entry.name.clone(),
@@ -3108,7 +4067,7 @@ fn apply_host_button(row: &Row) -> Option<Result<String, String>> {
         }
     };
     let _ = crate::settings_bundle::record_history(&row.id, &message);
-    Some(Ok(format!("{}: {}", row.label, message)))
+    Some(Ok(format!("{}: {}", render_bounded(&row.label), message)))
 }
 
 /// The explicit apply button prepended to every host page, so a
@@ -3254,7 +4213,11 @@ fn apply_device_button(row: &Row) -> Option<Result<String, String>> {
         Some(&scan_output),
     );
     let _ = crate::settings_bundle::record_history(&row.id, &outcome.message);
-    Some(Ok(format!("{}: {}", row.label, outcome.message)))
+    Some(Ok(format!(
+        "{}: {}",
+        render_bounded(&row.label),
+        outcome.message
+    )))
 }
 
 /// Button rows that execute a real backend on confirm instead of
@@ -3279,7 +4242,7 @@ fn backend_button(row: &Row) -> Option<Result<String, String>> {
                         .map(|n| {
                             format!(
                                 "{}{} ({}%, {})",
-                                n.ssid,
+                                render_bounded(&n.ssid),
                                 if n.connected { " [connected]" } else { "" },
                                 n.signal_percent()
                                     .map(|p| p.to_string())
@@ -3305,10 +4268,11 @@ fn backend_button(row: &Row) -> Option<Result<String, String>> {
                     } else {
                         let shown: Vec<String> = vpns
                             .iter()
+                            .take(8)
                             .map(|c| {
                                 format!(
                                     "{}{}",
-                                    c.name,
+                                    render_bounded(&c.name),
                                     if c.is_active() { " [active]" } else { "" }
                                 )
                             })
@@ -3419,15 +4383,31 @@ fn backend_button(row: &Row) -> Option<Result<String, String>> {
                 _ => settings_accounts::SignInMethod::Face,
             };
             let username = std::env::var("USER").unwrap_or_default();
-            Some(
-                settings_accounts::configure_signin_with(
+            // Executor argv is judged here too: only an identity
+            // token reaches the sign-in executor, never a padded,
+            // option-shaped, or credential-shaped USER value.
+            if username.is_empty()
+                || username.len() > 64
+                || !username
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                || username.starts_with(['-', '.'])
+            {
+                Some(
+                    "Sign-in not run: the current username is not a plain account identity"
+                        .into(),
+                )
+            } else {
+                Some(
+                    settings_accounts::configure_signin_with(
                     method,
                     &runner(120),
                     &crate::settings_backends::path_dirs(),
-                    &username,
+                        &username,
+                    )
+                    .message,
                 )
-                .message,
-            )
+            }
         }
         "ext.accounts.accounts.family.add" => Some(
             "Add account not run: creating a system account needs admin (useradd); Crabby never escalates from Settings".into(),
@@ -3436,7 +4416,7 @@ fn backend_button(row: &Row) -> Option<Result<String, String>> {
     };
     let message = outcome?;
     let _ = crate::settings_bundle::record_history(&row.id, &message);
-    Some(Ok(format!("{}: {}", row.label, message)))
+    Some(Ok(format!("{}: {}", render_bounded(&row.label), message)))
 }
 
 fn is_backend_button(id: &str) -> bool {
@@ -3467,6 +4447,15 @@ fn is_backend_button(id: &str) -> bool {
 /// the override persists. Returns the honest suffix; a backend
 /// failure never undoes the stored preference and says so.
 fn backend_write_suffix(row: &Row, value: &str) -> Option<String> {
+    // Judged before any lowercase clone or executor argv: a
+    // backend-write value is a short validated token.
+    if value.len() > 128
+        || value
+            .chars()
+            .any(|c| c.is_control() || crate::settings_deeplink::is_invisible_char(c))
+    {
+        return None;
+    }
     let runner = crate::settings_backends::SystemRunner {
         timeout: std::time::Duration::from_secs(15),
     };
@@ -3538,10 +4527,29 @@ fn backend_write_suffix(row: &Row, value: &str) -> Option<String> {
             .message
         }
         "ext.network.network.firewall.enabled" | "ext.network.network.firewall.profile" => {
+            // The confirmed value is what the executor judges,
+            // never a default: toggling the firewall off must
+            // not apply an enabled default, and a profile write
+            // carries the chosen profile plus the stored toggle.
+            let cfg = settings::load_config_file();
+            let mut fw = settings_network::FirewallSettings::default();
+            fw.enabled = cfg
+                .get_string("ext.network.network.firewall.enabled")
+                .map(|v| v == "on")
+                .unwrap_or(true);
+            if let Some(profile) = cfg
+                .get_string("ext.network.network.firewall.profile")
+                .and_then(settings_network::FirewallProfile::from_str)
+            {
+                fw.profile = profile;
+            }
+            if row.id.ends_with("firewall.enabled") {
+                fw.enabled = on;
+            } else {
+                fw.profile = settings_network::FirewallProfile::from_str(value)?;
+            }
             settings_network::apply_agent_action_with(
-                &settings_network::AgentAction::SetFirewall(
-                    settings_network::FirewallSettings::default(),
-                ),
+                &settings_network::AgentAction::SetFirewall(fw),
                 &runner,
             )
             .message
@@ -3763,28 +4771,28 @@ pub fn confirmation_for(row: &Row, action: Action) -> Confirmation {
         None if applet_module_of(&row.id).map(is_host_module).unwrap_or(false) => (
             format!(
                 "This stores the preference locally ({}) and applies the whole page to the host now (allowlisted unprivileged tools, GNOME read-back verified). Partial and refused legs are reported by name; a backend failure does not undo the stored preference.",
-                row.id
+                render_bounded(&row.id)
             ),
             "Apply",
         ),
         None if is_backend_button(&row.id) => (
             format!(
                 "This runs the real backend for {} now (allowlisted unprivileged tools with read-back where the tool reports state; restart/shutdown still need their typed phrase, privileged actions refuse). Nothing is stored as a preference.",
-                row.label
+                render_bounded(&row.label)
             ),
             "Run",
         ),
         None if is_backend_write(&row.id) => (
             format!(
                 "This stores the preference locally ({}) and applies it through the real backend now (allowlisted unprivileged tools, read-back where available). A backend failure is reported and does not undo the stored preference.",
-                row.id
+                render_bounded(&row.id)
             ),
             "Apply",
         ),
         None if device_effect_for(row).is_some() => (
             format!(
                 "This runs the device backend for {} now (allowlisted unprivileged tool: bluetoothctl / CUPS / SANE / v4l2-ctl / libinput / udisksctl) and reports what it actually did. Nothing is stored as a preference.",
-                row.label
+                render_bounded(&row.label)
             ),
             "Run",
         ),
@@ -3795,7 +4803,7 @@ pub fn confirmation_for(row: &Row, action: Action) -> Confirmation {
             (
                 format!(
                     "This stores the preference locally ({}) and applies it to the applet backend state file{}.",
-                    row.id,
+                    render_bounded(&row.id),
                     match applet_module_of(&row.id) {
                         Some("advanced") =>
                             ", syncing user-scope variables to environment.d for the next login",
@@ -3812,13 +4820,13 @@ pub fn confirmation_for(row: &Row, action: Action) -> Confirmation {
         None => (
             format!(
                 "This stores the preference locally ({}). No system backend applies it yet, and nothing else changes.",
-                row.id
+                render_bounded(&row.id)
             ),
             "Store",
         ),
     };
     Confirmation {
-        title: format!("{} {}?", capitalize(what), row.label),
+        title: format!("{} {}?", capitalize(what), render_bounded(&row.label)),
         body,
         confirm_label: confirm_label.into(),
         danger: matches!(&row.kind, RowKind::Button { danger: true, .. }),
@@ -3827,10 +4835,19 @@ pub fn confirmation_for(row: &Row, action: Action) -> Confirmation {
 
 /// Module slug of an extension row id (`ext.<module>.<native>`).
 fn applet_module_of(id: &str) -> Option<&str> {
+    if !valid_ext_id(id) {
+        return None;
+    }
     id.strip_prefix("ext.")?.split_once('.').map(|(m, _)| m)
 }
 
 fn capitalize(s: &str) -> String {
+    // Bounded before cloning the tail.
+    let s = if s.len() > 64 {
+        s.get(..64).unwrap_or("")
+    } else {
+        s
+    };
     let mut c = s.chars();
     match c.next() {
         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
@@ -3845,6 +4862,14 @@ pub fn apply_write(
     action: Action,
     choice_value: Option<&str>,
 ) -> Result<String, String> {
+    // Identity first: a forged, folded, Cf-bearing, or
+    // unregistered-module row id writes nothing, anywhere.
+    if !valid_ext_id(&row.id) {
+        return Err(format!(
+            "{:?} is not a registered extension row",
+            render_bounded(&row.id)
+        ));
+    }
     if let Some(core_id) = core_dispatch_target(&row.id) {
         return apply_dispatched_write(row, core_id, action, choice_value);
     }
@@ -3862,7 +4887,7 @@ pub fn apply_write(
     let value = match (&row.kind, action) {
         (RowKind::Toggle { on, locked }, Action::Toggle) => {
             if *locked {
-                return Err(format!("{} is locked", row.label));
+                return Err(format!("{} is locked", render_bounded(&row.label)));
             }
             if *on {
                 "off".into()
@@ -3872,35 +4897,64 @@ pub fn apply_write(
         }
         (RowKind::Choice { options, .. }, Action::Choice(j)) => {
             // A caller-supplied value must be one of the row's own
-            // options; arbitrary strings never persist.
-            if let Some(v) = choice_value {
-                if !options.iter().any(|o| o == v) {
+            // options; arbitrary strings never persist. Judged
+            // on length/class before scanning or cloning, and a
+            // control/invisible-bearing option never persists.
+            let chosen: &str = if let Some(v) = choice_value {
+                if v.len() > 8192 || !options.iter().take(4096).any(|o| o.len() <= 8192 && o == v) {
                     return Err(format!(
-                        "invalid choice {v:?} for {}",
-                        row.label,
-                        v = crate::core::bounded_echo(&v)
+                        "invalid choice {:?} for {}",
+                        render_bounded(v),
+                        render_bounded(&row.label)
                     ));
                 }
-                v.to_string()
+                v
             } else {
                 options
                     .get(j)
-                    .cloned()
+                    .map(String::as_str)
                     .ok_or_else(|| "invalid choice".to_string())?
+            };
+            if chosen.len() > 8192
+                || chosen
+                    .chars()
+                    .any(|c| c.is_control() || crate::settings_deeplink::is_invisible_char(c))
+            {
+                return Err(format!("invalid choice for {}", render_bounded(&row.label)));
             }
+            chosen.to_string()
         }
         (RowKind::Stepper { label, .. }, Action::Step(d)) => {
             // Spec-driven step/range/unit: ms/px/min/days rows
             // write real values instead of refusing, and percent
             // rows outside 0..=100 clamp to their native range.
             stepper_write_value(&row.id, label, d)
-                .ok_or_else(|| format!("{} is not a stepper", row.label))?
+                .ok_or_else(|| format!("{} is not a stepper", render_bounded(&row.label)))?
         }
-        (RowKind::Button { .. }, Action::Press) => "requested".into(),
-        _ => return Err(format!("{} is read-only", row.label)),
+        (RowKind::Button { .. }, Action::Press) => {
+            // Host/header buttons are actions handled above or
+            // not writable at all; a forged one never stores a
+            // "requested" override under a host key.
+            let native = row
+                .id
+                .strip_prefix("ext.")
+                .and_then(|r| r.split_once('.'))
+                .map(|(_, n)| n)
+                .unwrap_or("");
+            if native.starts_with("host.") || native == "__header" {
+                return Err(format!(
+                    "{} is not a writable button",
+                    render_bounded(&row.label)
+                ));
+            }
+            "requested".into()
+        }
+        _ => return Err(format!("{} is read-only", render_bounded(&row.label))),
     };
+    let shown_value = render_bounded(&value);
     let old_value = settings::load_config_file()
         .get_string(&override_key(&row.id))
+        .filter(|v| v.len() <= 8192)
         .map(str::to_string);
     let mut owned = Config::new();
     owned.set(&override_key(&row.id), ConfigValue::String(value.clone()));
@@ -3919,21 +4973,20 @@ pub fn apply_write(
     if let Some(module) = applet_module_of(&row.id) {
         if settings_applet_backends::has_backend(module) {
             let cfg = settings::load_config_file();
-            let prefix = format!("ext.{module}.");
-            let overrides: Vec<(String, String)> =
-                flatten_config_strings(&cfg, &format!("ext.{module}"))
-                    .into_iter()
-                    .filter_map(|(k, v)| {
-                        k.strip_prefix(&prefix)
-                            .map(|native| (native.to_string(), v))
-                    })
-                    .collect();
+            // Merged judgement, not raw flatten: a folded or
+            // wrong-typed restrictive override syncs its
+            // restrictive value to the backend instead of the
+            // canonical permissive one.
+            let overrides = collect_module_overrides(&cfg, module, None);
             let roots = settings_applet_backends::default_roots();
             return Ok(
                 match settings_applet_backends::sync_module(&roots, module, &overrides) {
                     Ok(report) => {
-                        let mut msg =
-                            format!("{} stored as {value}; {}", row.label, report.suffix());
+                        let mut msg = format!(
+                            "{} stored as {shown_value}; {}",
+                            render_bounded(&row.label),
+                            report.suffix()
+                        );
                         // Round-2 host executor (env / explorer
                         // options / speech): the confirmed write
                         // also applies the synced state to the
@@ -3951,7 +5004,10 @@ pub fn apply_write(
                         }
                         msg
                     }
-                    Err(e) => format!("{} stored as {value} (backend sync failed: {e})", row.label),
+                    Err(e) => format!(
+                        "{} stored as {shown_value} (backend sync failed: {e})",
+                        render_bounded(&row.label)
+                    ),
                 },
             );
         }
@@ -3979,11 +5035,17 @@ pub fn apply_write(
             Err(e) => format!(" (stored; bluetoothctl unavailable: {e})"),
         };
         let host = host_suffix_after_backend(&row.id);
-        return Ok(format!("{} stored as {value}{suffix}{host}", row.label));
+        return Ok(format!(
+            "{} stored as {shown_value}{suffix}{host}",
+            render_bounded(&row.label)
+        ));
     }
     if let Some(suffix) = backend_write_suffix(row, &value) {
         let host = host_suffix_after_backend(&row.id);
-        return Ok(format!("{} stored as {value}{suffix}{host}", row.label));
+        return Ok(format!(
+            "{} stored as {shown_value}{suffix}{host}",
+            render_bounded(&row.label)
+        ));
     }
     if let Some(module) = applet_module_of(&row.id) {
         if is_host_module(module) {
@@ -3991,18 +5053,21 @@ pub fn apply_write(
             // change host defaults/startup; the Apply buttons do.
             if module == "apps" {
                 return Ok(format!(
-                    "{} stored as {value} (host defaults/startup change via the Apply buttons above)",
-                    row.label
+                    "{} stored as {shown_value} (host defaults/startup change via the Apply buttons above)",
+                    render_bounded(&row.label)
                 ));
             }
             if let Some(suffix) = host_write_suffix(module) {
-                return Ok(format!("{} stored as {value}{suffix}", row.label));
+                return Ok(format!(
+                    "{} stored as {shown_value}{suffix}",
+                    render_bounded(&row.label)
+                ));
             }
         }
     }
     Ok(format!(
-        "{} stored as {value} (no backend applies it yet)",
-        row.label
+        "{} stored as {shown_value} (no backend applies it yet)",
+        render_bounded(&row.label)
     ))
 }
 
@@ -4049,14 +5114,17 @@ fn cleared_host_resync(
 /// applied — is an error naming that the override itself was
 /// cleared, never a silent success.
 pub fn clear_override(row_id: &str) -> Result<bool, String> {
-    if !is_ext_id(row_id) {
+    if !valid_ext_id(row_id) {
         return Err(format!(
-            "{row_id:?} is not an extension row",
-            row_id = crate::core::bounded_echo(&row_id)
+            "{:?} is not a registered extension row",
+            render_bounded(row_id)
         ));
     }
     let mut cfg = settings::load_config_file_checked()?;
-    let old_value = cfg.get_string(&override_key(row_id)).map(str::to_string);
+    let old_value = cfg
+        .get_string(&override_key(row_id))
+        .filter(|v| v.len() <= 8192)
+        .map(str::to_string);
     if !cfg.remove(&override_key(row_id)) {
         return Ok(false);
     }
@@ -4078,8 +5146,8 @@ pub fn clear_override(row_id: &str) -> Result<bool, String> {
             settings_applet_backends::clear_module_keys(&roots, module, &[native]).map_err(
                 |e| {
                     format!(
-                        "{row_id:?} override cleared, but applet backend resync failed: {e}",
-                        row_id = crate::core::bounded_echo(&row_id)
+                        "{:?} override cleared, but applet backend resync failed: {e}",
+                        render_bounded(row_id)
                     )
                 },
             )?;
@@ -4103,10 +5171,7 @@ pub fn clear_override(row_id: &str) -> Result<bool, String> {
                 crate::settings_personalization::OsKind::current(),
             ) {
                 resync.map_err(|e| {
-                    format!(
-                        "{row_id:?} override cleared, but {e}",
-                        row_id = crate::core::bounded_echo(&row_id)
-                    )
+                    format!("{:?} override cleared, but {e}", render_bounded(row_id))
                 })?;
             }
         }
@@ -4143,6 +5208,12 @@ fn record_journal(
     new: Option<&str>,
     source: crate::settings_change_history::ChangeSource,
 ) {
+    if !valid_ext_id(key)
+        || old.is_some_and(|v| v.len() > 8192)
+        || new.is_some_and(|v| v.len() > 8192)
+    {
+        return;
+    }
     let path = journal_file();
     let mut journal = crate::settings_change_history::SettingsJournal::load_from(&path);
     let at_unix = std::time::SystemTime::now()
@@ -4158,10 +5229,16 @@ fn record_journal(
 /// `cfg`. Refuses non-extension keys, so a planted journal
 /// cannot rewrite core settings through undo.
 fn apply_journal_restore(cfg: &mut Config, key: &str, value: Option<&str>) -> Result<(), String> {
-    if !is_ext_id(key) {
+    if !valid_ext_id(key)
+        || value.is_some_and(|v| {
+            v.len() > 8192
+                || v.chars()
+                    .any(|c| c.is_control() || crate::settings_deeplink::is_invisible_char(c))
+        })
+    {
         return Err(format!(
-            "{key:?} is not an extension row; not restored",
-            key = crate::core::bounded_echo(&key)
+            "{:?} is not a registered extension row; not restored",
+            render_bounded(key)
         ));
     }
     match value {
@@ -4199,9 +5276,10 @@ fn journal_step(undo: bool) -> Result<String, String> {
     );
     let verb = if undo { "Undid" } else { "Redid" };
     let mut message = format!(
-        "{verb} {key}: stored override {}",
+        "{verb} {}: stored override {}",
+        render_bounded(&key),
         match &value {
-            Some(v) => format!("restored to {v}"),
+            Some(v) => format!("restored to {}", render_bounded(v)),
             None => "cleared to the model default".to_string(),
         }
     );
@@ -4220,12 +5298,7 @@ fn journal_step(undo: bool) -> Result<String, String> {
                 .unwrap_or(&key)
                 .to_string();
             let synced = if value.is_some() {
-                let prefix = format!("ext.{module}.");
-                let overrides: Vec<(String, String)> =
-                    flatten_config_strings(&cfg, &format!("ext.{module}"))
-                        .into_iter()
-                        .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|n| (n.to_string(), v)))
-                        .collect();
+                let overrides = collect_module_overrides(&cfg, module, None);
                 settings_applet_backends::sync_module(&roots, module, &overrides)
                     .map(|report| report.suffix())
             } else {
@@ -4270,7 +5343,7 @@ fn journal_step(undo: bool) -> Result<String, String> {
 /// Labels name the next undoable/redoable entry (redacted entries
 /// are skipped exactly as `undo`/`redo` skip them, and their
 /// values were never stored, so a label cannot leak one).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct JournalStatus {
     pub can_undo: bool,
     pub can_redo: bool,
@@ -4280,13 +5353,32 @@ pub struct JournalStatus {
     pub applied: usize,
 }
 
+/// Bounded Debug: forged labels never echo unbounded.
+impl std::fmt::Debug for JournalStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JournalStatus")
+            .field("can_undo", &self.can_undo)
+            .field("can_redo", &self.can_redo)
+            .field(
+                "undo_label",
+                &self.undo_label.as_deref().map(render_bounded),
+            )
+            .field(
+                "redo_label",
+                &self.redo_label.as_deref().map(render_bounded),
+            )
+            .field("applied", &self.applied)
+            .finish()
+    }
+}
+
 pub fn journal_status_from(
     journal: &crate::settings_change_history::SettingsJournal,
 ) -> JournalStatus {
     let undo_label = journal.peek_undo().map(|e| e.describe());
     let redo_label = journal.peek_redo().map(|e| match &e.new_value {
-        Some(v) => format!("{} set to {v}", e.key),
-        None => format!("{} cleared", e.key),
+        Some(v) => format!("{} set to {}", render_bounded(&e.key), render_bounded(v)),
+        None => format!("{} cleared", render_bounded(&e.key)),
     });
     JournalStatus {
         can_undo: undo_label.is_some(),
@@ -4349,8 +5441,15 @@ fn resync_cleared_with(
     runner: &dyn crate::settings_backends::CommandRunner,
     os: crate::settings_personalization::OsKind,
 ) -> Vec<String> {
+    // Bounded scan, identity-judged keys, duplicates collapsed:
+    // a flooded or forged clear list cannot multiply backend
+    // resync work or name an unregistered module.
     let mut by_module: Vec<(&str, Vec<String>)> = Vec::new();
-    for key in cleared_ext_keys {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for key in cleared_ext_keys.iter().take(8192) {
+        if !valid_ext_id(key) || !seen.insert(key.as_str()) {
+            continue;
+        }
         let Some(rest) = key.strip_prefix("ext.") else {
             continue;
         };
@@ -4363,7 +5462,11 @@ fn resync_cleared_with(
             continue;
         }
         match by_module.iter_mut().find(|(m, _)| *m == module) {
-            Some((_, keys)) => keys.push(native.to_string()),
+            Some((_, keys)) => {
+                if keys.len() < 4096 {
+                    keys.push(native.to_string())
+                }
+            }
             None => by_module.push((module, vec![native.to_string()])),
         }
     }
@@ -5914,6 +7017,12 @@ fn override_module(id: &str) -> Option<&str> {
     {
         return None;
     }
+    // Native identity judged whole: Cf/invisible, separator,
+    // assignment, or punctuation-only segments are malformed,
+    // never counted as a known override.
+    if !native.split('.').all(valid_id_segment) {
+        return None;
+    }
     Some(module)
 }
 
@@ -5954,7 +7063,9 @@ pub fn plan_registry_coverage_digest(override_ids: &[String]) -> RegistryCoverag
     }
 
     let truncated = override_ids.len() > MAX_REGISTRY_DIGEST_SCAN;
-    let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
+    // Folded identity: `ext.display.Volume` duplicates
+    // `ext.display.volume`, it is not a second known override.
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
     let mut modules_with: BTreeSet<&str> = BTreeSet::new();
     let mut known = 0usize;
     let mut unknown = 0usize;
@@ -5967,7 +7078,8 @@ pub fn plan_registry_coverage_digest(override_ids: &[String]) -> RegistryCoverag
             malformed = malformed.saturating_add(1);
             continue;
         };
-        if !seen_ids.insert(id.as_str()) {
+        let folded = fold_identity(id).unwrap_or_else(|| id.clone());
+        if !seen_ids.insert(folded) {
             duplicate = duplicate.saturating_add(1);
             continue;
         }
@@ -6070,5 +7182,342 @@ mod registry_profiles_scope_tests {
         assert_eq!(d2.overrides_malformed, 1);
         assert_eq!(d2.overrides_known, 0);
         assert!(!format!("{d2:?}").contains("zzzz"));
+    }
+}
+
+#[cfg(test)]
+mod registry_hardening_tests {
+    use super::*;
+
+    fn toggle_row(id: &str, on: bool) -> Row {
+        Row {
+            id: id.into(),
+            label: "Probe".into(),
+            desc: String::new(),
+            kind: RowKind::Toggle { on, locked: false },
+        }
+    }
+
+    #[test]
+    fn identity_refusal_never_sanitizes() {
+        assert!(valid_ext_id("ext.accessibility.agent.enabled"));
+        assert!(valid_ext_id("ext.display.__header"));
+        for bad in [
+            "ext.accessibility.agent:enabled",
+            "ext.accessibility.agent/enabled",
+            "ext.accessibility.agent enabled",
+            "ext.accessibility.agent\u{200b}.enabled",
+            "ext.accessibility.\u{feff}agent.enabled",
+            "ext.accessibility.agent..enabled",
+            "ext.accessibility.agent.enabled ",
+            " ext.accessibility.agent.enabled",
+            "ext.no_such_module.agent.enabled",
+            "ext.accessibility.",
+            "accessibility.agent.enabled",
+        ] {
+            assert!(!valid_ext_id(bad), "{bad:?} must refuse");
+            assert_eq!(category_for_ext_id(bad), None, "{bad:?}");
+            assert_eq!(core_dispatch_target(bad), None, "{bad:?}");
+        }
+        assert!(!valid_ext_id(&format!("ext.display.{}", "a".repeat(300))));
+        // Every rendered registry row carries a valid identity.
+        for cat in Category::ALL {
+            for row in category_rows(cat) {
+                assert!(valid_ext_id(&row.id), "rendered id {:?}", row.id);
+            }
+        }
+        assert!(TESTING_BACKLOG_OWED.contains("chief/hardware"));
+    }
+
+    #[test]
+    fn deep_link_wrapper_has_no_trim_grant() {
+        for padded in [
+            " settings://display/display.brightness",
+            "settings://display/display.brightness ",
+            "\u{a0}settings://display/display.brightness",
+            "\u{feff}settings://display/display.brightness",
+            "\u{200b}settings://display/display.brightness",
+            "settings://display/display.brightness\u{200b}",
+            " display.brightness",
+            "display.brightness\n",
+        ] {
+            assert_eq!(parse_deep_link(padded), None, "{padded:?}");
+        }
+        assert_eq!(
+            parse_deep_link("settings://display/display.brightness"),
+            Some((Some(Category::Display), "display.brightness".into()))
+        );
+        // Serializer: benign exact, forged degrades to page only.
+        assert_eq!(
+            deep_link(Category::Display, "display.brightness"),
+            "settings://display/display.brightness"
+        );
+        assert_eq!(
+            deep_link(Category::Startup, "startup.entry:foo.desktop"),
+            "settings://startup/startup.entry:foo.desktop"
+        );
+        for forged in ["a/b", "a?x=1", "a#frag", "a b", "a\u{200b}b", "../etc"] {
+            assert_eq!(
+                deep_link(Category::Display, forged),
+                "settings://display",
+                "{forged:?}"
+            );
+        }
+        assert_eq!(
+            deep_link(Category::Display, &"a".repeat(5000)),
+            "settings://display"
+        );
+    }
+
+    #[test]
+    fn folded_restrictive_values_restrict_permissive_never_grant() {
+        for restrictive in ["off", "false", "OFF", "0ff", " off ", "ｏｆｆ", "disabled"] {
+            let mut r = toggle_row("ext.accessibility.agent.enabled", true);
+            apply_value(&mut r, restrictive, "stored override");
+            assert!(
+                matches!(r.kind, RowKind::Toggle { on: false, .. }),
+                "{restrictive:?} must restrict"
+            );
+        }
+        for permissive in ["ON", "0n", "yes", "enabled", " true "] {
+            let mut r = toggle_row("ext.accessibility.agent.enabled", false);
+            apply_value(&mut r, permissive, "stored override");
+            assert!(
+                matches!(r.kind, RowKind::Toggle { on: false, .. }),
+                "{permissive:?} must not grant"
+            );
+        }
+        // Choice: folded restrictive selects, folded permissive does not.
+        let mut r = Row {
+            id: "ext.accessibility.agent.default_permission".into(),
+            label: "Permission".into(),
+            desc: String::new(),
+            kind: RowKind::Choice {
+                options: vec!["allow".into(), "ask".into(), "deny".into()],
+                selected: 0,
+            },
+        };
+        apply_value(&mut r, "ASK", "stored override");
+        assert!(matches!(r.kind, RowKind::Choice { selected: 1, .. }));
+        apply_value(&mut r, "ALLOW", "stored override");
+        assert!(matches!(r.kind, RowKind::Choice { selected: 1, .. }));
+    }
+
+    #[test]
+    fn stepper_parse_is_strict_and_unit_matched() {
+        assert_eq!(parse_stepper_number("600 ms"), Some(600));
+        assert_eq!(parse_stepper_number("110%"), Some(110));
+        assert_eq!(parse_stepper_number("-50%"), Some(-50));
+        for bad in [
+            "50junk", " 50%", "50% ", "50 %", "+50%", "50.5%", "５０%", "50%%",
+        ] {
+            assert_eq!(parse_stepper_number(bad), None, "{bad:?}");
+        }
+        let mut r = Row {
+            id: "ext.accessibility.vision.text_scale_pct".into(),
+            label: "Text scale".into(),
+            desc: String::new(),
+            kind: RowKind::Stepper {
+                label: "100%".into(),
+                frac: 0.0,
+            },
+        };
+        apply_value(&mut r, "50 ms", "stored override");
+        assert!(matches!(&r.kind, RowKind::Stepper { label, .. } if label == "100%"));
+        apply_value(&mut r, "150%", "stored override");
+        assert!(matches!(&r.kind, RowKind::Stepper { label, .. } if label == "150%"));
+        // Module-qualified audit retention specs do not shadow.
+        assert_eq!(
+            stepper_spec("ext.time_language.agent.audit.retention_days", "90 days")
+                .map(|s| (s.min, s.max)),
+            Some((7, 3650))
+        );
+        assert_eq!(
+            stepper_spec("ext.accessibility.agent.audit.retention_days", "90 days")
+                .map(|s| (s.min, s.max)),
+            Some((1, 365))
+        );
+    }
+
+    #[test]
+    fn folded_and_wrong_typed_overrides_merge_most_restrictive() {
+        // Canonical grant + folded restriction, both write orders.
+        for folded_first in [true, false] {
+            let mut cfg = Config::new();
+            let canonical = ("ext.accessibility.agent.enabled", "on");
+            let folded = ("ext.accessibility.AGENT.ENABLED", "off");
+            let order = if folded_first {
+                [folded, canonical]
+            } else {
+                [canonical, folded]
+            };
+            for (k, v) in order {
+                cfg.set(k, ConfigValue::String(v.into()));
+            }
+            assert!(!build_accessibility(&cfg).agent.enabled, "{folded_first}");
+        }
+        // Folded permissive alone never grants.
+        let mut cfg = Config::new();
+        cfg.set(
+            "ext.accessibility.AGENT.ENABLED",
+            ConfigValue::String("on".into()),
+        );
+        assert!(!build_accessibility(&cfg).agent.enabled);
+        // Wrong-typed restrictive restricts; wrong-typed grant does not.
+        let mut cfg = Config::new();
+        cfg.set(
+            "ext.accessibility.agent.enabled",
+            ConfigValue::String("on".into()),
+        );
+        cfg.set(
+            "ext.accessibility.agent.allow_background_actions",
+            ConfigValue::Bool(true),
+        );
+        let s = build_accessibility(&cfg);
+        assert!(s.agent.enabled);
+        assert!(!s.agent.allow_background_actions);
+        let mut cfg = Config::new();
+        cfg.set("ext.accessibility.agent.enabled", ConfigValue::Bool(false));
+        assert!(!build_accessibility(&cfg).agent.enabled);
+        // Choice duplicate: canonical allow + folded ASK -> Ask.
+        let mut cfg = Config::new();
+        cfg.set(
+            "ext.accessibility.agent.default_permission",
+            ConfigValue::String("allow".into()),
+        );
+        cfg.set(
+            "ext.accessibility.AGENT.DEFAULT_PERMISSION",
+            ConfigValue::String("ASK".into()),
+        );
+        assert_eq!(
+            build_accessibility(&cfg).agent.default_permission,
+            settings_accessibility::Permission::Ask
+        );
+        // Core wrong-typed restrictive restricts privacy.
+        let mut cfg = Config::new();
+        cfg.set("privacy.camera", ConfigValue::String("OFF".into()));
+        cfg.set("privacy.microphone", ConfigValue::Integer(0));
+        let s = build_privacy(&cfg);
+        assert!(!s.camera && !s.microphone);
+    }
+
+    #[test]
+    fn text_overlay_and_replay_duplicates_restrict_both_orders() {
+        for overrides in [
+            vec![
+                ("agent.enabled".into(), "on".into()),
+                ("AGENT.ENABLED".into(), "off".into()),
+            ],
+            vec![
+                ("AGENT.ENABLED".into(), "off".into()),
+                ("agent.enabled".into(), "on".into()),
+            ],
+        ] {
+            let out = text_overlay("agent.enabled=false", &overrides);
+            assert_eq!(out, "agent.enabled=false", "{overrides:?}");
+        }
+        // Invisible/control value cannot smuggle a second line.
+        let out = text_overlay(
+            "agent.enabled=false",
+            &[("x".into(), "1\u{200b}\nagent.enabled=true".into())],
+        );
+        assert_eq!(out, "agent.enabled=false");
+        // Replay: duplicate toggles merge, never flip back.
+        let rows = vec![toggle_row("wifi", true)];
+        for overrides in [
+            vec![("wifi".into(), "on".into()), ("wifi".into(), "off".into())],
+            vec![("wifi".into(), "off".into()), ("wifi".into(), "on".into())],
+        ] {
+            let mut applied = Vec::new();
+            replay_overrides(&rows, &overrides, |id, a| applied.push((id.to_string(), a)));
+            assert_eq!(applied, vec![("wifi".to_string(), Action::Toggle)]);
+        }
+        // Replay stepper: out-of-range refused, not clamped.
+        let rows = vec![Row {
+            id: "snap.gap_px".into(),
+            label: "Gap".into(),
+            desc: String::new(),
+            kind: RowKind::Stepper {
+                label: "8 px".into(),
+                frac: 0.0,
+            },
+        }];
+        let mut applied = Vec::new();
+        replay_overrides(
+            &rows,
+            &[("snap.gap_px".into(), "99999 px".into())],
+            |id, a| applied.push((id.to_string(), a)),
+        );
+        assert!(applied.is_empty());
+    }
+
+    #[test]
+    fn floods_and_echoes_are_bounded_and_redacted() {
+        // Search: flood row and flood query refused, benign exact.
+        let flood = vec![(
+            Category::Display,
+            Row {
+                id: "ext.display.x".into(),
+                label: "magnifier".repeat(5000),
+                desc: String::new(),
+                kind: RowKind::Info("x".into()),
+            },
+        )];
+        assert!(search("magnifier", &flood).is_empty());
+        assert!(search(&"x ".repeat(200_000), &flood).is_empty());
+        // Render: credential-shaped material redacts generatively.
+        for secret in [
+            "password=hunter2zz",
+            "p4ssw0rd=hunter2zz",
+            "pass\u{200b}word=hunter2zz",
+            "ｐａｓｓｗｏｒｄ＝hunter2zz",
+            "Bearer hunter2zz",
+            "https://user:hunter2zz@example.com/",
+        ] {
+            let rendered = render_bounded(secret);
+            assert!(
+                !rendered.contains("hunter2zz"),
+                "{secret:?} -> {rendered:?}"
+            );
+        }
+        assert_eq!(render_bounded("Magnifier"), "Magnifier");
+        assert!(render_bounded(&"a".repeat(5000)).chars().count() <= 129);
+        // Flatten: invalid prefix and aggregate cap.
+        let mut cfg = Config::new();
+        for i in 0..40_000 {
+            cfg.set(
+                &format!("ext.display.k{i}"),
+                ConfigValue::String("v".into()),
+            );
+        }
+        assert!(flatten_config_strings(&cfg, "ext.display").len() <= 32_768);
+        assert!(flatten_config_strings(&cfg, "ext.display\u{200b}").is_empty());
+        // Digest: folded duplicate + malformed native counted.
+        let d = plan_registry_coverage_digest(&[
+            "ext.display.volume".into(),
+            "ext.display.Volume".into(),
+            "ext.display.vol\u{200b}ume".into(),
+            "ext.display.a/b".into(),
+        ]);
+        assert_eq!(d.overrides_known, 1);
+        assert_eq!(d.overrides_duplicate, 1);
+        assert_eq!(d.overrides_malformed, 2);
+    }
+
+    #[test]
+    fn apply_write_and_clear_refuse_forged_identity() {
+        let forged = toggle_row("ext.accessibility.agent:enabled", false);
+        assert!(apply_write(&forged, Action::Toggle, None).is_err());
+        let unknown = toggle_row("ext.no_such_module.agent.enabled", false);
+        assert!(apply_write(&unknown, Action::Toggle, None).is_err());
+        assert!(clear_override("ext.accessibility.agent:enabled").is_err());
+        assert!(clear_override("privacy.camera").is_err());
+        let mut cfg = Config::new();
+        assert!(
+            apply_journal_restore(&mut cfg, "ext.accessibility.AGENT.ENABLED", Some("on")).is_err()
+        );
+        assert!(
+            apply_journal_restore(&mut cfg, "ext.accessibility.agent.enabled", Some("on")).is_ok()
+        );
     }
 }
