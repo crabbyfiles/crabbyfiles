@@ -92,6 +92,12 @@ pub fn metadata_from_bytes(data: &[u8]) -> Option<Metadata> {
     if data.starts_with(b"%PDF-") {
         return Some(parse_pdf(data));
     }
+    if let Some(m) = webp_metadata(data) {
+        return Some(m);
+    }
+    if let Some(m) = gif_metadata(data) {
+        return Some(m);
+    }
     if let Some(m) = tiff_metadata(data) {
         return Some(m);
     }
@@ -99,8 +105,8 @@ pub fn metadata_from_bytes(data: &[u8]) -> Option<Metadata> {
         return Some(m);
     }
     if let Some(m) = image_metadata(data) {
-        // JPEG already returned above with EXIF; this covers PNG/GIF/
-        // BMP/WebP/Netpbm dimensions for the details pane.
+        // JPEG already returned above with EXIF; this covers PNG/
+        // BMP/Netpbm dimensions for the details pane.
         return Some(m);
     }
     if let Some(m) = wav_metadata(data) {
@@ -113,6 +119,9 @@ pub fn metadata_from_bytes(data: &[u8]) -> Option<Metadata> {
         return Some(m);
     }
     if let Some(m) = mp4_metadata(data) {
+        return Some(m);
+    }
+    if let Some(m) = asf_metadata(data) {
         return Some(m);
     }
     if let Some(m) = font_metadata(data) {
@@ -1085,6 +1094,14 @@ pub fn preview_handler_for(name: &str, data: &[u8]) -> PreviewHandlerKind {
     if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"AVI " {
         return H::Video;
     }
+    if crate::asf_tags::is_asf(data) {
+        // ASF container (WMA/WMV/ASF): the stream types in
+        // the header decide audio vs video, not the name.
+        return match crate::asf_tags::asf_preview(data) {
+            Some(preview) if preview.kind == "ASF video" => H::Video,
+            _ => H::Audio,
+        };
+    }
     if data.starts_with(b"OggS") || data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         // Ogg video, or Matroska/WebM EBML.
         return if ext == "mka" { H::Audio } else { H::Video };
@@ -1158,9 +1175,8 @@ pub fn preview_handler_for(name: &str, data: &[u8]) -> PreviewHandlerKind {
         "torrent" => return H::Torrent,
         "pem" | "crt" | "cer" | "key" if textual => return H::Certificate,
         "md" | "markdown" if textual => return H::Markdown,
-        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" | "aiff" | "aif" | "aifc" => {
-            return H::Audio
-        }
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" | "aiff" | "aif" | "aifc"
+        | "wma" | "asf" => return H::Audio,
         "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "m4v" => return H::Video,
         "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ppm" | "pgm" | "pnm" | "tif"
         | "tiff" | "avif" | "heic" | "ico" => return H::Image,
@@ -1207,6 +1223,9 @@ pub fn preview_document(name: &str, data: &[u8], max_lines: usize) -> PreviewDoc
             if let Some(meta) = mp4_metadata(data) {
                 doc.absorb(meta);
             }
+            if let Some(meta) = asf_metadata(data) {
+                doc.absorb(meta);
+            }
         }
         H::Video => {
             if let Some(meta) = avi_metadata(data) {
@@ -1219,6 +1238,9 @@ pub fn preview_document(name: &str, data: &[u8], max_lines: usize) -> PreviewDoc
                 doc.absorb(meta);
             }
             if let Some(meta) = ogg_metadata(data) {
+                doc.absorb(meta);
+            }
+            if let Some(meta) = asf_metadata(data) {
                 doc.absorb(meta);
             }
         }
@@ -2198,6 +2220,33 @@ pub fn svg_metadata(data: &[u8]) -> Option<Metadata> {
     Some(meta)
 }
 
+/// ASF/WMA/WMV summary: stream kind, duration, audio/video
+/// stream facts, and the editable tag fields, from the
+/// lenient header walk Properties uses. Tag fields appear
+/// when the tag objects sit inside the bytes the preview
+/// holds; Properties reads the whole file.
+pub fn asf_metadata(data: &[u8]) -> Option<Metadata> {
+    let preview = crate::asf_tags::asf_preview(data)?;
+    let mut meta = Metadata::new(preview.kind);
+    if let Some(secs) = preview.duration_secs {
+        meta.push("Duration", format!("{secs:.1} s"));
+    }
+    if let Some((w, h)) = preview.dimensions {
+        meta.push("Dimensions", format!("{w} \u{00D7} {h} px"));
+    }
+    if let Some(channels) = preview.channels {
+        meta.push("Channels", channels.to_string());
+    }
+    if let Some(rate) = preview.sample_rate_hz {
+        meta.push("Sample rate", format!("{rate} Hz"));
+    }
+    if let Some(bps) = preview.max_bitrate_bps {
+        meta.push("Max bitrate", format!("{} kbps", bps / 1000));
+    }
+    push_tag_fields(&mut meta, &crate::asf_tags::asf_tag_fields(data));
+    Some(meta)
+}
+
 /// MP4/MOV (ISO-BMFF) brand, duration, track dimensions, and
 /// iTunes-style tag fields from boxes. Tag fields appear when
 /// a complete `moov` box is inside the bytes the preview
@@ -2312,6 +2361,34 @@ pub fn mp4_metadata(data: &[u8]) -> Option<Metadata> {
         }
     }
     boxes(data, 0, data.len(), 0, &mut meta);
+    Some(meta)
+}
+
+/// WebP dimensions plus EXIF/XMP tag fields from the chunks
+/// the preview holds (metadata sits after the image data,
+/// so a very large image may push it past the preview head;
+/// Properties reads the whole file).
+pub fn webp_metadata(data: &[u8]) -> Option<Metadata> {
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        return None;
+    }
+    let mut meta = image_metadata(data).unwrap_or_else(|| Metadata::new("WebP image"));
+    for (field, value) in crate::webp_gif_tags::webp_tag_fields(data) {
+        meta.push(field.label(), value);
+    }
+    Some(meta)
+}
+
+/// GIF dimensions plus comment/XMP tag fields from the
+/// blocks the preview holds.
+pub fn gif_metadata(data: &[u8]) -> Option<Metadata> {
+    if !data.starts_with(b"GIF87a") && !data.starts_with(b"GIF89a") {
+        return None;
+    }
+    let mut meta = image_metadata(data).unwrap_or_else(|| Metadata::new("GIF image"));
+    for (field, value) in crate::webp_gif_tags::gif_tag_fields(data) {
+        meta.push(field.label(), value);
+    }
     Some(meta)
 }
 
@@ -4310,6 +4387,55 @@ mod tests {
         let meta = mp4_metadata(&mp4).expect("mp4");
         assert_eq!(meta.get("Brand"), Some("isom"));
         assert_eq!(meta.get("Duration"), Some("6.0 s"));
+    }
+
+    #[test]
+    fn webp_gif_metadata_surfaces_tags() {
+        // WebP edited through the Properties tag editor:
+        // preview shows dimensions plus the tag fields.
+        let mut vp8 = vec![0x10, 0, 0];
+        vp8.extend_from_slice(b"\x9d\x01\x2a");
+        vp8.extend_from_slice(&320u16.to_le_bytes());
+        vp8.extend_from_slice(&240u16.to_le_bytes());
+        vp8.extend_from_slice(&[0xAB; 16]);
+        let mut webp = Vec::new();
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&((4 + 8 + vp8.len()) as u32).to_le_bytes());
+        webp.extend_from_slice(b"WEBPVP8 ");
+        webp.extend_from_slice(&(vp8.len() as u32).to_le_bytes());
+        webp.extend_from_slice(&vp8);
+        let webp = crate::webp_gif_tags::edit_webp(
+            &webp,
+            &[crate::properties::TagEdit::set(
+                crate::properties::TagField::Title,
+                "Harbour",
+            )],
+        )
+        .unwrap();
+        let meta = webp_metadata(&webp).expect("webp");
+        assert_eq!(meta.get("Dimensions"), Some("320 × 240 px"));
+        assert_eq!(meta.get("Title"), Some("Harbour"));
+        assert_eq!(
+            metadata_from_bytes(&webp).unwrap().get("Title"),
+            Some("Harbour")
+        );
+
+        // GIF with a comment extension.
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&[2, 0, 2, 0, 0x80, 0, 0]);
+        gif.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+        gif.extend_from_slice(&[0x21, 0xFE, 5]);
+        gif.extend_from_slice(b"hello");
+        gif.push(0);
+        gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0, 2, 2, 0x44, 0x01, 0]);
+        gif.push(0x3B);
+        let meta = gif_metadata(&gif).expect("gif");
+        assert_eq!(meta.get("Dimensions"), Some("2 × 2 px"));
+        assert_eq!(meta.get("Comment"), Some("hello"));
+        assert_eq!(
+            metadata_from_bytes(&gif).unwrap().get("Comment"),
+            Some("hello")
+        );
     }
 
     #[test]

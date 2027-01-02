@@ -33,6 +33,164 @@ AI-assisted. No new dependencies.
   clearing a single-select from script re-defaults instead of
   holding an empty selection.
 
+### Explorer: OOXML/ODF/EPUB core-properties editing
+
+AI-assisted. No new dependencies.
+
+- ZIP-container documents gain editable Details-tab
+  metadata through the existing core properties dispatch:
+  OOXML `docProps/core.xml` (docx/xlsx/pptx family), ODF
+  `meta.xml` (odt/ods/odp family) and EPUB OPF Dublin Core
+  read, edit, batch-edit and strip (Title/Artist/Album/
+  Year/Genre/Comment, plus EPUB Composer; fields a dialect
+  cannot represent refuse by name). A missing OOXML core
+  part or ODF `meta.xml` is created with its package
+  declaration (`[Content_Types].xml` override +
+  `_rels/.rels` relationship, resp. manifest file entry).
+  Untouched parts — local headers, extra fields, compressed
+  payloads, data descriptors, entry order, archive
+  comment — are preserved byte-exact; repeatable elements
+  (EPUB creators/subjects, ODF keywords) keep extra copies
+  on set and lose all copies on remove. All-tags strip
+  also clears last-modified-by/category, app.xml
+  Company/Manager, custom.xml properties, ODF
+  initial-creator/printed-by/user-defined fields, EPUB
+  publisher/rights and calibre library meta, and the ZIP
+  archive comment. ZIP64, encrypted, gapped,
+  self-extracting, hybrid-dialect and duplicate-metadata
+  packages refuse rewrites by name (reads stay available
+  where they cannot strand a stale copy); metadata XML is
+  bounded (size/elements/depth/attributes, namespace-URI
+  length; namespace scopes are a persistent
+  own-declaration chain so retained scope memory stays
+  linear at the caps, and repeatable-element scrubbing
+  is indexed, not per-hit rescans), DOCTYPE and
+  non-UTF-8/UTF-16 encodings refuse. Review hardening:
+  EPUB un-namespaced Dublin Core duplicates consolidate
+  with namespaced copies on edit/strip, a metadata parent
+  rebinding a prefix no longer swallows inserted fields,
+  OOXML part names match case-insensitively (case-variant
+  duplicates refuse) and a relationship/content-type
+  declaration pointing a core/app/custom metadata part
+  anywhere else refuses by name instead of stranding the
+  declared copy, year edits never splice into or
+  store impossible/non-ISO dates, EPUB value carriers
+  (`opf:file-as`/authority/term attributes, refining
+  meta, HTML-style name/content meta duplicates of
+  fields and strip extras alike) are scrubbed with their
+  element, and every field inserted into a self-closing
+  metadata parent lands. Further review hardening:
+  HTML-style EPUB meta duplicates are scrubbed even when
+  the field element itself is absent (set, remove and
+  comments strip), a duplicate ODF `office:meta` or EPUB
+  `metadata` parent refuses by name instead of stranding
+  the second parent's fields, and EPUB carrier-index
+  construction stays linear on hostile attributes
+  (repeated `dc.` name prefixes, repeated `refines`
+  tokens beside long `property` values). Plain ZIP archives
+  are not claimed. VM tests only; real-producer and
+  Windows/macOS proof owed (docs/TESTING_BACKLOG.md).
+### Files: WebP and GIF embedded-metadata editing
+
+AI-assisted. No new dependencies.
+
+- WebP and GIF files had no editable metadata:
+  `read_tags`/`edit_tags`/`strip_metadata` refused
+  RIFF/WEBP and GIF87a/89a outright and preview showed
+  dimensions only. New core `webp_gif_tags` reads, edits,
+  batch-edits and strips both through the existing
+  dispatch (Properties dialog + agent `files.properties`,
+  no catalog change), and preview `webp_metadata`/
+  `gif_metadata` surface the tag fields.
+- WebP: Title/Artist/Year/Comment in the `EXIF` chunk
+  (same TIFF mapping as JPEG, unmanaged entries/GPS
+  preserved), all eight Details fields in the `XMP `
+  chunk (dc/xmp/xmpDM, photoshop Headline/DateCreated
+  read fallbacks dropped on rewrite), containers kept in
+  sync, simple `VP8 `/`VP8L` files converted to extended
+  `VP8X` form when metadata is created (canvas from the
+  bitstream header, feature flags recomputed), unknown
+  chunks/animation/trailing bytes byte-exact.
+- GIF: Comment in the comment extension (255-byte
+  sub-blocks), all eight fields in the XMP application
+  extension (raw packet + 258-byte magic trailer;
+  sub-blocked packets also read), both kept in sync,
+  GIF87a upgraded to GIF89a when an extension is created,
+  frames/`NETSCAPE2.0`/unknown extensions byte-exact.
+- Strip follows the JPEG semantics (EXIF = metadata
+  containers, comments = comment spellings only, all-tags
+  also drops the ICC profile; GIF all-tags also drops
+  plain-text extensions). Track totals (`N/M`) and Track
+  values past u32 refuse by name in both formats, as do
+  truncated/hostile shapes, disagreeing duplicate metadata
+  copies (including GIF comment extensions) and
+  oversized/non-UTF-8 XMP. Hostile-input bounds: GIF block
+  cap aligned with WebP chunks (100k, lenient reads copy
+  no unmanaged block bytes), oversized GIF XMP packets are
+  length-checked before any copy, photoshop fallbacks are
+  parsed in the same budgeted pass as every other XMP
+  field, read values cap at 4096 chars so an oversized
+  EXIF/comment value cannot seed an unreadable XMP packet
+  (the source entry stays byte-exact on unrelated edits),
+  impossible XMP dates degrade to year-only, unedited
+  CreateDate stamps keep their (plausible) time of day,
+  an XMP packet the bounded scan cannot finish (tag cap,
+  unterminated comment/CDATA/processing instruction,
+  unclosed or nested managed elements, conflicting
+  namespace declarations for a managed prefix, element
+  values past the scan work budget) refuses rewrites and
+  comments strip by name instead of leaving a managed
+  copy behind or migrating its text into a wrapper field,
+  duplicate managed EXIF entries read their first
+  non-empty copy so an empty first XPComment cannot
+  shadow a later secret from the strip check, the WebP
+  comments strip is judged by comment-entry presence
+  across the whole TIFF graph (undefined-charset
+  UserComment, wrong-type XPComment, and chain/sub-IFD
+  copies included) and EXIF edits purge managed copies
+  outside their canonical IFD, WebP chunk bodies are
+  borrowed on parse so metadata caps are checked before
+  any copy, non-ASCII whitespace filler cannot shield a
+  GIF comment from the bounded read, a filler-plus-real
+  GIF comment collect remembers its filler verdict instead
+  of rescanning per tail sub-block, the XMP namespace-
+  conflict set is indexed so many conflicting prefixes stay
+  linear, and `VP8X`
+  alpha/animation flags recompute from chunk presence.
+  VM tests only; no real-encoder
+  corpus or Explorer/Finder proof yet (TESTING_BACKLOG).
+### Files: ASF/WMA/WMV embedded-metadata editing
+
+AI-assisted. No new dependencies.
+
+- ASF/WMA/WMV files now read/edit/batch-edit/strip embedded
+  metadata through the Properties dispatch (Details tab and
+  agent `files.properties`): Title/Artist/Comment in the
+  Content Description object, Album/Year/Track/Genre/
+  Composer as `WM/AlbumTitle`/`WM/Year`/`WM/TrackNumber`/
+  `WM/Genre`/`WM/Composer` Extended Content Description
+  attributes, with `WM/AlbumArtist`, legacy zero-based
+  `WM/Track`, `WM/GenreID` and plain-name alias read
+  fallbacks. Whole-file Metadata/Metadata Library copies of
+  an edited field are dropped so no stale copy shadows the
+  new value; per-stream records, unknown objects/records
+  (cover art included), copyright/rating, and the
+  data/index bytes after the header are preserved
+  byte-exact. Existing Padding absorbs header size changes
+  (payload zeroed on every rewrite); when the header must
+  grow or shrink the File Properties size field is patched.
+  Signed (Digital Signature), DRM-encrypted, broadcast,
+  duplicate-tag-object, size-lying, truncated,
+  marker-offset-unsafe and non-canonical-tag-object files
+  refuse rewrites by name (all-tags strip drops the
+  non-canonical copies instead); reads still work. Privacy
+  strip removes the tag/branding/script/marker objects
+  from either child list (all-tags), the comment
+  (comments), or `WM/Picture` (EXIF). Preview surfaces ASF
+  kind/duration/stream facts plus the tag fields, and the
+  preview handler routes ASF by stream type. VM tests only;
+  no real-producer or Windows Explorer proof yet
+  (TESTING_BACKLOG).
 
 ### Release dry run: packaging steps derived from promised assets
 

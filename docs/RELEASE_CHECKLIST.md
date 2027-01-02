@@ -18,7 +18,9 @@ and does not imply that every planned asset shipped.
       `packaging/check-suite-catalog.py` green and now checks
       every crate manifest (`crabby-office` 0.1.3 slip fixed).
 - [x] Screenshots: gallery index recounted exact against disk
-      (3,241 PNGs on `main` at 2027-01-01 recount; recount at publish),
+      (3,241 PNGs on `main` at 2027-01-01 recount, re-proven
+      2027-01-02 on main `b29015486`: header == img refs ==
+      disk == 3,241, 0 missing, 0 unreferenced; recount at publish),
       sha256 audit = no exact duplicates, no blank frames;
       Light/Dark/Glass for explorer, suite apps (36 via
       `tools/render-suite-screenshots.sh`), shell and Settings.
@@ -200,6 +202,17 @@ and does not imply that every planned asset shipped.
         above stays unchecked (screenshot re-render
         Light/Dark/Glass, README hero spot-check and live
         site deploy still owed).
+  - [x] Gallery/hero leg: gallery recount exact on current
+        main `b29015486` (header == img refs == disk ==
+        3,241, 0 missing, 0 unreferenced) and README hero
+        spot-check (19 hero refs, 0 missing on disk; the
+        Clock, Calculator and Paint Light/Dark/Glass trios
+        re-rendered fresh from current main in this bundle
+        and visually read) (2027-01-02 visual-QA/gate
+        refresh). Remainder above stays unchecked (full
+        suite-app Light/Dark/Glass re-render, README
+        status/features accuracy and live site deploy
+        still owed).
 
 ## Quality gates
 - [ ] `cargo test --workspace` green (record the count).
@@ -251,6 +264,13 @@ and does not imply that every planned asset shipped.
         (a green `cargo test --workspace` run with the
         count recorded still owed; registry/schema fix
         chief-owned).
+  - [x] Bounded recount leg: crabby-calculator lib 1,506
+        passed and crabby-clock lib 1,582 passed, 0 failed,
+        on current main `b29015486` (2027-01-02 visual-QA/
+        gate refresh; crabby-paint lib did not finish inside
+        the bounded run and is not claimed). Remainder above
+        stays unchecked (full workspace green + count still
+        owed; registry/schema fix chief-owned).
 - [ ] `cargo fmt --check` and clippy clean (zero warnings).
       (2026-12-31 partial, main `ac99c19f1`: fmt drift fixed
       mechanically, 84 hunks / 33 files, `cargo fmt --all --
@@ -435,10 +455,15 @@ and does not imply that every planned asset shipped.
       owed.)
   - [x] Linux offline leg: `cargo fmt --all -- --check`
         clean after mechanical drift fix — evidence:
-        partial above (2026-12-31, main `ac99c19f1`).
-        Remainder above stays unchecked (clippy zero
-        warnings still owed; per-crate cleanup in
-        progress, counts in the partials above).
+        partial above (2026-12-31, main `ac99c19f1`),
+        re-proven clean 2027-01-02 on main `b29015486`
+        (rc=0). Remainder above stays unchecked (clippy
+        zero warnings still owed; measured 2027-01-02 for
+        crabby-clock + crabby-calculator + crabby-paint
+        `--all-targets`: not clean — deny-level
+        approx-constant errors in calculator (12) and
+        paint (3), hundreds of warnings; per-crate cleanup
+        in progress, counts in the partials above).
 - [x] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
       (2026-12-31, main `ac99c19f1`: 9/9 passed offline —
       archive/preview/config/sidecar parsers plus WAV and

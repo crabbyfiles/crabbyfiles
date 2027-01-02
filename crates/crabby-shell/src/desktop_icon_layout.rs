@@ -1705,3 +1705,409 @@ mod scope_tests {
         );
     }
 }
+
+// ---------------------------------------------------------------- scope: distribute, free-block placement
+
+/// Axis a selection is distributed along (context-menu
+/// "distribute horizontally / vertically").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DistributeAxis {
+    Horizontal,
+    Vertical,
+}
+
+impl DistributeAxis {
+    pub fn token(self) -> &'static str {
+        match self {
+            DistributeAxis::Horizontal => "horizontal",
+            DistributeAxis::Vertical => "vertical",
+        }
+    }
+}
+
+/// Why a free-block search refuses before scanning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreeBlockRefusal {
+    /// A zero width or height block places nothing.
+    ZeroSize,
+    /// The block is wider/taller than the visible grid.
+    ExceedsGrid,
+}
+
+/// Result of looking for a rectangular run of free cells
+/// (placing a desktop widget, a pinned folder preview, or
+/// a block of new icons without splitting it). `origin` is
+/// the first fit in column-major order, matching how icons
+/// fill the surface; `None` with no refusal means the grid
+/// is too fragmented for the block, which is exactly when
+/// the caller should offer to tidy instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreeBlockPlan {
+    pub origin: Option<Cell>,
+    pub width: u32,
+    pub height: u32,
+    /// Candidate origins actually examined (bounded by the
+    /// clamped grid, at most `MAX_GRID_DIM` squared).
+    pub scanned_origins: u64,
+    /// Distinct occupied visible cells.
+    pub occupied_cells: usize,
+    /// Unoccupied visible cells.
+    pub free_cells: u64,
+    pub refusal: Option<FreeBlockRefusal>,
+}
+
+impl FreeBlockPlan {
+    pub fn fits(&self) -> bool {
+        self.origin.is_some()
+    }
+
+    pub fn summary(&self) -> String {
+        match (self.refusal, self.origin) {
+            (Some(_), _) => format!("free block {}x{} refused", self.width, self.height),
+            (None, Some(cell)) => format!(
+                "free block {}x{} at column {}, row {}",
+                self.width, self.height, cell.col, cell.row
+            ),
+            (None, None) => format!(
+                "no free {}x{} block ({} free cell(s), fragmented)",
+                self.width, self.height, self.free_cells
+            ),
+        }
+    }
+}
+
+impl DesktopLayout {
+    /// Plan distributing a selection evenly along `axis`
+    /// between its two extreme icons, which stay put; the
+    /// icons between them move to evenly spaced cells
+    /// (rounded to the nearest cell, order preserved).
+    /// Fewer than three icons are already distributed and
+    /// plan no moves. A span too tight to give every icon
+    /// its own cell refuses with `CellOccupied` rather than
+    /// stacking icons, as does landing on an icon outside
+    /// the selection. Duplicate names count once.
+    pub fn plan_distribute(
+        &self,
+        names: &[&str],
+        axis: DistributeAxis,
+    ) -> Result<Vec<IconMove>, LayoutError> {
+        if self.mode == ArrangeMode::AutoArrange {
+            return Err(LayoutError::AutoArrangeOwnsPlacement);
+        }
+        if names.len() > MAX_ICONS {
+            return Err(LayoutError::CapacityFull);
+        }
+        let selected: BTreeSet<&str> = names.iter().copied().collect();
+        let mut cells: Vec<(&str, Cell)> = Vec::with_capacity(selected.len());
+        for name in &selected {
+            cells.push((name, self.cell_of(name).ok_or(LayoutError::UnknownIcon)?));
+        }
+        if cells.len() < 3 {
+            return Ok(Vec::new());
+        }
+        // Order along the axis; ties break on the other axis
+        // then name, so equal-coordinate selections still
+        // distribute deterministically.
+        let key = |c: Cell| match axis {
+            DistributeAxis::Horizontal => (c.col, c.row),
+            DistributeAxis::Vertical => (c.row, c.col),
+        };
+        cells.sort_by(|a, b| key(a.1).cmp(&key(b.1)).then_with(|| a.0.cmp(b.0)));
+        let coord = |c: Cell| match axis {
+            DistributeAxis::Horizontal => c.col,
+            DistributeAxis::Vertical => c.row,
+        };
+        let first = coord(cells[0].1);
+        let last = coord(cells[cells.len() - 1].1);
+        let span = u64::from(last.saturating_sub(first));
+        let steps = (cells.len() - 1) as u64;
+        if span < steps {
+            // Not enough distinct cells between the extremes.
+            return Err(LayoutError::CellOccupied);
+        }
+        let mut moves = Vec::new();
+        for (i, (name, from)) in cells.iter().enumerate() {
+            // Rounded evenly spaced target; span >= steps
+            // keeps consecutive targets at least one cell
+            // apart, so no two legs share a target.
+            let target = first as u64 + (i as u64 * span + steps / 2) / steps;
+            let to = match axis {
+                DistributeAxis::Horizontal => Cell {
+                    col: target as u32,
+                    row: from.row,
+                },
+                DistributeAxis::Vertical => Cell {
+                    col: from.col,
+                    row: target as u32,
+                },
+            };
+            if !self.in_bounds(to) {
+                return Err(LayoutError::OutOfBounds);
+            }
+            if to != *from {
+                moves.push(IconMove {
+                    name: (*name).to_string(),
+                    from: *from,
+                    to,
+                });
+            }
+        }
+        // Only icons with legs vacate; an extreme icon that
+        // stays put is a collision target like any other.
+        let leg_names: BTreeSet<&str> = moves.iter().map(|m| m.name.as_str()).collect();
+        self.check_group_targets(&leg_names, &moves)?;
+        Ok(moves)
+    }
+
+    /// Apply distribution legs from
+    /// [`DesktopLayout::plan_distribute`] atomically,
+    /// re-validating against the current layout exactly as
+    /// [`DesktopLayout::apply_align`] does.
+    pub fn apply_distribute(&mut self, moves: &[IconMove]) -> Result<usize, LayoutError> {
+        if self.mode == ArrangeMode::AutoArrange {
+            return Err(LayoutError::AutoArrangeOwnsPlacement);
+        }
+        if moves.len() > MAX_ICONS {
+            return Err(LayoutError::CapacityFull);
+        }
+        let moving: BTreeSet<&str> = moves.iter().map(|m| m.name.as_str()).collect();
+        if moving.len() != moves.len() {
+            return Err(LayoutError::DuplicateIcon);
+        }
+        for m in moves {
+            if self.cell_of(&m.name) != Some(m.from) {
+                return Err(LayoutError::UnknownIcon);
+            }
+            if !self.in_bounds(m.to) {
+                return Err(LayoutError::OutOfBounds);
+            }
+        }
+        self.check_group_targets(&moving, moves)?;
+        for m in moves {
+            self.cells.remove(&m.name);
+        }
+        for m in moves {
+            self.cells.insert(m.name.clone(), m.to);
+        }
+        Ok(moves.len())
+    }
+
+    /// Plan and apply a distribution in one call.
+    pub fn distribute(
+        &mut self,
+        names: &[&str],
+        axis: DistributeAxis,
+    ) -> Result<usize, LayoutError> {
+        let moves = self.plan_distribute(names, axis)?;
+        self.apply_distribute(&moves)
+    }
+
+    /// Find the first `width`x`height` block of free visible
+    /// cells in column-major origin order. A summed-area
+    /// table over the clamped grid makes each candidate an
+    /// O(1) check, so the whole search is bounded by
+    /// `MAX_GRID_DIM` squared cells however forged the
+    /// stored dimensions or icon cells are; overflow icons
+    /// outside the visible grid do not block placement.
+    pub fn find_free_block(&self, width: u32, height: u32) -> FreeBlockPlan {
+        let (cols, rows) = self.search_dims();
+        let capacity = u64::from(cols).saturating_mul(u64::from(rows));
+        let occupied: BTreeSet<Cell> = self
+            .cells
+            .values()
+            .copied()
+            .filter(|c| c.col < cols && c.row < rows)
+            .collect();
+        let mut plan = FreeBlockPlan {
+            origin: None,
+            width,
+            height,
+            scanned_origins: 0,
+            occupied_cells: occupied.len(),
+            free_cells: capacity.saturating_sub(occupied.len() as u64),
+            refusal: None,
+        };
+        if width == 0 || height == 0 {
+            plan.refusal = Some(FreeBlockRefusal::ZeroSize);
+            return plan;
+        }
+        if width > cols || height > rows {
+            plan.refusal = Some(FreeBlockRefusal::ExceedsGrid);
+            return plan;
+        }
+        // Summed-area table, (cols+1) x (rows+1), indexed
+        // [col][row] with a zero border on the low edges.
+        let stride = rows as usize + 1;
+        let mut table = vec![0u32; (cols as usize + 1) * stride];
+        for col in 0..cols {
+            let mut column_run = 0u32;
+            for row in 0..rows {
+                if occupied.contains(&Cell { col, row }) {
+                    column_run += 1;
+                }
+                table[(col as usize + 1) * stride + row as usize + 1] =
+                    table[col as usize * stride + row as usize + 1] + column_run;
+            }
+        }
+        let block_occupied = |col: u32, row: u32| -> u32 {
+            let (c0, r0) = (col as usize, row as usize);
+            let (c1, r1) = (c0 + width as usize, r0 + height as usize);
+            table[c1 * stride + r1] + table[c0 * stride + r0]
+                - table[c1 * stride + r0]
+                - table[c0 * stride + r1]
+        };
+        for col in 0..=(cols - width) {
+            for row in 0..=(rows - height) {
+                plan.scanned_origins += 1;
+                if block_occupied(col, row) == 0 {
+                    plan.origin = Some(Cell { col, row });
+                    return plan;
+                }
+            }
+        }
+        plan
+    }
+}
+
+#[cfg(test)]
+mod distribute_free_block_tests {
+    use super::*;
+
+    fn meta(name: &str) -> IconMeta {
+        IconMeta {
+            name: name.to_string(),
+            kind_rank: 9,
+            modified_unix: 0,
+            size_bytes: 0,
+        }
+    }
+
+    fn placed(cols: u32, rows: u32, spots: &[(&str, u32, u32)]) -> DesktopLayout {
+        let mut layout = DesktopLayout::new(cols, rows);
+        for (name, col, row) in spots {
+            layout.add(meta(name)).unwrap();
+            layout
+                .move_to(
+                    name,
+                    Cell {
+                        col: *col,
+                        row: *row,
+                    },
+                )
+                .unwrap();
+        }
+        layout
+    }
+
+    #[test]
+    fn distribute_spaces_selection_between_extremes() {
+        let mut layout = placed(10, 4, &[("a", 0, 1), ("b", 1, 1), ("c", 2, 1), ("d", 9, 1)]);
+        let moves = layout
+            .plan_distribute(&["d", "b", "a", "c", "b"], DistributeAxis::Horizontal)
+            .unwrap();
+        // Extremes a/d stay; b and c land on 3 and 6.
+        assert_eq!(moves.len(), 2);
+        assert_eq!(layout.apply_distribute(&moves), Ok(2));
+        assert_eq!(layout.cell_of("b"), Some(Cell { col: 3, row: 1 }));
+        assert_eq!(layout.cell_of("c"), Some(Cell { col: 6, row: 1 }));
+        assert_eq!(layout.cell_of("d"), Some(Cell { col: 9, row: 1 }));
+        // Vertical distribution preserves columns.
+        let mut layout = placed(4, 10, &[("a", 2, 0), ("b", 2, 8), ("c", 2, 9)]);
+        assert_eq!(
+            layout.distribute(&["a", "b", "c"], DistributeAxis::Vertical),
+            Ok(1)
+        );
+        assert_eq!(layout.cell_of("b"), Some(Cell { col: 2, row: 5 }));
+        // Fewer than three icons are already distributed.
+        assert_eq!(
+            layout.plan_distribute(&["a", "c"], DistributeAxis::Vertical),
+            Ok(Vec::new())
+        );
+        assert_eq!(DistributeAxis::Horizontal.token(), "horizontal");
+    }
+
+    #[test]
+    fn distribute_refuses_tight_spans_collisions_and_stale_legs() {
+        // Three icons sharing one column cannot spread
+        // horizontally without stacking.
+        let layout = placed(6, 4, &[("a", 1, 0), ("b", 1, 1), ("c", 1, 2)]);
+        assert_eq!(
+            layout.plan_distribute(&["a", "b", "c"], DistributeAxis::Horizontal),
+            Err(LayoutError::CellOccupied)
+        );
+        // An unselected icon sits where b would land.
+        let layout = placed(10, 4, &[("a", 0, 0), ("b", 1, 0), ("c", 9, 0), ("x", 5, 0)]);
+        assert_eq!(
+            layout.plan_distribute(&["a", "b", "c"], DistributeAxis::Horizontal),
+            Err(LayoutError::CellOccupied)
+        );
+        // Unknown icon and auto-arrange refuse whole.
+        assert_eq!(
+            layout.plan_distribute(&["a", "nope", "c"], DistributeAxis::Horizontal),
+            Err(LayoutError::UnknownIcon)
+        );
+        let mut layout = placed(10, 4, &[("a", 0, 0), ("b", 1, 0), ("c", 9, 0)]);
+        let moves = layout
+            .plan_distribute(&["a", "b", "c"], DistributeAxis::Horizontal)
+            .unwrap();
+        layout.move_to("b", Cell { col: 2, row: 0 }).unwrap();
+        assert_eq!(
+            layout.apply_distribute(&moves),
+            Err(LayoutError::UnknownIcon)
+        );
+        assert_eq!(layout.cell_of("b"), Some(Cell { col: 2, row: 0 }));
+        layout.set_mode(ArrangeMode::AutoArrange);
+        assert_eq!(
+            layout.plan_distribute(&["a", "b", "c"], DistributeAxis::Horizontal),
+            Err(LayoutError::AutoArrangeOwnsPlacement)
+        );
+    }
+
+    #[test]
+    fn free_block_finds_first_fit_and_reports_fragmentation() {
+        // Column 0 full; a 2x2 block first fits at column 1.
+        let layout = placed(4, 3, &[("a", 0, 0), ("b", 0, 1), ("c", 0, 2), ("d", 2, 0)]);
+        let plan = layout.find_free_block(2, 2);
+        assert!(plan.fits());
+        assert_eq!(plan.origin, Some(Cell { col: 1, row: 1 }));
+        assert_eq!(plan.occupied_cells, 4);
+        assert_eq!(plan.free_cells, 8);
+        assert!(plan.summary().contains("column 1, row 1"));
+        // Checkerboard: free cells exist, no 2x2 block does.
+        let layout = placed(2, 2, &[("a", 0, 0), ("b", 1, 1)]);
+        let plan = layout.find_free_block(2, 2);
+        assert!(!plan.fits());
+        assert_eq!(plan.refusal, None);
+        assert_eq!(plan.free_cells, 2);
+        assert!(plan.summary().contains("fragmented"));
+        // Whole-grid block on an empty desktop.
+        let layout = DesktopLayout::new(3, 3);
+        assert_eq!(
+            layout.find_free_block(3, 3).origin,
+            Some(Cell { col: 0, row: 0 })
+        );
+    }
+
+    #[test]
+    fn free_block_refuses_and_bounds_forged_grids() {
+        let mut layout = placed(4, 4, &[("a", 0, 0)]);
+        assert_eq!(
+            layout.find_free_block(0, 2).refusal,
+            Some(FreeBlockRefusal::ZeroSize)
+        );
+        assert_eq!(
+            layout.find_free_block(5, 2).refusal,
+            Some(FreeBlockRefusal::ExceedsGrid)
+        );
+        assert_eq!(
+            layout.find_free_block(u32::MAX, u32::MAX).refusal,
+            Some(FreeBlockRefusal::ExceedsGrid)
+        );
+        // Forged pub dims clamp to MAX_GRID_DIM for the scan.
+        layout.cols = u32::MAX;
+        layout.rows = u32::MAX;
+        let plan = layout.find_free_block(2, 2);
+        assert!(plan.fits());
+        assert!(plan.scanned_origins <= u64::from(MAX_GRID_DIM) * u64::from(MAX_GRID_DIM));
+    }
+}

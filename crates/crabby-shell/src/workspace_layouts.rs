@@ -4014,3 +4014,509 @@ mod layout_search_catalog_tests {
         assert!(digest.truncated);
     }
 }
+
+// ---------------------------------------------------------------- layout overlap / merge planners
+//
+// Additive, non-visual planners over one or two layouts:
+// how much a layout's windows overlap each other, and what
+// merging one layout into another would accept. Pure reads;
+// results carry indices and counts only, never layout names,
+// app ids, or titles. Scans reuse the bounded placement
+// prefix, so forged placement floods stay linear-ish (the
+// pairwise overlap pass is capped by the scan cap).
+
+/// Most placements one overlap/merge scan judges. A valid
+/// layout holds at most [`MAX_PLACEMENTS_PER_LAYOUT`]; the
+/// headroom lets a slightly over-cap stored layout still be
+/// judged whole instead of truncated at the valid limit.
+pub const MAX_LAYOUT_OVERLAP_SCAN: usize = 256;
+
+/// Approximate monitor-relative rectangle for a snap zone,
+/// for overlap/coverage estimation only. Restore geometry
+/// still resolves through `snap_rect`; this mirror exists so
+/// snap and relative placements can be compared in one
+/// space. `Center` is approximated as the middle half.
+fn snap_zone_relative(zone: SnapZone) -> RelativeGeo {
+    let (x, y, w, h) = match zone {
+        SnapZone::LeftHalf => (0, 0, 500, 1000),
+        SnapZone::RightHalf => (500, 0, 500, 1000),
+        SnapZone::TopHalf => (0, 0, 1000, 500),
+        SnapZone::BottomHalf => (0, 500, 1000, 500),
+        SnapZone::TopLeft => (0, 0, 500, 500),
+        SnapZone::TopRight => (500, 0, 500, 500),
+        SnapZone::BottomLeft => (0, 500, 500, 500),
+        SnapZone::BottomRight => (500, 500, 500, 500),
+        SnapZone::LeftThird => (0, 0, 333, 1000),
+        SnapZone::CenterThird => (333, 0, 334, 1000),
+        SnapZone::RightThird => (667, 0, 333, 1000),
+        SnapZone::LeftTwoThirds => (0, 0, 667, 1000),
+        SnapZone::RightTwoThirds => (333, 0, 667, 1000),
+        SnapZone::Center => (250, 250, 500, 500),
+        SnapZone::Maximize => (0, 0, 1000, 1000),
+    };
+    RelativeGeo::new(x, y, w, h)
+}
+
+fn placement_relative(geometry: PlacementGeometry) -> RelativeGeo {
+    match geometry {
+        PlacementGeometry::Relative(r) => RelativeGeo::new(
+            r.x_milli.min(1000),
+            r.y_milli.min(1000),
+            r.w_milli.clamp(1, 1000),
+            r.h_milli.clamp(1, 1000),
+        ),
+        PlacementGeometry::Snap(zone) => snap_zone_relative(zone),
+    }
+}
+
+/// Monitor identity for comparison, without carrying the
+/// name into any result. Named monitors compare by trimmed
+/// lower-case name; the caller has already bounded the
+/// string length before this is built.
+fn monitor_compare_key(monitor: &MonitorRef) -> (u8, usize, String) {
+    match monitor {
+        MonitorRef::Primary => (0, 0, String::new()),
+        MonitorRef::Index(i) => (1, *i, String::new()),
+        MonitorRef::Named(name) => (2, 0, name.trim().to_lowercase()),
+    }
+}
+
+/// How much one layout's windows overlap each other, for
+/// layout-editor warnings ("these windows stack exactly")
+/// and restore previews. Only placements on the same
+/// workspace and monitor can overlap; identical geometry on
+/// different workspaces is the normal case, not a warning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutOverlapDigest {
+    pub placement_count: usize,
+    pub scanned: usize,
+    pub invalid_placements: usize,
+    /// Pairs (same workspace and monitor) whose rectangles
+    /// intersect with positive area.
+    pub overlapping_pairs: usize,
+    /// Pairs whose rectangles are exactly identical.
+    pub identical_pairs: usize,
+    /// Largest single overlap as permille of one monitor
+    /// (1000 = a whole monitor covered twice).
+    pub max_overlap_permille: u32,
+    /// Sum of placement areas in monitor permille; past
+    /// 1000 means stacking, by roughly that much.
+    pub summed_coverage_permille: u64,
+    pub distinct_workspaces: usize,
+    /// (workspace, valid placements) with the most windows;
+    /// ties go to the lowest workspace.
+    pub busiest_workspace: Option<(usize, usize)>,
+    /// Index of the placement that would take focus: the
+    /// focus-flagged valid placement with the highest
+    /// z-order, later index breaking ties, mirroring the
+    /// restore rule that the last flagged placement wins.
+    pub focus_winner_index: Option<usize>,
+    pub focus_flagged: usize,
+    /// (lowest, highest) z-order among valid placements.
+    pub z_span: Option<(i32, i32)>,
+    pub truncated: bool,
+}
+
+impl LayoutOverlapDigest {
+    pub fn summary(&self) -> String {
+        format!(
+            "layout overlap: {} overlapping pair(s), {} identical, coverage {} permille{}",
+            self.overlapping_pairs,
+            self.identical_pairs,
+            self.summed_coverage_permille,
+            if self.truncated { " (truncated)" } else { "" }
+        )
+    }
+}
+
+pub fn layout_overlap_digest(layout: &WorkspaceLayout) -> LayoutOverlapDigest {
+    let mut digest = LayoutOverlapDigest {
+        placement_count: layout.placements.len(),
+        scanned: 0,
+        invalid_placements: 0,
+        overlapping_pairs: 0,
+        identical_pairs: 0,
+        max_overlap_permille: 0,
+        summed_coverage_permille: 0,
+        distinct_workspaces: 0,
+        busiest_workspace: None,
+        focus_winner_index: None,
+        focus_flagged: 0,
+        z_span: None,
+        truncated: layout.placements.len() > MAX_LAYOUT_OVERLAP_SCAN,
+    };
+    // Valid placements reduced to comparison tuples once, so
+    // the pairwise pass never re-reads untrusted strings.
+    struct Judged {
+        workspace: usize,
+        monitor: (u8, usize, String),
+        geo: RelativeGeo,
+    }
+    let mut judged: Vec<Judged> = Vec::new();
+    let mut per_workspace: Vec<(usize, usize)> = Vec::new();
+    let mut focus_best: Option<(i32, usize)> = None;
+    for (index, p) in layout
+        .placements
+        .iter()
+        .take(MAX_LAYOUT_OVERLAP_SCAN)
+        .enumerate()
+    {
+        digest.scanned += 1;
+        if !placement_is_valid(p) {
+            digest.invalid_placements = digest.invalid_placements.saturating_add(1);
+            continue;
+        }
+        let geo = placement_relative(p.geometry);
+        digest.summed_coverage_permille = digest
+            .summed_coverage_permille
+            .saturating_add((u64::from(geo.w_milli).saturating_mul(u64::from(geo.h_milli))) / 1000);
+        match per_workspace.iter_mut().find(|(ws, _)| *ws == p.workspace) {
+            Some((_, count)) => *count += 1,
+            None => per_workspace.push((p.workspace, 1)),
+        }
+        if p.focus_after_restore {
+            digest.focus_flagged = digest.focus_flagged.saturating_add(1);
+            let candidate = (p.z_order, index);
+            if focus_best.is_none_or(|best| candidate > best) {
+                focus_best = Some(candidate);
+            }
+        }
+        digest.z_span = Some(match digest.z_span {
+            None => (p.z_order, p.z_order),
+            Some((lo, hi)) => (lo.min(p.z_order), hi.max(p.z_order)),
+        });
+        judged.push(Judged {
+            workspace: p.workspace,
+            monitor: monitor_compare_key(&p.monitor),
+            geo,
+        });
+    }
+    digest.distinct_workspaces = per_workspace.len();
+    digest.busiest_workspace = per_workspace
+        .into_iter()
+        .max_by_key(|(ws, count)| (*count, std::cmp::Reverse(*ws)));
+    digest.focus_winner_index = focus_best.map(|(_, index)| index);
+    for (i, a) in judged.iter().enumerate() {
+        for b in &judged[i + 1..] {
+            if a.workspace != b.workspace || a.monitor != b.monitor {
+                continue;
+            }
+            if a.geo == b.geo {
+                digest.identical_pairs = digest.identical_pairs.saturating_add(1);
+            }
+            let overlap_w = (a.geo.x_milli + a.geo.w_milli)
+                .min(b.geo.x_milli + b.geo.w_milli)
+                .saturating_sub(a.geo.x_milli.max(b.geo.x_milli));
+            let overlap_h = (a.geo.y_milli + a.geo.h_milli)
+                .min(b.geo.y_milli + b.geo.h_milli)
+                .saturating_sub(a.geo.y_milli.max(b.geo.y_milli));
+            if overlap_w > 0 && overlap_h > 0 {
+                digest.overlapping_pairs = digest.overlapping_pairs.saturating_add(1);
+                let permille =
+                    (u64::from(overlap_w).saturating_mul(u64::from(overlap_h)) / 1000) as u32;
+                digest.max_overlap_permille = digest.max_overlap_permille.max(permille);
+            }
+        }
+    }
+    digest
+}
+
+/// What merging `incoming` into `base` would do, by index:
+/// which incoming placements to append, which are duplicates
+/// of a window slot the merged layout already has, which are
+/// invalid, and which overflow the placement cap. The host
+/// applies the plan; nothing here mutates either layout, and
+/// no name/app/title text is carried in the result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutMergePlan {
+    pub base_id: u64,
+    pub incoming_id: u64,
+    /// Valid base placements already occupying slots.
+    pub base_placements: usize,
+    pub accepted_indices: Vec<usize>,
+    pub duplicate_indices: Vec<usize>,
+    pub invalid_indices: Vec<usize>,
+    pub overflow_indices: Vec<usize>,
+    /// Both layouts bind the same hotkey; the merged layout
+    /// keeps the base binding.
+    pub hotkey_conflict: bool,
+    /// Accepted placements whose focus flag the host must
+    /// clear because a focus winner already exists (in the
+    /// base, or earlier among the accepted).
+    pub focus_flags_to_clear: usize,
+    pub resulting_placements: usize,
+    pub truncated: bool,
+    /// A zero placement cap refuses the merge whole.
+    pub refused: bool,
+}
+
+impl LayoutMergePlan {
+    pub fn summary(&self) -> String {
+        if self.refused {
+            return "layout merge refused".to_string();
+        }
+        format!(
+            "layout merge: accept {}, duplicate {}, invalid {}, overflow {}{}",
+            self.accepted_indices.len(),
+            self.duplicate_indices.len(),
+            self.invalid_indices.len(),
+            self.overflow_indices.len(),
+            if self.truncated { " (truncated)" } else { "" }
+        )
+    }
+}
+
+/// Slot identity for merge de-duplication: same app, same
+/// workspace and monitor, and same title filter (two windows
+/// of one app told apart by title are distinct slots; the
+/// same slot twice is a duplicate restore would fight over).
+fn placement_slot_key(p: &Placement) -> Option<(String, usize, (u8, usize, String), String)> {
+    let app = layout_app_key(&p.app_id)?;
+    let title = match &p.title_contains {
+        None => String::new(),
+        Some(t) => t.trim().to_lowercase(),
+    };
+    Some((app, p.workspace, monitor_compare_key(&p.monitor), title))
+}
+
+pub fn plan_layout_merge(
+    base: &WorkspaceLayout,
+    incoming: &WorkspaceLayout,
+    max_placements: usize,
+) -> LayoutMergePlan {
+    let cap = max_placements.min(MAX_PLACEMENTS_PER_LAYOUT);
+    let mut plan = LayoutMergePlan {
+        base_id: base.id,
+        incoming_id: incoming.id,
+        base_placements: 0,
+        accepted_indices: Vec::new(),
+        duplicate_indices: Vec::new(),
+        invalid_indices: Vec::new(),
+        overflow_indices: Vec::new(),
+        hotkey_conflict: false,
+        focus_flags_to_clear: 0,
+        resulting_placements: 0,
+        truncated: base.placements.len() > MAX_LAYOUT_OVERLAP_SCAN
+            || incoming.placements.len() > MAX_LAYOUT_OVERLAP_SCAN,
+        refused: cap == 0,
+    };
+    if plan.refused {
+        return plan;
+    }
+    // Hotkeys compare only when both keys are short enough
+    // that canonicalising them stays trivially bounded; a
+    // forged overlong key is not a binding anyone can press.
+    if let (Some(a), Some(b)) = (&base.hotkey, &incoming.hotkey) {
+        plan.hotkey_conflict = a.key.len() <= 32
+            && b.key.len() <= 32
+            && a.modifiers == b.modifiers
+            && a.key.eq_ignore_ascii_case(&b.key);
+    }
+    let mut slots: BTreeSet<(String, usize, (u8, usize, String), String)> = BTreeSet::new();
+    let mut focus_taken = false;
+    for p in base.placements.iter().take(MAX_LAYOUT_OVERLAP_SCAN) {
+        if !placement_is_valid(p) {
+            continue;
+        }
+        plan.base_placements = plan.base_placements.saturating_add(1);
+        if let Some(key) = placement_slot_key(p) {
+            slots.insert(key);
+        }
+        focus_taken |= p.focus_after_restore;
+    }
+    plan.resulting_placements = plan.base_placements;
+    for (index, p) in incoming
+        .placements
+        .iter()
+        .take(MAX_LAYOUT_OVERLAP_SCAN)
+        .enumerate()
+    {
+        if !placement_is_valid(p) {
+            plan.invalid_indices.push(index);
+            continue;
+        }
+        let Some(key) = placement_slot_key(p) else {
+            plan.invalid_indices.push(index);
+            continue;
+        };
+        if slots.contains(&key) {
+            plan.duplicate_indices.push(index);
+            continue;
+        }
+        if plan.resulting_placements >= cap {
+            plan.overflow_indices.push(index);
+            continue;
+        }
+        slots.insert(key);
+        plan.accepted_indices.push(index);
+        plan.resulting_placements = plan.resulting_placements.saturating_add(1);
+        if p.focus_after_restore {
+            if focus_taken {
+                plan.focus_flags_to_clear = plan.focus_flags_to_clear.saturating_add(1);
+            } else {
+                focus_taken = true;
+            }
+        }
+    }
+    plan
+}
+
+#[cfg(test)]
+mod layout_overlap_merge_tests {
+    use super::*;
+
+    fn placement(app: &str, workspace: usize, geo: PlacementGeometry) -> Placement {
+        Placement::new(app, workspace, geo)
+    }
+
+    fn rel(x: u32, y: u32, w: u32, h: u32) -> PlacementGeometry {
+        PlacementGeometry::Relative(RelativeGeo::new(x, y, w, h))
+    }
+
+    fn layout(id: u64, placements: Vec<Placement>) -> WorkspaceLayout {
+        WorkspaceLayout {
+            id,
+            name: format!("Layout {id}"),
+            description: String::new(),
+            placements,
+            hotkey: None,
+            created_unix: 0,
+            modified_unix: 0,
+            last_restored_unix: None,
+            restore_count: 0,
+        }
+    }
+
+    #[test]
+    fn overlap_counts_same_workspace_and_monitor_only() {
+        let mut focus_low = placement("code", 0, rel(0, 0, 500, 1000));
+        focus_low.focus_after_restore = true;
+        focus_low.z_order = 1;
+        let mut focus_high = placement("term", 0, rel(250, 0, 500, 1000));
+        focus_high.focus_after_restore = true;
+        focus_high.z_order = 5;
+        let subject = layout(
+            1,
+            vec![
+                focus_low,
+                focus_high,
+                // Identical to the first, but another
+                // workspace: not an overlap.
+                placement("browser", 1, rel(0, 0, 500, 1000)),
+                // Snap left-half exactly covers the first.
+                placement("files", 0, PlacementGeometry::Snap(SnapZone::LeftHalf)),
+            ],
+        );
+        let digest = layout_overlap_digest(&subject);
+        assert_eq!(digest.scanned, 4);
+        assert_eq!(digest.invalid_placements, 0);
+        // Pairs on workspace 0: code/term, code/files,
+        // term/files all intersect.
+        assert_eq!(digest.overlapping_pairs, 3);
+        assert_eq!(digest.identical_pairs, 1);
+        assert_eq!(digest.max_overlap_permille, 500);
+        assert_eq!(digest.summed_coverage_permille, 2000);
+        assert_eq!(digest.distinct_workspaces, 2);
+        assert_eq!(digest.busiest_workspace, Some((0, 3)));
+        assert_eq!(digest.focus_winner_index, Some(1));
+        assert_eq!(digest.focus_flagged, 2);
+        assert_eq!(digest.z_span, Some((0, 5)));
+        assert!(digest.summary().contains("3 overlapping pair(s)"));
+        // Empty layout judges clean.
+        let digest = layout_overlap_digest(&layout(2, Vec::new()));
+        assert_eq!(digest.overlapping_pairs, 0);
+        assert_eq!(digest.busiest_workspace, None);
+        assert_eq!(digest.focus_winner_index, None);
+    }
+
+    #[test]
+    fn overlap_bounds_forged_and_flooded_layouts() {
+        let mut bad = placement("code", 0, rel(0, 0, 500, 1000));
+        bad.workspace = usize::MAX;
+        let mut placements = vec![bad];
+        placements.extend((0..600).map(|_| placement("app", 0, rel(0, 0, 100, 100))));
+        let digest = layout_overlap_digest(&layout(3, placements));
+        assert_eq!(digest.scanned, MAX_LAYOUT_OVERLAP_SCAN);
+        assert!(digest.truncated);
+        assert_eq!(digest.invalid_placements, 1);
+        // Every valid pair overlaps identically.
+        let valid = MAX_LAYOUT_OVERLAP_SCAN - 1;
+        assert_eq!(digest.identical_pairs, valid * (valid - 1) / 2);
+    }
+
+    #[test]
+    fn merge_accepts_new_slots_and_reports_the_rest() {
+        let mut base_focus = placement("code", 0, rel(0, 0, 500, 1000));
+        base_focus.focus_after_restore = true;
+        let mut base = layout(1, vec![base_focus]);
+        base.hotkey = Hotkey::parse("Ctrl+Alt+1").ok();
+        let mut dupe = placement("CODE", 0, rel(500, 0, 500, 1000));
+        dupe.title_contains = None;
+        let mut titled = placement("code", 0, rel(500, 0, 500, 1000));
+        titled.title_contains = Some("notes".into());
+        let mut new_focus = placement("term", 0, rel(0, 500, 500, 500));
+        new_focus.focus_after_restore = true;
+        let mut invalid = placement("browser", 0, rel(0, 0, 500, 500));
+        invalid.workspace = 999;
+        let mut incoming = layout(
+            2,
+            vec![
+                dupe,
+                titled,
+                new_focus,
+                invalid,
+                placement("files", 1, rel(0, 0, 500, 500)),
+            ],
+        );
+        incoming.hotkey = Hotkey::parse("alt+ctrl+1").ok();
+        // Cap of 3: base(1) + titled + term fit, files overflows.
+        let plan = plan_layout_merge(&base, &incoming, 3);
+        assert!(!plan.refused);
+        assert_eq!(plan.base_placements, 1);
+        assert_eq!(plan.accepted_indices, vec![1, 2]);
+        assert_eq!(plan.duplicate_indices, vec![0]);
+        assert_eq!(plan.invalid_indices, vec![3]);
+        assert_eq!(plan.overflow_indices, vec![4]);
+        assert!(plan.hotkey_conflict);
+        assert_eq!(plan.focus_flags_to_clear, 1);
+        assert_eq!(plan.resulting_placements, 3);
+        assert!(plan.summary().contains("accept 2"));
+        // No app or layout text rides along in the plan.
+        assert!(!format!("{plan:?}").contains("code"));
+        // Zero cap refuses whole; an oversize cap clamps.
+        assert!(plan_layout_merge(&base, &incoming, 0).refused);
+        let plan = plan_layout_merge(&base, &incoming, usize::MAX);
+        assert_eq!(plan.accepted_indices, vec![1, 2, 4]);
+    }
+
+    #[test]
+    fn merge_bounds_floods_and_forged_hotkeys() {
+        let base = layout(1, Vec::new());
+        let incoming = layout(
+            2,
+            (0..600)
+                .map(|i| placement(&format!("app{i}"), 0, rel(0, 0, 100, 100)))
+                .collect(),
+        );
+        let plan = plan_layout_merge(&base, &incoming, MAX_PLACEMENTS_PER_LAYOUT);
+        assert!(plan.truncated);
+        assert_eq!(plan.accepted_indices.len(), MAX_PLACEMENTS_PER_LAYOUT);
+        assert_eq!(
+            plan.overflow_indices.len(),
+            MAX_LAYOUT_OVERLAP_SCAN - MAX_PLACEMENTS_PER_LAYOUT
+        );
+        // A forged overlong hotkey key never conflicts.
+        let mut a = layout(3, Vec::new());
+        let mut b = layout(4, Vec::new());
+        let forged = Hotkey {
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            key: "x".repeat(10_000),
+        };
+        a.hotkey = Some(forged.clone());
+        b.hotkey = Some(forged);
+        assert!(!plan_layout_merge(&a, &b, 8).hotkey_conflict);
+    }
+}

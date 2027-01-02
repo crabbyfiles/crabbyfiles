@@ -12,6 +12,31 @@ item above each leg stays unchecked verbatim: its real-host
 (real Windows/macOS/hardware/session/LAN/screen-reader) remainder
 is still owed and is not claimed by the leg.
 
+## Explorer WebP/GIF tag editing (2027-01-01)
+
+Owner: chief lane (Explorer). Offline unit tests cover the
+core WebP/GIF tag editors (round-trip edit/read/strip,
+simple-to-extended WebP conversion, animated WebP/GIF,
+byte-exact unknown chunks/blocks, truncation/mutation
+sweeps). Still owed on real files/hosts:
+
+- [ ] Real-encoder corpus: libwebp `cwebp`/`webpinfo`,
+      ImageMagick and ExifTool-written WebP (simple,
+      lossless-with-alpha, animated, EXIF/XMP/ICC) and GIF
+      (animated, comment, XMP, ICC) files read, edited and
+      stripped, then re-opened in the encoder/viewer that
+      wrote them.
+- [ ] Windows Explorer Details pane: Title/Artist/Year/
+      Comment set in Crabby on WebP and GIF show in
+      Explorer (and vice versa), including a simple WebP
+      converted to extended form.
+- [ ] macOS Finder / Preview: edited WebP and GIF open,
+      animation intact, metadata shown where Finder
+      surfaces it.
+- [ ] Live UI: Properties dialog tag edit + remove-
+      properties strip on WebP/GIF in Light/Dark/Glass,
+      batch edit over a mixed selection.
+
 ## Explorer Send-to (2026-12-31)
 
 Owner: chief lane (Explorer). Offline unit tests cover the core planner/executor (copy,
@@ -163,6 +188,18 @@ the workflows are currently disabled (last runs 2026-12-26).
       numeric displays, Paint colour conversion) in Light, Dark,
       and Glass, since unit equivalence does not prove the
       rendered result is unchanged.
+  - [x] Headless leg: Clock, Calculator and Paint re-rendered
+        from current main `b29015486` in Light, Dark and Glass
+        (9 PNGs, 1280x820, palette-quantized; the 9 gallery
+        assets refreshed in this bundle) and visually read —
+        Clock 5:05:30 PM world-clock rows, Calculator 7,924
+        with history 36 / 1 / 1,414.21356237 / 840, Paint
+        colour #f06423 swatches and layers intact in all
+        three themes (2027-01-02 visual-QA/gate refresh).
+        Remainder above stays unchecked (suite-ui chrome
+        end_card delegates #2545, #2547, #2548, #2550, #2552
+        and #2553, and the remaining dedup surfaces, still
+        owed a visual spot-check).
 - [ ] Agent catalog count reconciliation: `CATALOG_PIN` in
       `crates/crabby-agent/src/apps.rs` is 1318 (1305 measured
       2026-12-26, then +1 `files.send_to`, +8 notes
@@ -335,6 +372,21 @@ is not lost while they wait.
       a WAV file's Details fields and comments-only strip, on
       Linux VM and real Windows/macOS hardware.
 
+## Explorer ASF/WMA/WMV tag editing owed (2027-01-02, chief lane)
+- [ ] Real producer corpus: Windows Media Player/Encoder
+      WMA/WMV files (WM/Picture cover art, Metadata Library
+      records, markers/script commands, padding shapes),
+      ffmpeg ASF-muxer files (lowercase attribute names),
+      and DRM-protected/signed ASF samples (must refuse
+      rewrites untouched); edit/strip all eight Details
+      fields, verify playback/seeking and tag round-trip in
+      Windows Explorer, ffprobe/VLC and an independent
+      reader (exiftool), media packet bytes unchanged.
+- [ ] Live Properties dialog proof (Light/Dark/Glass)
+      editing a WMA file's and a WMV file's Details fields
+      and comments-only/all-tags strip, on Linux VM and
+      real Windows/macOS hardware.
+
 ## Explorer TIFF + SVG tag editing owed (2027-01-02, chief lane)
 - [ ] Real producer corpus: scanner/camera/Photoshop TIFF
       files (multi-page, tiled, JPEG-compressed strips,
@@ -366,6 +418,25 @@ is not lost while they wait.
       unchanged, idx1 still lands on frame chunks.
 - [ ] Live Properties dialog proof (Light/Dark/Glass)
       editing an AIFF file's and an AVI file's Details
+      fields and comments-only/all-tags strip, on Linux VM
+      and real Windows/macOS hardware.
+
+## Explorer OOXML/ODF/EPUB core-properties editing owed (2027-01-01, chief lane)
+- [ ] Real producer corpus: Word/Excel/PowerPoint
+      docx/xlsx/pptx (incl. custom.xml properties, app.xml
+      Company/Manager, data-descriptor and ZIP64 packages —
+      ZIP64 must refuse rewrites untouched), LibreOffice
+      odt/ods/odp (incl. user-defined meta fields, stored
+      mimetype first), Calibre/Sigil/Apple Books EPUB
+      (incl. multiple creators/subjects, calibre meta,
+      multi-rendition packages must refuse rewrites
+      untouched); edit/strip Title/Artist/Year/Genre/
+      Comment, verify the documents still open in
+      Word/LibreOffice/Calibre and tag round-trip in
+      Windows Explorer/macOS Finder, untouched parts
+      byte-identical.
+- [ ] Live Properties dialog proof (Light/Dark/Glass)
+      editing a docx file's and an EPUB file's Details
       fields and comments-only/all-tags strip, on Linux VM
       and real Windows/macOS hardware.
 

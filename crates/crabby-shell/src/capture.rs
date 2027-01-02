@@ -2130,3 +2130,466 @@ mod capture_geometry_retention_tests {
         assert_eq!(plan_capture_retention(&[], 60, 10, 10).scanned, 0);
     }
 }
+
+// ------------------------------------------------------------------
+// Capture region selection and multi-display stitch planning
+// ------------------------------------------------------------------
+
+/// Most displays one stitch plan joins. Real desks sit far
+/// below this; the cap keeps the pairwise overlap pass at
+/// 120 pairs however forged the display list is.
+pub const MAX_CAPTURE_DISPLAYS: usize = 16;
+
+/// Why a region selection refuses, decided before any crop
+/// buffer is sized from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureRegionRefusal {
+    /// A zero frame axis has nothing to select from.
+    ZeroFrame,
+    /// A frame axis past [`MAX_CAPTURE_DIMENSION`].
+    FrameTooLarge,
+    /// The frame pixel total past [`MAX_CAPTURE_PIXELS`].
+    PixelBudgetExceeded,
+    /// The minimum selection cannot fit inside the frame.
+    MinimumExceedsFrame,
+}
+
+/// A drag selection resolved against its frame: the exact
+/// crop rectangle for [`crop_pixels`], plus how the raw
+/// drag was normalised so the overlay can explain itself
+/// (flipped drag direction, clamping at a frame edge, or
+/// expansion up to the minimum selectable size).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureRegionPlan {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: u64,
+    pub frame_pixels: u64,
+    /// Selection share of the frame in permille (0..=1000).
+    pub coverage_permille: u32,
+    /// The drag ran right-to-left / bottom-to-top.
+    pub flipped_x: bool,
+    pub flipped_y: bool,
+    /// An endpoint lay outside the frame and was pulled in.
+    pub clamped: bool,
+    /// The drag was smaller than the minimum on some axis
+    /// and the rectangle grew (shifting inside the frame
+    /// when it sat against the far edge).
+    pub expanded_to_minimum: bool,
+    pub refusal: Option<CaptureRegionRefusal>,
+}
+
+impl CaptureRegionPlan {
+    pub fn is_runnable(&self) -> bool {
+        self.refusal.is_none()
+    }
+
+    /// One-line, path-free summary for a log or toast.
+    pub fn summary(&self) -> String {
+        match self.refusal {
+            Some(_) => "capture region refused".to_string(),
+            None => format!(
+                "capture region {}x{} at {},{} ({} permille of frame)",
+                self.width, self.height, self.x, self.y, self.coverage_permille
+            ),
+        }
+    }
+}
+
+/// Resolve a screenshot-overlay drag (`anchor` to `current`,
+/// in frame coordinates, either direction, possibly outside
+/// the frame) into a crop rectangle inside a
+/// `frame_width`x`frame_height` frame.
+///
+/// Endpoints are edge coordinates: dragging from x=10 to
+/// x=110 selects 100 pixels. A zero-length drag is not an
+/// error; it expands to the minimum size (itself at least
+/// 1x1) so a click still yields a capturable region, unless
+/// that minimum cannot fit the frame at all. All arithmetic
+/// is `i64`/`u64` saturating or cap-checked first, so forged
+/// endpoints at the `i32` extremes clamp instead of wrapping
+/// into the frame.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_capture_region(
+    frame_width: u32,
+    frame_height: u32,
+    anchor_x: i32,
+    anchor_y: i32,
+    current_x: i32,
+    current_y: i32,
+    min_width: u32,
+    min_height: u32,
+) -> CaptureRegionPlan {
+    let frame_pixels = u64::from(frame_width)
+        .saturating_mul(u64::from(frame_height))
+        .min(MAX_CAPTURE_PIXELS.saturating_add(1));
+    let refused = |refusal| CaptureRegionPlan {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        pixels: 0,
+        frame_pixels,
+        coverage_permille: 0,
+        flipped_x: current_x < anchor_x,
+        flipped_y: current_y < anchor_y,
+        clamped: false,
+        expanded_to_minimum: false,
+        refusal: Some(refusal),
+    };
+    if frame_width == 0 || frame_height == 0 {
+        return refused(CaptureRegionRefusal::ZeroFrame);
+    }
+    if frame_width > MAX_CAPTURE_DIMENSION || frame_height > MAX_CAPTURE_DIMENSION {
+        return refused(CaptureRegionRefusal::FrameTooLarge);
+    }
+    if frame_pixels > MAX_CAPTURE_PIXELS {
+        return refused(CaptureRegionRefusal::PixelBudgetExceeded);
+    }
+    let min_w = min_width.max(1);
+    let min_h = min_height.max(1);
+    if min_w > frame_width || min_h > frame_height {
+        return refused(CaptureRegionRefusal::MinimumExceedsFrame);
+    }
+    // One axis: normalise direction, clamp both edge
+    // coordinates into [0, frame], then grow to the minimum,
+    // shifting back inside when growth would leave the frame.
+    let axis = |a: i32, b: i32, frame: u32, min: u32| -> (u32, u32, bool, bool) {
+        let (lo, hi) = (i64::from(a.min(b)), i64::from(a.max(b)));
+        let frame_i = i64::from(frame);
+        let clamped = lo < 0 || hi > frame_i;
+        let mut start = lo.clamp(0, frame_i);
+        let mut end = hi.clamp(0, frame_i);
+        let mut expanded = false;
+        if end - start < i64::from(min) {
+            expanded = true;
+            end = start + i64::from(min);
+            if end > frame_i {
+                end = frame_i;
+                start = end - i64::from(min);
+            }
+        }
+        (start as u32, (end - start) as u32, clamped, expanded)
+    };
+    let (x, width, clamped_x, expanded_x) = axis(anchor_x, current_x, frame_width, min_w);
+    let (y, height, clamped_y, expanded_y) = axis(anchor_y, current_y, frame_height, min_h);
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    CaptureRegionPlan {
+        x,
+        y,
+        width,
+        height,
+        pixels,
+        frame_pixels,
+        coverage_permille: if frame_pixels == 0 {
+            0
+        } else {
+            ((pixels.saturating_mul(1000)) / frame_pixels).min(1000) as u32
+        },
+        flipped_x: current_x < anchor_x,
+        flipped_y: current_y < anchor_y,
+        clamped: clamped_x || clamped_y,
+        expanded_to_minimum: expanded_x || expanded_y,
+        refusal: None,
+    }
+}
+
+/// One display's rectangle in virtual-desktop coordinates,
+/// as a stitch plan sees it. Origins may be negative (a
+/// display left of or above the primary).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureDisplayRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Where one display lands on the stitched canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureStitchPlacement {
+    /// Index into the caller's display slice.
+    pub index: usize,
+    pub offset_x: u32,
+    pub offset_y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Why a stitch plan refuses, before a canvas is allocated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureStitchRefusal {
+    /// No displays to stitch.
+    Empty,
+    /// More than [`MAX_CAPTURE_DISPLAYS`] displays.
+    TooManyDisplays,
+    /// A display with a zero axis.
+    ZeroDimension,
+    /// A display axis past [`MAX_CAPTURE_DIMENSION`].
+    DimensionTooLarge,
+    /// The joined canvas axis past [`MAX_CAPTURE_DIMENSION`]
+    /// (displays too far apart, or forged origins).
+    CanvasTooLarge,
+    /// The canvas pixel total past [`MAX_CAPTURE_PIXELS`].
+    PixelBudgetExceeded,
+}
+
+/// A multi-display capture joined onto one canvas: canvas
+/// size, each display's offset, and how much of the canvas
+/// is overlap or empty gap, so the caller can size the
+/// buffer and decide whether mirrored/overlapping displays
+/// should be captured once instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureStitchPlan {
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub canvas_pixels: u64,
+    /// Sum of the displays' own pixels (overlap counted
+    /// once per covering display).
+    pub summed_pixels: u64,
+    /// Pairwise overlap area; a region covered by three
+    /// displays contributes to each pair, so this can exceed
+    /// the truly duplicated area. It is a warning signal,
+    /// not an exact union complement.
+    pub pairwise_overlap_pixels: u64,
+    pub overlap_pairs: usize,
+    /// Canvas pixels no display covers, estimated as canvas
+    /// minus (summed minus pairwise overlap); exact when no
+    /// point is covered more than twice.
+    pub estimated_gap_pixels: u64,
+    pub placements: Vec<CaptureStitchPlacement>,
+    pub refusal: Option<CaptureStitchRefusal>,
+}
+
+impl CaptureStitchPlan {
+    pub fn is_runnable(&self) -> bool {
+        self.refusal.is_none()
+    }
+
+    pub fn summary(&self) -> String {
+        match self.refusal {
+            Some(_) => "capture stitch refused".to_string(),
+            None => format!(
+                "capture stitch {} display(s) onto {}x{} canvas, {} overlapping pair(s)",
+                self.placements.len(),
+                self.canvas_width,
+                self.canvas_height,
+                self.overlap_pairs
+            ),
+        }
+    }
+}
+
+/// Plan stitching `displays` onto one canvas whose origin is
+/// the displays' bounding-box corner. Fail-closed: forged
+/// dimensions and far-apart origins are refused by cap
+/// checks in `i64` before any canvas size is handed back,
+/// and the display cap bounds the overlap pass.
+pub fn plan_capture_stitch(displays: &[CaptureDisplayRect]) -> CaptureStitchPlan {
+    let refused = |refusal| CaptureStitchPlan {
+        canvas_width: 0,
+        canvas_height: 0,
+        canvas_pixels: 0,
+        summed_pixels: 0,
+        pairwise_overlap_pixels: 0,
+        overlap_pairs: 0,
+        estimated_gap_pixels: 0,
+        placements: Vec::new(),
+        refusal: Some(refusal),
+    };
+    if displays.is_empty() {
+        return refused(CaptureStitchRefusal::Empty);
+    }
+    if displays.len() > MAX_CAPTURE_DISPLAYS {
+        return refused(CaptureStitchRefusal::TooManyDisplays);
+    }
+    for d in displays {
+        if d.width == 0 || d.height == 0 {
+            return refused(CaptureStitchRefusal::ZeroDimension);
+        }
+        if d.width > MAX_CAPTURE_DIMENSION || d.height > MAX_CAPTURE_DIMENSION {
+            return refused(CaptureStitchRefusal::DimensionTooLarge);
+        }
+    }
+    let left = displays.iter().map(|d| i64::from(d.x)).min().unwrap_or(0);
+    let top = displays.iter().map(|d| i64::from(d.y)).min().unwrap_or(0);
+    let right = displays
+        .iter()
+        .map(|d| i64::from(d.x) + i64::from(d.width))
+        .max()
+        .unwrap_or(0);
+    let bottom = displays
+        .iter()
+        .map(|d| i64::from(d.y) + i64::from(d.height))
+        .max()
+        .unwrap_or(0);
+    let canvas_w = right - left;
+    let canvas_h = bottom - top;
+    if canvas_w > i64::from(MAX_CAPTURE_DIMENSION) || canvas_h > i64::from(MAX_CAPTURE_DIMENSION) {
+        return refused(CaptureStitchRefusal::CanvasTooLarge);
+    }
+    let canvas_pixels = (canvas_w as u64).saturating_mul(canvas_h as u64);
+    if canvas_pixels > MAX_CAPTURE_PIXELS {
+        return refused(CaptureStitchRefusal::PixelBudgetExceeded);
+    }
+    let summed_pixels = displays.iter().fold(0u64, |acc, d| {
+        acc.saturating_add(u64::from(d.width).saturating_mul(u64::from(d.height)))
+    });
+    let mut pairwise_overlap_pixels = 0u64;
+    let mut overlap_pairs = 0usize;
+    for (i, a) in displays.iter().enumerate() {
+        for b in &displays[i + 1..] {
+            let overlap_w = (i64::from(a.x) + i64::from(a.width))
+                .min(i64::from(b.x) + i64::from(b.width))
+                - i64::from(a.x).max(i64::from(b.x));
+            let overlap_h = (i64::from(a.y) + i64::from(a.height))
+                .min(i64::from(b.y) + i64::from(b.height))
+                - i64::from(a.y).max(i64::from(b.y));
+            if overlap_w > 0 && overlap_h > 0 {
+                overlap_pairs += 1;
+                pairwise_overlap_pixels = pairwise_overlap_pixels
+                    .saturating_add((overlap_w as u64).saturating_mul(overlap_h as u64));
+            }
+        }
+    }
+    let covered_estimate = summed_pixels.saturating_sub(pairwise_overlap_pixels);
+    CaptureStitchPlan {
+        canvas_width: canvas_w as u32,
+        canvas_height: canvas_h as u32,
+        canvas_pixels,
+        summed_pixels,
+        pairwise_overlap_pixels,
+        overlap_pairs,
+        estimated_gap_pixels: canvas_pixels.saturating_sub(covered_estimate),
+        placements: displays
+            .iter()
+            .enumerate()
+            .map(|(index, d)| CaptureStitchPlacement {
+                index,
+                offset_x: (i64::from(d.x) - left) as u32,
+                offset_y: (i64::from(d.y) - top) as u32,
+                width: d.width,
+                height: d.height,
+            })
+            .collect(),
+        refusal: None,
+    }
+}
+
+#[cfg(test)]
+mod capture_region_stitch_tests {
+    use super::*;
+
+    #[test]
+    fn region_normalises_flips_clamps_and_expands() {
+        let plan = plan_capture_region(1920, 1080, 100, 50, 500, 350, 8, 8);
+        assert!(plan.is_runnable());
+        assert_eq!(
+            (plan.x, plan.y, plan.width, plan.height),
+            (100, 50, 400, 300)
+        );
+        assert!(!plan.flipped_x && !plan.clamped && !plan.expanded_to_minimum);
+        assert_eq!(plan.pixels, 120_000);
+        // Dragging up-left past the corner clamps to the frame.
+        let plan = plan_capture_region(1920, 1080, 300, 200, -50, -20, 8, 8);
+        assert_eq!((plan.x, plan.y, plan.width, plan.height), (0, 0, 300, 200));
+        assert!(plan.flipped_x && plan.flipped_y && plan.clamped);
+        // A click (zero drag) at the far edge expands to the
+        // minimum, shifting back inside the frame.
+        let plan = plan_capture_region(100, 80, 100, 80, 100, 80, 16, 12);
+        assert_eq!((plan.x, plan.y, plan.width, plan.height), (84, 68, 16, 12));
+        assert!(plan.expanded_to_minimum);
+        assert!(plan.summary().contains("16x12"));
+    }
+
+    #[test]
+    fn region_refuses_forged_frames_and_minimums() {
+        assert_eq!(
+            plan_capture_region(0, 10, 0, 0, 5, 5, 1, 1).refusal,
+            Some(CaptureRegionRefusal::ZeroFrame)
+        );
+        assert_eq!(
+            plan_capture_region(u32::MAX, 10, 0, 0, 5, 5, 1, 1).refusal,
+            Some(CaptureRegionRefusal::FrameTooLarge)
+        );
+        // Within the axis cap but past the pixel budget.
+        assert_eq!(
+            plan_capture_region(32_768, 32_768, 0, 0, 5, 5, 1, 1).refusal,
+            Some(CaptureRegionRefusal::PixelBudgetExceeded)
+        );
+        assert_eq!(
+            plan_capture_region(100, 100, 0, 0, 5, 5, 101, 1).refusal,
+            Some(CaptureRegionRefusal::MinimumExceedsFrame)
+        );
+        // Hostile endpoints clamp; they never wrap inside.
+        let plan = plan_capture_region(100, 100, i32::MIN, i32::MIN, i32::MAX, i32::MAX, 1, 1);
+        assert!(plan.is_runnable());
+        assert_eq!((plan.x, plan.y, plan.width, plan.height), (0, 0, 100, 100));
+        assert_eq!(plan.coverage_permille, 1000);
+    }
+
+    fn rect(x: i32, y: i32, width: u32, height: u32) -> CaptureDisplayRect {
+        CaptureDisplayRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn stitch_joins_side_by_side_and_reports_gaps() {
+        // Secondary display left of the primary, shorter:
+        // the canvas has an empty strip under it.
+        let plan = plan_capture_stitch(&[rect(0, 0, 1920, 1080), rect(-1280, 0, 1280, 720)]);
+        assert!(plan.is_runnable());
+        assert_eq!((plan.canvas_width, plan.canvas_height), (3200, 1080));
+        assert_eq!(plan.placements[0].offset_x, 1280);
+        assert_eq!(plan.placements[1].offset_x, 0);
+        assert_eq!(plan.overlap_pairs, 0);
+        assert_eq!(plan.estimated_gap_pixels, 1280 * 360);
+        // Mirrored displays overlap fully.
+        let plan = plan_capture_stitch(&[rect(0, 0, 800, 600), rect(0, 0, 800, 600)]);
+        assert_eq!(plan.overlap_pairs, 1);
+        assert_eq!(plan.pairwise_overlap_pixels, 480_000);
+        assert_eq!(plan.estimated_gap_pixels, 0);
+        assert!(plan.summary().contains("2 display(s)"));
+    }
+
+    #[test]
+    fn stitch_refuses_empty_floods_and_forged_geometry() {
+        assert_eq!(
+            plan_capture_stitch(&[]).refusal,
+            Some(CaptureStitchRefusal::Empty)
+        );
+        let flood = vec![rect(0, 0, 10, 10); MAX_CAPTURE_DISPLAYS + 1];
+        assert_eq!(
+            plan_capture_stitch(&flood).refusal,
+            Some(CaptureStitchRefusal::TooManyDisplays)
+        );
+        assert_eq!(
+            plan_capture_stitch(&[rect(0, 0, 0, 10)]).refusal,
+            Some(CaptureStitchRefusal::ZeroDimension)
+        );
+        assert_eq!(
+            plan_capture_stitch(&[rect(0, 0, u32::MAX, 10)]).refusal,
+            Some(CaptureStitchRefusal::DimensionTooLarge)
+        );
+        // Displays at opposite i32 extremes: canvas cap, no wrap.
+        assert_eq!(
+            plan_capture_stitch(&[rect(i32::MIN, 0, 10, 10), rect(i32::MAX - 10, 0, 10, 10)])
+                .refusal,
+            Some(CaptureStitchRefusal::CanvasTooLarge)
+        );
+        // A single full-budget display is fine; two stacked
+        // past the pixel budget are not.
+        assert!(plan_capture_stitch(&[rect(0, 0, 16_384, 16_384)]).is_runnable());
+        assert_eq!(
+            plan_capture_stitch(&[rect(0, 0, 16_384, 16_384), rect(0, 16_384, 16_384, 16_384)])
+                .refusal,
+            Some(CaptureStitchRefusal::PixelBudgetExceeded)
+        );
+    }
+}
