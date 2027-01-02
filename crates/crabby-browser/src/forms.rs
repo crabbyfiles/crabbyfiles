@@ -44,6 +44,14 @@
 //! each control as `labels`. `dirname` direction entries and the
 //! hidden `_charset_` rule are honored (`dir=auto` inherits
 //! rather than resolving content bidi: honest approximation).
+//! [`Form::control_validity`] exposes the same rules as a
+//! structured [`ValidityState`] (the HTML constraint-validation
+//! flags) plus the first problem message, which the JS layer
+//! surfaces as `validity`/`validationMessage`/`willValidate`/
+//! `checkValidity()`/`reportValidity()`/`setCustomValidity()`
+//! on controls and forms. Every control and form carries its
+//! `element_path` (child indices from the document root) so
+//! script handles map back to the model without a second walk.
 
 use crate::engine::{resolve_url, Document, Element, Node};
 
@@ -151,11 +159,55 @@ pub struct FormControl {
     /// Effective text direction ("ltr"/"rtl") from the nearest
     /// `dir` attribute, for the `dirname` entry.
     pub direction: String,
+    /// Child-index path from the document root to this
+    /// control's element (the JS handle identity). Empty for
+    /// controls built outside a document walk.
+    pub element_path: Vec<usize>,
 }
 
 impl FormControl {
     pub fn is_submitter_candidate(&self) -> bool {
         matches!(self.kind, ControlKind::Submit | ControlKind::Image) && !self.disabled
+    }
+
+    /// HTML "candidate for constraint validation": disabled,
+    /// hidden, button-ish and readonly text-like controls are
+    /// barred (`willValidate` is false and `checkValidity()`
+    /// passes them without firing `invalid`).
+    pub fn will_validate(&self) -> bool {
+        !self.disabled
+            && !matches!(
+                self.kind,
+                ControlKind::Hidden
+                    | ControlKind::Submit
+                    | ControlKind::Button
+                    | ControlKind::Reset
+                    | ControlKind::Image
+                    | ControlKind::Unsupported
+            )
+            && !(self.readonly && matches!(self.kind, ControlKind::Text | ControlKind::Textarea))
+    }
+}
+
+/// The HTML `ValidityState` flags for one control. `valid`
+/// is true only when every flag is false.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ValidityState {
+    pub value_missing: bool,
+    pub type_mismatch: bool,
+    pub pattern_mismatch: bool,
+    pub too_long: bool,
+    pub too_short: bool,
+    pub range_underflow: bool,
+    pub range_overflow: bool,
+    pub step_mismatch: bool,
+    pub bad_input: bool,
+    pub custom_error: bool,
+}
+
+impl ValidityState {
+    pub fn valid(&self) -> bool {
+        *self == ValidityState::default()
     }
 }
 
@@ -171,6 +223,9 @@ pub struct Form {
     pub controls: Vec<FormControl>,
     /// Honest notes (unsupported controls etc.) for the UI banner.
     pub notes: Vec<String>,
+    /// Child-index path from the document root to the `<form>`
+    /// element (empty when the form is the root itself).
+    pub element_path: Vec<usize>,
 }
 
 /// One name/value pair in the submission data set.
@@ -360,6 +415,7 @@ fn control_from_input(el: &Element, fieldset_disabled: bool, base: &str, dir: &s
             .filter(|v| !v.is_empty())
             .map(str::to_string),
         direction: effective_dir(el, dir),
+        element_path: Vec::new(),
     }
 }
 
@@ -399,16 +455,19 @@ impl CollectCtx<'_> {
 /// outside (or before) their form element.
 fn collect_controls(
     el: &Element,
+    path: &[usize],
     ctx: &CollectCtx,
     fieldset_disabled: bool,
     ancestor_form: Option<usize>,
     dir: &str,
     out: &mut Vec<OwnedControl>,
 ) {
-    for child in &el.children {
+    for (index, child) in el.children.iter().enumerate() {
         let Node::Element(child) = child else {
             continue;
         };
+        let mut child_path = path.to_vec();
+        child_path.push(index);
         let child_dir = effective_dir(child, dir);
         match child.tag.as_str() {
             "input" => {
@@ -426,6 +485,9 @@ fn collect_controls(
                     note,
                     ptr: child as *const Element as usize,
                 });
+                if let Some(last) = out.last_mut() {
+                    last.control.element_path = child_path.clone();
+                }
             }
             "textarea" => {
                 // A leading newline in textarea content is stripped.
@@ -474,9 +536,13 @@ fn collect_controls(
                             .filter(|v| !v.is_empty())
                             .map(str::to_string),
                         direction: child_dir.clone(),
+                        element_path: Vec::new(),
                     },
                     ptr: child as *const Element as usize,
                 });
+                if let Some(last) = out.last_mut() {
+                    last.control.element_path = child_path.clone();
+                }
             }
             "select" => {
                 let mut options = Vec::new();
@@ -541,9 +607,13 @@ fn collect_controls(
                         dirty: false,
                         dirname: None,
                         direction: child_dir.clone(),
+                        element_path: Vec::new(),
                     },
                     ptr: child as *const Element as usize,
                 });
+                if let Some(last) = out.last_mut() {
+                    last.control.element_path = child_path.clone();
+                }
             }
             "button" => {
                 let input_type = child.attr("type").unwrap_or("submit").to_ascii_lowercase();
@@ -589,21 +659,28 @@ fn collect_controls(
                         dirty: false,
                         dirname: None,
                         direction: child_dir.clone(),
+                        element_path: Vec::new(),
                     },
                     ptr: child as *const Element as usize,
                 });
+                if let Some(last) = out.last_mut() {
+                    last.control.element_path = child_path.clone();
+                }
             }
             "fieldset" => {
                 let disabled_here = child.attr("disabled").is_some();
                 if disabled_here {
                     // First legend child stays enabled.
                     let mut legend_seen = false;
-                    for grand in &child.children {
+                    for (gindex, grand) in child.children.iter().enumerate() {
                         if let Node::Element(grand) = grand {
+                            let mut grand_path = child_path.clone();
+                            grand_path.push(gindex);
                             if grand.tag == "legend" && !legend_seen {
                                 legend_seen = true;
                                 collect_controls(
                                     grand,
+                                    &grand_path,
                                     ctx,
                                     fieldset_disabled,
                                     ancestor_form,
@@ -611,13 +688,22 @@ fn collect_controls(
                                     out,
                                 );
                             } else {
-                                collect_controls(grand, ctx, true, ancestor_form, &child_dir, out);
+                                collect_controls(
+                                    grand,
+                                    &grand_path,
+                                    ctx,
+                                    true,
+                                    ancestor_form,
+                                    &child_dir,
+                                    out,
+                                );
                             }
                         }
                     }
                 } else {
                     collect_controls(
                         child,
+                        &child_path,
                         ctx,
                         fieldset_disabled,
                         ancestor_form,
@@ -635,6 +721,7 @@ fn collect_controls(
                 let idx = ctx.form_ptrs.iter().position(|p| *p == ptr);
                 collect_controls(
                     child,
+                    &child_path,
                     ctx,
                     fieldset_disabled,
                     idx.or(ancestor_form),
@@ -644,6 +731,7 @@ fn collect_controls(
             }
             _ => collect_controls(
                 child,
+                &child_path,
                 ctx,
                 fieldset_disabled,
                 ancestor_form,
@@ -794,35 +882,79 @@ impl Document {
     /// document order and include `form=`-associated controls
     /// outside the form element.
     pub fn forms(&self) -> Vec<Form> {
-        fn walk_forms<'a>(el: &'a Element, out: &mut Vec<&'a Element>) {
-            for child in &el.children {
+        let (form_els, owned) = self.collect_forms_and_controls();
+        form_els
+            .iter()
+            .enumerate()
+            .map(|(i, (el, path))| {
+                let mut controls = Vec::new();
+                let mut notes = Vec::new();
+                for oc in owned.iter().filter(|oc| oc.owner == Some(i)) {
+                    if let Some(note) = &oc.note {
+                        notes.push(note.clone());
+                    }
+                    controls.push(oc.control.clone());
+                }
+                let mut form = form_from_element(el, &self.base_url, controls, notes);
+                form.element_path = path.clone();
+                form
+            })
+            .collect()
+    }
+
+    /// Every form control in the document (owned and unowned),
+    /// in document order, with its form-owner index into
+    /// [`Document::forms`] (`None` when unowned: no ancestor
+    /// form, or a `form=` naming no form element). The JS
+    /// constraint-validation surface needs unowned controls
+    /// too; browsers validate them exactly like owned ones.
+    pub fn controls(&self) -> Vec<DocumentControl> {
+        let (_form_els, owned) = self.collect_forms_and_controls();
+        owned
+            .into_iter()
+            .map(|oc| DocumentControl {
+                owner: oc.owner,
+                control: oc.control,
+            })
+            .collect()
+    }
+
+    fn collect_forms_and_controls(&self) -> (Vec<(&Element, Vec<usize>)>, Vec<OwnedControl>) {
+        fn walk_forms<'a>(
+            el: &'a Element,
+            path: &[usize],
+            out: &mut Vec<(&'a Element, Vec<usize>)>,
+        ) {
+            for (index, child) in el.children.iter().enumerate() {
                 if let Node::Element(child) = child {
+                    let mut child_path = path.to_vec();
+                    child_path.push(index);
                     if child.tag == "form" {
-                        out.push(child);
+                        out.push((child, child_path));
                         // Nested form tags are ignored, but a form
                         // inside a nested form's subtree is still
                         // nested; do not descend for more forms.
                         continue;
                     }
-                    walk_forms(child, out);
+                    walk_forms(child, &child_path, out);
                 }
             }
         }
-        let mut form_els: Vec<&Element> = Vec::new();
+        let mut form_els: Vec<(&Element, Vec<usize>)> = Vec::new();
         if self.root.tag == "form" {
-            form_els.push(&self.root);
+            form_els.push((&self.root, Vec::new()));
         } else {
-            walk_forms(&self.root, &mut form_els);
+            walk_forms(&self.root, &[], &mut form_els);
         }
         let mut form_ids = std::collections::HashMap::new();
-        for (i, el) in form_els.iter().enumerate() {
+        for (i, (el, _path)) in form_els.iter().enumerate() {
             if let Some(id) = el.attr("id") {
                 form_ids.entry(id.to_string()).or_insert(i);
             }
         }
         let form_ptrs: Vec<usize> = form_els
             .iter()
-            .map(|el| *el as *const Element as usize)
+            .map(|(el, _path)| *el as *const Element as usize)
             .collect();
         let ctx = CollectCtx {
             base: &self.base_url,
@@ -832,29 +964,49 @@ impl Document {
         let mut owned: Vec<OwnedControl> = Vec::new();
         // Root itself may be a control in fragment parses; the
         // walk covers descendants, matching previous behavior.
-        collect_controls(&self.root, &ctx, false, None, "ltr", &mut owned);
+        collect_controls(&self.root, &[], &ctx, false, None, "ltr", &mut owned);
         let labels = collect_labels(&self.root);
         for oc in &mut owned {
             if let Some(texts) = labels.get(&oc.ptr) {
                 oc.control.labels = texts.clone();
             }
         }
-        form_els
-            .iter()
-            .enumerate()
-            .map(|(i, el)| {
-                let mut controls = Vec::new();
-                let mut notes = Vec::new();
-                for oc in owned.iter().filter(|oc| oc.owner == Some(i)) {
-                    if let Some(note) = &oc.note {
-                        notes.push(note.clone());
-                    }
-                    controls.push(oc.control.clone());
-                }
-                form_from_element(el, &self.base_url, controls, notes)
-            })
-            .collect()
+        (form_els, owned)
     }
+}
+
+/// One control from [`Document::controls`]: the control model
+/// plus its form-owner index (`None` when unowned).
+#[derive(Clone, Debug)]
+pub struct DocumentControl {
+    pub owner: Option<usize>,
+    pub control: FormControl,
+}
+
+/// Model a single control element outside a document walk
+/// (a detached `document.createElement('input')` in script).
+/// `None` for non-control elements. The returned control has
+/// an empty `element_path`; the caller owns its identity.
+pub fn standalone_control(el: &Element, base: &str) -> Option<FormControl> {
+    if !matches!(el.tag.as_str(), "input" | "textarea" | "select" | "button") {
+        return None;
+    }
+    let root = Element {
+        tag: "#root".into(),
+        attrs: Vec::new(),
+        children: vec![Node::Element(el.clone())],
+    };
+    let form_ids = std::collections::HashMap::new();
+    let ctx = CollectCtx {
+        base,
+        form_ids: &form_ids,
+        form_ptrs: &[],
+    };
+    let mut owned = Vec::new();
+    collect_controls(&root, &[], &ctx, false, None, "ltr", &mut owned);
+    let mut control = owned.into_iter().next()?.control;
+    control.element_path = Vec::new();
+    Some(control)
 }
 
 fn form_from_element(
@@ -897,6 +1049,7 @@ fn form_from_element(
         novalidate: el.attr("novalidate").is_some(),
         controls,
         notes,
+        element_path: Vec::new(),
     }
 }
 
@@ -1121,217 +1274,265 @@ impl Form {
     /// empty means submittable. Barred controls (disabled,
     /// hidden, buttons, readonly text-like) never report, per
     /// HTML. `novalidate` is a submission-time bypass handled
-    /// by [`Form::validate_for_submitter`], not here.
+    /// by [`Form::validate_for_submitter`], not here. An
+    /// unsatisfied required radio group reports once, however
+    /// many members suffer `valueMissing`.
     pub fn validate(&self) -> Vec<String> {
         let mut problems = Vec::new();
-        // Radio groups: required is satisfied by any checked
-        // member; report once per unsatisfied group.
         let mut radio_groups_done: Vec<String> = Vec::new();
-        for c in &self.controls {
-            if c.disabled
-                || matches!(
-                    c.kind,
-                    ControlKind::Hidden
-                        | ControlKind::Submit
-                        | ControlKind::Button
-                        | ControlKind::Reset
-                        | ControlKind::Image
-                        | ControlKind::Unsupported
-                )
-                || (c.readonly && matches!(c.kind, ControlKind::Text | ControlKind::Textarea))
-            {
-                continue;
-            }
-            let display_name = if c.name.is_empty() {
-                "(unnamed)"
-            } else {
-                &c.name
-            };
+        for (i, c) in self.controls.iter().enumerate() {
             if c.kind == ControlKind::Radio {
-                if c.required && !radio_groups_done.contains(&c.name) {
-                    radio_groups_done.push(c.name.clone());
-                    let group: Vec<&FormControl> = self
-                        .controls
-                        .iter()
-                        .filter(|o| o.kind == ControlKind::Radio && o.name == c.name && !o.disabled)
-                        .collect();
-                    if !group.iter().any(|o| o.checked) {
-                        problems.push(format!("{display_name} is required"));
-                    }
-                }
-                continue;
-            }
-            if c.required {
-                let empty = match c.kind {
-                    ControlKind::Checkbox => !c.checked,
-                    ControlKind::Select => {
-                        if c.multiple {
-                            !c.options.iter().any(|o| o.selected)
-                        } else {
-                            // ValueMissing when nothing is selected
-                            // or the placeholder label option (first
-                            // option, empty value) is selected.
-                            match c.options.iter().position(|o| o.selected) {
-                                None => true,
-                                Some(0) => c.options[0].value.is_empty(),
-                                Some(_) => false,
-                            }
-                        }
-                    }
-                    ControlKind::Text | ControlKind::Textarea => sanitize_value(c).is_empty(),
-                    ControlKind::File => c.file.is_none(),
-                    _ => false,
-                };
-                if empty {
-                    problems.push(format!("{display_name} is required"));
+                if radio_groups_done.contains(&c.name) {
                     continue;
                 }
+                radio_groups_done.push(c.name.clone());
             }
-            if !matches!(c.kind, ControlKind::Text | ControlKind::Textarea) {
-                continue;
-            }
-            // Constraints see the sanitized value (email/url
-            // whitespace stripped, invalid number/date empty).
-            let sanitized = sanitize_value(c);
-            let value = &sanitized;
-            if value.is_empty() {
-                // Bad input: user typed something unparseable for
-                // a number/temporal control. Pristine invalid
-                // markup simply sanitizes to empty (no problem
-                // beyond required, handled above).
-                if c.dirty
-                    && !c.value.is_empty()
-                    && matches!(
-                        c.input_type.as_str(),
-                        "number" | "date" | "time" | "datetime-local" | "month" | "week"
-                    )
-                {
-                    problems.push(format!(
-                        "{display_name} must be a valid {} value",
-                        c.input_type
-                    ));
-                }
-                continue;
-            }
-            // Length constraints: applicable types only, dirty
-            // values only, counted in UTF-16 code units (HTML).
-            if c.dirty
-                && (c.kind == ControlKind::Textarea
-                    || matches!(
-                        c.input_type.as_str(),
-                        "text" | "search" | "tel" | "url" | "email" | "password"
-                    ))
-            {
-                let len = value.encode_utf16().count();
-                if let Some(min) = c.minlength {
-                    if len < min {
-                        problems.push(format!("{display_name} must be at least {min} characters"));
-                    }
-                }
-                if let Some(max) = c.maxlength {
-                    if len > max {
-                        problems.push(format!("{display_name} must be at most {max} characters"));
-                    }
-                }
-            }
-            if let Some(pattern) = &c.pattern {
-                if matches!(
-                    c.input_type.as_str(),
-                    "text" | "search" | "tel" | "url" | "email" | "password"
-                ) {
-                    // Implicitly anchored; uncompilable patterns
-                    // impose no constraint (HTML rule).
-                    if let Ok(re) = crate::regex::Regex::compile(&format!("^(?:{pattern})$"), "") {
-                        if !re.is_match(value) {
-                            problems
-                                .push(format!("{display_name} must match the requested format"));
-                        }
-                    }
-                }
-            }
-            match c.input_type.as_str() {
-                "email" => {
-                    let parts: Vec<&str> = if c.multiple {
-                        value.split(',').map(str::trim).collect()
-                    } else {
-                        vec![value.as_str()]
-                    };
-                    if parts.iter().any(|v| !valid_email(v)) {
-                        problems.push(format!("{display_name} must be an email address"));
-                    }
-                }
-                "url" => {
-                    if crate::url::parse_absolute(value).is_none() {
-                        problems.push(format!("{display_name} must be a URL"));
-                    }
-                }
-                // Color and range values are sanitized into range
-                // by construction; they never suffer constraints.
-                "color" | "range" => {}
-                "number" => {
-                    // Sanitized non-empty means valid HTML float.
-                    if let Some(n) = parse_html_float(value) {
-                        let min = c.min.as_deref().and_then(parse_html_float);
-                        check_range_step(
-                            &mut problems,
-                            display_name,
-                            n,
-                            min,
-                            c.max.as_deref().and_then(parse_html_float),
-                            c.step.as_deref(),
-                            // Step base: min, else default value,
-                            // else 0. Default step is 1.
-                            min.or_else(|| parse_html_float(&c.default_value))
-                                .unwrap_or(0.0),
-                            1.0,
-                        );
-                    }
-                }
-                "date" | "time" | "datetime-local" | "month" | "week" => {
-                    let ty = c.input_type.as_str();
-                    match parse_temporal(ty, value) {
-                        Some(n) => {
-                            // Default steps: date 1 day, week 1
-                            // week (7 in day scalar), month 1,
-                            // time/datetime 60 seconds.
-                            let def_step = match ty {
-                                "date" | "month" => 1.0,
-                                "week" => 7.0,
-                                _ => 60.0,
-                            };
-                            // Week step counts weeks; scalar is days.
-                            let step_scaled;
-                            let step_attr = if ty == "week" {
-                                step_scaled = c
-                                    .step
-                                    .as_deref()
-                                    .and_then(parse_html_float)
-                                    .map(|v| (v * 7.0).to_string());
-                                step_scaled.as_deref().or(c.step.as_deref())
-                            } else {
-                                c.step.as_deref()
-                            };
-                            check_range_step(
-                                &mut problems,
-                                display_name,
-                                n,
-                                c.min.as_deref().and_then(|v| parse_temporal(ty, v)),
-                                c.max.as_deref().and_then(|v| parse_temporal(ty, v)),
-                                step_attr,
-                                c.min
-                                    .as_deref()
-                                    .and_then(|v| parse_temporal(ty, v))
-                                    .unwrap_or_else(|| default_temporal_base(ty)),
-                                def_step,
-                            );
-                        }
-                        None => {}
-                    }
-                }
-                _ => {}
-            }
+            let (_state, messages) = self.control_problems(i, "");
+            problems.extend(messages);
         }
         problems
+    }
+
+    /// Structured constraint validation for one control: the
+    /// HTML `ValidityState` flags plus the first problem
+    /// message (`validationMessage`; empty when valid, the
+    /// custom message when `custom_message` is non-empty).
+    /// `None` when `index` is out of range. Barred controls
+    /// report no native flags; a custom message still sets
+    /// `custom_error`, as in browsers, but `will_validate`
+    /// stays false so `checkValidity()` passes them.
+    pub fn control_validity(
+        &self,
+        index: usize,
+        custom_message: &str,
+    ) -> Option<(ValidityState, String)> {
+        if index >= self.controls.len() {
+            return None;
+        }
+        let (state, messages) = self.control_problems(index, custom_message);
+        let message = if state.custom_error {
+            custom_message.to_string()
+        } else {
+            messages.into_iter().next().unwrap_or_default()
+        };
+        Some((state, message))
+    }
+
+    /// Flags + every problem message for one control, in the
+    /// order [`Form::validate`] has always reported them.
+    fn control_problems(&self, index: usize, custom_message: &str) -> (ValidityState, Vec<String>) {
+        let mut state = ValidityState {
+            custom_error: !custom_message.is_empty(),
+            ..ValidityState::default()
+        };
+        let mut problems = Vec::new();
+        let Some(c) = self.controls.get(index) else {
+            return (state, problems);
+        };
+        if !c.will_validate() {
+            return (state, problems);
+        }
+        let display_name = if c.name.is_empty() {
+            "(unnamed)"
+        } else {
+            &c.name
+        };
+        if c.kind == ControlKind::Radio {
+            // The group suffers when any member is required and
+            // no (enabled) member is checked; every member then
+            // reports valueMissing, as in browsers.
+            let group: Vec<&FormControl> = self
+                .controls
+                .iter()
+                .filter(|o| o.kind == ControlKind::Radio && o.name == c.name && !o.disabled)
+                .collect();
+            if group.iter().any(|o| o.required) && !group.iter().any(|o| o.checked) {
+                state.value_missing = true;
+                problems.push(format!("{display_name} is required"));
+            }
+            return (state, problems);
+        }
+        if c.required {
+            let empty = match c.kind {
+                ControlKind::Checkbox => !c.checked,
+                ControlKind::Select => {
+                    if c.multiple {
+                        !c.options.iter().any(|o| o.selected)
+                    } else {
+                        // ValueMissing when nothing is selected
+                        // or the placeholder label option (first
+                        // option, empty value) is selected.
+                        match c.options.iter().position(|o| o.selected) {
+                            None => true,
+                            Some(0) => c.options[0].value.is_empty(),
+                            Some(_) => false,
+                        }
+                    }
+                }
+                ControlKind::Text | ControlKind::Textarea => sanitize_value(c).is_empty(),
+                ControlKind::File => c.file.is_none(),
+                _ => false,
+            };
+            if empty {
+                state.value_missing = true;
+                problems.push(format!("{display_name} is required"));
+                return (state, problems);
+            }
+        }
+        if !matches!(c.kind, ControlKind::Text | ControlKind::Textarea) {
+            return (state, problems);
+        }
+        // Constraints see the sanitized value (email/url
+        // whitespace stripped, invalid number/date empty).
+        let sanitized = sanitize_value(c);
+        let value = &sanitized;
+        if value.is_empty() {
+            // Bad input: user typed something unparseable for
+            // a number/temporal control. Pristine invalid
+            // markup simply sanitizes to empty (no problem
+            // beyond required, handled above).
+            if c.dirty
+                && !c.value.is_empty()
+                && matches!(
+                    c.input_type.as_str(),
+                    "number" | "date" | "time" | "datetime-local" | "month" | "week"
+                )
+            {
+                state.bad_input = true;
+                problems.push(format!(
+                    "{display_name} must be a valid {} value",
+                    c.input_type
+                ));
+            }
+            return (state, problems);
+        }
+        // Length constraints: applicable types only, dirty
+        // values only, counted in UTF-16 code units (HTML).
+        if c.dirty
+            && (c.kind == ControlKind::Textarea
+                || matches!(
+                    c.input_type.as_str(),
+                    "text" | "search" | "tel" | "url" | "email" | "password"
+                ))
+        {
+            let len = value.encode_utf16().count();
+            if let Some(min) = c.minlength {
+                if len < min {
+                    state.too_short = true;
+                    problems.push(format!("{display_name} must be at least {min} characters"));
+                }
+            }
+            if let Some(max) = c.maxlength {
+                if len > max {
+                    state.too_long = true;
+                    problems.push(format!("{display_name} must be at most {max} characters"));
+                }
+            }
+        }
+        if let Some(pattern) = &c.pattern {
+            if matches!(
+                c.input_type.as_str(),
+                "text" | "search" | "tel" | "url" | "email" | "password"
+            ) {
+                // Implicitly anchored; uncompilable patterns
+                // impose no constraint (HTML rule). A hostile
+                // pattern is bounded by the own regex engine's
+                // compile/step caps, never by page patience.
+                if let Ok(re) = crate::regex::Regex::compile(&format!("^(?:{pattern})$"), "") {
+                    if !re.is_match(value) {
+                        state.pattern_mismatch = true;
+                        problems.push(format!("{display_name} must match the requested format"));
+                    }
+                }
+            }
+        }
+        match c.input_type.as_str() {
+            "email" => {
+                let parts: Vec<&str> = if c.multiple {
+                    value.split(',').map(str::trim).collect()
+                } else {
+                    vec![value.as_str()]
+                };
+                if parts.iter().any(|v| !valid_email(v)) {
+                    state.type_mismatch = true;
+                    problems.push(format!("{display_name} must be an email address"));
+                }
+            }
+            "url" => {
+                if crate::url::parse_absolute(value).is_none() {
+                    state.type_mismatch = true;
+                    problems.push(format!("{display_name} must be a URL"));
+                }
+            }
+            // Color and range values are sanitized into range
+            // by construction; they never suffer constraints.
+            "color" | "range" => {}
+            "number" => {
+                // Sanitized non-empty means valid HTML float.
+                if let Some(n) = parse_html_float(value) {
+                    let min = c.min.as_deref().and_then(parse_html_float);
+                    let (under, over, step) = check_range_step(
+                        &mut problems,
+                        display_name,
+                        n,
+                        min,
+                        c.max.as_deref().and_then(parse_html_float),
+                        c.step.as_deref(),
+                        // Step base: min, else default value,
+                        // else 0. Default step is 1.
+                        min.or_else(|| parse_html_float(&c.default_value))
+                            .unwrap_or(0.0),
+                        1.0,
+                    );
+                    state.range_underflow = under;
+                    state.range_overflow = over;
+                    state.step_mismatch = step;
+                }
+            }
+            "date" | "time" | "datetime-local" | "month" | "week" => {
+                let ty = c.input_type.as_str();
+                if let Some(n) = parse_temporal(ty, value) {
+                    // Default steps: date 1 day, week 1
+                    // week (7 in day scalar), month 1,
+                    // time/datetime 60 seconds.
+                    let def_step = match ty {
+                        "date" | "month" => 1.0,
+                        "week" => 7.0,
+                        _ => 60.0,
+                    };
+                    // Week step counts weeks; scalar is days.
+                    let step_scaled;
+                    let step_attr = if ty == "week" {
+                        step_scaled = c
+                            .step
+                            .as_deref()
+                            .and_then(parse_html_float)
+                            .map(|v| (v * 7.0).to_string());
+                        step_scaled.as_deref().or(c.step.as_deref())
+                    } else {
+                        c.step.as_deref()
+                    };
+                    let (under, over, step) = check_range_step(
+                        &mut problems,
+                        display_name,
+                        n,
+                        c.min.as_deref().and_then(|v| parse_temporal(ty, v)),
+                        c.max.as_deref().and_then(|v| parse_temporal(ty, v)),
+                        step_attr,
+                        c.min
+                            .as_deref()
+                            .and_then(|v| parse_temporal(ty, v))
+                            .unwrap_or_else(|| default_temporal_base(ty)),
+                        def_step,
+                    );
+                    state.range_underflow = under;
+                    state.range_overflow = over;
+                    state.step_mismatch = step;
+                }
+            }
+            _ => {}
+        }
+        (state, problems)
     }
 
     /// Validation as submission sees it: empty when the form
@@ -1794,6 +1995,10 @@ fn trim_number(n: f64) -> String {
     }
 }
 
+/// Range/step constraints. Returns
+/// `(range_underflow, range_overflow, step_mismatch)` and
+/// appends the matching problem messages in that order.
+#[allow(clippy::too_many_arguments)]
 fn check_range_step(
     problems: &mut Vec<String>,
     name: &str,
@@ -1803,19 +2008,23 @@ fn check_range_step(
     step_attr: Option<&str>,
     step_base: f64,
     default_step: f64,
-) {
+) -> (bool, bool, bool) {
+    let mut under = false;
+    let mut over = false;
     if let Some(min) = min {
         if n < min {
+            under = true;
             problems.push(format!("{name} is below its minimum"));
         }
     }
     if let Some(max) = max {
         if n > max {
+            over = true;
             problems.push(format!("{name} is above its maximum"));
         }
     }
     let step = match step_attr {
-        Some(v) if v.eq_ignore_ascii_case("any") => return,
+        Some(v) if v.eq_ignore_ascii_case("any") => return (under, over, false),
         // Invalid, zero, or negative step: default step applies.
         Some(v) => Some(
             parse_html_float(v)
@@ -1824,12 +2033,15 @@ fn check_range_step(
         ),
         None => Some(default_step),
     };
+    let mut mismatch = false;
     if let Some(step) = step {
         let k = (n - step_base) / step;
         if (k - k.round()).abs() > 1e-6 {
+            mismatch = true;
             problems.push(format!("{name} does not align to its step"));
         }
     }
+    (under, over, mismatch)
 }
 
 /// Days since 1970-01-01 for a civil date (Howard Hinnant's
@@ -2597,6 +2809,182 @@ line two</textarea>
         );
         let body = String::from_utf8_lossy(&sub.body);
         assert!(body.contains("filename=\"passwd\""), "{body}");
+    }
+
+    #[test]
+    fn validity_state_flags_per_constraint_family() {
+        let f = one_form(
+            "<form>\
+             <input type=email name=mail value='not-an-email'>\
+             <input type=url name=site value='not a url'>\
+             <input name=code pattern='[0-9]{3}' value=12>\
+             <input type=number name=n value=4 min=5 max=10 step=2>\
+             <input type=number name=m value=99 min=5 max=10>\
+             <input name=req required>\
+             <input type=checkbox name=agree required>\
+             <select name=pick required><option value=''>Pick</option><option value=a>A</option></select>\
+             </form>",
+        );
+        let by_name = |name: &str| {
+            let i = f.controls.iter().position(|c| c.name == name).unwrap();
+            f.control_validity(i, "").unwrap()
+        };
+        let (s, msg) = by_name("mail");
+        assert!(s.type_mismatch && !s.valid(), "{s:?}");
+        assert_eq!(msg, "mail must be an email address");
+        assert!(by_name("site").0.type_mismatch);
+        assert!(by_name("code").0.pattern_mismatch);
+        let (s, _) = by_name("n");
+        assert!(
+            s.range_underflow && s.step_mismatch && !s.range_overflow,
+            "{s:?}"
+        );
+        assert!(by_name("m").0.range_overflow);
+        assert!(by_name("req").0.value_missing);
+        assert!(by_name("agree").0.value_missing);
+        assert!(by_name("pick").0.value_missing);
+        // validate() messages are unchanged in shape/order.
+        let problems = f.validate();
+        assert_eq!(problems.len(), 9, "{problems:?}");
+        assert_eq!(problems[0], "mail must be an email address");
+        // Out-of-range index is None, never a panic.
+        assert!(f.control_validity(999, "").is_none());
+    }
+
+    #[test]
+    fn validity_barred_custom_and_radio_group() {
+        let f = one_form(
+            "<form>\
+             <input type=hidden name=h required>\
+             <input name=d required disabled>\
+             <input name=r required readonly>\
+             <input type=submit name=go value=Go>\
+             <input type=radio name=choice value=a required>\
+             <input type=radio name=choice value=b>\
+             <input name=ok value=fine>\
+             </form>",
+        );
+        for name in ["h", "d", "r", "go"] {
+            let i = f.controls.iter().position(|c| c.name == name).unwrap();
+            assert!(!f.controls[i].will_validate(), "{name} barred");
+            let (s, msg) = f.control_validity(i, "").unwrap();
+            assert!(s.valid() && msg.is_empty(), "{name}: {s:?} {msg}");
+            // A custom message still sets customError on a
+            // barred control, as in browsers.
+            let (s, msg) = f.control_validity(i, "custom!").unwrap();
+            assert!(s.custom_error && !s.valid());
+            assert_eq!(msg, "custom!");
+        }
+        // Every radio in the group suffers valueMissing, but
+        // validate() reports the group once.
+        let radios: Vec<usize> = f
+            .controls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.kind == ControlKind::Radio)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(radios.len(), 2);
+        for i in radios {
+            assert!(f.controls[i].will_validate());
+            assert!(f.control_validity(i, "").unwrap().0.value_missing);
+        }
+        assert_eq!(f.validate(), vec!["choice is required".to_string()]);
+        // Custom error on a valid control, then cleared.
+        let ok = f.controls.iter().position(|c| c.name == "ok").unwrap();
+        assert!(f.control_validity(ok, "").unwrap().0.valid());
+        let (s, msg) = f.control_validity(ok, "nope").unwrap();
+        assert!(s.custom_error && msg == "nope");
+    }
+
+    #[test]
+    fn validity_length_and_bad_input_need_dirty() {
+        let mut f = one_form(
+            "<form><input name=short minlength=3 maxlength=5 value=ab>\
+             <input type=number name=num></form>",
+        );
+        // Pristine markup values do not suffer length/bad-input.
+        assert!(f.validate().is_empty(), "{:?}", f.validate());
+        f.set_value("short", "abcdef");
+        let i = f.controls.iter().position(|c| c.name == "short").unwrap();
+        let (s, _) = f.control_validity(i, "").unwrap();
+        assert!(s.too_long && !s.too_short, "{s:?}");
+        f.set_value("short", "ab");
+        let (s, _) = f.control_validity(i, "").unwrap();
+        assert!(s.too_short && !s.too_long, "{s:?}");
+        f.set_value("num", "12x");
+        let i = f.controls.iter().position(|c| c.name == "num").unwrap();
+        assert!(f.control_validity(i, "").unwrap().0.bad_input);
+    }
+
+    #[test]
+    fn controls_carry_element_paths_and_owners() {
+        let doc = parse_html(
+            "<html><body><form id=f><input name=a></form>\
+             <input name=orphan><input name=ext form=f>\
+             <input name=bad form=nope></body></html>",
+            "https://example.com/",
+        );
+        let forms = doc.forms();
+        assert_eq!(forms.len(), 1);
+        assert!(!forms[0].element_path.is_empty());
+        let names: Vec<&str> = forms[0].controls.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "ext"]);
+        let all = doc.controls();
+        assert_eq!(all.len(), 4);
+        let owner_of = |name: &str| {
+            all.iter()
+                .find(|dc| dc.control.name == name)
+                .map(|dc| dc.owner)
+                .unwrap()
+        };
+        assert_eq!(owner_of("a"), Some(0));
+        assert_eq!(owner_of("ext"), Some(0));
+        assert_eq!(owner_of("orphan"), None);
+        assert_eq!(owner_of("bad"), None);
+        // Paths are distinct and non-empty for in-document
+        // controls, so JS handles map back one-to-one.
+        let mut paths: Vec<&Vec<usize>> = all.iter().map(|dc| &dc.control.element_path).collect();
+        assert!(paths.iter().all(|p| !p.is_empty()));
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths.len(), 4);
+    }
+
+    #[test]
+    fn standalone_control_models_detached_elements() {
+        let doc = parse_html(
+            "<html><body><input type=email name=e required>\
+             <select name=s><option value=x>X</option></select>\
+             <div>not a control</div></body></html>",
+            "https://example.com/",
+        );
+        // Find the input/select/div elements by walking.
+        fn find<'a>(el: &'a Element, tag: &str) -> Option<&'a Element> {
+            for child in &el.children {
+                if let Node::Element(child) = child {
+                    if child.tag == tag {
+                        return Some(child);
+                    }
+                    if let Some(found) = find(child, tag) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        let input = find(&doc.root, "input").unwrap();
+        let control = standalone_control(input, "https://example.com/").unwrap();
+        assert_eq!(control.kind, ControlKind::Text);
+        assert_eq!(control.input_type, "email");
+        assert!(control.required);
+        assert!(control.element_path.is_empty());
+        let select = find(&doc.root, "select").unwrap();
+        let control = standalone_control(select, "https://example.com/").unwrap();
+        assert_eq!(control.kind, ControlKind::Select);
+        assert_eq!(control.value, "x");
+        let div = find(&doc.root, "div").unwrap();
+        assert!(standalone_control(div, "https://example.com/").is_none());
     }
 }
 

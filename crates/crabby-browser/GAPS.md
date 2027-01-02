@@ -4,6 +4,19 @@ What this browser is not yet, stated plainly. README.md covers
 what is real today; this file is the owed list.
 
 ## Engine / JS limits
+- Constraint validation script surface landed: `validity`/
+  `validationMessage`/`willValidate`/`checkValidity()`/
+  `reportValidity()`/`setCustomValidity()` on controls and
+  forms over the submission rules, `invalid` events, form/
+  control IDL with setters, and `form.reset()`. Still owed:
+  a shell validation bubble for `reportValidity()` (today it
+  is the check plus the event), cleared single-select state
+  (script clearing re-defaults to the first option),
+  `fieldset` validity/`elements`, `form.submit()`/
+  `requestSubmit()` script entry points, and dirty-flag
+  tracking for script-set values (length/bad-input flags
+  follow the shell-edited dirty model, so script-set values
+  do not suffer `tooLong`/`tooShort`, matching browsers).
 - Programmatic scrolling landed (Chunk-2, 2026-12-18):
   `window.scrollTo/scrollBy/scroll` (numeric + options),
   live `scrollX/scrollY` synced with shell scrolling,

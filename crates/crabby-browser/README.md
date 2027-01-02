@@ -373,7 +373,25 @@ Real today:
   first-legend exception, in the widget layer too), editable
   values, constraint validation (required incl. radio groups,
   email/url/number/date/time shapes, `pattern`, length,
-  `min`/`max`/`step`; `novalidate`/`formnovalidate` bypass),
+  `min`/`max`/`step`; `novalidate`/`formnovalidate` bypass)
+  with the full script surface over the same rules:
+  `validity` (all `ValidityState` flags), `validationMessage`,
+  `willValidate`, `checkValidity()`/`reportValidity()` on
+  controls and forms (cancelable non-bubbling `invalid` per
+  invalid candidate, custom messages via `setCustomValidity`,
+  retained across dispatches, bounded), form/control IDL
+  (`elements`, `length`, `form`, `labels`, `name`, `type`,
+  `required`, `readOnly`, `multiple`, `placeholder`, `pattern`,
+  `min`/`max`/`step`, `minLength`/`maxLength`, `defaultValue`,
+  `defaultChecked`, `method`, `enctype`, `action`, `noValidate`,
+  select `options`/`selectedIndex`, option `text`/`label`/
+  `index`/`selected`) with setters, radio-group exclusivity on
+  `checked`, and `form.reset()` (cancelable `reset` event,
+  defaults restored, custom messages cleared). No validation
+  bubble UI yet: `reportValidity()` is the check plus the
+  `invalid` event. Clearing a single-select's selection from
+  script re-defaults to the first option (no cleared-selection
+  state in the model yet),
   submitter overrides (`formaction`/`formmethod`/`formenctype`),
   and real submission through the shell: GET mutates the action
   query, POST encodes urlencoded / text/plain / multipart,
