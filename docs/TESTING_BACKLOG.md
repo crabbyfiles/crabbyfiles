@@ -191,6 +191,21 @@ the workflows are currently disabled (last runs 2026-12-26).
       are actually redacted in real logs and support bundles on
       Windows, macOS, and Linux path spellings, with no
       over-redaction of ordinary diagnostics.
+  - [x] Offline-corpus leg: `cargo test -p crabby-redact
+        --offline` on current main `4c2d05baa` — 28 passed,
+        0 failed (run with `--test-threads=2`; the default-
+        parallel run flaked the timing-bounded flood test at
+        10.3s against its 10s bound under contention, and that
+        test passes alone in 3.35s). The corpus covers leak
+        shapes not surviving (`corpus_leak_shapes_do_not_
+        survive`, glued/joined/wrapper-glyph and quote-stack
+        shapes, marker idempotence, redact-before-cap) and
+        innocent shapes surviving without over-redaction
+        (`corpus_innocent_shapes_survive`, benign supplement
+        shapes) (2027-01-02 media/pdf/notes visual + redactor
+        bundle). Remainder above stays unchecked (real logs
+        and support bundles on Windows, macOS and Linux path
+        spellings still owed).
 - [ ] Foundation-delegation dedup (hex, money, union-find,
       timestamps, numeric helpers, and the survey series through
       #2600/#2601): spot-check the affected surfaces visually
@@ -223,6 +238,24 @@ the workflows are currently disabled (last runs 2026-12-26).
         Terminal bash/PowerShell tabs, Text Editor Untitled-1
         outline pane; card borders and rounded corners intact
         in all three themes (2027-01-02 end-card visual
+        spot-check). Remainder above stays unchecked (the
+        remaining dedup surfaces still owed a visual
+        spot-check).
+  - [x] Media/PDF/Notes leg: Media, PDF and Notes
+        re-rendered from current main `4c2d05baa` in Light,
+        Dark and Glass (9 PNGs; Media and PDF 1280x800 RGB,
+        Notes 1440x900 palette-quantized, matching the
+        gallery files refreshed in this bundle) and visually
+        read — Media Library 12 items (10 songs, 2 videos,
+        demo catalog) with featured albums, Up next queue
+        and So What at 2:14/9:05 labelled stub output; PDF
+        sample document page 1 of 3 at 84% Fit page, Outline
+        Welcome/Search and annotations/Print and recent
+        files, highlighted passage and reading checklist
+        intact; Notes Welcome demo note (4 notes, Personal,
+        92 words) with checklist, markdown table rows live,
+        linked notes and welcome-card attachment intact in
+        all three themes (2027-01-02 media/pdf/notes visual
         spot-check). Remainder above stays unchecked (the
         remaining dedup surfaces still owed a visual
         spot-check).
