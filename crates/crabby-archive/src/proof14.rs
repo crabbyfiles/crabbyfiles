@@ -1310,6 +1310,9 @@ fn proof14_agent_audit_detail_identifies_ops() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// Unix only: making a directory unreadable via mode 000
+// (`PermissionsExt::from_mode`) has no Windows equivalent.
+#[cfg(unix)]
 #[test]
 fn proof14_queue_unreadable_dir_not_empty_success() {
     // An unreadable subdirectory was included as an empty

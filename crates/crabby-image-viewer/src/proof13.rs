@@ -1041,6 +1041,10 @@ mod tests {
         assert_eq!(scan.reclaimable_bytes(), 100);
     }
 
+    // Unix only: symlink creation via `std::os::unix`
+    // (Windows symlink creation needs privilege/developer
+    // mode, so this shape is not exercised there).
+    #[cfg(unix)]
     #[test]
     fn safeio_dangling_prefs_symlink_savable() {
         // Dotfiles symlink whose target does not exist yet:
