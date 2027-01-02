@@ -4896,6 +4896,408 @@ pub fn rows(section: Section, s: &AccessibilitySettings) -> Vec<Row> {
     }
 }
 
+// ---------------------------------------------------------------------
+// Scope digests: bounded change / grant planning (counts only)
+// ---------------------------------------------------------------------
+
+/// Length-gated string-change judgement: strings compare
+/// only when both fit `cap` bytes; an overlong side counts
+/// as changed without being scanned or hashed, so forged
+/// voice ids / wake phrases cost O(1) to judge.
+fn scope_str_changed(a: &str, b: &str, cap: usize) -> bool {
+    if a.len() > cap || b.len() > cap {
+        return true;
+    }
+    a != b
+}
+
+fn scope_bump(count: &mut usize, changed: bool) {
+    if changed {
+        *count = count.saturating_add(1);
+    }
+}
+
+/// Counts-only digest of what differs between two
+/// accessibility configurations, for apply planning.
+/// Never carries voice ids, language tags, or wake phrases:
+/// per-section changed-field counts plus bounded grant
+/// add/remove/modify counts. Grant identity is the action
+/// enum (no strings); only the first
+/// [`MAX_SCOPE_GRANT_SCAN`] grants per side are judged.
+pub const MAX_SCOPE_GRANT_SCAN: usize = 64;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AccessibilityChangeDigest {
+    pub vision_changed: usize,
+    pub hearing_changed: usize,
+    pub mobility_changed: usize,
+    pub agent_changed: usize,
+    pub grants_added: usize,
+    pub grants_removed: usize,
+    pub grants_modified: usize,
+    pub duplicate_grants: usize,
+    pub total_changed: usize,
+    pub any_changed: bool,
+    pub scan_truncated: bool,
+}
+
+impl AccessibilitySettings {
+    /// Bounded change digest from `self` (current) to
+    /// `other` (proposed). Deterministic section order;
+    /// duplicate grants resolve to the most restrictive
+    /// permission, matching enforcement.
+    pub fn change_digest(&self, other: &AccessibilitySettings) -> AccessibilityChangeDigest {
+        let mut d = AccessibilityChangeDigest::default();
+        let (a, b) = (&self.vision, &other.vision);
+        for changed in [
+            a.contrast_mode != b.contrast_mode,
+            a.custom_foreground != b.custom_foreground,
+            a.custom_background != b.custom_background,
+            a.custom_link != b.custom_link,
+            a.text_scale_pct != b.text_scale_pct,
+            a.bold_text != b.bold_text,
+            a.text_spacing_pct != b.text_spacing_pct,
+            a.cursor_size_px != b.cursor_size_px,
+            a.focus_indicator_px != b.focus_indicator_px,
+            a.reduce_motion != b.reduce_motion,
+            a.reduce_transparency != b.reduce_transparency,
+            a.magnifier != b.magnifier,
+            a.color_filter != b.color_filter,
+            a.narrator.enabled != b.narrator.enabled,
+            a.narrator.start_at_sign_in != b.narrator.start_at_sign_in,
+            scope_str_changed(
+                &a.narrator.voice_id,
+                &b.narrator.voice_id,
+                MAX_VOICE_ID_CHARS,
+            ),
+            a.narrator.rate_wpm != b.narrator.rate_wpm,
+            a.narrator.pitch_pct != b.narrator.pitch_pct,
+            a.narrator.volume_pct != b.narrator.volume_pct,
+            a.narrator.verbosity != b.narrator.verbosity,
+            a.narrator.announce_punctuation != b.narrator.announce_punctuation,
+            a.narrator.read_hovered_text != b.narrator.read_hovered_text,
+            a.narrator.highlight_caret != b.narrator.highlight_caret,
+        ] {
+            scope_bump(&mut d.vision_changed, changed);
+        }
+        let (a, b) = (&self.hearing, &other.hearing);
+        for changed in [
+            a.mono_audio != b.mono_audio,
+            a.audio_balance_pct != b.audio_balance_pct,
+            a.visual_alerts != b.visual_alerts,
+            a.flash_for_alerts != b.flash_for_alerts,
+            a.captions.enabled != b.captions.enabled,
+            a.captions.live_captions != b.captions.live_captions,
+            scope_str_changed(
+                &a.captions.language,
+                &b.captions.language,
+                MAX_LANGUAGE_TAG_BYTES,
+            ),
+            a.captions.font_scale_pct != b.captions.font_scale_pct,
+            a.captions.foreground != b.captions.foreground,
+            a.captions.background != b.captions.background,
+            a.captions.background_opacity_pct != b.captions.background_opacity_pct,
+            a.captions.position != b.captions.position,
+            a.captions.show_speaker_labels != b.captions.show_speaker_labels,
+            a.captions.filter_profanity != b.captions.filter_profanity,
+        ] {
+            scope_bump(&mut d.hearing_changed, changed);
+        }
+        let (a, b) = (&self.mobility, &other.mobility);
+        for changed in [
+            a.sticky_keys != b.sticky_keys,
+            a.filter_keys != b.filter_keys,
+            a.mouse_keys != b.mouse_keys,
+            a.on_screen_keyboard != b.on_screen_keyboard,
+            a.dwell_click != b.dwell_click,
+            a.voice_control.enabled != b.voice_control.enabled,
+            scope_str_changed(
+                &a.voice_control.language,
+                &b.voice_control.language,
+                MAX_LANGUAGE_TAG_BYTES,
+            ),
+            a.voice_control.require_wake_phrase != b.voice_control.require_wake_phrase,
+            scope_str_changed(
+                &a.voice_control.wake_phrase,
+                &b.voice_control.wake_phrase,
+                MAX_WAKE_PHRASE_CHARS,
+            ),
+            a.voice_control.allow_destructive_commands
+                != b.voice_control.allow_destructive_commands,
+            a.voice_control.confirm_destructive_commands
+                != b.voice_control.confirm_destructive_commands,
+            a.voice_control.show_command_overlay != b.voice_control.show_command_overlay,
+        ] {
+            scope_bump(&mut d.mobility_changed, changed);
+        }
+        let (a, b) = (&self.agent, &other.agent);
+        for changed in [
+            a.enabled != b.enabled,
+            a.default_permission != b.default_permission,
+            a.allow_background_actions != b.allow_background_actions,
+            a.session_timeout_minutes != b.session_timeout_minutes,
+            a.audit != b.audit,
+        ] {
+            scope_bump(&mut d.agent_changed, changed);
+        }
+        d.scan_truncated =
+            a.grants.len() > MAX_SCOPE_GRANT_SCAN || b.grants.len() > MAX_SCOPE_GRANT_SCAN;
+        // Grant identity by action; duplicates keep the most
+        // restrictive permission and are counted.
+        let judged = |grants: &[AgentGrant], duplicates: &mut usize| {
+            let mut by_action: [Option<AgentGrant>; AgentAction::ALL.len()] =
+                [None; AgentAction::ALL.len()];
+            for grant in grants.iter().take(MAX_SCOPE_GRANT_SCAN) {
+                let idx = AgentAction::ALL
+                    .iter()
+                    .position(|action| *action == grant.action)
+                    .unwrap_or(usize::MAX);
+                if idx == usize::MAX {
+                    continue;
+                }
+                match by_action[idx] {
+                    None => by_action[idx] = Some(*grant),
+                    Some(old) => {
+                        *duplicates = duplicates.saturating_add(1);
+                        if grant.permission.restrictiveness() > old.permission.restrictiveness() {
+                            by_action[idx] = Some(*grant);
+                        }
+                    }
+                }
+            }
+            by_action
+        };
+        let mine = judged(&a.grants, &mut d.duplicate_grants);
+        let theirs = judged(&b.grants, &mut d.duplicate_grants);
+        for idx in 0..AgentAction::ALL.len() {
+            match (mine[idx], theirs[idx]) {
+                (None, Some(_)) => d.grants_added = d.grants_added.saturating_add(1),
+                (Some(_), None) => d.grants_removed = d.grants_removed.saturating_add(1),
+                (Some(old), Some(new)) => {
+                    if old.permission != new.permission
+                        || old.expires_at_unix != new.expires_at_unix
+                    {
+                        d.grants_modified = d.grants_modified.saturating_add(1);
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        d.total_changed = d
+            .vision_changed
+            .saturating_add(d.hearing_changed)
+            .saturating_add(d.mobility_changed)
+            .saturating_add(d.agent_changed)
+            .saturating_add(d.grants_added)
+            .saturating_add(d.grants_removed)
+            .saturating_add(d.grants_modified);
+        d.any_changed = d.total_changed > 0;
+        d
+    }
+
+    /// Counts-only digest of the agent-grant posture as of
+    /// `now_unix`: permission and risk tallies, expiry,
+    /// duplicates, and grants that exceed their
+    /// [`permission_cap`]. Scans at most
+    /// [`MAX_SCOPE_GRANT_SCAN`] grants; no action names or
+    /// user content are carried.
+    pub fn agent_grant_digest(&self, now_unix: u64) -> AgentGrantDigest {
+        let a = &self.agent;
+        let mut d = AgentGrantDigest {
+            agent_enabled: a.enabled,
+            background_actions_allowed: a.allow_background_actions,
+            audit_enabled: a.audit.enabled,
+            audit_redacts_sensitive: a.audit.redact_sensitive_content,
+            grants_total: a.grants.len(),
+            scan_truncated: a.grants.len() > MAX_SCOPE_GRANT_SCAN,
+            over_grant_cap: a.grants.len() > MAX_GRANTS,
+            ..AgentGrantDigest::default()
+        };
+        let mut seen = [false; AgentAction::ALL.len()];
+        for grant in a.grants.iter().take(MAX_SCOPE_GRANT_SCAN) {
+            match grant.permission {
+                Permission::Allow => d.allow_grants = d.allow_grants.saturating_add(1),
+                Permission::Ask => d.ask_grants = d.ask_grants.saturating_add(1),
+                Permission::Deny => d.deny_grants = d.deny_grants.saturating_add(1),
+            }
+            match grant.action.risk() {
+                RiskLevel::Low => d.low_risk_grants = d.low_risk_grants.saturating_add(1),
+                RiskLevel::Medium => d.medium_risk_grants = d.medium_risk_grants.saturating_add(1),
+                RiskLevel::High => d.high_risk_grants = d.high_risk_grants.saturating_add(1),
+                RiskLevel::Critical => {
+                    d.critical_risk_grants = d.critical_risk_grants.saturating_add(1)
+                }
+            }
+            if grant.is_expired(now_unix) {
+                d.expired_grants = d.expired_grants.saturating_add(1);
+            } else if grant.expires_at_unix.is_some() {
+                d.expiring_grants = d.expiring_grants.saturating_add(1);
+            } else {
+                d.permanent_grants = d.permanent_grants.saturating_add(1);
+            }
+            if grant.permission.restrictiveness() < permission_cap(grant.action).restrictiveness() {
+                d.over_cap_grants = d.over_cap_grants.saturating_add(1);
+            }
+            if grant.action.is_sensitive_content() && grant.permission == Permission::Allow {
+                d.sensitive_allow_grants = d.sensitive_allow_grants.saturating_add(1);
+            }
+            if let Some(idx) = AgentAction::ALL
+                .iter()
+                .position(|action| *action == grant.action)
+            {
+                if seen[idx] {
+                    d.duplicate_grants = d.duplicate_grants.saturating_add(1);
+                } else {
+                    seen[idx] = true;
+                    d.distinct_actions = d.distinct_actions.saturating_add(1);
+                }
+            }
+        }
+        d
+    }
+}
+
+/// See [`AccessibilitySettings::agent_grant_digest`].
+/// Counts and bools only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AgentGrantDigest {
+    pub agent_enabled: bool,
+    pub background_actions_allowed: bool,
+    pub audit_enabled: bool,
+    pub audit_redacts_sensitive: bool,
+    pub grants_total: usize,
+    pub distinct_actions: usize,
+    pub allow_grants: usize,
+    pub ask_grants: usize,
+    pub deny_grants: usize,
+    pub low_risk_grants: usize,
+    pub medium_risk_grants: usize,
+    pub high_risk_grants: usize,
+    pub critical_risk_grants: usize,
+    pub expired_grants: usize,
+    pub expiring_grants: usize,
+    pub permanent_grants: usize,
+    pub duplicate_grants: usize,
+    pub over_cap_grants: usize,
+    pub sensitive_allow_grants: usize,
+    pub over_grant_cap: bool,
+    pub scan_truncated: bool,
+}
+
+#[cfg(test)]
+mod scope_digest_tests {
+    use super::*;
+
+    #[test]
+    fn change_digest_identical_is_quiet_and_counts_sections() {
+        let a = AccessibilitySettings::default();
+        assert!(!a.change_digest(&a.clone()).any_changed);
+        let mut b = a.clone();
+        b.vision.bold_text = true;
+        b.hearing.mono_audio = true;
+        b.mobility.on_screen_keyboard = true;
+        b.agent.enabled = true;
+        let d = a.change_digest(&b);
+        assert_eq!(d.vision_changed, 1);
+        assert_eq!(d.hearing_changed, 1);
+        assert_eq!(d.mobility_changed, 1);
+        assert_eq!(d.agent_changed, 1);
+        assert_eq!(d.total_changed, 4);
+    }
+
+    #[test]
+    fn change_digest_grant_add_remove_modify_duplicate() {
+        let mut a = AccessibilitySettings::default();
+        a.agent.grants = vec![
+            AgentGrant::new(AgentAction::ToggleMagnifier, Permission::Allow),
+            AgentGrant::new(AgentAction::ToggleNarrator, Permission::Ask),
+        ];
+        let mut b = a.clone();
+        b.agent.grants = vec![
+            AgentGrant::new(AgentAction::ToggleMagnifier, Permission::Deny),
+            AgentGrant::new(AgentAction::ToggleMagnifier, Permission::Allow),
+            AgentGrant::new(AgentAction::AnnounceMessage, Permission::Allow),
+        ];
+        let d = a.change_digest(&b);
+        assert_eq!(d.grants_added, 1);
+        assert_eq!(d.grants_removed, 1);
+        assert_eq!(d.grants_modified, 1);
+        assert_eq!(d.duplicate_grants, 1);
+    }
+
+    #[test]
+    fn change_digest_forged_overlong_strings_not_compared() {
+        let mut a = AccessibilitySettings::default();
+        let huge = "w".repeat(1_000_000);
+        a.mobility.voice_control.wake_phrase = huge.clone();
+        a.vision.narrator.voice_id = huge;
+        let b = a.clone();
+        let d = a.change_digest(&b);
+        // Overlong on both sides: conservatively changed,
+        // never scanned for equality.
+        assert_eq!(d.mobility_changed, 1);
+        assert_eq!(d.vision_changed, 1);
+        let mut c = AccessibilitySettings::default();
+        c.hearing.captions.language = "\u{1f600}".repeat(1_000);
+        assert!(
+            AccessibilitySettings::default()
+                .change_digest(&c)
+                .any_changed
+        );
+    }
+
+    #[test]
+    fn grant_digest_counts_risk_expiry_duplicates_and_caps() {
+        let mut s = AccessibilitySettings::default();
+        let d = s.agent_grant_digest(1_000);
+        assert_eq!(d.grants_total, 0);
+        assert!(!d.agent_enabled);
+        s.agent.enabled = true;
+        s.agent.grants = vec![
+            AgentGrant::new(AgentAction::ReadScreenText, Permission::Allow),
+            AgentGrant {
+                action: AgentAction::ControlPointer,
+                permission: Permission::Allow,
+                expires_at_unix: Some(500),
+            },
+            AgentGrant {
+                action: AgentAction::AnnounceMessage,
+                permission: Permission::Ask,
+                expires_at_unix: Some(2_000),
+            },
+            AgentGrant::new(AgentAction::AnnounceMessage, Permission::Deny),
+            AgentGrant::new(AgentAction::ChangeAgentPermissions, Permission::Allow),
+        ];
+        let d = s.agent_grant_digest(1_000);
+        assert_eq!(d.grants_total, 5);
+        assert_eq!(d.distinct_actions, 4);
+        assert_eq!(d.allow_grants, 3);
+        assert_eq!(d.duplicate_grants, 1);
+        assert_eq!(d.expired_grants, 1);
+        assert_eq!(d.expiring_grants, 1);
+        assert_eq!(d.permanent_grants, 3);
+        // ControlPointer Allow exceeds its Ask cap and
+        // ChangeAgentPermissions Allow exceeds its Deny cap.
+        assert_eq!(d.over_cap_grants, 2);
+        assert_eq!(d.sensitive_allow_grants, 1);
+        assert_eq!(d.critical_risk_grants, 1);
+        assert!(!d.over_grant_cap);
+    }
+
+    #[test]
+    fn grant_digest_truncates_forged_flood() {
+        let mut s = AccessibilitySettings::default();
+        s.agent.grants = (0..10_000)
+            .map(|_| AgentGrant::new(AgentAction::AnnounceMessage, Permission::Allow))
+            .collect();
+        let d = s.agent_grant_digest(0);
+        assert!(d.scan_truncated);
+        assert!(d.over_grant_cap);
+        assert_eq!(d.allow_grants, MAX_SCOPE_GRANT_SCAN);
+        assert_eq!(d.duplicate_grants, MAX_SCOPE_GRANT_SCAN - 1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
